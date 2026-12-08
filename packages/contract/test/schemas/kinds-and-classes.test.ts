@@ -1,0 +1,127 @@
+import * as contract from "@cell/contract";
+import { expect, test } from "bun:test";
+
+const limits = { memGiB: 0.5, cpuPct: 200, pids: 64, timeoutS: 60, outputMaxBytes: 256 };
+const network = { runtime: "none", prepare: "none" };
+const checkClass = {
+  id: "check-m",
+  kind: "check",
+  flavours: ["linux-container", "darwin-native"],
+  limits,
+  maxTtlS: 900,
+  network,
+};
+
+const cases = [
+  ["SandboxKindSchema", "macos-ui", [undefined, "vm", { kind: "check" }]],
+  ["FlavourSchema", "linux-guest", [undefined, "linux", { flavour: "linux-guest" }]],
+  [
+    "ResourcesSchema",
+    limits,
+    [
+      { ...limits, pids: undefined },
+      { ...limits, unit: "bytes" },
+      { ...limits, memGiB: 0 },
+      { ...limits, cpuPct: 0.5 },
+      { ...limits, pids: Number.MAX_SAFE_INTEGER + 1 },
+      { ...limits, timeoutS: 0 },
+      { ...limits, outputMaxBytes: -1 },
+    ],
+  ],
+  [
+    "NetworkPolicySchema",
+    network,
+    [
+      { runtime: "none" },
+      { ...network, broker: false },
+      { ...network, prepare: "open" },
+      { ...network, runtime: "registry" },
+    ],
+  ],
+  [
+    "SandboxClassSchema",
+    checkClass,
+    [
+      { ...checkClass, id: undefined },
+      { ...checkClass, extra: true },
+      { ...checkClass, kind: "test" },
+      { ...checkClass, flavours: [] },
+      { ...checkClass, flavours: ["darwin-native", "darwin-native"] },
+      { ...checkClass, flavours: ["linux-guest"] },
+      { ...checkClass, idleTtlS: 10 },
+      { ...checkClass, maxTtlS: 901 },
+      { ...checkClass, network: { ...network, runtime: "open" } },
+      { ...checkClass, kind: "scratch", flavours: ["linux-container"], idleTtlS: 901 },
+      { ...checkClass, kind: "terminal", flavours: ["linux-guest"], maxTtlS: 121 },
+    ],
+  ],
+  [
+    "SandboxClassSchema",
+    {
+      ...checkClass,
+      kind: "scratch",
+      flavours: ["linux-container"],
+      maxTtlS: 7200,
+      idleTtlS: 1800,
+    },
+    [
+      { ...checkClass, kind: "scratch", flavours: ["linux-container"] },
+      {
+        ...checkClass,
+        kind: "scratch",
+        flavours: ["linux-container"],
+        maxTtlS: 7200,
+        idleTtlS: 1801,
+      },
+    ],
+  ],
+  [
+    "ToolchainsSchema",
+    { bun: ["1.2.3-alpha.7+build.001", "1.4.3"] },
+    [
+      {},
+      { bun: [], node: [] },
+      { bun: ["1.4.3", "1.4.3"] },
+      { bun: ["01.4.3"] },
+      { bun: ["1.4.3-01"] },
+      { bun: ["v1.4.3"] },
+      { bun: ["1.*"] },
+    ],
+  ],
+] as const;
+
+// Kills: loosening class kind/flavour/network/TTL policy, dropping strict keys or numeric bounds, or accepting loose toolchain versions.
+test.each(cases)("%s accepts only the documented shape", (name, valid, invalid) => {
+  const schema = contract[name];
+  const parsed: unknown = schema.safeParse(valid);
+  expect(parsed).toEqual({ success: true, data: valid });
+  for (const value of invalid) {
+    expect(schema.safeParse(value).success).toBe(false);
+  }
+});
+
+const enumCases = [
+  [
+    "SandboxKindSchema",
+    ["check", "build", "terminal", "agent", "eval", "service", "scratch", "macos-ui"],
+  ],
+  ["FlavourSchema", ["linux-container", "darwin-native", "linux-guest", "darwin-vm"]],
+] as const;
+
+// Kills: dropping any sandbox kind or flavour, including kinds reserved from v1 offers.
+test.each(enumCases)("%s accepts every documented enum value", (name, values) => {
+  for (const value of values) {
+    expect(contract[name].safeParse(value)).toEqual({ success: true, data: value });
+  }
+});
+
+// Kills: dropping any runtime or preparation network enum value.
+test("network policy enums accept every documented value", () => {
+  for (const runtime of ["none", "brokered", "lease-private", "open"]) {
+    for (const prepare of ["none", "registry"]) {
+      const value = { runtime, prepare };
+      const parsed: unknown = contract.NetworkPolicySchema.safeParse(value);
+      expect(parsed).toEqual({ success: true, data: value });
+    }
+  }
+});

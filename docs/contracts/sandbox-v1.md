@@ -1,12 +1,12 @@
 # Sandbox contract v1 (`sandbox-contract v1`)
 
-Status: draft v1, pending contract schemas and passing conformance suites.
+Status: draft v1, pending passing conformance suites.
 
 ## 1. Purpose
 
 cell nodes offer short-lived, isolated execution sandboxes ("leases"). llamactl embeds cell and adds fleet admission. penumbra, the first client, runs heavy checks on a node and retains the worktree of record. This contract covers lease control, data-plane execution and the exit and stderr interface of the client CLI that penumbra spawns.
 
-This document and the frozen [exit-table fixture](../../packages/contract/fixtures/sandbox-v1/exit-table.json) specify the draft. The fixture records CLI and interpreter cases with their exit codes, marker lines and penumbra verdicts. [`packages/contract`](../../packages/contract) contains the version and flavour constants and their guards. The wire types, schemas and implementation conformance suite have not landed.
+This document and the frozen [exit-table fixture](../../packages/contract/fixtures/sandbox-v1/exit-table.json) specify the draft. The fixture records CLI and interpreter cases with their exit codes, marker lines and penumbra verdicts. [`@cell/contract`](../../packages/contract) contains the wire types and schemas, along with the version and flavour constants and their guards. The implementation conformance suite has not landed.
 
 ## 2. Versioning rule
 
@@ -564,7 +564,7 @@ Rules:
 5. **124 is a timeout only with the marker line.** 124 without `sandbox-exec: <argv0> timed out after` is an undocumented code.
 6. **Any other code is undocumented** (for example 133 for a Bun crash, 137 for OOM, 128+n for signal deaths, 2 for the `test` class). Penumbra treats it as `unexpected_exit:<rc>` and falls back locally. Nodes and clients must not rely on any other code meaning "ran".
 7. **The client never crashes into a check code.** The client is a Bun program; an uncaught exception would make Bun exit 1, which penumbra would read as a `test`/`lint` failure. The client must catch every internal error at the top level and exit 75 with `llamactl sandbox: DEFER client_error`. (The testhost interpreter's Python traceback heuristics do not apply to the Bun client.)
-8. **Marker lines count only with their code.** A DEFER line with rc 1 is check output; a timeout line with rc 0 is check output. The frozen `v1-defer-line-wrong-rc` row is `verify_via: "interpret"`: it tests penumbra's interpreter only and does not pin emitted CLI bytes. It remains valid with the neutralization in section 4.4.
+8. **Marker lines count only with their code.** A DEFER line with rc 1 is check output; a timeout line with rc 0 is check output. The frozen `v1-defer-line-wrong-rc` row is `verify_via: "interpret"`: it tests penumbra's interpreter only and does not pin emitted CLI bytes. It remains valid with the neutralization in section 4.4. Because a marker's meaning depends on the exit code, the reference parser in `@cell/contract` takes both: `parseMarkers(stderr, rc)` recognises a DEFER line only with rc 75 and a timeout line only with rc 124, at column 0 of a stderr line.
 9. **Kill switches** honoured by the client (the `remote-heavy.disabled` file in the client's state directory or `PENUMBRA_REMOTE_HEAVY=0`) produce 75 + `DEFER disabled`.
 
 For the timeout line, start with the POSIX basename of `argv[0]`. If it is `bun` or `bunx` and `argv[1]` is nonempty, does not start with `-` and is not in the exact, case-sensitive list below, use the POSIX basename of `argv[1]` instead. Compare the raw `argv[1]` to the list before taking its basename. Do not inspect later arguments, project scripts, installed tools or the running Bun version. For `[bun, test]` the token is `bun`, and for `[bun, tsc, -b]` it is `tsc`.
@@ -645,6 +645,7 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 - Complete the CLI mapping for manifest enumeration, Bun version sources, `exec.env` contents and the acquire → hello → sync-plan → sync-apply → prepare only if a lockfile exists → exec → release sequence.
 - Decide whether pre-exec `unavailable` should try the next node instead of ending as `client_error`.
 - Specify SSH write-half EOF and extra bytes for `exec`, credential clock skew, strict exec-token claim decoding (unknown and duplicate keys), the `git-in` ref and `expire`, `reap` and `oom` event semantics.
+- Decide whether `HelloResponse.verbs` must list `hello` and `version` together and `exec` and `run` together.
 - Set character and length limits for general identifiers, `tag` and refusal `detail` to prevent log injection.
 - Require every sandbox identity to map to a host UID distinct from the node service and data-plane SSH accounts. With rootless Podman, use a nonzero container UID in a subordinate range or `--userns=auto`, never container root mapped to the service user. Require `no-new-privileges`, drop all capabilities and forbid runtime sockets, `/dev/kvm` and extra host mounts. This hardens against container escape beyond invariant 5's key-access restriction.
 - Add `kind` to the `cacheKey` scope. Fill on a miss only with no lease processes alive and lifecycle scripts disabled, and verify integrity hashes against the lockfile before publishing the fill.

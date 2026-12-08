@@ -1,0 +1,89 @@
+import * as contract from "@cell/contract";
+import { expect, test } from "bun:test";
+
+const invalidValues = [undefined, "other", { reason: "Draining", extra: true }];
+const nodeRefusals = [
+  "SandboxDisabled",
+  "KindNotOffered",
+  "ClassUnknown",
+  "FlavourUnavailable",
+  "ToolchainMissing",
+  "PoolExhausted",
+  "NoMemoryHeadroom",
+  "CpuSlotsExhausted",
+  "ConcurrencyCap",
+  "LoadHigh",
+  "SwapHigh",
+  "DiskLow",
+  "InodesLow",
+  "OnBattery",
+  "ThermalHigh",
+  "InferenceGuardClosed",
+  "ClientQuotaExceeded",
+  "Draining",
+] as const;
+const refusals = [...nodeRefusals, "ContractMismatch"] as const;
+const cases = [
+  ["SandboxRefusalSchema", refusals, invalidValues],
+  ["NodeSandboxRefusalSchema", nodeRefusals, [...invalidValues, "ContractMismatch"]],
+  [
+    "DeferReasonSchema",
+    [...refusals, "transport", "preempted", "client_error", "ssh", "disabled"],
+    [...invalidValues, "lease_invalid"],
+  ],
+  [
+    "DataPlaneErrorCodeSchema",
+    ["reject", "lease_invalid", "quota", "unavailable", "tool_missing", "preempted"],
+    [...invalidValues, "client_error"],
+  ],
+] as const;
+
+// Kills: dropping or adding any error enum value, including client-only ContractMismatch on the node wire.
+test.each(cases)("%s accepts exactly its documented enum values", (name, valid, invalid) => {
+  const schema = contract[name];
+  for (const value of valid) {
+    const parsed: unknown = schema.safeParse(value);
+    expect(parsed).toEqual({ success: true, data: value });
+  }
+  for (const value of invalid) {
+    expect(schema.safeParse(value).success).toBe(false);
+  }
+});
+
+// Kills: decoupling SSH exit from the code, or changing the common message rules for any code.
+test("data-plane errors share the documented message rules", () => {
+  for (const [sshExit, codes] of [
+    [65, ["reject", "lease_invalid", "quota"]],
+    [69, ["unavailable", "tool_missing", "preempted"]],
+  ] as const) {
+    for (const code of codes) {
+      const value = {
+        code,
+        sshExit,
+        message: "Operation refused",
+      };
+      const parsed: unknown = contract.DataPlaneErrorSchema.safeParse(value);
+      expect(parsed).toEqual({
+        success: true,
+        data: value,
+      });
+      for (const invalid of [
+        { ...value, message: undefined },
+        { ...value, extra: 1 },
+        { ...value, code: "transport" },
+        { ...value, sshExit: sshExit === 65 ? 69 : 65 },
+        { ...value, message: "" },
+        { ...value, message: "bad\nline" },
+        { ...value, message: "bad\rline" },
+        { ...value, message: "bad\tcharacter" },
+        { ...value, message: "bad\u007Fcharacter" },
+        { ...value, message: "bad\u0085line" },
+        { ...value, message: "bad\u2028line" },
+        { ...value, message: "bad\u2029line" },
+        { ...value, message: "bad@@line" },
+      ]) {
+        expect(contract.DataPlaneErrorSchema.safeParse(invalid).success).toBe(false);
+      }
+    }
+  }
+});
