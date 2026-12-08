@@ -2,3 +2,6 @@ node_modules
 bun.lock
 .husky/_
 BUILD_COMMIT
+
+# Vendored contract fixtures are kept byte-identical to their source; never reformat them.
+packages/*/fixtures/**
