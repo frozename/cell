@@ -2,7 +2,7 @@
 
 The contract is the only coupling between cell and its users. It consists of the versioned document in this directory, the types and schemas in `packages/contract`, the fixtures, and the conformance suite in `packages/conformance`.
 
-`sandbox-v1.md` arrives with the first contract pull request.
+The current versioned document is [`sandbox-v1.md`](sandbox-v1.md). Its exit and stderr examples are in [`packages/contract/fixtures/sandbox-v1/exit-table.json`](../../packages/contract/fixtures/sandbox-v1/exit-table.json).
 
 ## Versioning policy
 
