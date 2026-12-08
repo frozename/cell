@@ -1,0 +1,281 @@
+import * as contract from "@cell/contract";
+import { expect, test } from "bun:test";
+
+const limits = { memGiB: 1, cpuPct: 200, pids: 16, timeoutS: 60, outputMaxBytes: 256 };
+const leaseId = "af301bd423ae55f58adac1475819832f";
+const execToken = "e30." + "A".repeat(43);
+const ssh = {
+  host: "example.invalid",
+  port: 22,
+  user: "sandbox",
+  hostKeyFingerprint: "SHA256:" + "A".repeat(43),
+};
+const grant = {
+  ok: true,
+  leaseId,
+  node: "node",
+  expiresAt: 1000,
+  execToken,
+  kind: "check",
+  class: "check-m",
+  flavour: "linux-container",
+  ssh,
+  workspaceKey: "workspace",
+  limits,
+};
+const lease = {
+  leaseId,
+  node: "node",
+  client: "client",
+  kind: "check",
+  class: "check-m",
+  flavour: "linux-container",
+  tag: "project check",
+  workspaceKey: "workspace",
+  limits,
+  createdAt: 100,
+  expiresAt: 1000,
+  preemptible: true,
+  state: "active",
+};
+const acquire = {
+  client: "client",
+  kind: "check",
+  class: "check-m",
+  tag: "project check",
+  ttlS: 900,
+  priority: 3,
+  preemptible: true,
+  requirements: { os: "linux", bun: "1.4.3", repoKey: "project" },
+  waitMs: 30000,
+};
+const commonEvent = { id: "event-a", at: 100, node: "node", client: "client" };
+const sandboxClass = {
+  id: "check-m",
+  kind: "check",
+  flavours: ["linux-container"],
+  maxTtlS: 900,
+  limits,
+  network: { runtime: "none", prepare: "none" },
+};
+const offer = {
+  contract: "v1",
+  node: "node",
+  enabled: true,
+  draining: false,
+  os: "linux",
+  arch: "arm64",
+  cpuCount: 8,
+  flavours: ["linux-container"],
+  pool: { memGiB: 8.5, usedGiB: 0, cpuQuotaPct: 0, slots: { total: 2, used: 1 } },
+  host: { load1: 0.5, swapPct: 0, swapTrend: "steady", freeDiskGiB: 10.5, freeInodesPct: 100 },
+  guard: { state: "open", probes: [{ workload: "probe-a", value: 0.5, ok: true }] },
+  kinds: ["check"],
+  classes: [sandboxClass],
+  toolchains: { bun: ["1.4.3"] },
+};
+
+const cases = [
+  [
+    "SandboxOfferSchema",
+    offer,
+    [
+      { ...offer, contract: undefined },
+      { ...offer, extra: true },
+      { ...offer, contract: "v2" },
+      { ...offer, os: "win32" },
+      { ...offer, host: { ...offer.host, freeInodesPct: 101 } },
+      { ...offer, host: { ...offer.host, thermal: "ambient" } },
+      { ...offer, guard: { ...offer.guard, probes: [{ workload: "probe", value: -1, ok: true }] } },
+      { ...offer, pool: { ...offer.pool, slots: { total: 1, used: 2 } } },
+      { ...offer, pool: { ...offer.pool, cpuQuotaPct: 0.5 } },
+      { ...offer, cpuCount: 0 },
+      { ...offer, kinds: ["check", "check"] },
+      { ...offer, kinds: ["build"] },
+      { ...offer, flavours: ["linux-container", "linux-container"] },
+      { ...offer, flavours: [] },
+      { ...offer, classes: [sandboxClass, sandboxClass] },
+      {
+        ...offer,
+        kinds: ["agent"],
+        classes: [
+          { ...sandboxClass, kind: "agent", network: { runtime: "brokered", prepare: "none" } },
+        ],
+      },
+    ],
+  ],
+  [
+    "AcquireRequestSchema",
+    acquire,
+    [
+      { ...acquire, requirements: undefined },
+      { ...acquire, node: "node" },
+      { ...acquire, kind: "test" },
+      { ...acquire, priority: 4 },
+      { ...acquire, flavour: "linux" },
+      { ...acquire, waitMs: 30001 },
+      { ...acquire, waitMs: -1 },
+      { ...acquire, ttlS: 0 },
+      { ...acquire, tag: "x".repeat(129) },
+      { ...acquire, tag: "bad\nlabel" },
+      { ...acquire, requirements: { os: "linux", extra: true } },
+      { ...acquire, requirements: { bun: "^1.4.3" } },
+      { ...acquire, requirements: { repoKey: "ghp_" + "a".repeat(24) } },
+    ],
+  ],
+  ["AcquireRequestSchema", { ...acquire, kind: "agent", waitMs: 0, requirements: {} }, []],
+  [
+    "AcquireResponseSchema",
+    grant,
+    [
+      { ...grant, execToken: undefined },
+      { ...grant, reason: "DiskLow" },
+      { ...grant, ok: 1 },
+      { ...grant, flavour: "linux" },
+      { ...grant, leaseId: "a".repeat(31) },
+      { ...grant, execToken: execToken.slice(0, -1) },
+      { ...grant, execToken: execToken + "=" },
+      { ...grant, ssh: { ...ssh, hostKeyFingerprint: ssh.hostKeyFingerprint + "=" } },
+      { ...grant, ssh: { ...ssh, port: 65536 } },
+      { ...grant, ssh: { ...ssh, extra: "x" } },
+    ],
+  ],
+  [
+    "AcquireResponseSchema",
+    { ok: false, reason: "DiskLow", detail: "Low disk", retryAfterMs: 0 },
+    [
+      { ok: false, reason: "DiskLow" },
+      { ok: false, reason: "DiskLow", detail: "low", leaseId },
+      { ok: false, reason: "ContractMismatch", detail: "mismatch" },
+      { ok: false, reason: "DiskLow", detail: "low", retryAfterMs: -1 },
+      { ok: false, reason: "DiskLow", detail: "@@message" },
+    ],
+  ],
+  [
+    "LeaseOutcomeSchema",
+    { rc: 1, stage: "sync-plan", secs: 0.5 },
+    [{ secs: null }, { stage: "acquire" }, { phase: "exec" }, { rc: 0.5 }, { secs: -1 }],
+  ],
+  [
+    "LeaseSchema",
+    lease,
+    [
+      { ...lease, expiresAt: undefined },
+      { ...lease, execToken },
+      { ...lease, state: "draining" },
+    ],
+  ],
+  [
+    "SandboxEventSchema",
+    { ...commonEvent, type: "refuse", reason: "Draining" },
+    [
+      { ...commonEvent, type: "refuse" },
+      { ...commonEvent, type: "refuse", reason: "Draining", leaseId },
+      { ...commonEvent, type: "refuse", reason: "ContractMismatch" },
+      { ...commonEvent, type: "drain" },
+    ],
+  ],
+  [
+    "SandboxEventSchema",
+    { ...commonEvent, type: "acquire", leaseId, expiresAt: 1000 },
+    [{ ...commonEvent, type: "acquire", leaseId }],
+  ],
+  ["SandboxEventSchema", { ...commonEvent, type: "renew", leaseId, expiresAt: 1000 }, []],
+  ...(["release", "expire", "reap", "preempt", "oom"] as const).map(
+    (type) =>
+      [
+        "SandboxEventSchema",
+        { ...commonEvent, type, leaseId },
+        [
+          { ...commonEvent, type },
+          { ...commonEvent, type, leaseId, expiresAt: 1000 },
+        ],
+      ] as const,
+  ),
+  ["OfferRequestSchema", {}, [{ node: "node" }, null]],
+  [
+    "RenewRequestSchema",
+    { leaseId, ttlS: 10 },
+    [{ leaseId }, { leaseId, ttlS: 0 }, { leaseId, ttlS: 1, tag: "x" }],
+  ],
+  [
+    "RenewResponseSchema",
+    { ok: true, expiresAt: 1000, execToken },
+    [
+      { ok: true, expiresAt: 1000 },
+      { ok: true, expiresAt: 1000, execToken, reason: "Unknown" },
+    ],
+  ],
+  [
+    "RenewResponseSchema",
+    { ok: false, reason: "Unknown" },
+    [{ ok: false }, { ok: false, reason: "Draining" }, { ok: false, reason: "Expired", execToken }],
+  ],
+  [
+    "ReleaseRequestSchema",
+    { leaseId, outcome: {} },
+    [{}, { leaseId, outcome: { stage: "release" } }, { leaseId, client: "client" }],
+  ],
+  [
+    "ReleaseResponseSchema",
+    { released: true },
+    [{}, { released: false }, { released: true, leaseId }],
+  ],
+  ["ListRequestSchema", { client: "client" }, [null, { client: null }, { node: "node" }]],
+  ["ListResponseSchema", [lease], [[{ ...lease, state: "done" }], [{ ...lease, execToken }], [{}]]],
+  [
+    "EventsRequestSchema",
+    { sinceId: "cursor-a" },
+    [null, { lastEventId: "cursor-a" }, { sinceId: "" }],
+  ],
+  [
+    "DrainRequestSchema",
+    { draining: true },
+    [{}, { draining: "true" }, { draining: true, force: true }],
+  ],
+  [
+    "DrainResponseSchema",
+    { draining: false },
+    [{}, { draining: 0 }, { draining: true, node: "node" }],
+  ],
+] as const;
+
+// Kills: dropping control-plane strictness, weakening published field and cross-field bounds, or mixing variant/operation payloads.
+test.each(cases)("%s accepts only its documented control-plane shape", (name, valid, invalid) => {
+  const schema = contract[name];
+  const parsed: unknown = schema.safeParse(valid);
+  expect(parsed).toEqual({ success: true, data: valid });
+  for (const value of invalid) {
+    expect(schema.safeParse(value).success).toBe(false);
+  }
+});
+
+// Kills: dropping a procedure, publishing an extra procedure, or wiring renewal to lease release.
+test("the control procedure map preserves request, response and subscription names", () => {
+  const value = {
+    "sandbox.offer": { request: {}, response: offer },
+    "sandbox.acquire": { request: acquire, response: grant },
+    "sandbox.renew": {
+      request: { leaseId, ttlS: 900 },
+      response: { ok: true, expiresAt: 1000, execToken },
+    },
+    "sandbox.release": { request: { leaseId }, response: { released: true } },
+    "sandbox.list": { request: {}, response: [lease] },
+    "sandbox.events": {
+      request: {},
+      event: { ...commonEvent, type: "acquire", leaseId, expiresAt: 1000 },
+    },
+    "sandbox.drain": { request: { draining: true }, response: { draining: true } },
+  };
+  const schema = contract.ControlProceduresSchema;
+  const parsed: unknown = schema.parse(value);
+  expect(parsed).toEqual(value);
+  for (const invalid of [
+    { ...value, "sandbox.renew": undefined },
+    { ...value, "sandbox.renew": value["sandbox.release"] },
+    { ...value, "sandbox.extend": value["sandbox.renew"] },
+    { ...value, "sandbox.events": { request: {}, response: value["sandbox.events"].event } },
+  ]) {
+    expect(schema.safeParse(invalid).success).toBe(false);
+  }
+});
