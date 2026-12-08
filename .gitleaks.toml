@@ -1,0 +1,15 @@
+title = "cell credential scan"
+
+[extend]
+useDefault = true
+
+# Policy: no whole-file excludes and no inline gitleaks:allow (CI passes
+# --ignore-gitleaks-allow). An exception, if one is ever needed, is an
+# [[allowlists]] entry pairing targetRules + an anchored path + an exact regex
+# with condition = "AND", plus a negative control in scripts/test-secret-scan.sh.
+
+[[rules]]
+id = "llamactl-agent-token"
+description = "llamactl node bearer handed to cell nodes"
+regex = '''\bll_agt_[A-Za-z0-9_-]{20,}'''
+keywords = ["ll_agt_"]

@@ -3,13 +3,53 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Remote execution sandbox runtime: contract, node executor, isolation backends and client SDK",
+  "description": "Remote execution sandbox runtime: contract, client SDK, conformance suite, node executor and isolation backends",
+  "repository": "https://github.com/frozename/cell",
+  "packageManager": "bun@1.4.3",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p .",
-    "test": "bun test ./test"
+    "check:ci": "bun scripts/check-ci.ts",
+    "format": "bun --bun prettier . --write",
+    "format:check": "bun --bun prettier . --check",
+    "lint": "bun --bun eslint . --max-warnings=0",
+    "lint:fix": "bun --bun eslint . --fix",
+    "prepare": "husky",
+    "secrets:scan": "bun scripts/secret-scan.ts",
+    "test": "bun scripts/test-each.ts",
+    "typecheck": "bun scripts/typecheck.ts"
+  },
+  "overrides": {
+    "minimatch": "11.0.11"
   },
   "devDependencies": {
-    "@types/bun": "^1.3.13",
-    "typescript": "^5.9.0"
+    "@cell/backends": "workspace:*",
+    "@cell/conformance": "workspace:*",
+    "@cell/contract": "workspace:*",
+    "@cell/executor": "workspace:*",
+    "@cell/sdk": "workspace:*",
+    "@eslint/js": "10.0.1",
+    "@types/bun": "1.4.3",
+    "eslint": "10.15.0",
+    "eslint-config-prettier": "10.1.8",
+    "eslint-import-resolver-typescript": "4.4.5",
+    "eslint-plugin-import-x": "4.18.1",
+    "eslint-plugin-perfectionist": "5.14.0",
+    "eslint-plugin-regexp": "3.3.3",
+    "eslint-plugin-security": "4.2.1",
+    "eslint-plugin-sonarjs": "4.2.2",
+    "eslint-plugin-unicorn": "64.0.0",
+    "eslint-plugin-unused-imports": "4.4.1",
+    "globals": "17.14.0",
+    "husky": "9.1.7",
+    "lint-staged": "17.6.2",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.2"
+  },
+  "lint-staged": {
+    "*": "bun --bun prettier --check --ignore-unknown",
+    "*.{ts,mjs}": "bun --bun eslint --max-warnings=0"
   }
 }
