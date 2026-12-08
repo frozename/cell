@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Remote execution sandbox runtime: contract, client SDK, conformance suite, node executor and isolation backends",
+  "license": "MIT",
   "repository": "https://github.com/frozename/cell",
   "packageManager": "bun@1.4.3",
   "workspaces": [
