@@ -38,4 +38,4 @@ bun run check:ci
 
 ## License
 
-No license has been chosen yet. Until one is added, no rights beyond those granted by GitHub's terms of service are given.
+MIT. See [LICENSE](LICENSE).
