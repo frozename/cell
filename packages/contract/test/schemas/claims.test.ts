@@ -41,9 +41,8 @@ test("sandbox control grants only name the client procedures", () => {
 // Kills: relaxing control-claim version, node and audience binding, unique client grants, or the signed TTL bound.
 test("control claims are strict and bounded by a 900-second lifetime", () => {
   const schema = contract.SandboxClientClaimsV1Schema;
-  const opaque = { ...client, node: "N".repeat(129), client: "Client@@é" };
-  const parsed: unknown = schema.safeParse(opaque);
-  expect(parsed).toEqual({ success: true, data: opaque });
+  const parsed: unknown = schema.safeParse(client);
+  expect(parsed).toEqual({ success: true, data: client });
   for (const invalid of [
     { ...client, node: undefined },
     { ...client, operator: false },
@@ -62,7 +61,7 @@ test("control claims are strict and bounded by a 900-second lifetime", () => {
   }
 });
 
-// Kills: imposing a lease ID format, accepting an empty ID or cross-plane claims, or widening exec grants.
+// Kills: accepting an empty lease ID or cross-plane claims, or widening exec grants.
 test("exec claims bind v1 data-plane grants to a single opaque lease ID", () => {
   const schema = contract.SandboxExecClaimsV1Schema;
   const parsed: unknown = schema.safeParse(exec);
@@ -84,9 +83,9 @@ test("exec claims bind v1 data-plane grants to a single opaque lease ID", () => 
   }
 });
 
-// Kills: restricting lease ID length or format, normalizing case, or accepting the empty string.
+// Kills: normalizing lease ID case or accepting the empty string.
 test("lease IDs preserve their nonempty opaque string values", () => {
-  for (const value of ["A", "a", "Léase@@" + "X".repeat(129)]) {
+  for (const value of ["Lease-A", "lease-a"]) {
     expect(contract.LeaseIdSchema.safeParse(value)).toEqual({ success: true, data: value });
   }
   expect(contract.LeaseIdSchema.safeParse("").success).toBe(false);

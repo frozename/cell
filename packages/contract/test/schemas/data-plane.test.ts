@@ -223,12 +223,68 @@ test.each(deniedComponents)("sync-plan rejects the denied path component %s", (c
   }
 });
 
-// Kills: checking only the normalized symlink destination or overlooking denied target components.
-test("sync-plan rejects symlinks that traverse denied components", () => {
-  for (const target of ["../private/cert.PEM", "../.EnV/../safe.txt"]) {
+// Kills: checking only the normalized symlink destination or overlooking denied or managed target components.
+test("sync-plan rejects symlinks that traverse denied or managed components", () => {
+  for (const target of ["../private/cert.PEM", "../.EnV/../safe.txt", "../.GIT/../safe.txt"]) {
     const header = request("sync-plan", { manifest: [dir, { ...link, link: target }] });
     expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(false);
   }
+});
+
+// Kills: validating symlinks only lexically instead of resolving self-links and multi-entry cycles.
+test.each([
+  ["a self-link", [{ ...link, link: "../src/link" }]],
+  [
+    "a two-entry cycle",
+    [
+      { ...link, path: "src/a", link: "b" },
+      { ...link, path: "src/b", link: "a" },
+    ],
+  ],
+] as const)("sync-plan rejects %s", (_name, links) => {
+  const header = request("sync-plan", { manifest: [dir, ...links] });
+  expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(false);
+});
+
+// Kills: collapsing dot-dot components before dereferencing a symlink in the path prefix.
+test("sync-plan rejects a target that escapes only after expanding a symlink", () => {
+  const manifest = [
+    dir,
+    { ...link, path: "src/a", link: "../b" },
+    { ...link, link: "a/../../escape" },
+  ];
+  expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
+    false,
+  );
+});
+
+// Kills: rejecting safe multi-hop chains or checking lexical depth before following a symlink.
+test("sync-plan accepts a confined multi-hop target", () => {
+  const manifest = [
+    { ...link, link: "a/../../../root.txt" },
+    { ...link, path: "src/a", link: "b" },
+    { ...link, path: "src/b", link: "deep/nested" },
+    { ...dir, path: "src/deep" },
+    { ...dir, path: "src/deep/nested" },
+    { ...file, path: "root.txt" },
+    dir,
+  ];
+  expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
+    true,
+  );
+});
+
+// Kills: removing the traversal budget for long, acyclic symlink chains.
+test("sync-plan bounds resolution even when a symlink chain has no cycle", () => {
+  const chain = Array.from({ length: 42 }, (_, i) => ({
+    ...link,
+    path: `src/hop-${String(i)}`,
+    link: i === 41 ? "main.ts" : `hop-${String(i + 1)}`,
+  }));
+  const manifest = [dir, file, ...chain];
+  expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
+    false,
+  );
 });
 
 // Kills: bypassing deny-list checks at either fs read or fs write.
@@ -241,6 +297,36 @@ test("fs reads and writes reject denied components anywhere in the path", () => 
       contract.FsRequestSchema.safeParse(request("fs", { op: "write", path, data: "" })).success,
     ).toBe(false);
   }
+});
+
+const deniedFsPath = "dir/.EnV";
+
+// Kills: bypassing the path deny-list for stat, list or the glob base directory.
+test.each([
+  { op: "stat", path: deniedFsPath },
+  { op: "list", path: deniedFsPath },
+  { op: "glob", path: deniedFsPath, pattern: "**" },
+])("fs $op rejects a denied request path", (args) => {
+  expect(contract.FsRequestSchema.safeParse(request("fs", args)).success).toBe(false);
+});
+
+// Kills: skipping denied literal glob components or treating wildcard components as literal paths.
+test("fs glob rejects a denied literal component, including before later wildcards", () => {
+  for (const pattern of [deniedFsPath, `**/${deniedFsPath}/*`]) {
+    const header = request("fs", { op: "glob", path: ".", pattern });
+    expect(contract.FsRequestSchema.safeParse(header).success).toBe(false);
+  }
+  const header = request("fs", { op: "glob", path: ".", pattern: "dir/id_?" });
+  expect(contract.FsRequestSchema.safeParse(header).success).toBe(true);
+});
+
+// Kills: letting denied paths through a stat, list or glob result.
+test.each([
+  { op: "stat", entry: { ...file, path: deniedFsPath } },
+  { op: "list", paths: [deniedFsPath, "dir/README"] },
+  { op: "glob", paths: [deniedFsPath] },
+])("fs $op rejects a denied result path", (result) => {
+  expect(contract.FsResponseSchema.safeParse(result).success).toBe(false);
 });
 
 // Kills: widening exact-name or anchored wildcard matches, or using Unicode instead of ASCII case folding.

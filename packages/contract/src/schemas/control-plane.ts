@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { ExecTokenSchema } from "./claims.js";
+import { decodeExecToken } from "./claims.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
   BunVersion,
@@ -80,7 +80,7 @@ export const AcquireRequestSchema = z.strictObject({
   kind: SandboxKindSchema,
   class: Identifier,
   flavour: FlavourSchema.optional(),
-  tag: Identifier,
+  tag: z.string(),
   ttlS: PositiveInt,
   priority: z.literal([0, 1, 2, 3]),
   preemptible: z.boolean(),
@@ -110,8 +110,25 @@ const leaseGrant = {
 };
 export const AcquireResponseSchema = z.discriminatedUnion("ok", [
   z
-    .strictObject({ ok: z.literal(true), ...leaseGrant, execToken: ExecTokenSchema, ssh })
-    .refine(isKindFlavour, "Expected an offered kind with a compatible flavour"),
+    .strictObject({ ok: z.literal(true), ...leaseGrant, execToken: z.string(), ssh })
+    .refine(isKindFlavour, "Expected an offered kind with a compatible flavour")
+    .refine(
+      ({ execToken, expiresAt, leaseId, node, kind, class: classId, workspaceKey }) => {
+        const claims = decodeExecToken(execToken);
+        if (claims === undefined) {
+          return false;
+        }
+        return (
+          claims.exp === expiresAt &&
+          claims.leaseId === leaseId &&
+          claims.node === node &&
+          claims.kind === kind &&
+          claims.class === classId &&
+          claims.workspaceKey === workspaceKey
+        );
+      },
+      { path: ["execToken"], message: "Expected a v1 exec token matching the lease grant" },
+    ),
   z.strictObject({
     ok: z.literal(false),
     reason: NodeSandboxRefusalSchema,
@@ -129,7 +146,7 @@ export const LeaseSchema = z
   .strictObject({
     ...leaseGrant,
     client: Identifier,
-    tag: Identifier,
+    tag: z.string(),
     createdAt: EpochSSchema,
     preemptible: z.boolean(),
     state: z.enum(["active", "released", "expired", "preempted"]),
@@ -155,7 +172,12 @@ export const SandboxEventSchema = z.discriminatedUnion("type", [
 export const OfferRequestSchema = z.strictObject({});
 export const RenewRequestSchema = z.strictObject({ leaseId: LeaseIdSchema, ttlS: PositiveInt });
 export const RenewResponseSchema = z.discriminatedUnion("ok", [
-  z.strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: ExecTokenSchema }),
+  z
+    .strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: z.string() })
+    .refine(({ execToken, expiresAt }) => decodeExecToken(execToken)?.exp === expiresAt, {
+      path: ["execToken"],
+      message: "Expected a v1 exec token matching the renewed expiry",
+    }),
   z.strictObject({ ok: z.literal(false), reason: z.enum(["Expired", "Unknown"]) }),
 ]);
 export const ReleaseRequestSchema = z.strictObject({

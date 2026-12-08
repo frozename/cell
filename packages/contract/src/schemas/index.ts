@@ -1,4 +1,12 @@
-export * from "./claims.js";
+export {
+  ExecTokenSchema,
+  type SandboxClientClaimsV1,
+  SandboxClientClaimsV1Schema,
+  type SandboxClientProcedure,
+  SandboxClientProcedureSchema,
+  type SandboxExecClaimsV1,
+  SandboxExecClaimsV1Schema,
+} from "./claims.js";
 export * from "./control-plane.js";
 export * from "./data-plane.js";
 export * from "./errors.js";

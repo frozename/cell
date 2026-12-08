@@ -64,34 +64,40 @@ const base64url = z.base64url();
 const macSegment = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-function hasExecClaims(payload: string): boolean {
+function decodeExecClaims(payload: string): SandboxExecClaimsV1 | undefined {
   if (!base64url.safeParse(payload).success) {
-    return false;
+    return undefined;
   }
   try {
     const binary = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
     const canonical = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
     if (canonical !== payload) {
-      return false;
+      return undefined;
     }
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
     const claims: unknown = JSON.parse(utf8.decode(bytes));
-    return SandboxExecClaimsV1Schema.safeParse(claims).success;
+    const parsed = SandboxExecClaimsV1Schema.safeParse(claims);
+    return parsed.success ? parsed.data : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-export const ExecTokenSchema = z.string().refine((value) => {
+// Wire validation does not authenticate the MAC.
+export function decodeExecToken(value: string): SandboxExecClaimsV1 | undefined {
   const [payload, mac, ...extra] = value.split(".");
-  return (
-    extra.length === 0 &&
-    mac !== undefined &&
-    macSegment.test(mac) &&
-    payload !== undefined &&
-    hasExecClaims(payload)
+  if (extra.length > 0 || mac === undefined || !macSegment.test(mac) || payload === undefined) {
+    return undefined;
+  }
+  return decodeExecClaims(payload);
+}
+
+export const ExecTokenSchema = z
+  .string()
+  .refine(
+    (value) => decodeExecToken(value) !== undefined,
+    "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
   );
-}, "Expected unpadded base64url v1 exec claims and a 32-byte MAC");
 
 export type SandboxClientProcedure = z.infer<typeof SandboxClientProcedureSchema>;
 export type SandboxClientClaimsV1 = z.infer<typeof SandboxClientClaimsV1Schema>;

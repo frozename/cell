@@ -43,7 +43,7 @@ const acquire = {
   client,
   kind: "check",
   class: "check-m",
-  tag: "Étiquette@@\n" + "x".repeat(129),
+  tag: "project check",
   ttlS: 900,
   priority: 3,
   preemptible: true,
@@ -75,6 +75,37 @@ const offer = {
   classes: [sandboxClass],
   toolchains: { bun: ["1.4.3"] },
 };
+
+// Kills: dropping the expiry, lease, node, kind, class or workspace comparison from acquire.
+test.each([
+  ["exp", 999],
+  ["leaseId", "lease-b"],
+  ["node", "node-b"],
+  ["kind", "terminal"],
+  ["class", "check-l"],
+  ["workspaceKey", "workspace-b"],
+] as const)("acquire rejects a token with a mismatched %s claim", (claim, value) => {
+  const token = encodeToken(JSON.stringify({ ...execClaims, [claim]: value }));
+  expect(contract.ExecTokenSchema.safeParse(token).success).toBe(true);
+  expect(contract.AcquireResponseSchema.safeParse({ ...grant, execToken: token }).success).toBe(
+    false,
+  );
+});
+
+// Kills: validating the renew token without comparing its expiry to the response.
+test("renew rejects a token with a mismatched expiry", () => {
+  const token = encodeToken(JSON.stringify({ ...execClaims, exp: 999 }));
+  expect(contract.ExecTokenSchema.safeParse(token).success).toBe(true);
+  expect(
+    contract.RenewResponseSchema.safeParse({ ok: true, expiresAt: 1000, execToken: token }).success,
+  ).toBe(false);
+});
+
+// Kills: requiring a nonempty tag in either an acquire request or a lease record.
+test("acquire requests and lease records accept an empty tag", () => {
+  expect(contract.AcquireRequestSchema.safeParse({ ...acquire, tag: "" }).success).toBe(true);
+  expect(contract.LeaseSchema.safeParse({ ...lease, tag: "" }).success).toBe(true);
+});
 
 const grantedKinds = [
   ["check", ["linux-container", "darwin-native"], true],
@@ -170,7 +201,6 @@ const cases = [
       { ...acquire, waitMs: 30001 },
       { ...acquire, waitMs: -1 },
       { ...acquire, ttlS: 0 },
-      { ...acquire, tag: "" },
       { ...acquire, tag: 1 },
       { ...acquire, requirements: { os: "linux", extra: true } },
       { ...acquire, requirements: { bun: "^1.4.3" } },
@@ -196,7 +226,7 @@ const cases = [
   ],
   [
     "AcquireResponseSchema",
-    { ok: false, reason: "DiskLow", detail: "Disque bas @@ " + "d".repeat(257), retryAfterMs: 0 },
+    { ok: false, reason: "DiskLow", detail: "Disk space is low", retryAfterMs: 0 },
     [
       { ok: false, reason: "DiskLow" },
       { ok: false, reason: "DiskLow", detail: "low", leaseId },

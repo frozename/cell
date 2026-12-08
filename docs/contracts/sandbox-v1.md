@@ -1,12 +1,12 @@
 # Sandbox contract v1 (`sandbox-contract v1`)
 
-Status: draft v1, pending contract schemas and passing conformance suites.
+Status: draft v1, pending passing conformance suites.
 
 ## 1. Purpose
 
 cell nodes offer short-lived, isolated execution sandboxes ("leases"). llamactl embeds cell and adds fleet admission. penumbra, the first client, runs heavy checks on a node and retains the worktree of record. This contract covers lease control, data-plane execution and the exit and stderr interface of the client CLI that penumbra spawns.
 
-This document and the frozen [exit-table fixture](../../packages/contract/fixtures/sandbox-v1/exit-table.json) specify the draft. The fixture records CLI and interpreter cases with their exit codes, marker lines and penumbra verdicts. [`packages/contract`](../../packages/contract) contains the version and flavour constants and their guards. The wire types, schemas and implementation conformance suite have not landed.
+This document and the frozen [exit-table fixture](../../packages/contract/fixtures/sandbox-v1/exit-table.json) specify the draft. The fixture records CLI and interpreter cases with their exit codes, marker lines and penumbra verdicts. [`@cell/contract`](../../packages/contract) contains the wire types and schemas, along with the version and flavour constants and their guards. The implementation conformance suite has not landed.
 
 ## 2. Versioning rule
 
@@ -645,6 +645,7 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 - Complete the CLI mapping for manifest enumeration, Bun version sources, `exec.env` contents and the acquire → hello → sync-plan → sync-apply → prepare only if a lockfile exists → exec → release sequence.
 - Decide whether pre-exec `unavailable` should try the next node instead of ending as `client_error`.
 - Specify SSH write-half EOF and extra bytes for `exec`, credential clock skew, strict exec-token claim decoding (unknown and duplicate keys), the `git-in` ref and `expire`, `reap` and `oom` event semantics.
+- Decide whether `HelloResponse.verbs` must list `hello` and `version` together and `exec` and `run` together.
 - Set character and length limits for general identifiers, `tag` and refusal `detail` to prevent log injection.
 - Require every sandbox identity to map to a host UID distinct from the node service and data-plane SSH accounts. With rootless Podman, use a nonzero container UID in a subordinate range or `--userns=auto`, never container root mapped to the service user. Require `no-new-privileges`, drop all capabilities and forbid runtime sockets, `/dev/kvm` and extra host mounts. This hardens against container escape beyond invariant 5's key-access restriction.
 - Add `kind` to the `cacheKey` scope. Fill on a miss only with no lease processes alive and lifecycle scripts disabled, and verify integrity hashes against the lockfile before publishing the fill.

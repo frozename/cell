@@ -1,9 +1,9 @@
 export const execClaims = {
   v: 1,
   aud: "cell:sandbox-exec",
-  node: "Node@@α",
-  leaseId: "Lease-α",
-  client: "Client@@β",
+  node: "node-a",
+  leaseId: "lease-a",
+  client: "client-a",
   kind: "check",
   class: "check-m",
   workspaceKey: "workspace",

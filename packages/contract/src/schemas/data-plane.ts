@@ -139,41 +139,72 @@ export const EntryMetadataSchema = z.strictObject({
   mode: permissionMask,
 });
 
-function confinedLink(path: string, link: string): boolean {
-  if (!isPosixText(link)) {
+function stepLink(resolved: string[], component: string): boolean {
+  if (component === "" || !isPosixText(component) || !isSourceComponent(component)) {
     return false;
   }
-  let depth = path.split("/").length - 1;
+  if (component === "..") {
+    return resolved.pop() !== undefined;
+  }
+  if (component !== ".") {
+    resolved.push(component);
+  }
+  return true;
+}
+
+// Limit each target to 40 symlink expansions in total, bounding both cycles and branching chains.
+const maxLinkExpansions = 40;
+
+function followLink(
+  resolved: string[],
+  link: string,
+  symlinks: ReadonlyMap<string, string>,
+  budget: { remaining: number },
+): boolean {
   for (const component of link.split("/")) {
-    if (component === "" || !isSourceComponent(component)) {
+    if (!stepLink(resolved, component)) {
       return false;
     }
-    if (component === "..") {
-      depth -= 1;
-    } else if (component !== ".") {
-      depth += 1;
+    const target = isComponent(component) ? symlinks.get(resolved.join("/")) : undefined;
+    if (target === undefined) {
+      continue;
     }
-    if (depth < 0) {
+    resolved.pop();
+    budget.remaining -= 1;
+    if (budget.remaining < 0 || !followLink(resolved, target, symlinks, budget)) {
       return false;
     }
   }
   return true;
 }
 
-export const ManifestEntrySchema = z
-  .discriminatedUnion("type", [
-    EntryMetadataSchema.extend({ type: z.literal("file"), sha256 }),
-    EntryMetadataSchema.extend({ type: z.literal("directory"), size: z.literal(0) }),
-    EntryMetadataSchema.extend({
-      type: z.literal("symlink"),
-      size: z.literal(0),
-      link: z.string(),
-    }),
-  ])
-  .refine(
-    (entry) => entry.type !== "symlink" || confinedLink(entry.path, entry.link),
-    "Unsafe symlink target",
+const manifestEntry = z.discriminatedUnion("type", [
+  EntryMetadataSchema.extend({ type: z.literal("file"), sha256 }),
+  EntryMetadataSchema.extend({ type: z.literal("directory"), size: z.literal(0) }),
+  EntryMetadataSchema.extend({
+    type: z.literal("symlink"),
+    size: z.literal(0),
+    link: z.string(),
+  }),
+]);
+
+function confinedLink(
+  entry: z.infer<typeof manifestEntry>,
+  symlinks: ReadonlyMap<string, string>,
+): boolean {
+  return (
+    entry.type !== "symlink" ||
+    followLink(entry.path.split("/").slice(0, -1), entry.link, symlinks, {
+      remaining: maxLinkExpansions,
+    })
   );
+}
+
+const noSymlinks: ReadonlyMap<string, string> = new Map();
+export const ManifestEntrySchema = manifestEntry.refine(
+  (entry) => confinedLink(entry, noSymlinks),
+  "Unsafe symlink target",
+);
 
 function validManifest(entries: readonly z.infer<typeof ManifestEntrySchema>[]): boolean {
   const byPath = new Map(entries.map(({ path, type }) => [path, type]));
@@ -186,12 +217,20 @@ function validManifest(entries: readonly z.infer<typeof ManifestEntrySchema>[]):
   );
 }
 
+function confinedManifestLinks(entries: readonly z.infer<typeof manifestEntry>[]): boolean {
+  const symlinks = new Map(
+    entries.flatMap((entry) => (entry.type === "symlink" ? [[entry.path, entry.link]] : [])),
+  );
+  return entries.every((entry) => confinedLink(entry, symlinks));
+}
+
 export const SyncPlanRequestSchema = request(
   z.literal("sync-plan"),
   z.strictObject({
     manifest: z
-      .array(ManifestEntrySchema)
-      .refine(validManifest, "Expected unique source paths with directory parents"),
+      .array(manifestEntry)
+      .refine(validManifest, "Expected unique source paths with directory parents")
+      .refine(confinedManifestLinks, "Unsafe symlink target"),
   }),
 );
 const sourcePaths = z
@@ -313,34 +352,42 @@ const globPattern = z
   .refine(
     (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
     "Double star must occupy an entire glob component",
+  )
+  .refine(
+    (value) => value.split("/").every((part) => /[*?]/.test(part) || !isDeniedPathComponent(part)),
+    "Denied literal glob component",
   );
-const fsReadPath = workspacePath.refine(
-  (path) => !path.split("/").some(isDeniedPathComponent),
-  "Denied path",
-);
+function allowedFsPath(path: string): boolean {
+  return !path.split("/").some(isDeniedPathComponent);
+}
+const fsPath = workspacePath.refine(allowedFsPath, "Denied path");
+const fsDirectory = z.union([z.literal("."), fsPath]);
 const fsPayload = inlineBase64(true);
 export const FsRequestSchema = request(
   z.literal("fs"),
   z.discriminatedUnion("op", [
-    z.strictObject({ op: z.literal("read"), path: fsReadPath }),
-    z.strictObject({ op: z.literal("stat"), path: workspacePath }),
-    z.strictObject({ op: z.literal("list"), path: directoryBase }),
+    z.strictObject({ op: z.literal("read"), path: fsPath }),
+    z.strictObject({ op: z.literal("stat"), path: fsPath }),
+    z.strictObject({ op: z.literal("list"), path: fsDirectory }),
     z.strictObject({
       op: z.literal("write"),
       path: workspacePath.refine(sourcePath, "Managed or denied path"),
       data: fsPayload,
       mode: permissionMask.optional(),
     }),
-    z.strictObject({ op: z.literal("glob"), path: directoryBase, pattern: globPattern }),
+    z.strictObject({ op: z.literal("glob"), path: fsDirectory, pattern: globPattern }),
   ]),
 );
 export const FsResponseSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("read"), data: fsPayload }),
   z.strictObject({ op: z.literal("write"), bytes: NonnegativeInt.max(maxInlineBytes) }),
-  z.strictObject({ op: z.literal("stat"), entry: ManifestEntrySchema }),
+  z.strictObject({
+    op: z.literal("stat"),
+    entry: ManifestEntrySchema.refine(({ path }) => allowedFsPath(path), "Denied path"),
+  }),
   z.strictObject({
     op: z.literal(["list", "glob"]),
-    paths: z.array(workspacePath).refine(sortedPaths, "Expected UTF-8 byte order"),
+    paths: z.array(fsPath).refine(sortedPaths, "Expected UTF-8 byte order"),
   }),
 ]);
 

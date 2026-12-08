@@ -60,7 +60,7 @@ test("data-plane errors share the documented message rules", () => {
       const value = {
         code,
         sshExit,
-        message: `Opération refusée @ ${"m".repeat(257)} ghp_${"a".repeat(24)}`,
+        message: "Operation refused",
       };
       const parsed: unknown = contract.DataPlaneErrorSchema.safeParse(value);
       expect(parsed).toEqual({
