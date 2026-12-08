@@ -231,7 +231,7 @@ test("sync-plan rejects symlinks that traverse denied or managed components", ()
   }
 });
 
-// Kills: validating symlinks only lexically instead of resolving self-links and multi-entry cycles.
+// Kills: drop cycle detection for self-links and multi-entry cycles.
 test.each([
   ["a self-link", [{ ...link, link: "../src/link" }]],
   [
@@ -274,8 +274,8 @@ test("sync-plan accepts a confined multi-hop target", () => {
   );
 });
 
-// Kills: removing the traversal budget for long, acyclic symlink chains.
-test("sync-plan bounds resolution even when a symlink chain has no cycle", () => {
+// Kills: reintroduce a hop cap for confined, acyclic symlink chains.
+test("sync-plan accepts a confined 42-hop symlink chain", () => {
   const chain = Array.from({ length: 42 }, (_, i) => ({
     ...link,
     path: `src/hop-${String(i)}`,
@@ -283,7 +283,21 @@ test("sync-plan bounds resolution even when a symlink chain has no cycle", () =>
   }));
   const manifest = [dir, file, ...chain];
   expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
-    false,
+    true,
+  );
+});
+
+// Kills: treating a link revisited after its target resolves as a cycle.
+test("sync-plan accepts revisiting a resolved symlink within a target", () => {
+  const manifest = [
+    dir,
+    { ...dir, path: "src/deep" },
+    { ...file, path: "src/deep/main.ts" },
+    { ...link, link: "a/../a/main.ts" },
+    { ...link, path: "src/a", link: "deep" },
+  ];
+  expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
+    true,
   );
 });
 

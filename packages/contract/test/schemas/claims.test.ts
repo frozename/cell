@@ -83,6 +83,16 @@ test("exec claims bind v1 data-plane grants to a single opaque lease ID", () => 
   }
 });
 
+// Kills: loosening any of these exec claim identifiers to z.string().
+test.each(["node", "client", "class", "workspaceKey"])(
+  "exec claims reject an empty %s",
+  (field) => {
+    expect(contract.SandboxExecClaimsV1Schema.safeParse({ ...exec, [field]: "" }).success).toBe(
+      false,
+    );
+  },
+);
+
 // Kills: normalizing lease ID case or accepting the empty string.
 test("lease IDs preserve their nonempty opaque string values", () => {
   for (const value of ["Lease-A", "lease-a"]) {

@@ -152,28 +152,67 @@ function stepLink(resolved: string[], component: string): boolean {
   return true;
 }
 
-// Limit each target to 40 symlink expansions in total, bounding both cycles and branching chains.
-const maxLinkExpansions = 40;
-
-function followLink(
+function nextLink(
+  components: ArrayIterator<string>,
   resolved: string[],
-  link: string,
   symlinks: ReadonlyMap<string, string>,
-  budget: { remaining: number },
-): boolean {
-  for (const component of link.split("/")) {
+): { path: string; target: string } | false | undefined {
+  for (const component of components) {
     if (!stepLink(resolved, component)) {
       return false;
     }
-    const target = isComponent(component) ? symlinks.get(resolved.join("/")) : undefined;
-    if (target === undefined) {
+    if (!isComponent(component)) {
+      continue;
+    }
+    const path = resolved.join("/");
+    const target = symlinks.get(path);
+    if (target !== undefined) {
+      return { path, target };
+    }
+  }
+  return undefined;
+}
+
+function linkFrame(
+  path: string,
+  target: string,
+): { path: string; components: ArrayIterator<string> } {
+  return { path, components: target.split("/").values() };
+}
+
+function followLink(
+  path: string,
+  target: string,
+  symlinks: ReadonlyMap<string, string>,
+  completed: Map<string, readonly string[]>,
+): boolean {
+  // Use an explicit stack so a valid chain is not limited by the JavaScript call stack.
+  const active = new Set([path]);
+  const stack = [linkFrame(path, target)];
+  let resolved = path.split("/").slice(0, -1);
+  for (let frame = stack.at(-1); frame !== undefined; frame = stack.at(-1)) {
+    const next = nextLink(frame.components, resolved, symlinks);
+    if (next === false) {
+      return false;
+    }
+    if (next === undefined) {
+      completed.set(frame.path, resolved);
+      resolved = [...resolved];
+      active.delete(frame.path);
+      stack.pop();
+      continue;
+    }
+    if (active.has(next.path)) {
+      return false;
+    }
+    const cached = completed.get(next.path);
+    if (cached !== undefined) {
+      resolved = [...cached];
       continue;
     }
     resolved.pop();
-    budget.remaining -= 1;
-    if (budget.remaining < 0 || !followLink(resolved, target, symlinks, budget)) {
-      return false;
-    }
+    active.add(next.path);
+    stack.push(linkFrame(next.path, next.target));
   }
   return true;
 }
@@ -188,21 +227,9 @@ const manifestEntry = z.discriminatedUnion("type", [
   }),
 ]);
 
-function confinedLink(
-  entry: z.infer<typeof manifestEntry>,
-  symlinks: ReadonlyMap<string, string>,
-): boolean {
-  return (
-    entry.type !== "symlink" ||
-    followLink(entry.path.split("/").slice(0, -1), entry.link, symlinks, {
-      remaining: maxLinkExpansions,
-    })
-  );
-}
-
 const noSymlinks: ReadonlyMap<string, string> = new Map();
 export const ManifestEntrySchema = manifestEntry.refine(
-  (entry) => confinedLink(entry, noSymlinks),
+  (entry) => entry.type !== "symlink" || followLink(entry.path, entry.link, noSymlinks, new Map()),
   "Unsafe symlink target",
 );
 
@@ -221,7 +248,13 @@ function confinedManifestLinks(entries: readonly z.infer<typeof manifestEntry>[]
   const symlinks = new Map(
     entries.flatMap((entry) => (entry.type === "symlink" ? [[entry.path, entry.link]] : [])),
   );
-  return entries.every((entry) => confinedLink(entry, symlinks));
+  const completed = new Map<string, readonly string[]>();
+  for (const [path, target] of symlinks) {
+    if (!completed.has(path) && !followLink(path, target, symlinks, completed)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export const SyncPlanRequestSchema = request(
