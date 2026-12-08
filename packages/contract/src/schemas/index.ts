@@ -5,7 +5,6 @@ export * from "./errors.js";
 export {
   type EpochS,
   EpochSSchema,
-  ExecTokenSchema,
   FlavourSchema,
   LeaseIdSchema,
   type NetworkPolicy,
@@ -19,3 +18,4 @@ export {
   type Toolchains,
   ToolchainsSchema,
 } from "./kinds-and-classes.js";
+export * from "./verbs.js";

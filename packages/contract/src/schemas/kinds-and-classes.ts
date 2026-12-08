@@ -21,39 +21,8 @@ export const EpochSSchema = z.int();
 export const NonnegativeInt = z.int().nonnegative();
 export const PositiveInt = z.int().positive();
 
-const credentialShape =
-  /(?:^|[^A-Za-z0-9_-])(?:(?:ll_agt_|gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})/;
-const privateKeyHeader = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
-
-export function hasNoCredentialShape(value: string): boolean {
-  return !credentialShape.test(value) && !privateKeyHeader.test(value);
-}
-
-export function printableText(max: number): z.ZodString {
-  return z
-    .string()
-    .max(max)
-    .refine(
-      (value) => !/[^ -~]/.test(value) && !value.includes("@@"),
-      "Expected printable ASCII without marker delimiters",
-    );
-}
-
-export const Identifier = printableText(128).min(1);
-export const Tag = printableText(128).refine(hasNoCredentialShape, "Credential-shaped value");
-export const LeaseIdSchema = z.string().regex(/^[0-9a-f]{32}$/);
-const base64url = z.base64url();
-export const ExecTokenSchema = z.string().refine((value) => {
-  const [payload, mac, ...extra] = value.split(".");
-  return (
-    payload !== undefined &&
-    payload.length >= 2 &&
-    base64url.safeParse(payload).success &&
-    mac !== undefined &&
-    /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(mac) &&
-    extra.length === 0
-  );
-}, "Expected an unpadded base64url payload and a 32-byte MAC");
+export const Identifier = z.string().min(1);
+export const LeaseIdSchema = Identifier;
 
 const semverPart = /^[0-9A-Za-z-]+$/;
 const semverNumber = /^(?:0|[1-9][0-9]*)$/;

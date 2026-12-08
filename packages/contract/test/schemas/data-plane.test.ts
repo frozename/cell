@@ -1,7 +1,8 @@
 import * as contract from "@cell/contract";
 import { expect, test } from "bun:test";
 
-const execToken = "e30." + "A".repeat(43);
+import { execToken } from "./exec-token-fixture.js";
+
 const digest = "a".repeat(64);
 const oid = "b".repeat(40);
 const execArgs = {
@@ -71,16 +72,14 @@ const requests = [
       { ...execArgs, stdin: "", tty: false },
       { ...execArgs, stdin: "a-b_" },
       { ...execArgs, stdin: inline.slice(0, -4) + "AAA=" },
-      { ...execArgs, stdin: btoa("ghp_" + "a".repeat(24)) },
       { ...execArgs, stdin: null, argv: ["", "x"] },
       { ...execArgs, stdin: null, argv: ["x\0"] },
-      { ...execArgs, stdin: null, env: { BAD: "\0" } },
       { ...execArgs, stdin: null, env: { "A-B": "x" } },
-      { ...execArgs, stdin: null, env: { BAD: "ghs_" + "a".repeat(24) } },
       { ...execArgs, stdin: null, cwd: "../else" },
       { ...execArgs, stdin: null, cwd: "/root" },
       { ...execArgs, stdin: null, cwd: "other/" },
       { ...execArgs, stdin: null, execId: "bad.id" },
+      { ...execArgs, stdin: null, execId: "valid\n" },
       { ...execArgs, stdin: null, timeoutS: 0 },
       { ...execArgs, stdin: null, outputMaxBytes: 0 },
     ],
@@ -146,7 +145,8 @@ const requests = [
     [
       { op: "glob", path: "." },
       { op: "glob", path: ".", pattern: "ab**/c" },
-      { op: "glob", path: ".", pattern: "../*" },
+      { op: "glob", path: "../outside", pattern: "**" },
+      { op: "glob", path: ".", pattern: "***" },
     ],
   ],
   ["GcRequestSchema", "gc", {}, [{ path: "." }, { age: 0 }]],
@@ -156,10 +156,10 @@ const requests = [
 test.each(requests)("%s validates the %s envelope and arguments", (name, verb, args, invalid) => {
   const schema = contract[name];
   const header = request(verb, args);
-  const parsed: unknown = schema.parse(header);
-  expect(parsed).toEqual(header);
-  const parsedAnyVerb: unknown = contract.DataPlaneRequestSchema.parse(header);
-  expect(parsedAnyVerb).toEqual(header);
+  const parsed: unknown = schema.safeParse(header);
+  const parsedAnyVerb: unknown = contract.DataPlaneRequestSchema.safeParse(header);
+  expect(parsed).toEqual({ success: true, data: header });
+  expect(parsedAnyVerb).toEqual({ success: true, data: header });
   for (const value of [
     { ...header, args: undefined },
     { ...header, extra: true },
@@ -175,13 +175,36 @@ test.each(requests)("%s validates the %s envelope and arguments", (name, verb, a
   }
 });
 
+// Kills: imposing secret heuristics, a NUL ban on env values, or a length cap on a valid exec ID.
+test("command wire fields enforce their documented grammar and encoding", () => {
+  const value = request("exec", {
+    ...execArgs,
+    execId: "R_1-".repeat(40),
+    argv: ["bun", "github_pat_" + "a".repeat(24)],
+    cwd: "ghp_" + "b".repeat(24),
+    env: { VALUE: "ghs_" + "c".repeat(24), BINARY: "a\0b" },
+    stdin: btoa("ghp_" + "d".repeat(24)),
+  });
+  const parsed: unknown = contract.ExecRequestSchema.safeParse(value);
+  expect(parsed).toEqual({ success: true, data: value });
+});
+
+// Kills: treating a glob pattern as a workspace path, or rejecting literal non-metacharacters.
+test("glob patterns are matched relative to the separately validated directory base", () => {
+  for (const pattern of ["./**/[ab]?.ts", "../*", "dir\\name/**"]) {
+    const value = request("fs", { op: "glob", path: ".", pattern });
+    const parsed: unknown = contract.FsRequestSchema.safeParse(value);
+    expect(parsed).toEqual({ success: true, data: value });
+  }
+});
+
 const stream = { rc: 124, secs: 0.5, cpuS: 1.025, peakRssKiB: 64, timedOut: false };
 const hello = {
   protocol: 3,
   contract: "v1",
   flavour: "linux-container",
   toolchains: { bun: ["1.4.3"] },
-  root: "/workspace",
+  root: "/workspace//./",
   verbs: ["hello", "version"],
 };
 const responses = [
@@ -210,8 +233,13 @@ const responses = [
   ],
   [
     "EntryMetadataSchema",
-    metadata,
-    [{ ...metadata, size: -1 }, { ...metadata, mtime: -1 }, { ...metadata, mode: undefined }, file],
+    { ...metadata, mtime: -1 },
+    [
+      { ...metadata, size: -1 },
+      { ...metadata, mtime: 0.5 },
+      { ...metadata, mode: undefined },
+      file,
+    ],
   ],
   [
     "ManifestEntrySchema",
@@ -260,7 +288,6 @@ const responses = [
       { ...execArgs, execId: undefined },
       { ...execArgs, stdin: null },
       { ...execArgs, argv: [] },
-      { ...execArgs, argv: ["bun", "github_pat_" + "a".repeat(24)] },
     ],
   ],
   [
@@ -283,7 +310,7 @@ const responses = [
   ["GitInResponseSchema", { head: oid }, [{}, { head: oid, bytes }, { head: "zz" }]],
   [
     "WriteBackRefusalSchema",
-    { reason: "secret-content" },
+    { reason: "secret-content", path: "ghp_" + "a".repeat(24) },
     [{ path: "src" }, { reason: "reject" }, { reason: "unsafe-entry", extra: true }],
   ],
   [
@@ -352,10 +379,39 @@ const responses = [
 // Kills: widening response discriminants or weakening required keys, canonical encodings, or numeric payload bounds.
 test.each(responses)("%s validates its response or nested wire shape", (name, valid, invalid) => {
   const schema = contract[name];
-  const parsed: unknown = schema.parse(valid);
-  expect(parsed).toEqual(valid);
+  const parsed: unknown = schema.safeParse(valid);
+  expect(parsed).toEqual({ success: true, data: valid });
   for (const value of invalid) {
     expect(schema.safeParse(value).success).toBe(false);
+  }
+});
+
+// Kills: dropping any allowed verb, signal or write-back refusal reason.
+test("data-plane enums accept every documented value", () => {
+  for (const verb of [
+    "hello",
+    "version",
+    "probe",
+    "sync-plan",
+    "sync-apply",
+    "prepare",
+    "exec",
+    "run",
+    "signal",
+    "git-in",
+    "sync-out",
+    "fs",
+    "attach",
+    "gc",
+  ]) {
+    expect(contract.DataPlaneVerbSchema.safeParse(verb).success).toBe(true);
+  }
+  for (const sig of ["SIGINT", "SIGTERM", "SIGKILL"]) {
+    const value = request("signal", { execId: "run_1", sig });
+    expect(contract.SignalRequestSchema.safeParse(value).success).toBe(true);
+  }
+  for (const reason of ["denied-path", "unsafe-entry", "secret-content"]) {
+    expect(contract.WriteBackRefusalSchema.safeParse({ reason }).success).toBe(true);
   }
 });
 

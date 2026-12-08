@@ -1,27 +1,24 @@
 import { z } from "zod";
 
-import { DataPlaneVerbSchema } from "./data-plane.js";
+import { ExecTokenSchema } from "./claims.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
   BunVersion,
   EpochSSchema,
-  ExecTokenSchema,
   FlavourSchema,
-  hasNoCredentialShape,
   Identifier,
   isOfferedKind,
   LeaseIdSchema,
   NonnegativeInt,
   OsSchema,
   PositiveInt,
-  printableText,
   ResourcesSchema,
   SandboxClassSchema,
   SandboxKindSchema,
-  Tag,
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
+import { DataPlaneVerbSchema } from "./verbs.js";
 
 const nonnegative = z.number().nonnegative();
 const percent = nonnegative.max(100);
@@ -81,14 +78,14 @@ export const AcquireRequestSchema = z.strictObject({
   kind: SandboxKindSchema,
   class: Identifier,
   flavour: FlavourSchema.optional(),
-  tag: Tag,
+  tag: Identifier,
   ttlS: PositiveInt,
   priority: z.literal([0, 1, 2, 3]),
   preemptible: z.boolean(),
   requirements: z.strictObject({
     os: OsSchema.optional(),
     bun: BunVersion.optional(),
-    repoKey: Identifier.refine(hasNoCredentialShape, "Credential-shaped repository key").optional(),
+    repoKey: Identifier.optional(),
   }),
   waitMs: NonnegativeInt.max(30000),
 });
@@ -114,7 +111,7 @@ export const AcquireResponseSchema = z.discriminatedUnion("ok", [
   z.strictObject({
     ok: z.literal(false),
     reason: NodeSandboxRefusalSchema,
-    detail: printableText(256).refine(hasNoCredentialShape, "Credential-shaped refusal detail"),
+    detail: z.string(),
     retryAfterMs: NonnegativeInt.optional(),
   }),
 ]);
@@ -127,7 +124,7 @@ export const LeaseOutcomeSchema = z.strictObject({
 export const LeaseSchema = z.strictObject({
   ...leaseGrant,
   client: Identifier,
-  tag: Tag,
+  tag: Identifier,
   createdAt: EpochSSchema,
   preemptible: z.boolean(),
   state: z.enum(["active", "released", "expired", "preempted"]),

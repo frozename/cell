@@ -99,3 +99,29 @@ test.each(cases)("%s accepts only the documented shape", (name, valid, invalid) 
     expect(schema.safeParse(value).success).toBe(false);
   }
 });
+
+const enumCases = [
+  [
+    "SandboxKindSchema",
+    ["check", "build", "terminal", "agent", "eval", "service", "scratch", "macos-ui"],
+  ],
+  ["FlavourSchema", ["linux-container", "darwin-native", "linux-guest", "darwin-vm"]],
+] as const;
+
+// Kills: dropping any sandbox kind or flavour, including kinds reserved from v1 offers.
+test.each(enumCases)("%s accepts every documented enum value", (name, values) => {
+  for (const value of values) {
+    expect(contract[name].safeParse(value)).toEqual({ success: true, data: value });
+  }
+});
+
+// Kills: dropping any runtime or preparation network enum value.
+test("network policy enums accept every documented value", () => {
+  for (const runtime of ["none", "brokered", "lease-private", "open"]) {
+    for (const prepare of ["none", "registry"]) {
+      const value = { runtime, prepare };
+      const parsed: unknown = contract.NetworkPolicySchema.safeParse(value);
+      expect(parsed).toEqual({ success: true, data: value });
+    }
+  }
+});

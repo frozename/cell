@@ -1,9 +1,10 @@
 import * as contract from "@cell/contract";
 import { expect, test } from "bun:test";
 
+import { execClaims, execToken } from "./exec-token-fixture.js";
+
 const limits = { memGiB: 1, cpuPct: 200, pids: 16, timeoutS: 60, outputMaxBytes: 256 };
-const leaseId = "af301bd423ae55f58adac1475819832f";
-const execToken = "e30." + "A".repeat(43);
+const { leaseId, node, client } = execClaims;
 const ssh = {
   host: "example.invalid",
   port: 22,
@@ -13,7 +14,7 @@ const ssh = {
 const grant = {
   ok: true,
   leaseId,
-  node: "node",
+  node,
   expiresAt: 1000,
   execToken,
   kind: "check",
@@ -25,8 +26,8 @@ const grant = {
 };
 const lease = {
   leaseId,
-  node: "node",
-  client: "client",
+  node,
+  client,
   kind: "check",
   class: "check-m",
   flavour: "linux-container",
@@ -39,14 +40,14 @@ const lease = {
   state: "active",
 };
 const acquire = {
-  client: "client",
+  client,
   kind: "check",
   class: "check-m",
-  tag: "project check",
+  tag: "Étiquette@@\n" + "x".repeat(129),
   ttlS: 900,
   priority: 3,
   preemptible: true,
-  requirements: { os: "linux", bun: "1.4.3", repoKey: "project" },
+  requirements: { os: "linux", bun: "1.4.3", repoKey: "ghp_" + "a".repeat(24) },
   waitMs: 30000,
 };
 const commonEvent = { id: "event-a", at: 100, node: "node", client: "client" };
@@ -116,11 +117,11 @@ const cases = [
       { ...acquire, waitMs: 30001 },
       { ...acquire, waitMs: -1 },
       { ...acquire, ttlS: 0 },
-      { ...acquire, tag: "x".repeat(129) },
-      { ...acquire, tag: "bad\nlabel" },
+      { ...acquire, tag: "" },
+      { ...acquire, tag: 1 },
       { ...acquire, requirements: { os: "linux", extra: true } },
       { ...acquire, requirements: { bun: "^1.4.3" } },
-      { ...acquire, requirements: { repoKey: "ghp_" + "a".repeat(24) } },
+      { ...acquire, requirements: { repoKey: "" } },
     ],
   ],
   ["AcquireRequestSchema", { ...acquire, kind: "agent", waitMs: 0, requirements: {} }, []],
@@ -132,7 +133,7 @@ const cases = [
       { ...grant, reason: "DiskLow" },
       { ...grant, ok: 1 },
       { ...grant, flavour: "linux" },
-      { ...grant, leaseId: "a".repeat(31) },
+      { ...grant, leaseId: "" },
       { ...grant, execToken: execToken.slice(0, -1) },
       { ...grant, execToken: execToken + "=" },
       { ...grant, ssh: { ...ssh, hostKeyFingerprint: ssh.hostKeyFingerprint + "=" } },
@@ -142,13 +143,13 @@ const cases = [
   ],
   [
     "AcquireResponseSchema",
-    { ok: false, reason: "DiskLow", detail: "Low disk", retryAfterMs: 0 },
+    { ok: false, reason: "DiskLow", detail: "Disque bas @@ " + "d".repeat(257), retryAfterMs: 0 },
     [
       { ok: false, reason: "DiskLow" },
       { ok: false, reason: "DiskLow", detail: "low", leaseId },
       { ok: false, reason: "ContractMismatch", detail: "mismatch" },
       { ok: false, reason: "DiskLow", detail: "low", retryAfterMs: -1 },
-      { ok: false, reason: "DiskLow", detail: "@@message" },
+      { ok: false, reason: "DiskLow", detail: 1 },
     ],
   ],
   [
@@ -247,6 +248,34 @@ test.each(cases)("%s accepts only its documented control-plane shape", (name, va
   expect(parsed).toEqual({ success: true, data: valid });
   for (const value of invalid) {
     expect(schema.safeParse(value).success).toBe(false);
+  }
+});
+
+// Kills: dropping any allowed nested enum value from the control plane.
+test("control-plane enums accept every documented value", () => {
+  for (const os of ["linux", "darwin"]) {
+    expect(contract.SandboxOfferSchema.safeParse({ ...offer, os }).success).toBe(true);
+  }
+  for (const swapTrend of ["falling", "steady", "rising"]) {
+    const value = { ...offer, host: { ...offer.host, swapTrend } };
+    expect(contract.SandboxOfferSchema.safeParse(value).success).toBe(true);
+  }
+  for (const thermal of ["nominal", "fair", "serious", "critical"]) {
+    const value = { ...offer, host: { ...offer.host, thermal } };
+    expect(contract.SandboxOfferSchema.safeParse(value).success).toBe(true);
+  }
+  for (const state of ["open", "throttled", "closed"]) {
+    const value = { ...offer, guard: { ...offer.guard, state } };
+    expect(contract.SandboxOfferSchema.safeParse(value).success).toBe(true);
+  }
+  for (const state of ["active", "released", "expired", "preempted"]) {
+    expect(contract.LeaseSchema.safeParse({ ...lease, state }).success).toBe(true);
+  }
+  for (const priority of [0, 1, 2, 3]) {
+    expect(contract.AcquireRequestSchema.safeParse({ ...acquire, priority }).success).toBe(true);
+  }
+  for (const reason of ["Expired", "Unknown"]) {
+    expect(contract.RenewResponseSchema.safeParse({ ok: false, reason }).success).toBe(true);
   }
 });
 

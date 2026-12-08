@@ -1,6 +1,5 @@
 import { z } from "zod";
 
-import { DataPlaneVerbSchema } from "./data-plane.js";
 import {
   EpochSSchema,
   Identifier,
@@ -8,6 +7,7 @@ import {
   SandboxKindSchema,
   unique,
 } from "./kinds-and-classes.js";
+import { DataPlaneVerbSchema } from "./verbs.js";
 
 export const SandboxClientProcedureSchema = z.enum([
   "sandbox.offer",
@@ -37,7 +37,7 @@ export const SandboxClientClaimsV1Schema = z
   );
 
 export const SandboxExecClaimsV1Schema = z
-  .strictObject({
+  .object({
     v: z.literal(1),
     aud: z.literal("cell:sandbox-exec"),
     node: Identifier,
@@ -57,6 +57,35 @@ export const SandboxExecClaimsV1Schema = z
       grants.has("hello") === grants.has("version") && grants.has("exec") === grants.has("run")
     );
   }, "Grant both names of an aliased verb");
+
+const base64url = z.base64url();
+const macSegment = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
+
+function hasExecClaims(payload: string): boolean {
+  if (!base64url.safeParse(payload).success) {
+    return false;
+  }
+  try {
+    const binary = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const claims: unknown = JSON.parse(utf8.decode(bytes));
+    return SandboxExecClaimsV1Schema.safeParse(claims).success;
+  } catch {
+    return false;
+  }
+}
+
+export const ExecTokenSchema = z.string().refine((value) => {
+  const [payload, mac, ...extra] = value.split(".");
+  return (
+    extra.length === 0 &&
+    mac !== undefined &&
+    macSegment.test(mac) &&
+    payload !== undefined &&
+    hasExecClaims(payload)
+  );
+}, "Expected unpadded base64url v1 exec claims and a 32-byte MAC");
 
 export type SandboxClientProcedure = z.infer<typeof SandboxClientProcedureSchema>;
 export type SandboxClientClaimsV1 = z.infer<typeof SandboxClientClaimsV1Schema>;

@@ -1,34 +1,16 @@
 import { z } from "zod";
 
+import { ExecTokenSchema } from "./claims.js";
 import {
   BunVersion,
-  ExecTokenSchema,
   FlavourSchema,
-  hasNoCredentialShape,
   Identifier,
   NonnegativeInt,
   PositiveInt,
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
-
-export const DataPlaneVerbSchema = z.enum([
-  "hello",
-  "version",
-  "probe",
-  "sync-plan",
-  "sync-apply",
-  "prepare",
-  "exec",
-  "run",
-  "signal",
-  "git-in",
-  "sync-out",
-  "fs",
-  "attach",
-  "gc",
-]);
-export type DataPlaneVerb = z.infer<typeof DataPlaneVerbSchema>;
+import { type DataPlaneVerb, DataPlaneVerbSchema } from "./verbs.js";
 
 export const RequestHeaderSchema = z.strictObject({
   verb: DataPlaneVerbSchema,
@@ -119,14 +101,7 @@ export const HelloResponseSchema = z.strictObject({
   contract: z.literal("v1"),
   flavour: FlavourSchema,
   toolchains: ToolchainsSchema,
-  root: z
-    .string()
-    .refine(
-      (value) =>
-        isPosixText(value) &&
-        (value === "/" || (value.startsWith("/") && value.slice(1).split("/").every(isComponent))),
-      "Expected an absolute sandbox path",
-    ),
+  root: z.string().refine((value) => value.startsWith("/"), "Expected an absolute sandbox path"),
   verbs: z.array(DataPlaneVerbSchema).refine(unique, "Duplicate advertised verb"),
 });
 
@@ -142,7 +117,7 @@ export const ProbeResponseSchema = z.strictObject({
 export const EntryMetadataSchema = z.strictObject({
   path: workspacePath,
   size: NonnegativeInt,
-  mtime: NonnegativeInt,
+  mtime: z.int(),
   mode: permissionMask,
 });
 
@@ -236,18 +211,13 @@ export const PrepareResponseSchema = z.strictObject({
   secs: nonnegative,
 });
 
-const execId = Identifier.regex(/^[A-Za-z0-9_-]+$/);
-const childText = z
-  .string()
-  .refine(
-    (value) => !value.includes("\0") && hasNoCredentialShape(value),
-    "Unexpected NUL or credential-shaped command data",
-  );
+const execId = z.string().regex(/^[A-Za-z0-9_-]+$/);
+const childArgument = z.string().refine((value) => !value.includes("\0"), "Unexpected NUL in argv");
 export const ExecArgsSchema = z.strictObject({
   execId,
-  argv: z.tuple([childText.min(1)], childText),
-  cwd: directoryBase.refine(hasNoCredentialShape, "Credential-shaped cwd"),
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), childText),
+  argv: z.tuple([childArgument.min(1)], childArgument),
+  cwd: directoryBase,
+  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()),
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
 });
@@ -255,11 +225,7 @@ export const ExecArgsSchema = z.strictObject({
 export const ExecRequestSchema = request(
   z.literal(["exec", "run"]),
   ExecArgsSchema.extend({
-    stdin: inlineBase64
-      .pipe(
-        z.string().refine((value) => hasNoCredentialShape(atob(value)), "Credential-shaped input"),
-      )
-      .nullable(),
+    stdin: inlineBase64.nullable(),
   }),
 );
 export const AttachRequestSchema = request(
@@ -303,7 +269,7 @@ export const SyncOutRequestSchema = request(
   z.strictObject({ since: GitOidSchema }),
 );
 export const WriteBackRefusalSchema = z.strictObject({
-  path: workspacePath.refine(hasNoCredentialShape, "Credential-shaped path").optional(),
+  path: workspacePath.optional(),
   reason: z.enum(["denied-path", "unsafe-entry", "secret-content"]),
 });
 const base = GitOidSchema;
@@ -324,10 +290,12 @@ export const SyncOutResponseSchema = z.discriminatedUnion("format", [
   }),
 ]);
 
-const globPattern = workspacePath.refine(
-  (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
-  "Double star must occupy an entire glob component",
-);
+const globPattern = z
+  .string()
+  .refine(
+    (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
+    "Double star must occupy an entire glob component",
+  );
 export const FsRequestSchema = request(
   z.literal("fs"),
   z.discriminatedUnion("op", [

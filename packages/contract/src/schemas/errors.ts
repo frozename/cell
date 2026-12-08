@@ -1,7 +1,5 @@
 import { z } from "zod";
 
-import { hasNoCredentialShape, printableText } from "./kinds-and-classes.js";
-
 const nodeRefusals = [
   "SandboxDisabled",
   "KindNotOffered",
@@ -39,14 +37,15 @@ const exit65 = ["reject", "lease_invalid", "quota"] as const;
 const exit69 = ["unavailable", "tool_missing", "preempted"] as const;
 export const DataPlaneErrorCodeSchema = z.enum([...exit65, ...exit69]);
 
-const message = printableText(256).min(1).refine(hasNoCredentialShape, "Credential-shaped message");
+const message = z
+  .string()
+  .min(1)
+  .refine(
+    (value) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value) && !value.includes("@@"),
+    "Expected one line without control characters or marker delimiters",
+  );
 export const DataPlaneErrorSchema = z.discriminatedUnion("code", [
-  z.strictObject({ code: z.literal(["reject", "quota"]), sshExit: z.literal(65), message }),
-  z.strictObject({
-    code: z.literal("lease_invalid"),
-    sshExit: z.literal(65),
-    message: z.literal("Invalid lease"),
-  }),
+  z.strictObject({ code: z.literal(exit65), sshExit: z.literal(65), message }),
   z.strictObject({ code: z.literal(exit69), sshExit: z.literal(69), message }),
 ]);
 
