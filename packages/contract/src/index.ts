@@ -15,4 +15,6 @@ export function isContractVersion(value: string): value is ContractVersion {
 export function isFlavour(value: string): value is Flavour {
   return FLAVOURS.some((flavour) => flavour === value);
 }
+
+export * from "./markers.js";
 export * from "./schemas/index.js";
