@@ -7,7 +7,16 @@ import { join } from "node:path";
 
 import { isRecord, repoFiles, ROOT } from "./repo.js";
 
-const eslint = new ESLint({ cwd: ROOT });
+// typescript-eslint infers a "single run" when CI=true and then parses each file
+// from the TypeScript program it builds off disk, not from the text handed to
+// lintText. Every fixture lints a real path, so under CI the rules would see the
+// committed file instead of the snippet. Keep the inference off for this harness.
+const eslint = new ESLint({
+  cwd: ROOT,
+  overrideConfig: {
+    languageOptions: { parserOptions: { disallowAutomaticSingleRunInference: true } },
+  },
+});
 
 async function flagged(path: string, code: string, rule: string): Promise<boolean> {
   const [result] = await eslint.lintText(code, { filePath: join(ROOT, path) });
