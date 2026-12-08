@@ -175,18 +175,147 @@ test.each(requests)("%s validates the %s envelope and arguments", (name, verb, a
   }
 });
 
-// Kills: imposing secret heuristics, a NUL ban on env values, or a length cap on a valid exec ID.
-test("command wire fields enforce their documented grammar and encoding", () => {
+// Kills: imposing a length cap on a valid exec ID.
+test("command wire fields accept long exec IDs", () => {
   const value = request("exec", {
     ...execArgs,
     execId: "R_1-".repeat(40),
-    argv: ["bun", "github_pat_" + "a".repeat(24)],
-    cwd: "ghp_" + "b".repeat(24),
-    env: { VALUE: "ghs_" + "c".repeat(24), BINARY: "a\0b" },
-    stdin: btoa("ghp_" + "d".repeat(24)),
+    stdin: btoa("input"),
   });
   const parsed: unknown = contract.ExecRequestSchema.safeParse(value);
   expect(parsed).toEqual({ success: true, data: value });
+});
+
+const deniedComponents = [
+  ".EnV",
+  ".eNv.test",
+  ".PEM",
+  "key.PeM",
+  "ID_",
+  "iD_test",
+  ".NPMRC",
+  "CREDENTIALS",
+  "Credentials-cache",
+  ".NeTrC",
+];
+
+// Kills: dropping a deny-list pattern, requiring case-sensitive matching, or checking only the final component of sync paths.
+test.each(deniedComponents)("sync-plan rejects the denied path component %s", (component) => {
+  const deniedDir = { ...dir, path: component };
+  const deniedFile = { ...file, path: `${component}/main.ts` };
+  for (const manifest of [
+    [deniedDir],
+    [deniedDir, deniedFile],
+    [dir, { ...file, path: `src/${component}` }],
+  ]) {
+    expect(
+      contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success,
+    ).toBe(false);
+  }
+  for (const path of [`${component}/main.ts`, `src/${component}`]) {
+    const plan = { planId: "p", need: [], remove: [] };
+    expect(contract.SyncPlanResponseSchema.safeParse({ ...plan, need: [path] }).success).toBe(
+      false,
+    );
+    expect(contract.SyncPlanResponseSchema.safeParse({ ...plan, remove: [path] }).success).toBe(
+      false,
+    );
+  }
+});
+
+// Kills: checking only the normalized symlink destination or overlooking denied target components.
+test("sync-plan rejects symlinks that traverse denied components", () => {
+  for (const target of ["../private/cert.PEM", "../.EnV/../safe.txt"]) {
+    const header = request("sync-plan", { manifest: [dir, { ...link, link: target }] });
+    expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(false);
+  }
+});
+
+// Kills: bypassing deny-list checks at either fs read or fs write.
+test("fs reads and writes reject denied components anywhere in the path", () => {
+  for (const path of ["dir/.NetRC", "dir/ID_demo/safe.txt"]) {
+    expect(contract.FsRequestSchema.safeParse(request("fs", { op: "read", path })).success).toBe(
+      false,
+    );
+    expect(
+      contract.FsRequestSchema.safeParse(request("fs", { op: "write", path, data: "" })).success,
+    ).toBe(false);
+  }
+});
+
+// Kills: widening exact-name or anchored wildcard matches, or using Unicode instead of ASCII case folding.
+test("the path deny-list accepts names that only resemble its patterns", () => {
+  for (const component of [
+    "a.env",
+    "key.pem.txt",
+    "key_id_",
+    ".npmrc-backup",
+    "mycredentials",
+    ".netrc.txt",
+    "credentialſ",
+  ]) {
+    const path = `src/${component}`;
+    const header = request("sync-plan", { manifest: [dir, { ...file, path }] });
+    expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(true);
+    expect(contract.FsRequestSchema.safeParse(request("fs", { op: "read", path })).success).toBe(
+      true,
+    );
+  }
+});
+
+const credentialPrefixes = ["ll_agt_", "ghp_", "gho_", "sk-"];
+
+// Kills: omitting a documented credential prefix, scanning encoded text instead of raw bytes, or skipping either fs payload.
+test.each(credentialPrefixes)(
+  "fs read and write scan decoded binary content for %s credentials",
+  (prefix) => {
+    const body = prefix === "sk-" ? "a_0-".repeat(5) : "a_0Z".repeat(5);
+    const value = prefix + body;
+    for (const content of [value, `\xFF${value}\0`, `=${value}x`]) {
+      const data = btoa(content);
+      const header = request("fs", { op: "write", path: "note.txt", data });
+      expect(contract.FsRequestSchema.safeParse(header).success).toBe(false);
+      expect(contract.FsResponseSchema.safeParse({ op: "read", data }).success).toBe(false);
+    }
+  },
+);
+
+// Kills: removing part of the ASCII left boundary, ignoring case, lowering the body minimum, or allowing hyphens in the underscore-prefixed bodies.
+test.each(credentialPrefixes)(
+  "fs scanning preserves the exact case, boundary and minimum for %s",
+  (prefix) => {
+    const body = "a".repeat(20);
+    const value = prefix + body;
+    const safe = [
+      ...["x", "1", "_", "-"].map((left) => left + value),
+      prefix.toUpperCase() + body,
+      prefix + body.slice(1),
+      ...(prefix === "sk-" ? [] : [prefix + "a-".repeat(10)]),
+    ];
+    for (const content of safe) {
+      const data = btoa(content);
+      const header = request("fs", { op: "write", path: "note.txt", data });
+      expect(contract.FsRequestSchema.safeParse(header).success).toBe(true);
+      expect(contract.FsResponseSchema.safeParse({ op: "read", data }).success).toBe(true);
+    }
+  },
+);
+
+// Kills: accepting nonzero pad bits in the one- or two-padding-character forms of inline base64.
+test.each([
+  ["YQ==", "YR=="],
+  ["YWI=", "YWJ="],
+] as const)("%s is canonical but %s is not", (valid, invalid) => {
+  for (const [data, expected] of [
+    [valid, true],
+    [invalid, false],
+  ] as const) {
+    const execHeader = request("exec", { ...execArgs, stdin: data });
+    const writeHeader = request("fs", { op: "write", path: "note.txt", data });
+    expect(contract.ExecRequestSchema.safeParse(execHeader).success).toBe(expected);
+    expect(contract.FsRequestSchema.safeParse(writeHeader).success).toBe(expected);
+    expect(contract.FsResponseSchema.safeParse({ op: "read", data }).success).toBe(expected);
+  }
 });
 
 // Kills: treating a glob pattern as a workspace path, or rejecting literal non-metacharacters.
@@ -207,6 +336,16 @@ const hello = {
   root: "/workspace//./",
   verbs: ["hello", "version"],
 };
+
+// Kills: allowing NUL or unpaired surrogates in an absolute root, or requiring normalized path components.
+test("hello roots are well-formed absolute paths without requiring normalization", () => {
+  const schema = contract.HelloResponseSchema;
+  expect(schema.safeParse({ ...hello, root: "/workspace//./😀" }).success).toBe(true);
+  for (const root of ["/work\0space", "/work\uD800space", "/work\uDFFFspace"]) {
+    expect(schema.safeParse({ ...hello, root }).success).toBe(false);
+  }
+});
+
 const responses = [
   ["DataPlaneVerbSchema", "version", [undefined, "acquire", { verb: "version" }]],
   [
@@ -233,7 +372,7 @@ const responses = [
   ],
   [
     "EntryMetadataSchema",
-    { ...metadata, mtime: -1 },
+    metadata,
     [
       { ...metadata, size: -1 },
       { ...metadata, mtime: 0.5 },

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import type { DataPlaneVerb } from "./verbs.js";
+
 export const SandboxKindSchema = z.enum([
   "check",
   "build",
@@ -78,26 +80,105 @@ export type EpochS = z.infer<typeof EpochSSchema>;
 export type Resources = z.infer<typeof ResourcesSchema>;
 export type NetworkPolicy = z.infer<typeof NetworkPolicySchema>;
 
-const policy: Record<
-  SandboxKind,
-  {
-    flavours: readonly Flavour[];
-    runtime: NetworkPolicy["runtime"];
-    maxTtlS: number;
-  }
-> = {
-  check: { flavours: ["linux-container", "darwin-native"], runtime: "none", maxTtlS: 900 },
-  build: { flavours: ["linux-container", "darwin-native"], runtime: "none", maxTtlS: 1800 },
-  terminal: { flavours: ["linux-container", "linux-guest"], runtime: "none", maxTtlS: Infinity },
-  agent: { flavours: ["linux-container", "linux-guest"], runtime: "brokered", maxTtlS: 3600 },
-  eval: { flavours: ["linux-container"], runtime: "brokered", maxTtlS: 7200 },
-  service: { flavours: ["linux-container"], runtime: "lease-private", maxTtlS: 14400 },
-  scratch: { flavours: ["linux-container"], runtime: "none", maxTtlS: 7200 },
-  "macos-ui": { flavours: ["darwin-vm"], runtime: "brokered", maxTtlS: 7200 },
+type KindPolicy = {
+  flavours: readonly Flavour[];
+  maxTtlS: number;
+  workspaceVerbs: readonly DataPlaneVerb[];
+} & (
+  | { runtime: "none"; preemptible: boolean }
+  | { runtime: "brokered" | "lease-private"; preemptible?: never }
+);
+
+const commonVerbs = new Set<DataPlaneVerb>(["hello", "version", "probe", "exec", "run", "signal"]);
+const syncVerbs = ["sync-plan", "sync-apply", "prepare"] as const;
+const gitVerbs = ["git-in", "prepare", "sync-out"] as const;
+
+const policy: Record<SandboxKind, KindPolicy> = {
+  check: {
+    flavours: ["linux-container", "darwin-native"],
+    runtime: "none",
+    maxTtlS: 900,
+    preemptible: true,
+    workspaceVerbs: syncVerbs,
+  },
+  build: {
+    flavours: ["linux-container", "darwin-native"],
+    runtime: "none",
+    maxTtlS: 1800,
+    preemptible: true,
+    workspaceVerbs: syncVerbs,
+  },
+  terminal: {
+    flavours: ["linux-container", "linux-guest"],
+    runtime: "none",
+    maxTtlS: Infinity,
+    preemptible: false,
+    workspaceVerbs: gitVerbs,
+  },
+  agent: {
+    flavours: ["linux-container", "linux-guest"],
+    runtime: "brokered",
+    maxTtlS: 3600,
+    workspaceVerbs: [...gitVerbs, "fs", "attach"],
+  },
+  eval: {
+    flavours: ["linux-container"],
+    runtime: "brokered",
+    maxTtlS: 7200,
+    workspaceVerbs: syncVerbs,
+  },
+  service: {
+    flavours: ["linux-container"],
+    runtime: "lease-private",
+    maxTtlS: 14400,
+    workspaceVerbs: [],
+  },
+  scratch: {
+    flavours: ["linux-container"],
+    runtime: "none",
+    maxTtlS: 7200,
+    preemptible: true,
+    workspaceVerbs: gitVerbs,
+  },
+  "macos-ui": {
+    flavours: ["darwin-vm"],
+    runtime: "brokered",
+    maxTtlS: 7200,
+    workspaceVerbs: syncVerbs,
+  },
 };
 
 export function isOfferedKind(kind: SandboxKind): boolean {
   return policy[kind].runtime === "none";
+}
+
+export function isKindFlavour({ kind, flavour }: { kind: SandboxKind; flavour: Flavour }): boolean {
+  return isOfferedKind(kind) && policy[kind].flavours.includes(flavour);
+}
+
+export function isKindPreemptibility({
+  kind,
+  preemptible,
+}: {
+  kind: SandboxKind;
+  preemptible: boolean;
+}): boolean {
+  return policy[kind].preemptible === preemptible;
+}
+
+export function hasKindVerbs({
+  kind,
+  verbs,
+}: {
+  kind: SandboxKind;
+  verbs: readonly DataPlaneVerb[];
+}): boolean {
+  const { workspaceVerbs } = policy[kind];
+  // The node checks the separate maintenance grant for gc on every call.
+  return (
+    isOfferedKind(kind) &&
+    verbs.every((verb) => verb === "gc" || commonVerbs.has(verb) || workspaceVerbs.includes(verb))
+  );
 }
 
 export const SandboxClassSchema = z

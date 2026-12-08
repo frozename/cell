@@ -117,14 +117,45 @@ test("exec tokens require a UTF-8 JSON object with valid v1 claims", () => {
   }
 });
 
-// Kills: resolving unknown or duplicate exec claim keys by rejecting them in the shape check.
-test("exec tokens check required claims without a strict claim-key policy", () => {
-  for (const json of [
-    JSON.stringify({ ...exec, extension: true }),
-    `{"v":1,${JSON.stringify(exec).slice(1)}`,
-  ]) {
-    expect(contract.ExecTokenSchema.safeParse(encodeToken(json)).success).toBe(true);
+// Kills: accepting grants for a reserved kind, including with only universally eligible verbs.
+test("v1 exec claims reject reserved kinds", () => {
+  for (const kind of ["agent", "eval", "service", "macos-ui"]) {
+    expect(contract.SandboxExecClaimsV1Schema.safeParse({ ...exec, kind }).success).toBe(false);
   }
+});
+
+const commonVerbs = ["hello", "version", "probe", "exec", "run", "signal", "prepare"];
+const eligibleByKind = [
+  ["check", ["sync-plan", "sync-apply"], ["git-in", "sync-out"]],
+  ["build", ["sync-plan", "sync-apply"], ["git-in", "sync-out"]],
+  ["terminal", ["git-in", "sync-out"], ["sync-plan", "sync-apply"]],
+  ["scratch", ["git-in", "sync-out"], ["sync-plan", "sync-apply"]],
+] as const;
+
+// Kills: weakening kind verb eligibility, removing an eligible verb, or treating maintenance as a kind policy.
+test.each(eligibleByKind)(
+  "%s exec claims grant only kind-eligible verbs and optional gc",
+  (kind, eligible, ineligible) => {
+    const schema = contract.SandboxExecClaimsV1Schema;
+    for (const extra of [[], ["gc"]]) {
+      const value = { ...exec, kind, verbs: [...commonVerbs, ...eligible, ...extra] };
+      expect(schema.safeParse(value).success).toBe(true);
+    }
+    for (const verb of [...ineligible, "fs", "attach"]) {
+      const value = { ...exec, kind, verbs: [...commonVerbs, verb] };
+      expect(schema.safeParse(value).success).toBe(false);
+    }
+  },
+);
+
+// Kills: accepting an exec-token payload with nonzero unused base64url bits.
+test("the exec-token payload must round-trip to canonical base64url", () => {
+  const json = JSON.stringify(exec);
+  const remainder = new TextEncoder().encode(json).length % 3;
+  const canonical = encodeToken(json + " ".repeat(4 - remainder));
+  expect(canonical.endsWith(`A.${mac}`)).toBe(true);
+  expect(contract.ExecTokenSchema.safeParse(canonical).success).toBe(true);
+  expect(contract.ExecTokenSchema.safeParse(canonical.replace("A.", "B.")).success).toBe(false);
 });
 
 // Kills: accepting padded segments, malformed MACs, or a segment count other than two.

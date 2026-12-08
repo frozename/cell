@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   EpochSSchema,
+  hasKindVerbs,
   Identifier,
   LeaseIdSchema,
   SandboxKindSchema,
@@ -51,6 +52,7 @@ export const SandboxExecClaimsV1Schema = z
       .refine(unique, "Duplicate verb grant"),
     exp: EpochSSchema,
   })
+  .refine(hasKindVerbs, "Expected an offered kind with eligible verb grants")
   .refine(({ verbs }) => {
     const grants = new Set(verbs);
     return (
@@ -68,6 +70,10 @@ function hasExecClaims(payload: string): boolean {
   }
   try {
     const binary = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
+    const canonical = btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    if (canonical !== payload) {
+      return false;
+    }
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
     const claims: unknown = JSON.parse(utf8.decode(bytes));
     return SandboxExecClaimsV1Schema.safeParse(claims).success;

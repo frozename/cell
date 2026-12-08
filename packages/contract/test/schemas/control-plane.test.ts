@@ -1,7 +1,7 @@
 import * as contract from "@cell/contract";
 import { expect, test } from "bun:test";
 
-import { execClaims, execToken } from "./exec-token-fixture.js";
+import { encodeToken, execClaims, execToken } from "./exec-token-fixture.js";
 
 const limits = { memGiB: 1, cpuPct: 200, pids: 16, timeoutS: 60, outputMaxBytes: 256 };
 const { leaseId, node, client } = execClaims;
@@ -47,7 +47,7 @@ const acquire = {
   ttlS: 900,
   priority: 3,
   preemptible: true,
-  requirements: { os: "linux", bun: "1.4.3", repoKey: "ghp_" + "a".repeat(24) },
+  requirements: { os: "linux", bun: "1.4.3", repoKey: "project-a" },
   waitMs: 30000,
 };
 const commonEvent = { id: "event-a", at: 100, node: "node", client: "client" };
@@ -75,6 +75,59 @@ const offer = {
   classes: [sandboxClass],
   toolchains: { bun: ["1.4.3"] },
 };
+
+const grantedKinds = [
+  ["check", ["linux-container", "darwin-native"], true],
+  ["build", ["linux-container", "darwin-native"], true],
+  ["terminal", ["linux-container", "linux-guest"], false],
+  ["scratch", ["linux-container"], true],
+] as const;
+
+// Kills: dropping a granted flavour or accepting a kind-incompatible flavour in an acquire success or lease.
+test.each(grantedKinds)("%s grants use only the kind's flavours", (kind, allowed, preemptible) => {
+  const classId = `${kind}-m`;
+  const token = encodeToken(JSON.stringify({ ...execClaims, kind, class: classId }));
+  for (const flavour of ["linux-container", "darwin-native", "linux-guest", "darwin-vm"]) {
+    const fields = { kind, class: classId, flavour };
+    const expected = allowed.some((entry) => entry === flavour);
+    expect(
+      contract.AcquireResponseSchema.safeParse({ ...grant, ...fields, execToken: token }).success,
+    ).toBe(expected);
+    expect(contract.LeaseSchema.safeParse({ ...lease, ...fields, preemptible }).success).toBe(
+      expected,
+    );
+  }
+});
+
+// Kills: ignoring or inverting the lease's per-kind preemptibility mapping.
+test.each(grantedKinds)(
+  "%s leases enforce the kind's preemptibility",
+  (kind, flavours, preemptible) => {
+    const value = { ...lease, kind, class: `${kind}-m`, flavour: flavours[0], preemptible };
+    expect(contract.LeaseSchema.safeParse(value).success).toBe(true);
+    expect(contract.LeaseSchema.safeParse({ ...value, preemptible: !preemptible }).success).toBe(
+      false,
+    );
+  },
+);
+
+// Kills: accepting a reserved kind in acquire successes or lease records when its flavour fits.
+test("v1 grants and lease records reject every reserved kind", () => {
+  for (const [kind, flavour] of [
+    ["agent", "linux-guest"],
+    ["eval", "linux-container"],
+    ["service", "linux-container"],
+    ["macos-ui", "darwin-vm"],
+  ] as const) {
+    const fields = { kind, class: `${kind}-m`, flavour };
+    expect(contract.AcquireResponseSchema.safeParse({ ...grant, ...fields }).success).toBe(false);
+    for (const preemptible of [false, true]) {
+      expect(contract.LeaseSchema.safeParse({ ...lease, ...fields, preemptible }).success).toBe(
+        false,
+      );
+    }
+  }
+});
 
 const cases = [
   [

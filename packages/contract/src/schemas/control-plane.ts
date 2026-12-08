@@ -7,6 +7,8 @@ import {
   EpochSSchema,
   FlavourSchema,
   Identifier,
+  isKindFlavour,
+  isKindPreemptibility,
   isOfferedKind,
   LeaseIdSchema,
   NonnegativeInt,
@@ -107,7 +109,9 @@ const leaseGrant = {
   limits: ResourcesSchema,
 };
 export const AcquireResponseSchema = z.discriminatedUnion("ok", [
-  z.strictObject({ ok: z.literal(true), ...leaseGrant, execToken: ExecTokenSchema, ssh }),
+  z
+    .strictObject({ ok: z.literal(true), ...leaseGrant, execToken: ExecTokenSchema, ssh })
+    .refine(isKindFlavour, "Expected an offered kind with a compatible flavour"),
   z.strictObject({
     ok: z.literal(false),
     reason: NodeSandboxRefusalSchema,
@@ -121,14 +125,17 @@ export const LeaseOutcomeSchema = z.strictObject({
   secs: nonnegative.optional(),
   stage: DataPlaneVerbSchema.optional(),
 });
-export const LeaseSchema = z.strictObject({
-  ...leaseGrant,
-  client: Identifier,
-  tag: Identifier,
-  createdAt: EpochSSchema,
-  preemptible: z.boolean(),
-  state: z.enum(["active", "released", "expired", "preempted"]),
-});
+export const LeaseSchema = z
+  .strictObject({
+    ...leaseGrant,
+    client: Identifier,
+    tag: Identifier,
+    createdAt: EpochSSchema,
+    preemptible: z.boolean(),
+    state: z.enum(["active", "released", "expired", "preempted"]),
+  })
+  .refine(isKindFlavour, "Expected an offered kind with a compatible flavour")
+  .refine(isKindPreemptibility, "Preemptibility must match the granted kind");
 const event = { id: Identifier, at: EpochSSchema, node: Identifier, client: Identifier };
 export const SandboxEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...event, type: z.literal("refuse"), reason: NodeSandboxRefusalSchema }),

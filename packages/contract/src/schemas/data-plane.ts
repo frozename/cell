@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { ExecTokenSchema } from "./claims.js";
+import { hasCredentialContent, isDeniedPathComponent } from "./credential-policy.js";
 import {
   BunVersion,
   FlavourSchema,
@@ -36,8 +37,12 @@ const transferBytes = NonnegativeInt.max(536870912);
 const maxInlineBytes = 1048576;
 const nonnegative = z.number().nonnegative();
 
+function isPathText(value: string): boolean {
+  return !value.includes("\0") && !/[\uD800-\uDFFF]/u.test(value);
+}
+
 function isPosixText(value: string): boolean {
-  return !value.includes("\\") && !value.includes("\0") && !/[\uD800-\uDFFF]/u.test(value);
+  return !value.includes("\\") && isPathText(value);
 }
 
 function isComponent(component: string): boolean {
@@ -46,7 +51,7 @@ function isComponent(component: string): boolean {
 
 function isSourceComponent(component: string): boolean {
   const folded = component.toLowerCase();
-  return folded !== ".git" && folded !== "node_modules";
+  return folded !== ".git" && folded !== "node_modules" && !isDeniedPathComponent(component);
 }
 
 function sourcePath(value: string): boolean {
@@ -87,13 +92,21 @@ function sortedPaths(paths: readonly string[]): boolean {
   return true;
 }
 
-const inlineBase64 = z
-  .base64()
-  .max(Math.ceil(maxInlineBytes / 3) * 4)
-  .refine((value) => {
-    const padding = value.endsWith("==") ? 2 : Number(value.endsWith("="));
-    return (value.length / 4) * 3 - padding <= maxInlineBytes;
-  }, "Decoded bytes exceed the inline limit");
+function inlineBase64(scanCredentials: boolean): z.ZodType<string, string> {
+  return z
+    .base64()
+    .max(Math.ceil(maxInlineBytes / 3) * 4)
+    .pipe(
+      z.string().refine((value) => {
+        const bytes = atob(value);
+        return (
+          bytes.length <= maxInlineBytes &&
+          btoa(bytes) === value &&
+          (!scanCredentials || !hasCredentialContent(bytes))
+        );
+      }, "Expected canonical base64 within the inline limit and content policy"),
+    );
+}
 
 export const HelloRequestSchema = request(z.literal(["hello", "version"]), empty);
 export const HelloResponseSchema = z.strictObject({
@@ -101,7 +114,12 @@ export const HelloResponseSchema = z.strictObject({
   contract: z.literal("v1"),
   flavour: FlavourSchema,
   toolchains: ToolchainsSchema,
-  root: z.string().refine((value) => value.startsWith("/"), "Expected an absolute sandbox path"),
+  root: z
+    .string()
+    .refine(
+      (value) => value.startsWith("/") && isPathText(value),
+      "Expected an absolute sandbox path",
+    ),
   verbs: z.array(DataPlaneVerbSchema).refine(unique, "Duplicate advertised verb"),
 });
 
@@ -177,7 +195,7 @@ export const SyncPlanRequestSchema = request(
   }),
 );
 const sourcePaths = z
-  .array(workspacePath.refine(sourcePath, "Managed path"))
+  .array(workspacePath.refine(sourcePath, "Managed or denied path"))
   .refine(sortedPaths, "Expected UTF-8 byte order");
 export const SyncPlanResponseSchema = z.strictObject({
   planId: Identifier,
@@ -225,7 +243,7 @@ export const ExecArgsSchema = z.strictObject({
 export const ExecRequestSchema = request(
   z.literal(["exec", "run"]),
   ExecArgsSchema.extend({
-    stdin: inlineBase64.nullable(),
+    stdin: inlineBase64(false).nullable(),
   }),
 );
 export const AttachRequestSchema = request(
@@ -296,22 +314,28 @@ const globPattern = z
     (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
     "Double star must occupy an entire glob component",
   );
+const fsReadPath = workspacePath.refine(
+  (path) => !path.split("/").some(isDeniedPathComponent),
+  "Denied path",
+);
+const fsPayload = inlineBase64(true);
 export const FsRequestSchema = request(
   z.literal("fs"),
   z.discriminatedUnion("op", [
-    z.strictObject({ op: z.literal(["read", "stat"]), path: workspacePath }),
+    z.strictObject({ op: z.literal("read"), path: fsReadPath }),
+    z.strictObject({ op: z.literal("stat"), path: workspacePath }),
     z.strictObject({ op: z.literal("list"), path: directoryBase }),
     z.strictObject({
       op: z.literal("write"),
-      path: workspacePath.refine(sourcePath, "Managed path"),
-      data: inlineBase64,
+      path: workspacePath.refine(sourcePath, "Managed or denied path"),
+      data: fsPayload,
       mode: permissionMask.optional(),
     }),
     z.strictObject({ op: z.literal("glob"), path: directoryBase, pattern: globPattern }),
   ]),
 );
 export const FsResponseSchema = z.discriminatedUnion("op", [
-  z.strictObject({ op: z.literal("read"), data: inlineBase64 }),
+  z.strictObject({ op: z.literal("read"), data: fsPayload }),
   z.strictObject({ op: z.literal("write"), bytes: NonnegativeInt.max(maxInlineBytes) }),
   z.strictObject({ op: z.literal("stat"), entry: ManifestEntrySchema }),
   z.strictObject({
