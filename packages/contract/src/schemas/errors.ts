@@ -41,8 +41,8 @@ const message = z
   .string()
   .min(1)
   .refine(
-    (value) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value) && !value.includes("@@"),
-    "Expected one line without control characters or marker delimiters",
+    (value) => !/[^ -~]/u.test(value) && !value.includes("@@"),
+    "Expected printable ASCII without marker delimiters",
   );
 export const DataPlaneErrorSchema = z.discriminatedUnion("code", [
   z.strictObject({ code: z.literal(exit65), sshExit: z.literal(65), message }),

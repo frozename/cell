@@ -87,3 +87,14 @@ test("data-plane errors share the documented message rules", () => {
     }
   }
 });
+
+// Kills: allowing printable Unicode in data-plane error messages instead of printable ASCII only.
+test("data-plane error messages admit only printable ASCII without marker delimiters", () => {
+  const value = { code: "reject", sshExit: 65 };
+  const schema = contract.DataPlaneErrorSchema;
+  expect(schema.safeParse({ ...value, message: " " }).success).toBe(true);
+  expect(schema.safeParse({ ...value, message: " Check @name ~ " }).success).toBe(true);
+  for (const message of ["refusé", "😀", "bad@@marker", "", "line\n", "\u007F"]) {
+    expect(schema.safeParse({ ...value, message }).success).toBe(false);
+  }
+});

@@ -135,7 +135,7 @@ export const ProbeResponseSchema = z.strictObject({
 export const EntryMetadataSchema = z.strictObject({
   path: workspacePath,
   size: NonnegativeInt,
-  mtime: z.int(),
+  mtime: NonnegativeInt,
   mode: permissionMask,
 });
 
