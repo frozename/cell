@@ -1,0 +1,109 @@
+import {
+  type AcquireRequest,
+  AcquireRequestSchema,
+  type AcquireResponse,
+  AcquireResponseSchema,
+  type DataPlaneRequest,
+  DataPlaneRequestSchema,
+  type ExecRequest,
+  ExecRequestSchema,
+  type HelloResponse,
+  HelloResponseSchema,
+  type SandboxOffer,
+  SandboxOfferSchema,
+} from "@cell/contract";
+
+import { assertContractMatch } from "./version.js";
+
+function checkVersion(value: unknown, hello: boolean): void {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    !("contract" in value) ||
+    typeof value.contract !== "string"
+  ) {
+    throw new TypeError("Missing contract version");
+  }
+  assertContractMatch(value.contract);
+  if (hello && (!("protocol" in value) || value.protocol !== 3))
+    throw new TypeError("Unsupported protocol version");
+}
+
+export function buildAcquire(request: AcquireRequest): AcquireRequest {
+  return AcquireRequestSchema.parse(request);
+}
+export function buildDataRequest(request: DataPlaneRequest): DataPlaneRequest {
+  return DataPlaneRequestSchema.parse(request);
+}
+export function parseOffer(value: unknown): SandboxOffer {
+  checkVersion(value, false);
+  return SandboxOfferSchema.parse(value);
+}
+export function parseHello(value: unknown): HelloResponse {
+  checkVersion(value, true);
+  return HelloResponseSchema.parse(value);
+}
+export function parseAcquire(value: unknown): AcquireResponse {
+  return AcquireResponseSchema.parse(value);
+}
+
+export interface Transport {
+  request(procedure: string, request: unknown): Promise<unknown>;
+}
+export async function acquire(
+  transport: Transport,
+  request: AcquireRequest,
+): Promise<AcquireResponse> {
+  return parseAcquire(await transport.request("sandbox.acquire", buildAcquire(request)));
+}
+
+export interface CliMapping {
+  readonly kind: "check" | "build";
+  readonly class: "check-m" | "build-m";
+  readonly ttlS: number;
+  readonly priority: 2 | 3;
+  readonly preemptible: true;
+  readonly waitMs: number;
+  readonly timeoutS: number;
+}
+export function mapCliClass(
+  checkClass: "test" | "typecheck" | "lint" | "build",
+  requested?: number,
+  limit?: number,
+): CliMapping {
+  if (requested !== undefined && (!Number.isSafeInteger(requested) || requested <= 0))
+    throw new RangeError("Timeout must be a positive safe integer");
+  const build = checkClass === "build";
+  const timeout = requested ?? (checkClass === "test" ? 300 : 600);
+  return {
+    kind: build ? "build" : "check",
+    class: build ? "build-m" : "check-m",
+    ttlS: build ? 1800 : 900,
+    priority: build ? 2 : 3,
+    preemptible: true,
+    waitMs: 5000,
+    timeoutS: Math.min(timeout, limit ?? timeout),
+  };
+}
+
+/** Map the specified CLI acquisition fields; caller supplies the remaining wire fields. */
+export function buildCliAcquire(
+  checkClass: "test" | "typecheck" | "lint" | "build",
+  fields: Pick<AcquireRequest, "client" | "tag" | "requirements" | "flavour">,
+): AcquireRequest {
+  const { kind, class: classId, ttlS, priority, preemptible, waitMs } = mapCliClass(checkClass);
+  return buildAcquire({ ...fields, kind, class: classId, ttlS, priority, preemptible, waitMs });
+}
+
+/** Map command, directory and effective timeout while requiring the unresolved fields from the caller. */
+export function buildCliExec(
+  checkClass: "test" | "typecheck" | "lint" | "build",
+  request: ExecRequest,
+  limit: number,
+  timeout?: number,
+): ExecRequest {
+  return ExecRequestSchema.parse({
+    ...request,
+    args: { ...request.args, timeoutS: mapCliClass(checkClass, timeout, limit).timeoutS },
+  });
+}
