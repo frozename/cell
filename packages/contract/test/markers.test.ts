@@ -39,7 +39,9 @@ test("formats every fixture DEFER marker", async () => {
   const fixture = fixtureSchema.parse(await readFixture());
   for (const row of fixture.rows) {
     if (row.v1_new && row.rc === 75 && row.stdout_or_stderr_line !== null) {
-      const reason = row.stdout_or_stderr_line.slice("llamactl sandbox: DEFER ".length);
+      const reason = contract.DeferReasonSchema.parse(
+        row.stdout_or_stderr_line.slice("llamactl sandbox: DEFER ".length),
+      );
       expect(contract.formatDeferMarker(reason)).toBe(row.stdout_or_stderr_line);
     }
   }
@@ -53,7 +55,9 @@ test("classifies fixture markers and rejects malformed lines", async () => {
     if (row.v1_new && row.rc === 75 && row.stdout_or_stderr_line !== null) {
       expect(result).toEqual({
         kind: "defer",
-        reason: row.stdout_or_stderr_line.slice("llamactl sandbox: DEFER ".length),
+        reason: contract.DeferReasonSchema.parse(
+          row.stdout_or_stderr_line.slice("llamactl sandbox: DEFER ".length),
+        ),
       });
     } else if (row.v1_new && row.rc === 124) {
       expect(result).toEqual({ kind: "timeout" });
@@ -89,4 +93,64 @@ test("neutralizes only reserved prefixes at column zero", () => {
     expect(contract.neutralizeChildLine(` ${prefix}text`)).toBe(` ${prefix}text`);
   }
   expect(contract.neutralizeChildLine("ordinary output")).toBe("ordinary output");
+});
+
+// Kills: accepting invalid timeout durations or rejecting positive safe integer boundaries.
+test("requires positive safe integer timeout seconds", () => {
+  for (const seconds of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN]) {
+    expect(() => contract.formatTimeoutMarker(["test"], seconds)).toThrow();
+  }
+  expect(contract.formatTimeoutMarker(["test"], Number.MAX_SAFE_INTEGER)).toBe(
+    `sandbox-exec: test timed out after ${String(Number.MAX_SAFE_INTEGER)}s`,
+  );
+  expect(contract.parseMarkers("sandbox-exec: test timed out after 0s", 124)).toBeNull();
+  expect(
+    contract.parseMarkers("sandbox-exec: test timed out after 9007199254740992s", 124),
+  ).toBeNull();
+});
+
+// Kills: accepting a DEFER reason outside the closed schema, including injected lines.
+test("validates DEFER reasons on formatting and parsing", () => {
+  for (const reason of ["unknown", "transport\nextra", ""]) {
+    expect(() => contract.formatDeferMarker(reason as contract.DeferReason)).toThrow();
+  }
+  expect(contract.parseMarkers("llamactl sandbox: DEFER unknown", 75)).toBeNull();
+});
+
+// Kills: accepting a noncanonical JSON escape for a timeout token.
+test("rejects noncanonical timeout escapes", () => {
+  expect(contract.parseMarkers("sandbox-exec: \\u0061 timed out after 1s", 124)).toBeNull();
+});
+
+// Kills: treating bunx differently from bun when selecting the command token.
+test("selects the bunx command token", () => {
+  expect(contract.formatTimeoutMarker(["bunx", "tsc"], 1)).toBe(
+    "sandbox-exec: tsc timed out after 1s",
+  );
+  expect(contract.formatTimeoutMarker(["bunx", "test"], 1)).toBe(
+    "sandbox-exec: bunx timed out after 1s",
+  );
+});
+
+// Kills: accepting trailing spaces after a timeout marker.
+test("rejects trailing spaces after timeout markers", () => {
+  expect(contract.parseMarkers("sandbox-exec: test timed out after 1s ", 124)).toBeNull();
+});
+
+// Kills: requiring a trailing LF on the final marker line.
+test("recognizes markers on a final line without LF", () => {
+  expect(contract.parseMarkers("output\nllamactl sandbox: DEFER transport", 75)).toEqual({
+    kind: "defer",
+    reason: "transport",
+  });
+  expect(contract.parseMarkers("output\nsandbox-exec: test timed out after 1s", 124)).toEqual({
+    kind: "timeout",
+  });
+});
+
+// Kills: returning the last same-kind marker rather than the first.
+test("returns the first of multiple same-kind markers", () => {
+  expect(
+    contract.parseMarkers("llamactl sandbox: DEFER transport\nllamactl sandbox: DEFER ssh\n", 75),
+  ).toEqual({ kind: "defer", reason: "transport" });
 });

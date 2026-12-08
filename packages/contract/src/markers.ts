@@ -1,3 +1,5 @@
+import { type DeferReason, DeferReasonSchema } from "./schemas/index.js";
+
 const BUN_COMMANDS = new Set(
   "a add audit auth build bun c check ci cloud completions config create dedupe deploy discord exec fuzzilli getcompletes help i info init install link list login logout outdated patch patch-commit pm prune publish r remove repl rm run test uninstall unlink up update upgrade use whoami why x".split(
     " ",
@@ -10,6 +12,9 @@ function basename(path: string): string {
 }
 
 export function formatTimeoutMarker(argv: readonly [string, ...string[]], seconds: number): string {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) {
+    throw new RangeError("Timeout seconds must be a positive safe integer");
+  }
   let token = basename(argv[0]);
   const next = argv[1];
   if (
@@ -38,17 +43,18 @@ export function neutralizeChildLine(line: string): string {
   return prefixes.some((prefix) => line.startsWith(prefix)) ? ` ${line}` : line;
 }
 
-export function formatDeferMarker(reason: string): string {
-  return `llamactl sandbox: DEFER ${reason}`;
+export function formatDeferMarker(reason: DeferReason): string {
+  return `llamactl sandbox: DEFER ${DeferReasonSchema.parse(reason)}`;
 }
 
-export type Marker = { kind: "defer"; reason: string } | { kind: "timeout" };
+export type Marker = { kind: "defer"; reason: DeferReason } | { kind: "timeout" };
 
 export function parseMarkers(stderr: string, rc: number): Marker | null {
   for (const line of stderr.split("\n")) {
     if (rc === 75) {
       const defer = /^llamactl sandbox: DEFER ([A-Za-z][A-Za-z0-9_]*)$/.exec(line);
-      if (defer?.[1] !== undefined) return { kind: "defer", reason: defer[1] };
+      const reason = DeferReasonSchema.safeParse(defer?.[1]);
+      if (reason.success) return { kind: "defer", reason: reason.data };
     }
     if (rc === 124 && isTimeoutLine(line)) return { kind: "timeout" };
   }
@@ -56,9 +62,9 @@ export function parseMarkers(stderr: string, rc: number): Marker | null {
 }
 
 function isTimeoutLine(line: string): boolean {
-  const match = /^sandbox-exec: (.+) timed out after (?:0|[1-9][0-9]*)s$/.exec(line);
+  const match = /^sandbox-exec: (.+) timed out after ([1-9][0-9]*)s$/.exec(line);
   const token = match?.[1];
-  if (token === undefined) return false;
+  if (token === undefined || !Number.isSafeInteger(Number(match?.[2]))) return false;
   try {
     const decoded: unknown = JSON.parse(`"${token}"`);
     return typeof decoded === "string" && encodeToken(decoded) === token;
