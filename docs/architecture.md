@@ -37,7 +37,7 @@ A future `@cell/standalone` (single-host mode: static config, local admission, t
 | ----------------- | ----- | --------------------- | ----------------------------------------------------- |
 | `linux-container` | Linux | `backends/src/linux`  | check, build, terminal, eval, service, agent, scratch |
 | `darwin-native`   | macOS | `backends/src/darwin` | check and build only in v1 (ADR 0003)                 |
-| `linux-guest`     | macOS | `backends/src/darwin` | every kind except check and build (ADR 0003)          |
+| `linux-guest`     | macOS | `backends/src/darwin` | terminal and agent in v1 (ADR 0003, ADR 0004)         |
 | `darwin-vm`       | macOS | `backends/src/darwin` | macOS UI work (Xcode, simulator), later               |
 
 A backend that has not landed probes unavailable, so it is never selected.

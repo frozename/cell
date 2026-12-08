@@ -90,13 +90,13 @@ The rules above are static: they see names, not values. Each of these reaches th
 
 ## Contract changes
 
-The contract (`packages/contract`, `docs/contracts/`) is the only coupling between cell and its users. Any change to it needs, in the same PR:
+The contract (`packages/contract`, `docs/contracts/`) is the only coupling between cell and its users. Behaviour changes to a published contract need, in the same PR:
 
 1. a contract version bump (`CONTRACT_VERSION`) and the versioned document in `docs/contracts/`;
 2. updated fixtures;
 3. a green `@cell/conformance` run, and a note for the consumers' pinned conformance tests (llamactl and penumbra) to move to the new version.
 
-See [docs/contracts/README.md](docs/contracts/README.md) for the versioning policy.
+Before publication, the draft may be revised without a version bump, fixture changes or a conformance run. Publication still requires the schemas and passing conformance suites. Editorial fixes that change no behaviour need no bump. See [docs/contracts/README.md](docs/contracts/README.md) for the versioning policy.
 
 ## Code style
 
