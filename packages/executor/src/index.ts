@@ -8,3 +8,13 @@ export {
   readEnv,
   resolveRoot,
 } from "./env.js";
+export { runExec } from "./exec/run.js";
+export type {
+  ExecClock,
+  ExecOptions,
+  IsolationChild,
+  IsolationExit,
+  IsolationLeaseOptions,
+  IsolationSpawnOptions,
+  IsolationUnit,
+} from "./exec/types.js";

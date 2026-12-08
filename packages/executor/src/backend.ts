@@ -1,5 +1,7 @@
 import type { Flavour } from "@cell/contract";
 
+import type { IsolationLeaseOptions, IsolationUnit } from "./exec/types.js";
+
 export interface BackendProbe {
   readonly available: boolean;
   readonly detail: string;
@@ -9,6 +11,8 @@ export interface BackendProbe {
 export interface IsolationBackend {
   readonly flavour: Flavour;
   probe(): Promise<BackendProbe>;
+  /** Required to admit leases. Pending probe-only backends leave this undefined. */
+  createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
 }
 
 /** The first backend of the requested flavour whose probe reports it available. */
