@@ -4,54 +4,213 @@ Status: v1.
 
 ## 1. Purpose
 
-llamactl nodes offer short-lived, isolated execution sandboxes ("leases") to clients on other machines. The first client is penumbra, which runs its heavy checks (`bun test`, typecheck, lint, later `build`) on a node instead of on the control machine. This document is the wire contract between the two: the control plane a client uses to get a lease, the data plane it uses to run work in it, and the exit and stderr contract of the client CLI that penumbra spawns.
+cell nodes offer short-lived, isolated execution sandboxes ("leases"). llamactl embeds cell and adds fleet admission. penumbra, the first client, runs heavy checks on a node and retains the worktree of record. This contract covers lease control, data-plane execution and the exit and stderr interface of the client CLI that penumbra spawns.
 
-The contract has three artefacts, all in this repository:
+The contract has three artefacts in this repository:
 
-- this document, `docs/contracts/sandbox-v1.md`;
-- the Zod schemas, `packages/core/src/sandbox/contract.ts`;
-- the conformance fixture, `fixtures/sandbox-v1/exit-table.json`: one row per `(argv class, child behaviour) -> (rc, marker line, penumbra verdict)`.
+- this document;
+- the types and schemas in [`packages/contract`](../../packages/contract);
+- the frozen [exit-table fixture](../../packages/contract/fixtures/sandbox-v1/exit-table.json), one row per (argv class, child behaviour) with its exit code, marker line and penumbra verdict.
 
 ## 2. Versioning rule
 
 - The version string is `v1`. It appears as `contract: "v1"` in `sandbox.offer` and in the data-plane `hello` reply.
-- Any change to a field, verb, refusal reason, exit code or marker line in this document is a **version bump** (`v2`). It must land with updated schemas, an updated fixture, and green conformance suites on **both** sides: llamactl's schema/CLI tests and penumbra's fixture-driven conformance test.
-- A client and node that disagree on the version do not run work: the node refuses with `ContractMismatch` and the client exits 75 (`DEFER ContractMismatch`) and raises an alert.
-- Additive changes that an old peer can ignore (a new optional response field) are still a bump; v1 has no "minor" level.
+- Changing a defined field, verb, refusal reason, exit code or marker line requires a new version (`v2`), updated schemas and fixtures, and green conformance suites on both sides. Participants pin an exact version. See the [versioning policy](README.md).
+- A client and node that disagree on the contract do not run work. The client skips that node, raises an alert and, if no other node is usable, exits 75 with `DEFER ContractMismatch`.
+- Additive changes that an old peer can ignore are still a bump. v1 has no minor level.
 
 ## 3. Control plane
 
-tRPC on each node. Every procedure except `sandbox.drain` is accepted **only** with the sandbox client credential `SandboxClientClaimsV1`. That credential is modelled on the worker-RPC service credential, which is accepted on exactly one route. The operator bearer is never used by clients, and the client credential is accepted on no other route.
+tRPC on each node. Every procedure except `sandbox.drain` requires the sandbox client credential. Only the operator bearer can call `sandbox.drain`, and the operator bearer is never used by clients.
+
+Unless specified otherwise, fields are required, `?` means absent or present with the stated type (not `null`), and enums are closed. Numbers must be finite, integer fields must be JSON safe integers and identifiers are nonempty, case-sensitive opaque strings. `EpochS` is an integer Unix timestamp in UTC seconds. An expiry is exclusive. Durations use seconds unless a field ends in `Ms`.
+
+### 3.1 Classes and limits
 
 ```ts
-type SandboxKind = "check" | "build" | "terminal" | "agent" | "eval" | "service" | "scratch" | "macos-ui";
+type SandboxKind =
+  "check" | "build" | "terminal" | "agent" | "eval" | "service" | "scratch" | "macos-ui";
 type Flavour = "linux-container" | "darwin-native" | "linux-guest" | "darwin-vm";
-
-sandbox.offer   query    {}  -> { node, enabled, draining, os, arch, cpuCount, flavours: Flavour[],
-                                  pool: { memGiB, usedGiB, cpuQuotaPct, slots{total,used} },
-                                  host: { load1, swapPct, swapTrend, freeDiskGiB, freeInodesPct, onAc?, thermal? },
-                                  guard: { state: "open"|"throttled"|"closed", probes: [{workload, value, ok}] },
-                                  kinds: SandboxKind[], classes: SandboxClass[],
-                                  toolchains: { bun: string[] /* probe-verified */ }, contract: "v1" }
-sandbox.acquire mutation { client, kind, class, flavour?, tag, ttlS, priority: 0..3, preemptible,
-                           requirements: { os?, bun?, repoKey? }, waitMs /* 0..30000 */ }
-                -> { ok: true, leaseId, node, expiresAt, execToken, ssh: { host, user, hostKeyFingerprint },
-                     workspaceKey, limits: { memGiB, cpuPct, pids, timeoutS, outputMaxBytes } }
-                 | { ok: false, reason: SandboxRefusal, detail, retryAfterMs? }
-sandbox.renew   mutation { leaseId, ttlS }  -> { expiresAt } | { ok: false, reason: "Expired" | "Unknown" }
-sandbox.release mutation { leaseId, outcome?: { rc?, secs?, stage? } } -> { released: true }   // idempotent
-sandbox.list    query    { client? } -> Lease[]
-sandbox.events  subscription { sinceId? } -> SandboxEvent  // acquire|refuse|renew|release|expire|reap|preempt|oom
-sandbox.drain   mutation { draining: boolean }   // operator bearer only
+type Resources = {
+  memGiB: number; // positive, in 2^30 bytes
+  cpuPct: number; // positive integer; 100 is one logical CPU
+  pids: number; // positive integer; max tasks in the sandbox
+  timeoutS: number; // positive integer; max wall-clock seconds per run
+  outputMaxBytes: number; // positive integer; combined stdout and stderr payload cap per run
+};
+type NetworkPolicy = {
+  runtime: "none" | "brokered" | "lease-private" | "open";
+  prepare: "none" | "registry";
+};
+type SandboxClass = {
+  id: string; // value of acquire.class, unique within this node's offer
+  kind: SandboxKind;
+  flavours: [Flavour, ...Flavour[]]; // no duplicates; only flavours offered by this node
+  limits: Resources;
+  maxTtlS: number; // positive integer; max total seconds from the original grant
+  idleTtlS?: number; // positive integer <= maxTtlS, scratch only
+  network: NetworkPolicy;
+};
 ```
 
-Notes:
+A class is for one kind. Nodes can omit catalogue entries, advertise additional size classes within the same kind policy and offer a subset of the listed flavours. They must not widen the kind's allowed flavours or network policy. If the backend cannot enforce the selected policy, it must refuse instead of substituting weaker isolation. The granted `limits` are no larger than the class limits.
 
-- `waitMs` bounds how long `acquire` may queue. Clients running checks use a short wait (about 5 s).
-- `sandbox.release` is idempotent. A lease that is neither renewed nor released expires at `expiresAt`; the node then kills the lease's process scope or group and keeps the workspace for reuse.
-- A node too old to expose `sandbox.*` (tRPC `NOT_FOUND`) is treated by clients exactly like a `ContractMismatch` refusal: the node is skipped.
+| Kind       | Allowed flavours                   | Runtime network          | Catalogue size (GiB / cpuPct) | Lease bound                              |
+| ---------- | ---------------------------------- | ------------------------ | ----------------------------- | ---------------------------------------- |
+| `check`    | `linux-container`, `darwin-native` | `none`                   | `check-m` 6 / 200             | At most 900 s                            |
+| `build`    | `linux-container`, `darwin-native` | `none`                   | `build-m` 8 / 400             | At most 1800 s                           |
+| `terminal` | `linux-container`, `linux-guest`   | `none`                   | `term-s` 4 / 100              | At most class `timeoutS + 60` s          |
+| `agent`    | `linux-container`, `linux-guest`   | `brokered`               | `agent-m` 6–8 / 200           | Configured finite dispatch bound         |
+| `eval`     | `linux-container`, `linux-guest`   | `brokered`               | `l` 12 / 400                  | At most 7200 s                           |
+| `service`  | `linux-container`, `linux-guest`   | `lease-private`          | `svc-s` 2 / 100               | At most 14400 s                          |
+| `scratch`  | `linux-container`, `linux-guest`   | `none`, or opt-in `open` | `s` 3 / 100                   | At most 1800 s idle, finite absolute cap |
+| `macos-ui` | `darwin-vm`                        | `brokered`               | 8 or more / 400               | At most 7200 s                           |
 
-### 3.1 Refusal reasons
+Each entry publishes exact numeric limits, not ranges. The node sets `pids`, `timeoutS` and `outputMaxBytes` explicitly. A scratch class requires `idleTtlS`. Idle time starts at grant or the last completion of a successful workspace or execution verb, whichever is later. An in-progress workspace or execution verb is not idle. Handshake, probe, signal, GC and renewal do not reset idle time.
+
+- `none` denies external network. Private loopback is allowed. Native Seatbelt loopback must not reach host services, in accordance with [ADR 0003](../adr/0003-darwin-native-runs-check-and-build-only.md) and section 6.
+- `brokered` permits only lease-scoped model and tool endpoints. The broker enforces the lease's allowed aliases and capabilities and keeps its credentials outside the sandbox. It does not provide arbitrary IP egress.
+- `lease-private` permits traffic only among services in the same lease, or an operator-defined group of leases belonging to the same client. No host or external routes are allowed.
+- `open` permits external egress from an isolated network, never host networking or access to host-local services. Only a scratch class may request it, and the operator must explicitly approve that lease before grant. No client field overrides the class policy.
+- `registry` is a separate opt-in for the cold dependency fetch in `prepare`. It permits only node-configured package registries during fetch, with no repository code or lifecycle scripts running in that step. No fetch access persists into `exec`, `run` or `attach`.
+
+### 3.2 Client credential
+
+```ts
+type SandboxClientProcedure =
+  | "sandbox.offer"
+  | "sandbox.acquire"
+  | "sandbox.renew"
+  | "sandbox.release"
+  | "sandbox.list"
+  | "sandbox.events";
+type SandboxClientClaimsV1 = {
+  v: 1;
+  iss: string; // configured control-credential issuer
+  aud: "cell:sandbox-control";
+  node: string; // exactly one node ID, equal to offer.node
+  client: string; // authenticated client ID
+  verbs: [SandboxClientProcedure, ...SandboxClientProcedure[]]; // unique, no wildcards
+  iat: EpochS;
+  exp: EpochS; // 0 < exp - iat <= 900
+};
+```
+
+The token is an opaque bearer to the client. The node must verify a signature or MAC covering every claim with the key and algorithm configured for that issuer and audience. It must not obtain trust from an unverified header or accept unsigned tokens. Issuer configuration binds each key to the client IDs and nodes it may assert. Verify the claims and require `iat <= now < exp` on establishment and each call. End an event subscription no later than credential expiry. Verification rules are normative, but the control credential's encoding, key distribution and issuance are deployment configuration.
+
+Bad signature, claims, time, audience, issuer or node yields tRPC `UNAUTHORIZED`. A valid credential missing the procedure's grant yields `FORBIDDEN`. A credential allows only the listed control procedures on that node. It is not itself bound to a lease and grants no SSH/data-plane access. `acquire.client` and an explicit `list.client` must equal the authenticated client or the node returns `FORBIDDEN`. Lease operations and event visibility are limited to that client's leases and refusals. Looking up another client's lease is indistinguishable from looking up a nonexistent lease.
+
+### 3.3 Lease procedures
+
+```ts
+type Toolchains = { bun: string[] }; // exact, probe-verified versions, without a leading "v"
+type SandboxOffer = {
+  node: string;
+  enabled: boolean;
+  draining: boolean;
+  os: "linux" | "darwin"; // host OS
+  arch: string; // host architecture name
+  cpuCount: number; // positive integer logical CPUs
+  flavours: Flavour[];
+  pool: {
+    memGiB: number;
+    usedGiB: number;
+    cpuQuotaPct: number; // units as in Resources; zero may indicate no pool
+    slots: { total: number; used: number }; // nonnegative integers
+  };
+  host: {
+    load1: number; // one-minute load average
+    swapPct: number; // percent used, 0..100
+    swapTrend: "falling" | "steady" | "rising";
+    freeDiskGiB: number;
+    freeInodesPct: number; // percent free, 0..100
+    onAc?: boolean;
+    thermal?: "nominal" | "fair" | "serious" | "critical";
+  };
+  guard: {
+    state: "open" | "throttled" | "closed";
+    probes: { workload: string; value: number; ok: boolean }[]; // value: measured / reference
+  };
+  kinds: SandboxKind[];
+  classes: SandboxClass[];
+  toolchains: Toolchains;
+  contract: "v1";
+};
+type AcquireRequest = {
+  client: string;
+  kind: SandboxKind;
+  class: string;
+  flavour?: Flavour;
+  tag: string;
+  ttlS: number; // positive integer
+  priority: 0 | 1 | 2 | 3; // 3 is highest
+  preemptible: boolean;
+  requirements: {
+    os?: "linux" | "darwin"; // sandbox OS, not necessarily the host OS
+    bun?: string; // exact Bun version
+    repoKey?: string; // opaque repository/cache namespace, not a path
+  };
+  waitMs: number; // integer 0..30000
+};
+type AcquireResponse =
+  | {
+      ok: true;
+      leaseId: string;
+      node: string;
+      expiresAt: EpochS;
+      execToken: string;
+      ssh: { host: string; user: string; hostKeyFingerprint: string };
+      workspaceKey: string;
+      limits: Resources;
+    }
+  | { ok: false; reason: SandboxRefusal; detail: string; retryAfterMs?: number };
+type LeaseOutcome = { rc?: number; secs?: number; stage?: DataPlaneVerb };
+type Lease = {
+  leaseId: string;
+  node: string;
+  client: string;
+  kind: SandboxKind;
+  class: string;
+  flavour: Flavour;
+  tag: string;
+  workspaceKey: string;
+  limits: Resources;
+  createdAt: EpochS;
+  expiresAt: EpochS;
+  preemptible: boolean;
+  state: "active" | "released" | "expired" | "preempted";
+};
+type SandboxEvent = { id: string; at: EpochS; node: string; client: string } & (
+  | { type: "refuse"; reason: SandboxRefusal }
+  | { type: "acquire" | "renew"; leaseId: string; expiresAt: EpochS }
+  | { type: "release" | "expire" | "reap" | "preempt" | "oom"; leaseId: string }
+);
+type ControlProcedures = {
+  "sandbox.offer": { request: Record<string, never>; response: SandboxOffer };
+  "sandbox.acquire": { request: AcquireRequest; response: AcquireResponse };
+  "sandbox.renew": {
+    request: { leaseId: string; ttlS: number };
+    response:
+      { expiresAt: EpochS; execToken: string } | { ok: false; reason: "Expired" | "Unknown" };
+  };
+  "sandbox.release": {
+    request: { leaseId: string; outcome?: LeaseOutcome };
+    response: { released: true };
+  };
+  "sandbox.list": { request: { client?: string }; response: Lease[] };
+  "sandbox.events": { request: { sinceId?: string }; event: SandboxEvent };
+  "sandbox.drain": { request: { draining: boolean }; response: { draining: boolean } };
+};
+```
+
+- `offer` and `list` are queries. `events` is a subscription. All other procedures are mutations. Malformed arguments return tRPC `BAD_REQUEST`. Refusal details are sanitized display text, and `retryAfterMs` is a nonnegative integer.
+- `waitMs` bounds acquire queue time. Check clients use about 5 s. Omitted flavour means the node selects one allowed by the offered class, with no silent substitution for an explicit request. Pin the returned SSH host key to the fingerprint from the authenticated control reply.
+- Acquire sets `expiresAt` to grant time plus the lesser of `ttlS` and the class cap. `sandbox.renew` on an active lease sets expiry to the later of the existing expiry and `now + ttlS`, capped at `createdAt + maxTtlS`. It returns the corresponding signed token atomically with the expiry. `Unknown` means the lease is not visible to the caller. `Expired` means a visible lease is no longer active, including release and preemption. Renewal does not change the class, grants or workspace.
+- `sandbox.release` is idempotent and returns the same response even for absent or unowned leases, without acting on others' leases. Release, expiry and preemption kill the lease's processes. The node retains the workspace for reuse subject to GC. `outcome` is advisory only. Its `rc` is an integer and `secs` is a nonnegative duration.
+- `list` returns retained leases owned by the caller, including terminal states, never tokens. `events` emits matching events in node order, starting strictly after the supplied cursor or with new events if omitted. A cursor not retained and visible to that caller returns `BAD_REQUEST`. Drain stops new grants (`Draining`) without releasing active leases.
+- tRPC `NOT_FOUND` for a node too old to expose `sandbox.*` is treated as `ContractMismatch`: skip that node.
+
+### 3.4 Refusal reasons
 
 ```ts
 type SandboxRefusal =
@@ -76,48 +235,239 @@ type SandboxRefusal =
   | "ContractMismatch";
 ```
 
-The set is closed in v1. A refusal is never an error for the client: it tries the next node, and if every node refuses it exits 75 with the refusal as the DEFER reason (section 5).
+The set is closed in v1. The client tries the next eligible node on a refusal and, when all refuse, exits 75 with the final refusal as the DEFER reason (section 5).
 
-### 3.2 `execToken`
+### 3.5 Lease-bound `execToken`
 
-- HMAC-SHA256 under a per-node key over `{v:1, leaseId, node, client, kind, class, workspaceKey, exp}`.
-- **Multi-use within the lease**: one job needs several data-plane verbs (`hello`, `sync-plan`, `sync-apply`, `prepare`, `exec`, ...).
-- Every verb re-checks, in the node's lease store, that the lease row is `active` and unexpired. A token for a released, expired or reaped lease is rejected with `lease_invalid`.
-- The token travels in the **first stdin JSON line** of each ssh exec, never in `SSH_ORIGINAL_COMMAND` or argv, so sshd logs cannot capture it.
-
-## 4. Data plane
-
-Protocol v3, a superset of testhost protocol 2. Transport: one ssh exec per verb, under a forced-command key restricted to the client host's addresses. The first stdin line is one JSON request carrying the `execToken`.
-
-| verb         | in                                                               | out                                                                                                                      | phase |
-| ------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ----- |
-| `hello`      | token                                                            | `{protocol:3, contract:"v1", flavour, toolchains, root}`                                                                 | P3    |
-| `sync-plan`  | manifest `[{path,size,mtime,mode,link?}]`                        | `{need, remove}`                                                                                                         | P3    |
-| `sync-apply` | header + PAX tar                                                 | `{applied, bytes}`; the node re-validates the deny-list, symlinks and the 512 MiB cap                                    | P3    |
-| `prepare`    | `{lockfileDigest, bun, gitContext}`                              | `{cacheKey, hit, secs}`; shared-lock warm path, bad-key TTL 600 s                                                        | P3    |
-| `exec`       | `{argv, cwd, env(allowlisted), timeoutS, stdin, outputMaxBytes}` | streamed output, then `@@SANDBOX-RC <rc> <secs> <cpuS> <peakRssKiB>@@`; no marker = transport error; EOF kills the group | P3    |
-| `signal`     | `{sig}`                                                          | ack (cancellation)                                                                                                       | P3    |
-| `git-in`     | thin bundle (WIP commit via temporary `GIT_INDEX_FILE`)          | `{head}`                                                                                                                 | P7    |
-| `sync-out`   | `{since}`                                                        | git bundle of new commits, or a patch for scratch; refusal list                                                          | P7    |
-| `fs`         | `{op: read\|write\|stat\|list\|glob, path}`                      | JSON, confined to the workspace                                                                                          | P9    |
-| `attach`     | `{argv, env}`                                                    | raw bidirectional stdio (ACP) or PTY                                                                                     | P9    |
-| `gc`         | none                                                             | `{removed, bytes, inodes}`; liveness-first: never deletes a workspace held by an active lease                            | P3    |
-
-"Phase" is the implementation phase that first ships the verb; a v1 node advertises only the verbs it implements, through `hello`.
-
-### 4.1 Data-plane errors
-
-```
-@@SANDBOX-ERR <reject|unavailable|tool_missing|lease_invalid|quota|preempted> msg@@
+```ts
+type SandboxExecClaimsV1 = {
+  v: 1;
+  aud: "cell:sandbox-exec";
+  node: string;
+  leaseId: string;
+  client: string;
+  kind: SandboxKind;
+  class: string;
+  workspaceKey: string;
+  verbs: [DataPlaneVerb, ...DataPlaneVerb[]]; // unique, explicit wire names
+  exp: EpochS;
+};
 ```
 
-with exit 65 or 69 from the ssh exec. These lines are between the node and the client CLI only. They never reach penumbra: the client maps each of them to a final rc or to 75 + DEFER (section 5).
+The issuer sets `exp` to the `expiresAt` returned with the token and authenticates every claim with HMAC-SHA256 and a dedicated per-node exec key. The token is two unpadded base64url segments separated by `.`: first the UTF-8 JSON claims object, then the raw MAC over the ASCII first segment. Verify the MAC in constant time before trusting claims. Key management is outside the contract. The token is not an operator or control-plane credential.
 
-### 4.2 `exec` result
+The client must present both the authorized forced-command SSH key for its identity and the token. For **every** data-plane verb (including discovery), match the audience, node and authenticated SSH client identity and compare the lease identity, owner, kind, class and workspace with the node's live lease. The requested wire verb must be in both the signed grant and the live grant. A token is multi-use only while `now < min(exp, lease.expiresAt)` and the lease remains active. A renewed lease never revives an expired token. The old token remains usable only until its own expiry and only while the lease is active. An operation already admitted is bounded by the current lease lifetime and its own timeout, not by the original token expiry.
 
-- The `@@SANDBOX-RC …@@` trailer is the only proof that the check ran to completion. A stream that ends without it is a **transport error**, never a check result.
-- Closing the exec channel (EOF) kills the job's process group.
-- A timeout is enforced on the node: it kills the group at `timeoutS` and reports rc 124 plus the timeout line (section 5).
+Grant only the wire verbs the node implements for that class and client. Grant `hello` and `version` together, and `exec` and `run` together when execution is supported. Select from the kind policy below, never from client-supplied verb lists. `gc` additionally requires an explicit node-side maintenance grant for the client, checked on each call.
+
+## 4. Data plane (protocol v3)
+
+One SSH exec per verb using the forced-command key restricted to approved client addresses. The SSH command is exactly the verb name, with no arguments. Send the token only in the first stdin line, never in the SSH command, argv, child stdin or logs.
+
+```ts
+type DataPlaneVerb =
+  | "hello"
+  | "version"
+  | "probe"
+  | "sync-plan"
+  | "sync-apply"
+  | "prepare"
+  | "exec"
+  | "run"
+  | "signal"
+  | "git-in"
+  | "sync-out"
+  | "fs"
+  | "attach"
+  | "gc";
+type Request<V extends DataPlaneVerb, Args = Record<string, never>> = {
+  verb: V;
+  execToken: string;
+  args: Args;
+};
+```
+
+The first line is one UTF-8 JSON object terminated by LF. Its verb must match the SSH command. A JSON header or structured reply line is at most 16777216 bytes, excluding LF. Reject duplicate or unknown fields (except keys of maps), unexpected bodies and invalid encoding before mutation. A structured reply is one UTF-8 JSON line on stdout and SSH exit 0. The only structured replies with byte bodies are identified below. Body lengths count raw bytes, not JSON or base64. For a request with a finite binary body, write exactly the declared bytes after the LF and then close the write half. No-body, non-streaming requests close the write half after the LF. Streaming requests follow section 4.4. Any missing, malformed or incomplete reply is not a successful operation.
+
+All file paths are workspace-relative UTF-8 POSIX paths with no leading slash, backslash, empty, `.` or `..` component, or NUL. Only a cwd or directory base may be exactly `.` to select the workspace root. Path checks apply after resolving symlinks and must not follow a link outside the workspace. Digests are 64 lowercase hex characters (SHA-256). Base64 byte strings use the standard alphabet with padding. The sync and import/export body and expanded file contents are each limited to 536870912 bytes (512 MiB), or less under node quotas. Bind all state to the authenticated lease and use exclusive workspace access for mutation. Refuse a conflicting live operation as `unavailable`.
+
+Discovery, execution and cancellation are common to all kinds. The table lists the additional verbs eligible for grants. It does not require an implementation to offer a kind or ship all its optional verbs at once. A node must not offer a kind before it can provision a workspace and run it within its policy.
+
+| Kind                                 | Workspace and dependency verbs       | Additional verbs           |
+| ------------------------------------ | ------------------------------------ | -------------------------- |
+| `check`, `build`, `eval`, `macos-ui` | `sync-plan`, `sync-apply`, `prepare` | None                       |
+| `terminal`                           | `git-in`, `prepare`                  | `sync-out`                 |
+| `agent`                              | `git-in`, `prepare`                  | `sync-out`, `fs`, `attach` |
+| `scratch`                            | `git-in`, `prepare`                  | `sync-out`                 |
+| `service`                            | None (node-provisioned image)        | None                       |
+
+`gc` is governed by the separate maintenance grant regardless of kind. A workspace is ready after a successful import or apply, or if the node provided a ready isolated workspace at grant (for example an empty scratch workspace or a provisioned service image). Reused workspaces are private to the same client and must be revalidated before reuse. Except for discovery, sync/import, signal and GC, a verb against an unready workspace returns `unavailable`.
+
+### 4.1 Discovery
+
+```ts
+type HelloRequest = Request<"hello" | "version">;
+type HelloResponse = {
+  protocol: 3;
+  contract: "v1";
+  flavour: Flavour;
+  toolchains: Toolchains;
+  root: string; // absolute path as seen inside the sandbox, not a host path
+  verbs: DataPlaneVerb[]; // unique, intersection of implemented and authorized verbs
+};
+type ProbeRequest = Request<"probe", { bun?: string }>;
+type ProbeResponse = { flavour: Flavour; toolchains: Toolchains };
+```
+
+`version` is an alias for `hello`. A client starts with either and validates both versions before any other verb. `probe` is a read-only readiness check of the leased backend and its toolchain. It takes no argv. If a Bun version is supplied, verify it inside the selected flavour and return `tool_missing` if absent. If the backend cannot serve the lease, return `unavailable`. Otherwise the structured response means ready, and lists verified tools only. Acquisition, renewal, release and lease listing are control procedures, not SSH verbs.
+
+### 4.2 Workspace delta sync
+
+```ts
+type EntryMetadata = { path: string; size: number; mtime: number; mode: number };
+type ManifestEntry = EntryMetadata &
+  ({ type: "file"; sha256: string } | { type: "directory" } | { type: "symlink"; link: string });
+type SyncPlanRequest = Request<"sync-plan", { manifest: ManifestEntry[] }>;
+type SyncPlanResponse = { planId: string; need: string[]; remove: string[] };
+type SyncApplyRequest = Request<"sync-apply", { planId: string; bytes: number }>;
+type SyncApplyResponse = { applied: number; bytes: number };
+```
+
+`manifest` is the full desired source tree, excluding the root and node-managed caches. Paths are unique and every non-root parent must be a directory entry. `size` is an integer byte count for a file and zero for other entries. `mtime` is integer Unix milliseconds and `mode` is the integer permission mask 0..0777 (octal), without special bits. Symlink mode is ignored. A `link` is the relative target interpreted from the link's parent, never absolute. It may contain `..` only if resolution stays inside the tree. Reject cycles and targets outside the workspace or through denied paths.
+
+The node compares content digests and metadata to actual retained state. `need` lists entries requiring creation or update. `remove` lists stale source entries and any old source entry whose type must change. Neither includes node-managed paths. Return both in ascending UTF-8 byte order. The plan is scoped to the lease, workspace generation and full manifest. Only the latest plan can be applied, once. Generating a plan does not modify the workspace.
+
+`sync-apply` takes exactly `bytes` of uncompressed POSIX PAX tar with exactly the entries in `need`, including when there are no entries (empty tar). Recheck lengths, type, file hashes, metadata, confinement and section 6 against the planned entries. Reject duplicates, unplanned paths, hardlinks, sparse files and special files. Publish the complete desired snapshot or invalidate the old manifest before mutation and keep the workspace unready if apply fails. The client must plan/apply again after a failure before running commands there. `applied` counts successfully applied `need` entries, not removals. The reply's `bytes` is the received archive length. Both are nonnegative integers.
+
+### 4.3 Dependency preparation
+
+```ts
+type GitOid = string; // 40 or 64 lowercase hex characters, matching the repository's object format
+type PrepareRequest = Request<
+  "prepare",
+  {
+    lockfileDigest: string;
+    bun: string;
+    gitContext: { head: GitOid; dirty: boolean } | null;
+  }
+>;
+type PrepareResponse = { cacheKey: string; hit: boolean; secs: number };
+```
+
+Prepare requires a ready workspace. Verify `lockfileDigest` against the root `bun.lock`, or `bun.lockb` if the text lockfile is absent. Refuse if both are absent or the digest differs. `gitContext` is descriptive and does not authorize fetching, checking out or running hooks. `bun` must exactly match a verified toolchain. `cacheKey` is opaque and scoped at least by client, repository namespace (use the workspace key without a repo key), backend/toolchain and dependency input digests. Never accept a cache key from the client. A verified warm hit may use a shared lock. Fill misses exclusively and publish only validated results. Quarantine a failed build of that key for 600 s and return `unavailable` during quarantine. A required cold registry fetch without that policy is `unavailable`. `secs` is nonnegative wall time for the verb, including any cache wait.
+
+### 4.4 Execution, attachment and cancellation
+
+```ts
+type ExecArgs = {
+  execId: string; // fresh per invocation, unique within this lease
+  argv: [string, ...string[]];
+  cwd: string;
+  env: Record<string, string>;
+  timeoutS: number; // positive integer, <= granted timeoutS
+  outputMaxBytes: number; // positive integer, <= granted outputMaxBytes
+};
+type ExecRequest = Request<"exec" | "run", ExecArgs & { stdin: string | null }>;
+type AttachRequest = Request<
+  "attach",
+  ExecArgs & {
+    io: { mode: "stdio" } | { mode: "pty"; cols: number; rows: number };
+  }
+>;
+type StreamResult = {
+  rc: number; // integer 0..255
+  secs: number; // nonnegative elapsed wall seconds
+  cpuS: number; // nonnegative user + system CPU seconds
+  peakRssKiB: number; // nonnegative integer KiB (2^10 bytes), zero if unavailable
+  timedOut: boolean; // decoded from the node timeout line, not inferred from rc
+};
+type SignalRequest = Request<"signal", { execId: string; sig: "SIGINT" | "SIGTERM" | "SIGKILL" }>;
+type SignalResponse = { signalled: boolean };
+```
+
+`run` is an alias for `exec`. For both `exec` and `attach`, pass argv as an argument vector, with nonempty argv[0], no NUL in any argument and no implicit shell interpolation. Resolve cwd inside the workspace. Re-check the configured environment allowlist and reject disallowed variables or credential values. For `exec`, `stdin` is base64 child input (at most 1048576 decoded bytes), or `null` for no bytes. After the header the client sends no more bytes and keeps SSH stdin open while the executor closes **child** stdin after the inline bytes.
+
+`attach` is available only for the agent kind. The bytes after the request LF go directly to child stdin. In `stdio` mode, stdout is raw (for example ACP) and stderr is separate. `pty` mode uses positive integer initial columns and rows, with terminal output (including merged child stderr) on stdout and protocol lines on SSH stderr. There is no resize or detach operation in v1. For both `exec` and `attach`, SSH stdin EOF or disconnect before completion kills the process group. The exec ID is never reused within a lease, and at most one `exec` or `attach` may be live on that lease. `signal` targets only that lease's matching live process group and returns `signalled: false` if none matches, including if it has already exited. It never targets a subsequent invocation.
+
+Stream stdout and stderr separately. Enforce the output limit on combined child bytes before adding protocol metadata. After reaching the cap, stop forwarding child bytes and keep draining until the result, without dropping protocol status. On authoritative completion, the node emits one final stderr line and exits with its `rc`:
+
+```
+@@SANDBOX-RC <rc> <secs> <cpuS> <peakRssKiB>@@
+```
+
+Use unsigned decimal numerals, no exponent, with up to three fractional digits for the seconds fields. LF terminates the line. A child killed by a signal has `rc = 128 + signal number` (OOM uses 137). If the node kills the process group at the requested `timeoutS`, it emits the section 5 timeout line immediately before the trailer and sets `rc = 124`. In that line `<argv0>` is the executable basename with control characters escaped as JSON string escapes (without surrounding quotes), and `<s>` is the requested integer timeout. A child's own exit 124 has no node timeout line. Release or lease expiry before completion yields `lease_invalid`, and preemption yields `preempted`, never a child trailer.
+
+Only the node may write unescaped protocol lines on SSH stderr. Prefix child stderr lines starting with a backslash, `@@SANDBOX-` or `sandbox-exec: ` with one backslash. If the last child stderr line lacks LF, insert a separator LF before the node marker. Decode these escapes only after parsing protocol lines. Stdout is never parsed as control. The CLI must not forward child-originated lines at column zero that could be read as DEFER or timeout markers on either stream. Only authoritative node timeout results produce the CLI timeout line. Neither a child lookalike nor the SSH exit status alone proves completion.
+
+### 4.5 Git transfer and workspace file access
+
+```ts
+type GitInRequest = Request<"git-in", { head: GitOid; bytes: number }>;
+type GitInResponse = { head: GitOid };
+type SyncOutRequest = Request<"sync-out", { since: GitOid }>;
+type WriteBackRefusal = {
+  path?: string;
+  reason: "denied-path" | "unsafe-entry" | "secret-content";
+};
+type SyncOutResponse =
+  | { format: "git-bundle"; base: GitOid; head: GitOid; bytes: number }
+  | { format: "git-patch"; base: GitOid; bytes: number }
+  | { format: "none"; base: GitOid; bytes: 0 }
+  | {
+      format: "refused";
+      base: GitOid;
+      bytes: 0;
+      refused: [WriteBackRefusal, ...WriteBackRefusal[]];
+    };
+
+type FsRequest = Request<
+  "fs",
+  | { op: "read" | "stat" | "list"; path: string }
+  | { op: "write"; path: string; data: string; mode?: number }
+  | { op: "glob"; path: string; pattern: string }
+>;
+type FsResponse =
+  | { op: "read"; data: string }
+  | { op: "write"; bytes: number }
+  | { op: "stat"; entry: ManifestEntry }
+  | { op: "list" | "glob"; paths: string[] };
+```
+
+`git-in` serves terminal, agent and scratch kinds. Send exactly `bytes` of a Git bundle with one advertised ref at `head`, a commit. The client can construct a WIP commit using a temporary index. The node may accept a thin bundle only if all prerequisites are in that client's workspace object store. Verify object integrity and validate new objects and the checkout against section 6 before publishing the ready workspace. Ignore supplied repo configuration, hooks and external filters. Submodules and special entries are not supported. A scratch client wanting write-back from an empty tree must first import an empty commit as the base.
+
+`sync-out` takes an exact base commit `since` previously imported to the lease. Reject an unknown base, or a non-ancestor base for a bundle. With no changes return `none`. For terminal and agent send a single-tip Git bundle relative to `base`, including committed changes only. For scratch send a Git binary-capable unified patch relative to `base` (including untracked eligible files). Write the structured reply line first, followed immediately by exactly `bytes` of bundle or patch; the other variants have no body. If any path fails policy, refuse the entire write-back with `format: "refused"` and no payload. Omit a refusal's `path` if it cannot be safely encoded or would disclose a credential. The client must not apply any bytes until the complete, validated reply is available. It rechecks paths and content and applies only if the local base matches, without running hooks. Check and build never grant `sync-out`.
+
+`fs` is agent-only. Read and write whole regular files as base64, at most 1048576 decoded bytes per call. Write may replace a regular file atomically or create one in an existing directory (default mode 0600 for new files, otherwise preserve mode if omitted). Stat reports the entry itself and uses manifest units and types. List returns immediate children of a directory. Glob is anchored at the directory `path`, with literal components, `*` and `?` within a component and `**` as a whole component matching zero or more components. Both return workspace-relative paths in ascending UTF-8 byte order and never descend through symlink directories. Do not allow links, protected metadata, denied paths or secret content to bypass confinement. Missing paths, incompatible entry types and invalid patterns are `reject`.
+
+### 4.6 Garbage collection
+
+```ts
+type GcRequest = Request<"gc">;
+type GcResponse = { removed: number; bytes: number; inodes: number };
+```
+
+With the separate maintenance grant, GC may collect only the caller's expired or otherwise idle, **unleased** workspaces that qualify under node retention policy. It takes no path or age selector. Re-check liveness under the same exclusion as acquire or reuse, before deletion. An active lease protects its workspace even when it has no running command. Reply counts are nonnegative integers (workspaces removed, allocated bytes and filesystem entries reclaimed). No eligible work returns three zeros. Full-node maintenance is not a client operation.
+
+### 4.7 Errors, refusal and result precedence
+
+```ts
+type DataPlaneError =
+  | { code: "reject" | "lease_invalid" | "quota"; sshExit: 65; message: string }
+  | { code: "unavailable" | "tool_missing" | "preempted"; sshExit: 69; message: string };
+```
+
+The node writes one authoritative stderr line `@@SANDBOX-ERR <code> <message>@@` (LF terminated) and exits with `sshExit`. The message is nonempty, one line, contains no control characters, marker delimiters or secrets and is never used for machine decisions. There is no successful structured result or RC trailer on error. Output already streamed before a preemption, or a partial transfer, is not a result. An incomplete or contradictory reply, including an absent trailer for `exec` or `attach` without a valid error line and matching status, is `transport`.
+
+| Node error      | Meaning                                                                             | Final CLI outcome when no other eligible node succeeds |
+| --------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `reject`        | Malformed input, missing verb grant or policy violation                             | 75 + `DEFER client_error`                              |
+| `lease_invalid` | Invalid token, wrong node/owner, or lease no longer active                          | 75 + `DEFER client_error`                              |
+| `quota`         | Requested data or operation exceeds a granted or storage limit                      | 75 + `DEFER client_error`                              |
+| `unavailable`   | Supported operation cannot be served now, or is not implemented for this node/class | 75 + `DEFER client_error`                              |
+| `tool_missing`  | Required verified toolchain is absent                                               | 75 + `DEFER ToolchainMissing`                          |
+| `preempted`     | An admitted lease was preempted during the operation                                | 75 + `DEFER preempted`                                 |
+
+Do not pass `@@SANDBOX-ERR` lines, their SSH statuses 65/69, or raw protocol text through as the check result. Control-plane admission refusals use section 3.4. Treat `tool_missing` as that node's `ToolchainMissing` refusal. SSH establishment failures use `DEFER ssh`, and version mismatch uses `DEFER ContractMismatch`. The structured write-back refusal has no execution rc. If a check wrapper encounters it before any run, it maps to `DEFER client_error`. An already final check result is not replaced by the outcome of a later release or cleanup. For a valid RC trailer, apply section 5 to the reported rc with the authoritative timeout line only. A transport drop or preemption permits at most one re-placement, only behind the existing flag.
 
 ## 5. Client CLI exit and stderr contract
 
@@ -135,7 +485,7 @@ rc = the check's own rc (test {0,1}; typecheck/lint {0,1,2})
 Rules:
 
 1. **Marker lines go to stderr**, each on its own line starting at column 0. Penumbra's reconciler path reads stderr only; the terminal path reads combined output. A marker on stdout is invisible to the reconciler.
-2. **Documented check codes.** `test`: {0, 1}. `typecheck`, `lint`: {0, 1, 2}. These mean "ran, final". A check failure is never retried.
+2. **Documented check codes.** `test`: {0, 1}. `typecheck`, `lint`: {0, 1, 2}. These mean "ran, final". A check failure is never retried. The `build` class uses {0, 1, 2} when enabled. It does not change the fixture-pinned check verdicts.
 3. **75 means did-not-run, always**, whatever the text. The DEFER line carries the reason: a `SandboxRefusal` value when every node refused, or one of `transport`, `preempted`, `client_error`, `ssh`, `disabled` for client-side and data-plane failures. Without a DEFER line penumbra still treats 75 as not run.
 4. **64 means usage**, whatever the text: a penumbra or configuration bug. Penumbra warns and falls back locally.
 5. **124 is a timeout only with the marker line.** 124 without `sandbox-exec: <argv0> timed out after` is an undocumented code.
@@ -165,11 +515,19 @@ Penumbra-side outcomes decided before the exit code is read (client disabled in 
 
 These hold in every phase and every flavour; a change that breaks one is not a v1 change.
 
-1. **No secret leaves the client host.** The `exec` env is an allowlist, re-checked on the node. Sync applies a path deny-list (`.env* *.pem id_* .npmrc credentials* .netrc`) on both sides plus a content scan for token prefixes (`ll_agt_`, `ghp_`, `gho_`, `sk-`).
+1. **No credentials are transferred as workspace or command data.** Only the authenticated protocol endpoints receive the credentials they verify. The command environment is allowlisted and re-checked on the node. Sync and workspace transfer apply a path deny-list (`.env* *.pem id_* .npmrc credentials* .netrc`) to every path component on both sides and scan content for token prefixes (`ll_agt_`, `ghp_`, `gho_`, `sk-`). `.git` is reserved metadata, not a workspace entry.
 2. **Exec needs two factors**: the forced-command ssh key restricted to the client host's addresses, and a live lease token.
 3. **The client credential is `sandbox.*` only.** It cannot call workload or model-host procedures, whose free-form binaries amount to remote code execution. The operator bearer is never given to clients; `sandbox.drain` is operator-only.
 4. **The token never appears in logs or argv**: it is sent on stdin, re-validated per verb against the lease store, and dies with the lease.
 5. **Sandboxes never see** the operator's HOME, the llamactl kubeconfig, penumbra tokens, gh/git credentials or ssh keys.
 6. **Workspace confinement.** `sync-apply` re-validates paths and symlinks and enforces the 512 MiB cap; `fs` is confined to the workspace; `gc` never deletes a workspace held by an active lease.
 7. **Write-back only through the client**: paths inside the worktree, never `.git/`, base-hash checked, hooks never run.
-8. **Network by kind.** `check`, `build` and `terminal` have no network (Linux: `--network=none`; macOS native: Seatbelt, loopback only and never to the host's service ports). Brokered and open network are separate kinds with their own credentials and are out of scope for the `check` kind.
+8. **Network by kind.** `check`, `build` and `terminal` have no runtime network (Linux: `--network=none`; macOS native: Seatbelt, loopback only and never to the host's service ports). Brokered and open runtime network are out of scope for the `check` kind. Any registry fetch is separately confined as defined in section 3.1.
+
+## 7. Decisions made in v1
+
+- **Credential binding.** Use distinct node audiences and explicit per-verb grants. Cap the control bearer at 900 s. Renewal issues a replacement lease token rather than silently extending a token's signed expiry. See [ADR 0004](../adr/0004-bind-sandbox-credentials.md).
+- **Class policy.** Apply the catalogue's fixed TTLs as absolute caps and require finite operator-set caps where the catalogue has no fixed duration. Follow ADR 0003 on macOS, with no argv-based exception. Registry access is opt-in for a separate fetch step, never runtime access. Open scratch egress needs per-lease approval.
+- **Wire naming and status.** Keep `hello` and `exec` and expose `version` and `run` as exact aliases, with `probe` a read-only per-lease check. Use one active execution per lease and target it by ID for cancellation. Use only node-owned, escaped-from-child status frames and map data-plane errors without adding CLI exit codes or DEFER reasons. A future enabled `build` class uses the existing non-test code set.
+- **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests. Bound transfers and inline data, reject partial or unsafe write-back, and use only known local Git bases. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format.
+- **Maintenance.** Require a separate grant for GC and limit it to the caller's eligible unleased workspaces. A lease token does not give the caller general node maintenance authority.
