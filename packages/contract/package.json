@@ -11,5 +11,8 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "bun --bun tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }
