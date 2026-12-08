@@ -1,16 +1,4 @@
 {
-  "compilerOptions": {
-    "target": "ES2023",
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "verbatimModuleSyntax": true,
-    "allowImportingTsExtensions": true,
-    "skipLibCheck": true,
-    "types": ["bun"],
-    "noEmit": true
-  },
-  "include": ["src", "test"]
+  "extends": "./tsconfig.base.json",
+  "include": ["scripts/**/*.ts", "test/**/*.ts"]
 }

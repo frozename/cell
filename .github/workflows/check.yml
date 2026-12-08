@@ -1,21 +1,45 @@
 name: check
+
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    # Both host OSes on every change: the isolation backends are per-OS (rootless
+    # podman on Linux, Seatbelt and VMs on macOS), and llamactl has shipped a
+    # Linux-only defect through a macOS-only gate before. Runner images are
+    # pinned so an image move cannot change the gate under a PR.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.3
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run test
+      - name: install (frozen lockfile)
+        run: bun install --frozen-lockfile
+      - name: secret scan (working tree)
+        run: bun run secrets:scan
+      - name: format
+        run: bun run format:check
+      - name: lint (zero warnings)
+        run: bun run lint
+      - name: typecheck (every project)
+        run: bun run typecheck
+      - name: test (one process per file)
+        run: bun run test

@@ -1,0 +1,15 @@
+{
+  "name": "@cell/contract",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Versioned sandbox contract: types, schemas and the contract version",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc -p tsconfig.json"
+  }
+}

@@ -1,0 +1,17 @@
+/** The sandbox contract version this package implements. Changing the contract requires a bump. */
+export const CONTRACT_VERSION = "v1";
+
+export type ContractVersion = typeof CONTRACT_VERSION;
+
+/** Isolation flavours a node can offer. Each one maps to exactly one backend directory. */
+export const FLAVOURS = ["linux-container", "darwin-native", "linux-guest", "darwin-vm"] as const;
+
+export type Flavour = (typeof FLAVOURS)[number];
+
+export function isContractVersion(value: string): value is ContractVersion {
+  return value === CONTRACT_VERSION;
+}
+
+export function isFlavour(value: string): value is Flavour {
+  return FLAVOURS.some((flavour) => flavour === value);
+}

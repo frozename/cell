@@ -1,4 +1,23 @@
 node_modules/
 dist/
+build/
+coverage/
 *.log
+*.tsbuildinfo
 .DS_Store
+.env
+.env.*
+
+# Packages export raw TypeScript from src/. A stray emit next to a source file
+# would be resolved instead of the .ts and shadow it.
+packages/*/src/**/*.js
+packages/*/src/**/*.d.ts
+
+# Bun install cache written into the checkout root.
+.bun/
+
+# Session notes, plans and lint baselines are working material, not source.
+# Kept out of the public repository.
+docs/notes/
+docs/plans/
+docs/quality/

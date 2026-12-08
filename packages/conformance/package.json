@@ -1,0 +1,19 @@
+{
+  "name": "@cell/conformance",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Conformance suite that any implementation of the sandbox contract must pass",
+  "type": "module",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@cell/contract": "workspace:*",
+    "@cell/sdk": "workspace:*"
+  }
+}

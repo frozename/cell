@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+
+import { bunVersionProblem, pinnedBunVersion } from "../scripts/bun-version.js";
+import { loadSteps, selectSteps, WORKFLOWS } from "../scripts/check-ci.js";
+import { isRecord, readJson, ROOT } from "./repo.js";
+
+// Kills: check:ci silently dropping a blocking gate that CI runs.
+test("check:ci replays every blocking CI gate", async () => {
+  const runs = (await loadSteps(ROOT)).map((step) => step.run);
+  for (const gate of [
+    "bun install --frozen-lockfile",
+    "bun run secrets:scan",
+    "bun run format:check",
+    "bun run lint",
+    "bun run typecheck",
+    "bun run test",
+    "bash scripts/test-secret-scan.sh",
+    "bun audit",
+  ]) {
+    expect({ gate, replayed: runs.some((run) => run.trim().startsWith(gate)) }).toEqual({
+      gate,
+      replayed: true,
+    });
+  }
+});
+
+// Kills: provisioning steps (CI tool downloads) replayed locally, or real gates mistaken for them.
+test("only provisioning steps are skipped", () => {
+  const workflow = {
+    jobs: {
+      a: {
+        steps: [
+          { uses: "actions/checkout" },
+          { name: "provision tool", run: "curl" },
+          { name: "lint", run: "bun run lint" },
+        ],
+      },
+    },
+  };
+  expect(selectSteps(workflow)).toEqual([{ name: "lint", run: "bun run lint" }]);
+});
+
+function listOf(value: unknown): unknown[] {
+  return Array.isArray(value) ? (value as unknown[]) : [];
+}
+
+function setupBunVersion(step: unknown): unknown[] {
+  if (!isRecord(step) || !String(step["uses"]).startsWith("oven-sh/setup-bun@")) {
+    return [];
+  }
+  return [isRecord(step["with"]) ? step["with"]["bun-version"] : undefined];
+}
+
+/** The bun-version of every oven-sh/setup-bun step in a workflow. */
+function setupBunVersions(workflow: unknown): unknown[] {
+  const jobs = isRecord(workflow) && isRecord(workflow["jobs"]) ? workflow["jobs"] : {};
+  return Object.values(jobs).flatMap((job) =>
+    listOf(isRecord(job) ? job["steps"] : undefined).flatMap((step) => setupBunVersion(step)),
+  );
+}
+
+// Kills: a workflow provisioning a Bun other than the packageManager pin.
+test("every workflow sets up the Bun that packageManager pins", async () => {
+  const pinned = pinnedBunVersion((await readJson("package.json"))["packageManager"]);
+  expect(pinned).toBe(Bun.version);
+  let found = 0;
+  for (const path of WORKFLOWS) {
+    const versions = setupBunVersions(Bun.YAML.parse(await Bun.file(join(ROOT, path)).text()));
+    found += versions.length;
+    expect({ path, versions }).toEqual({ path, versions: versions.map(() => pinned) });
+  }
+  expect(found).toBeGreaterThan(0);
+});
+
+// Kills: the version check accepting a different Bun, or a packageManager that is not an exact Bun pin.
+test("the Bun version check accepts only the exact pin", () => {
+  expect(pinnedBunVersion("bun@1.4.3")).toBe("1.4.3");
+  expect(() => pinnedBunVersion("bun@^1.4.3")).toThrow();
+  expect(() => pinnedBunVersion("npm@10.0.0")).toThrow();
+  expect(() => pinnedBunVersion(undefined)).toThrow();
+  expect(bunVersionProblem("1.4.3", "1.4.3")).toBeUndefined();
+  expect(bunVersionProblem("1.4.3", "1.3.14")).toContain("1.3.14");
+});
+
+// Kills: check:ci running its steps without first checking the Bun version.
+test("check:ci checks the pinned Bun version before any step", async () => {
+  const source = await Bun.file(join(ROOT, "scripts/check-ci.ts")).text();
+  const main = source.slice(source.indexOf("async function main"));
+  expect(main.indexOf("await assertPinnedBun(")).toBeGreaterThan(-1);
+  expect(main.indexOf("await assertPinnedBun(")).toBeLessThan(main.indexOf("loadSteps("));
+});
