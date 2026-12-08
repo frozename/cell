@@ -24,6 +24,15 @@ const request = (
   args: unknown,
 ): { verb: string; execToken: string; args: unknown } => ({ verb, execToken, args });
 
+// Kills: using a signed integer for manifest mtime in EntryMetadataSchema.
+test("manifest entries require nonnegative integer millisecond mtimes", () => {
+  const schema = contract.ManifestEntrySchema;
+  expect(schema.safeParse(file).success).toBe(true);
+  expect(schema.safeParse({ ...file, mtime: 1710000000000 }).success).toBe(true);
+  expect(schema.safeParse({ ...file, mtime: -1 }).success).toBe(false);
+  expect(schema.safeParse({ ...file, mtime: 1.5 }).success).toBe(false);
+});
+
 const requests = [
   ["HelloRequestSchema", "hello", {}, [{ x: 1 }]],
   ["HelloRequestSchema", "version", {}, [{ v: 1 }]],
