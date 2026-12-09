@@ -150,3 +150,15 @@ test("measures CPU usage around the primary command", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// Kills: memory peak is read without resetting and retaining the cgroup file descriptor.
+test("resets memory peak on the descriptor used to read the invocation peak", () => {
+  const open = EXEC_WRAPPER.indexOf("exec 4<>");
+  const reset = EXEC_WRAPPER.indexOf("printf 0 >&4");
+  const primary = EXEC_WRAPPER.indexOf('"$@" <&3');
+  const read = EXEC_WRAPPER.indexOf("read -r peak_bytes <&4");
+  expect(open).toBeGreaterThanOrEqual(0);
+  expect(reset).toBeGreaterThan(open);
+  expect(primary).toBeGreaterThan(reset);
+  expect(read).toBeGreaterThan(primary);
+});

@@ -28,7 +28,10 @@ export interface CommandResult {
   readonly streamsClosedByBound: boolean;
   /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
   readonly cpuS: number;
-  /** Diagnostic lease-scoped memory peak upper bound; zero when unavailable. */
+  /**
+   * Diagnostic cgroup memory peak since the invocation reset, or a lease-scoped upper bound
+   * when the kernel does not support resetting memory.peak; zero when unavailable.
+   */
   readonly peakRssKiB: number;
 }
 
@@ -39,7 +42,10 @@ export interface StreamingCommandResult {
     readonly rc: number;
     /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
     readonly cpuS: number;
-    /** Diagnostic lease-scoped memory peak upper bound; zero when unavailable. */
+    /**
+     * Diagnostic cgroup memory peak since the invocation reset, or a lease-scoped upper bound
+     * when the kernel does not support resetting memory.peak; zero when unavailable.
+     */
     readonly peakRssKiB: number;
     readonly timedOut: boolean;
     readonly outputLimitReached: boolean;
