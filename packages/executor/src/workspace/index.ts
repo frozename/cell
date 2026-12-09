@@ -3,7 +3,9 @@ export { calculatePlan } from "./plan.js";
 export {
   type ArchiveEntry,
   type ArchiveReader,
+  type LeaseState,
   SyncLeaseInvalid,
+  SyncPreempted,
   SyncReject,
   SyncUnavailable,
   type WorkspaceApplier,
