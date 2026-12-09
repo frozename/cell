@@ -58,7 +58,8 @@ export function assertValidExecId(execId: string): void {
 }
 
 export function confinedPath(path: string, root: string): boolean {
-  if (!isAbsolute(path) || path.includes(":") || path.includes(",")) return false;
+  if (!isAbsolute(path) || path.includes(":") || path.includes(",") || path.includes("\0"))
+    return false;
   const segments = path.slice(1).split(sep);
   if (segments.some((part) => part === ".." || part === "." || part === "")) return false;
   const pathRelative = relative(root, path);
@@ -68,6 +69,21 @@ export function confinedPath(path: string, root: string): boolean {
     !pathRelative.startsWith(`..${sep}`) &&
     !isAbsolute(pathRelative)
   );
+}
+
+export async function confinedWorkspace(path: string, root: string): Promise<string> {
+  const invalid =
+    "lease workspace root must be an existing directory beneath the configured workspaces root";
+  if (!confinedPath(path, root)) throw new Error(invalid);
+  let workspace: string;
+  let realRoot: string;
+  try {
+    [workspace, realRoot] = await Promise.all([realPath(path), realPath(root)]);
+  } catch {
+    throw new Error(invalid);
+  }
+  if (!confinedPath(workspace, realRoot)) throw new Error(invalid);
+  return workspace;
 }
 
 export function safeVolumeSource(path: string): boolean {

@@ -1,3 +1,4 @@
+import { scheduleDeadline, systemClock } from "@cell/executor";
 import { isAbsolute } from "node:path";
 
 import { MetricsTail } from "./metrics.js";
@@ -12,13 +13,13 @@ export interface CommandRequest {
   readonly metricsMarker?: string;
   readonly signal?: AbortSignal;
   readonly afterExit?: () => Promise<void>;
-  readonly onDrainTimeout?: () => Promise<void>;
+  readonly onHostDrainBound?: () => Promise<void>;
+  readonly onBackendDeadline?: () => Promise<void>;
   readonly onExit?: () => void;
 }
 
-type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
+export type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
   readonly stdin?: CommandRequest["stdin"] | ReadableStream<Uint8Array>;
-  readonly onTimeout?: () => Promise<void>;
 };
 
 export interface CommandResult {
@@ -178,7 +179,7 @@ function launchRequest(request: StreamCommandRequest): ReturnType<typeof bunProc
   return bunProcess(request);
 }
 
-const DRAIN_BOUND_MS = 250;
+const HOST_DRAIN_BOUND_MS = 250;
 const CLEANUP_BUDGET_MS = 3_000;
 
 type ProcessInput = NonNullable<ReturnType<typeof bunProcess>["stdin"]>;
@@ -220,27 +221,6 @@ function streamInput(
   }
 }
 
-function armTimeout(ms: number, expire: () => void): () => void {
-  const deadline = performance.now() + ms;
-  let timer: ReturnType<typeof setTimeout>;
-  schedule(ms);
-  return () => {
-    clearTimeout(timer);
-  };
-
-  function schedule(remaining: number): void {
-    // Native timers wrap above a signed 32-bit delay, but the lease limit need not.
-    timer = setTimeout(
-      () => {
-        const next = deadline - performance.now();
-        if (next > 0) schedule(next);
-        else expire();
-      },
-      Math.min(Math.ceil(remaining), 2_147_483_647),
-    );
-  }
-}
-
 async function finishStream(
   child: ReturnType<typeof bunProcess>,
   request: StreamCommandRequest,
@@ -265,7 +245,7 @@ async function finishStream(
   const childExit = child.exited.then((rc) => ({ rc, timedOut: false }));
   const timeout = new Promise<{ rc: number; timedOut: boolean }>((resolve) => {
     if (request.timeoutMs === undefined) return;
-    stopTimeout = armTimeout(request.timeoutMs, () => {
+    stopTimeout = scheduleDeadline(systemClock, systemClock.now(), request.timeoutMs, () => {
       child.kill();
       resolve({ rc: 124, timedOut: true });
     });
@@ -279,13 +259,13 @@ async function finishStream(
     await cleanStreamProcess(request, outcome.timedOut);
     await input.done;
     const activeDrain = getDrainTask() ?? drain();
-    let drained = await waitWithin(Promise.all(streamProgress.ended), DRAIN_BOUND_MS);
+    let drained = await waitWithin(Promise.all(streamProgress.ended), HOST_DRAIN_BOUND_MS);
     const streamsClosedByBound = !drained;
     if (!drained) {
       if (!outcome.timedOut) await cleanStreamDrain(request);
       flushTail();
       closeOutputs();
-      drained = await waitWithin(activeDrain, DRAIN_BOUND_MS);
+      drained = await waitWithin(activeDrain, HOST_DRAIN_BOUND_MS);
     }
     if (!drained) {
       child.kill();
@@ -306,13 +286,13 @@ async function finishStream(
 }
 
 async function cleanStreamProcess(request: StreamCommandRequest, timedOut: boolean): Promise<void> {
-  const cleanup = timedOut ? (request.onTimeout ?? request.onDrainTimeout) : request.afterExit;
+  const cleanup = timedOut ? request.onBackendDeadline : request.afterExit;
   if (cleanup !== undefined) await requireCleanupWithin(cleanup, Date.now() + CLEANUP_BUDGET_MS);
 }
 
 async function cleanStreamDrain(request: StreamCommandRequest): Promise<void> {
-  if (request.onDrainTimeout !== undefined)
-    await requireCleanupWithin(request.onDrainTimeout, Date.now() + CLEANUP_BUDGET_MS);
+  if (request.onHostDrainBound !== undefined)
+    await requireCleanupWithin(request.onHostDrainBound, Date.now() + CLEANUP_BUDGET_MS);
 }
 
 function enqueueCapped(

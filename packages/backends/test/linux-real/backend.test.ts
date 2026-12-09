@@ -491,11 +491,13 @@ async function executorLease(
   });
   const selected = await selectBackend(candidates, "linux-container");
   if (selected?.createLease === undefined) throw new Error("Linux executor backend unavailable");
+  const workspace = join(workspaceRoot, leaseId);
+  await mkdir(workspace);
   leases.add(leaseId);
   return await selected.createLease({
     leaseId,
     kind,
-    workspaceRoot: join(workspaceRoot, leaseId),
+    workspaceRoot: workspace,
     limits: executorLimits,
   });
 }

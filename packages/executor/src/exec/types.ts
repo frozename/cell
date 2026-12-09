@@ -2,7 +2,10 @@ import type { ExecRequest, Resources, SandboxKind, StreamResult } from "@cell/co
 
 export interface IsolationLeaseOptions {
   readonly leaseId: string;
+  /** Existing workspace prepared, retained and removed by the executor. The backend only mounts it. */
   readonly workspaceRoot: string;
+  /** Requested allowlisted image. When omitted, an image backend requires a unique allowlist entry. */
+  readonly image?: string;
   readonly kind: SandboxKind;
   readonly limits: Readonly<Resources>;
 }
@@ -16,6 +19,7 @@ export interface IsolationSpawnOptions {
   readonly env: Readonly<Record<string, string>>;
   /** Copy these bytes to the child and close its stdin on EOF without signalling it. */
   readonly stdin: ReadableStream<Uint8Array>;
+  /** The executor enforces the deadline and output cap. Backend timeout handling is only a backstop. */
   readonly limits: Readonly<Resources>;
   /** An aborted launch must not leave a process running, including if spawn is still pending. */
   readonly signal: AbortSignal;
@@ -32,10 +36,13 @@ export interface IsolationChild {
 
 export interface IsolationUnit {
   spawn(options: IsolationSpawnOptions): Promise<IsolationChild>;
-  /** With an ID, kill that invocation's group. Without one, kill the entire lease unit.
-   * Resolve only after the target is stopped, without waiting for inherited pipe EOF. */
+  /**
+   * Kill the registered invocation with the given ID, or stop the whole unit when no ID is given.
+   * Check and build reap the whole unit even for a targeted kill. Unknown IDs are a no-op.
+   * Resolve only when the target is stopped, without waiting for inherited pipe EOF.
+   */
   kill(execId?: string): Promise<void>;
-  /** Reset the lease's isolation resources before re-use. */
+  /** Release the isolation resources permanently. May repeat cleanup, but never spawn or kill again. */
   cleanup(): Promise<void>;
 }
 

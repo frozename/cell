@@ -1,6 +1,6 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
@@ -63,6 +63,7 @@ interface HarnessSettings {
   readonly runCleanupScript?: boolean;
   readonly slowReap?: boolean;
   readonly slowStopInvocation?: boolean;
+  readonly blockedStopFailure?: boolean;
   readonly imageAllowlist?: readonly string[];
   readonly envAllowlist?: readonly string[];
   readonly badInspection?: BadInspection;
@@ -185,6 +186,11 @@ function cleanupResponse(
   if (settings.cleanupToolMissing === true) return "exit 127";
   if (settings.slowStopInvocation === true)
     return "/usr/bin/printf 'cleanup delayed' >&2; /bin/sleep 5";
+  if (settings.blockedStopFailure === true) {
+    const started = join(dirname(procRoot), "stop-started");
+    const resumed = join(dirname(procRoot), "resume-stop");
+    return `: > '${started}'; while [ ! -f '${resumed}' ]; do /bin/sleep 0.01; done; exit 127`;
+  }
   if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}' "\${10}"`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
