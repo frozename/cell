@@ -9,9 +9,13 @@ import {
 } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
+function framedHello(text: string): ReturnType<typeof parseHello> {
+  return parseHello(text + "\n");
+}
+
 // Kills: decoding a version-mismatched response strictly before identifying contract drift.
 test("reports contract drift before schema errors", () => {
-  expect(() => parseHello(JSON.stringify({ contract: "v2", protocol: 3, extra: true }))).toThrow(
+  expect(() => framedHello(JSON.stringify({ contract: "v2", protocol: 3, extra: true }))).toThrow(
     ContractMismatchError,
   );
   expect(() => parseOffer(JSON.stringify({ contract: "v2", extra: true }))).toThrow(
@@ -21,8 +25,8 @@ test("reports contract drift before schema errors", () => {
 
 // Kills: accepting an extra field after the version check.
 test("strictly decodes hello after checking versions", () => {
-  expect(() => parseHello(JSON.stringify({ contract: "v1", protocol: 3, extra: true }))).toThrow();
-  expect(() => parseHello(JSON.stringify({ contract: "v1", protocol: 4 }))).toThrow();
+  expect(() => framedHello(JSON.stringify({ contract: "v1", protocol: 3, extra: true }))).toThrow();
+  expect(() => framedHello(JSON.stringify({ contract: "v1", protocol: 4 }))).toThrow();
 });
 
 // Kills: accepting a marker with different bytes, no terminating LF, or the wrong exit code.
@@ -70,7 +74,7 @@ test("maps the fixed CLI class fields", () => {
 
 // Kills: treating a well-formed unsupported protocol as malformed transport.
 test("reports unsupported protocol as contract mismatch", () => {
-  expect(() => parseHello(JSON.stringify({ contract: "v1", protocol: 4 }))).toThrow(
+  expect(() => framedHello(JSON.stringify({ contract: "v1", protocol: 4 }))).toThrow(
     ContractMismatchError,
   );
 });
@@ -110,7 +114,7 @@ test("rejects duplicate keys in the transport response", async () => {
 // Kills: losing protocol mismatch version details or treating malformed versions as mismatch.
 test("preserves protocol mismatch details", () => {
   try {
-    parseHello(JSON.stringify({ contract: "v1", protocol: 4 }));
+    framedHello(JSON.stringify({ contract: "v1", protocol: 4 }));
     throw new Error("Expected mismatch");
   } catch (error: unknown) {
     expect(error).toBeInstanceOf(ContractMismatchError);
@@ -119,11 +123,11 @@ test("preserves protocol mismatch details", () => {
       expect(error.received).toBe(4);
     }
   }
-  expect(() => parseHello(JSON.stringify({ contract: "v2", protocol: null }))).toThrow(TypeError);
+  expect(() => framedHello(JSON.stringify({ contract: "v2", protocol: null }))).toThrow(TypeError);
 });
 
 // Kills: accepting duplicate version fields in discovery responses.
 test("rejects duplicate discovery version fields", () => {
-  expect(() => parseHello('{"contract":"v1","contract":"v1","protocol":3}')).toThrow();
+  expect(() => framedHello('{"contract":"v1","contract":"v1","protocol":3}')).toThrow();
   expect(() => parseOffer('{"contract":"v1","contract":"v1"}')).toThrow();
 });

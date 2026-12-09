@@ -52,7 +52,16 @@ export function parseOffer(text: string): SandboxOffer {
   return SandboxOfferSchema.parse(value);
 }
 export function parseHello(text: string): HelloResponse {
-  const value = decodeWireJson(text);
+  if (!text.endsWith("\n")) throw new TypeError("Invalid hello framing");
+  const line = text.slice(0, -1);
+  if (
+    line !== line.trim() ||
+    line.includes("\n") ||
+    line.includes("\r") ||
+    new TextEncoder().encode(line).length > 16777216
+  )
+    throw new TypeError("Invalid hello framing");
+  const value = decodeWireJson(line);
   checkVersion(value, true);
   return HelloResponseSchema.parse(value);
 }

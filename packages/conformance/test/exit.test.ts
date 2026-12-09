@@ -9,6 +9,26 @@ const reference: CandidateAdapter = {
   nodeTimeout: isNodeTimeout,
 };
 
+// Kills: rejecting the output-limit metadata line or skipping no-marker trailer validation.
+test("detects broken output-limit and trailer handling", () => {
+  const rejectLimit: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      stderr.includes("@@SANDBOX-OUTPUT-LIMIT@@")
+        ? { kind: "transport-error", reason: "rejected" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  const skipTrailer: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      !stderr.includes("sandbox-exec: ")
+        ? { kind: "not-timeout" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(rejectLimit).length).toBeGreaterThan(0);
+  expect(checkExitTable(skipTrailer).length).toBeGreaterThan(0);
+});
+
 // Kills: omitting or misinterpreting any exit-table row or valid timeout marker.
 test("replays every exit-table row against the reference", () => {
   expect(checkExitTable(reference)).toEqual([]);

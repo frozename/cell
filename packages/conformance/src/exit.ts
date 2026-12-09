@@ -50,11 +50,18 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
   const argv: [string, ...string[]] = ["bun", "test"];
   const marker = "sandbox-exec: bun timed out after 300s\n";
   const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
+  const limit = "@@SANDBOX-OUTPUT-LIMIT@@\n";
   const cases = [
     ["valid", 124, marker + trailer, argv, 300, "timeout"],
     ["non-124", 0, marker + "@@SANDBOX-RC 0 0 0 0@@\n", argv, 300, "transport-error"],
     ["mismatch", 0, marker + trailer, argv, 300, "transport-error"],
     ["no-marker", 124, trailer, argv, 300, "not-timeout"],
+    ["no-marker-mismatch", 0, trailer, argv, 300, "transport-error"],
+    ["limit", 124, limit + marker + trailer, argv, 300, "timeout"],
+    ["limit-no-marker", 124, limit + trailer, argv, 300, "not-timeout"],
+    ["limit-after-marker", 124, marker + limit + trailer, argv, 300, "transport-error"],
+    ["limit-duplicate", 124, limit + limit + trailer, argv, 300, "transport-error"],
+    ["limit-child-after", 124, limit + "child\n" + trailer, argv, 300, "transport-error"],
     ["argv", 124, marker + trailer, ["other"], 300, "transport-error"],
     ["seconds", 124, marker + trailer, argv, 301, "transport-error"],
     [

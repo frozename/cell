@@ -10,5 +10,5 @@ test("exports the exit interpreter", () => {
 test("rejects a trailerless timeout candidate", () => {
   expect(
     sdk.isNodeTimeout(124, "sandbox-exec: bun timed out after 300s\n", ["bun", "test"], 300),
-  ).not.toBe(true);
+  ).toEqual({ kind: "transport-error", reason: "invalid RC trailer" });
 });

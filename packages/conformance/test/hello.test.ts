@@ -3,7 +3,18 @@ import { CONTRACT_VERSION } from "@cell/contract";
 import { expect, test } from "bun:test";
 
 const hello =
-  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}';
+  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}\n';
+// Kills: accepting a hello without exactly one bounded, whitespace-free JSON line.
+test("rejects malformed hello framing", () => {
+  for (const text of [
+    hello.trimEnd(),
+    hello + "\n",
+    " " + hello,
+    hello.replace("\n", " \n"),
+    " ".repeat(16777216) + hello,
+  ])
+    expect(checkHello(text).length).toBeGreaterThan(0);
+});
 // Kills: serializing raw hello wire text before parsing it.
 test("accepts a conforming raw hello", () => {
   expect(SUITE_CONTRACT).toBe(CONTRACT_VERSION);

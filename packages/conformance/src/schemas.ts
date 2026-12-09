@@ -114,6 +114,10 @@ const wireExamples: Record<SchemaKind, string> = {
 };
 
 const additional: Partial<Record<SchemaKind, readonly string[]>> = {
+  "list.response": [
+    '[{"leaseId":"lease","node":"node","expiresAt":1000,"kind":"check","class":"check-m","flavour":"linux-container","workspaceKey":"workspace","limits":{"memGiB":1,"cpuPct":1,"pids":1,"timeoutS":1,"outputMaxBytes":1},"client":"client","tag":"","createdAt":1,"preemptible":true,"state":"active"}]',
+  ],
+  "probe.response": ['{"flavour":"linux-container","toolchains":{"bun":["1.4.3"]}}'],
   "acquire.response": [
     '{"ok":true,"leaseId":"lease","node":"node","expiresAt":1000,"kind":"check","class":"check-m","flavour":"linux-container","workspaceKey":"workspace","limits":{"memGiB":1,"cpuPct":1,"pids":1,"timeoutS":1,"outputMaxBytes":1},"execToken":"eyJ2IjoxLCJhdWQiOiJjZWxsOnNhbmRib3gtZXhlYyIsIm5vZGUiOiJub2RlIiwibGVhc2VJZCI6ImxlYXNlIiwiY2xpZW50IjoiY2xpZW50Iiwia2luZCI6ImNoZWNrIiwiY2xhc3MiOiJjaGVjay1tIiwid29ya3NwYWNlS2V5Ijoid29ya3NwYWNlIiwidmVyYnMiOlsiaGVsbG8iLCJ2ZXJzaW9uIl0sImV4cCI6MTAwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ssh":{"host":"node","port":22,"user":"user","hostKeyFingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}',
   ],
@@ -199,7 +203,20 @@ const additional: Partial<Record<SchemaKind, readonly string[]>> = {
 function negativesFor(kind: SchemaKind): string[] {
   const text = wireExamples[kind];
   const negatives = ["null", "{", '{"duplicate":1,"duplicate":2}'];
-  if (text.startsWith("{")) negatives.push(text.replace("{", '{"extra":true,'));
+  if (text === "{}") negatives.push('{"extra":true}');
+  else if (text.startsWith("{")) negatives.push(text.replace("{", '{"extra":true,'));
+  if (kind === "sync-out.response")
+    negatives.push(
+      '{"format":"git-bundle","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1}',
+      '{"format":"git-patch","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":"bad"}',
+      '{"format":"refused","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":0,"refused":[]}',
+      '{"format":"none","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":"bad"}',
+    );
+  if (kind === "list.response")
+    negatives.push(
+      "[{}]",
+      '[{"leaseId":"lease","node":"node","expiresAt":1000,"kind":"check","class":"check-m","flavour":"linux-container","workspaceKey":"workspace","limits":{"memGiB":"bad","cpuPct":1,"pids":1,"timeoutS":1,"outputMaxBytes":1},"client":"client","tag":"","createdAt":1,"preemptible":true,"state":"active"}]',
+    );
   if (kind === "hello.response" || kind === "probe.response" || kind === "offer.response") {
     negatives.push(
       text.replace('"bun":[]', '"bun":"bad"'),
