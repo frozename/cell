@@ -11,8 +11,6 @@ export {
   type CreateUnitArgs,
   type LinuxBackendOptions,
   LinuxContainerBackend,
-  type ProcessHandle,
-  type ProcessLaunchRequest,
   type SpawnInArgs,
 } from "./linux/index.js";
 

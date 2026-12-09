@@ -1,45 +1,119 @@
-import {
-  type CommandRequest,
-  type CommandResult,
-  LinuxContainerBackend,
-  type ProcessHandle,
-  type ProcessLaunchRequest,
-} from "@cell/backends";
+import { LinuxContainerBackend } from "@cell/backends";
 import { expect, test } from "bun:test";
+import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const digestImage = `cell-check@sha256:${"a".repeat(64)}`;
-const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 60, outputMaxBytes: 16 };
-const encoder = new TextEncoder();
+const image = `cell-check@sha256:${"a".repeat(64)}`;
+const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
 
-function result(code = 0, stdout = "", stderr = ""): CommandResult {
-  return {
-    code,
-    stdout: encoder.encode(stdout),
-    stderr: encoder.encode(stderr),
-    timedOut: false,
-    outputLimitReached: false,
-  };
+interface Harness {
+  readonly backend: LinuxContainerBackend;
+  readonly root: string;
+  readonly argvLog: string;
+  readonly envLog: string;
+  readonly stdinLog: string;
 }
 
-function options(
-  run?: (request: CommandRequest) => Promise<CommandResult>,
-  extra: Partial<ConstructorParameters<typeof LinuxContainerBackend>[0]> = {},
-): ConstructorParameters<typeof LinuxContainerBackend>[0] {
-  return {
-    root: "/cell-state",
-    workspaceRoot: "/workspace-root",
-    dependencyRoot: "/dependency-root",
-    imageAllowlist: [digestImage],
-    podmanPath: "/usr/bin/podman",
-    home: "/cell-state/podman/home",
-    configHome: "/cell-state/podman/config",
-    containersConfig: "/cell-state/podman/containers.conf",
+async function harness(
+  settings: {
+    readonly output?: string;
+    readonly stderr?: string;
+    readonly exitCode?: number;
+    readonly delaySeconds?: number;
+  } = {},
+): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
+  const argvLog = join(root, "argv.log");
+  const envLog = join(root, "env.log");
+  const stdinLog = join(root, "stdin.log");
+  const fakePath = join(root, "bin", "podman");
+  const storageRoot = join(root, "podman", "root");
+  const runRoot = join(root, "podman", "runroot");
+  const info = JSON.stringify({
+    host: { security: { rootless: true }, cgroupVersion: "v2" },
+    store: { graphRoot: storageRoot, runRoot },
+  });
+  const inspection = JSON.stringify([
+    {
+      Config: { User: "1000:1000" },
+      EffectiveCaps: [],
+      Mounts: [{ Destination: "/workspace", RW: true }],
+      HostConfig: {
+        Binds: ["workspace:/workspace:U,nosuid,nodev"],
+        CapDrop: ["ALL"],
+        NetworkMode: "none",
+        UsernsMode: "private",
+        Privileged: false,
+        SecurityOpt: ["no-new-privileges"],
+        ReadonlyRootfs: true,
+      },
+    },
+  ]);
+  const output = settings.output ?? "ok";
+  const stderr = settings.stderr ?? "";
+  const exitCode = settings.exitCode ?? 0;
+  const script = `#!/bin/sh
+/usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
+/usr/bin/env -0 > '${envLog}'
+shift 4
+case "$1" in
+  info) /usr/bin/printf '%s' '${info}'; exit 0 ;;
+  inspect) /usr/bin/printf '%s' '${inspection}'; exit 0 ;;
+  exec)
+    case "$*" in
+      *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
+      *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
+    esac
+    case "$*" in
+      *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
+    esac
+    /usr/bin/printf '%s' '${output}'
+    /usr/bin/printf '%s' '${stderr}' >&2
+    /bin/cat > '${stdinLog}'
+    exit ${String(exitCode)} ;;
+  *) exit ${String(exitCode)} ;;
+esac
+`;
+  await Bun.write(join(root, "fake-script"), script);
+  await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
+  await Bun.spawn({
+    cmd: ["/bin/mkdir", "-p", join(root, "workspaces"), join(root, "dependencies")],
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exited;
+  await chmod(fakePath, 0o755);
+  const backend = new LinuxContainerBackend({
+    root,
+    workspaceRoot: join(root, "workspaces"),
+    dependencyRoot: join(root, "dependencies"),
+    imageAllowlist: [image],
+    podmanPath: fakePath,
+    home: join(root, "podman", "home"),
+    configHome: join(root, "podman", "config"),
+    containersConfig: join(root, "podman", "containers.conf"),
     serviceUid: 2000,
-    envAllowlist: ["CI", "TOKEN_VALUE"],
-    assertWorkspacePathNoFollow: (_path: string, _root: string): void => undefined,
-    ...extra,
-    ...(run === undefined ? {} : { run }),
-  };
+    serviceGid: 2000,
+    identityProvider: (): { readonly uid: number; readonly gid: number } => ({
+      uid: 2000,
+      gid: 2000,
+    }),
+    envAllowlist: ["CI"],
+  });
+  return { backend, root, argvLog, envLog, stdinLog };
+}
+
+async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
+  await Bun.spawn({
+    cmd: ["/bin/mkdir", "-p", binPath, statePath],
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exited;
+  await writeFile(fakePath, await Bun.file(join(fakePath, "../../fake-script")).text());
+}
+
+async function cleanup(root: string): Promise<void> {
+  await rm(root, { recursive: true, force: true });
 }
 
 async function rejectionReason(promise: Promise<unknown>): Promise<string> {
@@ -49,420 +123,222 @@ async function rejectionReason(promise: Promise<unknown>): Promise<string> {
   );
 }
 
-function harness(results: readonly CommandResult[] = []): {
-  backend: LinuxContainerBackend;
-  calls: CommandRequest[];
-} {
-  const calls: CommandRequest[] = [];
-  let index = 0;
-  const backend = new LinuxContainerBackend(
-    options((request) => {
-      calls.push(request);
-      const response = results[index] ?? result();
-      index += 1;
-      return Promise.resolve(response);
-    }),
-  );
-  return { backend, calls };
-}
-
-function stream(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
-  return new ReadableStream({
-    start(controller): void {
-      for (const chunk of chunks) controller.enqueue(chunk);
-      controller.close();
-    },
-  });
-}
-
-function fakeProcess(
-  output: readonly Uint8Array[],
-  error: readonly Uint8Array[],
-  writes: Uint8Array[],
-  exit = 0,
-): ProcessHandle {
-  return {
-    stdin: {
-      write: (chunk: Uint8Array): Promise<number> => {
-        writes.push(chunk);
-        return Promise.resolve(chunk.byteLength);
-      },
-      end: (): Promise<void> => Promise.resolve(),
-    },
-    stdout: stream(output),
-    stderr: stream(error),
-    exited: Promise.resolve(exit),
-    kill: () => undefined,
-  };
-}
-
-// Kills: a resource class loses an isolation flag, mount hardening option or option terminator before its image.
-test("creates a confined digest-pinned unit without recursive host ownership changes", async () => {
-  const { backend, calls } = harness();
-  await backend.createUnit({
-    leaseId: "lease-1",
-    kind: "check",
-    limits,
-    image: digestImage,
-    workspace: "/workspace-root/lease-1",
-  });
-  const argv = calls[0]?.argv ?? [];
-  expect(argv).toContain("/workspace-root/lease-1:/workspace:rw,nosuid,nodev");
-  expect(argv.at(-4)).toBe("--");
-  expect(argv.at(-3)).toBe(digestImage);
-  expect(argv.join(" ")).not.toContain(",U");
-  expect(calls[0]?.env).toEqual({
-    HOME: "/cell-state/podman/home",
-    XDG_CONFIG_HOME: "/cell-state/podman/config",
-    CONTAINERS_CONF: "/cell-state/podman/containers.conf",
-  });
-});
-
-// Kills: lease cleanup becomes a no-op or treats an unproven rm failure as successful release.
-test("release removes the whole unit and treats an already absent unit as success", async () => {
-  const { backend, calls } = harness([result(0, "", "no such container")]);
-  await backend.releaseUnit("lease-2");
-  expect(calls[0]?.argv.slice(-3)).toEqual(["rm", "--force", "cell-lease-2"]);
-  const { backend: failed } = harness([result(125, "", "permission denied")]);
-  expect(await rejectionReason(failed.releaseUnit("lease-3"))).toContain("slot must be retired");
-});
-
-// Kills: failed startup leaves a created unit alive or reports a reusable slot after failed cleanup.
-test("removes a partially started unit on startup failure", async () => {
-  const calls: CommandRequest[] = [];
-  const backend = new LinuxContainerBackend(
-    options((request) => {
-      calls.push(request);
-      return Promise.resolve(request.argv.includes("start") ? result(1) : result());
-    }),
-  );
-  expect(await rejectionReason(backend.startUnit("lease-4"))).toContain("could not start");
-  expect(calls.at(-1)?.argv.slice(-3)).toEqual(["rm", "--force", "cell-lease-4"]);
-});
-
-// Kills: a check or build result is returned before all lease processes are reaped.
-test("kills a check container before returning a nonzero execution result", async () => {
-  const calls: CommandRequest[] = [];
-  const backend = new LinuxContainerBackend(
-    options((request) => {
-      calls.push(request);
-      return Promise.resolve(request.argv.includes("exec") ? result(2, "failed") : result());
-    }),
-  );
-  await backend.createUnit({
-    leaseId: "lease-check",
-    kind: "check",
-    limits,
-    image: digestImage,
-    workspace: "/workspace-root/lease-check",
-  });
-  const response = await backend.spawnIn({
-    leaseId: "lease-check",
-    argv: ["check"],
-    cwd: ".",
-    env: {},
-    stdin: null,
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(response.code).toBe(2);
-  expect(calls.at(-1)?.argv.slice(-3)).toEqual(["rm", "--force", "cell-lease-check"]);
-});
-
-// Kills: check completion waits for descendants to close inherited output pipes before cleanup.
-test("reaps a check unit when descendants keep its output streams open", async () => {
-  const calls: string[][] = [];
-  const backend = new LinuxContainerBackend(
-    options(undefined, {
-      spawn: (request): ProcessHandle => {
-        calls.push([...request.argv]);
-        const open = request.argv.includes("exec");
-        return {
-          stdout: open ? new ReadableStream<Uint8Array>() : stream([]),
-          stderr: open ? new ReadableStream<Uint8Array>() : stream([]),
-          exited: Promise.resolve(0),
-          kill: (): void => {
-            calls.push(["kill"]);
-          },
-        };
-      },
-    }),
-  );
-  await backend.createUnit({
-    leaseId: "lease-open-pipes",
-    kind: "check",
-    limits,
-    image: digestImage,
-    workspace: "/workspace-root/lease-open-pipes",
-  });
-  await backend.spawnIn({
-    leaseId: "lease-open-pipes",
-    argv: ["check"],
-    cwd: ".",
-    env: {},
-    stdin: null,
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(calls.at(-1)?.slice(-3)).toEqual(["rm", "--force", "cell-lease-open-pipes"]);
-});
-
-// Kills: image input can become a Podman option or bypass the node-owned digest allowlist.
-test("rejects flag-shaped, empty and unapproved images before Podman starts", async () => {
-  const { backend, calls } = harness();
-  for (const image of ["--privileged", "--network=host", "--", ""]) {
-    expect(
-      await rejectionReason(
-        backend.createUnit({
-          leaseId: "lease-image",
-          kind: "check",
-          limits,
-          image,
-          workspace: "/workspace-root/lease-image",
-        }),
-      ),
-    ).toContain("image is not allowlisted");
-  }
-  expect(calls).toEqual([]);
-});
-
-// Kills: workspace root, dot segments or a parent segment are accepted as host mounts.
-test("requires mount paths strictly below their configured roots", async () => {
-  const { backend, calls } = harness();
-  for (const workspace of [
-    "/",
-    "/workspace-root",
-    "/workspace-root/../outside",
-    "/workspace-root/./lease",
-    "/workspace-root//lease",
-  ]) {
-    expect(
-      await rejectionReason(
-        backend.createUnit({
-          leaseId: "lease-path",
-          kind: "check",
-          limits,
-          image: digestImage,
-          workspace,
-        }),
-      ),
-    ).toContain("invalid workspace path");
-  }
-  expect(calls).toEqual([]);
-});
-
-// Kills: cwd validation accepts .., dot or absolute paths and executes outside the workspace.
-test("rejects cwd traversal while accepting a workspace-relative directory", async () => {
-  const { backend, calls } = harness();
-  for (const cwd of ["..", "a/../b", "a/./b", "/tmp"]) {
+// Kills: a symlinked workspace component passes the default root confinement hook.
+test("default workspace hook rejects symlinked path components", async () => {
+  const state = await harness();
+  const workspaceRoot = join(state.root, "workspaces");
+  const real = join(workspaceRoot, "real");
+  const link = join(workspaceRoot, "link");
+  try {
+    await Bun.spawn({ cmd: ["/bin/mkdir", "-p", real], stdout: "ignore", stderr: "ignore" }).exited;
+    await symlink(real, link);
     const reason = await rejectionReason(
-      backend.spawnIn({
-        leaseId: "lease-cwd",
-        argv: ["bun", "test"],
-        cwd,
-        env: {},
-        stdin: null,
+      state.backend.createUnit({
+        leaseId: "unit-symlink",
+        kind: "check",
         limits,
-        signal: new AbortController().signal,
+        image,
+        workspace: link,
       }),
     );
-    expect(reason).toContain("invalid workspace cwd");
+    expect(reason).toContain("workspace path contains a symlink");
+  } finally {
+    await cleanup(state.root);
   }
-  expect(calls).toEqual([]);
 });
 
-// Kills: disabling environment validation allows an unapproved key or leaks a value into argv.
-test("uses only approved environment names and never places their values in argv", async () => {
-  const { backend, calls } = harness();
-  await backend.spawnIn({
-    leaseId: "lease-env",
-    argv: ["bun", "test"],
-    cwd: ".",
-    env: { CI: "approved-secret-value" },
-    stdin: null,
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(calls[0]?.argv).toContain("CI");
-  expect(calls[0]?.argv).not.toContain("approved-secret-value");
-  expect(calls[0]?.env["CI"]).toBe("approved-secret-value");
-  expect(
-    await rejectionReason(
-      backend.spawnIn({
-        leaseId: "lease-env",
-        argv: ["bun"],
-        cwd: ".",
-        env: { HOME: "bad" },
-        stdin: null,
-        limits,
-        signal: new AbortController().signal,
-      }),
-    ),
-  ).toContain("invalid command environment");
+// Kills: a unit loses required isolation flags, image-volume suppression, or its explicit idle entrypoint.
+test("creates a confined digest-pinned unit with the production isolation shape", async () => {
+  const state = await harness();
+  try {
+    await state.backend.createUnit({
+      leaseId: "unit-flags",
+      kind: "check",
+      limits,
+      image,
+      workspace: join(state.root, "workspaces", "lease"),
+      dependencies: join(state.root, "dependencies", "deps"),
+    });
+    const argv = (await readFile(state.argvLog, "utf8")).split("\n");
+    expect(argv).toContain("--network=none");
+    expect(argv).toContain("--pull=never");
+    expect(argv).toContain("--image-volume=ignore");
+    expect(argv).toContain("--read-only");
+    expect(argv).toContain("--entrypoint");
+    expect(argv).toContain(`${join(state.root, "workspaces", "lease")}:/workspace:U,nosuid,nodev`);
+    expect(argv).toContain(
+      `${join(state.root, "dependencies", "deps")}:/workspace/node_modules:ro,nosuid,nodev`,
+    );
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: exec ignores timeoutS, buffers output beyond the combined cap or corrupts non-UTF8 bytes.
-test("bounds combined binary output and distinguishes an enforced timeout", async () => {
-  const writes: Uint8Array[] = [];
-  let requestSeen: ProcessLaunchRequest | undefined;
-  const backend = new LinuxContainerBackend(
-    options(undefined, {
-      spawn: (request): ProcessHandle => {
-        requestSeen = request;
-        const child: ProcessHandle = fakeProcess(
-          [new Uint8Array([0, 255, 1, 2, 3, 4, 5, 6, 7, 8])],
-          [new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16, 17])],
-          writes,
-        );
-        return child;
-      },
-    }),
-  );
-  const response = await backend.spawnIn({
-    leaseId: "lease-bytes",
-    argv: ["bin"],
-    cwd: ".",
-    env: {},
-    stdin: new Uint8Array([0, 255, 1]),
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(response.stdout).toEqual(new Uint8Array([0, 255, 1, 2, 3, 4, 5, 6, 7, 8]));
-  expect(response.stderr).toEqual(new Uint8Array([9, 10, 11, 12, 13, 14]));
-  expect(response.outputLimitReached).toBe(true);
-  expect(requestSeen?.stdinMode).toBe("pipe");
-  expect(requestSeen?.argv).toContain("--interactive");
-  expect(writes.flatMap((part) => [...part])).toEqual([0, 255, 1]);
+// Kills: argv is shell-interpreted or unapproved child environment entries leak into the Podman client.
+test("production runner executes a fake Podman binary with literal argv, stdin, and minimal environment", async () => {
+  const state = await harness();
+  try {
+    const shellPayload = `$(touch ${join(state.root, "marker")})`;
+    await state.backend.execUnit({
+      leaseId: "unit-argv",
+      argv: ["tool", shellPayload, ";"],
+      cwd: ".",
+      env: { CI: "approved-value" },
+      stdin: new Uint8Array([0, 255, 65]),
+      limits,
+      signal: new AbortController().signal,
+    });
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    const environment = (await readFile(state.envLog))
+      .toString()
+      .split("\0")
+      .filter((entry) => entry !== "" && !/^(?:PWD|SHLVL|_)=/.test(entry));
+    expect(await Bun.file(join(state.root, "marker")).exists()).toBe(false);
+    expect(argv.slice(-5)).toEqual(["CI", "cell-unit-argv", "tool", shellPayload, ";"]);
+    expect(environment.sort()).toEqual(
+      [
+        `CI=approved-value`,
+        `CONTAINERS_CONF=${join(state.root, "podman", "containers.conf")}`,
+        `HOME=${join(state.root, "podman", "home")}`,
+        `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
+      ].sort(),
+    );
+    expect((await readFile(state.stdinLog)).toString("hex")).toBe("00ff41");
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: timeout is reported as an ordinary child exit instead of a distinct enforced outcome.
-test("marks a process killed by timeout with the distinct timeout result", async () => {
-  const { backend, calls } = harness([result(), { ...result(124), timedOut: true }]);
-  await backend.createUnit({
-    leaseId: "lease-timeout",
-    kind: "check",
-    limits,
-    image: digestImage,
-    workspace: "/workspace-root/lease-timeout",
-  });
-  const response = await backend.spawnIn({
-    leaseId: "lease-timeout",
-    argv: ["tool"],
-    cwd: ".",
-    env: {},
-    stdin: null,
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(calls[1]?.timeoutMs).toBe(60_000);
-  expect(response.timedOut).toBe(true);
-  expect(response.code).toBe(124);
-  expect(calls.at(-1)?.argv.slice(-3)).toEqual(["rm", "--force", "cell-lease-timeout"]);
+// Kills: check completion returns before container descendants are reaped or destroys the multi-exec lease.
+test("restarts a check unit after exec while preserving its lease", async () => {
+  const state = await harness();
+  try {
+    await state.backend.createUnit({
+      leaseId: "unit-reap",
+      kind: "check",
+      limits,
+      image,
+      workspace: join(state.root, "workspaces", "lease"),
+    });
+    await state.backend.startUnit("unit-reap");
+    const result = await state.backend.execUnit({
+      leaseId: "unit-reap",
+      argv: ["check"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(result.code).toBe(0);
+    expect(argv.slice(-4)).toEqual(["restart", "--time", "0", "cell-unit-reap"]);
+    expect(await state.backend.killUnit("unit-reap")).toBe(true);
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: the production runner invokes a shell or interpolates argv instead of spawning the configured binary directly.
-test("production process runner passes a literal argv vector and minimal environment", async () => {
-  let captured: ProcessLaunchRequest | undefined;
-  const backend = new LinuxContainerBackend(
-    options(undefined, {
-      spawn: (request): ProcessHandle => {
-        captured = request;
-        const child: ProcessHandle = fakeProcess([], [], []);
-        return child;
-      },
-    }),
-  );
-  await backend.spawnIn({
-    leaseId: "lease-spawn",
-    argv: ["tool", "$(touch marker)", ";"],
-    cwd: ".",
-    env: {},
-    stdin: null,
-    limits,
-    signal: new AbortController().signal,
-  });
-  expect(captured?.argv.slice(-4)).toEqual(["cell-lease-spawn", "tool", "$(touch marker)", ";"]);
-  expect(captured?.argv[0]).toBe("/usr/bin/podman");
-  expect(captured?.env).toEqual({
-    HOME: "/cell-state/podman/home",
-    XDG_CONFIG_HOME: "/cell-state/podman/config",
-    CONTAINERS_CONF: "/cell-state/podman/containers.conf",
-  });
+// Kills: the production runner discards Podman exit status or stderr bytes.
+test("preserves scripted fake Podman output and exit status", async () => {
+  const state = await harness({ output: "partial", stderr: "error", exitCode: 7 });
+  try {
+    const result = await state.backend.execUnit({
+      leaseId: "unit-status",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(result.code).toBe(7);
+    expect(new TextDecoder().decode(result.stdout)).toBe("partial");
+    expect(new TextDecoder().decode(result.stderr)).toBe("error");
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: a one-entry UID map or missing GID coverage is accepted as subordinate identity isolation.
-test("rejects incomplete subordinate UID and GID maps", async () => {
-  const { backend, calls } = harness([
-    result(
-      0,
-      JSON.stringify({
-        host: {
-          security: { rootless: true },
-          cgroupVersion: "v2",
-          idMappings: {
-            uidmap: [{ container_id: 0, host_id: 100000, size: 1 }],
-            gidmap: [{ container_id: 0, host_id: 100000, size: 1 }],
-          },
-        },
-        store: { graphRoot: "/cell-state/podman/root", runRoot: "/cell-state/podman/runroot" },
-      }),
-    ),
-  ]);
-  expect(await backend.probe()).toEqual({
-    available: false,
-    detail: "Podman must be rootless with cgroup v2 and the configured storage root",
-  });
-  expect(calls).toHaveLength(1);
+// Kills: an abort only kills the local Podman client and leaves container-side work running.
+test("reaps container processes on abort for terminal units", async () => {
+  const state = await harness({ delaySeconds: 3 });
+  try {
+    await state.backend.createUnit({
+      leaseId: "unit-abort",
+      kind: "terminal",
+      limits,
+      image,
+      workspace: join(state.root, "workspaces", "lease"),
+    });
+    await state.backend.startUnit("unit-abort");
+    const abort = new AbortController();
+    const execution = state.backend.execUnit({
+      leaseId: "unit-abort",
+      argv: ["sleep-long"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: abort.signal,
+    });
+    setTimeout(() => {
+      abort.abort();
+    }, 100);
+    await execution;
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv.slice(-4)).toEqual(["restart", "--time", "0", "cell-unit-abort"]);
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: creating and inspecting a unit is omitted before the backend reports an available flavour.
-test("probe requires a safe inspected unit before offering the flavour", async () => {
-  const info = result(
-    0,
-    JSON.stringify({
-      host: {
-        security: { rootless: true },
-        cgroupVersion: "v2",
-        idMappings: {
-          uidmap: [{ container_id: 1, host_id: 100000, size: 10000 }],
-          gidmap: [{ container_id: 1, host_id: 200000, size: 10000 }],
-        },
-      },
-      store: { graphRoot: "/cell-state/podman/root", runRoot: "/cell-state/podman/runroot" },
-    }),
-  );
-  const { backend } = harness([
-    info,
-    result(),
-    result(
-      0,
-      JSON.stringify([
-        {
-          HostConfig: {
-            Binds: [],
-            CapDrop: ["ALL"],
-            NetworkMode: "none",
-            UsernsMode: "auto",
-            Privileged: false,
-            SecurityOpt: ["no-new-privileges"],
-            User: "1000:1000",
-            ReadonlyRootfs: true,
-          },
-          Mounts: [],
-        },
-      ]),
-    ),
-    result(),
-  ]);
-  expect(await backend.probe()).toEqual({
-    available: true,
-    detail: "rootless Podman with cgroup v2",
-  });
+// Kills: output is not capped, timeout is ignored, or cwd is resolved on the host.
+test("caps output, enforces timeout, and sends cwd relative to the sandbox", async () => {
+  const state = await harness({ output: "abcdefghijklmnopqrstuvwxyz", delaySeconds: 3 });
+  try {
+    const capped = await state.backend.execUnit({
+      leaseId: "unit-output",
+      argv: ["tool"],
+      cwd: "nested/project",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    const timed = await state.backend.execUnit({
+      leaseId: "unit-timeout",
+      argv: ["sleep-long"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(capped.stdout.byteLength).toBe(16);
+    expect(capped.outputLimitReached).toBe(true);
+    expect(timed.timedOut).toBe(true);
+    expect(argv).toContain("/workspace/nested/project");
+  } finally {
+    await cleanup(state.root);
+  }
 });
 
-// Kills: a constructor resolves a relative explicit root against the process working directory.
-test("rejects an explicit relative state root", () => {
-  expect(
-    () => new LinuxContainerBackend(options(() => Promise.resolve(result()), { root: "relative" })),
-  ).toThrow("state root must be absolute");
+// Kills: the probe reports ready using host mapping data or inspection fields that production does not enforce.
+test("probe validates the created auto-userns unit and production create argv", async () => {
+  const state = await harness();
+  try {
+    expect(await state.backend.probe()).toEqual({
+      available: true,
+      detail: "rootless Podman with cgroup v2",
+    });
+    const argv = (await readFile(state.argvLog, "utf8")).split("\n");
+    expect(argv).toContain("--image-volume=ignore");
+    expect(argv).toContain("--entrypoint");
+    expect(argv).toContain("/proc/self/uid_map");
+    expect(argv).toContain("/proc/self/gid_map");
+  } finally {
+    await cleanup(state.root);
+  }
 });

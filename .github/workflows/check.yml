@@ -43,3 +43,15 @@ jobs:
         run: bun run typecheck
       - name: test (one process per file)
         run: bun run test
+      - name: test rootless Podman backend on Linux
+        if: runner.os == 'Linux'
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          export PODMAN_TEST_ROOT="$RUNNER_TEMP/cell-podman-integration"
+          export HOME="$PODMAN_TEST_ROOT/podman/home"
+          export XDG_CONFIG_HOME="$PODMAN_TEST_ROOT/podman/config"
+          export CONTAINERS_CONF="$PODMAN_TEST_ROOT/podman/containers.conf"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME"
+          touch "$CONTAINERS_CONF"
+          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$PODMAN_TEST_ROOT/podman/runroot" pull docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6
+          bun test --config packages/backends/real-bunfig.toml packages/backends/test/linux-real/backend.ts

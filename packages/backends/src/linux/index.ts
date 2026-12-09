@@ -4,40 +4,12 @@ import type { BackendProbe, IsolationBackend } from "@cell/executor";
 import { ExecArgsSchema } from "@cell/contract";
 import { readEnv, resolveRoot } from "@cell/executor";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { getgid, getuid } from "node:process";
 
-import { containerCwd } from "./paths.js";
+import { containerCwd, podmanCreateArgv } from "./paths.js";
+import { type CommandRequest, type CommandResult, runPodmanProcess } from "./process.js";
 
-export interface CommandRequest {
-  readonly argv: readonly string[];
-  readonly stdin?: Uint8Array;
-  readonly env: Readonly<Record<string, string>>;
-  readonly timeoutMs?: number;
-  readonly outputMaxBytes?: number;
-  readonly signal?: AbortSignal;
-}
-
-export interface CommandResult {
-  readonly code: number;
-  readonly stdout: Uint8Array;
-  readonly stderr: Uint8Array;
-  readonly timedOut: boolean;
-  readonly outputLimitReached: boolean;
-}
-
-export interface ProcessHandle {
-  readonly stdin?: { write(bytes: Uint8Array): Promise<number>; end(): Promise<void> };
-  readonly stdout: ReadableStream<Uint8Array>;
-  readonly stderr: ReadableStream<Uint8Array>;
-  readonly exited: Promise<number>;
-  kill(): void;
-}
-
-export interface ProcessLaunchRequest {
-  readonly argv: readonly string[];
-  readonly env: Readonly<Record<string, string>>;
-  readonly stdinMode: "ignore" | "pipe";
-  readonly signal?: AbortSignal;
-}
+export type { CommandRequest, CommandResult } from "./process.js";
 
 export interface LinuxBackendOptions {
   readonly root?: string;
@@ -49,10 +21,10 @@ export interface LinuxBackendOptions {
   readonly configHome: string;
   readonly containersConfig: string;
   readonly serviceUid: number;
+  readonly serviceGid: number;
+  readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   readonly envAllowlist: readonly string[];
-  readonly assertWorkspacePathNoFollow: (path: string, root: string) => void;
-  readonly run?: (request: CommandRequest) => Promise<CommandResult>;
-  readonly spawn?: (request: ProcessLaunchRequest) => ProcessHandle;
+  readonly assertWorkspacePathNoFollow?: (path: string, root: string) => Promise<void>;
 }
 
 export interface CreateUnitArgs {
@@ -85,16 +57,15 @@ interface PodmanInfo {
   readonly host?: {
     readonly security?: { readonly rootless?: boolean };
     readonly cgroupVersion?: string;
-    readonly idMappings?: {
-      readonly uidmap?: readonly IdMap[];
-      readonly gidmap?: readonly IdMap[];
-    };
   };
   readonly store?: { readonly graphRoot?: string; readonly runRoot?: string };
 }
 
 interface Inspection {
-  readonly Mounts?: readonly unknown[];
+  readonly Mounts?: readonly { readonly Destination?: string; readonly RW?: boolean }[];
+  readonly Config?: { readonly User?: string };
+  readonly EffectiveCaps?: readonly string[];
+  readonly IdMappings?: { readonly UIDMap?: readonly IdMap[]; readonly GIDMap?: readonly IdMap[] };
   readonly HostConfig?: {
     readonly Binds?: readonly string[];
     readonly CapDrop?: readonly string[];
@@ -108,9 +79,6 @@ interface Inspection {
 }
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
-const DEFAULT_OUTPUT_MAX = 1_048_576;
-const OUTPUT_DRAIN_GRACE_MS = 50;
-const IMAGE_COMMAND = ["sleep", "infinity"];
 const RESERVED_ENV = new Set([
   "CONTAINER_HOST",
   "CONTAINERS_CONF",
@@ -121,159 +89,13 @@ const RESERVED_ENV = new Set([
   "PATH",
   "XDG_CONFIG_HOME",
 ]);
+
 function text(value: Uint8Array): string {
   return new TextDecoder().decode(value);
 }
-
-async function collect(
-  stream: ReadableStream<Uint8Array>,
-  state: { chunks: Uint8Array[] },
-  budget: { count: number; cap: number; hit: boolean },
-): Promise<void> {
-  const reader = stream.getReader();
-  try {
-    let done = false;
-    while (!done) {
-      const read = await reader.read();
-      if (read.done) {
-        done = true;
-        continue;
-      }
-      const value = read.value;
-      const remaining = Math.max(budget.cap - budget.count, 0);
-      const accepted = value.slice(0, remaining);
-      if (accepted.byteLength > 0) {
-        state.chunks.push(accepted);
-        budget.count += accepted.byteLength;
-      }
-      if (value.byteLength > remaining || budget.count === budget.cap) budget.hit = true;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
-  const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
-  const result = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return result;
-}
-
-async function runProcess(
-  request: CommandRequest,
-  spawn: (request: CommandRequest) => ProcessHandle,
-): Promise<CommandResult> {
-  const child = spawn(request);
-  const cap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
-  const output = { chunks: [] as Uint8Array[] };
-  const error = { chunks: [] as Uint8Array[] };
-  const budget = { count: 0, cap, hit: false };
-  const timeout = { occurred: false };
-  const outputDrain = collect(child.stdout, output, budget).catch(() => undefined);
-  const errorDrain = collect(child.stderr, error, budget).catch(() => undefined);
-  const input = async (): Promise<void> => {
-    if (request.stdin === undefined) return;
-    if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
-    let offset = 0;
-    while (offset < request.stdin.byteLength) {
-      const written = await child.stdin.write(request.stdin.slice(offset));
-      offset += written;
-    }
-    await child.stdin.end();
-  };
-  const inputTask = input();
-  const exited = Promise.all([child.exited, inputTask]).then(([code]) => ({ code }));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<{ code: number }>((resolve) => {
-    if (request.timeoutMs === undefined) return;
-    timer = setTimeout(() => {
-      timeout.occurred = true;
-      child.kill();
-      resolve({ code: 124 });
-    }, request.timeoutMs);
-  });
-  try {
-    const outcome = await (request.timeoutMs === undefined
-      ? exited
-      : Promise.race([exited, timedOut]));
-    if (!timeout.occurred) {
-      let drainTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.all([outputDrain, errorDrain]),
-        new Promise<void>((resolve) => {
-          drainTimer = setTimeout(resolve, OUTPUT_DRAIN_GRACE_MS);
-        }),
-      ]);
-      if (drainTimer !== undefined) clearTimeout(drainTimer);
-    }
-    const stdout = joinBytes(output.chunks);
-    const stderr = joinBytes(error.chunks);
-    return {
-      code: timeout.occurred ? 124 : outcome.code,
-      stdout,
-      stderr,
-      timedOut: timeout.occurred,
-      outputLimitReached: budget.hit,
-    };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-function bunSpawn(
-  request: CommandRequest,
-  spawn: (request: ProcessLaunchRequest) => ProcessHandle,
-): ProcessHandle {
-  if (request.argv.length === 0 || !isAbsolute(request.argv[0] ?? ""))
-    throw new Error("Podman path must be absolute");
-  return spawn({
-    argv: [...request.argv],
-    env: { ...request.env },
-    stdinMode: request.stdin === undefined ? "ignore" : "pipe",
-    ...(request.signal === undefined ? {} : { signal: request.signal }),
-  });
-}
-
-function bunProcess(request: ProcessLaunchRequest): ProcessHandle {
-  const child = Bun.spawn({
-    cmd: [...request.argv],
-    env: { ...request.env },
-    stdin: request.stdinMode,
-    stdout: "pipe",
-    stderr: "pipe",
-    ...(request.signal === undefined ? {} : { signal: request.signal }),
-  });
-  const input = child.stdin;
-  return {
-    ...(input === undefined
-      ? {}
-      : {
-          stdin: {
-            write: async (value: Uint8Array): Promise<number> => await input.write(value),
-            end: async (): Promise<void> => {
-              await input.end();
-            },
-          },
-        }),
-    stdout: child.stdout,
-    stderr: child.stderr,
-    exited: child.exited,
-    kill: (): void => {
-      child.kill();
-    },
-  };
-}
-
-function isSubordinateMap(info: PodmanInfo, serviceUid: number): boolean {
-  const uid = info.host?.idMappings?.uidmap ?? [];
-  const gid = info.host?.idMappings?.gidmap ?? [];
-  const covers = (maps: readonly IdMap[]): boolean =>
-    maps.some((mapping) => {
+function mapsServiceIdentity(maps: readonly IdMap[] | undefined, serviceId: number): boolean {
+  return (
+    maps?.some((mapping) => {
       const containerId = mapping.container_id;
       const hostId = mapping.host_id;
       const size = mapping.size;
@@ -281,14 +103,12 @@ function isSubordinateMap(info: PodmanInfo, serviceUid: number): boolean {
         containerId !== undefined &&
         hostId !== undefined &&
         size !== undefined &&
-        containerId > 0 &&
         containerId <= 1000 &&
         containerId + size > 1000 &&
-        hostId > 0 &&
-        hostId + (1000 - containerId) !== serviceUid
+        hostId + (1000 - containerId) !== serviceId
       );
-    });
-  return covers(uid) && covers(gid);
+    }) ?? false
+  );
 }
 
 function safeLeaseName(leaseId: string): string {
@@ -313,8 +133,64 @@ function parseJson(value: Uint8Array): unknown {
   return JSON.parse(text(value)) as unknown;
 }
 
+function parseProcMap(value: string): readonly IdMap[] | undefined {
+  const rows = value
+    .trim()
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).map(Number));
+  if (rows.some((row) => row.length !== 3 || row.some((entry) => !Number.isSafeInteger(entry))))
+    return undefined;
+  const maps: IdMap[] = [];
+  for (const row of rows) {
+    const container_id = row[0];
+    const host_id = row[1];
+    const size = row[2];
+    if (container_id === undefined || host_id === undefined || size === undefined) return undefined;
+    maps.push({ container_id, host_id, size });
+  }
+  return maps;
+}
+
+export async function assertWorkspacePathNoFollow(path: string, root: string): Promise<void> {
+  if (!confinedPath(path, root)) throw new Error("workspace path must be beneath its root");
+  const symlink = async (value: string): Promise<boolean> =>
+    (await Bun.spawn({
+      cmd: ["/bin/test", "-L", value],
+      env: { PATH: "/usr/bin:/bin" },
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exited) === 0;
+  const directory = async (value: string): Promise<boolean> =>
+    (await Bun.spawn({
+      cmd: ["/bin/test", "-d", value],
+      env: { PATH: "/usr/bin:/bin" },
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exited) === 0;
+  if ((await symlink(root)) || !(await directory(root)))
+    throw new Error("workspace root must be a real directory");
+  let current = root;
+  for (const segment of relative(root, path).split(sep)) {
+    current = join(current, segment);
+    if (await symlink(current)) throw new Error("workspace path contains a symlink");
+  }
+}
+
 function safeToRemove(code: number, stderr: Uint8Array): boolean {
   return code === 0 || /no such container|container .* not found/i.test(text(stderr));
+}
+
+function hasSafeRuntimeInfo(info: PodmanInfo, storageRoot: string, runRoot: string): boolean {
+  return (
+    info.host?.security?.rootless === true &&
+    info.host.cgroupVersion === "v2" &&
+    info.store?.graphRoot === storageRoot &&
+    info.store.runRoot === runRoot
+  );
+}
+
+function isDigestImage(image: string | undefined): image is string {
+  return image !== undefined && !image.startsWith("-") && /^.+@sha256:[a-f0-9]{64}$/.test(image);
 }
 
 /** Rootless Podman backend with one fresh container per lease. */
@@ -327,8 +203,10 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly podmanPath: string;
   private readonly childEnvironment: Readonly<Record<string, string>>;
   private readonly serviceUid: number;
+  private readonly serviceGid: number;
+  private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
-  private readonly assertWorkspacePathNoFollow: (path: string, root: string) => void;
+  private readonly assertWorkspacePathNoFollow: (path: string, root: string) => Promise<void>;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
@@ -365,6 +243,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       CONTAINERS_CONF: options.containersConfig,
     };
     this.serviceUid = options.serviceUid;
+    this.serviceGid = options.serviceGid;
+    this.identityProvider = options.identityProvider;
     this.envAllowlist = new Set(options.envAllowlist);
     if (
       options.envAllowlist.some(
@@ -372,15 +252,12 @@ export class LinuxContainerBackend implements IsolationBackend {
       )
     )
       throw new Error("invalid command environment allowlist");
-    // Lexical checks cannot close a symlink race; the workspace layer owns no-follow resolution.
-    this.assertWorkspacePathNoFollow = options.assertWorkspacePathNoFollow;
+    // The workspace layer owns race-safe resolution after this component-wise no-follow check.
+    this.assertWorkspacePathNoFollow =
+      options.assertWorkspacePathNoFollow ?? assertWorkspacePathNoFollow;
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = join(this.root, "podman", "runroot");
-    const spawn = options.spawn ?? bunProcess;
-    this.run =
-      options.run ??
-      ((request): Promise<CommandResult> =>
-        runProcess(request, (command) => bunSpawn(command, spawn)));
+    this.run = (request): Promise<CommandResult> => runPodmanProcess(request);
   }
 
   private base(argv: readonly string[], extras: Partial<CommandRequest> = {}): CommandRequest {
@@ -396,56 +273,78 @@ export class LinuxContainerBackend implements IsolationBackend {
       const result = await this.run(this.base(["info", "--format", "json"]));
       if (result.code !== 0) return { available: false, detail: "Podman probe failed" };
       const info = parseJson(result.stdout) as PodmanInfo;
-      const valid =
-        info.host?.security?.rootless === true &&
-        info.host.cgroupVersion === "v2" &&
-        info.store?.graphRoot === this.storageRoot &&
-        info.store.runRoot === this.runRoot &&
-        isSubordinateMap(info, this.serviceUid);
-      if (!valid) return { available: false, detail: UNAVAILABLE };
-      const probeImage = [...this.images][0];
-      if (
-        probeImage === undefined ||
-        probeImage.startsWith("-") ||
-        !/^.+@sha256:[a-f0-9]{64}$/.test(probeImage)
-      )
+      if (!hasSafeRuntimeInfo(info, this.storageRoot, this.runRoot))
         return { available: false, detail: UNAVAILABLE };
+      const probeImage = [...this.images][0];
+      if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
       const unit = "cell-probe";
+      const probeWorkspace = join(this.root, "podman", "probe-workspace");
+      const madeWorkspace = await Bun.spawn({
+        cmd: ["/bin/mkdir", "-p", probeWorkspace],
+        env: { PATH: "/usr/bin:/bin" },
+        stdout: "ignore",
+        stderr: "ignore",
+      }).exited;
+      if (madeWorkspace !== 0) return { available: false, detail: UNAVAILABLE };
+      const limits: Resources = {
+        memGiB: 1,
+        cpuPct: 100,
+        pids: 32,
+        timeoutS: 5,
+        outputMaxBytes: 4096,
+      };
       const created = await this.run(
-        this.base([
-          "create",
-          "--name",
-          unit,
-          "--network=none",
-          "--cap-drop=ALL",
-          "--security-opt=no-new-privileges",
-          "--userns=auto",
-          "--user=1000:1000",
-          "--",
-          probeImage,
-          ...IMAGE_COMMAND,
-        ]),
+        this.base(
+          podmanCreateArgv({
+            container: unit,
+            image: probeImage,
+            workspace: probeWorkspace,
+            limits,
+          }),
+        ),
       );
-      if (created.code !== 0) return { available: false, detail: UNAVAILABLE };
+      if (created.code !== 0) {
+        await this.remove(unit);
+        await this.removeProbeWorkspace(probeWorkspace);
+        return { available: false, detail: UNAVAILABLE };
+      }
       let inspectionSafe = false;
       try {
+        const started = await this.run(this.base(["start", unit]));
         const inspected = await this.run(this.base(["inspect", unit]));
         const values = parseJson(inspected.stdout) as Inspection[];
         const config = values[0]?.HostConfig;
+        const identity = this.identityProvider();
+        const uidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/uid_map"]));
+        const gidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/gid_map"]));
+        const uidMap = uidCheck.code === 0 ? parseProcMap(text(uidCheck.stdout)) : undefined;
+        const gidMap = gidCheck.code === 0 ? parseProcMap(text(gidCheck.stdout)) : undefined;
         const safe =
+          identity.uid === this.serviceUid &&
+          identity.gid === this.serviceGid &&
+          started.code === 0 &&
           inspected.code === 0 &&
           config?.NetworkMode === "none" &&
           config.Privileged === false &&
           config.CapDrop?.includes("ALL") === true &&
-          config.UsernsMode === "auto" &&
-          config.User === "1000:1000" &&
-          config.Binds?.length === 0 &&
+          config.UsernsMode === "private" &&
+          values[0]?.Config?.User === "1000:1000" &&
+          values.length === 1 &&
+          values[0].EffectiveCaps?.length === 0 &&
+          config.Binds?.length === 1 &&
           config.ReadonlyRootfs === true &&
-          values[0]?.Mounts?.length === 0 &&
-          config.SecurityOpt?.includes("no-new-privileges") === true;
+          values[0].Mounts?.some(
+            (mount) => mount.Destination === "/workspace" && mount.RW === true,
+          ) === true &&
+          config.SecurityOpt?.some((option) => option.includes("no-new-privileges")) === true &&
+          uidMap !== undefined &&
+          gidMap !== undefined &&
+          mapsServiceIdentity(uidMap, identity.uid) &&
+          mapsServiceIdentity(gidMap, identity.gid);
         inspectionSafe = safe;
       } finally {
         inspectionSafe = inspectionSafe && (await this.remove(unit));
+        inspectionSafe = inspectionSafe && (await this.removeProbeWorkspace(probeWorkspace));
       }
       if (!inspectionSafe) return { available: false, detail: UNAVAILABLE };
       return { available: true, detail: "rootless Podman with cgroup v2" };
@@ -469,41 +368,19 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("image is not allowlisted");
     if (!confinedPath(args.workspace, this.workspaceRoot))
       throw new Error("invalid workspace path");
-    this.assertWorkspacePathNoFollow(args.workspace, this.workspaceRoot);
+    await this.assertWorkspacePathNoFollow(args.workspace, this.workspaceRoot);
     if (args.dependencies !== undefined) {
       if (!confinedPath(args.dependencies, this.dependencyRoot))
         throw new Error("invalid dependency path");
-      this.assertWorkspacePathNoFollow(args.dependencies, this.dependencyRoot);
+      await this.assertWorkspacePathNoFollow(args.dependencies, this.dependencyRoot);
     }
-    const argv = [
-      "create",
-      "--name",
+    const argv = podmanCreateArgv({
       container,
-      "--network=none",
-      "--pull=never",
-      "--cap-drop=ALL",
-      "--security-opt=no-new-privileges",
-      "--read-only",
-      "--tmpfs",
-      "/tmp:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777",
-      "--tmpfs",
-      "/home/sandbox:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700",
-      "--env",
-      "HOME=/home/sandbox",
-      "--pids-limit",
-      String(args.limits.pids),
-      "--memory",
-      `${String(args.limits.memGiB)}g`,
-      "--cpus",
-      String(args.limits.cpuPct / 100),
-      "--userns=auto",
-      "--user=1000:1000",
-      "--volume",
-      `${args.workspace}:/workspace:rw,nosuid,nodev`,
-    ];
-    if (args.dependencies !== undefined)
-      argv.push("--volume", `${args.dependencies}:/workspace/node_modules:ro,nosuid,nodev`);
-    argv.push("--workdir", "/workspace", "--", args.image, ...IMAGE_COMMAND);
+      image: args.image,
+      workspace: args.workspace,
+      limits: args.limits,
+      ...(args.dependencies === undefined ? {} : { dependencies: args.dependencies }),
+    });
     try {
       const created = await this.run(this.base(argv));
       if (created.code !== 0) throw new Error("could not create isolation unit");
@@ -530,6 +407,7 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
     const cwd = containerCwd(args.cwd);
+    // Resolving this path inside the isolation unit keeps symlink targets within the container boundary.
     const checked = ExecArgsSchema.safeParse({
       execId: "backend",
       argv: args.argv,
@@ -558,6 +436,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       env[key] = value;
     }
     argv.push(container, ...args.argv);
+    const kind = this.kinds.get(args.leaseId);
     const request: CommandRequest = {
       argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
       env,
@@ -565,18 +444,23 @@ export class LinuxContainerBackend implements IsolationBackend {
       timeoutMs: args.limits.timeoutS * 1000,
       outputMaxBytes: args.limits.outputMaxBytes,
       signal: args.signal,
+      afterExit: async (): Promise<void> => {
+        if (kind === "check" || kind === "build" || args.signal.aborted) {
+          await this.reap(args.leaseId);
+        }
+      },
+      onDrainTimeout: async (): Promise<void> => {
+        await this.reap(args.leaseId);
+      },
     };
-    const kind = this.kinds.get(args.leaseId);
     let result: CommandResult;
     try {
       result = await this.run(request);
     } catch (error) {
       if (kind === "check" || kind === "build" || args.signal.aborted)
-        await this.requireKill(args.leaseId);
+        await this.requireReap(args.leaseId);
       throw error;
     }
-    if (kind === "check" || kind === "build" || result.timedOut)
-      await this.requireKill(args.leaseId);
     return result;
   }
 
@@ -585,13 +469,39 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async killUnit(leaseId: string): Promise<boolean> {
-    return await this.remove(safeLeaseName(leaseId));
+    const removed = await this.remove(safeLeaseName(leaseId));
+    if (removed) this.kinds.delete(leaseId);
+    return removed;
   }
 
   async releaseUnit(leaseId: string): Promise<void> {
     const removed = await this.killUnit(leaseId);
     if (!removed) throw new Error("slot must be retired: unit cleanup could not be proven");
     this.kinds.delete(leaseId);
+  }
+
+  async reap(leaseId: string): Promise<void> {
+    // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
+    const restarted = await this.run(
+      this.base(["restart", "--time", "0", safeLeaseName(leaseId)], {
+        timeoutMs: 10_000,
+        outputMaxBytes: 4096,
+      }),
+    );
+    if (restarted.code !== 0)
+      throw new Error("slot must be retired: lease processes could not be reaped");
+  }
+
+  async removeWorkspaceTree(path: string): Promise<void> {
+    if (!confinedPath(path, this.workspaceRoot)) throw new Error("invalid workspace path");
+    await this.assertWorkspacePathNoFollow(path, this.workspaceRoot);
+    const removed = await this.run(
+      this.base(["unshare", "/bin/rm", "-rf", "--", path], {
+        timeoutMs: 30_000,
+        outputMaxBytes: 4096,
+      }),
+    );
+    if (removed.code !== 0) throw new Error("workspace tree could not be removed");
   }
 
   async cleanup(leaseId: string): Promise<void> {
@@ -601,7 +511,10 @@ export class LinuxContainerBackend implements IsolationBackend {
   private async remove(container: string): Promise<boolean> {
     try {
       const removed = await this.run(
-        this.base(["rm", "--force", container], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+        this.base(["rm", "--force", "--volumes", "--time", "0", container], {
+          timeoutMs: 10_000,
+          outputMaxBytes: 4096,
+        }),
       );
       return safeToRemove(removed.code, removed.stderr);
     } catch {
@@ -609,10 +522,28 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
   }
 
-  private async requireKill(leaseId: string): Promise<void> {
-    if (!(await this.killUnit(leaseId)))
-      throw new Error("slot must be retired: unit cleanup could not be proven");
-    this.kinds.delete(leaseId);
+  private async removeProbeWorkspace(path: string): Promise<boolean> {
+    try {
+      const removed = await this.run(
+        this.base(["unshare", "/bin/rm", "-rf", "--", path], {
+          timeoutMs: 10_000,
+          outputMaxBytes: 4096,
+        }),
+      );
+      return removed.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private async requireReap(leaseId: string): Promise<void> {
+    try {
+      await this.reap(leaseId);
+    } catch (error) {
+      throw new Error("slot must be retired: lease processes could not be reaped", {
+        cause: error,
+      });
+    }
   }
 }
 
@@ -620,6 +551,14 @@ export class LinuxContainerBackend implements IsolationBackend {
 export function linuxBackends(options?: LinuxBackendOptions): readonly IsolationBackend[] {
   if (options !== undefined) return [new LinuxContainerBackend(options)];
   const root = readEnv("CELL_ROOT") ?? resolveRoot();
+  const identityProvider = (): { readonly uid: number; readonly gid: number } => {
+    const uid = getuid?.();
+    const gid = getgid?.();
+    if (uid === undefined || gid === undefined)
+      throw new Error("Linux service identity is unavailable");
+    return { uid, gid };
+  };
+  const serviceIdentity = identityProvider();
   return [
     new LinuxContainerBackend({
       root,
@@ -630,12 +569,11 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
       home: join(root, "podman", "home"),
       configHome: join(root, "podman", "config"),
       containersConfig: join(root, "podman", "containers.conf"),
-      serviceUid: 0,
+      serviceUid: serviceIdentity.uid,
+      serviceGid: serviceIdentity.gid,
+      identityProvider,
       envAllowlist: [],
-      assertWorkspacePathNoFollow: (path: string, pathRoot: string): void => {
-        if (!confinedPath(path, pathRoot))
-          throw new Error("workspace no-follow resolver is required");
-      },
+      assertWorkspacePathNoFollow,
     }),
   ];
 }

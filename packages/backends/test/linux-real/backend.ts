@@ -1,0 +1,218 @@
+import { type CommandResult, LinuxContainerBackend, type SpawnInArgs } from "@cell/backends";
+import { expect, test } from "bun:test";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getgid, getuid } from "node:process";
+
+const image =
+  "docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6";
+const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 2, outputMaxBytes: 128 };
+
+interface InspectedUnit {
+  readonly Config: { readonly User: string; readonly Volumes?: Readonly<Record<string, unknown>> };
+  readonly EffectiveCaps: readonly string[];
+  readonly HostConfig: {
+    readonly NetworkMode: string;
+    readonly ReadonlyRootfs: boolean;
+    readonly UsernsMode: string;
+  };
+  readonly Mounts: readonly { readonly Destination: string }[];
+}
+
+async function podman(root: string, args: readonly string[]): Promise<string> {
+  const child = Bun.spawn({
+    cmd: [
+      "/usr/bin/podman",
+      "--root",
+      join(root, "podman", "root"),
+      "--runroot",
+      join(root, "podman", "runroot"),
+      ...args,
+    ],
+    env: {
+      HOME: join(root, "podman", "home"),
+      XDG_CONFIG_HOME: join(root, "podman", "config"),
+      CONTAINERS_CONF: join(root, "podman", "containers.conf"),
+      PATH: "/usr/bin:/bin",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const output = await new Response(child.stdout).text();
+  const code = await child.exited;
+  if (code !== 0) throw new Error("Podman inspection command failed");
+  return output;
+}
+
+function serviceIdentity(): { readonly uid: number; readonly gid: number } {
+  const uid = getuid?.();
+  const gid = getgid?.();
+  if (uid === undefined || gid === undefined)
+    throw new Error("Linux service identity is unavailable");
+  return { uid, gid };
+}
+
+function request(leaseId: string, signal: AbortSignal = new AbortController().signal): SpawnInArgs {
+  return {
+    leaseId,
+    argv: ["/bin/sh", "-c", "true"] as [string, ...string[]],
+    cwd: ".",
+    env: {},
+    stdin: null,
+    limits,
+    signal,
+  };
+}
+
+async function exec(
+  backend: LinuxContainerBackend,
+  leaseId: string,
+  argv: [string, ...string[]],
+): Promise<CommandResult> {
+  return await backend.execUnit({ ...request(leaseId), argv });
+}
+
+async function assertContainerIsolation(
+  backend: LinuxContainerBackend,
+  inspect: readonly InspectedUnit[],
+  serviceUid: number,
+): Promise<void> {
+  expect(inspect[0]?.HostConfig.NetworkMode).toBe("none");
+  expect(inspect[0]?.HostConfig.ReadonlyRootfs).toBe(true);
+  expect(inspect[0]?.HostConfig.UsernsMode).toBe("private");
+  expect(inspect[0]?.EffectiveCaps).toEqual([]);
+  expect(inspect[0]?.Config.User).toBe("1000:1000");
+  expect(inspect[0]?.Config.Volumes?.["/data"]).toBeDefined();
+  expect(inspect[0]?.Mounts.some((mount) => mount.Destination === "/data")).toBe(false);
+  expect((await exec(backend, "real", ["id", "-u"])).stdout).toEqual(
+    new TextEncoder().encode("1000\n"),
+  );
+  const uidMap = await exec(backend, "real", ["cat", "/proc/self/uid_map"]);
+  const mappings = new TextDecoder()
+    .decode(uidMap.stdout)
+    .trim()
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).map(Number));
+  const appMapping = mappings.find(
+    ([containerId, , size]) =>
+      containerId !== undefined &&
+      size !== undefined &&
+      containerId <= 1000 &&
+      containerId + size > 1000,
+  );
+  expect(appMapping).toBeDefined();
+  expect((appMapping?.[1] ?? serviceUid) + (1000 - (appMapping?.[0] ?? 0))).not.toBe(serviceUid);
+  const route = await exec(backend, "real", ["cat", "/proc/net/route"]);
+  expect(route.stdout.byteLength).toBeGreaterThan(0);
+  expect(new TextDecoder().decode(route.stdout)).not.toContain("00000000");
+  expect(
+    (await exec(backend, "real", ["/bin/sh", "-c", "grep ' / / ro,' /proc/self/mountinfo"])).code,
+  ).toBe(0);
+  expect((await exec(backend, "real", ["/bin/sh", "-c", "touch /workspace/writable"])).code).toBe(
+    0,
+  );
+}
+
+async function assertCheckReapingAndLimits(backend: LinuxContainerBackend): Promise<void> {
+  const overflow = await exec(backend, "real", ["/bin/sh", "-c", "head -c 4096 /dev/zero"]);
+  expect(overflow.stdout.byteLength).toBe(128);
+  expect(overflow.outputLimitReached).toBe(true);
+  const child = await exec(backend, "real", [
+    "/bin/sh",
+    "-c",
+    "sleep 30 >/dev/null 2>&1 & echo $! > /workspace/check.pid; exit 0",
+  ]);
+  expect(child.code).toBe(0);
+  expect(child.timedOut).toBe(false);
+  const deadAfterReap = await exec(backend, "real", [
+    "/bin/sh",
+    "-c",
+    "kill -0 $(cat /workspace/check.pid)",
+  ]);
+  expect(deadAfterReap.code).not.toBe(0);
+  expect((await exec(backend, "real", ["sleep", "30"])).timedOut).toBe(true);
+}
+
+async function assertAbortReaping(
+  backend: LinuxContainerBackend,
+  workspace: string,
+): Promise<void> {
+  for (const kind of ["terminal", "scratch"] as const) {
+    const leaseId = `abort-${kind}`;
+    await backend.createUnit({ leaseId, kind, limits, image, workspace });
+    await backend.startUnit(leaseId);
+    const abort = new AbortController();
+    const abortedExec = backend.execUnit({
+      ...request(leaseId, abort.signal),
+      argv: ["/bin/sh", "-c", `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}.pid; wait`],
+    });
+    setTimeout(() => {
+      abort.abort();
+    }, 500);
+    await abortedExec.catch(() => undefined);
+    const deadAfterAbort = await exec(backend, leaseId, [
+      "/bin/sh",
+      "-c",
+      `kill -0 $(cat /workspace/${kind}.pid)`,
+    ]);
+    expect(deadAfterAbort.code).not.toBe(0);
+    await backend.releaseUnit(leaseId);
+  }
+}
+
+// Kills: the Linux backend stops enforcing the rootless Podman isolation and lifecycle guarantees on the real runner.
+test("rootless Podman enforces isolation, reaping, abort, output, timeout, and workspace cleanup", async () => {
+  const root = join(tmpdir(), "cell-podman-integration");
+  const workspaceRoot = join(root, "workspaces");
+  const dependencyRoot = join(root, "dependencies");
+  const workspace = join(workspaceRoot, "lease-real");
+  const identity = serviceIdentity();
+  await mkdir(workspace, { recursive: true });
+  await mkdir(dependencyRoot, { recursive: true });
+  const backend = new LinuxContainerBackend({
+    root,
+    workspaceRoot,
+    dependencyRoot,
+    imageAllowlist: [image],
+    podmanPath: "/usr/bin/podman",
+    home: join(root, "podman", "home"),
+    configHome: join(root, "podman", "config"),
+    containersConfig: join(root, "podman", "containers.conf"),
+    serviceUid: identity.uid,
+    serviceGid: identity.gid,
+    identityProvider: (): { readonly uid: number; readonly gid: number } => {
+      return identity;
+    },
+    envAllowlist: [],
+  });
+  await mkdir(join(root, "podman", "home"), { recursive: true });
+  await mkdir(join(root, "podman", "config"), { recursive: true });
+  await writeFile(join(root, "podman", "containers.conf"), "");
+  try {
+    expect(await backend.probe()).toEqual({
+      available: true,
+      detail: "rootless Podman with cgroup v2",
+    });
+    await backend.createUnit({ leaseId: "real", kind: "check", limits, image, workspace });
+    await backend.startUnit("real");
+    const inspect = JSON.parse(await podman(root, ["inspect", "cell-real"])) as InspectedUnit[];
+    await assertContainerIsolation(backend, inspect, identity.uid);
+    await assertCheckReapingAndLimits(backend);
+    await assertAbortReaping(backend, workspace);
+    await backend.releaseUnit("real");
+    const volumes = JSON.parse(
+      await podman(root, ["volume", "ls", "--format", "json"]),
+    ) as readonly unknown[];
+    expect(volumes).toHaveLength(0);
+    await backend.createUnit({ leaseId: "kill", kind: "terminal", limits, image, workspace });
+    await backend.startUnit("kill");
+    expect(await backend.killUnit("kill")).toBe(true);
+    await backend.releaseUnit("kill");
+    await backend.removeWorkspaceTree(workspace);
+    expect(await Bun.file(workspace).exists()).toBe(false);
+  } finally {
+    await backend.releaseUnit("real").catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  }
+});
