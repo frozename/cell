@@ -17,6 +17,7 @@
     "lint": "bun --bun eslint . --max-warnings=0",
     "lint:fix": "bun --bun eslint . --fix",
     "prepare": "husky",
+    "private-identifiers:scan": "bun scripts/private-identifier-scan.ts",
     "secrets:scan": "bun scripts/secret-scan.ts",
     "test": "bun scripts/test-each.ts",
     "typecheck": "bun scripts/typecheck.ts"
