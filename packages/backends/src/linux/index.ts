@@ -23,6 +23,7 @@ import {
 import {
   confinedPath,
   isDigestImage,
+  isSliceName,
   makeWorkspaceDirectory,
   type PodmanInfo,
   probeStaticInspectionReason,
@@ -52,6 +53,14 @@ export interface LinuxBackendOptions {
   readonly envAllowlist: readonly string[];
   /** Bound on the probe's `podman info`; a cold rootless start can take several seconds. Default 30 s. */
   readonly probeInfoTimeoutMs?: number;
+  /**
+   * systemd slice (for example `cell.slice`) that isolation units are created under, passed to Podman as
+   * --cgroup-parent. Default: none. The slice must already be installed in the service account's user
+   * manager before the first unit: whether rootless Podman refuses an unknown slice or places the unit in
+   * an auto-created cgroup without the slice's limits is a deployment verification item that repository
+   * tests do not cover.
+   */
+  readonly cgroupParent?: string;
 }
 
 export interface CreateUnitArgs {
@@ -78,6 +87,7 @@ interface RemovalResult {
 }
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
+const UNCONFIGURED = "the backend allowlists are unconfigured";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
 /** Rootless Podman backend with one fresh container per lease. */
@@ -93,6 +103,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly serviceGid: number;
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
+  private readonly cgroupParent: string | undefined;
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
@@ -127,6 +138,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     )
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
+    if (options.cgroupParent !== undefined && !isSliceName(options.cgroupParent))
+      throw new Error("cgroup parent must be a systemd slice name");
     const serviceIdentity = options.identityProvider();
     const serviceUid = new Intl.NumberFormat("en-US", {
       useGrouping: false,
@@ -150,6 +163,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.envAllowlist = new Set(options.envAllowlist);
     if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
       throw new Error("invalid command environment allowlist");
+    this.cgroupParent = options.cgroupParent;
     this.idSource = options.idSource ?? randomUUID;
     this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
     this.storageRoot = join(this.root, "podman", "root");
@@ -168,6 +182,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async probe(): Promise<BackendProbe> {
+    if (this.images.size === 0 || this.envAllowlist.size === 0)
+      return { available: false, detail: UNCONFIGURED };
     try {
       const result = await this.run(
         this.base(["info", "--format", "json"], {
@@ -214,6 +230,7 @@ export class LinuxContainerBackend implements IsolationBackend {
           workspace,
           limits,
           dependencies: this.dependencyRoot,
+          cgroupParent: this.cgroupParent,
         }),
       ),
     );
@@ -369,6 +386,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       workspace,
       limits: args.limits,
       dependencies: this.dependencyRoot,
+      cgroupParent: this.cgroupParent,
     });
     const created = await this.run(this.base(argv));
     if (created.code !== 0) {
@@ -669,6 +687,7 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
     return { uid, gid };
   };
   const serviceIdentity = identityProvider();
+  // This default construction is unconfigured until an operator supplies both allowlists; probe says so.
   return [
     new LinuxContainerBackend({
       root,

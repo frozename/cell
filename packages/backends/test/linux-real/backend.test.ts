@@ -25,7 +25,8 @@ const backend = new LinuxContainerBackend({
   serviceUid: identity.uid,
   serviceGid: identity.gid,
   identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
-  envAllowlist: [],
+  // A non-empty allowlist keeps this construction configured; an empty one probes as unconfigured.
+  envAllowlist: ["CI"],
 });
 const leases = new Set<string>();
 

@@ -94,6 +94,11 @@ export function runtimeUnavailableReason(
   return undefined;
 }
 
+/** A systemd slice unit name (for example `cell.slice`), the only cgroup parent shape the backend accepts. */
+export function isSliceName(value: string): boolean {
+  return /^[A-Za-z0-9_-]+\.slice$/.test(value);
+}
+
 export function isDigestImage(image: string | undefined): image is string {
   return image !== undefined && !image.startsWith("-") && /^.+@sha256:[a-f0-9]{64}$/.test(image);
 }

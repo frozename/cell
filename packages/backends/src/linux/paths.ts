@@ -116,6 +116,7 @@ export function podmanCreateArgv(args: {
   readonly workspace: string;
   readonly limits: Resources;
   readonly dependencies?: string;
+  readonly cgroupParent?: string | undefined;
 }): string[] {
   const argv = [
     "create",
@@ -144,6 +145,7 @@ export function podmanCreateArgv(args: {
     String(args.limits.cpuPct / 100),
     "--userns=auto",
     "--user=1000:1000",
+    ...(args.cgroupParent === undefined ? [] : ["--cgroup-parent", args.cgroupParent]),
     "--volume",
     // The confined workspace is node-owned; cleanup must remove U-chowned files through podman unshare.
     `${args.workspace}:/workspace:U,nosuid,nodev`,
