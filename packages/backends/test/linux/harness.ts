@@ -39,6 +39,7 @@ type BadInspection =
 interface HarnessSettings {
   readonly initName?: string;
   readonly output?: string;
+  readonly streamBytes?: number;
   readonly stderr?: string;
   readonly exitCode?: number;
   readonly delaySeconds?: number;
@@ -206,6 +207,9 @@ case "$1" in
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
+    esac
+    case "$*" in
+      *stream-output*) /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' x; /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2; exit ${String(exitCode)} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;

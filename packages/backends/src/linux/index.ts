@@ -19,6 +19,8 @@ import {
   type CommandResult,
   podmanFailure,
   runPodmanProcess,
+  type StreamingCommandResult,
+  streamPodmanProcess,
 } from "./process.js";
 import {
   confinedPath,
@@ -34,7 +36,7 @@ import {
   text,
 } from "./validation.js";
 
-export type { CommandRequest, CommandResult } from "./process.js";
+export type { CommandRequest, CommandResult, StreamingCommandResult } from "./process.js";
 
 export interface LinuxBackendOptions {
   readonly root?: string;
@@ -401,13 +403,42 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
+    const execution = this.executionRequest(args);
+    try {
+      return await this.run(execution.request);
+    } catch (error) {
+      return await this.handleExecFailure(error, args, execution.kind, execution.marker);
+    }
+  }
+
+  async spawnInStream(args: SpawnInArgs): Promise<StreamingCommandResult> {
+    const execution = this.executionRequest(args);
+    try {
+      const result = streamPodmanProcess(execution.request);
+      return {
+        ...result,
+        exited: result.exited.catch(async (error: unknown): Promise<never> => {
+          return await this.handleExecFailure(error, args, execution.kind, execution.marker);
+        }),
+      };
+    } catch (error) {
+      return await this.handleExecFailure(error, args, execution.kind, execution.marker);
+    }
+  }
+
+  private executionRequest(args: SpawnInArgs): {
+    readonly request: CommandRequest;
+    readonly kind: SandboxKind | undefined;
+    readonly marker: string;
+  } {
     const container = safeLeaseName(args.leaseId);
     if (this.retiredLeases.has(args.leaseId))
       throw new Error("slot must be retired: lease cleanup could not be proven");
     const cwd = this.validateSpawnArgs(args);
     const invocationId = this.idSource();
-    if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
-    const invocationMarker = `cell-exec-${invocationId}`;
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(invocationId)) throw new Error("invalid invocation id");
+    const marker = `cell-exec-${invocationId}`;
+    const metricsMarker = `cell-metrics-${randomUUID()}`;
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -422,7 +453,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       env[key] = value;
     }
     argv.push("--env", INVOCATION_ENVIRONMENT_NAME);
-    env[INVOCATION_ENVIRONMENT_NAME] = invocationMarker;
+    env[INVOCATION_ENVIRONMENT_NAME] = marker;
     argv.push(
       container,
       "setsid",
@@ -430,30 +461,30 @@ export class LinuxContainerBackend implements IsolationBackend {
       "-c",
       EXEC_WRAPPER,
       "cell-exec",
-      invocationMarker,
+      metricsMarker,
       ...args.argv,
     );
     const kind = this.kinds.get(args.leaseId);
-    const request: CommandRequest = {
-      argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
-      env,
-      ...(args.stdin === null ? {} : { stdin: args.stdin }),
-      outputMaxBytes: args.limits.outputMaxBytes,
-      streamsClosedMarker: `${invocationMarker}:streams-closed`,
-      timeoutMs: args.limits.timeoutS * 1000,
-      signal: args.signal,
-      afterExit: async (): Promise<void> => {
-        await this.cleanupAfterExit(args.leaseId, kind, args.signal, invocationMarker);
-      },
-      onDrainTimeout: async (): Promise<void> => {
-        await this.cleanupAfterDrainTimeout(args.leaseId, kind, invocationMarker);
+    return {
+      kind,
+      marker,
+      request: {
+        argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
+        env,
+        ...(args.stdin === null ? {} : { stdin: args.stdin }),
+        outputMaxBytes: args.limits.outputMaxBytes,
+        streamsClosedMarker: `${metricsMarker}:streams-closed`,
+        metricsMarker,
+        timeoutMs: args.limits.timeoutS * 1000,
+        signal: args.signal,
+        afterExit: async (): Promise<void> => {
+          await this.cleanupAfterExit(args.leaseId, kind, args.signal, marker);
+        },
+        onDrainTimeout: async (): Promise<void> => {
+          await this.cleanupAfterDrainTimeout(args.leaseId, kind, marker);
+        },
       },
     };
-    try {
-      return await this.run(request);
-    } catch (error) {
-      return await this.handleExecFailure(error, args, kind, invocationMarker);
-    }
   }
 
   private validateSpawnArgs(args: SpawnInArgs): string {

@@ -188,6 +188,32 @@ test("rootless Podman forwards inline stdin through the production wrapper", asy
   expect(result.code).toBe(0);
 }, 60_000);
 
+// Kills: real Podman buffers interleaved child output or fails to report cgroup CPU usage.
+test("rootless Podman streams more than one MiB of interleaved output with CPU accounting", async () => {
+  const leaseId = "streaming";
+  const streamLimits = { ...limits, timeoutS: 10, outputMaxBytes: 1_500_000 };
+  await startLease(leaseId, "terminal");
+  const stream = await backend.spawnInStream({
+    ...request(leaseId),
+    argv: [
+      "/bin/sh",
+      "-c",
+      'yes o | head -c 600000 & yes e | head -c 600000 >&2 & i=0; while [ "$i" -lt 200000 ]; do i=$((i + 1)); done; wait',
+    ],
+    limits: streamLimits,
+  });
+  const [stdout, stderr, result] = await Promise.all([
+    new Response(stream.stdout).arrayBuffer(),
+    new Response(stream.stderr).arrayBuffer(),
+    stream.exited,
+  ]);
+  expect(stdout.byteLength + stderr.byteLength).toBeGreaterThan(1_048_576);
+  expect(stdout.byteLength).toBeGreaterThan(500_000);
+  expect(stderr.byteLength).toBeGreaterThan(500_000);
+  expect(result.rc).toBe(0);
+  expect(result.cpuS).toBeGreaterThan(0);
+}, 60_000);
+
 // Kills: Podman inspection accepts an unsafe user namespace, writable root, network, or image volume.
 test("rootless Podman inspection reports the configured isolation facts", async () => {
   await startLease("isolation", "check");
