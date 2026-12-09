@@ -43,8 +43,13 @@ function fixture(initial: ManifestEntry[] = []): {
     () => now,
     () => `plan${String(++id)}`,
     {
-      apply(uploads, removes): Promise<void> {
-        calls.push({ uploads, removes });
+      removeEntries(removes): Promise<void> {
+        calls.push({ uploads: [], removes });
+        return Promise.resolve();
+      },
+      installEntries(uploads): Promise<void> {
+        const call = calls[calls.length - 1];
+        if (call !== undefined) call.uploads = uploads;
         return Promise.resolve();
       },
     },
@@ -189,9 +194,10 @@ test("invalidates readiness after a failed mutation and recovers on a new sync",
     () => 0,
     () => `plan${String(++id)}`,
     {
-      apply(): Promise<void> {
+      removeEntries(): Promise<void> {
         return fail ? Promise.reject(new Error("failed")) : Promise.resolve();
       },
+      installEntries: (): Promise<void> => Promise.resolve(),
     },
     () => Promise.resolve({ commit: () => true }),
     [{ ...file, path: "old" }],
@@ -250,7 +256,10 @@ test("keeps the workspace unready if publication fails", async () => {
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
-    { apply: (): Promise<void> => Promise.resolve() },
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
     () => Promise.reject(new Error("publication failed")),
     [],
     true,
@@ -366,10 +375,11 @@ test("stops when the lease terminates during reading or applying", async () => {
       () => 0,
       () => "plan",
       {
-        apply: (): Promise<void> => {
+        removeEntries: (): Promise<void> => {
           if (stage === "apply") active = false;
           return Promise.resolve();
         },
+        installEntries: (): Promise<void> => Promise.resolve(),
       },
       () => {
         return Promise.resolve({
@@ -409,7 +419,10 @@ test("stays unready when the lease terminates during publication", async () => {
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
-    { apply: (): Promise<void> => Promise.resolve() },
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
     () => {
       active = false;
       return Promise.resolve({
@@ -580,7 +593,10 @@ test("commits a prepared snapshot on success", async () => {
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
-    { apply: (): Promise<void> => Promise.resolve() },
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
     () =>
       Promise.resolve({
         commit: () => {

@@ -34,13 +34,10 @@ export type WorkspacePublisher = (
   signal: AbortSignal,
 ) => Promise<{ commit(): boolean }>;
 
-/** An applier must stop mutating when the lease signal aborts. */
+/** Remove old entries before installing replacements. Both calls must stop mutating when the lease signal aborts. */
 export interface WorkspaceApplier {
-  apply(
-    uploads: readonly ArchiveEntry[],
-    removes: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<void>;
+  removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
+  installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
 }
 
 export interface ArchiveReader {
@@ -60,6 +57,10 @@ export class SyncReject extends Error {
   constructor() {
     super("Invalid workspace synchronization");
   }
+}
+
+export class SyncQuota extends Error {
+  readonly code = "quota";
 }
 
 export class SyncUnavailable extends Error {
@@ -115,7 +116,6 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
 function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: number): void {
   const wanted = new Set(plan.response.need);
   const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
-  let expanded = 0;
   if (!Array.isArray(entries)) reject();
   for (const value of entries as unknown[]) {
     if (
@@ -129,19 +129,59 @@ function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: nu
     const expected = manifest.get(entry.path);
     if (!wanted.delete(entry.path) || expected === undefined) reject();
     validateEntry(entry, expected);
-    expanded += entry.size;
-    if (expanded > 536870912) reject();
   }
-  if (wanted.size !== 0 || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > 536870912) reject();
+  if (wanted.size !== 0 || !Number.isSafeInteger(bytes) || bytes < 0) reject();
 }
 
 function manifestInput(value: unknown): unknown {
   if (!Array.isArray(value)) return value;
-  return (value as unknown[]).map((entry) =>
-    typeof entry === "object" && entry !== null && "type" in entry && entry.type === "symlink"
-      ? { ...entry, mode: 0 }
-      : entry,
-  );
+  return (value as unknown[]).map((item) => {
+    if (typeof item !== "object" || item === null) return item;
+    const entry = item as ManifestEntry;
+    const type = entry.type;
+    return {
+      path: entry.path,
+      type,
+      size: entry.size,
+      mtime: entry.mtime,
+      mode: type === "symlink" ? 0 : entry.mode,
+      ...(type === "file" ? { sha256: entry.sha256 } : {}),
+      ...(type === "symlink" ? { link: entry.link } : {}),
+    };
+  });
+}
+
+function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntry[] } {
+  try {
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("bytes" in value) ||
+      !("entries" in value) ||
+      !Array.isArray(value.entries)
+    )
+      reject();
+    const entries = (value.entries as unknown[]).map((item) => {
+      if (typeof item !== "object" || item === null) reject();
+      const entry = item as ArchiveEntry;
+      const data = entry.data;
+      const link = entry.link;
+      if (!(data instanceof Uint8Array)) reject();
+      return {
+        path: entry.path,
+        type: entry.type,
+        size: entry.size,
+        mtime: entry.mtime,
+        mode: entry.mode,
+        sparse: entry.sparse,
+        ...(link === undefined ? {} : { link }),
+        data: new Uint8Array(data),
+      };
+    });
+    return { bytes: value.bytes as number, entries };
+  } catch {
+    return reject();
+  }
 }
 
 export class WorkspaceSync {
@@ -156,6 +196,7 @@ export class WorkspaceSync {
   private readonly nextId: () => string;
   private readonly applier: WorkspaceApplier;
   private readonly publish: WorkspacePublisher;
+  private readonly remainingStorage: () => number;
 
   constructor(
     now: () => number,
@@ -164,7 +205,9 @@ export class WorkspaceSync {
     publish: WorkspacePublisher,
     initial: readonly ManifestEntry[] = [],
     ready = false,
+    remainingStorage: () => number = () => Number.MAX_SAFE_INTEGER,
   ) {
+    this.remainingStorage = remainingStorage;
     this.now = now;
     this.nextId = nextId;
     this.applier = applier;
@@ -184,12 +227,24 @@ export class WorkspaceSync {
     inspected?: ManifestEntry[],
   ): SyncPlanResponse {
     this.checkLease(leaseState);
-    if (this.busy) throw new SyncUnavailable();
-    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: manifestInput(desired) });
+    let input: unknown;
+    try {
+      input = manifestInput(desired);
+    } catch {
+      return reject();
+    }
+    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
     if (!parsed.success) reject();
+    let inspectedInput: unknown;
+    try {
+      inspectedInput = manifestInput(inspected);
+    } catch {
+      return reject();
+    }
+    if (this.busy) throw new SyncUnavailable();
     if (this.needsInspection || inspected !== undefined) {
       const actual = SyncPlanRequestSchema.shape.args.safeParse({
-        manifest: manifestInput(inspected),
+        manifest: inspectedInput,
       });
       if (!actual.success) reject();
       this.snapshot = actual.data.manifest;
@@ -197,7 +252,12 @@ export class WorkspaceSync {
     }
     const id = this.nextId();
     if (this.ids.has(id)) reject();
-    const response = calculatePlan(this.snapshot, parsed.data.manifest, id);
+    let response: SyncPlanResponse;
+    try {
+      response = calculatePlan(this.snapshot, parsed.data.manifest, id);
+    } catch {
+      return reject();
+    }
     this.ids.add(id);
     this.current = {
       lease,
@@ -253,6 +313,42 @@ export class WorkspaceSync {
     }
   }
 
+  private validateRequest(lease: string, planId: string, bytes: number): Plan | undefined {
+    if (
+      typeof planId !== "string" ||
+      planId.length === 0 ||
+      !Number.isSafeInteger(bytes) ||
+      bytes < 0
+    )
+      reject();
+    if (bytes > 536870912) throw new SyncQuota();
+    const plan = this.current;
+    if (plan?.response.planId === planId && plan.lease === lease) {
+      const total = plan.manifest
+        .filter((entry) => plan.response.need.includes(entry.path))
+        .reduce((sum, entry) => sum + entry.size, 0);
+      const remaining = this.remainingStorage();
+      if (!Number.isSafeInteger(remaining) || remaining < 0) reject();
+      if (total > 536870912 || total > remaining) throw new SyncQuota();
+    }
+    return plan;
+  }
+
+  private async readArchive(
+    reader: ArchiveReader,
+    signal: AbortSignal,
+    leaseState: () => LeaseState,
+    bytes: number,
+  ): Promise<ArchiveEntry[]> {
+    const archive: unknown = await this.untilTermination(reader.read(signal), signal);
+    this.checkLease(leaseState, signal);
+    const canonical = canonicalArchive(archive);
+    if (!Number.isSafeInteger(canonical.bytes) || canonical.bytes < 0) reject();
+    if (canonical.bytes > 536870912) throw new SyncQuota();
+    if (canonical.bytes !== bytes) reject();
+    return canonical.entries;
+  }
+
   async apply(
     lease: string,
     leaseState: () => LeaseState,
@@ -262,8 +358,11 @@ export class WorkspaceSync {
     reader: ArchiveReader,
   ): Promise<{ applied: number; bytes: number }> {
     this.checkLease(leaseState, signal);
-    if (this.busy) throw new SyncUnavailable();
-    const plan = this.current;
+    const plan = this.validateRequest(lease, planId, bytes);
+    if (this.busy) {
+      await this.readArchive(reader, signal, leaseState, bytes);
+      throw new SyncUnavailable();
+    }
     if (
       plan?.response.planId !== planId ||
       plan.lease !== lease ||
@@ -271,32 +370,18 @@ export class WorkspaceSync {
     )
       reject();
     this.checkLease(leaseState, signal);
-    this.current = undefined;
     this.busy = true;
+    this.ready = false;
     try {
-      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 536870912) reject();
-      const archive: unknown = await this.untilTermination(reader.read(signal), signal);
-      this.checkLease(leaseState, signal);
-      if (
-        typeof archive !== "object" ||
-        archive === null ||
-        !("bytes" in archive) ||
-        !("entries" in archive) ||
-        archive.bytes !== bytes ||
-        !Array.isArray(archive.entries)
-      )
-        reject();
-      const raw: unknown[] = archive.entries;
-      validateArchive(plan, raw as ArchiveEntry[], bytes);
-      const entries = structuredClone(raw) as ArchiveEntry[];
+      const entries = await this.readArchive(reader, signal, leaseState, bytes);
+      validateArchive(plan, entries, bytes);
       this.checkLease(leaseState, signal);
       this.ready = false;
       this.generation += 1;
       this.needsInspection = true;
-      await this.untilTermination(
-        this.applier.apply(entries, plan.response.remove, signal),
-        signal,
-      );
+      await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
+      this.checkLease(leaseState, signal);
+      await this.untilTermination(this.applier.installEntries(entries, signal), signal);
       this.checkLease(leaseState, signal);
       const commit = await this.untilTermination(
         this.publish(structuredClone(plan.manifest), lease, leaseState, signal),
@@ -327,6 +412,7 @@ export class WorkspaceSync {
       }
       throw error;
     } finally {
+      this.current = undefined;
       this.busy = false;
     }
   }

@@ -42,8 +42,13 @@ function fixture(initial: ManifestEntry[] = []): {
     () => now,
     () => `plan${String(++id)}`,
     {
-      apply(uploads, removes): Promise<void> {
-        calls.push({ uploads, removes });
+      removeEntries(removes): Promise<void> {
+        calls.push({ uploads: [], removes });
+        return Promise.resolve();
+      },
+      installEntries(uploads): Promise<void> {
+        const call = calls[calls.length - 1];
+        if (call !== undefined) call.uploads = uploads;
         return Promise.resolve();
       },
     },
@@ -261,7 +266,10 @@ test("checks lease after commit before reporting success", async () => {
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
-    { apply: (): Promise<void> => Promise.resolve() },
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
     () =>
       Promise.resolve({
         commit: () => {
@@ -290,7 +298,10 @@ test("publisher guards its commit against lease termination", async () => {
     const sync = new WorkspaceSync(
       () => 0,
       () => "plan",
-      { apply: (): Promise<void> => Promise.resolve() },
+      {
+        removeEntries: (): Promise<void> => Promise.resolve(),
+        installEntries: (): Promise<void> => Promise.resolve(),
+      },
       (_manifest, lease, live, signal) =>
         Promise.resolve({
           commit: () => {
@@ -320,7 +331,10 @@ test("does not mark ready after a refused commit", async () => {
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
-    { apply: (): Promise<void> => Promise.resolve() },
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
     () => Promise.resolve({ commit: () => false }),
   );
   const plan = sync.plan("lease", query, [file]);
@@ -363,13 +377,14 @@ test("aborts stalled mutation and publication stages", async () => {
       () => 0,
       () => "plan",
       {
-        apply: (): Promise<void> => {
+        removeEntries: (): Promise<void> => {
           if (stage === "apply") {
             reached();
             return new Promise(() => undefined);
           }
           return Promise.resolve();
         },
+        installEntries: (): Promise<void> => Promise.resolve(),
       },
       () => {
         if (stage === "publish") {
@@ -393,4 +408,195 @@ test("aborts stalled mutation and publication stages", async () => {
     expect(sync.isReady()).toBe(false);
     expect(published).toBe(false);
   }
+});
+
+// Kills: reporting a conflict before malformed arguments.
+test("validates arguments before a live conflict", async () => {
+  const { sync } = fixture();
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const controller = new AbortController();
+  const plan = sync.plan("lease", query, [file]);
+  const pending = sync.apply("lease", query, controller.signal, plan.planId, 10, {
+    read: () => new Promise(() => undefined),
+  });
+  expect(() => sync.plan("lease", query, [file, file])).toThrow(SyncReject);
+  expect(
+    await failure(sync.apply("lease", query, controller.signal, plan.planId, -1, reader([]))),
+  ).toBeInstanceOf(SyncReject);
+  expect(
+    await failure(sync.apply("lease", query, controller.signal, plan.planId, 10, reader([], 11))),
+  ).toBeInstanceOf(SyncReject);
+  controller.abort();
+  await failure(pending);
+});
+
+// Kills: leaving a workspace ready after a consumed plan rejects a missing entry.
+test("keeps the workspace unready after a missing archive entry", async () => {
+  const { sync } = fixture();
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([])))).toBeInstanceOf(
+    SyncReject,
+  );
+  expect(sync.isReady()).toBe(false);
+});
+
+// Kills: allowing a raw schema exception for an empty generated plan identifier.
+test("rejects an empty generated plan identifier", () => {
+  const sync = new WorkspaceSync(
+    () => 0,
+    () => "",
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
+    () => Promise.resolve({ commit: () => true }),
+  );
+  expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file])).toThrow(
+    SyncReject,
+  );
+});
+
+// Kills: returning reject instead of quota for request or archive byte limits.
+test("reports quota for request and received archive limits", async () => {
+  for (const archiveBytes of [10, 536870913]) {
+    const { sync } = fixture();
+    const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+    const plan = sync.plan("lease", query, [file]);
+    const requested = archiveBytes === 10 ? 536870913 : 10;
+    expect(
+      await failure(
+        sync.apply(
+          "lease",
+          query,
+          new AbortController().signal,
+          plan.planId,
+          requested,
+          reader([entry], archiveBytes),
+        ),
+      ),
+    ).toHaveProperty("code", "quota");
+  }
+});
+
+// Kills: ignoring the node's remaining storage quota.
+test("enforces remaining storage before mutation", async () => {
+  const sync = new WorkspaceSync(
+    () => 0,
+    () => "plan",
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
+    () => Promise.resolve({ commit: () => true }),
+    [],
+    true,
+    () => 0,
+  );
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const plan = sync.plan("lease", query, [file]);
+  expect(
+    await failure(
+      sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([entry])),
+    ),
+  ).toHaveProperty("code", "quota");
+});
+
+// Kills: validating an accessor then applying a different value.
+test("copies archive data before validating it", async () => {
+  const { sync, calls } = fixture();
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const plan = sync.plan("lease", query, [file]);
+  let count = 0;
+  const upload = {
+    ...entry,
+    get data(): Uint8Array {
+      return new Uint8Array([++count === 1 ? 97 : 98]);
+    },
+    extra: (): undefined => undefined,
+  };
+  await sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([upload]));
+  expect(calls[0]?.uploads[0]?.data[0]).toBe(97);
+  expect(count).toBe(1);
+});
+
+// Kills: starting installation before removal resolves or omitting the old type-change path.
+test("removes a type change before installing it", async () => {
+  const events: string[] = [];
+  let release = (): void => undefined;
+  let started = (): void => undefined;
+  const removalStarted = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const sync = new WorkspaceSync(
+    () => 0,
+    () => "plan",
+    {
+      removeEntries: (paths): Promise<void> => {
+        events.push(`remove:${paths.join(",")}`);
+        started();
+        return new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      },
+      installEntries: (entries): Promise<void> => {
+        events.push(`install:${entries.map((item) => item.path).join(",")}`);
+        return Promise.resolve();
+      },
+    },
+    () => Promise.resolve({ commit: () => true }),
+    [{ path: "a", type: "directory", size: 0, mtime: 1000, mode: 0o755 }],
+    true,
+  );
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const plan = sync.plan("lease", query, [file]);
+  const pending = sync.apply(
+    "lease",
+    query,
+    new AbortController().signal,
+    plan.planId,
+    10,
+    reader([entry]),
+  );
+  await removalStarted;
+  expect(events).toEqual(["remove:a"]);
+  release();
+  await pending;
+  expect(events).toEqual(["remove:a", "install:a"]);
+});
+
+// Kills: removing the expanded-content cap on the planned uploads.
+test("enforces the expanded content cap", async () => {
+  const { sync } = fixture();
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const plan = sync.plan("lease", query, [{ ...file, size: 536870913 }]);
+  expect(
+    await failure(
+      sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([])),
+    ),
+  ).toHaveProperty("code", "quota");
+});
+
+// Kills: allowing accessor exceptions to escape the validation boundary.
+test("maps throwing manifest and archive accessors to reject", async () => {
+  const { sync } = fixture();
+  const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const bad = {
+    ...file,
+    get path(): string {
+      throw new Error("accessor");
+    },
+  };
+  expect(() => sync.plan("lease", query, [bad])).toThrow(SyncReject);
+  const plan = sync.plan("lease", query, [file]);
+  const upload = {
+    ...entry,
+    get data(): Uint8Array {
+      throw new Error("accessor");
+    },
+  };
+  expect(
+    await failure(
+      sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([upload])),
+    ),
+  ).toBeInstanceOf(SyncReject);
 });

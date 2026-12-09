@@ -6,6 +6,7 @@ export {
   type LeaseState,
   SyncLeaseInvalid,
   SyncPreempted,
+  SyncQuota,
   SyncReject,
   SyncUnavailable,
   type WorkspaceApplier,
