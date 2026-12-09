@@ -8,8 +8,15 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { invocationCleanupScript } from "./cleanup.js";
-import { containerCwd, podmanCreateArgv, probeMountsMatch } from "./paths.js";
-import { type IdMap, parseJson, parseProcMap } from "./probe-data.js";
+import { containerCwd, podmanCreateArgv, probeMountsReason } from "./paths.js";
+import {
+  type Inspection,
+  probeCapEffReason,
+  probeConfigurationReason,
+  probeIdentityReason,
+  probeResourceReason,
+} from "./probe-checks.js";
+import { parseJson, parseProcMap } from "./probe-data.js";
 import {
   type CommandRequest,
   type CommandResult,
@@ -68,36 +75,6 @@ interface PodmanInfo {
   readonly store?: { readonly graphRoot?: string; readonly runRoot?: string };
 }
 
-interface Inspection {
-  readonly Mounts?: readonly {
-    readonly Type?: string;
-    readonly Source?: string;
-    readonly Destination?: string;
-    readonly RW?: boolean;
-    readonly Mode?: string;
-    readonly Options?: readonly string[];
-  }[];
-  readonly Config?: { readonly User?: string };
-  readonly EffectiveCaps?: readonly string[] | null;
-  readonly IdMappings?: { readonly UIDMap?: readonly IdMap[]; readonly GIDMap?: readonly IdMap[] };
-  readonly HostConfig?: {
-    readonly Binds?: readonly string[];
-    readonly Tmpfs?: Readonly<Record<string, string>>;
-    readonly CapDrop?: readonly string[];
-    readonly NetworkMode?: string;
-    readonly UsernsMode?: string;
-    readonly Privileged?: boolean;
-    readonly SecurityOpt?: readonly string[];
-    readonly User?: string;
-    readonly ReadonlyRootfs?: boolean;
-    readonly Memory?: number;
-    readonly PidsLimit?: number;
-    readonly NanoCpus?: number;
-    readonly CpuQuota?: number;
-    readonly CpuPeriod?: number;
-  };
-}
-
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const RESERVED_ENV = new Set([
@@ -126,31 +103,6 @@ async function makeWorkspaceDirectory(path: string): Promise<void> {
   }).exited;
   if (created !== 0) throw new Error("workspace directory could not be created");
 }
-function mapsSandboxIdentity(maps: readonly IdMap[] | undefined): boolean {
-  return (
-    maps?.some((mapping) => {
-      const containerId = mapping.container_id;
-      const hostId = mapping.host_id;
-      const size = mapping.size;
-      return (
-        containerId !== undefined &&
-        hostId !== undefined &&
-        size !== undefined &&
-        containerId <= 1000 &&
-        containerId + size > 1000 &&
-        hostId + (1000 - containerId) >= 1 &&
-        !maps.some(
-          (range) =>
-            range.host_id !== undefined &&
-            range.size !== undefined &&
-            range.host_id <= 0 &&
-            range.host_id + range.size > 0,
-        )
-      );
-    }) ?? false
-  );
-}
-
 function safeLeaseName(leaseId: string): string {
   if (!/^[A-Za-z0-9_-]+$/.test(leaseId)) throw new Error("invalid lease id");
   return `cell-${leaseId}`;
@@ -208,55 +160,17 @@ function isDigestImage(image: string | undefined): image is string {
   return image !== undefined && !image.startsWith("-") && /^.+@sha256:[a-f0-9]{64}$/.test(image);
 }
 
-function safeProbeResources(config: Inspection["HostConfig"], limits: Resources): boolean {
-  return (
-    config?.Memory === limits.memGiB * 1024 ** 3 &&
-    config.PidsLimit === limits.pids &&
-    (config.NanoCpus === (limits.cpuPct / 100) * 1_000_000_000 ||
-      (config.CpuQuota === limits.cpuPct * 1000 && config.CpuPeriod === 100_000))
-  );
-}
-
-function safeProbeConfiguration(
+function probeStaticInspectionReason(
   values: readonly Inspection[],
-  capEff: string | undefined,
-): boolean {
-  const value = values[0];
-  if (value === undefined) return false;
-  const config = value.HostConfig;
-  return (
-    values.length === 1 &&
-    config?.NetworkMode === "none" &&
-    config.Privileged === false &&
-    config.CapDrop !== undefined &&
-    config.CapDrop.length > 0 &&
-    config.CapDrop.every((capability) => /^CAP_[A-Z0-9_]+$/.test(capability)) &&
-    config.UsernsMode === "private" &&
-    value.Config?.User === "1000:1000" &&
-    (value.EffectiveCaps === undefined ||
-      value.EffectiveCaps === null ||
-      value.EffectiveCaps.length === 0) &&
-    capEff === "0000000000000000" &&
-    config.ReadonlyRootfs === true &&
-    config.SecurityOpt?.includes("no-new-privileges") === true
-  );
-}
-
-function safeProbeIdentity(
-  identity: { readonly uid: number; readonly gid: number },
-  serviceUid: number,
-  serviceGid: number,
-  uidMap: readonly IdMap[] | undefined,
-  gidMap: readonly IdMap[] | undefined,
-): boolean {
-  return (
-    identity.uid === serviceUid &&
-    identity.gid === serviceGid &&
-    uidMap !== undefined &&
-    gidMap !== undefined &&
-    mapsSandboxIdentity(uidMap) &&
-    mapsSandboxIdentity(gidMap)
-  );
+  workspace: string,
+  dependencies: string,
+  limits: Resources,
+): string | undefined {
+  const configurationProblem = probeConfigurationReason(values);
+  if (configurationProblem !== undefined) return configurationProblem;
+  const mountProblem = probeMountsReason(values[0], workspace, dependencies);
+  if (mountProblem !== undefined) return mountProblem;
+  return probeResourceReason(values[0]?.HostConfig, limits);
 }
 
 /** Rootless Podman backend with one fresh container per lease. */
@@ -402,26 +316,27 @@ export class LinuxContainerBackend implements IsolationBackend {
         detail: podmanFailure("Podman create probe unit", created).message,
       };
     }
-    let safe = false;
+    let inspectionProblem: string | undefined;
     let cleanupFailure: Error | undefined;
     try {
-      safe = await this.inspectProbeUnit(unit, workspace, limits);
+      inspectionProblem = await this.inspectProbeUnit(unit, workspace, limits);
     } finally {
       const removedUnit = await this.remove(unit);
       const removedWorkspace = await this.removeProbeWorkspace(workspace);
       cleanupFailure = removedUnit.error ?? removedWorkspace.error;
-      safe = safe && removedUnit.removed && removedWorkspace.removed;
+      if (!removedUnit.removed || !removedWorkspace.removed)
+        inspectionProblem ??= cleanupFailure?.message ?? "Podman probe cleanup failed";
     }
-    return safe
+    return inspectionProblem === undefined
       ? { available: true, detail: "rootless Podman with cgroup v2" }
-      : { available: false, detail: cleanupFailure?.message ?? UNAVAILABLE };
+      : { available: false, detail: inspectionProblem.slice(0, 4096) };
   }
 
   private async inspectProbeUnit(
     unit: string,
     workspace: string,
     limits: Resources,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const started = await this.run(this.base(["start", unit]));
     if (started.code !== 0) throw podmanFailure("Podman start probe unit", started);
     const inspected = await this.run(
@@ -431,6 +346,13 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (inspected.outputLimitReached) throw new Error("Podman inspect probe unit output truncated");
     const values = parseJson(inspected.stdout) as Inspection[];
     const identity = this.identityProvider();
+    const staticProblem = probeStaticInspectionReason(
+      values,
+      workspace,
+      this.dependencyRoot,
+      limits,
+    );
+    if (staticProblem !== undefined) return staticProblem;
     const uidCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -455,12 +377,15 @@ export class LinuxContainerBackend implements IsolationBackend {
     const uidMap = parseProcMap(text(uidCheck.stdout));
     const gidMap = parseProcMap(text(gidCheck.stdout));
     const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1];
-    return (
-      safeProbeConfiguration(values, capEff) &&
-      probeMountsMatch(values[0], workspace, this.dependencyRoot) &&
-      safeProbeResources(values[0]?.HostConfig, limits) &&
-      safeProbeIdentity(identity, this.serviceUid, this.serviceGid, uidMap, gidMap)
+    const identityProblem = probeIdentityReason(
+      identity,
+      this.serviceUid,
+      this.serviceGid,
+      uidMap,
+      gidMap,
     );
+    if (identityProblem !== undefined) return identityProblem;
+    return probeCapEffReason(capEff);
   }
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
@@ -641,6 +566,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (stopped.code === 127)
       throw new Error("slot must be retired: Podman invocation cleanup tooling is missing");
+    if (stopped.code === 64)
+      throw podmanFailure("Podman invocation cleanup script usage or parse", stopped);
     if (stopped.code !== 0) throw podmanFailure("Podman invocation cleanup", stopped);
   }
 

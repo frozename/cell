@@ -22,62 +22,39 @@ interface ManagementSettings {
   readonly truncatedInspection?: boolean;
 }
 
-function managementOutput(
-  settings: ManagementSettings,
-  command: "info" | "inspect",
-  value: string,
-): string {
-  if (command === "info" && settings.infoFailure === true)
-    return "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125";
-  if (
-    (command === "info" && settings.truncatedInfo === true) ||
-    (command === "inspect" && settings.truncatedInspection === true)
-  )
-    return "/usr/bin/head -c 1100000 /dev/zero; exit 0";
-  return `/usr/bin/printf '%s' '${value}'; exit 0`;
+type BadInspection =
+  | "dependency-rw"
+  | "extra-mount"
+  | "tmpfs-option"
+  | "security-opt-substring"
+  | "network"
+  | "readonly"
+  | "user"
+  | "caps"
+  | "capeff"
+  | "memory"
+  | "pids";
+
+interface HarnessSettings {
+  readonly output?: string;
+  readonly stderr?: string;
+  readonly exitCode?: number;
+  readonly delaySeconds?: number;
+  readonly immediateExit?: boolean;
+  readonly backgroundWriter?: boolean;
+  readonly cleanupToolMissing?: boolean;
+  readonly createConflict?: boolean;
+  readonly infoFailure?: boolean;
+  readonly truncatedInfo?: boolean;
+  readonly truncatedInspection?: boolean;
+  readonly missingPidsController?: boolean;
+  readonly nonSystemdCgroupManager?: boolean;
+  readonly runCleanupScript?: boolean;
+  readonly badInspection?: BadInspection;
 }
 
-function cleanupResponse(
-  settings: {
-    readonly cleanupToolMissing?: boolean;
-    readonly backgroundWriter?: boolean;
-  },
-  writerPidLog: string,
-): string {
-  if (settings.cleanupToolMissing === true) return "exit 127";
-  if (settings.backgroundWriter === true)
-    return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
-  return ":";
-}
-
-async function harness(
-  settings: {
-    readonly output?: string;
-    readonly stderr?: string;
-    readonly exitCode?: number;
-    readonly delaySeconds?: number;
-    readonly immediateExit?: boolean;
-    readonly backgroundWriter?: boolean;
-    readonly cleanupToolMissing?: boolean;
-    readonly createConflict?: boolean;
-    readonly infoFailure?: boolean;
-    readonly truncatedInfo?: boolean;
-    readonly truncatedInspection?: boolean;
-    readonly missingPidsController?: boolean;
-    readonly nonSystemdCgroupManager?: boolean;
-    readonly badInspection?:
-      "dependency-rw" | "extra-mount" | "tmpfs-option" | "security-opt-substring";
-  } = {},
-): Promise<Harness> {
-  const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
-  const argvLog = join(root, "argv.log");
-  const envLog = join(root, "env.log");
-  const stdinLog = join(root, "stdin.log");
-  const writerPidLog = join(root, "writer.pid");
-  const fakePath = join(root, "bin", "podman");
-  const storageRoot = join(root, "podman", "root");
-  const runRoot = "/run/user/2000/cell-podman";
-  const info = JSON.stringify({
+function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
+  return JSON.stringify({
     host: {
       security: { rootless: true },
       cgroupManager: settings.nonSystemdCgroupManager === true ? "cgroupfs" : "systemd",
@@ -87,10 +64,13 @@ async function harness(
     },
     store: { graphRoot: storageRoot, runRoot },
   });
-  const inspection = JSON.stringify([
+}
+
+function fakeInspection(settings: HarnessSettings, root: string): string {
+  return JSON.stringify([
     {
-      Config: { User: "1000:1000" },
-      EffectiveCaps: null,
+      Config: { User: settings.badInspection === "user" ? "0:0" : "1000:1000" },
+      EffectiveCaps: settings.badInspection === "capeff" ? ["CAP_CHOWN"] : null,
       Mounts: [
         {
           Type: "bind",
@@ -121,7 +101,7 @@ async function harness(
           "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
         },
         CapDrop: [
-          "CAP_AUDIT_WRITE",
+          ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
           "CAP_CHOWN",
           "CAP_DAC_OVERRIDE",
           "CAP_FOWNER",
@@ -136,7 +116,7 @@ async function harness(
           "CAP_SETUID",
           "CAP_SYS_CHROOT",
         ],
-        NetworkMode: "none",
+        NetworkMode: settings.badInspection === "network" ? "bridge" : "none",
         UsernsMode: "private",
         Privileged: false,
         SecurityOpt: [
@@ -144,20 +124,61 @@ async function harness(
             ? "prefix-no-new-privileges"
             : "no-new-privileges",
         ],
-        ReadonlyRootfs: true,
-        Memory: 1073741824,
-        PidsLimit: 32,
+        ReadonlyRootfs: settings.badInspection !== "readonly",
+        Memory: settings.badInspection === "memory" ? 1073741823 : 1073741824,
+        PidsLimit: settings.badInspection === "pids" ? 31 : 32,
         NanoCpus: 1000000000,
       },
     },
   ]);
+}
+
+function managementOutput(
+  settings: ManagementSettings,
+  command: "info" | "inspect",
+  value: string,
+): string {
+  if (command === "info" && settings.infoFailure === true)
+    return "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125";
+  if (
+    (command === "info" && settings.truncatedInfo === true) ||
+    (command === "inspect" && settings.truncatedInspection === true)
+  )
+    return "/usr/bin/head -c 1100000 /dev/zero; exit 0";
+  return `/usr/bin/printf '%s' '${value}'; exit 0`;
+}
+
+function cleanupResponse(
+  settings: HarnessSettings,
+  writerPidLog: string,
+  procRoot: string,
+): string {
+  if (settings.cleanupToolMissing === true) return "exit 127";
+  if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}'`;
+  if (settings.backgroundWriter === true)
+    return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
+  return ":";
+}
+
+async function harness(settings: HarnessSettings = {}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
+  const argvLog = join(root, "argv.log");
+  const envLog = join(root, "env.log");
+  const stdinLog = join(root, "stdin.log");
+  const procRoot = join(root, "proc");
+  const writerPidLog = join(root, "writer.pid");
+  const fakePath = join(root, "bin", "podman");
+  const storageRoot = join(root, "podman", "root");
+  const runRoot = "/run/user/2000/cell-podman";
+  const info = fakeInfo(settings, storageRoot, runRoot);
+  const inspection = fakeInspection(settings, root);
   const output = settings.output ?? "ok";
   const stderr = settings.stderr ?? "";
   const exitCode = settings.exitCode ?? 0;
   const script = `#!/bin/sh
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 shift 4
-case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog)}; exit 0 ;; esac
+case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
@@ -185,6 +206,10 @@ esac
   await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
   await mkdir(join(root, "workspaces"));
   await mkdir(join(root, "dependencies"));
+  if (settings.runCleanupScript === true) {
+    await mkdir(join(procRoot, "self"), { recursive: true });
+    await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
+  }
   await chmod(fakePath, 0o755);
   const backend = new LinuxContainerBackend({
     root,
@@ -495,7 +520,7 @@ test("preserves scripted fake Podman output and exit status", async () => {
 
 // Kills: an abort kills earlier terminal work or omits ancestry checks for detached invocation descendants.
 test("stops only the aborted invocation for terminal units", async () => {
-  const state = await harness({ delaySeconds: 3 });
+  const state = await harness({ delaySeconds: 3, runCleanupScript: true });
   try {
     await state.backend.createUnit({
       leaseId: "unit-abort",
@@ -522,6 +547,7 @@ test("stops only the aborted invocation for terminal units", async () => {
     expect(argv).toContain("cell-reap");
     expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
     expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
+    expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
     expect(argv).not.toContain("restart");
   } finally {
     await cleanup(state.root);
@@ -615,10 +641,27 @@ test("probe rejects mount and security inspection drift", async () => {
   ] as const) {
     const state = await harness({ badInspection });
     try {
-      expect(await state.backend.probe()).toEqual({
-        available: false,
-        detail: "Podman must be rootless with cgroup v2 and the configured storage root",
-      });
+      const probe = await state.backend.probe();
+      expect(probe.available).toBe(false);
+      expect(probe.detail).toContain("probe ");
+    } finally {
+      await cleanup(state.root);
+    }
+  }
+});
+
+// Kills: probe failures lose the specific network, read-only filesystem, user, or resource limit that drifted.
+test("reports the first failed container isolation check", async () => {
+  const expected = new Map([
+    ["network", "probe network: observed bridge, expected none"],
+    ["readonly", "probe read-only rootfs: observed false, expected true"],
+    ["user", "probe user: observed 0:0, expected 1000:1000"],
+    ["memory", "probe memory limit: observed 1073741823, expected 1073741824"],
+  ] as const);
+  for (const [badInspection, detail] of expected) {
+    const state = await harness({ badInspection });
+    try {
+      expect(await state.backend.probe()).toEqual({ available: false, detail });
     } finally {
       await cleanup(state.root);
     }

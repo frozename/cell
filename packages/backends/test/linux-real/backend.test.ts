@@ -30,7 +30,7 @@ const backend = new LinuxContainerBackend({
 const leases = new Set<string>();
 
 interface InspectedUnit {
-  readonly Config: { readonly User: string; readonly Volumes?: Readonly<Record<string, unknown>> };
+  readonly Config: { readonly User: string };
   readonly EffectiveCaps?: readonly string[] | null;
   readonly HostConfig: {
     readonly NetworkMode: string;
@@ -40,6 +40,10 @@ interface InspectedUnit {
     readonly PidsLimit: number;
   };
   readonly Mounts: readonly { readonly Destination: string }[];
+}
+
+interface InspectedImage {
+  readonly Config: { readonly Volumes?: Readonly<Record<string, unknown>> };
 }
 
 async function podman(args: readonly string[]): Promise<string> {
@@ -187,7 +191,8 @@ test("rootless Podman inspection reports the configured isolation facts", async 
       inspect[0].EffectiveCaps.length === 0,
   ).toBe(true);
   expect(inspect[0]?.Config.User).toBe("1000:1000");
-  expect(inspect[0]?.Config.Volumes?.["/data"]).toBeDefined();
+  const imageInspection = JSON.parse(await podman(["image", "inspect", image])) as InspectedImage[];
+  expect(imageInspection[0]?.Config.Volumes?.["/data"]).toBeDefined();
   expect(inspect[0]?.Mounts.some((mount) => mount.Destination === "/data")).toBe(false);
   expect((await exec("isolation", ["id", "-u"])).stdout).toEqual(
     new TextEncoder().encode("1000\n"),
