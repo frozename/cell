@@ -26,10 +26,13 @@ const lease = {
 } as const;
 const grants = ["hello", "version", "probe"] as const;
 
-function issue(overrides: Readonly<Record<string, unknown>> = {}): string {
+function issue(
+  overrides: Readonly<Record<string, unknown>> = {},
+  leaseExpiresAt: number = lease.expiresAt,
+): string {
   return mintExecToken({
     key: secret,
-    leaseExpiresAt: lease.expiresAt,
+    leaseExpiresAt,
     claims: {
       v: 1,
       aud: "cell:sandbox-exec",
@@ -152,6 +155,73 @@ test("exec verification enforces expiry, skew, lease and grant binding", () => {
       now: 1000,
     }).ok,
   ).toBe(false);
+});
+
+// Kills: removing the node claim's binding to the lease.
+test("exec verification rejects a different lease node", () => {
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      lease: { ...lease, node: "node-b" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual({ ok: false, error: "lease_invalid" });
+});
+
+// Kills: removing the client claim's binding to the lease.
+test("exec verification rejects a different lease client", () => {
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      lease: { ...lease, client: "client-b" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual({ ok: false, error: "lease_invalid" });
+});
+
+// Kills: removing the class claim's binding to the lease.
+test("exec verification rejects a different lease class", () => {
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      lease: { ...lease, classId: "class-b" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual({ ok: false, error: "lease_invalid" });
+});
+
+// Kills: removing the workspaceKey claim's binding to the lease.
+test("exec verification rejects a different lease workspace key", () => {
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      lease: { ...lease, workspaceKey: "workspace-b" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual({ ok: false, error: "lease_invalid" });
+});
+
+// Kills: accepting an expired token while its longer-lived lease remains valid.
+test("exec verification enforces the token expiry before the lease expires", () => {
+  const longLease = { ...lease, expiresAt: 2000 };
+  const token = issue({ exp: 1900 }, longLease.expiresAt);
+  expect(
+    verifyExecToken({ token, key: secret, lease: longLease, verb: "probe", now: 1899 }).ok,
+  ).toBe(true);
+  for (const now of [1900, 1901]) {
+    expect(verifyExecToken({ token, key: secret, lease: longLease, verb: "probe", now })).toEqual({
+      ok: false,
+      error: "lease_invalid",
+    });
+  }
 });
 
 // Kills: accepting duplicate or unknown control members before signature verification.
