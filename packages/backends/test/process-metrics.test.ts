@@ -159,6 +159,30 @@ test("measures CPU usage around the primary command", async () => {
   }
 });
 
+// Kills: a bare `exec 4<>` on an unopenable memory.peak ends dash before the primary runs.
+test("runs the primary under dash when memory.peak cannot be opened", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-peak-dash-"));
+  try {
+    const wrapper = EXEC_WRAPPER.replaceAll(
+      "/sys/fs/cgroup/memory.peak",
+      join(root, "absent-dir", "memory.peak"),
+    );
+    const result = await runPodmanProcess({
+      argv: ["/bin/dash", "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo ran; exit 3"],
+      env: { PATH: "/usr/bin:/bin" },
+      metricsMarker: "nonce",
+      timeoutMs: 3000,
+    });
+    expect(result.timedOut).toBe(false);
+    expect(result.code).toBe(3);
+    expect(new TextDecoder().decode(result.stdout)).toBe("ran\n");
+    expect(result.stderr.byteLength).toBe(0);
+    expect(result.peakRssKiB).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // Kills: memory peak is read without resetting and retaining the cgroup file descriptor.
 test("resets memory peak on the descriptor used to read the invocation peak", () => {
   const open = EXEC_WRAPPER.indexOf("exec 4<>");
