@@ -23,8 +23,12 @@ export function isAllowedCommandEnvironment(
   environment: Readonly<Record<string, string>>,
   allowlist: ReadonlySet<string>,
 ): boolean {
-  return Object.keys(environment).every(
-    (key) => allowlist.has(key) && !isHostAffectingEnvironmentKey(key),
+  return Object.entries(environment).every(
+    ([key, value]) =>
+      allowlist.has(key) &&
+      !isHostAffectingEnvironmentKey(key) &&
+      !key.includes("\0") &&
+      !value.includes("\0"),
   );
 }
 

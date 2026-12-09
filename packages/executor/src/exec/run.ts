@@ -118,7 +118,7 @@ async function waitForExit(
   return { kind: "failed" };
 }
 
-function needsWholeUnit(kind: ExecOptions["kind"]): boolean {
+export function needsWholeUnit(kind: ExecOptions["kind"] | undefined): boolean {
   return kind === "check" || kind === "build";
 }
 

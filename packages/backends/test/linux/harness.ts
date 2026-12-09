@@ -1,6 +1,6 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
@@ -51,6 +51,10 @@ interface HarnessSettings {
   readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
   readonly createConflict?: boolean;
+  readonly startFailure?: boolean;
+  readonly removeFailure?: boolean;
+  readonly missingOnRepeatRemoval?: boolean;
+  readonly reapFailure?: boolean;
   readonly infoFailure?: boolean;
   readonly truncatedInfo?: boolean;
   readonly truncatedInspection?: boolean;
@@ -59,6 +63,7 @@ interface HarnessSettings {
   readonly runCleanupScript?: boolean;
   readonly slowReap?: boolean;
   readonly slowStopInvocation?: boolean;
+  readonly blockedStopFailure?: boolean;
   readonly imageAllowlist?: readonly string[];
   readonly envAllowlist?: readonly string[];
   readonly badInspection?: BadInspection;
@@ -181,10 +186,22 @@ function cleanupResponse(
   if (settings.cleanupToolMissing === true) return "exit 127";
   if (settings.slowStopInvocation === true)
     return "/usr/bin/printf 'cleanup delayed' >&2; /bin/sleep 5";
+  if (settings.blockedStopFailure === true) {
+    const started = join(dirname(procRoot), "stop-started");
+    const resumed = join(dirname(procRoot), "resume-stop");
+    return `: > '${started}'; while [ ! -f '${resumed}' ]; do /bin/sleep 0.01; done; exit 127`;
+  }
   if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}' "\${10}"`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
   return ":";
+}
+
+function removalResponse(settings: HarnessSettings, removed: string): string {
+  if (settings.removeFailure === true) return "exit 125";
+  if (settings.missingOnRepeatRemoval === true)
+    return `if [ -f '${removed}' ]; then /usr/bin/printf 'no such container' >&2; exit 1; fi; : > '${removed}'`;
+  return `exit ${String(settings.exitCode ?? 0)}`;
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -217,6 +234,9 @@ case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${managementOutput(settings, "inspect", inspection)} ;;
   create) ${createResponse(settings)} ;;
+  start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
+  rm) ${removalResponse(settings, join(root, "removed"))} ;;
+  restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
