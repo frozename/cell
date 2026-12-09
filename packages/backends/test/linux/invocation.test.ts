@@ -3,6 +3,30 @@ import { readFile } from "node:fs/promises";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
+// Kills: concurrent commands can register the same exec id on one lease.
+test("rejects duplicate exec ids on a lease", async () => {
+  const state = await harness({ delaySeconds: 2 });
+  try {
+    await state.backend.createUnit({ leaseId: "duplicate", kind: "terminal", limits, image });
+    await state.backend.startUnit("duplicate");
+    const args = {
+      leaseId: "duplicate",
+      invocationId: "same-id",
+      argv: ["sleep-long"] as const,
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    };
+    const first = state.backend.execUnit(args);
+    expect(await rejectionReason(state.backend.execUnit(args))).toContain("duplicate");
+    await first;
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: spawn trusts an unvalidated invocation id that could collide with another marker or inject into argv.
 test("rejects invalid invocation ids before spawning", async () => {
   const state = await harness();
