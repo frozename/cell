@@ -17,7 +17,7 @@ import {
   redactCredentials,
   verifyControlCredential,
   verifyExecToken,
-} from "../src/index.js";
+} from "../src/credentials.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { grant, limits } from "./fixtures.js";
 

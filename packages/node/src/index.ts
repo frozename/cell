@@ -11,17 +11,10 @@ export {
   createAdmission,
 } from "./admission-service.js";
 export type { AdmissionOptions, AdmissionResult } from "./admission.js";
-export {
-  type ControlCredentialKey,
-  type ControlCredentialVerifier,
-  type ControlSignatureAlgorithm,
-  decodeControlClaims,
-  type ExecLeaseBinding,
-  type ExecTokenVerification,
-  isCredentialValue,
-  loadExecTokenKey,
-  mintExecToken,
-  redactCredentials,
-  verifyControlCredential,
-  verifyExecToken,
+export type {
+  ControlCredentialKey,
+  ControlCredentialVerifier,
+  ControlSignatureAlgorithm,
+  ExecLeaseBinding,
+  ExecTokenVerification,
 } from "./credentials.js";
