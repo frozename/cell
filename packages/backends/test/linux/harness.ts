@@ -51,6 +51,10 @@ interface HarnessSettings {
   readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
   readonly createConflict?: boolean;
+  readonly startFailure?: boolean;
+  readonly removeFailure?: boolean;
+  readonly missingOnRepeatRemoval?: boolean;
+  readonly reapFailure?: boolean;
   readonly infoFailure?: boolean;
   readonly truncatedInfo?: boolean;
   readonly truncatedInspection?: boolean;
@@ -187,6 +191,13 @@ function cleanupResponse(
   return ":";
 }
 
+function removalResponse(settings: HarnessSettings, removed: string): string {
+  if (settings.removeFailure === true) return "exit 125";
+  if (settings.missingOnRepeatRemoval === true)
+    return `if [ -f '${removed}' ]; then /usr/bin/printf 'no such container' >&2; exit 1; fi; : > '${removed}'`;
+  return `exit ${String(settings.exitCode ?? 0)}`;
+}
+
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
   const canonicalRoot = await realpath(root);
@@ -217,6 +228,9 @@ case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${managementOutput(settings, "inspect", inspection)} ;;
   create) ${createResponse(settings)} ;;
+  start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
+  rm) ${removalResponse(settings, join(root, "removed"))} ;;
+  restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;

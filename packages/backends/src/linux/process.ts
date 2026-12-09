@@ -16,6 +16,11 @@ export interface CommandRequest {
   readonly onExit?: () => void;
 }
 
+type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
+  readonly stdin?: CommandRequest["stdin"] | ReadableStream<Uint8Array>;
+  readonly onTimeout?: () => Promise<void>;
+};
+
 export interface CommandResult {
   readonly code: number;
   readonly stdout: Uint8Array;
@@ -127,7 +132,7 @@ function isClosedInput(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
 }
 
-function bunProcess(request: CommandRequest): {
+function bunProcess(request: StreamCommandRequest): {
   readonly stdin?: { write(bytes: Uint8Array): Promise<number>; end(): Promise<void> };
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
@@ -163,7 +168,7 @@ function bunProcess(request: CommandRequest): {
   };
 }
 
-function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
+function launchRequest(request: StreamCommandRequest): ReturnType<typeof bunProcess> {
   for (const marker of [request.metricsMarker, request.streamsClosedMarker]) {
     if (marker !== undefined && !/^[A-Za-z0-9_:-]{1,128}$/.test(marker))
       throw new Error("invalid output marker");
@@ -176,30 +181,72 @@ function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
 const DRAIN_BOUND_MS = 250;
 const CLEANUP_BUDGET_MS = 3_000;
 
-async function writeProcessInput(
-  child: ReturnType<typeof bunProcess>,
-  request: CommandRequest,
-): Promise<void> {
-  if (request.stdin === undefined) return;
-  if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
+type ProcessInput = NonNullable<ReturnType<typeof bunProcess>["stdin"]>;
+
+async function writeBytes(input: ProcessInput, bytes: Uint8Array): Promise<void> {
   let offset = 0;
-  while (offset < request.stdin.byteLength) {
+  while (offset < bytes.byteLength) offset += await input.write(bytes.subarray(offset));
+}
+
+function streamInput(
+  child: ReturnType<typeof bunProcess>,
+  stdin: StreamCommandRequest["stdin"],
+): { done: Promise<void>; stop(): void } {
+  const reader = stdin instanceof ReadableStream ? stdin.getReader() : undefined;
+  const done = writeInput();
+  void done.catch(() => undefined);
+  return {
+    done,
+    stop: (): void => {
+      if (reader !== undefined) void reader.cancel().catch(() => undefined);
+    },
+  };
+
+  async function writeInput(): Promise<void> {
+    if (stdin === undefined) return;
+    if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
     try {
-      offset += await child.stdin.write(request.stdin.slice(offset));
+      if (reader === undefined && stdin instanceof Uint8Array) await writeBytes(child.stdin, stdin);
+      if (reader !== undefined) {
+        for (let item = await reader.read(); !item.done; item = await reader.read())
+          await writeBytes(child.stdin, item.value);
+      }
+      await child.stdin.end();
     } catch (error) {
-      if (isClosedInput(error)) return;
-      throw error;
+      if (!isClosedInput(error)) throw error;
+    } finally {
+      reader?.releaseLock();
     }
   }
-  await child.stdin.end();
+}
+
+function armTimeout(ms: number, expire: () => void): () => void {
+  const deadline = performance.now() + ms;
+  let timer: ReturnType<typeof setTimeout>;
+  schedule(ms);
+  return () => {
+    clearTimeout(timer);
+  };
+
+  function schedule(remaining: number): void {
+    // Native timers wrap above a signed 32-bit delay, but the lease limit need not.
+    timer = setTimeout(
+      () => {
+        const next = deadline - performance.now();
+        if (next > 0) schedule(next);
+        else expire();
+      },
+      Math.min(Math.ceil(remaining), 2_147_483_647),
+    );
+  }
 }
 
 async function finishStream(
   child: ReturnType<typeof bunProcess>,
-  request: CommandRequest,
+  request: StreamCommandRequest,
   readers: ProcessReader[],
   streamProgress: StreamProgress,
-  inputTask: Promise<void>,
+  input: ReturnType<typeof streamInput>,
   getDrainTask: () => Promise<void> | undefined,
   drain: () => Promise<void>,
   closeOutputs: () => void,
@@ -214,22 +261,23 @@ async function finishStream(
   readonly outputLimitReached: boolean;
   readonly streamsClosedByBound: boolean;
 }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopTimeout: (() => void) | undefined;
   const childExit = child.exited.then((rc) => ({ rc, timedOut: false }));
   const timeout = new Promise<{ rc: number; timedOut: boolean }>((resolve) => {
     if (request.timeoutMs === undefined) return;
-    timer = setTimeout(() => {
+    stopTimeout = armTimeout(request.timeoutMs, () => {
       child.kill();
       resolve({ rc: 124, timedOut: true });
-    }, request.timeoutMs);
+    });
   });
   try {
     const outcome = await (request.timeoutMs === undefined
       ? childExit
       : Promise.race([childExit, timeout]));
-    if (timer !== undefined) clearTimeout(timer);
+    stopTimeout?.();
+    input.stop();
     await cleanStreamProcess(request, outcome.timedOut);
-    await inputTask;
+    await input.done;
     const activeDrain = getDrainTask() ?? drain();
     let drained = await waitWithin(Promise.all(streamProgress.ended), DRAIN_BOUND_MS);
     const streamsClosedByBound = !drained;
@@ -252,17 +300,17 @@ async function finishStream(
       streamsClosedByBound: streamsClosedByBound || metrics.closed,
     };
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    stopTimeout?.();
+    input.stop();
   }
 }
 
-async function cleanStreamProcess(request: CommandRequest, timedOut: boolean): Promise<void> {
-  if (!timedOut && request.afterExit !== undefined)
-    await requireCleanupWithin(request.afterExit, Date.now() + CLEANUP_BUDGET_MS);
-  if (timedOut) await cleanStreamDrain(request);
+async function cleanStreamProcess(request: StreamCommandRequest, timedOut: boolean): Promise<void> {
+  const cleanup = timedOut ? (request.onTimeout ?? request.onDrainTimeout) : request.afterExit;
+  if (cleanup !== undefined) await requireCleanupWithin(cleanup, Date.now() + CLEANUP_BUDGET_MS);
 }
 
-async function cleanStreamDrain(request: CommandRequest): Promise<void> {
+async function cleanStreamDrain(request: StreamCommandRequest): Promise<void> {
   if (request.onDrainTimeout !== undefined)
     await requireCleanupWithin(request.onDrainTimeout, Date.now() + CLEANUP_BUDGET_MS);
 }
@@ -342,7 +390,7 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
   };
 }
 
-export function streamPodmanProcess(request: CommandRequest): StreamingCommandResult {
+export function streamPodmanProcess(request: StreamCommandRequest): StreamingCommandResult {
   const child = launchRequest(request);
   void child.exited.then(() => request.onExit?.());
   const cap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
@@ -447,14 +495,13 @@ export function streamPodmanProcess(request: CommandRequest): StreamingCommandRe
 
   const stdout = makeOutput(0);
   const stderr = makeOutput(1);
-  const inputTask = writeProcessInput(child, request);
-  void inputTask.catch(() => undefined);
+  const input = streamInput(child, request.stdin);
   const exited = finishStream(
     child,
     request,
     readers,
     streamProgress,
-    inputTask,
+    input,
     (): Promise<void> | undefined => drainTask,
     drain,
     closeOutputs,

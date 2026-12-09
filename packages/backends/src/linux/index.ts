@@ -1,10 +1,16 @@
 import type { SandboxKind } from "@cell/contract";
-import type { BackendProbe, IsolationBackend } from "@cell/executor";
+import type {
+  BackendProbe,
+  IsolationBackend,
+  IsolationChild,
+  IsolationLeaseOptions,
+  IsolationUnit,
+} from "@cell/executor";
 
 import { ExecArgsSchema } from "@cell/contract";
 import { readEnv, resolveRoot } from "@cell/executor";
 import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import type {
@@ -64,7 +70,19 @@ interface InvocationState {
   state: "pending" | "launched" | "exited" | "cancelled";
 }
 
+type StreamSpawnArgs = Omit<SpawnInArgs, "stdin"> & {
+  readonly stdin: SpawnInArgs["stdin"] | ReadableStream<Uint8Array>;
+};
+type StreamRequest = Parameters<typeof streamPodmanProcess>[0];
+
 const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
+// The Podman watchdog is a backstop. The executor owns its deadline and the rc-124 trailer.
+const EXECUTOR_WATCHDOG_GRACE_MS = 1_000;
+
+function reapsAfterExec(kind: SandboxKind | undefined): boolean {
+  return kind === "check" || kind === "build";
+}
+
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
   readonly flavour = "linux-container" as const;
@@ -177,6 +195,62 @@ export class LinuxContainerBackend implements IsolationBackend {
     }).probe();
   }
 
+  async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
+    const { leaseId, kind, limits, workspaceRoot } = options;
+    if (!isAbsolute(workspaceRoot) || resolve(workspaceRoot) !== join(this.workspaceRoot, leaseId))
+      throw new Error("lease workspace root does not match the configured workspace");
+    const [image] = this.images;
+    if (image === undefined) throw new Error("no images are allowlisted");
+    await this.createUnit({ leaseId, kind, limits, image });
+    try {
+      await this.startUnit(leaseId);
+    } catch (error) {
+      await this.releaseFailedStart(leaseId, error);
+      throw error;
+    }
+    return {
+      spawn: async (spawnOptions): Promise<IsolationChild> => {
+        const { stdout, stderr, exited } = await this.spawnInStream(
+          { ...spawnOptions, leaseId },
+          true,
+        );
+        return {
+          stdout,
+          stderr,
+          exited: exited.then(({ rc, cpuS, peakRssKiB }) => ({ rc, cpuS, peakRssKiB })),
+        };
+      },
+      kill: async (execId): Promise<void> => {
+        await this.stopLeaseExec(leaseId, kind, execId);
+      },
+      cleanup: async (): Promise<void> => {
+        await this.releaseUnit(leaseId);
+      },
+    };
+  }
+
+  private async releaseFailedStart(leaseId: string, startup: unknown): Promise<void> {
+    try {
+      await this.releaseUnit(leaseId);
+    } catch (cleanup) {
+      this.retiredLeases.add(leaseId);
+      throw new AggregateError([startup, cleanup], "slot must be retired: failed lease release", {
+        cause: cleanup,
+      });
+    }
+  }
+
+  private async stopLeaseExec(leaseId: string, kind: SandboxKind, execId?: string): Promise<void> {
+    if (reapsAfterExec(kind)) {
+      await this.requireReap(leaseId);
+    } else if (execId !== undefined) {
+      await this.requireProvenInvocationStop(leaseId, execId);
+    } else if (!(await this.killUnit(leaseId))) {
+      this.retiredLeases.add(leaseId);
+      throw new Error("slot must be retired: unit removal could not be proven");
+    }
+  }
+
   async createUnit(args: CreateUnitArgs): Promise<void> {
     const container = safeLeaseName(args.leaseId);
     if (
@@ -233,17 +307,31 @@ export class LinuxContainerBackend implements IsolationBackend {
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
     const execution = await this.executionRequest(args);
     try {
-      return await this.run(execution.request);
+      return await this.run({
+        ...execution.request,
+        ...(args.stdin === null ? {} : { stdin: args.stdin }),
+      });
     } catch (error) {
       if (execution.invocation.state === "launched") execution.invocation.state = "exited";
       return await this.handleExecFailure(error, args, execution.kind);
     }
   }
 
-  async spawnInStream(args: SpawnInArgs): Promise<StreamingCommandResult> {
-    const execution = await this.executionRequest(args);
+  async spawnInStream(
+    args: StreamSpawnArgs,
+    executorManaged = false,
+  ): Promise<StreamingCommandResult> {
+    const execution = await this.executionRequest(args, executorManaged);
+    if (executorManaged && args.signal.aborted) {
+      execution.invocation.state = "cancelled";
+      throw new Error("invocation cancelled before launch");
+    }
     try {
-      const result = streamPodmanProcess(execution.request);
+      const result = streamPodmanProcess({
+        ...execution.request,
+        ...(args.stdin === null ? {} : { stdin: args.stdin }),
+      });
+      if (executorManaged) return result;
       return {
         ...result,
         exited: result.exited.catch(async (error: unknown): Promise<never> => {
@@ -252,12 +340,43 @@ export class LinuxContainerBackend implements IsolationBackend {
       };
     } catch (error) {
       if (execution.invocation.state === "launched") execution.invocation.state = "exited";
+      if (executorManaged) throw error;
       return await this.handleExecFailure(error, args, execution.kind);
     }
   }
 
-  private async executionRequest(args: SpawnInArgs): Promise<{
-    readonly request: CommandRequest;
+  private executionCleanup(
+    args: StreamSpawnArgs,
+    kind: SandboxKind | undefined,
+    executorManaged: boolean,
+  ): Pick<StreamRequest, "signal" | "afterExit" | "onDrainTimeout" | "onTimeout"> {
+    const stop = async (required: boolean): Promise<void> => {
+      await this.cleanupAfterCommand(args.leaseId, kind, args.execId, required);
+    };
+    if (executorManaged) {
+      // runExec must prove the stop itself. Aborting the Podman client could race the stop scan.
+      return {
+        onTimeout: async (): Promise<void> => {
+          if (!args.signal.aborted) await stop(true);
+        },
+      };
+    }
+    return {
+      signal: args.signal,
+      afterExit: async (): Promise<void> => {
+        await stop(args.signal.aborted);
+      },
+      onDrainTimeout: async (): Promise<void> => {
+        await stop(true);
+      },
+    };
+  }
+
+  private async executionRequest(
+    args: StreamSpawnArgs,
+    executorManaged = false,
+  ): Promise<{
+    readonly request: Omit<StreamRequest, "stdin">;
     readonly kind: SandboxKind | undefined;
     readonly invocation: InvocationState;
   }> {
@@ -308,26 +427,20 @@ export class LinuxContainerBackend implements IsolationBackend {
       request: {
         argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
         env,
-        ...(args.stdin === null ? {} : { stdin: args.stdin }),
-        outputMaxBytes: args.limits.outputMaxBytes,
+        // Clipping here would hide bytes that runExec needs to classify stderr prefixes.
+        outputMaxBytes: executorManaged ? Number.POSITIVE_INFINITY : args.limits.outputMaxBytes,
         streamsClosedMarker: `${metricsMarker}:streams-closed`,
         metricsMarker,
-        timeoutMs: args.limits.timeoutS * 1000,
-        signal: args.signal,
+        timeoutMs: args.limits.timeoutS * 1000 + (executorManaged ? EXECUTOR_WATCHDOG_GRACE_MS : 0),
+        ...this.executionCleanup(args, kind, executorManaged),
         onExit: (): void => {
           invocation.state = "exited";
-        },
-        afterExit: async (): Promise<void> => {
-          await this.cleanupAfterCommand(args.leaseId, kind, args.execId, args.signal.aborted);
-        },
-        onDrainTimeout: async (): Promise<void> => {
-          await this.cleanupAfterCommand(args.leaseId, kind, args.execId, true);
         },
       },
     };
   }
 
-  private validateSpawnArgs(args: SpawnInArgs): string {
+  private validateSpawnArgs(args: StreamSpawnArgs): string {
     const cwd = containerCwd(args.cwd);
     // Resolving this path inside the isolation unit keeps symlink targets within the container boundary.
     const checked = ExecArgsSchema.safeParse({
@@ -345,7 +458,7 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   private async handleExecFailure(
     error: unknown,
-    args: SpawnInArgs,
+    args: StreamSpawnArgs,
     kind: SandboxKind | undefined,
   ): Promise<never> {
     if (error instanceof Error && error.message.startsWith("slot must be retired:")) {
@@ -353,7 +466,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw error;
     }
     if (this.retiredLeases.has(args.leaseId)) throw error;
-    if (kind === "check" || kind === "build") {
+    if (reapsAfterExec(kind)) {
       await this.requireReap(args.leaseId);
     } else if (args.signal.aborted) {
       await this.requireProvenInvocationStop(args.leaseId, args.execId);
@@ -371,7 +484,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     execId: string,
     stop: boolean,
   ): Promise<void> {
-    if (kind === "check" || kind === "build") {
+    if (reapsAfterExec(kind)) {
       await this.provenCleanup(leaseId, async (): Promise<void> => {
         await this.reap(leaseId);
       });
@@ -429,7 +542,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (this.retiredLeases.has(leaseId))
       throw new Error("slot must be retired: lease cleanup could not be proven");
     const kind = this.kinds.get(leaseId);
-    if (kind === "check" || kind === "build") throw new Error("lease requires whole-unit stop");
+    if (reapsAfterExec(kind)) throw new Error("lease requires whole-unit stop");
     const invocation = this.invocations.get(leaseId)?.get(execId);
     if (invocation === undefined) throw new Error("unknown exec id");
     if (invocation.state === "pending") {
