@@ -1,0 +1,348 @@
+{
+  "offer.request": {
+    "empty": {
+      "positive": {},
+      "negative": { "unexpected-argument": { "at": [], "value": { "extra": true } } }
+    }
+  },
+  "offer.response": {
+    "catalogue": {
+      "positive": {
+        "node": "sample-node",
+        "enabled": true,
+        "draining": false,
+        "os": "linux",
+        "arch": "arm64",
+        "cpuCount": 8,
+        "flavours": ["linux-container"],
+        "pool": {
+          "memGiB": 12,
+          "usedGiB": 3,
+          "cpuQuotaPct": 200,
+          "slots": { "total": 4, "used": 1 }
+        },
+        "host": {
+          "load1": 0.5,
+          "swapPct": 0,
+          "swapTrend": "steady",
+          "freeDiskGiB": 20,
+          "freeInodesPct": 98,
+          "onAc": true,
+          "thermal": "nominal"
+        },
+        "guard": { "state": "open", "probes": [{ "workload": "sample", "value": 1, "ok": true }] },
+        "kinds": ["check", "scratch"],
+        "classes": [
+          {
+            "id": "check-m",
+            "kind": "check",
+            "flavours": ["linux-container"],
+            "limits": {
+              "memGiB": 6,
+              "cpuPct": 200,
+              "pids": 64,
+              "timeoutS": 60,
+              "outputMaxBytes": 1024
+            },
+            "maxTtlS": 900,
+            "network": { "runtime": "none", "prepare": "registry" }
+          },
+          {
+            "id": "sample-scratch",
+            "kind": "scratch",
+            "flavours": ["linux-container"],
+            "limits": {
+              "memGiB": 3,
+              "cpuPct": 100,
+              "pids": 32,
+              "timeoutS": 60,
+              "outputMaxBytes": 1024
+            },
+            "maxTtlS": 3600,
+            "idleTtlS": 900,
+            "network": { "runtime": "none", "prepare": "none" }
+          }
+        ],
+        "toolchains": { "bun": ["1.4.3", "1.5.0-beta.1"] },
+        "contract": "v1"
+      },
+      "negative": {
+        "overbooked-slots": { "at": ["pool", "slots", "used"], "value": 5 },
+        "missing-scratch-idle-ttl": { "at": ["classes", 1, "idleTtlS"] },
+        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "latest" }
+      }
+    },
+    "disabled": {
+      "positive": {
+        "node": "sample-node",
+        "enabled": false,
+        "draining": false,
+        "os": "linux",
+        "arch": "arm64",
+        "cpuCount": 8,
+        "flavours": [],
+        "pool": { "memGiB": 0, "usedGiB": 0, "cpuQuotaPct": 0, "slots": { "total": 0, "used": 0 } },
+        "host": {
+          "load1": 0,
+          "swapPct": 0,
+          "swapTrend": "steady",
+          "freeDiskGiB": 20,
+          "freeInodesPct": 98
+        },
+        "guard": { "state": "closed", "probes": [] },
+        "kinds": [],
+        "classes": [],
+        "toolchains": { "bun": [] },
+        "contract": "v1"
+      },
+      "negative": { "cpu-count-out-of-range": { "at": ["cpuCount"], "value": 0 } }
+    }
+  },
+  "acquire.request": {
+    "check": {
+      "positive": {
+        "client": "sample-client",
+        "kind": "check",
+        "class": "check-m",
+        "flavour": "linux-container",
+        "tag": "sample",
+        "ttlS": 900,
+        "priority": 3,
+        "preemptible": true,
+        "requirements": { "os": "linux", "bun": "1.4.3", "repoKey": "sample-repo" },
+        "waitMs": 5000
+      },
+      "negative": { "wait-out-of-range": { "at": ["waitMs"], "value": 30001 } }
+    }
+  },
+  "acquire.response": {
+    "grant": {
+      "positive": {
+        "ok": true,
+        "leaseId": "sample-lease",
+        "node": "sample-node",
+        "expiresAt": 1000,
+        "execToken": "$fixture-token",
+        "kind": "check",
+        "class": "check-m",
+        "flavour": "linux-container",
+        "ssh": {
+          "host": "sample-endpoint",
+          "port": 22,
+          "user": "sample-account",
+          "hostKeyFingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        "workspaceKey": "sample-workspace",
+        "limits": { "memGiB": 6, "cpuPct": 200, "pids": 64, "timeoutS": 60, "outputMaxBytes": 1024 }
+      },
+      "negative": {
+        "port-out-of-range": { "at": ["ssh", "port"], "value": 65536 },
+        "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 1001 }
+      }
+    },
+    "refusal": {
+      "positive": {
+        "ok": false,
+        "reason": "PoolExhausted",
+        "detail": "busy",
+        "retryAfterMs": 2000
+      },
+      "negative": {
+        "negative-retry-delay": { "at": ["retryAfterMs"], "value": -1 },
+        "client-only-refusal": { "at": ["reason"], "value": "ContractMismatch" }
+      }
+    }
+  },
+  "renew.request": {
+    "lease": {
+      "positive": { "leaseId": "sample-lease", "ttlS": 30 },
+      "negative": { "zero-ttl": { "at": ["ttlS"], "value": 0 } }
+    }
+  },
+  "renew.response": {
+    "grant": {
+      "positive": { "ok": true, "expiresAt": 1000, "execToken": "$fixture-token" },
+      "negative": { "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 1001 } }
+    },
+    "expired": {
+      "positive": { "ok": false, "reason": "Expired" },
+      "negative": { "non-renewal-reason": { "at": ["reason"], "value": "Draining" } }
+    },
+    "unknown": {
+      "positive": { "ok": false, "reason": "Unknown" },
+      "negative": { "case-sensitive-reason": { "at": ["reason"], "value": "unknown" } }
+    }
+  },
+  "release.request": {
+    "outcome": {
+      "positive": {
+        "leaseId": "sample-lease",
+        "outcome": { "rc": 1, "secs": 0.1, "stage": "run" }
+      },
+      "negative": { "negative-duration": { "at": ["outcome", "secs"], "value": -0.1 } }
+    },
+    "no-outcome": {
+      "positive": { "leaseId": "sample-lease" },
+      "negative": { "empty-lease-id": { "at": ["leaseId"], "value": "" } }
+    }
+  },
+  "release.response": {
+    "released": {
+      "positive": { "released": true },
+      "negative": { "wrong-literal": { "at": ["released"], "value": false } }
+    }
+  },
+  "list.request": {
+    "filtered": {
+      "positive": { "client": "sample-client" },
+      "negative": { "empty-client-id": { "at": ["client"], "value": "" } }
+    },
+    "empty": {
+      "positive": {},
+      "negative": { "unexpected-argument": { "at": [], "value": { "extra": true } } }
+    }
+  },
+  "list.response": {
+    "leases": {
+      "positive": [
+        {
+          "leaseId": "sample-lease",
+          "node": "sample-node",
+          "client": "sample-client",
+          "kind": "check",
+          "class": "check-m",
+          "flavour": "linux-container",
+          "tag": "sample",
+          "workspaceKey": "sample-workspace",
+          "limits": {
+            "memGiB": 6,
+            "cpuPct": 200,
+            "pids": 64,
+            "timeoutS": 60,
+            "outputMaxBytes": 1024
+          },
+          "createdAt": 100,
+          "expiresAt": 1000,
+          "preemptible": true,
+          "state": "active"
+        }
+      ],
+      "negative": { "wrong-preemptibility": { "at": [0, "preemptible"], "value": false } }
+    },
+    "empty": { "positive": [], "negative": { "empty-lease-object": { "at": [], "value": [{}] } } }
+  },
+  "events.request": {
+    "cursor": {
+      "positive": { "sinceId": "sample-event" },
+      "negative": { "empty-cursor": { "at": ["sinceId"], "value": "" } }
+    },
+    "empty": {
+      "positive": {},
+      "negative": { "unexpected-argument": { "at": [], "value": { "extra": true } } }
+    }
+  },
+  "events.response": {
+    "refuse": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "refuse",
+        "reason": "PoolExhausted"
+      },
+      "negative": { "client-only-reason": { "at": ["reason"], "value": "ContractMismatch" } }
+    },
+    "acquire": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "acquire",
+        "leaseId": "sample-lease",
+        "expiresAt": 1000
+      },
+      "negative": { "fractional-expiry": { "at": ["expiresAt"], "value": 1000.5 } }
+    },
+    "renew": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "renew",
+        "leaseId": "sample-lease",
+        "expiresAt": 1000
+      },
+      "negative": { "unsafe-expiry": { "at": ["expiresAt"], "value": 9007199254740992 } }
+    },
+    "release": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "release",
+        "leaseId": "sample-lease"
+      },
+      "negative": { "empty-lease-id": { "at": ["leaseId"], "value": "" } }
+    },
+    "expire": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "expire",
+        "leaseId": "sample-lease"
+      },
+      "negative": { "fractional-timestamp": { "at": ["at"], "value": 100.5 } }
+    },
+    "reap": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "reap",
+        "leaseId": "sample-lease"
+      },
+      "negative": { "empty-event-id": { "at": ["id"], "value": "" } }
+    },
+    "preempt": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "preempt",
+        "leaseId": "sample-lease"
+      },
+      "negative": { "empty-client-id": { "at": ["client"], "value": "" } }
+    },
+    "oom": {
+      "positive": {
+        "id": "sample-event",
+        "at": 100,
+        "node": "sample-node",
+        "client": "sample-client",
+        "type": "oom",
+        "leaseId": "sample-lease"
+      },
+      "negative": { "empty-node-id": { "at": ["node"], "value": "" } }
+    }
+  },
+  "drain.request": {
+    "draining": {
+      "positive": { "draining": true },
+      "negative": { "duplicate-draining": { "at": [], "duplicate": "draining" } }
+    }
+  },
+  "drain.response": {
+    "available": {
+      "positive": { "draining": false },
+      "negative": { "duplicate-draining": { "at": [], "duplicate": "draining" } }
+    }
+  }
+}

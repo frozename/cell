@@ -1,6 +1,11 @@
-import { checkSchemaRoundTrips, validateSchemaWire } from "@cell/conformance";
+import { checkSchemaRoundTrips, type SchemaKind, validateSchemaWire } from "@cell/conformance";
+import * as contract from "@cell/contract";
 import { decodeWireJson } from "@cell/sdk";
 import { expect, test } from "bun:test";
+
+import { schemaCorpus } from "../src/schema-corpus.js";
+import { deriveNegatives } from "../src/schema-deriver.js";
+import { wireSchemas } from "../src/schema-reference.js";
 
 // Kills: rejecting a valid schema example or accepting an invalid example.
 test("validates the canonical schema corpus", () => {
@@ -9,11 +14,9 @@ test("validates the canonical schema corpus", () => {
 
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
-  expect(
-    checkSchemaRoundTrips({ roundTrip: (_kind, text) => text }).some(({ check }) =>
-      check.endsWith(".negative"),
-    ),
-  ).toBe(true);
+  const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
+  expect(violations.length).toBeGreaterThanOrEqual(514);
+  expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 
 // Kills: ignoring nested toolchain contents in hello responses.
@@ -44,8 +47,8 @@ test("detects an adapter rejecting run", () => {
   expect(violations.some(({ check }) => check.endsWith(".positive"))).toBe(true);
 });
 
-// Kills: accepting unknown fields on empty requests or malformed sync-out variants.
-test("detects lax empty requests and sync-out variants", () => {
+// Kills: accepting unknown fields on empty requests.
+test("detects lax empty requests", () => {
   const violations = checkSchemaRoundTrips({
     roundTrip: (kind, text) => {
       if (
@@ -53,17 +56,10 @@ test("detects lax empty requests and sync-out variants", () => {
         text === '{"extra":true}'
       )
         return text;
-      if (
-        kind === "sync-out.response" &&
-        (text.includes('"bytes":"bad"') ||
-          text.includes('"refused":[]') ||
-          (text.includes('"git-bundle"') && !text.includes('"head"')))
-      )
-        return text;
       return validateSchemaWire(kind, text);
     },
   });
-  for (const kind of ["offer.request", "list.request", "events.request", "sync-out.response"])
+  for (const kind of ["offer.request", "list.request", "events.request"])
     expect(violations.some(({ check }) => check === `schema.${kind}.negative`)).toBe(true);
 });
 
@@ -76,4 +72,127 @@ test("detects an array-only lease validator", () => {
         : validateSchemaWire(kind, text),
   });
   expect(violations.some(({ check }) => check === "schema.list.response.negative")).toBe(true);
+});
+
+// Kills: dropping an exported schema or replacing a data-plane alias with another verb's fixture.
+test("covers every exported schema and every data-plane verb", () => {
+  const registered = new Set<unknown>(Object.values(wireSchemas));
+  for (const [name, schema] of Object.entries(contract)) {
+    if (name.endsWith("Schema")) expect(registered.has(schema)).toBe(true);
+  }
+
+  const verbs = Array.from(schemaCorpus())
+    .filter(({ kind, valid }) => valid && kind === "data-plane.request")
+    .map(({ text }) => contract.DataPlaneRequestSchema.parse(decodeWireJson(text)).verb);
+  expect(new Set(verbs)).toEqual(new Set(contract.DataPlaneVerbSchema.options));
+});
+
+// Kills: accepting the sync-out envelope without checking variant-specific semantics.
+test("detects an outer-shape-only union validator for every sync-out format", () => {
+  const formats = new Set(["git-bundle", "git-patch", "none", "refused"]);
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) => {
+      if (kind !== "sync-out.response") return validateSchemaWire(kind, text);
+      const value = decodeWireJson(text);
+      if (
+        typeof value !== "object" ||
+        value === null ||
+        !("format" in value) ||
+        typeof value.format !== "string" ||
+        !formats.has(value.format) ||
+        !("base" in value)
+      )
+        throw new TypeError("Invalid sync-out envelope");
+      contract.GitOidSchema.parse(value.base);
+      return text;
+    },
+  });
+  for (const name of [
+    "git-bundle/missing-head",
+    "git-patch/bad-bytes",
+    "none/unexpected-body",
+    "refused/no-refusals",
+  ]) {
+    expect(violations).toContainEqual({
+      check: "schema.sync-out.response.negative",
+      detail: `${name}: accepted invalid wire text`,
+    });
+  }
+});
+
+function valueShape(value: unknown): string {
+  if (value === null) return "null";
+  return Array.isArray(value) ? "array" : typeof value;
+}
+
+function topLevelShape(value: unknown): string {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return valueShape(value);
+  return JSON.stringify(
+    Object.entries(value)
+      .map(([key, member]) => [key, valueShape(member)])
+      .sort(([left], [right]) => String(left).localeCompare(String(right))),
+  );
+}
+
+// Kills: providing only root-type or root-key mutations for a schema kind.
+test("catches a validator checking top-level keys and types but not literals, nesting or duplicates", () => {
+  const fixtures = Array.from(schemaCorpus());
+  const shapes = new Map<SchemaKind, Set<string>>();
+  for (const { kind, text, valid } of fixtures) {
+    if (!valid) continue;
+    const known = shapes.get(kind) ?? new Set<string>();
+    known.add(topLevelShape(JSON.parse(text)));
+    shapes.set(kind, known);
+  }
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) => {
+      const value: unknown = JSON.parse(text);
+      // A no-argument request has no fields to check, so this validator checks only that it is an object.
+      if (kind === "offer.request" && valueShape(value) === "object") return text;
+      if (shapes.get(kind)?.has(topLevelShape(value)) !== true) throw new TypeError("Wrong shape");
+      return text;
+    },
+  });
+  expect(new Set(violations.map(({ check }) => check))).toEqual(
+    new Set(Array.from(shapes.keys(), (kind) => `schema.${kind}.negative`)),
+  );
+});
+
+// Kills: skipping array members, serializing away duplicate keys, or mutating permitted absences and nulls.
+test("derives independent nested edits and honors the explicit exceptions", () => {
+  const value = {
+    rows: [{ required: 1, optional: true, nullable: "text" }, { required: 2 }],
+    env: { SAMPLE_MODE: "test" },
+    args: { opaque: 1 },
+  };
+  const rules = {
+    optional: ["rows.*.optional"],
+    nullable: ["rows.*.nullable"],
+    maps: ["env"],
+    opaque: ["args"],
+  };
+  const cases = new Map(
+    Array.from(deriveNegatives(value, rules), ({ name, text }) => [name, text]),
+  );
+  expect(cases.get("rows.1.required:omit")).toBe(
+    '{"rows":[{"required":1,"optional":true,"nullable":"text"},{}],"env":{"SAMPLE_MODE":"test"},"args":{"opaque":1}}',
+  );
+  expect(cases.get("rows.1:duplicate")).toContain('"required":2,"required":2');
+  expect(cases.get("rows.1:unknown")).toContain('"required":2,"extra":true');
+  expect(cases.get("rows.1.required:as-boolean")).toContain('"required":false');
+  expect(cases.get("env:duplicate")).toContain('"SAMPLE_MODE":"test","SAMPLE_MODE":"test"');
+  expect(cases.get("args:duplicate")).toContain('"opaque":1,"opaque":1');
+  for (const allowed of [
+    "rows.0.optional:omit",
+    "rows.0.nullable:null",
+    "env:unknown",
+    "env.SAMPLE_MODE:omit",
+    "args:null",
+    "args.opaque:omit",
+  ]) {
+    expect(cases.has(allowed)).toBe(false);
+  }
+  expect(cases.has("rows.0.optional:null")).toBe(true);
+  expect(cases.has("rows.0.nullable:omit")).toBe(true);
+  expect(cases.has("args:omit")).toBe(true);
 });
