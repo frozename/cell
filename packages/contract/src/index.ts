@@ -1,3 +1,5 @@
+import exitTable from "../fixtures/sandbox-v1/exit-table.json" with { type: "json" };
+
 /** The sandbox contract version this package implements. Changing the contract requires a bump. */
 export const CONTRACT_VERSION = "v1";
 
@@ -18,3 +20,5 @@ export function isFlavour(value: string): value is Flavour {
 
 export * from "./markers.js";
 export * from "./schemas/index.js";
+
+export const EXIT_TABLE = exitTable.rows;

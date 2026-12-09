@@ -13,7 +13,8 @@ import {
   SandboxOfferSchema,
 } from "@cell/contract";
 
-import { assertContractMatch } from "./version.js";
+import { decodeWireJson } from "./json.js";
+import { assertContractMatch, ContractMismatchError } from "./version.js";
 
 function checkVersion(value: unknown, hello: boolean): void {
   if (
@@ -24,9 +25,19 @@ function checkVersion(value: unknown, hello: boolean): void {
   ) {
     throw new TypeError("Missing contract version");
   }
+  if (!/^v[1-9][0-9]*$/.test(value.contract)) throw new TypeError("Malformed contract version");
+  if (
+    hello &&
+    (!("protocol" in value) ||
+      !Number.isSafeInteger(value.protocol) ||
+      typeof value.protocol !== "number" ||
+      value.protocol <= 0)
+  ) {
+    throw new TypeError("Malformed protocol version");
+  }
   assertContractMatch(value.contract);
-  if (hello && (!("protocol" in value) || value.protocol !== 3))
-    throw new TypeError("Unsupported protocol version");
+  if (hello && "protocol" in value && value.protocol !== 3 && typeof value.protocol === "number")
+    throw new ContractMismatchError(value.protocol, 3);
 }
 
 export function buildAcquire(request: AcquireRequest): AcquireRequest {
@@ -35,20 +46,22 @@ export function buildAcquire(request: AcquireRequest): AcquireRequest {
 export function buildDataRequest(request: DataPlaneRequest): DataPlaneRequest {
   return DataPlaneRequestSchema.parse(request);
 }
-export function parseOffer(value: unknown): SandboxOffer {
+export function parseOffer(text: string): SandboxOffer {
+  const value = decodeWireJson(text);
   checkVersion(value, false);
   return SandboxOfferSchema.parse(value);
 }
-export function parseHello(value: unknown): HelloResponse {
+export function parseHello(text: string): HelloResponse {
+  const value = decodeWireJson(text);
   checkVersion(value, true);
   return HelloResponseSchema.parse(value);
 }
-export function parseAcquire(value: unknown): AcquireResponse {
-  return AcquireResponseSchema.parse(value);
+export function parseAcquire(text: string): AcquireResponse {
+  return AcquireResponseSchema.parse(decodeWireJson(text));
 }
 
 export interface Transport {
-  request(procedure: string, request: unknown): Promise<unknown>;
+  request(procedure: string, request: unknown): Promise<string>;
 }
 export async function acquire(
   transport: Transport,

@@ -2,12 +2,14 @@ import { CONTRACT_VERSION, type ContractVersion, isContractVersion } from "@cell
 
 export class ContractMismatchError extends Error {
   override readonly name = "ContractMismatchError";
-  readonly expected: ContractVersion;
-  readonly received: string;
+  readonly expected: ContractVersion | number;
+  readonly received: string | number;
 
-  constructor(received: string) {
-    super(`sandbox contract mismatch: client speaks ${CONTRACT_VERSION}, node reports ${received}`);
-    this.expected = CONTRACT_VERSION;
+  constructor(received: string | number, expected: ContractVersion | number = CONTRACT_VERSION) {
+    super(
+      `sandbox contract mismatch: client speaks ${String(expected)}, node reports ${String(received)}`,
+    );
+    this.expected = expected;
     this.received = received;
   }
 }

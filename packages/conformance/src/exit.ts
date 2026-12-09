@@ -1,4 +1,6 @@
-import type { CheckClass, RunnerCase, Verdict } from "@cell/sdk";
+import type { CheckClass, NodeTimeoutResult, RunnerCase, Verdict } from "@cell/sdk";
+
+import { EXIT_TABLE } from "@cell/contract";
 
 import type { ConformanceViolation } from "./types.js";
 
@@ -19,7 +21,7 @@ export interface CandidateAdapter {
     stderr: string,
     argv: readonly [string, ...string[]],
     seconds: number,
-  ): boolean;
+  ): NodeTimeoutResult;
 }
 function equalVerdict(actual: Verdict, expected: Verdict): boolean {
   if (actual.ran !== expected.ran) return false;
@@ -27,13 +29,10 @@ function equalVerdict(actual: Verdict, expected: Verdict): boolean {
     ? actual.timedOut === expected.timedOut
     : !actual.ran && !expected.ran && actual.reason === expected.reason;
 }
-/** Replay the contract exit table provided by the caller against an adapter. */
-export function checkExitTable(
-  candidate: CandidateAdapter,
-  rows: readonly ExitRow[],
-): readonly ConformanceViolation[] {
+/** Replay the contract exit table against an adapter. */
+export function checkExitTable(candidate: CandidateAdapter): readonly ConformanceViolation[] {
   const violations: ConformanceViolation[] = [];
-  for (const row of rows) {
+  for (const row of EXIT_TABLE as readonly ExitRow[]) {
     const actual =
       row.verify_via === "runner" && row.runner_case !== undefined
         ? candidate.runner(row.runner_case)
@@ -49,14 +48,27 @@ export function checkExitTable(
       });
   }
   const argv: [string, ...string[]] = ["bun", "test"];
-  if (!candidate.nodeTimeout(124, "sandbox-exec: bun timed out after 300s\n", argv, 300))
-    violations.push({ check: "timeout.valid", detail: "rejected the expected timeout marker" });
-  if (candidate.nodeTimeout(124, "sandbox-exec: bun timed out after 301s\n", argv, 300))
-    violations.push({ check: "timeout.bytes", detail: "accepted a different timeout marker" });
-  if (candidate.nodeTimeout(1, "sandbox-exec: bun timed out after 300s\n", argv, 300))
-    violations.push({
-      check: "timeout.rc",
-      detail: "accepted a timeout marker with the wrong exit code",
-    });
+  const marker = "sandbox-exec: bun timed out after 300s\n";
+  const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
+  const cases = [
+    ["valid", marker + trailer, argv, 300, "timeout"],
+    ["argv", marker + trailer, ["other"], 300, "transport-error"],
+    ["seconds", marker + trailer, argv, 301, "transport-error"],
+    [
+      "escaping",
+      "sandbox-exec: \\u0062un timed out after 300s\n" + trailer,
+      argv,
+      300,
+      "transport-error",
+    ],
+    ["lf", marker.trimEnd() + trailer, argv, 300, "transport-error"],
+    ["trailer", marker, argv, 300, "transport-error"],
+    ["misplaced", marker + "child\n" + trailer, argv, 300, "transport-error"],
+    ["duplicate", marker + marker + trailer, argv, 300, "transport-error"],
+  ] as const;
+  for (const [name, text, command, timeout, expected] of cases) {
+    if (candidate.nodeTimeout(124, text, command, timeout).kind !== expected)
+      violations.push({ check: `timeout.${name}`, detail: `expected ${expected}` });
+  }
   return violations;
 }

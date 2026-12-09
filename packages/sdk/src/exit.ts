@@ -22,14 +22,66 @@ export function interpretRunner(outcome: RunnerCase): Verdict {
   }
 }
 
-/** Validate the node's timeout line against the exact command and effective timeout. */
+export type NodeTimeoutResult =
+  | { readonly kind: "timeout" }
+  | { readonly kind: "not-timeout" }
+  | { readonly kind: "transport-error"; readonly reason: string };
+
+function validSeconds(value: string): boolean {
+  const parts = value.split(".");
+  return (
+    parts.length <= 2 &&
+    /^(?:0|[1-9][0-9]*)$/.test(parts[0] ?? "") &&
+    (parts.length === 1 || /^[0-9]{1,3}$/.test(parts[1] ?? ""))
+  );
+}
+
+function validTrailer(line: string, rc: number): boolean {
+  const parts = line.split(" ");
+  const uint = /^(?:0|[1-9][0-9]*)$/;
+  const tail = parts[4] ?? "";
+  const peak = tail.slice(0, -2);
+  return (
+    parts.length === 5 &&
+    parts[0] === "@@SANDBOX-RC" &&
+    uint.test(parts[1] ?? "") &&
+    Number(parts[1]) === rc &&
+    rc <= 255 &&
+    validSeconds(parts[2] ?? "") &&
+    validSeconds(parts[3] ?? "") &&
+    tail.endsWith("@@") &&
+    uint.test(peak) &&
+    Number.isSafeInteger(Number(peak))
+  );
+}
+
+/** Validate protocol framing and the node's timeout line. */
 export function isNodeTimeout(
   rc: number,
   stderr: string,
   argv: readonly [string, ...string[]],
   seconds: number,
-): boolean {
-  return rc === 124 && stderr.split("\n").slice(0, -1).includes(formatTimeoutMarker(argv, seconds));
+): NodeTimeoutResult {
+  const lines = stderr.split("\n");
+  if (lines.at(-1) !== "" || !validTrailer(lines.at(-2) ?? "", rc)) {
+    return { kind: "transport-error", reason: "invalid RC trailer" };
+  }
+  const body = lines.slice(0, -2);
+  const candidates = body.filter((line) => line.startsWith("sandbox-exec: "));
+  const protocol = body.filter((line) => line.startsWith("@@SANDBOX-"));
+  if (
+    protocol.some((line) => line !== "@@SANDBOX-OUTPUT-LIMIT@@") ||
+    protocol.length > 1 ||
+    (protocol.length === 1 &&
+      body.indexOf(protocol[0] ?? "") !== body.length - candidates.length - 1)
+  ) {
+    return { kind: "transport-error", reason: "invalid protocol line ordering" };
+  }
+  if (candidates.length === 0) return { kind: "not-timeout" };
+  if (candidates.length !== 1 || body.at(-1) !== formatTimeoutMarker(argv, seconds) || rc !== 124) {
+    return { kind: "transport-error", reason: "invalid timeout marker" };
+  }
+  return { kind: "timeout" };
 }
 
 function legacyFailure(stderr: string): string | undefined {
