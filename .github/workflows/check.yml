@@ -78,6 +78,6 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME"
           mkdir -p "$XDG_RUNTIME_DIR/cell-podman"
           printf '[engine]\ncgroup_manager = "systemd"\n' > "$CONTAINERS_CONF"
-          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" pull docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6
+          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" pull docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
           cd packages/backends
           bun test ./test/linux-real/backend.test.ts

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 const image =
-  "docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6";
+  "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 2, outputMaxBytes: 128 };
 
 interface InspectedUnit {
