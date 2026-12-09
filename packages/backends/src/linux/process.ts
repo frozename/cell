@@ -17,9 +17,15 @@ export interface CommandResult {
   readonly stderr: Uint8Array;
   readonly timedOut: boolean;
   readonly outputLimitReached: boolean;
+  readonly streamsClosedByBound: boolean;
+}
+
+interface ReaderCancellation {
+  cancel(): Promise<void>;
 }
 
 export function podmanFailure(operation: string, result: CommandResult): Error {
+  if (result.timedOut) return new Error(`${operation} timed out`);
   const stderr = new TextDecoder().decode(result.stderr).slice(0, 4096).trim();
   return new Error(
     stderr.length === 0
@@ -34,8 +40,10 @@ async function collect(
   stream: ReadableStream<Uint8Array>,
   chunks: Uint8Array[],
   budget: { count: number; cap: number; hit: boolean },
+  readers: ReaderCancellation[],
 ): Promise<void> {
   const reader = stream.getReader();
+  readers.push(reader);
   try {
     let done = false;
     while (!done) {
@@ -113,40 +121,68 @@ function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
   return bunProcess(request);
 }
 
-async function drainStreams<T>(
-  drains: Promise<T>,
+const DRAIN_BOUND_MS = 250;
+const CLEANUP_BUDGET_MS = 2_000;
+
+async function waitWithin<T>(promise: Promise<T>, durationMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const completed = await Promise.race([
+    promise.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(
+        () => {
+          resolve(false);
+        },
+        Math.max(durationMs, 0),
+      );
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  return completed;
+}
+
+async function drainProcess(
+  drains: Promise<unknown>,
+  readers: ReaderCancellation[],
+  child: ReturnType<typeof bunProcess>,
   request: CommandRequest,
-  commandTimedOut: boolean,
-): Promise<void> {
-  if (commandTimedOut) {
-    if (request.onDrainTimeout !== undefined) await request.onDrainTimeout();
-    await drains;
-    return;
+  timedOut: boolean,
+  deadline: number,
+): Promise<boolean> {
+  if (timedOut && request.onDrainTimeout !== undefined)
+    await waitWithin(request.onDrainTimeout(), Math.max(deadline - Date.now(), 0));
+  let streamsClosedByBound = !(await waitWithin(
+    drains,
+    Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
+  ));
+  if (streamsClosedByBound) {
+    if (!timedOut && request.onDrainTimeout !== undefined)
+      await waitWithin(request.onDrainTimeout(), Math.max(deadline - Date.now(), 0));
+    streamsClosedByBound = !(await waitWithin(
+      drains,
+      Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
+    ));
   }
-  if (request.timeoutMs === undefined) {
-    await drains;
-    return;
+  if (streamsClosedByBound) {
+    child.kill();
+    for (const reader of readers) {
+      void reader.cancel().catch(() => undefined);
+    }
   }
-  let drainTimer: ReturnType<typeof setTimeout> | undefined;
-  const drainLimit = new Promise<boolean>((resolve) => {
-    drainTimer = setTimeout(() => {
-      resolve(false);
-    }, request.timeoutMs);
-  });
-  const drained = await Promise.race([drains.then(() => true), drainLimit]);
-  if (drainTimer !== undefined) clearTimeout(drainTimer);
-  if (!drained && request.onDrainTimeout !== undefined) await request.onDrainTimeout();
-  await drains;
+  return streamsClosedByBound;
 }
 
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const child = launchRequest(request);
+  const startedAt = Date.now();
+  const operationDeadline = startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS;
   const budget = { count: 0, cap: request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX, hit: false };
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
   const timeout = { occurred: false };
-  const outputDrain = collect(child.stdout, stdoutChunks, budget).catch(() => undefined);
-  const errorDrain = collect(child.stderr, stderrChunks, budget).catch(() => undefined);
+  const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  const outputDrain = collect(child.stdout, stdoutChunks, budget, readers).catch(() => undefined);
+  const errorDrain = collect(child.stderr, stderrChunks, budget, readers).catch(() => undefined);
   const inputTask = (async (): Promise<void> => {
     if (request.stdin === undefined) return;
     if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
@@ -182,16 +218,25 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
       clearTimeout(timer);
       timer = undefined;
     }
-    if (request.afterExit !== undefined && !timeout.occurred) await request.afterExit();
+    if (request.afterExit !== undefined && !timeout.occurred)
+      await waitWithin(request.afterExit(), Math.max(operationDeadline - Date.now(), 0));
     await inputResult;
     const drains = Promise.all([outputDrain, errorDrain]);
-    await drainStreams(drains, request, timeout.occurred);
+    const streamsClosedByBound = await drainProcess(
+      drains,
+      readers,
+      child,
+      request,
+      timeout.occurred,
+      operationDeadline,
+    );
     return {
       code: commandTimedOut ? 124 : outcome.code,
       stdout: joinBytes(stdoutChunks),
       stderr: joinBytes(stderrChunks),
       timedOut: commandTimedOut,
       outputLimitReached: budget.hit,
+      streamsClosedByBound,
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);

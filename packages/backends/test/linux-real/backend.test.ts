@@ -175,6 +175,19 @@ test("rootless Podman creates, starts, and executes a unit", async () => {
   );
 }, 60_000);
 
+// Kills: the production exec wrapper redirects Podman inline stdin away from the user command.
+test("rootless Podman forwards inline stdin through the production wrapper", async () => {
+  await startLease("stdin", "terminal");
+  const payload = new TextEncoder().encode("first line\nsecond line\nlast line\n");
+  const result = await backend.execUnit({
+    ...request("stdin"),
+    argv: ["/bin/cat"],
+    stdin: payload,
+  });
+  expect(result.stdout).toEqual(payload);
+  expect(result.code).toBe(0);
+}, 60_000);
+
 // Kills: Podman inspection accepts an unsafe user namespace, writable root, network, or image volume.
 test("rootless Podman inspection reports the configured isolation facts", async () => {
   await startLease("isolation", "check");
@@ -323,6 +336,42 @@ test("rootless Podman caps command output", async () => {
 test("rootless Podman reports command timeout", async () => {
   await startLease("timeout", "check");
   expect((await exec("timeout", ["sleep", "30"])).timedOut).toBe(true);
+}, 60_000);
+
+// Kills: a check timeout returns while a background process survives because timeout cleanup skips reaping.
+test("check timeout kills its background process", async () => {
+  await startLease("timeout-background", "check");
+  const timed = await exec("timeout-background", [
+    "/bin/sh",
+    "-c",
+    "sleep 30 >/dev/null 2>&1 & echo $! > /workspace/timeout-background.pid; wait",
+  ]);
+  expect(timed.timedOut).toBe(true);
+  expect(
+    (
+      await exec("timeout-background", [
+        "/bin/sh",
+        "-c",
+        "kill -0 $(cat /workspace/timeout-background.pid)",
+      ])
+    ).code,
+  ).not.toBe(0);
+}, 60_000);
+
+// Kills: an escaped holder can keep terminal output streams open after the primary command exits.
+test("bounds terminal draining when an escaped holder keeps stdout open", async () => {
+  await startLease("escaped-holder", "terminal");
+  const startedAt = Date.now();
+  const result = await exec("escaped-holder", [
+    "/bin/sh",
+    "-c",
+    "env -i setsid sh -c 'sleep 5' & wait $!; exit 7",
+  ]);
+  expect(Date.now() - startedAt).toBeLessThan((limits.timeoutS + 2) * 1000);
+  expect(result.code).toBe(7);
+  expect(result.timedOut).toBe(false);
+  expect(result.streamsClosedByBound).toBe(true);
+  await backend.releaseUnit("escaped-holder");
 }, 60_000);
 
 // Kills: Podman mounts an image-declared volume over the scratch filesystem.

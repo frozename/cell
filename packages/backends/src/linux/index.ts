@@ -16,6 +16,7 @@ import {
   probeIdentityReason,
   probeResourceReason,
 } from "./probe-checks.js";
+import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
 import {
   type CommandRequest,
@@ -77,6 +78,8 @@ interface PodmanInfo {
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
+const TIMEOUT_MS = { management: 30_000, probe: 5_000, cleanup: 2_000 };
+export const EXEC_WRAPPER = 'marker=$1; shift; exec 3<&0; "$@" <&3 3<&- & child=$!; wait "$child"';
 const INVOCATION_ENVIRONMENT_NAME = ["CELL", "INVOCATION"].join("_");
 const RESERVED_ENV = new Set([
   "CONTAINER_HOST",
@@ -269,6 +272,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     return {
       argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
       env: this.childEnvironment,
+      timeoutMs: TIMEOUT_MS.management,
       ...extras,
     };
   }
@@ -278,6 +282,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       const result = await this.run(
         this.base(["info", "--format", "json"], {
           outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+          timeoutMs: TIMEOUT_MS.probe,
         }),
       );
       if (result.code !== 0)
@@ -351,12 +356,15 @@ export class LinuxContainerBackend implements IsolationBackend {
     limits: Resources,
   ): Promise<string | undefined> {
     const started = await this.run(this.base(["start", unit]));
-    if (started.code !== 0) throw podmanFailure("Podman start probe unit", started);
+    requireProbeCommand("Podman start probe unit", started);
     const inspected = await this.run(
       this.base(["inspect", unit], { outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES }),
     );
-    if (inspected.code !== 0) throw podmanFailure("Podman inspect probe unit", inspected);
-    if (inspected.outputLimitReached) throw new Error("Podman inspect probe unit output truncated");
+    requireProbeCommand(
+      "Podman inspect probe unit",
+      inspected,
+      "Podman inspect probe unit output truncated",
+    );
     const values = parseJson(inspected.stdout) as Inspection[];
     const identity = this.identityProvider();
     const staticProblem = probeStaticInspectionReason(
@@ -368,27 +376,30 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (staticProblem !== undefined) return staticProblem;
     const initProblem = await this.probeInitReason(unit);
     if (initProblem !== undefined) return initProblem;
+    const stdinProblem = await this.probeExecWrapper(unit);
+    if (stdinProblem !== undefined) return stdinProblem;
     const uidCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
       }),
     );
-    if (uidCheck.code !== 0) throw podmanFailure("Podman probe UID map", uidCheck);
-    if (uidCheck.outputLimitReached) throw new Error("Podman probe UID map output truncated");
+    requireProbeCommand("Podman probe UID map", uidCheck, "Podman probe UID map output truncated");
     const gidCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/gid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
       }),
     );
-    if (gidCheck.code !== 0) throw podmanFailure("Podman probe GID map", gidCheck);
-    if (gidCheck.outputLimitReached) throw new Error("Podman probe GID map output truncated");
+    requireProbeCommand("Podman probe GID map", gidCheck, "Podman probe GID map output truncated");
     const capsCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/status"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
       }),
     );
-    if (capsCheck.code !== 0) throw podmanFailure("Podman probe capabilities", capsCheck);
-    if (capsCheck.outputLimitReached) throw new Error("Podman probe capabilities output truncated");
+    requireProbeCommand(
+      "Podman probe capabilities",
+      capsCheck,
+      "Podman probe capabilities output truncated",
+    );
     const uidMap = parseProcMap(text(uidCheck.stdout));
     const gidMap = parseProcMap(text(gidCheck.stdout));
     const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1];
@@ -401,6 +412,33 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (identityProblem !== undefined) return identityProblem;
     return probeCapEffReason(capEff);
+  }
+
+  private async probeExecWrapper(unit: string): Promise<string | undefined> {
+    const stdinProbe = await this.run(
+      this.base(
+        [
+          "exec",
+          "--interactive",
+          "--user=1000:1000",
+          unit,
+          "setsid",
+          "/bin/sh",
+          "-c",
+          EXEC_WRAPPER,
+          "cell-exec",
+          "cell-probe-stdin",
+          "/bin/sh",
+          "-c",
+          "command -v cat >/dev/null && command -v sleep >/dev/null && exec /bin/cat",
+        ],
+        { stdin: new TextEncoder().encode("probe stdin\nsecond line\n") },
+      ),
+    );
+    if (stdinProbe.code !== 0) throw podmanFailure("Podman probe exec wrapper", stdinProbe);
+    if (text(stdinProbe.stdout) !== "probe stdin\nsecond line\n")
+      return "Podman probe exec wrapper did not preserve stdin";
+    return undefined;
   }
 
   private async probeInitReason(unit: string): Promise<string | undefined> {
@@ -511,7 +549,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       "setsid",
       "/bin/sh",
       "-c",
-      'marker=$1; shift; "$@" & child=$!; wait "$child"',
+      EXEC_WRAPPER,
       "cell-exec",
       invocationMarker,
       ...args.argv,
@@ -521,8 +559,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
       env,
       ...(args.stdin === null ? {} : { stdin: args.stdin }),
-      timeoutMs: args.limits.timeoutS * 1000,
       outputMaxBytes: args.limits.outputMaxBytes,
+      timeoutMs: args.limits.timeoutS * 1000,
       signal: args.signal,
       afterExit: async (): Promise<void> => {
         if (kind === "check" || kind === "build") {
@@ -574,7 +612,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
     const restarted = await this.run(
       this.base(["restart", "--time", "0", safeLeaseName(leaseId)], {
-        timeoutMs: 10_000,
+        timeoutMs: TIMEOUT_MS.cleanup,
         outputMaxBytes: 4096,
       }),
     );
@@ -594,7 +632,7 @@ export class LinuxContainerBackend implements IsolationBackend {
           "cell-reap",
           invocationMarker,
         ],
-        { timeoutMs: 10_000, outputMaxBytes: 4096 },
+        { timeoutMs: TIMEOUT_MS.cleanup, outputMaxBytes: 4096 },
       ),
     );
     if (stopped.code === 127)

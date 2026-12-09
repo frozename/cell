@@ -1,5 +1,18 @@
 # Isolation backends
 
+## Linux rootless Podman setup
+
+The backend expects a node-owned workspace root and dependency root that exist before a lease starts. Each lease gets a fresh directory beneath the workspace root; the dependency root is mounted read-only. The configured state root must also contain the backend's Podman state, `HOME`, and config home directories. `HOME` and config home must be writable by the service account, and the containers configuration file must be readable by Podman.
+
+Run rootless Podman as the same service account used by the backend. Configure its cgroup manager in `containers.conf`:
+
+```toml
+[engine]
+cgroup_manager = "systemd"
+```
+
+Use cgroup v2 and delegate the `cpu`, `memory`, and `pids` controllers to the service's user slice. The service account also needs subordinate UID and GID ranges registered in `/etc/subuid` and `/etc/subgid`; Podman's private user namespace uses those ranges. The runtime directory and user D-Bus session must be available to the service account.
+
 The Linux backend derives each workspace from its lease ID under the configured node-owned workspace root. The sandbox can create symlinks only inside its own workspace. Cleanup runs `rm -rf --one-file-system` through `podman unshare` on the derived workspace path; `rm` removes symlinks without following their targets.
 
 Invocation cleanup does not trust a PID file writable by the sandbox. The backend gives each invocation a fresh marker in an inherited environment variable, matches it in kernel-owned `/proc` environments and command lines, then walks descendants from the management process and signals and verifies their process groups and individual processes. A process that clears its environment (for example with `env -i`) and starts a new session can escape invocation cleanup; lease release still kills everything by removing the unit.

@@ -1,261 +1,10 @@
 import { LinuxContainerBackend } from "@cell/backends";
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const image = `cell-check@sha256:${"a".repeat(64)}`;
-const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
-
-interface Harness {
-  readonly backend: LinuxContainerBackend;
-  readonly root: string;
-  readonly argvLog: string;
-  readonly envLog: string;
-  readonly stdinLog: string;
-  readonly writerPidLog: string;
-}
-
-interface ManagementSettings {
-  readonly infoFailure?: boolean;
-  readonly truncatedInfo?: boolean;
-  readonly truncatedInspection?: boolean;
-}
-
-type BadInspection =
-  | "dependency-rw"
-  | "extra-mount"
-  | "tmpfs-option"
-  | "security-opt-substring"
-  | "network"
-  | "readonly"
-  | "user"
-  | "caps"
-  | "capeff"
-  | "memory"
-  | "pids";
-
-interface HarnessSettings {
-  readonly initName?: string;
-  readonly output?: string;
-  readonly stderr?: string;
-  readonly exitCode?: number;
-  readonly delaySeconds?: number;
-  readonly immediateExit?: boolean;
-  readonly initMissing?: boolean;
-  readonly backgroundWriter?: boolean;
-  readonly cleanupToolMissing?: boolean;
-  readonly createConflict?: boolean;
-  readonly infoFailure?: boolean;
-  readonly truncatedInfo?: boolean;
-  readonly truncatedInspection?: boolean;
-  readonly missingPidsController?: boolean;
-  readonly nonSystemdCgroupManager?: boolean;
-  readonly runCleanupScript?: boolean;
-  readonly badInspection?: BadInspection;
-}
-
-function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
-  return JSON.stringify({
-    host: {
-      security: { rootless: true },
-      cgroupManager: settings.nonSystemdCgroupManager === true ? "cgroupfs" : "systemd",
-      cgroupVersion: "v2",
-      cgroupControllers:
-        settings.missingPidsController === true ? ["memory", "cpu"] : ["memory", "pids", "cpu"],
-    },
-    store: { graphRoot: storageRoot, runRoot },
-  });
-}
-
-function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: string): string {
-  return JSON.stringify([
-    {
-      Config: { User: settings.badInspection === "user" ? "0:0" : "1000:1000" },
-      EffectiveCaps: settings.badInspection === "capeff" ? ["CAP_CHOWN"] : null,
-      Mounts: [
-        {
-          Type: "bind",
-          Source: join(canonicalRoot, "workspaces", "probe-fake-probe"),
-          Destination: "/workspace",
-          RW: true,
-          Options: ["nosuid", "nodev", "rbind"],
-        },
-        {
-          Type: "bind",
-          Source: join(canonicalRoot, "dependencies"),
-          Destination: "/workspace/node_modules",
-          RW: settings.badInspection === "dependency-rw",
-          // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
-          Options: ["nosuid", "nodev", "rbind"],
-        },
-        ...(settings.badInspection === "extra-mount"
-          ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
-          : []),
-      ],
-      HostConfig: {
-        Binds: [
-          `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
-          `${join(root, "dependencies")}:` +
-            `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-        ],
-        Tmpfs: {
-          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup`,
-          "/home/sandbox": "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup",
-        },
-        CapDrop: [
-          ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
-          "CAP_CHOWN",
-          "CAP_DAC_OVERRIDE",
-          "CAP_FOWNER",
-          "CAP_FSETID",
-          "CAP_KILL",
-          "CAP_MKNOD",
-          "CAP_NET_BIND_SERVICE",
-          "CAP_NET_RAW",
-          "CAP_SETFCAP",
-          "CAP_SETGID",
-          "CAP_SETPCAP",
-          "CAP_SETUID",
-          "CAP_SYS_CHROOT",
-        ],
-        NetworkMode: settings.badInspection === "network" ? "bridge" : "none",
-        UsernsMode: "private",
-        Privileged: false,
-        SecurityOpt: [
-          settings.badInspection === "security-opt-substring"
-            ? "prefix-no-new-privileges"
-            : "no-new-privileges",
-        ],
-        ReadonlyRootfs: settings.badInspection !== "readonly",
-        Memory: settings.badInspection === "memory" ? 1073741823 : 1073741824,
-        PidsLimit: settings.badInspection === "pids" ? 31 : 32,
-        NanoCpus: 1000000000,
-      },
-    },
-  ]);
-}
-
-function managementOutput(
-  settings: ManagementSettings,
-  command: "info" | "inspect",
-  value: string,
-): string {
-  if (command === "info" && settings.infoFailure === true)
-    return "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125";
-  if (
-    (command === "info" && settings.truncatedInfo === true) ||
-    (command === "inspect" && settings.truncatedInspection === true)
-  )
-    return "/usr/bin/head -c 1100000 /dev/zero; exit 0";
-  return `/usr/bin/printf '%s' '${value}'; exit 0`;
-}
-
-function cleanupResponse(
-  settings: HarnessSettings,
-  writerPidLog: string,
-  procRoot: string,
-): string {
-  if (settings.cleanupToolMissing === true) return "exit 127";
-  if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}'`;
-  if (settings.backgroundWriter === true)
-    return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
-  return ":";
-}
-
-async function harness(settings: HarnessSettings = {}): Promise<Harness> {
-  const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
-  const canonicalRoot = await realpath(root);
-  const argvLog = join(root, "argv.log");
-  const envLog = join(root, "env.log");
-  const stdinLog = join(root, "stdin.log");
-  const procRoot = join(root, "proc");
-  const writerPidLog = join(root, "writer.pid");
-  const fakePath = join(root, "bin", "podman");
-  const storageRoot = join(root, "podman", "root");
-  const runRoot = "/run/user/2000/cell-podman";
-  const info = fakeInfo(settings, storageRoot, runRoot);
-  const inspection = fakeInspection(settings, root, canonicalRoot);
-  const output = settings.output ?? "ok";
-  const stderr = settings.stderr ?? "";
-  const exitCode = settings.exitCode ?? 0;
-  const script = `#!/bin/sh
-/usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
-shift 4
-case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
-/usr/bin/env -0 > '${envLog}'
-case "$1" in
-  info) ${managementOutput(settings, "info", info)} ;;
-  inspect) ${managementOutput(settings, "inspect", inspection)} ;;
-  create)
-    ${settings.createConflict === true ? `/usr/bin/printf '%s' 'container name is already in use' >&2; exit 125` : ":"} ;;
-  exec)
-    case "$*" in
-      *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
-      *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
-      */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
-      */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
-    esac
-    case "$*" in
-      *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
-    esac
-    ${settings.backgroundWriter === true ? `/bin/sleep 30 & /usr/bin/printf '%s' "$!" > '${writerPidLog}'` : ":"}
-    /usr/bin/printf '%s' '${output}'
-    /usr/bin/printf '%s' '${stderr}' >&2
-    ${settings.immediateExit === true ? ":" : `/bin/cat > '${stdinLog}'`}
-    exit ${String(exitCode)} ;;
-  *) exit ${String(exitCode)} ;;
-esac
-`;
-  await Bun.write(join(root, "fake-script"), script);
-  await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
-  await mkdir(join(root, "workspaces"));
-  await mkdir(join(root, "dependencies"));
-  if (settings.runCleanupScript === true) {
-    await mkdir(join(procRoot, "self"), { recursive: true });
-    await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
-  }
-  await chmod(fakePath, 0o755);
-  const backend = new LinuxContainerBackend({
-    root,
-    workspaceRoot: join(root, "workspaces"),
-    dependencyRoot: join(root, "dependencies"),
-    imageAllowlist: [image],
-    podmanPath: fakePath,
-    home: join(root, "podman", "home"),
-    configHome: join(root, "podman", "config"),
-    containersConfig: join(root, "podman", "containers.conf"),
-    serviceUid: 2000,
-    serviceGid: 2000,
-    identityProvider: (): { readonly uid: number; readonly gid: number } => ({
-      uid: 2000,
-      gid: 2000,
-    }),
-    idSource: (): string => "fake-probe",
-    envAllowlist: ["CI"],
-  });
-  return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
-}
-
-async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
-  await Bun.spawn({
-    cmd: ["/bin/mkdir", "-p", binPath, statePath],
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
-  await writeFile(fakePath, await Bun.file(join(fakePath, "../../fake-script")).text());
-}
-
-async function cleanup(root: string): Promise<void> {
-  await rm(root, { recursive: true, force: true });
-}
-
-async function rejectionReason(promise: Promise<unknown>): Promise<string> {
-  return await promise.then(
-    () => "resolved",
-    (error: unknown) => String(error),
-  );
-}
+import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
 // Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory.
 test("derives a fresh workspace from the lease id and refuses an existing directory", async () => {
@@ -400,6 +149,41 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
       ].sort(),
     );
     expect((await readFile(state.stdinLog)).toString("hex")).toBe("00ff41");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the production shell wrapper redirects background command stdin to /dev/null.
+test("production wrapper forwards inline stdin to a background command", async () => {
+  const state = await harness();
+  try {
+    await state.backend.execUnit({
+      leaseId: "wrapper",
+      argv: ["cat"],
+      cwd: ".",
+      env: {},
+      stdin: new TextEncoder().encode("first\nsecond\n"),
+      limits,
+      signal: new AbortController().signal,
+    });
+    const args = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    const wrapper = args[args.indexOf("-c") + 1] ?? "";
+    const payload = new TextEncoder().encode("first\nsecond\n");
+    const child = Bun.spawn({
+      cmd: ["/bin/sh", "-c", wrapper, "cell-exec", "marker", "/bin/cat"],
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await child.stdin.write(payload);
+    await child.stdin.end();
+    const [output, code] = await Promise.all([
+      new Response(child.stdout).arrayBuffer(),
+      child.exited,
+    ]);
+    expect(new Uint8Array(output)).toEqual(payload);
+    expect(code).toBe(0);
   } finally {
     await cleanup(state.root);
   }
@@ -640,6 +424,19 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
     await cleanup(state.root);
   }
 });
+
+// Kills: a Podman management operation can hang indefinitely without a named timeout result.
+test("reports a clear timeout when Podman info exceeds its management deadline", async () => {
+  const state = await harness({ delayedInfo: true });
+  try {
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman info timed out",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+}, 10_000);
 
 // Kills: the probe reports a Podman runner available when the --init executable is missing.
 test("reports a clear unavailable reason when Podman init cannot run", async () => {
