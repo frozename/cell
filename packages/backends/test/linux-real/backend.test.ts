@@ -365,7 +365,8 @@ test("bounds terminal draining when an escaped holder keeps stdout open", async 
   const result = await exec("escaped-holder", [
     "/bin/sh",
     "-c",
-    "env -i setsid sh -c 'sleep 5' & wait $!; exit 7",
+    // The primary exits at once; the escaped holder keeps the inherited stdout open.
+    "env -i setsid sh -c 'sleep 5' & exit 7",
   ]);
   expect(Date.now() - startedAt).toBeLessThan((limits.timeoutS + 2) * 1000);
   expect(result.code).toBe(7);
