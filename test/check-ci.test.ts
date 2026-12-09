@@ -64,7 +64,7 @@ test("check:ci selects OS-specific steps and rejects conditions it cannot evalua
   ).toThrow("cannot evaluate");
 });
 
-// Kills: check:ci runs the Linux-only Podman command on macOS or omits it on Linux.
+// Kills: check:ci runs the Linux-only Podman steps on macOS, omits them on Linux, or runs the suite before cgroup delegation is provisioned.
 test("check:ci applies the real Podman workflow condition", async () => {
   const linuxStepName = "test rootless Podman backend on Linux";
   const macSteps = await loadSteps(ROOT, "macOS");
@@ -76,8 +76,25 @@ test("check:ci applies the real Podman workflow condition", async () => {
     "cd packages/backends",
     "bun test ./test/linux-real/backend.test.ts",
   ]);
-  expect(linuxStep?.run).toContain("sudo usermod --add-subuids 100000-165535");
-  expect(linuxStep?.run).toContain("sudo usermod --add-subgids 100000-165535");
+  // Provisioning steps are never replayed locally, so read this one from the workflow itself.
+  const provisionStepName = "provision rootless Podman cgroup delegation on Linux";
+  expect(macSteps.some((step) => step.name === provisionStepName)).toBe(false);
+  expect(linuxSteps.some((step) => step.name === provisionStepName)).toBe(false);
+  const workflow: unknown = Bun.YAML.parse(
+    await Bun.file(join(ROOT, ".github/workflows/check.yml")).text(),
+  );
+  const jobs = isRecord(workflow) && isRecord(workflow["jobs"]) ? workflow["jobs"] : {};
+  const steps = Object.values(jobs).flatMap((job) =>
+    listOf(isRecord(job) ? job["steps"] : undefined).filter(isRecord),
+  );
+  const names = steps.map((step) => step["name"]);
+  const provision = steps.find((step) => step["name"] === provisionStepName);
+  expect(provision?.["if"]).toBe("runner.os == 'Linux'");
+  expect(provision?.["run"]).toContain("sudo usermod --add-subuids 100000-165535");
+  expect(provision?.["run"]).toContain("sudo usermod --add-subgids 100000-165535");
+  expect(provision?.["run"]).toContain("Delegate=cpu cpuset io memory pids");
+  expect(names.indexOf(provisionStepName)).toBeGreaterThanOrEqual(0);
+  expect(names.indexOf(provisionStepName)).toBeLessThan(names.indexOf(linuxStepName));
 });
 
 function listOf(value: unknown): unknown[] {
