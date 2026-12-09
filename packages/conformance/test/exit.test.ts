@@ -128,6 +128,31 @@ test("reports an LF-insensitive timeout adapter", () => {
   expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.lf");
 });
 
+// Kills: omitting a timeout frame with bytes after the final RC trailer.
+test("reports an adapter that ignores bytes after the RC trailer", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) => {
+      const trailer = /(?:^|\n)@@SANDBOX-RC [^\n]*@@\n/.exec(stderr);
+      const frame = trailer === null ? stderr : stderr.slice(0, trailer.index + trailer[0].length);
+      return isNodeTimeout(rc, frame, argv, seconds);
+    },
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual(["timeout.trailing-bytes"]);
+});
+
+// Kills: omitting a timeout frame with a zero-padded timeout value.
+test("reports an adapter that normalizes zero-padded timeout values", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, stderr.replace(/( timed out after )0+(?=\d)/, "$1"), argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.zero-padded-value",
+  ]);
+});
+
 // Kills: accepting a valid timeout marker when the SSH exit code is not 124.
 test("reports an adapter that ignores the SSH exit code", () => {
   const candidate: CandidateAdapter = {

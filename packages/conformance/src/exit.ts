@@ -61,6 +61,15 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
     ["limit-child-after", 124, limit + "child\n" + trailer, argv, 300, "transport-error"],
     ["argv", 124, marker + trailer, ["other"], 300, "transport-error"],
     ["seconds", 124, marker + trailer, argv, 301, "transport-error"],
+    ["trailing-bytes", 124, marker + trailer + "trailing", argv, 300, "transport-error"],
+    [
+      "zero-padded-value",
+      124,
+      "sandbox-exec: bun timed out after 0300s\n" + trailer,
+      argv,
+      300,
+      "transport-error",
+    ],
     [
       "escaping",
       124,

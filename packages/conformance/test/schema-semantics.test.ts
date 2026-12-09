@@ -132,7 +132,7 @@ test("detects acceptance of self and two-entry link cycles", () => {
     ["cycle-self", "cycle-pair"].flatMap((name) =>
       ["sync-plan.request", "data-plane.request"].map((kind) => ({
         check: `schema.${kind}.negative`,
-        detail: `workspace-link/${name}: accepted invalid wire text`,
+        detail: `${kind === "data-plane.request" ? "sync-plan.request/" : ""}workspace-link/${name}: accepted invalid wire text`,
       })),
     ),
   );
@@ -157,4 +157,45 @@ test("detects acceptance of managed and denied entries in remove", () => {
       detail: `remove-path/${item}: accepted invalid wire text`,
     });
   }
+});
+
+const removeMutations: readonly [string, (paths: string[]) => string[], string, string][] = [
+  ["sorting before validation", (paths): string[] => paths.toSorted(), "negative", "unsorted"],
+  [
+    "deduplicating before validation",
+    (paths): string[] => [...new Set(paths)],
+    "negative",
+    "duplicate",
+  ],
+  [
+    "rejecting multiple entries",
+    (paths): string[] => {
+      if (paths.length > 1) throw new TypeError("Multiple remove paths rejected");
+      return paths;
+    },
+    "positive",
+    "sorted",
+  ],
+];
+
+// Kills: omitting the unsorted, duplicate, or valid multi-entry remove case.
+test.each(removeMutations)("detects remove adapters %s", (_mutation, normalize, verdict, name) => {
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) => {
+      if (kind !== "sync-plan.response") return validateSchemaWire(kind, text);
+      const value = record(decodeWireJson(text));
+      const remove = value["remove"];
+      if (!Array.isArray(remove) || !remove.every((path: unknown) => typeof path === "string"))
+        return validateSchemaWire(kind, text);
+      validateSchemaWire(kind, JSON.stringify({ ...value, remove: normalize(remove) }));
+      return text;
+    },
+  });
+  const detail =
+    verdict === "negative"
+      ? "accepted invalid wire text"
+      : "TypeError: Multiple remove paths rejected";
+  expect(violations).toEqual([
+    { check: `schema.sync-plan.response.${verdict}`, detail: `remove-order/${name}: ${detail}` },
+  ]);
 });

@@ -76,6 +76,22 @@ function* sourcePathCases(
     };
 }
 
+function* removeOrderCases(): Generator<SemanticCase> {
+  // §4.2 requires ascending UTF-8 byte order, not locale collation.
+  const examples = [
+    ["sorted", ["old/z", "old/é"], true],
+    ["unsorted", ["old/é", "old/z"], false],
+    ["duplicate", ["old/z", "old/z"], false],
+  ] as const;
+  for (const [name, remove, valid] of examples)
+    yield {
+      kind: "sync-plan.response",
+      name: `remove-order/${name}`,
+      value: { planId: "sample-plan", need: [], remove: [...remove] },
+      valid,
+    };
+}
+
 // §4.2 allows parent traversal within the tree and rejects cycles in the manifest graph.
 function* workspaceLinkCases(): Generator<SemanticCase> {
   const entry = { ...directory, type: "symlink", mode: 511 };
@@ -314,6 +330,7 @@ function* offerCatalogueCases(): Generator<SemanticCase> {
 
 export function* semanticCases(): Generator<SemanticCase> {
   yield* pathCases();
+  yield* removeOrderCases();
   yield* contentCases();
   yield* workspaceLinkCases();
   yield* classCases();
