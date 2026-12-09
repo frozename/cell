@@ -1,4 +1,5 @@
 export {
+  decodeExecToken,
   ExecTokenSchema,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
