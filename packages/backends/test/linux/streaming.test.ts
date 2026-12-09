@@ -10,6 +10,7 @@ test("streams stdout and stderr independently before resolving completion", asyn
     await state.backend.startUnit("stream-order");
     const stream = await state.backend.spawnInStream({
       leaseId: "stream-order",
+      execId: "stream-order-exec",
       argv: ["stream-output"],
       cwd: ".",
       env: {},
@@ -39,6 +40,7 @@ test("closes both streams at the combined output cap", async () => {
     await state.backend.startUnit("stream-cap");
     const stream = await state.backend.spawnInStream({
       leaseId: "stream-cap",
+      execId: "stream-cap-exec",
       argv: ["stream-output"],
       cwd: ".",
       env: {},
@@ -67,6 +69,7 @@ test("keeps the producer blocked while a streamed reader applies backpressure", 
     await state.backend.startUnit("stream-pressure");
     const stream = await state.backend.spawnInStream({
       leaseId: "stream-pressure",
+      execId: "stream-pressure-exec",
       argv: ["stream-output"],
       cwd: ".",
       env: {},
@@ -110,6 +113,7 @@ test("enforces timeout while output is streamed", async () => {
     await state.backend.startUnit("stream-timeout");
     const stream = await state.backend.spawnInStream({
       leaseId: "stream-timeout",
+      execId: "stream-timeout-exec",
       argv: ["sleep-long"],
       cwd: ".",
       env: {},

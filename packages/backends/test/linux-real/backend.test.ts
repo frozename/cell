@@ -1,9 +1,12 @@
-import { type CommandResult, LinuxContainerBackend, type SpawnInArgs } from "@cell/backends";
+import type { CommandResult, SpawnInArgs } from "@cell/backends";
+
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
+
+import { LinuxContainerBackend } from "#linux-backend";
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -87,9 +90,14 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
   return { uid, gid };
 }
 
-function request(leaseId: string, signal: AbortSignal = new AbortController().signal): SpawnInArgs {
+function request(
+  leaseId: string,
+  execId: string,
+  signal: AbortSignal = new AbortController().signal,
+): SpawnInArgs {
   return {
     leaseId,
+    execId,
     argv: ["/bin/sh", "-c", "true"] as [string, ...string[]],
     cwd: ".",
     env: {},
@@ -99,12 +107,16 @@ function request(leaseId: string, signal: AbortSignal = new AbortController().si
   };
 }
 
+let invocationCount = 0;
+
 async function exec(
   leaseId: string,
   argv: [string, ...string[]],
   signal?: AbortSignal,
 ): Promise<CommandResult> {
-  return await backend.execUnit({ ...request(leaseId, signal), argv });
+  invocationCount += 1;
+  const execId = `inv-${String(invocationCount)}`;
+  return await backend.execUnit({ ...request(leaseId, execId, signal), argv });
 }
 
 async function startLease(
@@ -180,7 +192,7 @@ test("rootless Podman forwards inline stdin through the production wrapper", asy
   await startLease("stdin", "terminal");
   const payload = new TextEncoder().encode("first line\nsecond line\nlast line\n");
   const result = await backend.execUnit({
-    ...request("stdin"),
+    ...request("stdin", "stdin-inv"),
     argv: ["/bin/cat"],
     stdin: payload,
   });
@@ -194,7 +206,7 @@ test("rootless Podman streams more than one MiB of interleaved output with CPU a
   const streamLimits = { ...limits, timeoutS: 10, outputMaxBytes: 1_500_000 };
   await startLease(leaseId, "terminal");
   const stream = await backend.spawnInStream({
-    ...request(leaseId),
+    ...request(leaseId, "streaming-inv"),
     argv: [
       "/bin/sh",
       "-c",
@@ -323,6 +335,36 @@ test("terminal and scratch abort preserve earlier background work", async () => 
         .code,
     ).not.toBe(0);
   }
+}, 60_000);
+
+// Kills: stopping one invocation stops the unit's other concurrent invocation or the unit itself.
+test("stopping one invocation leaves a concurrent invocation and the unit running", async () => {
+  await startLease("concurrent", "terminal");
+  const workspace = join(workspaceRoot, "concurrent");
+  const stopped = backend.execUnit({
+    ...request("concurrent", "concurrent-stopped"),
+    argv: ["/bin/sh", "-c", "printf ready > /workspace/stopped.ready; sleep 30"],
+    limits: { ...limits, timeoutS: 10 },
+  });
+  const survivor = backend.execUnit({
+    ...request("concurrent", "concurrent-survivor"),
+    argv: ["/bin/sh", "-c", "printf ready > /workspace/survivor.ready; sleep 3"],
+    limits: { ...limits, timeoutS: 10 },
+  });
+  const deadline = Date.now() + 5_000;
+  while (
+    !(await Bun.file(join(workspace, "stopped.ready")).exists()) ||
+    !(await Bun.file(join(workspace, "survivor.ready")).exists())
+  ) {
+    if (Date.now() > deadline) throw new Error("concurrent invocations never started");
+    await Bun.sleep(50);
+  }
+  expect(await backend.stopInvocation("concurrent", "concurrent-stopped")).toBe("proven");
+  const survivorResult = await survivor;
+  expect(survivorResult.code).toBe(0);
+  expect(survivorResult.timedOut).toBe(false);
+  expect((await stopped).timedOut).toBe(false);
+  expect((await exec("concurrent", ["/bin/sh", "-c", "true"])).code).toBe(0);
 }, 60_000);
 
 // Kills: terminal abort leaves an invocation descendant alive after it escapes its parent's process group.

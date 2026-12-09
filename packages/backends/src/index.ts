@@ -10,7 +10,6 @@ export {
   type CommandResult,
   type CreateUnitArgs,
   type LinuxBackendOptions,
-  LinuxContainerBackend,
   type SpawnInArgs,
   type StreamingCommandResult,
 } from "./linux/index.js";

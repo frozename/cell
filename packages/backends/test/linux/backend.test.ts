@@ -1,8 +1,10 @@
-import { LinuxContainerBackend } from "@cell/backends";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { LinuxContainerBackend } from "#linux-backend";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
@@ -119,6 +121,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
     const shellPayload = `$(touch ${join(state.root, "marker")})`;
     await state.backend.execUnit({
       leaseId: "unit-argv",
+      execId: "argv-inv",
       argv: ["tool", shellPayload, ";"],
       cwd: ".",
       env: { CI: "approved-value" },
@@ -143,7 +146,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/2000/bus",
-        "SANDBOX_INVOCATION=cell-exec-fake-probe",
+        `SANDBOX_INVOCATION=cell-exec-${createHash("sha256").update("argv-inv").digest("hex")}`,
         "PATH=/usr/bin:/bin",
         "XDG_RUNTIME_DIR=/run/user/2000",
       ].sort(),
@@ -160,6 +163,7 @@ test("production wrapper forwards inline stdin to a background command", async (
   try {
     await state.backend.execUnit({
       leaseId: "wrapper",
+      execId: "wrapper-inv",
       argv: ["cat"],
       cwd: ".",
       env: {},
@@ -195,6 +199,7 @@ test("production wrapper exits with the primary status when a background holder 
   try {
     await state.backend.execUnit({
       leaseId: "wrapper-holder",
+      execId: "holder-inv",
       argv: ["returns-first"],
       cwd: ".",
       env: {},
@@ -244,6 +249,7 @@ test("returns the primary result when the child closes a large stdin stream", as
   try {
     const result = await state.backend.execUnit({
       leaseId: "unit-closed-stdin",
+      execId: "closed-inv",
       argv: ["exit-now"],
       cwd: ".",
       env: {},
@@ -294,6 +300,7 @@ test("kills stream-holding descendants after a terminal command exits", async ()
   try {
     const result = await state.backend.execUnit({
       leaseId: "unit-writer",
+      execId: "writer-inv",
       argv: ["returns-first"],
       cwd: ".",
       env: {},
@@ -322,6 +329,7 @@ test("restarts a check unit after exec while preserving its lease", async () => 
     await state.backend.startUnit("unit-reap");
     const result = await state.backend.execUnit({
       leaseId: "unit-reap",
+      execId: "reap-inv",
       argv: ["check"],
       cwd: ".",
       env: {},
@@ -346,6 +354,7 @@ test("retires a check lease when bounded reap cleanup times out", async () => {
     await state.backend.startUnit("unit-slow-reap");
     const args = {
       leaseId: "unit-slow-reap",
+      execId: "slow-reap-inv",
       argv: ["check"] as const,
       cwd: ".",
       env: {},
@@ -372,6 +381,7 @@ test("retires a terminal lease when bounded invocation cleanup times out", async
     await state.backend.startUnit("unit-slow-stop");
     const result = state.backend.execUnit({
       leaseId: "unit-slow-stop",
+      execId: "slow-stop-inv",
       argv: ["sleep-long"],
       cwd: ".",
       env: {},
@@ -384,6 +394,7 @@ test("retires a terminal lease when bounded invocation cleanup times out", async
       await rejectionReason(
         state.backend.execUnit({
           leaseId: "unit-slow-stop",
+          execId: "slow-stop-two",
           argv: ["check"],
           cwd: ".",
           env: {},
@@ -426,6 +437,7 @@ test("rejects host-affecting client environment keys despite configured allowlis
         await rejectionReason(
           state.backend.execUnit({
             leaseId: "unit-host-env",
+            execId: "host-env-inv",
             argv: ["tool"],
             cwd: ".",
             env: { [key]: "blocked" },
@@ -447,6 +459,7 @@ test("preserves scripted fake Podman output and exit status", async () => {
   try {
     const result = await state.backend.execUnit({
       leaseId: "unit-status",
+      execId: "status-inv",
       argv: ["tool"],
       cwd: ".",
       env: {},
@@ -476,6 +489,7 @@ test("stops only the aborted invocation for terminal units", async () => {
     const abort = new AbortController();
     const execution = state.backend.execUnit({
       leaseId: "unit-abort",
+      execId: "abort-inv",
       argv: ["sleep-long"],
       cwd: ".",
       env: {},
@@ -489,6 +503,7 @@ test("stops only the aborted invocation for terminal units", async () => {
     await execution;
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).toContain("cell-reap");
+    expect(argv).toContain(`cell-exec-${createHash("sha256").update("abort-inv").digest("hex")}`);
     expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
     expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
     expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
@@ -507,6 +522,7 @@ test("retires a terminal slot when Podman cleanup tooling is missing", async () 
     const abort = new AbortController();
     const execution = state.backend.execUnit({
       leaseId: "unit-retire",
+      execId: "retire-inv",
       argv: ["sleep-long"],
       cwd: ".",
       env: {},
@@ -529,6 +545,7 @@ test("caps output, enforces timeout, and sends cwd relative to the sandbox", asy
   try {
     const capped = await state.backend.execUnit({
       leaseId: "unit-output",
+      execId: "output-inv",
       argv: ["tool"],
       cwd: "nested/project",
       env: {},
@@ -538,6 +555,7 @@ test("caps output, enforces timeout, and sends cwd relative to the sandbox", asy
     });
     const timed = await state.backend.execUnit({
       leaseId: "unit-timeout",
+      execId: "timeout-inv",
       argv: ["sleep-long"],
       cwd: ".",
       env: {},

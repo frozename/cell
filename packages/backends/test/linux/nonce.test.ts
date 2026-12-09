@@ -10,6 +10,7 @@ test("uses fresh metrics markers separate from the cleanup environment", async (
     for (let index = 0; index < 2; index += 1) {
       await state.backend.execUnit({
         leaseId: "nonce",
+        execId: `nonce-${String(index)}`,
         argv: ["true"],
         cwd: ".",
         env: {},
