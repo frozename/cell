@@ -5,12 +5,20 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncLeaseInvalid, SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
+import {
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  SyncUnavailable,
+  WorkspaceSync,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, limits, rejectionReason } from "./harness.js";
+import { cleanup, failure, harness, limits, rejectionReason } from "./harness.js";
 
 type Quota = { bytes: number; entries: number };
 
@@ -268,3 +276,129 @@ test("mid-staging abort leaves the live workspace unchanged and permits another 
     await cleanup(state.root);
   }
 }, 10_000);
+
+// Kills: unpausing between removal, installation, or the actual manifest commit.
+test("WorkspaceSync holds one pause through removals, installations and manifest commit", async () => {
+  const state = await fixture();
+  const lease = (): { state: "active"; expiresAt: number } => ({
+    state: "active",
+    expiresAt: 100,
+  });
+  const metadata = { mode: 0o640, size: 3, mtime: 10123, type: "file" } as const;
+  const sha256 = createHash("sha256").update("abc").digest("hex");
+  const old = { ...metadata, path: "before", size: 0, type: "directory" } as const;
+  const next = { ...metadata, path: "before", sha256 };
+  const added = { ...metadata, path: "after", sha256 };
+  try {
+    await mkdir(join(state.workspace, old.path));
+    let commits = 0;
+    const sync = new WorkspaceSync(
+      () => 1,
+      () => "plan",
+      state.applier,
+      () =>
+        Promise.resolve({
+          commit: (): boolean => {
+            const log = readFileSync(state.argvLog, "utf8");
+            expect(log.match(/^pause$/gm)).toEqual(["pause"]);
+            expect(log.match(/^unshare$/gm)).toEqual(["unshare"]);
+            expect(log).not.toMatch(/^unpause$/m);
+            expect(readdirSync(state.workspace).sort()).toEqual(["after", "before"]);
+            expect(readFileSync(join(state.workspace, "after"), "utf8")).toBe("abc");
+            expect(readFileSync(join(state.workspace, "before"), "utf8")).toBe("abc");
+            commits += 1;
+            return true;
+          },
+        }),
+      [old],
+      true,
+    );
+    const plan = sync.plan("sync", lease, [next, added]);
+    expect(plan).toMatchObject({ need: ["after", "before"], remove: ["before"] });
+    expect(
+      await sync.apply("sync", lease, new AbortController().signal, plan.planId, 6, {
+        read: () => Promise.resolve({ bytes: 6, entries: [file("after"), file("before")] }),
+      }),
+    ).toEqual({ applied: 2, bytes: 6 });
+    expect(commits).toBe(1);
+    expect(sync.isReady()).toBe(true);
+    expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toEqual(["unpause"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: dropping lexical root confinement or rejecting every parent component in a link target.
+test("allows an internal parent reference and rejects a link outside the workspace", async () => {
+  const state = await fixture();
+  try {
+    await mkdir(join(state.workspace, "dir"));
+    const link = { ...file("dir/link", ""), type: "symlink" };
+    expect(
+      await state.applier
+        .installEntries([{ ...link, link: "../../outside" }])
+        .catch((error: unknown) => error),
+    ).toBeInstanceOf(SyncReject);
+    expect(await readdir(join(state.workspace, "dir"))).toEqual([]);
+    await state.applier.installEntries([{ ...link, link: "../inside" }]);
+    expect(await readlink(join(state.workspace, "dir/link"))).toBe("../inside");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: admitting nested workspace mounts that would put a staging sibling inside another mount.
+test("workspace mounts must be flat under the configured workspace root", async () => {
+  const state = await fixture();
+  try {
+    const nested = join(state.workspace, "nested");
+    await mkdir(nested);
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          kind: "terminal",
+          leaseId: "nested",
+          limits,
+          workspaceRoot: nested,
+        }),
+      ),
+    ).toContain("workspace root");
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("cell-nested");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: failing to recover same-lease staging, sweeping another lease, or following residue links.
+test("installation and workspace removal sweep only the same lease's staging residue", async () => {
+  const state = await fixture();
+  try {
+    const stage = join(state.parent, ".stage");
+    const ours = join(stage, createHash("sha256").update("sync").digest("hex"));
+    const otherKey = createHash("sha256").update("other").digest("hex");
+    const theirs = join(stage, otherKey);
+    const outside = join(state.root, "outside");
+    await mkdir(stage, { mode: 0o700 });
+    await mkdir(theirs);
+    await mkdir(outside);
+    await writeFile(join(outside, "sentinel"), "kept");
+    await mkdir(ours, { mode: 0o700 });
+    await symlink(outside, join(ours, "0"));
+    await mkdir(join(ours, "1"));
+    await state.applier.installEntries([file("result")]);
+    expect(await readdir(stage)).toEqual([otherKey]);
+    expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("kept");
+    await mkdir(ours, { mode: 0o700 });
+    await writeFile(join(ours, "0"), "stale");
+    await state.unit.cleanup();
+    const derived = join(state.parent, "sync");
+    await mkdir(derived);
+    await state.backend.removeWorkspaceTree("sync");
+    expect(await failure(lstat(derived))).toHaveProperty("code", "ENOENT");
+    expect(await failure(lstat(ours))).toHaveProperty("code", "ENOENT");
+    expect(await readdir(stage)).toEqual([otherKey]);
+    expect(await readFile(join(state.workspace, "result"), "utf8")).toBe("abc");
+  } finally {
+    await cleanup(state.root);
+  }
+});

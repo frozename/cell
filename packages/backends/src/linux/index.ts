@@ -1,6 +1,5 @@
 import type { SandboxKind } from "@cell/contract";
 import type {
-  ArchiveEntry,
   BackendProbe,
   IsolationBackend,
   IsolationChild,
@@ -20,7 +19,6 @@ import type {
   LinuxBackendOptions,
   SpawnInArgs,
 } from "./types.js";
-import type { WorkspaceBatch } from "./workspace-protocol.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { execCommand, type ExecutionArgs, invocationMarker } from "./execution.js";
@@ -44,18 +42,14 @@ import {
   isDigestImage,
   isSystemdSliceName,
   makeWorkspaceDirectory,
+  realPath,
   safeLeaseName,
   safeToRemove,
   safeVolumeSource,
   text,
 } from "./validation.js";
-import {
-  helperArguments,
-  runWorkspaceHelper,
-  whilePaused,
-  WorkspaceActivity,
-  workspaceApplier,
-} from "./workspace-applier.js";
+import { isolatedBatch, workspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
+import { helperArguments } from "./workspace-helper-process.js";
 
 export type {
   CommandRequest,
@@ -107,11 +101,12 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly cgroupParentSlice: string | undefined;
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
+  private readonly workspaceStagingTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly retiredLeases = new Set<string>();
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
   private readonly teardown = new LeaseTeardown();
-  private readonly workspaceActivity = new WorkspaceActivity();
+  private readonly workspaceGate = new WorkspaceBatchGate();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
@@ -170,6 +165,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.cgroupParentSlice = options.cgroupParentSlice;
     this.idSource = options.idSource ?? randomUUID;
     this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
+    this.workspaceStagingTimeoutMs = options.workspaceStagingTimeoutMs ?? TIMEOUT_MS.management;
+    if (
+      !Number.isSafeInteger(this.workspaceStagingTimeoutMs) ||
+      this.workspaceStagingTimeoutMs <= 0
+    )
+      throw new Error("workspace staging deadline must be a positive integer");
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
@@ -205,7 +206,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     }).probe();
   }
 
-  /** Mount an executor-owned workspace without creating or removing it. */
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
     const { leaseId, kind, limits, workspaceRoot } = options;
     const image = options.image ?? this.defaultLeaseImage();
@@ -219,28 +219,35 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.releaseFailedStart(leaseId, error);
       throw error;
     }
-    const assertCurrentLease = this.workspaceActivity.bind(leaseId);
+    const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
       spawn: async (spawn, assertOpen) => await this.spawnLease(leaseId, spawn, assertOpen),
       knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
       stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
       release: () => this.releaseUnit(leaseId),
       applier: (assertOpen) =>
-        workspaceApplier(async (batch, data, signal) => {
-          assertOpen();
-          assertCurrentLease();
-          await this.applyWorkspace(leaseId, workspace, batch, data, signal);
-        }, options.workspaceStorageRemaining),
+        workspaceApplier(
+          isolatedBatch({
+            leaseId,
+            workspace,
+            gate: this.workspaceGate,
+            assertAvailable: () => {
+              assertCurrentLease();
+              assertOpen();
+              this.assertWorkspaceAvailable(leaseId);
+            },
+            retire: () => {
+              this.retiredLeases.add(leaseId);
+            },
+            command: (argv) => this.base(argv),
+            run: this.run,
+            timeoutMs: this.workspaceStagingTimeoutMs,
+          }),
+          options.workspaceStorageRemaining,
+        ),
     });
   }
-
-  private async applyWorkspace(
-    leaseId: string,
-    workspace: string,
-    batch: WorkspaceBatch,
-    data: readonly ArchiveEntry[],
-    signal?: AbortSignal,
-  ): Promise<void> {
+  private assertWorkspaceAvailable(leaseId: string): void {
     this.assertNotRetired(leaseId);
     if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId))
       throw new SyncUnavailable("workspace lease is stopping or closed");
@@ -248,21 +255,10 @@ export class LinuxContainerBackend implements IsolationBackend {
       if (state === "pending" || state === "launched")
         throw new SyncUnavailable("cannot synchronize workspace while an invocation is running");
     }
-    const toggle = (action: "pause" | "unpause"): Promise<void> =>
-      this.provenCleanup(leaseId, async () => {
-        const result = await this.run(this.base([action, safeLeaseName(leaseId)]));
-        if (result.code !== 0 || result.timedOut)
-          throw new SyncUnavailable("could not change workspace lease pause state");
-      });
-    await this.workspaceActivity.apply(leaseId, signal, async (active) => {
-      const count = "remove" in batch ? batch.remove.length : batch.install.length;
-      if (count === 0) return;
-      await whilePaused(toggle, () =>
-        runWorkspaceHelper(this.base(helperArguments(workspace)), batch, data, active),
-      );
-    });
   }
-
+  private async cancelWorkspaceBatch(leaseId: string): Promise<void> {
+    if (!(await this.workspaceGate.cancel(leaseId))) this.retiredLeases.add(leaseId);
+  }
   private defaultLeaseImage(): string {
     const [image] = this.images;
     if (this.images.size !== 1 || image === undefined)
@@ -434,7 +430,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     readonly invocation: InvocationState;
   }> {
     const container = safeLeaseName(args.leaseId);
-    this.workspaceActivity.assertIdle(args.leaseId);
+    this.workspaceGate.assertIdle(args.leaseId);
     assertValidExecId(args.execId);
     this.assertNotRetired(args.leaseId);
     const command = execCommand(args, container, this.childEnvironment, this.envAllowlist);
@@ -534,14 +530,14 @@ export class LinuxContainerBackend implements IsolationBackend {
   async releaseUnit(leaseId: string): Promise<void> {
     const container = safeLeaseName(leaseId);
     await this.teardown.remove(leaseId, async () => {
-      await this.workspaceActivity.cancel(leaseId);
+      await this.cancelWorkspaceBatch(leaseId);
       const removed = await this.remove(container);
       if (!removed.removed) {
         this.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
       this.kinds.delete(leaseId);
-      this.workspaceActivity.forget(leaseId);
+      this.workspaceGate.forget(leaseId);
       this.invocations.delete(leaseId);
     });
   }
@@ -552,7 +548,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       if (invocation.state === "pending") invocation.state = "cancelled";
     }
     await this.teardown.stop(leaseId, async () => {
-      await this.workspaceActivity.cancel(leaseId);
+      await this.cancelWorkspaceBatch(leaseId);
       // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
       const restarted = await this.run(
         this.base(["restart", "--time", "0", container], {
@@ -575,7 +571,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (invocation.state === "pending") invocation.state = "cancelled";
     await this.provenCleanup(leaseId, () =>
       this.teardown.stop(leaseId, async () => {
-        await this.workspaceActivity.cancel(leaseId);
+        await this.cancelWorkspaceBatch(leaseId);
         if (invocation.state !== "cancelled")
           await this.scanInvocation(container, execId, invocation);
       }),
@@ -618,6 +614,10 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async removeWorkspaceTree(leaseId: string): Promise<void> {
     const path = join(this.workspaceRoot, safeLeaseName(leaseId).slice("cell-".length));
+    const parent = await realPath(this.workspaceRoot);
+    const swept = await this.run(this.base(helperArguments("sweep", parent, leaseId)));
+    if (swept.code !== 0 || swept.timedOut)
+      throw podmanFailure("Podman workspace stage removal", swept);
     const removed = await this.run(
       this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
         timeoutMs: 30_000,

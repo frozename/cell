@@ -1,36 +1,40 @@
-import {
-  type ArchiveEntry,
-  SyncLeaseInvalid,
-  SyncQuota,
-  SyncReject,
-  SyncUnavailable,
-  type WorkspaceApplier,
-} from "@cell/executor";
-import { fileURLToPath } from "node:url";
+import type { WorkspaceApplier } from "@cell/executor";
 
-import type { CommandRequest } from "./process.js";
+import { SyncLeaseInvalid, SyncUnavailable } from "@cell/executor";
 
+import type { CommandRequest, CommandResult } from "./process.js";
+
+import { podmanFailure } from "./process.js";
+import { safeLeaseName } from "./validation.js";
 import {
-  batchExit,
-  installationBatch,
+  checkWorkspaceLease,
+  helperArguments,
+  runWorkspaceHelper,
+  settledWithin,
+  untilWorkspaceAbort,
+  WorkspaceHelperUnproven,
+} from "./workspace-helper-process.js";
+import {
   type RemainingStorage,
-  removalBatch,
-  type WorkspaceBatch,
+  type WorkspaceUpload,
+  workspaceUpload,
 } from "./workspace-protocol.js";
 
-const helper = fileURLToPath(new URL("./workspace-helper.ts", import.meta.url));
-const max = Number.MAX_SAFE_INTEGER;
+const unlimited = Number.MAX_SAFE_INTEGER;
+// Both Podman pause transitions have 2 s management bounds, plus helper shutdown.
+const cancellationBoundMs = 6_000;
+const pauseTimeoutMs = 2_000;
 
 interface ActiveBatch {
   readonly controller: AbortController;
   readonly done: Promise<void>;
 }
 
-export class WorkspaceActivity {
+export class WorkspaceBatchGate {
   private readonly batches = new Map<string, ActiveBatch>();
   private readonly handles = new Map<string, symbol>();
 
-  bind(leaseId: string): () => void {
+  registerLease(leaseId: string): () => void {
     const handle = Symbol();
     this.handles.set(leaseId, handle);
     return (): void => {
@@ -47,10 +51,11 @@ export class WorkspaceActivity {
       throw new SyncUnavailable("workspace synchronization is in progress");
   }
 
-  async cancel(leaseId: string): Promise<void> {
+  async cancel(leaseId: string): Promise<boolean> {
     const batch = this.batches.get(leaseId);
-    batch?.controller.abort();
-    await batch?.done.catch(() => undefined);
+    if (batch === undefined) return true;
+    batch.controller.abort();
+    return await settledWithin(batch.done, cancellationBoundMs);
   }
 
   async apply(
@@ -63,7 +68,7 @@ export class WorkspaceActivity {
     const active =
       signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
     const done = Promise.resolve().then(async () => {
-      if (active.aborted) throw new SyncLeaseInvalid();
+      checkWorkspaceLease(active);
       await run(active);
     });
     this.batches.set(leaseId, { controller, done });
@@ -76,120 +81,94 @@ export class WorkspaceActivity {
 }
 
 type IsolatedBatch = (
-  batch: WorkspaceBatch,
-  data: readonly ArchiveEntry[],
-  signal?: AbortSignal,
+  batch: WorkspaceUpload,
+  signal: AbortSignal | undefined,
+  commit?: (signal: AbortSignal) => Promise<void>,
 ) => Promise<void>;
+
+interface WorkspaceLeaseControls {
+  readonly leaseId: string;
+  readonly workspace: string;
+  readonly gate: WorkspaceBatchGate;
+  readonly assertAvailable: () => void;
+  readonly retire: () => void;
+  readonly command: (argv: readonly string[]) => CommandRequest;
+  readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  readonly timeoutMs: number;
+}
+
+async function changePause(
+  { leaseId, command, run, retire }: WorkspaceLeaseControls,
+  action: "pause" | "unpause",
+): Promise<void> {
+  try {
+    const result = await run({
+      ...command([action, safeLeaseName(leaseId)]),
+      timeoutMs: pauseTimeoutMs,
+      outputMaxBytes: 4096,
+    });
+    if (result.code === 0 && !result.timedOut) return;
+    throw podmanFailure(`Podman ${action}`, result);
+  } catch (error) {
+    if (action === "unpause") retire();
+    throw new SyncUnavailable(`could not ${action} workspace lease`, { cause: error });
+  }
+}
+
+export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
+  const { leaseId, workspace, gate, command, timeoutMs } = controls;
+  return async (batch, signal, commit): Promise<void> => {
+    controls.assertAvailable();
+    const changes = batch.remove.length !== 0 || batch.install.length !== 0;
+    if (!changes && commit === undefined) return;
+    await gate.apply(leaseId, signal, async (active) => {
+      await whilePaused(
+        (action) => changePause(controls, action),
+        async () => {
+          if (changes) {
+            const request = command(helperArguments("apply", workspace, leaseId));
+            await runWorkspaceHelper({ ...request, timeoutMs }, batch, active);
+          }
+          checkWorkspaceLease(active);
+          if (commit !== undefined) await untilWorkspaceAbort(active, commit(active));
+          checkWorkspaceLease(active);
+        },
+      ).catch((error: unknown) => {
+        if (error instanceof WorkspaceHelperUnproven) controls.retire();
+        throw error;
+      });
+    });
+  };
+}
 
 export function workspaceApplier(
   apply: IsolatedBatch,
-  remaining: RemainingStorage = () => ({ bytes: max, entries: max }),
+  remaining: RemainingStorage = () => ({ bytes: unlimited, entries: unlimited }),
 ): WorkspaceApplier {
   return {
     removeEntries: async (paths, signal): Promise<void> => {
-      await apply(removalBatch(paths), [], signal);
+      await apply(workspaceUpload(paths, [], remaining), signal);
     },
     installEntries: async (entries, signal): Promise<void> => {
-      await apply(installationBatch(entries, remaining), entries, signal);
+      await apply(workspaceUpload([], entries, remaining), signal);
+    },
+    applyBatch: async (paths, entries, signal, commit): Promise<void> => {
+      await apply(workspaceUpload(paths, entries, remaining), signal, commit);
     },
   };
 }
 
-function inputFor(
-  batch: WorkspaceBatch,
-  entries: readonly ArchiveEntry[],
-  signal: AbortSignal,
-): ReadableStream<Uint8Array> {
-  const payload = [
-    new TextEncoder().encode(JSON.stringify(batch) + "\n"),
-    ...entries.map(({ data }) => data).filter((data) => data.byteLength > 0),
-    Uint8Array.of(1),
-  ];
-  let index = 0;
-  let offset = 0;
-  let onAbort: (() => void) | undefined;
-  let finishPull: (() => void) | undefined;
-  return new ReadableStream({
-    pull(controller): void | Promise<void> {
-      if (signal.aborted) {
-        controller.close();
-        return;
-      }
-      const item = payload[index];
-      if (item !== undefined) {
-        const next = Math.min(offset + 65536, item.byteLength);
-        if (next > offset) controller.enqueue(item.subarray(offset, next));
-        offset = next;
-        if (offset === item.byteLength) {
-          index += 1;
-          offset = 0;
-        }
-        return;
-      }
-      // EOF is the cancellation message. Keep the pipe open through publication.
-      return new Promise<void>((resolve) => {
-        finishPull = resolve;
-        onAbort = (): void => {
-          controller.close();
-          resolve();
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-      });
-    },
-    cancel(): void {
-      if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
-      finishPull?.();
-    },
-  });
-}
-
-export function helperArguments(path: string): string[] {
-  const bun = Bun.argv[0];
-  if (bun === undefined) throw new SyncUnavailable("workspace helper runtime unavailable");
-  return ["unshare", "--", bun, "--no-env-file", helper, path];
-}
-
-function checkLease(signal: AbortSignal): void {
-  if (signal.aborted) throw new SyncLeaseInvalid();
-}
-
-export async function runWorkspaceHelper(
-  request: CommandRequest,
-  batch: WorkspaceBatch,
-  entries: readonly ArchiveEntry[],
-  signal: AbortSignal,
-): Promise<void> {
-  checkLease(signal);
-  const finished = new AbortController();
-  const inputSignal = AbortSignal.any([signal, finished.signal, AbortSignal.timeout(30_000)]);
-  const child = Bun.spawn({
-    cmd: [...request.argv],
-    env: { ...request.env },
-    cwd: "/",
-    stdin: inputFor(batch, entries, inputSignal),
-    stdout: "ignore",
-    stderr: "ignore",
-  });
-  try {
-    const code = await child.exited;
-    checkLease(signal);
-    if (code === 0) return;
-    if (code === batchExit.reject) throw new SyncReject();
-    if (code === batchExit.quota) throw new SyncQuota();
-    throw new SyncUnavailable("Linux workspace helper could not complete the batch");
-  } finally {
-    finished.abort();
-  }
-}
-
-export async function whilePaused(
+async function whilePaused(
   toggle: (action: "pause" | "unpause") => Promise<void>,
   apply: () => Promise<void>,
 ): Promise<void> {
   await toggle("pause");
   try {
     await apply();
-  } finally {
-    await toggle("unpause");
+  } catch (error) {
+    // A worker that could still be publishing must not race a resumed writer.
+    if (!(error instanceof WorkspaceHelperUnproven)) await toggle("unpause").catch(() => undefined);
+    throw error;
   }
+  await toggle("unpause");
 }

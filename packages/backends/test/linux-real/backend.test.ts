@@ -5,14 +5,12 @@ import { backendsForPlatform } from "@cell/backends";
 import { runExec, selectBackend } from "@cell/executor";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
-
-import "./workspace-applier.test.js";
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -165,16 +163,6 @@ afterAll(async () => {
     } catch (error) {
       reportCleanupFailure(`workspace ${leaseId}`, error);
     }
-  }
-  try {
-    await podman(["system", "reset", "--force"]);
-  } catch (error) {
-    reportCleanupFailure("storage reset", error);
-  }
-  try {
-    await rm(root, { recursive: true, force: true });
-  } catch (error) {
-    reportCleanupFailure("plain directories", error);
   }
 }, 120_000);
 

@@ -1,0 +1,287 @@
+import {
+  scheduleDeadline,
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  SyncUnavailable,
+  systemClock,
+} from "@cell/executor";
+import { createHash } from "node:crypto";
+import { kill } from "node:process";
+import { fileURLToPath } from "node:url";
+
+import type { CommandRequest } from "./process.js";
+
+import {
+  batchExit,
+  frameLength,
+  maxHeaderBytes,
+  publicationPermitByte,
+  stagingReadyByte,
+  type WorkspaceUpload,
+} from "./workspace-protocol.js";
+
+const helper = fileURLToPath(new URL("./workspace-helper.ts", import.meta.url));
+const eofGraceMs = 1_000;
+const signalGraceMs = 200;
+const diagnosticCap = 4096;
+
+export class WorkspaceHelperUnproven extends SyncUnavailable {}
+
+export function helperArguments(
+  action: "apply" | "sweep",
+  path: string,
+  leaseId: string,
+): string[] {
+  const bun = Bun.argv[0];
+  if (bun === undefined) throw new SyncUnavailable("workspace helper runtime unavailable");
+  const key = createHash("sha256").update(leaseId).digest("hex");
+  return ["unshare", "--", bun, "--no-env-file", helper, action, path, key];
+}
+
+export function checkWorkspaceLease(signal: AbortSignal): void {
+  if (signal.aborted) throw new SyncLeaseInvalid();
+}
+
+export async function untilWorkspaceAbort<T>(
+  signal: AbortSignal,
+  work: Promise<T>,
+  abortError: () => Error = () => new SyncLeaseInvalid(),
+): Promise<T> {
+  let abort = (): void => undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    abort = (): void => {
+      reject(abortError());
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try {
+    return await Promise.race([stopped, work]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export async function settledWithin(work: Promise<unknown>, deadlineMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          resolve(false);
+        }, deadlineMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function* upload(header: Uint8Array, entries: WorkspaceUpload["install"]): Generator<Uint8Array> {
+  yield frameLength(header.length);
+  yield* chunks(header);
+  for (const { entry, data } of entries) {
+    const path = Buffer.from(entry.path);
+    yield frameLength(path.length);
+    yield* chunks(path);
+    yield frameLength(data.byteLength);
+    yield* chunks(data);
+  }
+}
+
+function* chunks(data: Uint8Array): Generator<Uint8Array> {
+  for (let offset = 0; offset < data.byteLength; offset += 65536)
+    yield data.subarray(offset, offset + 65536);
+}
+
+function inputFor(
+  data: Generator<Uint8Array>,
+  permit: Promise<void>,
+  signal: AbortSignal,
+): ReadableStream<Uint8Array> {
+  let close = (): void => undefined;
+  let permitted = false;
+  return new ReadableStream({
+    start(controller): void {
+      close = (): void => {
+        controller.close();
+      };
+      signal.addEventListener("abort", close, { once: true });
+      if (signal.aborted) close();
+    },
+    async pull(controller): Promise<void> {
+      const item = data.next();
+      if (item.done !== true) {
+        controller.enqueue(item.value);
+        return;
+      }
+      if (!permitted) {
+        await permit;
+        if (signal.aborted) return;
+        controller.enqueue(Uint8Array.of(publicationPermitByte));
+        permitted = true;
+      }
+      // No further bytes are sent. EOF tells the helper to abandon the batch.
+    },
+    cancel(): void {
+      signal.removeEventListener("abort", close);
+    },
+  });
+}
+
+function captureDiagnostic(stream: ReadableStream<Uint8Array>): {
+  diagnostic: () => string;
+  stop: () => Promise<void>;
+  done: Promise<void>;
+} {
+  const reader = stream.getReader();
+  const data = new Uint8Array(diagnosticCap);
+  let size = 0;
+  const read = async (): Promise<void> => {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return;
+      const prefix = next.value.subarray(0, diagnosticCap - size);
+      data.set(prefix, size);
+      size += prefix.byteLength;
+    }
+  };
+  return {
+    diagnostic: () => new TextDecoder().decode(data.subarray(0, size)).trim(),
+    stop: async () => await reader.cancel().catch(() => undefined),
+    done: read().catch(() => undefined),
+  };
+}
+
+function reportExit(code: number, staged: boolean, diagnostic: string): void {
+  if (code === 0 && staged) return;
+  if (code === batchExit.reject) throw new SyncReject();
+  if (code === batchExit.quota) throw new SyncQuota();
+  if (code === batchExit.cancelled) throw new SyncLeaseInvalid();
+  throw new SyncUnavailable("Linux workspace helper could not complete the batch", {
+    cause: diagnostic,
+  });
+}
+
+async function stopHelper(
+  pid: number,
+  stopped: Promise<unknown>,
+  input: AbortController,
+  terminate: AbortController,
+): Promise<void> {
+  input.abort();
+  if (await settledWithin(stopped, eofGraceMs)) return;
+  // Podman waits on its unshare child, so exiting the CLI alone is not proof.
+  terminate.abort();
+  signalGroup(pid, "SIGTERM");
+  if (await settledWithin(stopped, signalGraceMs)) return;
+  signalGroup(pid, "SIGKILL");
+  if (!(await settledWithin(stopped, signalGraceMs)))
+    throw new WorkspaceHelperUnproven("Linux workspace helper exit could not be proven");
+}
+
+function signalGroup(pid: number, signal: "SIGTERM" | "SIGKILL"): void {
+  try {
+    kill(-pid, signal);
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH")
+      return;
+    throw new WorkspaceHelperUnproven("could not signal Linux workspace helper group");
+  }
+}
+
+async function stagedOrExited(
+  ready: { read(): Promise<{ value?: Uint8Array | undefined }> },
+  exited: Promise<number>,
+): Promise<"ready" | number> {
+  const announced = ready.read().then(async ({ value }) => {
+    if (value?.length === 1 && value[0] === stagingReadyByte) return "ready" as const;
+    if (value !== undefined) throw new SyncUnavailable("invalid workspace helper readiness frame");
+    return await exited;
+  });
+  return await Promise.race([announced, exited]);
+}
+
+function launchHelper(
+  request: CommandRequest,
+  stdin: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): Pick<Bun.Subprocess<"ignore", "pipe", "pipe">, "pid" | "exited" | "stdout" | "stderr"> {
+  try {
+    return Bun.spawn({
+      cmd: [...request.argv],
+      env: { ...request.env },
+      cwd: "/",
+      stdin,
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+      signal,
+    });
+  } catch (error) {
+    throw new SyncUnavailable("could not start Linux workspace helper", { cause: error });
+  }
+}
+
+export async function runWorkspaceHelper(
+  request: CommandRequest & { readonly timeoutMs: number },
+  batch: WorkspaceUpload,
+  signal: AbortSignal,
+): Promise<void> {
+  checkWorkspaceLease(signal);
+  const header = new TextEncoder().encode(
+    JSON.stringify({
+      ...batch,
+      install: batch.install.map(({ entry }) => entry),
+    }),
+  );
+  if (header.length > maxHeaderBytes) throw new SyncQuota();
+  const eof = new AbortController();
+  const terminate = new AbortController();
+  const staging = new AbortController();
+  const permit = Promise.withResolvers<undefined>();
+  const started = systemClock.now();
+  const child = launchHelper(
+    request,
+    inputFor(upload(header, batch.install), permit.promise, eof.signal),
+    terminate.signal,
+  );
+  const ready = child.stdout.getReader();
+  const stderr = captureDiagnostic(child.stderr);
+  const stopDeadline = scheduleDeadline(systemClock, started, request.timeoutMs, () => {
+    staging.abort();
+  });
+  try {
+    const beforePublish = AbortSignal.any([signal, staging.signal]);
+    const outcome = await untilWorkspaceAbort(
+      beforePublish,
+      stagedOrExited(ready, child.exited),
+      () =>
+        signal.aborted
+          ? new SyncLeaseInvalid()
+          : new SyncUnavailable("Linux workspace upload or staging timed out"),
+    );
+    stopDeadline();
+    checkWorkspaceLease(signal);
+    if (outcome === "ready") permit.resolve(undefined);
+    const code = outcome === "ready" ? await untilWorkspaceAbort(signal, child.exited) : outcome;
+    await settledWithin(stderr.done, 50);
+    checkWorkspaceLease(signal);
+    reportExit(code, outcome === "ready", stderr.diagnostic());
+  } catch (error) {
+    await stopHelper(child.pid, Promise.all([child.exited, stderr.done]), eof, terminate);
+    checkWorkspaceLease(signal);
+    throw error;
+  } finally {
+    stopDeadline();
+    eof.abort();
+    permit.resolve(undefined);
+    void ready.cancel().catch(() => undefined);
+    void stderr.stop();
+  }
+}

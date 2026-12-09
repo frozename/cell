@@ -1,16 +1,46 @@
-import { SyncQuota, SyncReject } from "@cell/executor";
+import {
+  SyncQuota,
+  SyncReject,
+  SyncUnavailable,
+  type WorkspaceStorageBudget,
+} from "@cell/executor";
 import { dlopen, read } from "bun:ffi";
 import { constants, fchmod, fchown, fstat, write } from "node:fs";
-import { statfs } from "node:fs/promises";
+import { opendir, statfs } from "node:fs/promises";
 import { constants as os } from "node:os";
 import { getuid } from "node:process";
-import { promisify } from "node:util";
+import { getSystemErrorName, promisify } from "node:util";
 
-const linux = process.platform === "linux";
-const errnoSymbol = linux ? "__errno_location" : "__error";
-// Bun's fs API does not expose dirfd-relative operations. Keep the libc surface in the helper.
-const native = dlopen(linux ? "libc.so.6" : "/usr/lib/libSystem.B.dylib", {
-  [errnoSymbol]: { args: [], returns: "ptr" },
+import { maxBatchEntries } from "./workspace-protocol.js";
+
+const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
+const freshFileFlags =
+  constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY;
+
+const stat = promisify(fstat);
+const chmod = promisify(fchmod);
+const chown = promisify(fchown);
+
+export type Identity = { readonly uid: number; readonly gid: number };
+
+interface WorkspaceAbi {
+  readonly library: string;
+  readonly errnoSymbol: string;
+  readonly atCwd: number;
+  readonly atRemoveDir: number;
+  readonly atNoFollow: number;
+  readonly freeSpace: (
+    parentFd: number,
+    parentPath: string,
+  ) => Promise<{
+    readonly bavail: bigint;
+    readonly bsize: bigint;
+    readonly ffree: bigint;
+  }>;
+}
+
+// Bun's fs API does not expose dirfd-relative operations.
+const calls = {
   openat: { args: ["i32", "buffer", "i32", "u32"], returns: "i32" },
   close: { args: ["i32"], returns: "i32" },
   mkdirat: { args: ["i32", "buffer", "u32"], returns: "i32" },
@@ -20,19 +50,39 @@ const native = dlopen(linux ? "libc.so.6" : "/usr/lib/libSystem.B.dylib", {
   fchownat: { args: ["i32", "buffer", "u32", "u32", "i32"], returns: "i32" },
   utimensat: { args: ["i32", "buffer", "buffer", "i32"], returns: "i32" },
   fchdir: { args: ["i32"], returns: "i32" },
-}).symbols;
+} as const;
 
-const atCwd = linux ? -100 : -2;
-const atRemoveDir = linux ? 0x200 : 0x80;
-const atNoFollow = linux ? 0x100 : 0x20;
-const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
-const freshFileFlags =
-  constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY;
+type WorkspaceLibc = ReturnType<typeof dlopen<typeof calls>>["symbols"] & { errno(): number };
 
-const stat = promisify(fstat);
-const chmod = promisify(fchmod);
-const chown = promisify(fchown);
-export type Identity = { readonly uid: number; readonly gid: number };
+function openLibc(abi: WorkspaceAbi): WorkspaceLibc {
+  const { symbols } = dlopen(abi.library, calls);
+  const addresses = dlopen(abi.library, {
+    [abi.errnoSymbol]: { args: [], returns: "ptr" },
+  }).symbols;
+  const location = addresses[abi.errnoSymbol];
+  if (location === undefined) throw new SyncUnavailable("filesystem errno symbol unavailable");
+  return {
+    ...symbols,
+    errno: (): number => {
+      const ptr = location();
+      if (ptr === null) throw new SyncUnavailable("filesystem errno unavailable");
+      return read.i32(ptr);
+    },
+  };
+}
+
+export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
+  return new WorkspaceFilesystem({
+    library: "libc.so.6",
+    errnoSymbol: "__errno_location",
+    atCwd: -100,
+    atRemoveDir: 0x200,
+    atNoFollow: 0x100,
+    // The procfd refers to the already-open, no-follow staging parent.
+    freeSpace: async (parentFd) =>
+      await statfs(`/proc/self/fd/${String(parentFd)}`, { bigint: true }),
+  });
+}
 
 function component(name: string): Buffer {
   if (name === "" || name === "." || name === ".." || name.includes("/") || name.includes("\0"))
@@ -40,174 +90,258 @@ function component(name: string): Buffer {
   return Buffer.from(name + "\0");
 }
 
-function errno(): number {
-  const ptr = native[errnoSymbol]?.();
-  if (ptr === undefined || ptr === null) throw new Error("filesystem error unavailable");
-  return read.i32(ptr);
+export function filesystemFailure(code: number): never {
+  if (code === os.errno.ENOTDIR || code === os.errno.ELOOP || code === os.errno.ENOTEMPTY)
+    throw new SyncReject();
+  throw new SyncUnavailable(`workspace filesystem: ${getSystemErrorName(-code)}`);
 }
 
-function fail(code = errno()): never {
-  if (code === os.errno.ENOSPC || code === os.errno.EDQUOT) throw new SyncQuota();
-  throw new SyncReject();
+interface OpenWorkspace {
+  readonly parentFd: number;
+  readonly workspaceFd: number;
+  readonly parentPath: string;
 }
 
-export function closeFd(fd: number): void {
-  native.close(fd);
-}
+export class WorkspaceFilesystem {
+  private readonly native: ReturnType<typeof openLibc>;
+  private readonly abi: WorkspaceAbi;
 
-export function childDirectory(fd: number, name: string): number | undefined {
-  const child = native.openat(fd, component(name), directoryFlags, 0);
-  if (child >= 0) return child;
-  const code = errno();
-  if (code !== os.errno.ENOENT) fail(code);
-  return undefined;
-}
-
-function requiredDirectory(fd: number, name: string): number {
-  const child = childDirectory(fd, name);
-  if (child === undefined) throw new SyncReject();
-  return child;
-}
-
-export function pathParent(root: number, parts: readonly string[]): number {
-  let fd = native.openat(root, Buffer.from(".\0"), directoryFlags, 0);
-  if (fd < 0) fail();
-  try {
-    for (const name of parts) {
-      const next = childDirectory(fd, name);
-      closeFd(fd);
-      if (next === undefined) return -1;
-      fd = next;
-    }
-    return fd;
-  } catch (error) {
-    closeFd(fd);
-    throw error;
+  constructor(abi: WorkspaceAbi) {
+    this.abi = abi;
+    this.native = openLibc(abi);
   }
-}
 
-export function openWorkspace(path: string): { parent: number; workspace: number } {
-  if (!path.startsWith("/")) throw new SyncReject();
-  const parts = path.slice(1).split("/");
-  const leaf = parts.pop();
-  if (leaf === undefined) throw new SyncReject();
-  const filesystemRoot = native.openat(atCwd, Buffer.from("/\0"), directoryFlags, 0);
-  if (filesystemRoot < 0) fail();
-  try {
-    const parent = pathParent(filesystemRoot, parts);
-    if (parent < 0) throw new SyncReject();
+  closeFd(fd: number): void {
+    this.native.close(fd);
+  }
+
+  childDirectory(parentFd: number, name: string): number | undefined {
+    const childFd = this.native.openat(parentFd, component(name), directoryFlags, 0);
+    if (childFd >= 0) return childFd;
+    const code = this.native.errno();
+    if (code !== os.errno.ENOENT) filesystemFailure(code);
+    return undefined;
+  }
+
+  private requiredDirectory(parentFd: number, name: string): number {
+    const childFd = this.childDirectory(parentFd, name);
+    if (childFd === undefined) throw new SyncReject();
+    return childFd;
+  }
+
+  pathParent(rootFd: number, parts: readonly string[]): number {
+    let parentFd = this.native.openat(rootFd, Buffer.from(".\0"), directoryFlags, 0);
+    if (parentFd < 0) filesystemFailure(this.native.errno());
     try {
-      return { parent, workspace: requiredDirectory(parent, leaf) };
+      for (const name of parts) {
+        const nextFd = this.childDirectory(parentFd, name);
+        this.closeFd(parentFd);
+        if (nextFd === undefined) return -1;
+        parentFd = nextFd;
+      }
+      return parentFd;
     } catch (error) {
-      closeFd(parent);
+      this.closeFd(parentFd);
       throw error;
     }
-  } finally {
-    closeFd(filesystemRoot);
+  }
+
+  openParent(path: string): number {
+    if (!path.startsWith("/")) throw new SyncReject();
+    const rootFd = this.native.openat(this.abi.atCwd, Buffer.from("/\0"), directoryFlags, 0);
+    if (rootFd < 0) filesystemFailure(this.native.errno());
+    try {
+      const parentFd = this.pathParent(rootFd, path.slice(1).split("/"));
+      if (parentFd < 0) throw new SyncReject();
+      return parentFd;
+    } finally {
+      this.closeFd(rootFd);
+    }
+  }
+
+  openWorkspace(path: string): OpenWorkspace {
+    const separator = path.lastIndexOf("/");
+    const parentPath = path.slice(0, separator);
+    const parentFd = this.openParent(parentPath);
+    try {
+      const workspaceFd = this.requiredDirectory(parentFd, path.slice(separator + 1));
+      return { parentFd, workspaceFd, parentPath };
+    } catch (error) {
+      this.closeFd(parentFd);
+      throw error;
+    }
+  }
+
+  async preflight(
+    { parentFd, workspaceFd, parentPath }: OpenWorkspace,
+    budget: WorkspaceStorageBudget,
+  ): Promise<void> {
+    const [parent, workspace, free] = await Promise.all([
+      stat(parentFd),
+      stat(workspaceFd),
+      this.abi.freeSpace(parentFd, parentPath),
+    ]);
+    if (parent.dev !== workspace.dev) filesystemFailure(os.errno.EXDEV);
+    // Reserve the batch and the stage directory as well as the incoming entries.
+    if (BigInt(budget.bytes) > free.bavail * free.bsize || BigInt(budget.entries + 2) > free.ffree)
+      throw new SyncQuota();
+  }
+
+  async workspaceOwner(workspaceFd: number): Promise<Identity> {
+    const { uid, gid } = await stat(workspaceFd);
+    return { uid, gid };
+  }
+
+  mkdirIn(parentFd: number, name: string, allowExisting = false): void {
+    if (this.native.mkdirat(parentFd, component(name), 0o700) === 0) return;
+    const code = this.native.errno();
+    if (!allowExisting || code !== os.errno.EEXIST) filesystemFailure(code);
+  }
+
+  private async checkedStage(parentFd: number): Promise<number | undefined> {
+    const stageFd = this.childDirectory(parentFd, ".stage");
+    if (stageFd === undefined) return undefined;
+    try {
+      const [info, parent] = await Promise.all([stat(stageFd), stat(parentFd)]);
+      if (info.uid !== getuid?.() || (info.mode & 0o777) !== 0o700) throw new SyncReject();
+      if (info.dev !== parent.dev) filesystemFailure(os.errno.EXDEV);
+      return stageFd;
+    } catch (error) {
+      this.closeFd(stageFd);
+      throw error;
+    }
+  }
+
+  async openStage(parentFd: number, key: string): Promise<number> {
+    this.mkdirIn(parentFd, ".stage", true);
+    const stageFd = await this.checkedStage(parentFd);
+    if (stageFd === undefined) throw new SyncUnavailable("workspace stage disappeared");
+    try {
+      await this.sweepBatch(stageFd, key);
+      this.mkdirIn(stageFd, key);
+      return stageFd;
+    } catch (error) {
+      this.closeFd(stageFd);
+      throw error;
+    }
+  }
+
+  openBatch(stageFd: number, key: string): number {
+    return this.requiredDirectory(stageFd, key);
+  }
+
+  async sweepStage(parentFd: number, key: string): Promise<void> {
+    const stageFd = await this.checkedStage(parentFd);
+    if (stageFd === undefined) return;
+    try {
+      await this.sweepBatch(stageFd, key);
+    } finally {
+      this.closeFd(stageFd);
+    }
+  }
+
+  private enterDirectory(dirFd: number): void {
+    if (this.native.fchdir(dirFd) !== 0) filesystemFailure(this.native.errno());
+  }
+
+  async sweepBatch(stageFd: number, key: string): Promise<void> {
+    const batchFd = this.childDirectory(stageFd, key);
+    if (batchFd === undefined) return;
+    try {
+      this.enterDirectory(batchFd);
+      // Only flat helper-owned entries can be removed. Never descend into residue.
+      const entries = await opendir(".");
+      const names: string[] = [];
+      for await (const entry of entries) {
+        if (names.length === maxBatchEntries)
+          throw new SyncUnavailable("workspace stage exceeds entry cap");
+        names.push(entry.name);
+      }
+      for (const name of names) this.removeEntry(batchFd, name);
+    } finally {
+      this.closeFd(batchFd);
+      this.enterDirectory(stageFd);
+    }
+    this.removeEntry(stageFd, key);
+  }
+
+  moveEntry(fromFd: number, key: string, toFd: number, name: string): void {
+    if (this.native.renameat(fromFd, component(key), toFd, component(name)) !== 0)
+      filesystemFailure(this.native.errno());
+  }
+
+  removeEntry(parentFd: number, name: string): void {
+    const path = component(name);
+    if (this.native.unlinkat(parentFd, path, 0) === 0) return;
+    const code = this.native.errno();
+    if (code === os.errno.ENOENT) return;
+    if (code !== os.errno.EISDIR && code !== os.errno.EPERM) filesystemFailure(code);
+    if (this.native.unlinkat(parentFd, path, this.abi.atRemoveDir) !== 0) {
+      const directoryError = this.native.errno();
+      filesystemFailure(directoryError === os.errno.ENOTDIR ? code : directoryError);
+    }
+  }
+
+  setTimestamp(parentFd: number, name: string, ms: number): void {
+    const sec = BigInt(Math.floor(ms / 1000));
+    const ns = BigInt(ms % 1000) * 1_000_000n;
+    const times = new BigInt64Array([sec, ns, sec, ns]);
+    if (this.native.utimensat(parentFd, component(name), times, this.abi.atNoFollow) !== 0)
+      filesystemFailure(this.native.errno());
+  }
+
+  async directoryMode(dirFd: number, mode: number): Promise<void> {
+    await chmod(dirFd, mode);
+  }
+
+  async stageDirectory(parentFd: number, name: string, owner: Identity): Promise<void> {
+    this.mkdirIn(parentFd, name);
+    const dirFd = this.requiredDirectory(parentFd, name);
+    try {
+      await chown(dirFd, owner.uid, owner.gid);
+    } finally {
+      this.closeFd(dirFd);
+    }
+  }
+
+  stageLink(parentFd: number, name: string, link: string, owner: Identity): void {
+    const path = component(name);
+    if (link.includes("\0")) throw new SyncReject();
+    if (this.native.symlinkat(Buffer.from(link + "\0"), parentFd, path) !== 0)
+      filesystemFailure(this.native.errno());
+    if (this.native.fchownat(parentFd, path, owner.uid, owner.gid, this.abi.atNoFollow) !== 0)
+      filesystemFailure(this.native.errno());
+  }
+
+  async stageFile(
+    parentFd: number,
+    name: string,
+    mode: number,
+    owner: Identity,
+    chunks: AsyncIterable<Uint8Array>,
+  ): Promise<void> {
+    const fileFd = this.native.openat(parentFd, component(name), freshFileFlags, 0o600);
+    if (fileFd < 0) filesystemFailure(this.native.errno());
+    try {
+      for await (const chunk of chunks) {
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          offset += await writeChunk(fileFd, chunk.subarray(offset));
+        }
+      }
+      await chown(fileFd, owner.uid, owner.gid);
+      await chmod(fileFd, mode);
+    } finally {
+      this.closeFd(fileFd);
+    }
   }
 }
 
-export async function storageIdentity(
-  parent: number,
-  workspace: number,
-  bytes: number,
-  entries: number,
-): Promise<Identity> {
-  const [location, owner] = await Promise.all([stat(parent), stat(workspace)]);
-  if (location.dev !== owner.dev || native.fchdir(parent) !== 0) throw new SyncReject();
-  const free = await statfs(".", { bigint: true });
-  // Reserve the batch and the stage directory as well as the incoming entries.
-  if (BigInt(bytes) > free.bavail * free.bsize || BigInt(entries + 2) > free.ffree)
-    throw new SyncQuota();
-  return { uid: owner.uid, gid: owner.gid };
-}
-
-export function mkdirIn(fd: number, name: string, shared = false): void {
-  if (native.mkdirat(fd, component(name), 0o700) === 0) return;
-  const code = errno();
-  if (!shared || code !== os.errno.EEXIST) fail(code);
-}
-
-export async function openStage(parent: number): Promise<number> {
-  mkdirIn(parent, ".stage", true);
-  const stage = requiredDirectory(parent, ".stage");
-  try {
-    const info = await stat(stage);
-    if (info.uid !== getuid?.() || (info.mode & 0o777) !== 0o700) throw new SyncReject();
-    return stage;
-  } catch (error) {
-    closeFd(stage);
-    throw error;
-  }
-}
-
-export function moveEntry(from: number, key: string, to: number, name: string): void {
-  if (native.renameat(from, component(key), to, component(name)) !== 0) fail();
-}
-
-export function removeEntry(fd: number, name: string): void {
-  const path = component(name);
-  if (native.unlinkat(fd, path, 0) === 0 || errno() === os.errno.ENOENT) return;
-  if (native.unlinkat(fd, path, atRemoveDir) !== 0) fail();
-}
-
-export function setTimestamp(fd: number, name: string, ms: number): void {
-  const sec = BigInt(Math.floor(ms / 1000));
-  const ns = BigInt(ms % 1000) * 1_000_000n;
-  if (
-    native.utimensat(fd, component(name), new BigInt64Array([sec, ns, sec, ns]), atNoFollow) !== 0
-  )
-    fail();
-}
-
-export async function directoryMode(fd: number, mode: number): Promise<void> {
-  await chmod(fd, mode);
-}
-
-export async function stageDirectory(fd: number, name: string, owner: Identity): Promise<void> {
-  mkdirIn(fd, name);
-  const directory = requiredDirectory(fd, name);
-  try {
-    await chown(directory, owner.uid, owner.gid);
-  } finally {
-    closeFd(directory);
-  }
-}
-
-export function stageLink(fd: number, name: string, link: string, owner: Identity): void {
-  const path = component(name);
-  if (link.includes("\0") || native.symlinkat(Buffer.from(link + "\0"), fd, path) !== 0) fail();
-  if (native.fchownat(fd, path, owner.uid, owner.gid, atNoFollow) !== 0) fail();
-}
-
-function writeChunk(fd: number, value: Uint8Array): Promise<number> {
+function writeChunk(fileFd: number, value: Uint8Array): Promise<number> {
   return new Promise((resolve, reject) => {
-    write(fd, value, 0, value.byteLength, null, (error, count) => {
+    write(fileFd, value, 0, value.byteLength, null, (error, count) => {
       if (error === null) resolve(count);
       else reject(error);
     });
   });
-}
-
-export async function stageFile(
-  fd: number,
-  name: string,
-  mode: number,
-  owner: Identity,
-  chunks: AsyncIterable<Uint8Array>,
-): Promise<void> {
-  const file = native.openat(fd, component(name), freshFileFlags, 0o600);
-  if (file < 0) fail();
-  try {
-    for await (const chunk of chunks) {
-      let offset = 0;
-      while (offset < chunk.byteLength) {
-        offset += await writeChunk(file, chunk.subarray(offset));
-      }
-    }
-    await chown(file, owner.uid, owner.gid);
-    await chmod(file, mode);
-  } finally {
-    closeFd(file);
-  }
 }

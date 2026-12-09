@@ -1,5 +1,13 @@
 import { SyncLeaseInvalid, SyncReject } from "@cell/executor";
 
+import {
+  type InstallEntry,
+  maxHeaderBytes,
+  parseBatch,
+  publicationPermitByte,
+  type WorkspaceBatch,
+} from "./workspace-protocol.js";
+
 export class WorkspaceInput {
   private readonly reader = Bun.stdin.stream().getReader();
   private pending: Uint8Array = new Uint8Array(0);
@@ -10,8 +18,8 @@ export class WorkspaceInput {
   }
 
   async beginPublication(): Promise<void> {
-    await this.fill();
-    if (this.pending.length !== 1 || this.pending[0] !== 1) throw new SyncReject();
+    const permit = await this.readExact(1);
+    if (permit[0] !== publicationPermitByte || this.pending.length !== 0) throw new SyncReject();
     void this.reader.read().then(
       () => {
         this.cancelled = true;
@@ -22,20 +30,24 @@ export class WorkspaceInput {
     );
   }
 
-  async readHeader(): Promise<string> {
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    let value = "";
-    for (;;) {
-      await this.fill();
-      const end = this.pending.indexOf(10);
-      if (end >= 0) {
-        value += decoder.decode(this.pending.subarray(0, end));
-        this.pending = this.pending.subarray(end + 1);
-        return value;
-      }
-      value += decoder.decode(this.pending, { stream: true });
-      this.pending = this.pending.subarray(this.pending.length);
+  async readBatch(): Promise<WorkspaceBatch> {
+    const length = await this.readLength();
+    if (length > maxHeaderBytes) throw new SyncReject();
+    const header = await this.readExact(length);
+    let value: unknown;
+    try {
+      value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(header));
+    } catch {
+      throw new SyncReject();
     }
+    return parseBatch(value);
+  }
+
+  async expectEntry(entry: InstallEntry): Promise<void> {
+    const path = Buffer.from(entry.path);
+    if ((await this.readLength()) !== path.length) throw new SyncReject();
+    if (!path.equals(await this.readExact(path.length))) throw new SyncReject();
+    if ((await this.readLength()) !== entry.size) throw new SyncReject();
   }
 
   async *bytes(size: number): AsyncGenerator<Uint8Array> {
@@ -48,6 +60,21 @@ export class WorkspaceInput {
       left -= length;
       yield value;
     }
+  }
+
+  private async readLength(): Promise<number> {
+    const raw = await this.readExact(4);
+    return new DataView(raw.buffer).getUint32(0);
+  }
+
+  private async readExact(size: number): Promise<Uint8Array> {
+    const result = new Uint8Array(size);
+    let offset = 0;
+    for await (const chunk of this.bytes(size)) {
+      result.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return result;
   }
 
   private async fill(): Promise<void> {
