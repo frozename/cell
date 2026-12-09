@@ -104,6 +104,32 @@ function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
   return bunProcess(request);
 }
 
+async function drainStreams<T>(
+  drains: Promise<T>,
+  request: CommandRequest,
+  commandTimedOut: boolean,
+): Promise<void> {
+  if (commandTimedOut) {
+    if (request.onDrainTimeout !== undefined) await request.onDrainTimeout();
+    await drains;
+    return;
+  }
+  if (request.timeoutMs === undefined) {
+    await drains;
+    return;
+  }
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const drainLimit = new Promise<boolean>((resolve) => {
+    drainTimer = setTimeout(() => {
+      resolve(false);
+    }, request.timeoutMs);
+  });
+  const drained = await Promise.race([drains.then(() => true), drainLimit]);
+  if (drainTimer !== undefined) clearTimeout(drainTimer);
+  if (!drained && request.onDrainTimeout !== undefined) await request.onDrainTimeout();
+  await drains;
+}
+
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const child = launchRequest(request);
   const budget = { count: 0, cap: request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX, hit: false };
@@ -127,9 +153,7 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
     await child.stdin.end();
   })();
   const exited = child.exited.then((code) => ({ code }));
-  const inputResult = inputTask.catch((error: unknown) => {
-    if (!isClosedInput(error)) throw error;
-  });
+  const inputResult = inputTask;
   void inputResult.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<{ code: number }>((resolve) => {
@@ -144,17 +168,20 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
     const outcome = await (request.timeoutMs === undefined
       ? exited
       : Promise.race([exited, timedOut]));
+    const commandTimedOut = timeout.occurred;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
     if (request.afterExit !== undefined && !timeout.occurred) await request.afterExit();
     await inputResult;
-    if (timeout.occurred && request.onDrainTimeout !== undefined) {
-      await request.onDrainTimeout();
-    }
-    await Promise.all([outputDrain, errorDrain]);
+    const drains = Promise.all([outputDrain, errorDrain]);
+    await drainStreams(drains, request, timeout.occurred);
     return {
-      code: timeout.occurred ? 124 : outcome.code,
+      code: commandTimedOut ? 124 : outcome.code,
       stdout: joinBytes(stdoutChunks),
       stderr: joinBytes(stderrChunks),
-      timedOut: timeout.occurred,
+      timedOut: commandTimedOut,
       outputLimitReached: budget.hit,
     };
   } finally {

@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
-import { containerCwd, podmanCreateArgv } from "./paths.js";
+import { containerCwd, podmanCreateArgv, probeMountsMatch } from "./paths.js";
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "./process.js";
 
 export type { CommandRequest, CommandResult } from "./process.js";
@@ -55,6 +55,7 @@ interface IdMap {
 interface PodmanInfo {
   readonly host?: {
     readonly security?: { readonly rootless?: boolean };
+    readonly cgroupManager?: string;
     readonly cgroupVersion?: string;
     readonly cgroupControllers?: readonly string[];
   };
@@ -62,12 +63,20 @@ interface PodmanInfo {
 }
 
 interface Inspection {
-  readonly Mounts?: readonly { readonly Destination?: string; readonly RW?: boolean }[];
+  readonly Mounts?: readonly {
+    readonly Type?: string;
+    readonly Source?: string;
+    readonly Destination?: string;
+    readonly RW?: boolean;
+    readonly Mode?: string;
+    readonly Options?: readonly string[];
+  }[];
   readonly Config?: { readonly User?: string };
   readonly EffectiveCaps?: readonly string[] | null;
   readonly IdMappings?: { readonly UIDMap?: readonly IdMap[]; readonly GIDMap?: readonly IdMap[] };
   readonly HostConfig?: {
     readonly Binds?: readonly string[];
+    readonly Tmpfs?: Readonly<Record<string, string>>;
     readonly CapDrop?: readonly string[];
     readonly NetworkMode?: string;
     readonly UsernsMode?: string;
@@ -89,6 +98,7 @@ const RESERVED_ENV = new Set([
   "CONTAINERS_CONF",
   "CONTAINERS_CONF_OVERRIDE",
   "CONTAINERS_STORAGE_CONF",
+  "DBUS_SESSION_BUS_ADDRESS",
   "DOCKER_HOST",
   "HOME",
   "PATH",
@@ -204,6 +214,7 @@ function runtimeUnavailableReason(
   runRoot: string,
 ): string | undefined {
   if (info.host?.security?.rootless !== true) return "Podman is not running rootless";
+  if (info.host.cgroupManager !== "systemd") return "Podman requires the systemd cgroup manager";
   if (info.host.cgroupVersion !== "v2") return "Podman requires cgroup v2";
   const controllers = new Set(info.host.cgroupControllers ?? []);
   const missingControllers = ["memory", "pids", "cpu"].filter(
@@ -249,11 +260,8 @@ function safeProbeConfiguration(
       value.EffectiveCaps === null ||
       value.EffectiveCaps.length === 0) &&
     capEff === "0000000000000000" &&
-    config.Binds?.length === 2 &&
     config.ReadonlyRootfs === true &&
-    value.Mounts?.some((mount) => mount.Destination === "/workspace" && mount.RW === true) ===
-      true &&
-    config.SecurityOpt?.some((option) => option.includes("no-new-privileges")) === true
+    config.SecurityOpt?.includes("no-new-privileges") === true
   );
 }
 
@@ -320,6 +328,10 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
     const serviceIdentity = options.identityProvider();
+    const serviceUid = new Intl.NumberFormat("en-US", {
+      useGrouping: false,
+      maximumFractionDigits: 0,
+    }).format(serviceIdentity.uid);
     this.workspaceRoot = options.workspaceRoot;
     this.dependencyRoot = options.dependencyRoot;
     this.images = new Set(options.imageAllowlist);
@@ -329,7 +341,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       XDG_CONFIG_HOME: options.configHome,
       CONTAINERS_CONF: options.containersConfig,
       PATH: "/usr/bin:/bin",
-      XDG_RUNTIME_DIR: `/run/user/${String(serviceIdentity.uid)}`,
+      XDG_RUNTIME_DIR: `/run/user/${serviceUid}`,
+      DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${serviceUid}/bus`,
     };
     this.serviceUid = options.serviceUid;
     this.serviceGid = options.serviceGid;
@@ -343,7 +356,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("invalid command environment allowlist");
     this.idSource = options.idSource ?? randomUUID;
     this.storageRoot = join(this.root, "podman", "root");
-    this.runRoot = join(this.root, "podman", "runroot");
+    this.runRoot = `/run/user/${serviceUid}/cell-podman`;
+    if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
     this.run = (request): Promise<CommandResult> => runPodmanProcess(request);
   }
 
@@ -402,7 +416,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
     let safe = false;
     try {
-      safe = await this.inspectProbeUnit(unit, limits);
+      safe = await this.inspectProbeUnit(unit, workspace, limits);
     } finally {
       const removedUnit = await this.remove(unit);
       const removedWorkspace = await this.removeProbeWorkspace(workspace);
@@ -413,7 +427,11 @@ export class LinuxContainerBackend implements IsolationBackend {
       : { available: false, detail: UNAVAILABLE };
   }
 
-  private async inspectProbeUnit(unit: string, limits: Resources): Promise<boolean> {
+  private async inspectProbeUnit(
+    unit: string,
+    workspace: string,
+    limits: Resources,
+  ): Promise<boolean> {
     const started = await this.run(this.base(["start", unit]));
     const inspected = await this.run(this.base(["inspect", unit]));
     const values = parseJson(inspected.stdout) as Inspection[];
@@ -431,6 +449,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       started.code === 0 &&
       inspected.code === 0 &&
       safeProbeConfiguration(values, capEff) &&
+      probeMountsMatch(values[0], workspace, this.dependencyRoot) &&
       safeProbeResources(values[0]?.HostConfig, limits) &&
       safeProbeIdentity(identity, this.serviceUid, this.serviceGid, uidMap, gidMap)
     );
@@ -502,7 +521,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const container = safeLeaseName(args.leaseId);
     const invocationId = this.idSource();
     if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
-    const invocationPath = `/tmp/cell-exec-${invocationId}`;
+    const invocationMarker = `cell-exec-${invocationId}`;
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -518,11 +537,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
     argv.push(
       container,
+      "setsid",
       "/bin/sh",
       "-c",
-      'path=$1; shift; setsid "$@" & child=$!; printf \'%s\' "$child" > "$path"; wait "$child"',
+      'marker=$1; shift; "$@" & child=$!; wait "$child"',
       "cell-exec",
-      invocationPath,
+      invocationMarker,
       ...args.argv,
     );
     const kind = this.kinds.get(args.leaseId);
@@ -534,22 +554,29 @@ export class LinuxContainerBackend implements IsolationBackend {
       outputMaxBytes: args.limits.outputMaxBytes,
       signal: args.signal,
       afterExit: async (): Promise<void> => {
-        if (kind === "check" || kind === "build" || args.signal.aborted) {
+        if (kind === "check" || kind === "build") {
           await this.reap(args.leaseId);
-        } else {
-          await this.stopInvocation(args.leaseId, invocationPath);
+        } else if (args.signal.aborted) {
+          await this.stopInvocation(args.leaseId, invocationMarker);
         }
       },
       onDrainTimeout: async (): Promise<void> => {
-        await this.reap(args.leaseId);
+        if (kind === "check" || kind === "build") {
+          await this.reap(args.leaseId);
+        } else {
+          await this.stopInvocation(args.leaseId, invocationMarker);
+        }
       },
     };
     let result: CommandResult;
     try {
       result = await this.run(request);
     } catch (error) {
-      if (kind === "check" || kind === "build" || args.signal.aborted)
+      if (kind === "check" || kind === "build") {
         await this.requireReap(args.leaseId);
+      } else if (args.signal.aborted) {
+        await this.stopInvocation(args.leaseId, invocationMarker);
+      }
       throw error;
     }
     return result;
@@ -583,7 +610,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("slot must be retired: lease processes could not be reaped");
   }
 
-  private async stopInvocation(leaseId: string, invocationPath: string): Promise<void> {
+  private async stopInvocation(leaseId: string, invocationMarker: string): Promise<void> {
     const stopped = await this.run(
       this.base(
         [
@@ -592,14 +619,15 @@ export class LinuxContainerBackend implements IsolationBackend {
           safeLeaseName(leaseId),
           "/bin/sh",
           "-c",
-          'if [ -r "$1" ]; then pid=$(/bin/cat "$1"); /bin/kill -TERM -- "-$pid" 2>/dev/null || true; /bin/kill -KILL -- "-$pid" 2>/dev/null || true; /bin/rm -f -- "$1"; fi',
+          'marker=$1; self=$(/bin/cat /proc/self/stat) || exit 1; fields=${self##*) }; set -- $fields; management_group=$3; groups=""; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; /bin/grep -aFq -- "$marker" "/proc/$pid/cmdline" 2>/dev/null || continue; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; [ "$3" = "$management_group" ] && continue; groups="$groups $3"; done; [ -n "$groups" ] || exit 1; for group in $groups; do /bin/kill -TERM -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -KILL -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -0 -- "-$group" 2>/dev/null && exit 1; done',
           "cell-reap",
-          invocationPath,
+          invocationMarker,
         ],
         { timeoutMs: 10_000, outputMaxBytes: 4096 },
       ),
     );
-    if (stopped.code !== 0) throw new Error("lease invocation processes could not be stopped");
+    if (stopped.code !== 0)
+      throw new Error("slot must be retired: lease invocation cleanup could not be proven");
   }
 
   async removeWorkspaceTree(leaseId: string): Promise<void> {

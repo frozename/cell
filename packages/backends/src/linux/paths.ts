@@ -1,5 +1,65 @@
 import type { Resources } from "@cell/contract";
 
+interface ProbeMount {
+  readonly Type?: string;
+  readonly Source?: string;
+  readonly Destination?: string;
+  readonly RW?: boolean;
+}
+
+interface ProbeMountInspection {
+  readonly Mounts?: readonly ProbeMount[];
+  readonly HostConfig?: {
+    readonly Binds?: readonly string[];
+    readonly Tmpfs?: Readonly<Record<string, string>>;
+  };
+}
+
+export function probeMountsMatch(
+  value: ProbeMountInspection | undefined,
+  workspace: string,
+  dependencies: string,
+): boolean {
+  const config = value?.HostConfig;
+  const mounts = value?.Mounts;
+  if (config?.Binds === undefined || config.Tmpfs === undefined || mounts === undefined)
+    return false;
+  const expectedBinds = [
+    `${workspace}:/workspace:U,nosuid,nodev`,
+    `${dependencies}:/workspace/node_modules:ro,nosuid,nodev`,
+  ];
+  const expectedTmpfs = {
+    "/tmp": "rw,noexec,nosuid,nodev,tmpfs-mode=1777,U=true",
+    "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
+  };
+  const expectedMounts: readonly ProbeMount[] = [
+    { Type: "bind", Source: workspace, Destination: "/workspace", RW: true },
+    { Type: "bind", Source: dependencies, Destination: "/workspace/node_modules", RW: false },
+    { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true },
+    { Type: "tmpfs", Source: "tmpfs", Destination: "/home/sandbox", RW: true },
+  ];
+  return (
+    expectedBinds.every((bind) => config.Binds?.includes(bind) === true) &&
+    config.Binds.length === expectedBinds.length &&
+    Object.keys(config.Tmpfs).length === 2 &&
+    Object.entries(expectedTmpfs).every(
+      ([destination, options]) =>
+        config.Tmpfs?.[destination]?.split(",").sort().join(",") ===
+        options.split(",").sort().join(","),
+    ) &&
+    mounts.length === expectedMounts.length &&
+    expectedMounts.every((expected) =>
+      mounts.some(
+        (mount) =>
+          mount.Type === expected.Type &&
+          (expected.Source === undefined || mount.Source === expected.Source) &&
+          mount.Destination === expected.Destination &&
+          mount.RW === expected.RW,
+      ),
+    )
+  );
+}
+
 export function containerCwd(cwd: string): string {
   if (cwd === ".") return "/workspace";
   if (
@@ -31,10 +91,10 @@ export function podmanCreateArgv(args: {
     "--read-only",
     "--entrypoint",
     '["sleep","infinity"]',
-    "--tmpfs",
-    "/tmp:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777",
-    "--tmpfs",
-    "/home/sandbox:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700",
+    "--mount",
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev",
+    "--mount",
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
     "--env",
     "HOME=/home/sandbox",
     "--pids-limit",

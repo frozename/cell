@@ -34,7 +34,7 @@ async function podman(root: string, args: readonly string[]): Promise<string> {
       "--root",
       join(root, "podman", "root"),
       "--runroot",
-      join(root, "podman", "runroot"),
+      `/run/user/${String(uid)}/cell-podman`,
       ...args,
     ],
     env: {
@@ -43,6 +43,7 @@ async function podman(root: string, args: readonly string[]): Promise<string> {
       CONTAINERS_CONF: join(root, "podman", "containers.conf"),
       PATH: "/usr/bin:/bin",
       XDG_RUNTIME_DIR: `/run/user/${String(uid)}`,
+      DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${String(uid)}/bus`,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -123,9 +124,15 @@ async function assertContainerIsolation(
   expect(
     (await exec(backend, "real", ["/bin/sh", "-c", "grep ' / / ro,' /proc/self/mountinfo"])).code,
   ).toBe(0);
-  expect((await exec(backend, "real", ["/bin/sh", "-c", "touch /workspace/writable"])).code).toBe(
-    0,
-  );
+  expect(
+    (
+      await exec(backend, "real", [
+        "/bin/sh",
+        "-c",
+        "touch /workspace/writable /tmp/writable /home/sandbox/writable",
+      ])
+    ).code,
+  ).toBe(0);
 }
 
 async function assertCheckReapingAndLimits(backend: LinuxContainerBackend): Promise<void> {
@@ -153,21 +160,41 @@ async function assertAbortReaping(backend: LinuxContainerBackend): Promise<void>
     const leaseId = `abort-${kind}`;
     await backend.createUnit({ leaseId, kind, limits, image });
     await backend.startUnit(leaseId);
+    await exec(backend, leaseId, [
+      "/bin/sh",
+      "-c",
+      `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-previous.pid; exit 0`,
+    ]);
     const abort = new AbortController();
     const abortedExec = backend.execUnit({
       ...request(leaseId, abort.signal),
-      argv: ["/bin/sh", "-c", `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}.pid; wait`],
+      argv: [
+        "/bin/sh",
+        "-c",
+        `for path in /tmp/cell-exec-*; do /bin/rm -f "$path"; /usr/bin/printf 1 > "$path"; done; sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-current.pid; wait`,
+      ],
     });
     setTimeout(() => {
       abort.abort();
     }, 500);
-    await abortedExec.catch(() => undefined);
-    const deadAfterAbort = await exec(backend, leaseId, [
+    await abortedExec;
+    const priorSurvives = await exec(backend, leaseId, [
       "/bin/sh",
       "-c",
-      `kill -0 $(cat /workspace/${kind}.pid)`,
+      `kill -0 $(cat /workspace/${kind}-previous.pid)`,
     ]);
-    expect(deadAfterAbort.code).not.toBe(0);
+    expect(priorSurvives.code).toBe(0);
+    const invocationKilled = await exec(backend, leaseId, [
+      "/bin/sh",
+      "-c",
+      `kill -0 $(cat /workspace/${kind}-current.pid)`,
+    ]);
+    expect(invocationKilled.code).not.toBe(0);
+    await exec(backend, leaseId, [
+      "/bin/sh",
+      "-c",
+      `kill -KILL $(cat /workspace/${kind}-previous.pid)`,
+    ]);
     await backend.releaseUnit(leaseId);
   }
 }
@@ -199,7 +226,10 @@ test("rootless Podman enforces isolation, reaping, abort, output, timeout, and w
   });
   await mkdir(join(root, "podman", "home"), { recursive: true });
   await mkdir(join(root, "podman", "config"), { recursive: true });
-  await writeFile(join(root, "podman", "containers.conf"), "");
+  await writeFile(
+    join(root, "podman", "containers.conf"),
+    '[engine]\ncgroup_manager = "systemd"\n',
+  );
   try {
     await podman(root, ["version"]);
     expect(await backend.probe()).toEqual({

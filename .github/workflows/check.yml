@@ -43,6 +43,28 @@ jobs:
         run: bun run typecheck
       - name: test (one process per file)
         run: bun run test
+      - name: provision rootless Podman cgroup delegation on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! grep -q "^${USER}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 "$USER"
+          fi
+          if ! grep -q "^${USER}:" /etc/subgid; then
+            sudo usermod --add-subgids 100000-165535 "$USER"
+          fi
+          sudo loginctl enable-linger "$USER"
+          sudo mkdir -p /etc/systemd/system/user@.service.d
+          printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl restart "user@$(id -u).service"
+          for attempt in $(seq 1 30); do
+            if grep -qw cpu "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers" && test -S "/run/user/$(id -u)/bus"; then
+              break
+            fi
+            sleep 1
+          done
+          grep -qw cpu "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+          test -S "/run/user/$(id -u)/bus"
       - name: test rootless Podman backend on Linux
         if: runner.os == 'Linux'
         run: |
@@ -52,15 +74,10 @@ jobs:
           export XDG_CONFIG_HOME="$PODMAN_TEST_ROOT/podman/config"
           export CONTAINERS_CONF="$PODMAN_TEST_ROOT/podman/containers.conf"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           mkdir -p "$HOME" "$XDG_CONFIG_HOME"
-          touch "$CONTAINERS_CONF"
-          if ! grep -q "^${USER}:" /etc/subuid; then
-            sudo usermod --add-subuids 100000-165535 "$USER"
-          fi
-          if ! grep -q "^${USER}:" /etc/subgid; then
-            sudo usermod --add-subgids 100000-165535 "$USER"
-          fi
-          sudo loginctl enable-linger "$USER"
-          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$PODMAN_TEST_ROOT/podman/runroot" pull docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6
+          mkdir -p "$XDG_RUNTIME_DIR/cell-podman"
+          printf '[engine]\ncgroup_manager = "systemd"\n' > "$CONTAINERS_CONF"
+          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" pull docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6
           cd packages/backends
           bun test ./test/linux-real/backend.test.ts

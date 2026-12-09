@@ -26,6 +26,9 @@ async function harness(
     readonly backgroundWriter?: boolean;
     readonly createConflict?: boolean;
     readonly missingPidsController?: boolean;
+    readonly nonSystemdCgroupManager?: boolean;
+    readonly badInspection?:
+      "dependency-rw" | "extra-mount" | "tmpfs-option" | "security-opt-substring";
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
@@ -35,10 +38,11 @@ async function harness(
   const writerPidLog = join(root, "writer.pid");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
-  const runRoot = join(root, "podman", "runroot");
+  const runRoot = "/run/user/2000/cell-podman";
   const info = JSON.stringify({
     host: {
       security: { rootless: true },
+      cgroupManager: settings.nonSystemdCgroupManager === true ? "cgroupfs" : "systemd",
       cgroupVersion: "v2",
       cgroupControllers:
         settings.missingPidsController === true ? ["memory", "cpu"] : ["memory", "pids", "cpu"],
@@ -49,12 +53,35 @@ async function harness(
     {
       Config: { User: "1000:1000" },
       EffectiveCaps: null,
-      Mounts: [{ Destination: "/workspace", RW: true }],
+      Mounts: [
+        {
+          Type: "bind",
+          Source: join(root, "workspaces", "probe-fake-probe"),
+          Destination: "/workspace",
+          RW: true,
+        },
+        {
+          Type: "bind",
+          Source: join(root, "dependencies"),
+          Destination: "/workspace/node_modules",
+          RW: settings.badInspection === "dependency-rw",
+        },
+        { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true },
+        { Type: "tmpfs", Source: "tmpfs", Destination: "/home/sandbox", RW: true },
+        ...(settings.badInspection === "extra-mount"
+          ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
+          : []),
+      ],
       HostConfig: {
         Binds: [
-          "workspace:/workspace:U,nosuid,nodev",
-          "dependencies:/workspace/node_modules:ro,nosuid,nodev",
+          `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
+          `${join(root, "dependencies")}:` +
+            `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
         ],
+        Tmpfs: {
+          "/tmp": `rw,noexec,nosuid,nodev,tmpfs-mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},U=true`,
+          "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
+        },
         CapDrop: [
           "CAP_AUDIT_WRITE",
           "CAP_CHOWN",
@@ -74,7 +101,11 @@ async function harness(
         NetworkMode: "none",
         UsernsMode: "private",
         Privileged: false,
-        SecurityOpt: ["no-new-privileges"],
+        SecurityOpt: [
+          settings.badInspection === "security-opt-substring"
+            ? "prefix-no-new-privileges"
+            : "no-new-privileges",
+        ],
         ReadonlyRootfs: true,
         Memory: 1073741824,
         PidsLimit: 32,
@@ -132,6 +163,7 @@ esac
       uid: 2000,
       gid: 2000,
     }),
+    idSource: (): string => "fake-probe",
     envAllowlist: ["CI"],
   });
   return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
@@ -214,6 +246,21 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain(
       `${join(state.root, "dependencies")}:/workspace/node_modules:ro,nosuid,nodev`,
     );
+    expect(argv).toContain("--cap-drop=ALL");
+    expect(argv).toContain("--security-opt=no-new-privileges");
+    expect(argv).toContain("--userns=auto");
+    expect(argv).toContain("--user=1000:1000");
+    expect(argv).toContain("--pids-limit");
+    expect(argv).toContain("64");
+    expect(argv).toContain("--memory");
+    expect(argv).toContain("4g");
+    expect(argv).toContain("--cpus");
+    expect(argv).toContain("2");
+    expect(argv).toContain("--mount");
+    expect(argv).toContain("type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev");
+    expect(argv).toContain(
+      "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
+    );
   } finally {
     await cleanup(state.root);
   }
@@ -248,6 +295,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
         `CONTAINERS_CONF=${join(state.root, "podman", "containers.conf")}`,
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/2000/bus",
         "PATH=/usr/bin:/bin",
         "XDG_RUNTIME_DIR=/run/user/2000",
       ].sort(),
@@ -258,7 +306,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
   }
 });
 
-// Kills: a child that closes stdin early rejects the backend while a large input buffer is still being written.
+// Kills: the runner retries writes after EPIPE instead of returning from the write loop.
 test("returns the primary result when the child closes a large stdin stream", async () => {
   const state = await harness({ immediateExit: true });
   try {
@@ -275,6 +323,36 @@ test("returns the primary result when the child closes a large stdin stream", as
     expect(result.timedOut).toBe(false);
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: the backend accepts an identity whose derived Podman runroot exceeds 50 characters.
+test("rejects an overlong identity-derived Podman runroot", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-podman-long-runroot-"));
+  const longUid = 1e33;
+  try {
+    expect(
+      () =>
+        new LinuxContainerBackend({
+          root,
+          workspaceRoot: join(root, "workspaces"),
+          dependencyRoot: join(root, "dependencies"),
+          imageAllowlist: [image],
+          podmanPath: "/usr/bin/podman",
+          home: join(root, "podman", "home"),
+          configHome: join(root, "podman", "config"),
+          containersConfig: join(root, "podman", "containers.conf"),
+          serviceUid: longUid,
+          serviceGid: 2000,
+          identityProvider: (): { readonly uid: number; readonly gid: number } => ({
+            uid: longUid,
+            gid: 2000,
+          }),
+          envAllowlist: [],
+        }),
+    ).toThrow("runroot exceeds the 50 character limit");
+  } finally {
+    await cleanup(root);
   }
 });
 
@@ -349,8 +427,8 @@ test("preserves scripted fake Podman output and exit status", async () => {
   }
 });
 
-// Kills: an abort only kills the local Podman client and leaves container-side work running.
-test("reaps container processes on abort for terminal units", async () => {
+// Kills: an abort kills earlier terminal work instead of only the aborted invocation.
+test("stops only the aborted invocation for terminal units", async () => {
   const state = await harness({ delaySeconds: 3 });
   try {
     await state.backend.createUnit({
@@ -375,7 +453,8 @@ test("reaps container processes on abort for terminal units", async () => {
     }, 100);
     await execution;
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
-    expect(argv.slice(-4)).toEqual(["restart", "--time", "0", "cell-unit-abort"]);
+    expect(argv).toContain("cell-reap");
+    expect(argv).not.toContain("restart");
   } finally {
     await cleanup(state.root);
   }
@@ -427,9 +506,29 @@ test("probe validates the created auto-userns unit and production create argv", 
     expect(argv).toContain("/proc/self/uid_map");
     expect(argv).toContain("/proc/self/gid_map");
     expect(argv).toContain("/proc/self/status");
-    expect(argv.some((value) => /^cell-probe-[0-9a-f-]{36}$/.test(value))).toBe(true);
+    expect(argv).toContain("cell-probe-fake-probe");
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: the probe accepts an extra mount, a writable dependency mount, tmpfs option drift, or a substring security option.
+test("probe rejects mount and security inspection drift", async () => {
+  for (const badInspection of [
+    "dependency-rw",
+    "extra-mount",
+    "tmpfs-option",
+    "security-opt-substring",
+  ] as const) {
+    const state = await harness({ badInspection });
+    try {
+      expect(await state.backend.probe()).toEqual({
+        available: false,
+        detail: "Podman must be rootless with cgroup v2 and the configured storage root",
+      });
+    } finally {
+      await cleanup(state.root);
+    }
   }
 });
 
@@ -440,6 +539,19 @@ test("reports missing delegated resource controllers as unavailable", async () =
     expect(await state.backend.probe()).toEqual({
       available: false,
       detail: "Podman cgroup v2 controllers are not delegated: pids",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the backend offers a runner whose Podman cgroup manager cannot use the delegated user bus.
+test("reports a non-systemd Podman cgroup manager as unavailable", async () => {
+  const state = await harness({ nonSystemdCgroupManager: true });
+  try {
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman requires the systemd cgroup manager",
     });
   } finally {
     await cleanup(state.root);
