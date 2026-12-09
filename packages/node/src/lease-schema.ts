@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 
-import { type SandboxKind, SandboxKindSchema } from "@cell/contract";
+import {
+  type AcquireRequest,
+  type Flavour,
+  FlavourSchema,
+  type SandboxKind,
+  SandboxKindSchema,
+} from "@cell/contract";
 
 import { immediate } from "./lease-transactions.js";
 
@@ -24,10 +30,23 @@ const MIGRATIONS = [
     client TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT, atS INTEGER NOT NULL, expiresAtS INTEGER
   ) STRICT;
   CREATE INDEX client_events ON events (client, id);`,
+  `ALTER TABLE leases ADD COLUMN memoryGiB REAL NOT NULL DEFAULT 0;
+  UPDATE leases SET memoryGiB = memGiB;
+  ALTER TABLE leases DROP COLUMN memGiB;
+  ALTER TABLE leases RENAME COLUMN memoryGiB TO memGiB;
+  ALTER TABLE leases ADD COLUMN flavour TEXT;
+  ALTER TABLE leases ADD COLUMN effectivePriority INTEGER;
+  ALTER TABLE leases ADD COLUMN preemptible INTEGER;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
 export type ExpiryReason = "absolute" | "idle" | "unit_missing";
+export type StoredAdmission = {
+  flavour: Flavour;
+  effectivePriority: AcquireRequest["priority"];
+  preemptible: boolean;
+};
+
 export type StoredLease = {
   id: string;
   client: string;
@@ -45,9 +64,16 @@ export type StoredLease = {
   state: LeaseState;
   reason: ExpiryReason | null;
   cleanupPending: boolean;
+  admission?: StoredAdmission;
 };
 
-type RawLease = Omit<StoredLease, "cleanupPending"> & { cleanupPending: 0 | 1; busy: number };
+type RawLease = Omit<StoredLease, "cleanupPending" | "admission"> & {
+  cleanupPending: 0 | 1;
+  busy: number;
+  flavour: unknown;
+  effectivePriority: unknown;
+  preemptible: unknown;
+};
 
 const EVENT_KINDS = [
   "acquire",
@@ -84,11 +110,17 @@ export function isPositiveInteger(value: unknown): value is number {
   return isInteger(value) && value > 0;
 }
 
+export function isFiniteMemory(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function validGrant(row: Record<string, unknown>): boolean {
   return (
     ["id", "client", "class", "pool", "slot"].every((key) => isText(row[key])) &&
     SandboxKindSchema.safeParse(row["kind"]).success &&
-    ["memGiB", "cpuPct", "maxTtlS"].every((key) => isPositiveInteger(row[key])) &&
+    isFiniteMemory(row["memGiB"]) &&
+    row["memGiB"] > 0 &&
+    ["cpuPct", "maxTtlS"].every((key) => isPositiveInteger(row[key])) &&
     (row["idleTtlS"] === null || isPositiveInteger(row["idleTtlS"])) &&
     ["createdAtS", "expiresAtS", "lastActivityS"].every((key) => isInteger(row[key]))
   );
@@ -108,12 +140,36 @@ function validLifecycle(row: Record<string, unknown>): row is RawLease {
   return busy === 0 && reason === null && (state === "released" || state === "preempted");
 }
 
+function parseAdmission(
+  flavour: unknown,
+  priority: unknown,
+  preemptible: unknown,
+): StoredAdmission | undefined {
+  if (flavour === null && priority === null && preemptible === null) return undefined;
+  if (
+    (priority !== 0 && priority !== 1 && priority !== 2 && priority !== 3) ||
+    (preemptible !== 0 && preemptible !== 1)
+  ) {
+    throw new Error("Invalid stored lease admission");
+  }
+  return {
+    flavour: FlavourSchema.parse(flavour),
+    effectivePriority: priority,
+    preemptible: preemptible === 1,
+  };
+}
+
 export function parseLease(row: unknown): StoredLease {
   if (!isRecord(row) || !validGrant(row) || !validLifecycle(row)) {
     throw new Error("Invalid stored lease row");
   }
-  const { busy: _busy, cleanupPending, ...lease } = row;
-  return { ...lease, cleanupPending: cleanupPending === 1 };
+  const { busy: _busy, cleanupPending, flavour, effectivePriority, preemptible, ...lease } = row;
+  const admission = parseAdmission(flavour, effectivePriority, preemptible);
+  return {
+    ...lease,
+    cleanupPending: cleanupPending === 1,
+    ...(admission === undefined ? {} : { admission }),
+  };
 }
 
 function validEvent(row: Record<string, unknown>): row is LeaseEvent {

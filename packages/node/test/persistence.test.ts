@@ -6,23 +6,23 @@ import { immediate } from "../src/lease-transactions.js";
 import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
 
 // Kills: opening a new database without recording the schema migration, rerunning it, or accepting a future schema.
-test("schema v1 is durable and newer databases are refused", () => {
+test("schema version is durable and newer databases are refused", () => {
   using fresh = temporaryDatabase();
   const store = new LeaseStore(fresh.path, clock);
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 2");
+  newer.run("PRAGMA user_version = 3");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 2",
+    "Unsupported lease database schema version 3",
   );
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 3 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -143,4 +143,41 @@ test("rollback errors do not replace the primary failure", () => {
     }),
   ).toThrow(primary);
   expect(statements).toEqual(["BEGIN IMMEDIATE", "ROLLBACK", "close"]);
+});
+
+// Kills: discarding v1 leases, their cleanup hold or outbox when migrating to fractional memory.
+test("v1 rows and outbox survive the memory and admission metadata migration", () => {
+  using database = temporaryDatabase();
+  const initial = new LeaseStore(database.path, clock);
+  expect(initial.acquire(grant, limits).granted).toBe(true);
+  expect(initial.release(grant.id, grant.client).changed).toBe(true);
+  const leases = initial.list(grant.client).leases;
+  const events = initial.readEvents(grant.client, 0, 10);
+  initial.close();
+  using old = new Database(database.path);
+  old.run(`
+    ALTER TABLE leases ADD COLUMN memoryGiB INTEGER NOT NULL DEFAULT 0;
+    UPDATE leases SET memoryGiB = memGiB;
+    ALTER TABLE leases DROP COLUMN memGiB;
+    ALTER TABLE leases RENAME COLUMN memoryGiB TO memGiB;
+    ALTER TABLE leases DROP COLUMN flavour;
+    ALTER TABLE leases DROP COLUMN effectivePriority;
+    ALTER TABLE leases DROP COLUMN preemptible;
+    PRAGMA user_version = 1;
+  `);
+  const migrated = new LeaseStore(database.path, clock);
+  expect(migrated.list(grant.client).leases).toEqual(leases);
+  expect(migrated.readEvents(grant.client, 0, 10)).toEqual(events);
+  expect(migrated.acquire({ ...grant, id: "b", memGiB: 0.25 }, limits)).toMatchObject({
+    granted: false,
+    reason: "ConcurrencyCap",
+  });
+  expect(migrated.markCleaned(grant.id).changed).toBe(true);
+  expect(migrated.acquire({ ...grant, id: "b", memGiB: 0.25 }, limits)).toMatchObject({
+    granted: true,
+    lease: { memGiB: 0.25 },
+  });
+  expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+  migrated.close();
 });
