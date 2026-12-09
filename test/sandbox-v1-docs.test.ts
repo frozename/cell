@@ -1,3 +1,4 @@
+import { EXIT_TABLE } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 
@@ -8,6 +9,7 @@ const adr = Bun.file(join(ROOT, "docs/adr/0006-close-node-service-contract.md"))
 const architecture = Bun.file(join(ROOT, "docs/architecture.md"));
 const product = Bun.file(join(ROOT, "docs/product.md"));
 const profileName = "llamactl-placement-v1.md";
+const profile = Bun.file(join(ROOT, "docs/embedders", profileName));
 
 // Kills: assigning mandatory node-service checks to a service with no package or embedder owner.
 test("ADR 0006 separates node enforcement from embedder transport", async () => {
@@ -20,7 +22,39 @@ test("ADR 0006 separates node enforcement from embedder transport", async () => 
   expect(decision).toContain("public entry points of `@cell/executor`");
   expect(decision).toContain("The embedder owns the tRPC and SSH transports");
   expect(layers).toMatch(/`@cell\/node` \(planned\)\s+\| contract, executor, backends/);
+  expect(layers).toContain(
+    "`@cell/contract` and the public entry points of `@cell/executor` and `@cell/backends`",
+  );
   expect(rules).toContain("composes `@cell/node`");
+});
+
+// Kills: letting the embedder decide admission or using a single measurement for a queued request.
+test("admission re-evaluates fresh measurements against node-owned thresholds", async () => {
+  const [decision, source, layers, rules] = await Promise.all([
+    adr.text(),
+    contract.text(),
+    architecture.text(),
+    product.text(),
+  ]);
+  for (const doc of [decision, source, layers, rules]) {
+    expect(doc).toContain("acquire queue, priority-pending state and re-evaluation loop");
+    expect(doc).toContain("on every admission evaluation");
+    expect(doc).toContain("load1, host memory available, swap percentage and guard band");
+    expect(doc).toContain("thresholds, including the configured host memory reserve");
+  }
+});
+
+// Kills: granting a node-local identity access to control signing keys or omitting the standalone exception.
+test("control signing-key custody is separated from the node and its transports", async () => {
+  const [decision, source] = await Promise.all([adr.text(), contract.text()]);
+  const custody = source.split("5. **Sandboxes never see")[1]?.split("6. **Workspace")[0];
+  for (const doc of [decision, custody]) {
+    expect(doc).toContain(
+      "never readable by the node service identity or the embedder's node-local transport identities",
+    );
+    expect(doc).toContain("issuing authority is separate from the node-local embedder role");
+    expect(doc).toContain("standalone single-host deployment cannot provide this separation");
+  }
 });
 
 // Kills: moving the profile without its contract link, or making its placement knobs normative in sandbox v1 again.
@@ -39,11 +73,18 @@ test("llamactl placement is versioned separately from sandbox v1", async () => {
     expect({ rule, inContract: source.includes(rule) }).toEqual({ rule, inContract: false });
   }
   expect(await Bun.file(join(ROOT, "docs/contracts", profileName)).exists()).toBe(false);
-  const profile = await Bun.file(join(ROOT, "docs/embedders", profileName)).text();
-  expect(profile).toContain("versioned independently of the sandbox contract");
-  expect(profile).toContain("first JSON line on the SSH data-plane stdin");
-  expect(profile).toContain("`placement.retryAfterExec`");
-  expect(profile).toContain("retry execution at most once");
+  const placement = await profile.text();
+  expect(placement).toContain("versioned independently of the sandbox contract");
+  expect(placement).toContain("first JSON line on the SSH data-plane stdin");
+  expect(placement).toContain("`placement.retryAfterExec`");
+  expect(placement).toContain("retry execution at most once");
+});
+
+// Kills: reporting KindNotOffered when every candidate was skipped due to a down mark.
+test("placement exhaustion preserves the most recent applicable down reason", async () => {
+  const placement = await profile.text();
+  expect(placement).toContain("If all candidates were skipped because they were marked down");
+  expect(placement).toContain("emit the most recent down mark's reason (`ssh` or `transport`)");
 });
 
 // Kills: evaluating a symlink's name rather than its resolved file, or leaving stale denied files for GC.
@@ -70,6 +111,26 @@ test("control verification and exec-token verification have separate clock rules
   expect(exec).not.toContain("now + 30");
 });
 
+// Kills: accepting ambiguous claims or letting unverified claims or headers choose the algorithm or issuer.
+test("control credentials have strict claims and configured verification", async () => {
+  const source = await contract.text();
+  const control = source
+    .split("### 3.2 Client credential")[1]
+    ?.split("### 3.3 Lease procedures")[0];
+  expect(control).toContain("Reject unknown or duplicate members");
+  expect(control).toContain("`v` other than `1`");
+  expect(control).toContain("nonempty list of unique verbs");
+  expect(control).toContain("identifiers that do not match the section 3 grammar");
+  expect(control).toContain("Unverified `iss` and key ID may only select from configured keys");
+  expect(control).toContain("signature algorithm always comes from configuration");
+  expect(control).toContain(
+    "After signature verification, require `iss` to equal the configured issuer",
+  );
+  expect(control).toContain(
+    "bad signature, claims, time, audience, issuer or node yield tRPC `UNAUTHORIZED`",
+  );
+});
+
 // Kills: retaining any old refusal name in the normative draft or omitting the enum delta in the ADR.
 test("wire refusal names identify the admission dimension", async () => {
   const [source, decision] = await Promise.all([contract.text(), adr.text()]);
@@ -82,6 +143,43 @@ test("wire refusal names identify the admission dimension", async () => {
   expect(source).toContain("`pool.slots.used` counts active leases");
 });
 
+// Kills: accepting a stale or unknown sandbox-v1 DEFER reason outside the one tracked frozen row.
+test("rc-75 sandbox DEFER fixture reasons match the draft except for the tracked rename", async () => {
+  const [source, decision] = await Promise.all([contract.text(), adr.text()]);
+  const refusalType = /type SandboxRefusal =\n([^;]+);/.exec(source)?.[1] ?? "";
+  const refusalNames = Array.from(refusalType.matchAll(/\| "([A-Za-z]+)"/g), ([, name]) => name);
+  expect(refusalNames).toContain("PoolMemoryExhausted");
+  const reasons = new Set([
+    ...refusalNames,
+    "transport",
+    "preempted",
+    "client_error",
+    "ssh",
+    "disabled",
+  ]);
+  const exceptions: { id: string; reason: string }[] = [];
+  // The frozen legacy testhost markers are not sandbox-v1 DEFER lines.
+  const marker = /^llamactl sandbox: DEFER (.*)$/gm;
+  for (const row of EXIT_TABLE.filter(({ rc }) => rc === 75)) {
+    const lineReasons = Array.from(
+      (row.stdout_or_stderr_line ?? "").matchAll(marker),
+      ([, reason = ""]) => reason,
+    );
+    const textReasons = Array.from(row.text.matchAll(marker), ([, reason = ""]) => reason);
+    expect({ id: row.id, reasons: textReasons }).toEqual({ id: row.id, reasons: lineReasons });
+    for (const reason of lineReasons) {
+      expect(row.penumbra_verdict.reason).toBe(`defer:${reason}`);
+      if (!reasons.has(reason)) {
+        exceptions.push({ id: row.id, reason });
+      }
+    }
+  }
+  expect(exceptions).toEqual([{ id: "v1-defer-pool", reason: "PoolExhausted" }]);
+  const followUp = decision.split("### Fixture follow-up")[1]?.split("\n### ")[0];
+  expect(followUp).toContain("`v1-defer-pool`");
+  expect(followUp).toContain("`PoolExhausted` to `PoolMemoryExhausted`");
+});
+
 // Kills: treating SSE metadata as lease events, wrapping the tracked JSON body twice, or classifying the wrong error field.
 test("tracked SSE distinguishes its wire framing from the library envelope", async () => {
   const source = await contract.text();
@@ -91,6 +189,11 @@ test("tracked SSE distinguishes its wire framing from the library envelope", asy
   expect(source).toContain("`{ id, data: SandboxEvent }`");
   expect(source).toContain("`restore-id` is not a wire event");
   expect(source).toContain("classify `data.code` in the decoded error shape");
+  expect(source).toContain("the string member, not the top-level numeric `code`");
+  expect(source).toContain(
+    "The handler must end the subscription with `return` no later than credential expiry",
+  );
+  expect(source).toContain("reconnect with a fresh credential and its `lastEventId`");
 });
 
 // Kills: permitting SSH option-shaped fields or accepting protocol-looking refusal text as display output.
@@ -103,8 +206,22 @@ test("SSH targets and refusal display text have explicit safe grammars", async (
   expect(source).toContain("a bracketed IPv6 literal");
   expect(source).toContain("`[A-Za-z0-9_][A-Za-z0-9_-]{0,127}`");
   expect(source).toContain("construct the SSH argument vector");
+  expect(source).toContain("strip the brackets for the SSH destination argument");
+  expect(source).toContain("same host and port for host-key pinning");
   expect(controlPlane).toContain(
     "Neither refusal `detail` nor data-plane ERR `message` may start with `llamactl sandbox: `, `sandbox-exec: `, `testhost-run: ` or `testhost-exec: `.",
+  );
+});
+
+// Kills: trusting a caller-provided SSH identity or interpolating raw identifiers into node-local paths or commands.
+test("the node trusts forced-command identity and encodes request identifiers before reuse", async () => {
+  const source = await contract.text();
+  expect(source).toContain("runs as the dedicated data-plane account");
+  expect(source).toContain("a local channel restricted to that account");
+  expect(source).toContain("The node service takes the client ID from that trusted configuration");
+  expect(source).toContain("must not use client-supplied identifiers");
+  expect(source).toContain(
+    "as filesystem path components, shell text or option strings unless encoded or hashed first",
   );
 });
 
@@ -121,6 +238,16 @@ test("checkout, file access, and source enumeration enforce their own boundary",
     "An explicit untracked allowlist path at or below a protected path is `client_error`",
   );
   expect(source).toContain("`*.ppk`");
+  for (const pattern of [
+    ".git-credentials",
+    ".pgpass",
+    ".pypirc",
+    ".dockercfg",
+    "*.p12",
+    "*.pfx",
+  ]) {
+    expect(source).toContain(`\`${pattern}\``);
+  }
   expect(source).toContain("(?:AKIA|ASIA)");
   expect(source).toContain("-----BEGIN PGP PRIVATE KEY BLOCK-----");
   expect(source).toContain("AGE-SECRET-KEY-");

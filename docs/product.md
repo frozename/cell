@@ -11,14 +11,14 @@ It ships as:
 3. a **node executor** that owns the local lifecycle of lease resources, processes, workspaces, caches and garbage collection;
 4. **isolation backends**, one per host flavour.
 
-Planned layers are a **node service** (`@cell/node`) with transport-agnostic sandbox contract handlers, and a **standalone mode** (`@cell/standalone`) that embeds it on one host with static configuration and simple local host gates.
+Planned layers are a **node service** (`@cell/node`) with transport-agnostic sandbox contract handlers, and a **standalone mode** (`@cell/standalone`) that embeds it on one host with static configuration and local host measurements.
 
 ## Users
 
 cell has two kinds of user, with different dependency rules.
 
 - **Clients** ask a node for sandboxes over the contract. A client depends only on `@cell/contract` and `@cell/sdk`, plus `@cell/conformance` as a test dependency to run the conformance fixtures. **penumbra** is a client: it decides what runs remotely, owns the worktree of record, Git, push and land, and applies write-back itself.
-- **Embedders** run a node. **llamactl** is the fleet embedder. It composes `@cell/node` once available and owns the tRPC and SSH forced-command transports, control credential issuance and key custody, fleet inventory and placement, and inference-aware host gates. `@cell/node` owns the contract's credential verification, pure admission decision, replay protection, workspace and filesystem policy, and lease state machine. It mints exec tokens using its provisioned per-node key and drives the executor and isolation backends through their public APIs.
+- **Embedders** run a node. **llamactl** is the fleet embedder. It composes `@cell/node` once available and owns the tRPC and SSH forced-command transports, fleet inventory and placement, and the gate-input provider. The fleet's control-credential issuing authority holds the signing keys separately from the node-local embedder role. `@cell/node` owns the contract's credential verification, pure admission decision, replay protection, workspace and filesystem policy, and lease state machine. It mints exec tokens using its provisioned per-node key and drives the executor and isolation backends through their public APIs.
 - Anyone else can run cell standalone on a single host.
 
 ## Product rules
@@ -34,7 +34,7 @@ cell has two kinds of user, with different dependency rules.
 
 ## Non-goals
 
-- **Fleet admission or placement.** Choosing a node, evaluating host gates around model inference, and node inventory belong to llamactl. Standalone supplies simple local host gates on one host. The node service applies the contract's admission order in either deployment.
+- **Fleet admission or placement.** Choosing a node, maintaining fleet inventory and supplying inference-aware measurements belong to llamactl. Standalone supplies local measurements on one host. In either deployment, the node queries the embedder's gate-input provider on every admission evaluation for measurements (load1, host memory available, swap percentage and guard band). The node owns the acquire queue, priority-pending state and re-evaluation loop through the `waitMs` deadline, and applies its own thresholds, including the configured host memory reserve, in contract order.
 - **Model inference.** cell runs no models and makes no inference calls of its own.
 - **Credential brokerage beyond the contract.** cell does not issue control credentials or mint, store or forward user credentials. The node mints only its own lease-bound exec tokens under the contract. Brokered access (for example a model or tool socket for an agent kind) exists only as the contract defines it, scoped to one lease.
 - **Source control.** No worktree of record, no Git push, no pull requests, no land. Write-back is returned to the client, which applies it.
