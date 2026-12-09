@@ -135,7 +135,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
     expect(argv).toContain("tool");
     expect(argv).toContain(shellPayload);
     expect(argv).toContain(";");
-    expect(argv).toContain(["CELL", "INVOCATION"].join("_"));
+    expect(argv).toContain("SANDBOX_INVOCATION");
     expect(environment.sort()).toEqual(
       [
         `CI=approved-value`,
@@ -143,7 +143,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/2000/bus",
-        `${["CELL", "INVOCATION"].join("_")}=cell-exec-fake-probe`,
+        "SANDBOX_INVOCATION=cell-exec-fake-probe",
         "PATH=/usr/bin:/bin",
         "XDG_RUNTIME_DIR=/run/user/2000",
       ].sort(),
@@ -415,7 +415,7 @@ test("rejects host-affecting client environment keys despite configured allowlis
     "ENV",
     "SHELL",
     "IFS",
-    "CELL_INVOCATION",
+    "SANDBOX_INVOCATION",
   ];
   const state = await harness({ envAllowlist: keys });
   try {

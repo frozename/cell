@@ -1,6 +1,6 @@
 export function invocationCleanupScript(): string {
   return [
-    'marker=$1; proc_root=${2:-/proc}; invocation_environment_name="CELL""_INVOCATION"; [ -n "$marker" ] || { printf "%s\\n" "cleanup marker is required" >&2; exit 64; };',
+    'marker=$1; proc_root=${2:-/proc}; invocation_environment_name="SANDBOX_INVOCATION"; [ -n "$marker" ] || { printf "%s\\n" "cleanup marker is required" >&2; exit 64; };',
     'IFS= read -r self < "$proc_root/self/stat" || { printf "%s\\n" "cannot read management process state" >&2; exit 64; };',
     "fields=${self##*) }; set -- $fields; management_group=$3;",
     'case "$management_group" in ""|*[!0-9]*) printf "%s\\n" "invalid management process group" >&2; exit 64 ;; esac; members=""; groups=""; found=0;',
