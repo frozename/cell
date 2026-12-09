@@ -1,9 +1,8 @@
 import { SyncReject, TarArchiveReader, WorkspaceSync } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+
+const goldenPath = `dir/entry-${"0".repeat(100)}`;
 
 async function* chunks(bytes: Uint8Array, size = 77): AsyncGenerator<Uint8Array> {
   for (let index = 0; index < bytes.length; index += size)
@@ -11,21 +10,9 @@ async function* chunks(bytes: Uint8Array, size = 77): AsyncGenerator<Uint8Array>
 }
 
 async function golden(): Promise<Uint8Array> {
-  const dir = await mkdtemp(join(tmpdir(), "cell-tar-"));
-  try {
-    await writeFile(join(dir, "file"), "content");
-    await symlink("file", join(dir, "link"));
-    const child = Bun.spawn(["tar", "--format=pax", "-cf", "-", "file", "link"], {
-      cwd: dir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const bytes = new Uint8Array(await new Response(child.stdout).arrayBuffer());
-    if ((await child.exited) !== 0) throw new Error("tar failed");
-    return bytes;
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+  // Checked in from tar --format=pax so writer metadata is the same on every runner.
+  const file = Bun.file(new URL("./fixtures/workspace-pax.tar", import.meta.url));
+  return new Uint8Array(await file.arrayBuffer());
 }
 
 // Kills: skipping PAX overrides, corrupting streamed file bytes, or resolving symlink targets.
@@ -34,11 +21,12 @@ test("reads a PAX archive across chunk boundaries", async () => {
   const archive = await new TarArchiveReader(chunks(bytes)).read();
   expect(archive.bytes).toBe(bytes.length);
   expect(archive.entries.map(({ path, type }) => [path, type])).toEqual([
-    ["file", "file"],
+    ["dir", "directory"],
+    [goldenPath, "file"],
     ["link", "symlink"],
   ]);
-  expect(new TextDecoder().decode(archive.entries[0]?.data)).toBe("content");
-  expect(archive.entries[1]?.link).toBe("file");
+  expect(new TextDecoder().decode(archive.entries[1]?.data)).toBe("content");
+  expect(archive.entries[2]?.link).toBe(goldenPath);
 });
 
 // Kills: accepting a corrupted checksum or a truncated archive.
@@ -64,31 +52,50 @@ test("aborts a stalled stream", async () => {
   };
   const result = new TarArchiveReader(source).read(controller.signal);
   controller.abort();
-  expect(await result.catch((error: unknown) => error)).toBeInstanceOf(SyncReject);
+  const outcome = await Promise.race([
+    result.catch((error: unknown) => error),
+    Bun.sleep(100).then(() => "still waiting"),
+  ]);
+  expect(outcome).toBeInstanceOf(SyncReject);
 });
 
-// Kills: failing to reject mutated headers without crashing the parser.
-test("handles ten thousand deterministic header mutations", async () => {
-  const bytes = await golden();
+// Kills: leaking unexpected errors or hanging while parsing mutated header, PAX, body or trailer bytes.
+test("handles ten thousand deterministic archive mutations", async () => {
+  const bytes = paxArchive(
+    [paxRecord("mtime", "1.2345")],
+    tarHeader("file", "0", 1),
+    padded(Uint8Array.of(97)),
+  );
   let seed = 0x12345678;
+  let accepted = 0;
+  let rejected = 0;
   for (let index = 0; index < 10000; index += 1) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     const mutated = bytes.slice();
     const position = seed % mutated.length;
-    mutated[position] = (mutated[position] ?? 0) ^ 1;
-    if (index % 2 === 0 && position < 512) {
-      mutated.fill(32, 148, 156);
-      const sum = mutated.subarray(0, 512).reduce((total, byte) => total + byte, 0);
-      mutated.set(new TextEncoder().encode(sum.toString(8).padStart(7, "0") + "\0"), 148);
+    const block = position - (position % 512);
+    mutated[position] = (mutated[position] ?? 0) ^ (1 << (seed >>> 29));
+    if (index % 2 === 0 && (block === 0 || block === 1024)) {
+      checksum(mutated.subarray(block, block + 512));
     }
     try {
       await new TarArchiveReader(chunks(mutated, mutated.length)).read();
+      accepted += 1;
     } catch (error) {
       expect(error).toBeInstanceOf(SyncReject);
+      rejected += 1;
     }
   }
-  expect(seed).toBeGreaterThan(0);
-});
+  expect(accepted + rejected).toBe(10000);
+  expect(accepted).toBeGreaterThan(0);
+  expect(rejected).toBeGreaterThan(0);
+}, 10000);
+
+function checksum(block: Uint8Array): void {
+  block.fill(32, 148, 156);
+  const sum = block.reduce((total, byte) => total + byte, 0);
+  block.set(new TextEncoder().encode(sum.toString(8).padStart(7, "0") + "\0"), 148);
+}
 
 function tarHeader(name: string, type = "0", size = 0, mode = 0o644): Uint8Array {
   const block = new Uint8Array(512);
@@ -105,15 +112,10 @@ function tarHeader(name: string, type = "0", size = 0, mode = 0o644): Uint8Array
   number(116, 8, 0);
   number(124, 12, size);
   number(136, 12, 0);
-  block.fill(32, 148, 156);
   put(156, type);
   put(257, "ustar\0");
   put(263, "00");
-  number(
-    148,
-    8,
-    block.reduce((sum, byte) => sum + byte, 0),
-  );
+  checksum(block);
   return block;
 }
 
@@ -129,9 +131,14 @@ function archive(...blocks: Uint8Array[]): Uint8Array {
 }
 
 async function rejection(bytes: Uint8Array): Promise<unknown> {
-  return await new TarArchiveReader(chunks(bytes, bytes.length))
-    .read()
-    .catch((error: unknown) => error);
+  return await readOutcome(chunks(bytes, bytes.length));
+}
+
+async function readOutcome(
+  source: AsyncIterable<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return await new TarArchiveReader(source).read(signal).catch((error: unknown) => error);
 }
 
 // Kills: accepting unsafe paths, special types, duplicate names, or privilege bits with valid checksums.
@@ -176,19 +183,17 @@ test("applies global PAX records", async () => {
   expect(result.entries[0]?.mtime).toBe("1.5");
 });
 
-// Kills: producing archive entries that cannot cross the WorkspaceSync plain-data boundary.
+// Kills: producing non-plain data or changing the file bytes, link target, or fractional mtime.
 test("applies a real tar through WorkspaceSync", async () => {
-  const payload = new Uint8Array(512);
-  payload[0] = 97;
-  const bytes = archive(tarHeader("file", "0", 1), payload);
-  const installed: string[] = [];
+  const bytes = await golden();
+  const installed: { path: string; link: string | undefined }[] = [];
   const sync = new WorkspaceSync(
     () => 0,
     () => "plan",
     {
       removeEntries: (): Promise<void> => Promise.resolve(),
       installEntries: (entries): Promise<void> => {
-        installed.push(...entries.map((item) => item.path));
+        installed.push(...entries.map(({ path, link }) => ({ path, link })));
         return Promise.resolve();
       },
     },
@@ -199,14 +204,16 @@ test("applies a real tar through WorkspaceSync", async () => {
     expiresAt: 100,
   });
   const plan = sync.plan("lease", lease, [
+    { path: "dir", type: "directory", size: 0, mtime: 946684800000, mode: 0o755 },
     {
-      path: "file",
+      path: goldenPath,
       type: "file",
-      size: 1,
-      mtime: 0,
+      size: 7,
+      mtime: 946684800123,
       mode: 0o644,
-      sha256: createHash("sha256").update("a").digest("hex"),
+      sha256: createHash("sha256").update("content").digest("hex"),
     },
+    { path: "link", type: "symlink", size: 0, mtime: 946684800000, mode: 0o700, link: goldenPath },
   ]);
   const result = await sync.apply(
     "lease",
@@ -216,8 +223,12 @@ test("applies a real tar through WorkspaceSync", async () => {
     bytes.length,
     new TarArchiveReader(chunks(bytes)),
   );
-  expect(result).toEqual({ applied: 1, bytes: bytes.length });
-  expect(installed).toEqual(["file"]);
+  expect(result).toEqual({ applied: 3, bytes: bytes.length });
+  expect(installed).toEqual([
+    { path: "dir", link: undefined },
+    { path: goldenPath, link: undefined },
+    { path: "link", link: goldenPath },
+  ]);
   expect(sync.isReady()).toBe(true);
 });
 
@@ -228,7 +239,17 @@ function paxRecord(key: string, value: string): Uint8Array {
   return new TextEncoder().encode(`${String(length)}${body}`);
 }
 
-function paxArchive(records: Uint8Array[], header = tarHeader("entry")): Uint8Array {
+function padded(bytes: Uint8Array): Uint8Array {
+  const data = new Uint8Array(Math.ceil(bytes.length / 512) * 512);
+  data.set(bytes);
+  return data;
+}
+
+function paxArchive(
+  records: Uint8Array[],
+  header = tarHeader("entry"),
+  body: Uint8Array = new Uint8Array(),
+): Uint8Array {
   const size = records.reduce((total, record) => total + record.length, 0);
   const data = new Uint8Array(Math.ceil(size / 512) * 512);
   let offset = 0;
@@ -236,7 +257,7 @@ function paxArchive(records: Uint8Array[], header = tarHeader("entry")): Uint8Ar
     data.set(record, offset);
     offset += record.length;
   }
-  return archive(tarHeader("pax", "x", size), data, header);
+  return archive(tarHeader("pax", "x", size), data, header, body);
 }
 
 // Kills: bypassing PAX numeric validation or accepting duplicate and invalid metadata keys.
@@ -261,10 +282,8 @@ test("validates PAX numeric and key fields", async () => {
 test("validates header encoding and archive termination", async () => {
   const header = tarHeader("entry");
   header[0] = 255;
-  header.fill(32, 148, 156);
-  const sum = header.reduce((total, byte) => total + byte, 0);
-  header.set(new TextEncoder().encode(sum.toString(8).padStart(7, "0") + "\0"), 148);
-  const trailing = archive(tarHeader("entry"));
+  checksum(header);
+  const trailing = new Uint8Array(1536);
   trailing[trailing.length - 1] = 1;
   for (const value of [archive(header), trailing, new Uint8Array(512), new Uint8Array(0)]) {
     expect(await rejection(value)).toBeInstanceOf(SyncReject);
@@ -292,19 +311,14 @@ test("reads directory entries", async () => {
 test("clears global PAX attributes with empty values", async () => {
   const globalRecord = paxRecord("path", "renamed");
   const localRecord = paxRecord("path", "");
-  const pad = (record: Uint8Array): Uint8Array => {
-    const result = new Uint8Array(512);
-    result.set(record);
-    return result;
-  };
   const bytes = archive(
     tarHeader("global", "g", globalRecord.length),
-    pad(globalRecord),
+    padded(globalRecord),
     tarHeader("local", "x", localRecord.length),
-    pad(localRecord),
+    padded(localRecord),
     tarHeader("first"),
     tarHeader("global", "g", localRecord.length),
-    pad(localRecord),
+    padded(localRecord),
     tarHeader("second"),
   );
   const result = await new TarArchiveReader(chunks(bytes)).read();
@@ -317,7 +331,7 @@ test("rejects consecutive local PAX extensions", async () => {
   expect(await rejection(bytes)).toBeInstanceOf(SyncReject);
 });
 
-// Kills: allowing an invalid stream chunk or a source failure to escape as an unrelated error.
+// Kills: allowing a source failure to escape as an unrelated error.
 test("maps invalid input stream failures to SyncReject", async () => {
   const bad: AsyncIterable<Uint8Array> = {
     [Symbol.asyncIterator]() {
@@ -327,4 +341,160 @@ test("maps invalid input stream failures to SyncReject", async () => {
   expect(await new TarArchiveReader(bad).read().catch((error: unknown) => error)).toBeInstanceOf(
     SyncReject,
   );
+});
+
+const headerCases: [string, number, number][] = [
+  ["nonzero text after NUL", 5, 65],
+  ["non-octal mode", 100, 56],
+  ["invalid ustar magic", 257, 88],
+  ["invalid ustar version", 263, 88],
+];
+
+// Kills: dropping field padding, octal, magic, or version validation independently.
+test.each(headerCases)(
+  "rejects a header with %s and a valid checksum",
+  async (_label, offset, byte) => {
+    const block = tarHeader("file");
+    block[offset] = byte;
+    checksum(block);
+    expect(await rejection(archive(block))).toBeInstanceOf(SyncReject);
+  },
+);
+
+const paxCases: [string, Uint8Array][] = [
+  ["no record separator", new TextEncoder().encode("88")],
+  ["unrepresentable length", new TextEncoder().encode("9007199254740993 path=x\n")],
+  ["length before record value", new TextEncoder().encode("3 \n")],
+  ["missing newline", new TextEncoder().encode("8 uid=1x")],
+  ["no key", new TextEncoder().encode("7 =abc\n")],
+  ["overlong seconds", paxRecord("mtime", "0".repeat(33))],
+  ["unsafe path override", paxRecord("path", "dir/../outside")],
+];
+
+// Kills: omitting PAX framing, timestamp bounds, or path checks on overrides.
+test.each(paxCases)("rejects PAX metadata with %s", async (_label, record) => {
+  expect(await rejection(paxArchive([record]))).toBeInstanceOf(SyncReject);
+});
+
+// Kills: stripping a UTF-8 BOM from a filename and aliasing distinct workspace paths.
+test("preserves a leading BOM as literal filename data", async () => {
+  const raw = tarHeader("\uFEFFfile");
+  const result = new TarArchiveReader(chunks(archive(raw, tarHeader("file")))).read();
+  const paths = await result.then(
+    ({ entries }) => entries.map(({ path }) => path),
+    (error: unknown) => error,
+  );
+  expect(paths).toEqual(["\uFEFFfile", "file"]);
+});
+
+// Kills: ignoring ustar prefixes, the NUL file type, or nonempty PAX overrides.
+test("decodes ustar prefixes and PAX path, size, and link overrides", async () => {
+  const name = "n".repeat(100);
+  const ustar = tarHeader(name, "\0");
+  ustar.set(new TextEncoder().encode("dir"), 345);
+  checksum(ustar);
+  const records = [paxRecord("path", "renamed"), paxRecord("size", "2")];
+  const file = paxArchive(records, tarHeader("original"), padded(Uint8Array.of(10, 20)));
+  const target = "dir/" + name;
+  const link = paxArchive([paxRecord("linkpath", target)], tarHeader("link", "2"));
+  const rawLink = tarHeader("raw-link", "2");
+  const rawTarget = "./dir/item";
+  rawLink.set(new TextEncoder().encode(rawTarget), 157);
+  checksum(rawLink);
+  const bytes = archive(ustar, file.subarray(0, -1024), link.subarray(0, -1024), rawLink);
+  const { entries } = await new TarArchiveReader(chunks(bytes)).read();
+  expect(entries.map(({ path, type }) => [path, type])).toEqual([
+    [target, "file"],
+    ["renamed", "file"],
+    ["link", "symlink"],
+    ["raw-link", "symlink"],
+  ]);
+  expect(entries[1]?.data).toStrictEqual(Uint8Array.of(10, 20));
+  expect(entries[1]?.data.buffer.byteLength).toBe(2);
+  expect(entries[2]?.link).toBe(target);
+  expect(entries[3]?.link).toBe(rawTarget);
+});
+
+// Kills: accepting a nonzero second terminator or a partial trailing padding block.
+test("requires two complete zero blocks and block-aligned padding", async () => {
+  const badSecond = archive(tarHeader("file"));
+  badSecond[1024] = 1;
+  expect(await rejection(badSecond)).toBeInstanceOf(SyncReject);
+  expect(await rejection(new Uint8Array(1025))).toBeInstanceOf(SyncReject);
+});
+
+// Kills: treating permitted zero padding after both end blocks as an extra entry.
+test("accepts an empty tar with zero padding", async () => {
+  const bytes = new Uint8Array(1536);
+  expect(await new TarArchiveReader(chunks(bytes)).read()).toEqual({
+    bytes: bytes.length,
+    entries: [],
+  });
+});
+
+function sourceFrom(
+  values: readonly Uint8Array[],
+  onPull = (): void => undefined,
+): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      let index = 0;
+      return {
+        next(): Promise<IteratorResult<Uint8Array, undefined>> {
+          onPull();
+          const value = values[index];
+          index += 1;
+          return Promise.resolve(
+            value === undefined ? { done: true, value } : { done: false, value },
+          );
+        },
+      };
+    },
+  };
+}
+
+// Kills: accepting non-byte input chunks even when their stream would otherwise be a valid empty tar.
+test("rejects a non-byte stream chunk", async () => {
+  const source = sourceFrom(["" as unknown as Uint8Array, new Uint8Array(1024)]);
+  expect(await readOutcome(source)).toBeInstanceOf(SyncReject);
+});
+
+// Kills: starting to read from a source whose signal is already aborted.
+test("rejects a pre-aborted archive without pulling a chunk", async () => {
+  let pulls = 0;
+  const source = sourceFrom([new Uint8Array(1024)], () => {
+    pulls += 1;
+  });
+  expect(await readOutcome(source, AbortSignal.abort())).toBeInstanceOf(SyncReject);
+  expect(pulls).toBe(0);
+});
+
+const oversized: [string, Uint8Array][] = [
+  ["PAX metadata", tarHeader("pax", "x", 1048577)],
+  ["one expanded file", tarHeader("first", "0", 536870913)],
+  [
+    "cumulative expanded files",
+    archive(
+      tarHeader("first", "0", 1),
+      padded(Uint8Array.of(97)),
+      tarHeader("next", "0", 536870912),
+    ).subarray(0, -1024),
+  ],
+];
+
+// Kills: omitting a declared-size bound and relying on the body reader to reject truncation.
+test.each(oversized)("rejects oversized %s before pulling the body", async (_label, first) => {
+  let pulls = 0;
+  const source = sourceFrom([first], () => {
+    pulls += 1;
+  });
+  expect(await readOutcome(source)).toBeInstanceOf(SyncReject);
+  expect(pulls).toBe(1);
+});
+
+// Kills: accepting a padded empty archive whose raw wire length exceeds 512 MiB.
+test("caps raw wire bytes before consuming an oversized chunk", async () => {
+  // A zeroed backing buffer keeps this fixture independent of file bodies and parser expansion.
+  const bytes = new Uint8Array(536870912 + 512);
+  expect(await readOutcome(sourceFrom([bytes]))).toBeInstanceOf(SyncReject);
 });

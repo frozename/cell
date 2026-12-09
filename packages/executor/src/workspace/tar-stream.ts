@@ -16,7 +16,6 @@ export class TarStream {
   }
 
   private async next(): Promise<void> {
-    if (this.signal?.aborted === true) invalid();
     let abort = (): void => undefined;
     const stopped = new Promise<never>((_resolve, reject) => {
       abort = (): void => {
@@ -42,6 +41,8 @@ export class TarStream {
     }
   }
 
+  async take(length: number): Promise<Uint8Array>;
+  async take(length: number, allowEnd: true): Promise<Uint8Array | undefined>;
   async take(length: number, allowEnd = false): Promise<Uint8Array | undefined> {
     const result = new Uint8Array(length);
     let filled = 0;

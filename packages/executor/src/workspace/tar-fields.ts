@@ -1,7 +1,7 @@
 import { paxMilliseconds } from "./mtime.js";
 import { SyncReject } from "./sync.js";
 
-const decoder = new TextDecoder("utf-8", { fatal: true });
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function invalid(): never {
   throw new SyncReject();
@@ -22,39 +22,32 @@ export function field(block: Uint8Array, start: number, length: number): string 
   return text(end < 0 ? bytes : bytes.subarray(0, end));
 }
 
-export function octal(block: Uint8Array, start: number, length: number): number {
+export function octal(block: Uint8Array, start: number, length: 8 | 12): number {
   const value = text(block.subarray(start, start + length))
     .replaceAll("\0", " ")
     .trim();
   if (!/^[0-7]+$/u.test(value)) invalid();
-  const number = Number.parseInt(value, 8);
-  if (!Number.isSafeInteger(number)) invalid();
-  return number;
+  return Number.parseInt(value, 8);
 }
 
 export function header(block: Uint8Array): void {
   const stored = octal(block, 148, 8);
   let sum = 0;
-  for (let i = 0; i < 512; i += 1) sum += i >= 148 && i < 156 ? 32 : (block[i] ?? 0);
+  for (const [offset, byte] of block.entries()) sum += offset >= 148 && offset < 156 ? 32 : byte;
   if (sum !== stored || field(block, 257, 6) !== "ustar" || field(block, 263, 2) !== "00")
     invalid();
 }
 
 export function pathName(value: string, directory: boolean): string {
   const path = directory && value.endsWith("/") ? value.slice(0, -1) : value;
-  if (
-    path.includes("\\") ||
-    path.includes("\0") ||
-    path.split("/").some((p) => !p || p === "." || p === "..")
-  )
-    invalid();
+  if (path.includes("\\") || path.split("/").some((p) => !p || p === "." || p === "..")) invalid();
   return path;
 }
 
 export function timestamp(value: string): string {
   try {
-    const seconds = value.split(".", 1)[0] ?? "";
-    if (seconds.length > 32) invalid();
+    const point = value.indexOf(".");
+    if ((point < 0 ? value.length : point) > 32) invalid();
     const milliseconds = paxMilliseconds(value);
     if (milliseconds < 0n || milliseconds > BigInt(Number.MAX_SAFE_INTEGER)) invalid();
     return value;

@@ -11,7 +11,6 @@ async function body(stream: TarStream, size: number): Promise<Uint8Array> {
   let remaining = size;
   while (remaining > 0) {
     const chunk = await stream.take(Math.min(remaining, 65536));
-    if (chunk === undefined) invalid();
     chunks.push(chunk);
     remaining -= chunk.length;
   }
@@ -53,7 +52,7 @@ function entry(block: Uint8Array, attributes: Map<string, string>, data: Uint8Ar
 async function finish(stream: TarStream, pending: boolean): Promise<void> {
   if (pending) invalid();
   const second = await stream.take(512);
-  if (second === undefined || second.some((byte) => byte !== 0)) invalid();
+  if (second.some((byte) => byte !== 0)) invalid();
   await stream.finish();
 }
 
@@ -74,7 +73,6 @@ class Parser {
   async read(): Promise<void> {
     for (;;) {
       const block = await this.stream.take(512);
-      if (block === undefined) invalid();
       if (block.every((byte) => byte === 0)) {
         await finish(this.stream, this.pending);
         return;
@@ -110,9 +108,10 @@ class Parser {
       if (value === "") effective.delete(key);
       else effective.set(key, value);
     }
-    const size = effective.has("size") ? decimal(effective.get("size") ?? "") : rawSize;
+    const sizeOverride = effective.get("size");
+    const size = sizeOverride === undefined ? rawSize : decimal(sizeOverride);
     this.expanded += size;
-    if (size > limit || this.expanded > limit) invalid();
+    if (this.expanded > limit) invalid();
     const parsed = entry(block, effective, await body(this.stream, size));
     if (this.seen.has(parsed.path)) invalid();
     this.seen.add(parsed.path);
