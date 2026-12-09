@@ -211,3 +211,16 @@ export class LeaseStore {
     this.db.close();
   }
 }
+
+export { AdmissionQueue, eligibility, evaluate } from "./admission.js";
+export type {
+  AdmissionCatalogue,
+  AdmissionOptions,
+  AdmissionResult,
+  AdmissionScheduler,
+  AdmissionSnapshot,
+  AdmissionThresholds,
+  Eligibility,
+  Evaluation,
+  HostFacts,
+} from "./admission.js";
