@@ -41,9 +41,16 @@ export async function makeWorkspaceDirectory(path: string): Promise<void> {
   if (created !== 0) throw new Error("workspace directory could not be created");
 }
 
+// Lease and invocation ids share one rule: printable ASCII, safe for argv and /proc matching.
+const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+
 export function safeLeaseName(leaseId: string): string {
-  if (!/^[A-Za-z0-9_-]+$/.test(leaseId)) throw new Error("invalid lease id");
+  if (!SAFE_ID.test(leaseId)) throw new Error("invalid lease id");
   return `cell-${leaseId}`;
+}
+
+export function safeInvocationId(invocationId: string): void {
+  if (!SAFE_ID.test(invocationId)) throw new Error("invalid invocation id");
 }
 
 export function confinedPath(path: string, root: string): boolean {

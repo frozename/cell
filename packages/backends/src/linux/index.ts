@@ -28,6 +28,7 @@ import {
   probeStaticInspectionReason,
   realPath,
   runtimeUnavailableReason,
+  safeInvocationId,
   safeLeaseName,
   safeToRemove,
   safeVolumeSource,
@@ -62,8 +63,13 @@ export interface CreateUnitArgs {
   readonly runtimeNetwork?: "none" | "brokered" | "lease-private" | "open";
 }
 
+/** Outcome of a public invocation stop. `"unproven"` means the lease's slot must be retired. */
+export type InvocationStop = "proven" | "unproven";
+
 export interface SpawnInArgs {
   readonly leaseId: string;
+  /** Addresses this invocation for `stopInvocation`; validated like a lease id. */
+  readonly invocationId: string;
   readonly argv: readonly [string, ...string[]];
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
@@ -75,6 +81,10 @@ export interface SpawnInArgs {
 interface RemovalResult {
   readonly removed: boolean;
   readonly error?: Error;
+}
+
+function invocationMarker(invocationId: string): string {
+  return `cell-exec-${invocationId}`;
 }
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
@@ -404,10 +414,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     const container = safeLeaseName(args.leaseId);
     if (this.retiredLeases.has(args.leaseId))
       throw new Error("slot must be retired: lease cleanup could not be proven");
+    safeInvocationId(args.invocationId);
     const cwd = this.validateSpawnArgs(args);
-    const invocationId = this.idSource();
-    if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
-    const invocationMarker = `cell-exec-${invocationId}`;
+    const marker = invocationMarker(args.invocationId);
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -422,7 +431,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       env[key] = value;
     }
     argv.push("--env", INVOCATION_ENVIRONMENT_NAME);
-    env[INVOCATION_ENVIRONMENT_NAME] = invocationMarker;
+    env[INVOCATION_ENVIRONMENT_NAME] = marker;
     argv.push(
       container,
       "setsid",
@@ -430,7 +439,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       "-c",
       EXEC_WRAPPER,
       "cell-exec",
-      invocationMarker,
+      marker,
       ...args.argv,
     );
     const kind = this.kinds.get(args.leaseId);
@@ -439,20 +448,20 @@ export class LinuxContainerBackend implements IsolationBackend {
       env,
       ...(args.stdin === null ? {} : { stdin: args.stdin }),
       outputMaxBytes: args.limits.outputMaxBytes,
-      streamsClosedMarker: `${invocationMarker}:streams-closed`,
+      streamsClosedMarker: `${marker}:streams-closed`,
       timeoutMs: args.limits.timeoutS * 1000,
       signal: args.signal,
       afterExit: async (): Promise<void> => {
-        await this.cleanupAfterExit(args.leaseId, kind, args.signal, invocationMarker);
+        await this.cleanupAfterExit(args.leaseId, kind, args.signal, args.invocationId);
       },
       onDrainTimeout: async (): Promise<void> => {
-        await this.cleanupAfterDrainTimeout(args.leaseId, kind, invocationMarker);
+        await this.cleanupAfterDrainTimeout(args.leaseId, kind, args.invocationId);
       },
     };
     try {
       return await this.run(request);
     } catch (error) {
-      return await this.handleExecFailure(error, args, kind, invocationMarker);
+      return await this.handleExecFailure(error, args, kind);
     }
   }
 
@@ -460,7 +469,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const cwd = containerCwd(args.cwd);
     // Resolving this path inside the isolation unit keeps symlink targets within the container boundary.
     const checked = ExecArgsSchema.safeParse({
-      execId: "backend",
+      execId: args.invocationId,
       argv: args.argv,
       cwd: args.cwd,
       env: args.env,
@@ -476,7 +485,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     error: unknown,
     args: SpawnInArgs,
     kind: SandboxKind | undefined,
-    marker: string,
   ): Promise<never> {
     if (error instanceof Error && error.message.startsWith("slot must be retired:")) {
       this.retiredLeases.add(args.leaseId);
@@ -486,9 +494,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (kind === "check" || kind === "build") {
       await this.requireReap(args.leaseId);
     } else if (args.signal.aborted) {
-      await this.provenCleanup(args.leaseId, async (): Promise<void> => {
-        await this.stopInvocation(args.leaseId, marker);
-      });
+      await this.stopInvocationProven(args.leaseId, args.invocationId);
     }
     throw error;
   }
@@ -501,32 +507,28 @@ export class LinuxContainerBackend implements IsolationBackend {
     leaseId: string,
     kind: SandboxKind | undefined,
     signal: AbortSignal,
-    marker: string,
+    invocationId: string,
   ): Promise<void> {
     if (kind === "check" || kind === "build") {
       await this.provenCleanup(leaseId, async (): Promise<void> => {
         await this.reap(leaseId);
       });
     } else if (signal.aborted) {
-      await this.provenCleanup(leaseId, async (): Promise<void> => {
-        await this.stopInvocation(leaseId, marker);
-      });
+      await this.stopInvocationProven(leaseId, invocationId);
     }
   }
 
   private async cleanupAfterDrainTimeout(
     leaseId: string,
     kind: SandboxKind | undefined,
-    marker: string,
+    invocationId: string,
   ): Promise<void> {
     if (kind === "check" || kind === "build") {
       await this.provenCleanup(leaseId, async (): Promise<void> => {
         await this.reap(leaseId);
       });
     } else {
-      await this.provenCleanup(leaseId, async (): Promise<void> => {
-        await this.stopInvocation(leaseId, marker);
-      });
+      await this.stopInvocationProven(leaseId, invocationId);
     }
   }
 
@@ -567,27 +569,40 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (restarted.code !== 0) throw podmanFailure("Podman restart for lease reaping", restarted);
   }
 
-  private async stopInvocation(leaseId: string, invocationMarker: string): Promise<void> {
-    const stopped = await this.run(
-      this.base(
-        [
-          "exec",
-          "--user=1000:1000",
-          safeLeaseName(leaseId),
-          "/bin/sh",
-          "-c",
-          invocationCleanupScript(),
-          "cell-reap",
-          invocationMarker,
-        ],
-        { timeoutMs: TIMEOUT_MS.cleanup, outputMaxBytes: 4096 },
-      ),
-    );
-    if (stopped.code === 127)
-      throw new Error("slot must be retired: Podman invocation cleanup tooling is missing");
-    if (stopped.code === 64)
-      throw podmanFailure("Podman invocation cleanup script usage or parse", stopped);
-    if (stopped.code !== 0) throw podmanFailure("Podman invocation cleanup", stopped);
+  /** Stops one invocation's process tree inside its lease. An unproven stop requires retiring the slot. */
+  async stopInvocation(leaseId: string, invocationId: string): Promise<InvocationStop> {
+    const container = safeLeaseName(leaseId);
+    safeInvocationId(invocationId);
+    if (this.retiredLeases.has(leaseId))
+      throw new Error("slot must be retired: lease cleanup could not be proven");
+    let stopped: CommandResult;
+    try {
+      stopped = await this.run(
+        this.base(
+          [
+            "exec",
+            "--user=1000:1000",
+            container,
+            "/bin/sh",
+            "-c",
+            invocationCleanupScript(),
+            "cell-reap",
+            invocationMarker(invocationId),
+          ],
+          { timeoutMs: TIMEOUT_MS.cleanup, outputMaxBytes: 4096 },
+        ),
+      );
+    } catch {
+      return "unproven";
+    }
+    return stopped.code === 0 ? "proven" : "unproven";
+  }
+
+  private async stopInvocationProven(leaseId: string, invocationId: string): Promise<void> {
+    await this.provenCleanup(leaseId, async (): Promise<void> => {
+      const stopped = await this.stopInvocation(leaseId, invocationId);
+      if (stopped !== "proven") throw new Error("invocation stop could not be proven");
+    });
   }
 
   async removeWorkspaceTree(leaseId: string): Promise<void> {

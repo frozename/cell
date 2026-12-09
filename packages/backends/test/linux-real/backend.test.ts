@@ -87,9 +87,14 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
   return { uid, gid };
 }
 
-function request(leaseId: string, signal: AbortSignal = new AbortController().signal): SpawnInArgs {
+function request(
+  leaseId: string,
+  invocationId: string,
+  signal: AbortSignal = new AbortController().signal,
+): SpawnInArgs {
   return {
     leaseId,
+    invocationId,
     argv: ["/bin/sh", "-c", "true"] as [string, ...string[]],
     cwd: ".",
     env: {},
@@ -99,12 +104,16 @@ function request(leaseId: string, signal: AbortSignal = new AbortController().si
   };
 }
 
+let invocationCount = 0;
+
 async function exec(
   leaseId: string,
   argv: [string, ...string[]],
   signal?: AbortSignal,
 ): Promise<CommandResult> {
-  return await backend.execUnit({ ...request(leaseId, signal), argv });
+  invocationCount += 1;
+  const invocationId = `inv-${String(invocationCount)}`;
+  return await backend.execUnit({ ...request(leaseId, invocationId, signal), argv });
 }
 
 async function startLease(
@@ -180,7 +189,7 @@ test("rootless Podman forwards inline stdin through the production wrapper", asy
   await startLease("stdin", "terminal");
   const payload = new TextEncoder().encode("first line\nsecond line\nlast line\n");
   const result = await backend.execUnit({
-    ...request("stdin"),
+    ...request("stdin", "stdin-inv"),
     argv: ["/bin/cat"],
     stdin: payload,
   });
@@ -297,6 +306,33 @@ test("terminal and scratch abort preserve earlier background work", async () => 
         .code,
     ).not.toBe(0);
   }
+}, 60_000);
+
+// Kills: stopping one invocation stops the unit's other concurrent invocation or the unit itself.
+test("stopping one invocation leaves a concurrent invocation and the unit running", async () => {
+  await startLease("concurrent", "terminal");
+  const workspace = join(workspaceRoot, "concurrent");
+  const stopped = backend.execUnit({
+    ...request("concurrent", "concurrent-stopped"),
+    argv: ["/bin/sh", "-c", "sleep 30"],
+    limits: { ...limits, timeoutS: 10 },
+  });
+  const survivor = backend.execUnit({
+    ...request("concurrent", "concurrent-survivor"),
+    argv: ["/bin/sh", "-c", "printf ready > /workspace/survivor.ready; sleep 3"],
+    limits: { ...limits, timeoutS: 10 },
+  });
+  const deadline = Date.now() + 15_000;
+  while (!(await Bun.file(join(workspace, "survivor.ready")).exists())) {
+    if (Date.now() > deadline) throw new Error("survivor invocation never started");
+    await Bun.sleep(50);
+  }
+  expect(await backend.stopInvocation("concurrent", "concurrent-stopped")).toBe("proven");
+  const survivorResult = await survivor;
+  expect(survivorResult.code).toBe(0);
+  expect(survivorResult.timedOut).toBe(false);
+  expect((await stopped).timedOut).toBe(false);
+  expect((await exec("concurrent", ["/bin/sh", "-c", "true"])).code).toBe(0);
 }, 60_000);
 
 // Kills: terminal abort leaves an invocation descendant alive after it escapes its parent's process group.
