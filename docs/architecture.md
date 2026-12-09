@@ -9,7 +9,7 @@ sdk ──────────► contract
 conformance ──► contract, sdk
 executor ─────► contract
 backends ─────► contract, executor
-node ─────────► contract, executor, backends  (planned)
+node ─────────► contract, executor, backends
 ```
 
 Arrows point from a package to what it may import.
@@ -23,7 +23,7 @@ Arrows point from a package to what it may import.
 | `@cell/backends`       | contract, executor              | one implementation of `IsolationBackend` per flavour                                      |
 | `@cell/node` (planned) | contract, executor, backends    | transport-agnostic sandbox contract handlers                                              |
 
-The planned `@cell/node` layer is defined by [ADR 0006](adr/0006-close-node-service-contract.md). It does not yet exist in code or in the lint table. A future `@cell/standalone` will compose `@cell/node` as its single-host embedder using static configuration and local host measurements.
+The `@cell/node` layer is defined by [ADR 0006](adr/0006-close-node-service-contract.md). A future `@cell/standalone` will compose `@cell/node` as its single-host embedder using static configuration and local host measurements.
 
 ## Module boundaries
 
