@@ -114,6 +114,22 @@ export function probeConfigurationReason(values: readonly Inspection[]): string 
   return undefined;
 }
 
+export function probeCgroupParentReason(
+  observed: string,
+  expectedSlice: string,
+): string | undefined {
+  const bounded = observed.trim().slice(0, 160) || "empty output";
+  const cgroupPath = observed
+    .split("\n")
+    .map((line) => line.split("::")[1])
+    .find((path) => path !== undefined);
+  if (cgroupPath === undefined)
+    return `probe cgroup parent: observed ${bounded}, expected a cgroup v2 path under ${expectedSlice}`;
+  if (!cgroupPath.split("/").includes(expectedSlice))
+    return `probe cgroup parent: observed ${bounded}, expected the unit's cgroup under ${expectedSlice}`;
+  return undefined;
+}
+
 export function probeCapEffReason(capEff: string | undefined): string | undefined {
   return capEff === "0000000000000000"
     ? undefined

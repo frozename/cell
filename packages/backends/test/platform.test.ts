@@ -2,7 +2,9 @@ import { backendsForPlatform } from "@cell/backends";
 import { expect, test } from "bun:test";
 
 function flavours(platform: string): readonly string[] {
-  return backendsForPlatform(platform).map((backend) => backend.flavour);
+  return backendsForPlatform(platform, { imageAllowlist: [], envAllowlist: [] }).map(
+    (backend) => backend.flavour,
+  );
 }
 
 // Kills: a Linux host offering a macOS flavour, or losing the container flavour.
@@ -23,9 +25,10 @@ test("an unsupported platform offers nothing", () => {
 // Kills: a backend that is not implemented yet probing available and being selected.
 test("backends that have not landed probe unavailable", async () => {
   const probes = await Promise.all(
-    [...backendsForPlatform("linux"), ...backendsForPlatform("darwin")].map(
-      async (backend) => await backend.probe(),
-    ),
+    [
+      ...backendsForPlatform("linux", { imageAllowlist: [], envAllowlist: [] }),
+      ...backendsForPlatform("darwin", { imageAllowlist: [], envAllowlist: [] }),
+    ].map(async (backend) => await backend.probe()),
   );
   expect(probes.every((probe) => !probe.available)).toBe(true);
 });

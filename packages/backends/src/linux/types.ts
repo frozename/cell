@@ -1,0 +1,44 @@
+import type { Resources, SandboxKind } from "@cell/contract";
+
+export interface LinuxBackendOptions {
+  readonly root?: string;
+  readonly workspaceRoot: string;
+  readonly dependencyRoot: string;
+  readonly imageAllowlist: readonly string[];
+  readonly podmanPath: string;
+  readonly home: string;
+  readonly configHome: string;
+  readonly containersConfig: string;
+  readonly serviceUid: number;
+  readonly serviceGid: number;
+  readonly identityProvider: () => { readonly uid: number; readonly gid: number };
+  readonly idSource?: () => string;
+  readonly envAllowlist: readonly string[];
+  /** Bound on the probe's `podman info`; a cold rootless start can take several seconds. Default 30 s. */
+  readonly probeInfoTimeoutMs?: number;
+  /** systemd slice verified by the probe and passed as the cgroup parent. */
+  readonly cgroupParentSlice?: string;
+}
+
+export interface CreateUnitArgs {
+  readonly leaseId: string;
+  readonly kind: SandboxKind;
+  readonly limits: Resources;
+  readonly image: string;
+  readonly runtimeNetwork?: "none" | "brokered" | "lease-private" | "open";
+}
+
+/** Outcome of a public invocation stop. `"unproven"` means the lease's slot must be retired. */
+export type InvocationStopResult = "proven" | "unproven";
+
+export interface SpawnInArgs {
+  readonly leaseId: string;
+  /** Addresses this invocation for `stopInvocation`; validated like a lease id. */
+  readonly execId: string;
+  readonly argv: readonly [string, ...string[]];
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly stdin: Uint8Array | null;
+  readonly limits: Resources;
+  readonly signal: AbortSignal;
+}

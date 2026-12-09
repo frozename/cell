@@ -11,6 +11,7 @@ test("check:ci replays every blocking CI gate", async () => {
   for (const gate of [
     "bun install --frozen-lockfile",
     "bun run secrets:scan",
+    "bun run private-identifiers:scan",
     "bun run format:check",
     "bun run lint",
     "bun run typecheck",

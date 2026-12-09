@@ -41,9 +41,20 @@ export async function makeWorkspaceDirectory(path: string): Promise<void> {
   if (created !== 0) throw new Error("workspace directory could not be created");
 }
 
+// Lease and invocation ids share one rule: printable ASCII, safe for argv and /proc matching.
+const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+
 export function safeLeaseName(leaseId: string): string {
-  if (!/^[A-Za-z0-9_-]+$/.test(leaseId)) throw new Error("invalid lease id");
+  if (!isSafeId(leaseId)) throw new Error("invalid lease id");
   return `cell-${leaseId}`;
+}
+
+export function isSafeId(id: string): boolean {
+  return SAFE_ID.test(id);
+}
+
+export function assertValidExecId(execId: string): void {
+  if (!isSafeId(execId)) throw new Error("invalid exec id");
 }
 
 export function confinedPath(path: string, root: string): boolean {
@@ -92,6 +103,11 @@ export function runtimeUnavailableReason(
   if (info.store?.graphRoot !== storageRoot || info.store.runRoot !== runRoot)
     return "Podman is using an unexpected storage root";
   return undefined;
+}
+
+/** A systemd slice unit name (for example `cell.slice`), the only cgroup parent shape the backend accepts. */
+export function isSystemdSliceName(value: string): boolean {
+  return /^[A-Za-z0-9_-]+\.slice$/.test(value);
 }
 
 export function isDigestImage(image: string | undefined): image is string {
