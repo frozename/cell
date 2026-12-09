@@ -347,6 +347,25 @@ test("allows an internal parent reference and rejects a link outside the workspa
   }
 });
 
+// Kills: admitting a link target that traverses a protected .git or node_modules component.
+test("rejects a link target through a protected component", async () => {
+  const state = await fixture();
+  try {
+    await mkdir(join(state.workspace, "dir"));
+    const link = { ...file("dir/link", ""), type: "symlink" };
+    for (const target of ["../.git/config", "../.GIT/HEAD", "../node_modules/pkg"]) {
+      expect(
+        await state.applier
+          .installEntries([{ ...link, link: target }])
+          .catch((error: unknown) => error),
+      ).toBeInstanceOf(SyncReject);
+    }
+    expect(await readdir(join(state.workspace, "dir"))).toEqual([]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: admitting nested workspace mounts that would put a staging sibling inside another mount.
 test("workspace mounts must be flat under the configured workspace root", async () => {
   const state = await fixture();
