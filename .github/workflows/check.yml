@@ -35,6 +35,8 @@ jobs:
         run: bun install --frozen-lockfile
       - name: secret scan (working tree)
         run: bun run secrets:scan
+      - name: private identifier scan (working tree)
+        run: bun run private-identifiers:scan
       - name: format
         run: bun run format:check
       - name: lint (zero warnings)
