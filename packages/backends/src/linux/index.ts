@@ -1,4 +1,4 @@
-import type { Resources, SandboxKind } from "@cell/contract";
+import type { SandboxKind } from "@cell/contract";
 import type { BackendProbe, IsolationBackend } from "@cell/executor";
 
 import { ExecArgsSchema } from "@cell/contract";
@@ -18,9 +18,7 @@ import { invocationCleanupScript } from "./cleanup.js";
 import { INVOCATION_ENVIRONMENT_NAME, isAllowedCommandEnvironment } from "./environment.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { containerCwd, podmanCreateArgv } from "./paths.js";
-import { type Inspection, probeCapEffReason, probeIdentityReason } from "./probe-checks.js";
-import { requireProbeCommand } from "./probe-command.js";
-import { parseJson, parseProcMap } from "./probe-data.js";
+import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
   type CommandResult,
@@ -32,13 +30,8 @@ import {
 import {
   assertValidExecId,
   confinedPath,
-  isDigestImage,
-  isSafeId,
+  isSystemdSliceName,
   makeWorkspaceDirectory,
-  type PodmanInfo,
-  probeStaticInspectionReason,
-  realPath,
-  runtimeUnavailableReason,
   safeLeaseName,
   safeToRemove,
   safeVolumeSource,
@@ -53,6 +46,11 @@ export type {
   SpawnInArgs,
 } from "./types.js";
 
+export type LinuxBackendConfiguration = Partial<
+  Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">
+> &
+  Pick<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">;
+
 interface RemovalResult {
   readonly removed: boolean;
   readonly error?: Error;
@@ -66,8 +64,6 @@ interface InvocationState {
   state: "pending" | "launched" | "exited" | "cancelled";
 }
 
-const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
-const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
@@ -82,6 +78,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly serviceGid: number;
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
+  private readonly cgroupParentSlice: string | undefined;
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
@@ -117,6 +114,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     )
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
+    if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
+      throw new Error("cgroup parent must be a systemd slice name");
     const serviceIdentity = options.identityProvider();
     const serviceUid = new Intl.NumberFormat("en-US", {
       useGrouping: false,
@@ -140,6 +139,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.envAllowlist = new Set(options.envAllowlist);
     if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
       throw new Error("invalid command environment allowlist");
+    this.cgroupParentSlice = options.cgroupParentSlice;
     this.idSource = options.idSource ?? randomUUID;
     this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
     this.storageRoot = join(this.root, "podman", "root");
@@ -158,184 +158,23 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async probe(): Promise<BackendProbe> {
-    try {
-      const result = await this.run(
-        this.base(["info", "--format", "json"], {
-          outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-          timeoutMs: this.probeInfoTimeoutMs,
-        }),
-      );
-      if (result.code !== 0)
-        return { available: false, detail: podmanFailure("Podman info", result).message };
-      if (result.outputLimitReached)
-        return { available: false, detail: "Podman info output truncated" };
-      const info = parseJson(result.stdout) as PodmanInfo;
-      const runtimeProblem = runtimeUnavailableReason(info, this.storageRoot, this.runRoot);
-      if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
-      const probeImage = [...this.images][0];
-      if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
-      const probeId = this.idSource();
-      if (!isSafeId(probeId))
-        return { available: false, detail: "Podman probe id source returned an invalid id" };
-      return await this.probeUnit(probeImage, probeId);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : UNAVAILABLE;
-      return { available: false, detail: detail.slice(0, 4096) };
-    }
-  }
-
-  private async probeUnit(image: string, probeId: string): Promise<BackendProbe> {
-    const leaseId = `probe-${probeId}`;
-    const unit = safeLeaseName(leaseId);
-    const workspace = join(this.workspaceRoot, leaseId);
-    const limits: Resources = {
-      memGiB: 1,
-      cpuPct: 100,
-      pids: 32,
-      timeoutS: 5,
-      outputMaxBytes: 4096,
-    };
-    await makeWorkspaceDirectory(workspace);
-    const created = await this.run(
-      this.base(
-        podmanCreateArgv({
-          container: unit,
-          image,
-          workspace,
-          limits,
-          dependencies: this.dependencyRoot,
-        }),
-      ),
-    );
-    if (created.code !== 0) {
-      await this.removeProbeWorkspace(workspace);
-      return {
-        available: false,
-        detail: podmanFailure("Podman create probe unit", created).message,
-      };
-    }
-    let inspectionProblem: string | undefined;
-    let cleanupFailure: Error | undefined;
-    try {
-      inspectionProblem = await this.inspectProbeUnit(unit, workspace, limits);
-    } finally {
-      const removedUnit = await this.remove(unit);
-      const removedWorkspace = await this.removeProbeWorkspace(workspace);
-      cleanupFailure = removedUnit.error ?? removedWorkspace.error;
-      if (!removedUnit.removed || !removedWorkspace.removed)
-        inspectionProblem ??= cleanupFailure?.message ?? "Podman probe cleanup failed";
-    }
-    return inspectionProblem === undefined
-      ? { available: true, detail: "rootless Podman with cgroup v2" }
-      : { available: false, detail: inspectionProblem.slice(0, 4096) };
-  }
-
-  private async inspectProbeUnit(
-    unit: string,
-    workspace: string,
-    limits: Resources,
-  ): Promise<string | undefined> {
-    const started = await this.run(this.base(["start", unit]));
-    requireProbeCommand("Podman start probe unit", started);
-    const inspected = await this.run(
-      this.base(["inspect", unit], { outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES }),
-    );
-    requireProbeCommand(
-      "Podman inspect probe unit",
-      inspected,
-      "Podman inspect probe unit output truncated",
-    );
-    const values = parseJson(inspected.stdout) as Inspection[];
-    const identity = this.identityProvider();
-    const staticProblem = probeStaticInspectionReason(
-      values,
-      limits,
-      await realPath(workspace),
-      await realPath(this.dependencyRoot),
-    );
-    if (staticProblem !== undefined) return staticProblem;
-    const initProblem = await this.probeInitReason(unit);
-    if (initProblem !== undefined) return initProblem;
-    const stdinProblem = await this.probeExecWrapper(unit);
-    if (stdinProblem !== undefined) return stdinProblem;
-    const uidCheck = await this.run(
-      this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
-        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-      }),
-    );
-    requireProbeCommand("Podman probe UID map", uidCheck, "Podman probe UID map output truncated");
-    const gidCheck = await this.run(
-      this.base(["exec", unit, "cat", "/proc/self/gid_map"], {
-        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-      }),
-    );
-    requireProbeCommand("Podman probe GID map", gidCheck, "Podman probe GID map output truncated");
-    const capsCheck = await this.run(
-      this.base(["exec", unit, "cat", "/proc/self/status"], {
-        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-      }),
-    );
-    requireProbeCommand(
-      "Podman probe capabilities",
-      capsCheck,
-      "Podman probe capabilities output truncated",
-    );
-    const uidMap = parseProcMap(text(uidCheck.stdout));
-    const gidMap = parseProcMap(text(gidCheck.stdout));
-    const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1];
-    const identityProblem = probeIdentityReason(
-      identity,
-      this.serviceUid,
-      this.serviceGid,
-      uidMap,
-      gidMap,
-    );
-    if (identityProblem !== undefined) return identityProblem;
-    return probeCapEffReason(capEff);
-  }
-
-  private async probeExecWrapper(unit: string): Promise<string | undefined> {
-    const stdinProbe = await this.run(
-      this.base(
-        [
-          "exec",
-          "--interactive",
-          "--user=1000:1000",
-          unit,
-          "setsid",
-          "/bin/sh",
-          "-c",
-          EXEC_WRAPPER,
-          "cell-exec",
-          "cell-probe-stdin",
-          "/bin/sh",
-          "-c",
-          "command -v cat >/dev/null && command -v sleep >/dev/null && exec /bin/cat",
-        ],
-        { stdin: new TextEncoder().encode("probe stdin\nsecond line\n") },
-      ),
-    );
-    if (stdinProbe.code !== 0)
-      return "Podman probe exec wrapper requires mktemp, mkfifo, cat, and sleep";
-    if (text(stdinProbe.stdout) !== "probe stdin\nsecond line\n")
-      return "Podman probe exec wrapper did not preserve stdin";
-    return undefined;
-  }
-
-  private async probeInitReason(unit: string): Promise<string | undefined> {
-    const initCheck = await this.run(
-      this.base(["exec", unit, "cat", "/proc/1/comm"], {
-        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-      }),
-    );
-    if (initCheck.code !== 0)
-      return `Podman --init is unavailable: ${podmanFailure("Podman init probe", initCheck).message}`;
-    if (initCheck.outputLimitReached) throw new Error("Podman init probe output truncated");
-    // Podman bind-mounts its init (catatonit) as /run/podman-init, so PID 1 reports either name.
-    const initName = text(initCheck.stdout).trim();
-    if (initName !== "podman-init" && initName !== "catatonit")
-      return `Podman --init probe expected podman-init or catatonit as PID 1, observed ${initName.slice(0, 120) || "empty output"}`;
-    return undefined;
+    return await new LinuxProbe({
+      images: this.images,
+      run: this.run,
+      base: this.base.bind(this),
+      storageRoot: this.storageRoot,
+      runRoot: this.runRoot,
+      idSource: this.idSource,
+      workspaceRoot: this.workspaceRoot,
+      dependencyRoot: this.dependencyRoot,
+      cgroupParentSlice: this.cgroupParentSlice,
+      identityProvider: this.identityProvider,
+      serviceUid: this.serviceUid,
+      serviceGid: this.serviceGid,
+      probeInfoTimeoutMs: this.probeInfoTimeoutMs,
+      remove: this.remove.bind(this),
+      removeProbeWorkspace: this.removeProbeWorkspace.bind(this),
+    }).probe();
   }
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
@@ -359,6 +198,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       workspace,
       limits: args.limits,
       dependencies: this.dependencyRoot,
+      cgroupParent: this.cgroupParentSlice,
     });
     const created = await this.run(this.base(argv));
     if (created.code !== 0) {
@@ -699,7 +539,6 @@ export class LinuxContainerBackend implements IsolationBackend {
       return { removed: false, error: failure };
     }
   }
-
   private async requireReap(leaseId: string): Promise<void> {
     try {
       await this.reap(leaseId);
@@ -714,9 +553,8 @@ export class LinuxContainerBackend implements IsolationBackend {
 }
 
 /** Backend exposed by the Linux platform dispatch. */
-export function linuxBackends(options?: LinuxBackendOptions): readonly IsolationBackend[] {
-  if (options !== undefined) return [new LinuxContainerBackend(options)];
-  const root = readEnv("CELL_ROOT") ?? resolveRoot();
+export function linuxBackends(options: LinuxBackendConfiguration): readonly IsolationBackend[] {
+  const root = options.root ?? readEnv("CELL_ROOT") ?? resolveRoot();
   const identityProvider = (): { readonly uid: number; readonly gid: number } => {
     const uid = getuid?.();
     const gid = getgid?.();
@@ -727,18 +565,17 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
   const serviceIdentity = identityProvider();
   return [
     new LinuxContainerBackend({
+      ...options,
       root,
-      workspaceRoot: join(root, "workspaces"),
-      dependencyRoot: join(root, "dependencies"),
-      imageAllowlist: [],
-      podmanPath: "/usr/bin/podman",
-      home: join(root, "podman", "home"),
-      configHome: join(root, "podman", "config"),
-      containersConfig: join(root, "podman", "containers.conf"),
-      serviceUid: serviceIdentity.uid,
-      serviceGid: serviceIdentity.gid,
-      identityProvider,
-      envAllowlist: [],
+      workspaceRoot: options.workspaceRoot ?? join(root, "workspaces"),
+      dependencyRoot: options.dependencyRoot ?? join(root, "dependencies"),
+      podmanPath: options.podmanPath ?? "/usr/bin/podman",
+      home: options.home ?? join(root, "podman", "home"),
+      configHome: options.configHome ?? join(root, "podman", "config"),
+      containersConfig: options.containersConfig ?? join(root, "podman", "containers.conf"),
+      serviceUid: options.serviceUid ?? serviceIdentity.uid,
+      serviceGid: options.serviceGid ?? serviceIdentity.gid,
+      identityProvider: options.identityProvider ?? identityProvider,
     }),
   ];
 }

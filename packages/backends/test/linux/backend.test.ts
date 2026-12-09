@@ -1,6 +1,7 @@
+import { backendsForPlatform } from "@cell/backends";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -654,5 +655,59 @@ test("reports a non-systemd Podman cgroup manager as unavailable", async () => {
     });
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: an empty image allowlist probes as available, or an explicitly empty env allowlist is mislabelled as unconfigured.
+test("labels an empty image allowlist as unavailable in the probe reason", async () => {
+  const [defaultBackend] = backendsForPlatform("linux", { imageAllowlist: [], envAllowlist: [] });
+  expect(await defaultBackend?.probe()).toEqual({
+    available: false,
+    detail: "no images are allowlisted",
+  });
+  const emptyImages = await harness({ imageAllowlist: [] });
+  try {
+    expect(await emptyImages.backend.probe()).toEqual({
+      available: false,
+      detail: "no images are allowlisted",
+    });
+  } finally {
+    await cleanup(emptyImages.root);
+  }
+  const denyAll = await harness({ envAllowlist: [] });
+  try {
+    const probe = await denyAll.backend.probe();
+    expect(probe.available, probe.detail).toBe(true);
+  } finally {
+    await cleanup(denyAll.root);
+  }
+});
+
+// Kills: linuxBackends derives workspace, dependency, and Podman paths from the ambient state root instead of an overridden root.
+test("derives backend paths from an overridden state root", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-podman-root-override-"));
+  const argvLog = join(root, "argv.log");
+  const podmanPath = join(root, "podman-fake");
+  try {
+    await mkdir(join(root, "workspaces"));
+    await mkdir(join(root, "dependencies"));
+    await writeFile(podmanPath, `#!/bin/sh\n/usr/bin/printf '%s\\n' "$@" >> '${argvLog}'\n`);
+    await chmod(podmanPath, 0o755);
+    const [backend] = backendsForPlatform("linux", {
+      root,
+      podmanPath,
+      imageAllowlist: [image],
+      envAllowlist: [],
+    });
+    if (!(backend instanceof LinuxContainerBackend))
+      throw new Error("linux dispatch offered no container backend");
+    await backend.createUnit({ leaseId: "unit-root", kind: "check", limits, image });
+    const argv = (await readFile(argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv).toContain("--root");
+    expect(argv[argv.indexOf("--root") + 1]).toBe(join(root, "podman", "root"));
+    expect(argv).toContain(`${join(root, "workspaces", "unit-root")}:/workspace:U,nosuid,nodev`);
+    expect(argv).toContain(`${join(root, "dependencies")}:/workspace/node_modules:ro,nosuid,nodev`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
