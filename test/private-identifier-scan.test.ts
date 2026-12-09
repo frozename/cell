@@ -88,6 +88,10 @@ test("near misses are clean", () => {
     hostPath(USERS, "someone").slice(0, -1),
   ];
   const newCategories = scanText(newlyCovered.join("\n"), "f").map((finding) => finding.category);
+  // Each noreply-style local part on a private domain is flagged on its own line.
+  for (const sample of newlyCovered.slice(0, 2)) {
+    expect(scanText(sample, "f").map((finding) => finding.category)).toEqual(["email"]);
+  }
   expect(newCategories).toContain("email");
   expect(newCategories).toContain("mdns-host");
   expect(newCategories).toContain("private-network-address");
