@@ -3,6 +3,9 @@ import exitTable from "../fixtures/sandbox-v1/exit-table.json" with { type: "jso
 /** The sandbox contract version this package implements. Changing the contract requires a bump. */
 export const CONTRACT_VERSION = "v1";
 
+/** Maximum bytes in a sync or import/export body and its expanded file contents. */
+export const MAX_TRANSFER_BYTES = 512 * 1024 * 1024;
+
 export type ContractVersion = typeof CONTRACT_VERSION;
 
 /** Isolation flavours a node can offer. Each one maps to exactly one backend directory. */

@@ -1,3 +1,5 @@
+import { MAX_TRANSFER_BYTES } from "@cell/contract";
+
 export type ArchiveInput =
   | { path: string; type: "file"; mode: number; mtime: number; data: Uint8Array }
   | { path: string; type: "directory"; mode: number; mtime: number }
@@ -6,8 +8,12 @@ export type ArchiveInput =
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const blockSize = 512;
-const maxBytes = 512 * 1024 * 1024;
-const maxPax = 1024 * 1024;
+export type ArchiveWriterOptions = {
+  /** Maximum number of entries accepted by this writer. Defaults to 100,000. */
+  maxEntries?: number;
+  /** Maximum PAX metadata bytes per entry. Defaults to 1 MiB. */
+  maxPaxBytes?: number;
+};
 
 function encoded(value: string): Uint8Array {
   const bytes = encoder.encode(value);
@@ -92,12 +98,25 @@ type Prepared = {
   seconds: number;
 };
 
-function prepare(entries: readonly ArchiveInput[]): Prepared[] {
-  if (entries.length > 100_000) throw new Error("Archive entry limit exceeded");
+function prepare(
+  entries: readonly ArchiveInput[],
+  options: ArchiveWriterOptions,
+): { items: Prepared[]; bytes: number } {
+  const maxEntries = options.maxEntries ?? 100_000;
+  const maxPax = options.maxPaxBytes ?? 1024 * 1024;
+  if (
+    !Number.isSafeInteger(maxEntries) ||
+    maxEntries < 0 ||
+    !Number.isSafeInteger(maxPax) ||
+    maxPax < 0
+  )
+    throw new Error("Invalid archive writer policy");
+  if (entries.length > maxEntries) throw new Error("Archive entry limit exceeded");
   let previous: Uint8Array = new Uint8Array();
   let wire = 1024;
   let payload = 0;
-  return entries.map((entry) => {
+  const items = entries.map((input) => {
+    const entry = { ...input };
     const path = encoded(entry.path);
     if (
       entry.path.includes("\\") ||
@@ -130,7 +149,8 @@ function prepare(entries: readonly ArchiveInput[]): Prepared[] {
     if (paxSize > maxPax) throw new Error("Archive metadata limit exceeded");
     payload += size;
     wire += blockSize + padded(size) + (paxSize > 0 ? blockSize + padded(paxSize) : 0);
-    if (payload > maxBytes || wire > maxBytes) throw new Error("Archive size limit exceeded");
+    if (payload > MAX_TRANSFER_BYTES || wire > MAX_TRANSFER_BYTES)
+      throw new Error("Archive size limit exceeded");
     return {
       entry,
       name: parts?.[0] ?? "PaxEntry",
@@ -141,6 +161,7 @@ function prepare(entries: readonly ArchiveInput[]): Prepared[] {
       seconds: seconds > 0o77777777777 ? 0 : seconds,
     };
   });
+  return { items, bytes: wire };
 }
 
 function* paxChunks(pax: Uint8Array[]): Generator<Uint8Array> {
@@ -151,8 +172,8 @@ function* paxChunks(pax: Uint8Array[]): Generator<Uint8Array> {
   if (padded(size) !== size) yield new Uint8Array(padded(size) - size);
 }
 
-function* chunks(entries: readonly ArchiveInput[]): Generator<Uint8Array> {
-  for (const item of prepare(entries)) {
+function* chunks(entries: readonly Prepared[]): Generator<Uint8Array> {
+  for (const item of entries) {
     yield* paxChunks(item.pax);
     const type = item.entry.type === "file" ? "0" : item.entry.type === "directory" ? "5" : "2";
     yield header(item.name, item.prefix, type, item.entry.mode, item.size, item.seconds, item.link);
@@ -162,6 +183,29 @@ function* chunks(entries: readonly ArchiveInput[]): Generator<Uint8Array> {
   yield new Uint8Array(1024);
 }
 
-export async function* writeArchive(entries: readonly ArchiveInput[]): AsyncGenerator<Uint8Array> {
-  for (const chunk of chunks(entries)) yield await Promise.resolve(chunk);
+/**
+ * Validates the archive and computes its exact wire size before streaming.
+ * Input buffers must not be mutated from preparation until all stream iteration finishes.
+ */
+export function prepareArchive(
+  entries: readonly ArchiveInput[],
+  options: ArchiveWriterOptions = {},
+): {
+  bytes: number;
+  stream(): AsyncGenerator<Uint8Array>;
+} {
+  const prepared = prepare(entries, options);
+  return {
+    bytes: prepared.bytes,
+    async *stream(): AsyncGenerator<Uint8Array> {
+      for (const chunk of chunks(prepared.items)) yield await Promise.resolve(chunk);
+    },
+  };
+}
+
+export async function* writeArchive(
+  entries: readonly ArchiveInput[],
+  options: ArchiveWriterOptions = {},
+): AsyncGenerator<Uint8Array> {
+  yield* prepareArchive(entries, options).stream();
 }

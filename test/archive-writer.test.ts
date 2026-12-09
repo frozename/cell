@@ -1,5 +1,6 @@
+import { MAX_TRANSFER_BYTES } from "@cell/contract";
 import { TarArchiveReader } from "@cell/executor";
-import { writeArchive } from "@cell/sdk";
+import { prepareArchive, writeArchive } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
 const entries = [
@@ -99,4 +100,32 @@ test("rejects archives beyond reader limits before emitting bytes", async () => 
       .catch((error: unknown) => error);
     expect(outcome).toBeInstanceOf(Error);
   }
+});
+
+// Kills: hiding the prepared archive API or deferring validation until streaming.
+test("prepares an archive eagerly with its exact wire size", async () => {
+  const result = prepareArchive(entries);
+  const data = await collect(result.stream());
+  expect(result.bytes).toBe(data.length);
+  expect(data).toEqual(await collect(writeArchive(entries)));
+  expect(() => prepareArchive([...entries].reverse())).toThrow();
+  expect(prepareArchive([]).bytes).toBe(1024);
+});
+
+// Kills: keeping archive writer quotas fixed to the node reader's limits.
+test("accepts explicit writer policy limits", () => {
+  const input = [{ path: "x".repeat(1024 * 1024), type: "directory" as const, mode: 0, mtime: 0 }];
+  expect(MAX_TRANSFER_BYTES).toBe(512 * 1024 * 1024);
+  expect(
+    prepareArchive(input, { maxEntries: 2, maxPaxBytes: 2 * 1024 * 1024 }).bytes,
+  ).toBeGreaterThan(1024 * 1024);
+  expect(() => prepareArchive(input, { maxEntries: 0, maxPaxBytes: 2 * 1024 * 1024 })).toThrow();
+  expect(() => prepareArchive(input, { maxEntries: 2, maxPaxBytes: 10 })).toThrow();
+  const many = Array.from({ length: 100_001 }, (_, index) => ({
+    path: String(index).padStart(6, "0"),
+    type: "directory" as const,
+    mode: 0,
+    mtime: 0,
+  }));
+  expect(prepareArchive(many, { maxEntries: 100_001 }).bytes).toBe(1024 + 100_001 * 512);
 });
