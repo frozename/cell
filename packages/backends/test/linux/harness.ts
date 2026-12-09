@@ -1,6 +1,6 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
@@ -14,6 +14,7 @@ interface Harness {
   readonly envLog: string;
   readonly stdinLog: string;
   readonly writerPidLog: string;
+  readonly streamProgressLog: string;
 }
 
 interface ManagementSettings {
@@ -51,6 +52,10 @@ interface HarnessSettings {
   readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
   readonly createConflict?: boolean;
+  readonly startFailure?: boolean;
+  readonly removeFailure?: boolean;
+  readonly missingOnRepeatRemoval?: boolean;
+  readonly reapFailure?: boolean;
   readonly infoFailure?: boolean;
   readonly truncatedInfo?: boolean;
   readonly truncatedInspection?: boolean;
@@ -59,6 +64,7 @@ interface HarnessSettings {
   readonly runCleanupScript?: boolean;
   readonly slowReap?: boolean;
   readonly slowStopInvocation?: boolean;
+  readonly blockedStopFailure?: boolean;
   readonly imageAllowlist?: readonly string[];
   readonly envAllowlist?: readonly string[];
   readonly badInspection?: BadInspection;
@@ -181,10 +187,22 @@ function cleanupResponse(
   if (settings.cleanupToolMissing === true) return "exit 127";
   if (settings.slowStopInvocation === true)
     return "/usr/bin/printf 'cleanup delayed' >&2; /bin/sleep 5";
+  if (settings.blockedStopFailure === true) {
+    const started = join(dirname(procRoot), "stop-started");
+    const resumed = join(dirname(procRoot), "resume-stop");
+    return `: > '${started}'; while [ ! -f '${resumed}' ]; do /bin/sleep 0.01; done; exit 127`;
+  }
   if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}' "\${10}"`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
   return ":";
+}
+
+function removalResponse(settings: HarnessSettings, removed: string): string {
+  if (settings.removeFailure === true) return "exit 125";
+  if (settings.missingOnRepeatRemoval === true)
+    return `if [ -f '${removed}' ]; then /usr/bin/printf 'no such container' >&2; exit 1; fi; : > '${removed}'`;
+  return `exit ${String(settings.exitCode ?? 0)}`;
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -195,6 +213,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const stdinLog = join(root, "stdin.log");
   const procRoot = join(root, "proc");
   const writerPidLog = join(root, "writer.pid");
+  const streamProgressLog = join(root, "stream.progress");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
   const runRoot = "/run/user/2000/cell-podman";
@@ -217,6 +236,9 @@ case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${managementOutput(settings, "inspect", inspection)} ;;
   create) ${createResponse(settings)} ;;
+  start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
+  rm) ${removalResponse(settings, join(root, "removed"))} ;;
+  restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
@@ -227,7 +249,19 @@ case "$1" in
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     case "$*" in
-      *stream-output*) /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' x; /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2; exit ${String(exitCode)} ;;
+      *stream-output*)
+        stream_written=0
+        while [ "$stream_written" -lt ${String(settings.streamBytes ?? 0)} ]; do
+          stream_chunk=32768
+          stream_remaining=$(( ${String(settings.streamBytes ?? 0)} - stream_written ))
+          if [ "$stream_remaining" -lt "$stream_chunk" ]; then stream_chunk="$stream_remaining"; fi
+          printf "%\${stream_chunk}s" "" | /usr/bin/tr ' ' x
+          stream_written=$((stream_written + stream_chunk))
+          /usr/bin/printf '%s' "$stream_written" > '${streamProgressLog}.tmp'
+          /bin/mv '${streamProgressLog}.tmp' '${streamProgressLog}'
+        done
+        /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2
+        exit ${String(exitCode)} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
@@ -248,6 +282,7 @@ esac
     await mkdir(join(procRoot, "self"), { recursive: true });
     await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
   }
+  await writeFile(streamProgressLog, "0");
   await chmod(fakePath, 0o755);
   let backend: LinuxContainerBackend;
   try {
@@ -278,7 +313,7 @@ esac
     await cleanup(root);
     throw error;
   }
-  return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
+  return { backend, root, argvLog, envLog, stdinLog, writerPidLog, streamProgressLog };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {

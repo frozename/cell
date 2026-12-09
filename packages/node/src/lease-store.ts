@@ -1,0 +1,382 @@
+import { Database } from "bun:sqlite";
+
+import {
+  type ExpiryReason,
+  isInteger,
+  isPositiveInteger,
+  isText,
+  type LeaseEvent,
+  migrate,
+  parseEvent,
+  parseLease,
+  type StoredLease,
+} from "./lease-schema.js";
+import { immediate, retryBusy } from "./lease-transactions.js";
+
+export type AcquireLeaseInput = Pick<
+  StoredLease,
+  | "id"
+  | "client"
+  | "kind"
+  | "class"
+  | "pool"
+  | "slot"
+  | "memGiB"
+  | "cpuPct"
+  | "maxTtlS"
+  | "idleTtlS"
+> & { ttlS: number };
+
+export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
+
+type Transitions = { transitions: LeaseEvent[] };
+type Changed = { changed: boolean } & Transitions;
+type LeaseResults = { leases: StoredLease[] } & Transitions;
+type Renewal =
+  | { kind: "renewed"; expiresAtS: number }
+  | { kind: "expired" }
+  | { kind: "unknown" }
+  | { kind: "not-owned" };
+
+const ACQUIRE = `
+  WITH occupied AS (
+    SELECT slot, memGiB, cpuPct FROM leases
+    WHERE pool = $pool AND (state = 'active' OR cleanupPending = 1)
+  )
+  INSERT INTO leases (
+    id, client, kind, class, pool, slot, memGiB, cpuPct,
+    createdAtS, expiresAtS, maxTtlS, idleTtlS, lastActivityS, state
+  )
+  SELECT $id, $client, $kind, $class, $pool, $slot, $memGiB, $cpuPct,
+    $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active'
+  WHERE NOT EXISTS (SELECT 1 FROM occupied WHERE slot = $slot)
+    AND NOT EXISTS (SELECT 1 FROM retired WHERE pool = $pool AND slot = $slot)
+    AND (SELECT COUNT(*) FROM occupied) < $slots
+    AND COALESCE((SELECT SUM(memGiB) FROM occupied), 0) <= $totalMemGiB - $memGiB
+    AND COALESCE((SELECT SUM(cpuPct) FROM occupied), 0) <= $cpuQuotaPct - $cpuPct
+  ON CONFLICT (id) DO NOTHING
+  RETURNING *`;
+
+function positive(value: number, name: string): void {
+  if (!isPositiveInteger(value)) {
+    throw new Error(`${name} must be a positive safe integer`);
+  }
+}
+
+function validateGrant(input: AcquireLeaseInput, limits: PoolLimits): void {
+  const { memGiB, cpuPct, ttlS, maxTtlS, idleTtlS } = input;
+  for (const [name, value] of Object.entries({ memGiB, cpuPct, ttlS, maxTtlS })) {
+    positive(value, name);
+  }
+  if (idleTtlS !== null) {
+    positive(idleTtlS, "idleTtlS");
+  }
+  for (const [name, value] of Object.entries(limits)) {
+    if (!isInteger(value) || value < 0) {
+      throw new Error(`Pool ${name} must be a nonnegative safe integer`);
+    }
+  }
+}
+
+function optionalLease(row: unknown): StoredLease | null {
+  return row === null ? null : parseLease(row);
+}
+
+export class LeaseStore {
+  private readonly db: Database;
+  private readonly clock: () => number;
+
+  /** Backend listing is optional until the node reconciler sweep supplies live lease IDs. */
+  constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
+    this.clock = clock;
+    this.db = new Database(path, { create: true, strict: true });
+    try {
+      this.db.run("PRAGMA busy_timeout = 100");
+      this.db.run("PRAGMA foreign_keys = ON");
+      migrate(this.db);
+      retryBusy(() => this.db.run("PRAGMA journal_mode = WAL"));
+      this.restart(liveLeaseIds);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private now(): number {
+    const now = this.clock();
+    if (!isInteger(now)) {
+      throw new Error("Lease clock must return integer epoch seconds");
+    }
+    return now;
+  }
+
+  private restart(lister: (() => ReadonlySet<string>) | undefined): void {
+    // A grant made during discovery cannot be judged against that discovery's snapshot.
+    const candidates =
+      lister === undefined
+        ? []
+        : this.db.query("SELECT * FROM leases WHERE state = 'active'").all().map(parseLease);
+    const live = lister?.();
+    const missing = live === undefined ? [] : candidates.filter(({ id }) => !live.has(id));
+    immediate(this.db, () => {
+      const now = this.now();
+      if (live === undefined) {
+        this.db.run("UPDATE leases SET busy = 0 WHERE state = 'active' AND busy > 0");
+      } else {
+        for (const { id } of candidates) {
+          this.db.run("UPDATE leases SET busy = 0 WHERE id = ? AND state = 'active'", [id]);
+        }
+      }
+      this.expire(now, null);
+      for (const { id } of missing) {
+        const lease = this.end(id, null, "expired", "unit_missing");
+        if (lease !== null) {
+          this.emit(lease, "expire", now, lease.reason);
+        }
+      }
+    });
+  }
+
+  private emit(
+    lease: StoredLease,
+    kind: LeaseEvent["kind"],
+    now: number,
+    reason: string | null = null,
+  ): LeaseEvent {
+    return parseEvent(
+      this.db
+        .query(
+          `
+      INSERT INTO events (leaseId, client, kind, reason, atS, expiresAtS)
+      VALUES (?, ?, ?, ?, ?, ?) RETURNING *
+    `,
+        )
+        .get(
+          lease.id,
+          lease.client,
+          kind,
+          reason,
+          now,
+          kind === "acquire" || kind === "renew" ? lease.expiresAtS : null,
+        ),
+    );
+  }
+
+  private end(
+    id: string,
+    client: string | null,
+    state: Exclude<StoredLease["state"], "active">,
+    reason: ExpiryReason | null = null,
+  ): StoredLease | null {
+    return optionalLease(
+      this.db
+        .query(
+          `
+      UPDATE leases SET state = $state, reason = $reason, cleanupPending = 1, busy = 0
+      WHERE id = $id AND state = 'active' AND ($client IS NULL OR client = $client)
+      RETURNING *
+    `,
+        )
+        .get({ id, client, state, reason }),
+    );
+  }
+
+  private expire(now: number, client: string | null): LeaseResults {
+    const leases = this.db
+      .query(
+        `
+      UPDATE leases
+      SET state = 'expired', reason = CASE WHEN expiresAtS <= $now THEN 'absolute' ELSE 'idle' END,
+        cleanupPending = 1, busy = 0
+      WHERE state = 'active' AND ($client IS NULL OR client = $client)
+        AND (expiresAtS <= $now OR (busy = 0 AND lastActivityS <= $now - idleTtlS))
+      RETURNING *
+    `,
+      )
+      .all({ now, client })
+      .map(parseLease);
+    return {
+      leases,
+      transitions: leases.map((lease) => this.emit(lease, "expire", now, lease.reason)),
+    };
+  }
+
+  private mutate<T extends object>(
+    client: string | null,
+    operation: (now: number, events: LeaseEvent[]) => T,
+  ): T & Transitions {
+    return immediate(this.db, () => {
+      const now = this.now();
+      const { transitions } = this.expire(now, client);
+      return { ...operation(now, transitions), transitions };
+    });
+  }
+
+  /**
+   * Commit admission against current pool reservations under the write lock.
+   * Grants are class-configured values or TTLs normalized by admission, not raw request data.
+   * D15 owns host gates and client quota. A zero pool budget permits no positive grant.
+   */
+  acquire(input: AcquireLeaseInput, limits: PoolLimits): { granted: boolean } & Transitions {
+    validateGrant(input, limits);
+    return this.mutate(null, (now, events) => {
+      if (!isInteger(now + input.maxTtlS)) {
+        throw new Error("Invalid maximum expiry in epoch seconds");
+      }
+      const { ttlS, ...grant } = input;
+      const lease = optionalLease(
+        this.db.query(ACQUIRE).get({
+          ...grant,
+          now,
+          expiry: now + Math.min(ttlS, input.maxTtlS),
+          slots: limits.slots,
+          totalMemGiB: limits.memGiB,
+          cpuQuotaPct: limits.cpuQuotaPct,
+        }),
+      );
+      if (lease !== null) {
+        events.push(this.emit(lease, "acquire", now));
+      }
+      return { granted: lease !== null };
+    });
+  }
+
+  renew(id: string, client: string, ttlS: number): Renewal & Transitions {
+    positive(ttlS, "ttlS");
+    return this.mutate<Renewal>(client, (now, events) => {
+      const lease = optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
+      if (lease === null) {
+        return { kind: "unknown" };
+      }
+      if (lease.client !== client) {
+        return { kind: "not-owned" };
+      }
+      if (lease.state !== "active") {
+        return { kind: "expired" };
+      }
+      const cap = lease.createdAtS + lease.maxTtlS;
+      const expiresAtS = Math.max(lease.expiresAtS, now + Math.min(ttlS, cap - now));
+      this.db.run("UPDATE leases SET expiresAtS = ? WHERE id = ?", [expiresAtS, id]);
+      events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
+      return { kind: "renewed", expiresAtS };
+    });
+  }
+
+  private finishLease(id: string, client: string | null, state: "released" | "preempted"): Changed {
+    return this.mutate(client, (now, events) => {
+      const lease = this.end(id, client, state);
+      if (lease !== null) {
+        events.push(this.emit(lease, state === "released" ? "release" : "preempt", now));
+      }
+      return { changed: lease !== null };
+    });
+  }
+
+  release(id: string, client: string): Changed {
+    return this.finishLease(id, client, "released");
+  }
+
+  preempt(id: string): Changed {
+    return this.finishLease(id, null, "preempted");
+  }
+
+  markCleaned(id: string): Changed {
+    return immediate(this.db, () => {
+      const lease = optionalLease(
+        this.db
+          .query(
+            "UPDATE leases SET cleanupPending = 0 WHERE id = ? AND cleanupPending = 1 RETURNING *",
+          )
+          .get(id),
+      );
+      const transitions = lease === null ? [] : [this.emit(lease, "cleaned", this.now())];
+      return { changed: lease !== null, transitions };
+    });
+  }
+
+  retireSlot(pool: string, slot: string, reason: string): Changed {
+    for (const [name, value] of Object.entries({ pool, slot, reason })) {
+      if (!isText(value)) {
+        throw new Error(`Invalid retirement ${name}`);
+      }
+    }
+    return immediate(this.db, () => {
+      const now = this.now();
+      const { changes } = this.db
+        .query(
+          "INSERT INTO retired (pool, slot, reason, atS) VALUES (?, ?, ?, ?) ON CONFLICT (pool, slot) DO NOTHING",
+        )
+        .run(pool, slot, reason, now);
+      const transitions: LeaseEvent[] = [];
+      if (changes === 1) {
+        const lease = optionalLease(
+          this.db
+            .query(
+              `
+          SELECT * FROM leases WHERE pool = ? AND slot = ? AND (state = 'active' OR cleanupPending = 1)
+        `,
+            )
+            .get(pool, slot),
+        );
+        if (lease !== null) {
+          transitions.push(this.emit(lease, "retire", now, reason));
+        }
+      }
+      return { changed: changes === 1, transitions };
+    });
+  }
+
+  expireDue(): LeaseResults {
+    return immediate(this.db, () => this.expire(this.now(), null));
+  }
+
+  list(client: string): LeaseResults {
+    return this.mutate(client, () => ({
+      leases: this.db
+        .query("SELECT * FROM leases WHERE client = ? ORDER BY id")
+        .all(client)
+        .map(parseLease),
+    }));
+  }
+
+  /** Internal outbox positions are not the contract's opaque, per-client cursors. */
+  readEvents(client: string, afterId: number, limit: number): LeaseEvent[] {
+    if (!isInteger(afterId) || afterId < 0) {
+      throw new Error("Invalid lease event cursor");
+    }
+    positive(limit, "limit");
+    return this.db
+      .query("SELECT * FROM events WHERE client = ? AND id > ? ORDER BY id LIMIT ?")
+      .all(client, afterId, limit)
+      .map(parseEvent);
+  }
+
+  beginActivity(id: string, client: string): Changed {
+    return this.mutate(client, () => ({
+      changed:
+        this.db.run(
+          `
+        UPDATE leases SET busy = busy + 1 WHERE id = ? AND client = ? AND state = 'active'
+      `,
+          [id, client],
+        ).changes === 1,
+    }));
+  }
+
+  finishActivity(id: string, client: string, success: boolean): Changed {
+    return this.mutate(client, (now) => ({
+      changed:
+        this.db.run(
+          `
+        UPDATE leases SET busy = busy - 1, lastActivityS = CASE WHEN ? THEN ? ELSE lastActivityS END
+        WHERE id = ? AND client = ? AND state = 'active' AND busy > 0
+      `,
+          [success ? 1 : 0, now, id, client],
+        ).changes === 1,
+    }));
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

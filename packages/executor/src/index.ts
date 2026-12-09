@@ -8,7 +8,8 @@ export {
   readEnv,
   resolveRoot,
 } from "./env.js";
-export { runExec } from "./exec/run.js";
+export { scheduleDeadline, systemClock } from "./exec/clock.js";
+export { needsWholeUnit, runExec } from "./exec/run.js";
 export type {
   ExecClock,
   ExecOptions,
