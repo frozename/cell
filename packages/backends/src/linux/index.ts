@@ -11,7 +11,12 @@ import { invocationCleanupScript } from "./cleanup.js";
 import { INVOCATION_ENVIRONMENT_NAME, isAllowedCommandEnvironment } from "./environment.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { containerCwd, podmanCreateArgv } from "./paths.js";
-import { type Inspection, probeCapEffReason, probeIdentityReason } from "./probe-checks.js";
+import {
+  type Inspection,
+  probeCapEffReason,
+  probeCgroupParentReason,
+  probeIdentityReason,
+} from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
 import {
@@ -23,7 +28,7 @@ import {
 import {
   confinedPath,
   isDigestImage,
-  isSliceName,
+  isSystemdSliceName,
   makeWorkspaceDirectory,
   type PodmanInfo,
   probeStaticInspectionReason,
@@ -55,13 +60,17 @@ export interface LinuxBackendOptions {
   readonly probeInfoTimeoutMs?: number;
   /**
    * systemd slice (for example `cell.slice`) that isolation units are created under, passed to Podman as
-   * --cgroup-parent. Default: none. The slice must already be installed in the service account's user
-   * manager before the first unit: whether rootless Podman refuses an unknown slice or places the unit in
-   * an auto-created cgroup without the slice's limits is a deployment verification item that repository
-   * tests do not cover.
+   * --cgroup-parent. Default: none. The rootless slice-installation caveat lives in the README; the probe
+   * verifies that its own unit's cgroup actually sits under the slice.
    */
-  readonly cgroupParent?: string;
+  readonly cgroupParentSlice?: string;
 }
+
+/** Linux backend construction: both allowlists are required so callers cannot forget them; every other field falls back to a default derived from the effective state root. */
+export type LinuxBackendConfiguration = Partial<
+  Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">
+> &
+  Pick<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">;
 
 export interface CreateUnitArgs {
   readonly leaseId: string;
@@ -87,7 +96,6 @@ interface RemovalResult {
 }
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
-const UNCONFIGURED = "the backend allowlists are unconfigured";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
 /** Rootless Podman backend with one fresh container per lease. */
@@ -103,7 +111,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly serviceGid: number;
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
-  private readonly cgroupParent: string | undefined;
+  private readonly cgroupParentSlice: string | undefined;
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
@@ -138,7 +146,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     )
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
-    if (options.cgroupParent !== undefined && !isSliceName(options.cgroupParent))
+    if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
       throw new Error("cgroup parent must be a systemd slice name");
     const serviceIdentity = options.identityProvider();
     const serviceUid = new Intl.NumberFormat("en-US", {
@@ -163,7 +171,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.envAllowlist = new Set(options.envAllowlist);
     if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
       throw new Error("invalid command environment allowlist");
-    this.cgroupParent = options.cgroupParent;
+    this.cgroupParentSlice = options.cgroupParentSlice;
     this.idSource = options.idSource ?? randomUUID;
     this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
     this.storageRoot = join(this.root, "podman", "root");
@@ -182,8 +190,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async probe(): Promise<BackendProbe> {
-    if (this.images.size === 0 || this.envAllowlist.size === 0)
-      return { available: false, detail: UNCONFIGURED };
+    if (this.images.size === 0) return { available: false, detail: "no images are allowlisted" };
     try {
       const result = await this.run(
         this.base(["info", "--format", "json"], {
@@ -230,7 +237,7 @@ export class LinuxContainerBackend implements IsolationBackend {
           workspace,
           limits,
           dependencies: this.dependencyRoot,
-          cgroupParent: this.cgroupParent,
+          cgroupParent: this.cgroupParentSlice,
         }),
       ),
     );
@@ -285,6 +292,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (initProblem !== undefined) return initProblem;
     const stdinProblem = await this.probeExecWrapper(unit);
     if (stdinProblem !== undefined) return stdinProblem;
+    const cgroupProblem = await this.probeCgroupParent(unit);
+    if (cgroupProblem !== undefined) return cgroupProblem;
     const uidCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -319,6 +328,17 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (identityProblem !== undefined) return identityProblem;
     return probeCapEffReason(capEff);
+  }
+
+  private async probeCgroupParent(unit: string): Promise<string | undefined> {
+    if (this.cgroupParentSlice === undefined) return undefined;
+    const cgroupCheck = await this.run(
+      this.base(["exec", unit, "cat", "/proc/self/cgroup"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    requireProbeCommand("Podman probe cgroup", cgroupCheck, "Podman probe cgroup output truncated");
+    return probeCgroupParentReason(text(cgroupCheck.stdout), this.cgroupParentSlice);
   }
 
   private async probeExecWrapper(unit: string): Promise<string | undefined> {
@@ -386,7 +406,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       workspace,
       limits: args.limits,
       dependencies: this.dependencyRoot,
-      cgroupParent: this.cgroupParent,
+      cgroupParent: this.cgroupParentSlice,
     });
     const created = await this.run(this.base(argv));
     if (created.code !== 0) {
@@ -676,12 +696,8 @@ export class LinuxContainerBackend implements IsolationBackend {
 }
 
 /** Backend exposed by the Linux platform dispatch. */
-export function linuxBackends(
-  imageAllowlist: readonly string[],
-  envAllowlist: readonly string[],
-  options?: Partial<Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">>,
-): readonly IsolationBackend[] {
-  const root = readEnv("CELL_ROOT") ?? resolveRoot();
+export function linuxBackends(options: LinuxBackendConfiguration): readonly IsolationBackend[] {
+  const root = options.root ?? readEnv("CELL_ROOT") ?? resolveRoot();
   const identityProvider = (): { readonly uid: number; readonly gid: number } => {
     const uid = getuid?.();
     const gid = getgid?.();
@@ -690,22 +706,19 @@ export function linuxBackends(
     return { uid, gid };
   };
   const serviceIdentity = identityProvider();
-  // This default construction is unconfigured until an operator supplies both allowlists; probe says so.
   return [
     new LinuxContainerBackend({
-      root,
-      workspaceRoot: join(root, "workspaces"),
-      dependencyRoot: join(root, "dependencies"),
-      podmanPath: "/usr/bin/podman",
-      home: join(root, "podman", "home"),
-      configHome: join(root, "podman", "config"),
-      containersConfig: join(root, "podman", "containers.conf"),
-      serviceUid: serviceIdentity.uid,
-      serviceGid: serviceIdentity.gid,
-      identityProvider,
       ...options,
-      imageAllowlist,
-      envAllowlist,
+      root,
+      workspaceRoot: options.workspaceRoot ?? join(root, "workspaces"),
+      dependencyRoot: options.dependencyRoot ?? join(root, "dependencies"),
+      podmanPath: options.podmanPath ?? "/usr/bin/podman",
+      home: options.home ?? join(root, "podman", "home"),
+      configHome: options.configHome ?? join(root, "podman", "config"),
+      containersConfig: options.containersConfig ?? join(root, "podman", "containers.conf"),
+      serviceUid: options.serviceUid ?? serviceIdentity.uid,
+      serviceGid: options.serviceGid ?? serviceIdentity.gid,
+      identityProvider: options.identityProvider ?? identityProvider,
     }),
   ];
 }

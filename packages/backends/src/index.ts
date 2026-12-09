@@ -1,6 +1,6 @@
 import type { IsolationBackend } from "@cell/executor";
 
-import type { LinuxBackendOptions } from "./linux/index.js";
+import type { LinuxBackendConfiguration } from "./linux/index.js";
 
 import { darwinBackends } from "./darwin/index.js";
 import { linuxBackends } from "./linux/index.js";
@@ -9,6 +9,7 @@ export {
   type CommandRequest,
   type CommandResult,
   type CreateUnitArgs,
+  type LinuxBackendConfiguration,
   type LinuxBackendOptions,
   LinuxContainerBackend,
   type SpawnInArgs,
@@ -17,15 +18,14 @@ export {
 /** The backends a host of this platform can offer. Unknown platforms offer none. */
 export function backendsForPlatform(
   platform: string,
-  linuxOptions?: LinuxBackendOptions,
+  linuxOptions: LinuxBackendConfiguration,
 ): readonly IsolationBackend[] {
   switch (platform) {
     case "darwin": {
       return darwinBackends();
     }
     case "linux": {
-      const { imageAllowlist = [], envAllowlist = [], ...options } = linuxOptions ?? {};
-      return linuxBackends(imageAllowlist, envAllowlist, options);
+      return linuxBackends(linuxOptions);
     }
     default: {
       return [];
@@ -33,6 +33,6 @@ export function backendsForPlatform(
   }
 }
 
-export function hostBackends(linuxOptions?: LinuxBackendOptions): readonly IsolationBackend[] {
+export function hostBackends(linuxOptions: LinuxBackendConfiguration): readonly IsolationBackend[] {
   return backendsForPlatform(process.platform, linuxOptions);
 }

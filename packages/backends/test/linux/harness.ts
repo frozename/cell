@@ -57,10 +57,11 @@ interface HarnessSettings {
   readonly runCleanupScript?: boolean;
   readonly slowReap?: boolean;
   readonly slowStopInvocation?: boolean;
+  readonly imageAllowlist?: readonly string[];
   readonly envAllowlist?: readonly string[];
   readonly badInspection?: BadInspection;
   readonly cgroupParent?: string;
-  readonly unconfigured?: boolean;
+  readonly cgroupParentApplied?: boolean;
   readonly sliceMissing?: boolean;
 }
 
@@ -199,6 +200,10 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const output = settings.output ?? "ok";
   const stderr = settings.stderr ?? "";
   const exitCode = settings.exitCode ?? 0;
+  const cgroupPath =
+    settings.cgroupParent === undefined || settings.cgroupParentApplied === false
+      ? "libpod-1.scope"
+      : `${settings.cgroupParent}/libpod-1.scope`;
   const script = `#!/bin/sh
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 shift 4
@@ -213,6 +218,7 @@ case "$1" in
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
+      */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
@@ -237,28 +243,35 @@ esac
     await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
   }
   await chmod(fakePath, 0o755);
-  const backend = new LinuxContainerBackend({
-    root,
-    workspaceRoot: join(root, "workspaces"),
-    dependencyRoot: join(root, "dependencies"),
-    imageAllowlist: settings.unconfigured === true ? [] : [image],
-    podmanPath: fakePath,
-    home: join(root, "podman", "home"),
-    configHome: join(root, "podman", "config"),
-    containersConfig: join(root, "podman", "containers.conf"),
-    serviceUid: 2000,
-    serviceGid: 2000,
-    identityProvider: (): { readonly uid: number; readonly gid: number } => ({
-      uid: 2000,
-      gid: 2000,
-    }),
-    idSource: (): string => "fake-probe",
-    envAllowlist: settings.unconfigured === true ? [] : (settings.envAllowlist ?? ["CI"]),
-    ...(settings.probeInfoTimeoutMs === undefined
-      ? {}
-      : { probeInfoTimeoutMs: settings.probeInfoTimeoutMs }),
-    ...(settings.cgroupParent === undefined ? {} : { cgroupParent: settings.cgroupParent }),
-  });
+  let backend: LinuxContainerBackend;
+  try {
+    backend = new LinuxContainerBackend({
+      root,
+      workspaceRoot: join(root, "workspaces"),
+      dependencyRoot: join(root, "dependencies"),
+      imageAllowlist: settings.imageAllowlist ?? [image],
+      podmanPath: fakePath,
+      home: join(root, "podman", "home"),
+      configHome: join(root, "podman", "config"),
+      containersConfig: join(root, "podman", "containers.conf"),
+      serviceUid: 2000,
+      serviceGid: 2000,
+      identityProvider: (): { readonly uid: number; readonly gid: number } => ({
+        uid: 2000,
+        gid: 2000,
+      }),
+      idSource: (): string => "fake-probe",
+      envAllowlist: settings.envAllowlist ?? ["CI"],
+      ...(settings.probeInfoTimeoutMs === undefined
+        ? {}
+        : { probeInfoTimeoutMs: settings.probeInfoTimeoutMs }),
+      ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
+    });
+  } catch (error) {
+    // A construction rejection must not leak the temporary state root the harness just created.
+    await cleanup(root);
+    throw error;
+  }
   return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
 }
 

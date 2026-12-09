@@ -25,7 +25,7 @@ const backend = new LinuxContainerBackend({
   serviceUid: identity.uid,
   serviceGid: identity.gid,
   identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
-  // A non-empty allowlist keeps this construction configured; an empty one probes as unconfigured.
+  // An explicitly empty env allowlist is a valid deny-all policy, not an unconfigured backend.
   envAllowlist: ["CI"],
 });
 const leases = new Set<string>();

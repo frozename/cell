@@ -1,4 +1,3 @@
-import { backendsForPlatform } from "@cell/backends";
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
@@ -32,18 +31,18 @@ test("passes the configured cgroup parent to Podman create and omits it by defau
   } finally {
     await cleanup(configured.root);
   }
-  const unconfigured = await harness();
+  const withoutSlice = await harness();
   try {
-    await unconfigured.backend.createUnit({
+    await withoutSlice.backend.createUnit({
       leaseId: "unit-noslice",
       kind: "check",
       limits,
       image,
     });
-    const argv = (await readFile(unconfigured.argvLog, "utf8")).trimEnd().split("\n");
+    const argv = (await readFile(withoutSlice.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).not.toContain("--cgroup-parent");
   } finally {
-    await cleanup(unconfigured.root);
+    await cleanup(withoutSlice.root);
   }
 });
 
@@ -61,6 +60,33 @@ test("creates the probe unit under the configured cgroup parent", async () => {
   }
 });
 
+// Kills: the probe trusts --cgroup-parent without reading the unit's cgroup, or rejects a unit that is under the slice.
+test("probe verifies the unit cgroup under the configured slice", async () => {
+  const state = await harness({ cgroupParent: "cell.slice" });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available, probe.detail).toBe(true);
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv).toContain("/proc/self/cgroup");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the probe reports available when the unit's cgroup does not actually sit under the configured slice.
+test("probe reports unavailable when the cgroup parent did not take effect", async () => {
+  const state = await harness({ cgroupParent: "cell.slice", cgroupParentApplied: false });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(false);
+    expect(probe.detail).toContain("expected the unit's cgroup under cell.slice");
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv).toContain("/proc/self/cgroup");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a Podman refusal of a missing cgroup parent slice is hidden or retried without the parent.
 test("surfaces a Podman refusal of a missing cgroup parent slice", async () => {
   const state = await harness({ cgroupParent: "missing.slice", sliceMissing: true });
@@ -72,24 +98,6 @@ test("surfaces a Podman refusal of a missing cgroup parent slice", async () => {
     ).toContain('cgroup parent "missing.slice" does not exist');
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).toContain("--cgroup-parent");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
-// Kills: a construction with empty allowlists probes as configured instead of reporting itself unconfigured.
-test("labels empty allowlists as unconfigured in the probe reason", async () => {
-  const [defaultBackend] = backendsForPlatform("linux");
-  expect(await defaultBackend?.probe()).toEqual({
-    available: false,
-    detail: "the backend allowlists are unconfigured",
-  });
-  const state = await harness({ unconfigured: true });
-  try {
-    expect(await state.backend.probe()).toEqual({
-      available: false,
-      detail: "the backend allowlists are unconfigured",
-    });
   } finally {
     await cleanup(state.root);
   }
