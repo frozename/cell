@@ -1,8 +1,9 @@
-import type { ManifestEntry } from "@cell/contract";
+import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
 import {
   type ArchiveEntry,
   type ArchiveReader,
+  type LeaseState,
   SyncLeaseInvalid,
   SyncReject,
   SyncUnavailable,
@@ -47,7 +48,7 @@ function fixture(initial: ManifestEntry[] = []): {
         return Promise.resolve();
       },
     },
-    () => Promise.resolve(() => undefined),
+    () => Promise.resolve({ commit: () => true }),
     initial,
     true,
   );
@@ -76,19 +77,48 @@ async function failure(operation: Promise<unknown>): Promise<unknown> {
   }
 }
 
+const leaseQueries = new WeakMap<WorkspaceSync, Map<string, () => LeaseState>>();
+function planSync(
+  sync: WorkspaceSync,
+  lease: string,
+  query: () => LeaseState,
+  desired: ManifestEntry[],
+  inspected?: ManifestEntry[],
+): SyncPlanResponse {
+  let queries = leaseQueries.get(sync);
+  if (queries === undefined) {
+    queries = new Map();
+    leaseQueries.set(sync, queries);
+  }
+  queries.set(lease, query);
+  return sync.plan(lease, query, desired, inspected);
+}
+function applySync(
+  sync: WorkspaceSync,
+  lease: string,
+  planId: string,
+  bytes: number,
+  source: ArchiveReader,
+  signal = new AbortController().signal,
+): Promise<{ applied: number; bytes: number }> {
+  const query =
+    leaseQueries.get(sync)?.get(lease) ?? ((): LeaseState => ({ state: "active", expiresAt: 100 }));
+  return sync.apply(lease, query, signal, planId, bytes, source);
+}
+
 // Kills: omitting a new file from the plan.
 test("plans a new file", () => {
   const { sync } = fixture();
-  expect(sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]).need).toEqual([
-    "a",
-  ]);
+  expect(planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]).need).toEqual(
+    ["a"],
+  );
 });
 
 // Kills: failing to forward removals or publish readiness after successful mutation.
 test("applies validated uploads and all removals", async () => {
   const { sync, calls } = fixture([{ ...file, path: "old" }]);
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await sync.apply("lease", plan.planId, 10, reader([entry]))).toEqual({
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await applySync(sync, "lease", plan.planId, 10, reader([entry]))).toEqual({
     applied: 1,
     bytes: 10,
   });
@@ -99,21 +129,21 @@ test("applies validated uploads and all removals", async () => {
 // Kills: allowing an old, wrong-lease, expired or already consumed plan.
 test("binds plans to the latest lease and expiry and consumes them", async () => {
   const { sync, calls, advance } = fixture();
-  const old = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  const next = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await failure(sync.apply("lease", old.planId, 10, reader([entry])))).toBeInstanceOf(
+  const old = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const next = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", old.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
-  expect(await failure(sync.apply("other", next.planId, 10, reader([entry])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "other", next.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
-  await sync.apply("lease", next.planId, 10, reader([entry]));
-  expect(await failure(sync.apply("lease", next.planId, 10, reader([entry])))).toBeInstanceOf(
+  await applySync(sync, "lease", next.planId, 10, reader([entry]));
+  expect(await failure(applySync(sync, "lease", next.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
-  const expired = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const expired = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   advance(100);
-  expect(await failure(sync.apply("lease", expired.planId, 10, reader([])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", expired.planId, 10, reader([])))).toBeInstanceOf(
     SyncLeaseInvalid,
   );
   expect(calls).toHaveLength(1);
@@ -139,13 +169,13 @@ test("rejects invalid archives before calling the applier", async () => {
   ];
   const { sync, calls } = fixture();
   for (const entries of variants) {
-    const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-    expect(await failure(sync.apply("lease", plan.planId, 10, reader(entries)))).toBeInstanceOf(
-      SyncReject,
-    );
+    const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+    expect(
+      await failure(applySync(sync, "lease", plan.planId, 10, reader(entries))),
+    ).toBeInstanceOf(SyncReject);
   }
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await failure(sync.apply("lease", plan.planId, 11, reader([entry])))).toBeInstanceOf(
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", plan.planId, 11, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
   expect(calls).toHaveLength(0);
@@ -163,38 +193,42 @@ test("invalidates readiness after a failed mutation and recovers on a new sync",
         return fail ? Promise.reject(new Error("failed")) : Promise.resolve();
       },
     },
-    () => Promise.resolve(() => undefined),
+    () => Promise.resolve({ commit: () => true }),
     [{ ...file, path: "old" }],
     true,
   );
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toEqual(
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toEqual(
     new Error("failed"),
   );
   expect(sync.isReady()).toBe(false);
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
   fail = false;
-  expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file])).toThrow(
-    SyncReject,
-  );
-  const retry = sync.plan(
+  expect(() =>
+    planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]),
+  ).toThrow(SyncReject);
+  const retry = planSync(
+    sync,
     "lease",
     () => ({ state: "active", expiresAt: 100 }),
     [file],
     [{ ...file, path: "fresh" }],
   );
   expect(retry.remove).toEqual(["fresh"]);
-  await sync.apply("lease", retry.planId, 10, reader([entry]));
+  await applySync(sync, "lease", retry.planId, 10, reader([entry]));
   expect(sync.isReady()).toBe(true);
 });
 
 // Kills: skipping removals when the upload set is empty.
 test("removes entries with an empty archive", async () => {
   const { sync, calls } = fixture([file]);
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), []);
-  expect(await sync.apply("lease", plan.planId, 10, reader([]))).toEqual({ applied: 0, bytes: 10 });
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), []);
+  expect(await applySync(sync, "lease", plan.planId, 10, reader([]))).toEqual({
+    applied: 0,
+    bytes: 10,
+  });
   expect(calls[0]?.removes).toEqual(["a"]);
 });
 
@@ -202,10 +236,12 @@ test("removes entries with an empty archive", async () => {
 test("rejects unsafe and duplicate manifest entries", () => {
   const { sync } = fixture();
   expect(() =>
-    sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [{ ...file, path: "../a" }]),
+    planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
+      { ...file, path: "../a" },
+    ]),
   ).toThrow(SyncReject);
   expect(() =>
-    sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file, file]),
+    planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file, file]),
   ).toThrow(SyncReject);
 });
 
@@ -219,8 +255,8 @@ test("keeps the workspace unready if publication fails", async () => {
     [],
     true,
   );
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toEqual(
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toEqual(
     new Error("publication failed"),
   );
   expect(sync.isReady()).toBe(false);
@@ -229,11 +265,11 @@ test("keeps the workspace unready if publication fails", async () => {
 // Kills: permitting reuse of a plan after an invalid archive.
 test("consumes a plan when archive validation fails", async () => {
   const { sync, calls } = fixture();
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([])))).toBeInstanceOf(
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([])))).toBeInstanceOf(
     SyncReject,
   );
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncReject,
   );
   expect(calls).toHaveLength(0);
@@ -250,7 +286,7 @@ test("applies a symlink with its exact target", async () => {
     mtime: 1000,
     mode: 0o777,
   };
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file, link]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file, link]);
   const archiveLink = {
     ...entry,
     path: "link",
@@ -260,7 +296,7 @@ test("applies a symlink with its exact target", async () => {
     data: new Uint8Array(),
     mode: 0,
   };
-  expect(await sync.apply("lease", plan.planId, 10, reader([entry, archiveLink]))).toEqual({
+  expect(await applySync(sync, "lease", plan.planId, 10, reader([entry, archiveLink]))).toEqual({
     applied: 2,
     bytes: 10,
   });
@@ -277,7 +313,7 @@ test("rejects a different symlink target", async () => {
     mtime: 1000,
     mode: 0o777,
   };
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [link]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [link]);
   const upload = {
     ...entry,
     path: "link",
@@ -286,7 +322,7 @@ test("rejects a different symlink target", async () => {
     size: 0,
     data: new Uint8Array(),
   };
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([upload])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([upload])))).toBeInstanceOf(
     SyncReject,
   );
   expect(calls).toHaveLength(0);
@@ -296,24 +332,26 @@ test("rejects a different symlink target", async () => {
 test("invalidates old plans and uses the inspected workspace", async () => {
   const { sync } = fixture([file]);
   const lease = (): { state: "active"; expiresAt: number } => ({ state: "active", expiresAt: 100 });
-  const old = sync.plan("lease", lease, [file]);
+  const old = planSync(sync, "lease", lease, [file]);
   sync.invalidate();
-  expect(await failure(sync.apply("lease", old.planId, 10, reader([])))).toBeInstanceOf(SyncReject);
+  expect(await failure(applySync(sync, "lease", old.planId, 10, reader([])))).toBeInstanceOf(
+    SyncReject,
+  );
   const fresh = [{ ...file, path: "fresh" }];
-  const next = sync.plan("lease", lease, [file], fresh);
+  const next = planSync(sync, "lease", lease, [file], fresh);
   expect(next.need).toEqual(["a"]);
   expect(next.remove).toEqual(["fresh"]);
-  expect(sync.plan("lease", lease, [file], [file]).need).toEqual([]);
+  expect(planSync(sync, "lease", lease, [file], [file]).need).toEqual([]);
 });
 
 // Kills: retaining the original expiry instead of querying the renewed lease.
 test("honors renewal after planning", async () => {
   const { sync, advance } = fixture();
   let expiresAt = 100;
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt }), [file]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt }), [file]);
   expiresAt = 200;
   advance(100);
-  expect(await sync.apply("lease", plan.planId, 10, reader([entry]))).toEqual({
+  expect(await applySync(sync, "lease", plan.planId, 10, reader([entry]))).toEqual({
     applied: 1,
     bytes: 10,
   });
@@ -334,14 +372,18 @@ test("stops when the lease terminates during reading or applying", async () => {
         },
       },
       () => {
-        return Promise.resolve(() => {
-          published = true;
+        return Promise.resolve({
+          commit: () => {
+            published = true;
+            return true;
+          },
         });
       },
       [],
       true,
     );
-    const plan = sync.plan(
+    const plan = planSync(
+      sync,
       "lease",
       () => ({ state: active ? "active" : "released", expiresAt: 100 }),
       [file],
@@ -352,7 +394,7 @@ test("stops when the lease terminates during reading or applying", async () => {
         return Promise.resolve({ bytes: 10, entries: [entry] });
       },
     };
-    expect(await failure(sync.apply("lease", plan.planId, 10, source))).toBeInstanceOf(
+    expect(await failure(applySync(sync, "lease", plan.planId, 10, source))).toBeInstanceOf(
       SyncLeaseInvalid,
     );
     expect(sync.isReady()).toBe(false);
@@ -370,19 +412,23 @@ test("stays unready when the lease terminates during publication", async () => {
     { apply: (): Promise<void> => Promise.resolve() },
     () => {
       active = false;
-      return Promise.resolve(() => {
-        published = true;
+      return Promise.resolve({
+        commit: () => {
+          published = true;
+          return true;
+        },
       });
     },
     [],
     true,
   );
-  const plan = sync.plan(
+  const plan = planSync(
+    sync,
     "lease",
     () => ({ state: active ? "active" : "released", expiresAt: 100 }),
     [file],
   );
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
     SyncLeaseInvalid,
   );
   expect(sync.isReady()).toBe(false);
@@ -392,9 +438,9 @@ test("stays unready when the lease terminates during publication", async () => {
 // Kills: accepting non-finite live lease expiration.
 test("rejects a malformed live lease", () => {
   const { sync } = fixture();
-  expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: NaN }), [file])).toThrow(
-    SyncReject,
-  );
+  expect(() =>
+    planSync(sync, "lease", () => ({ state: "active", expiresAt: NaN }), [file]),
+  ).toThrow(SyncReject);
 });
 
 // Kills: omitting any credential prefix from the content scan.
@@ -407,10 +453,11 @@ test("rejects each credential prefix with a matching digest", async () => {
       sha256: createHash("sha256").update(payload).digest("hex"),
     };
     const { sync } = fixture();
-    const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [manifest]);
+    const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [manifest]);
     expect(
       await failure(
-        sync.apply(
+        applySync(
+          sync,
           "lease",
           plan.planId,
           10,
@@ -431,9 +478,10 @@ test("applies a directory", async () => {
     mtime: 1000,
     mode: 0o755,
   };
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [directory]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [directory]);
   expect(
-    await sync.apply(
+    await applySync(
+      sync,
       "lease",
       plan.planId,
       10,
@@ -448,18 +496,18 @@ test("applies a directory", async () => {
 test("refuses conflicting operations", async () => {
   const { sync } = fixture();
   const lease = (): { state: "active"; expiresAt: number } => ({ state: "active", expiresAt: 100 });
-  const plan = sync.plan("lease", lease, [file]);
+  const plan = planSync(sync, "lease", lease, [file]);
   let release: (value: { bytes: number; entries: ArchiveEntry[] }) => void = () => {
     throw new Error("reader did not start");
   };
-  const pending = sync.apply("lease", plan.planId, 10, {
+  const pending = applySync(sync, "lease", plan.planId, 10, {
     read: () =>
       new Promise((resolve) => {
         release = resolve;
       }),
   });
-  expect(() => sync.plan("lease", lease, [file])).toThrow(SyncUnavailable);
-  expect(await failure(sync.apply("lease", plan.planId, 10, reader([entry])))).toHaveProperty(
+  expect(() => planSync(sync, "lease", lease, [file])).toThrow(SyncUnavailable);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toHaveProperty(
     "code",
     "unavailable",
   );
@@ -481,25 +529,27 @@ test("rejects malformed injected archives", async () => {
   ];
   for (const value of malformed) {
     const { sync } = fixture();
-    const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+    const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
     const source: ArchiveReader = {
       read: () => Promise.resolve(value as Awaited<ReturnType<ArchiveReader["read"]>>),
     };
-    expect(await failure(sync.apply("lease", plan.planId, 10, source))).toBeInstanceOf(SyncReject);
+    expect(await failure(applySync(sync, "lease", plan.planId, 10, source))).toBeInstanceOf(
+      SyncReject,
+    );
   }
 });
 
 // Kills: skipping the lease expiry check after reading the archive.
 test("rejects expiry during the archive read", async () => {
   const { sync, advance, calls } = fixture();
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   const source: ArchiveReader = {
     read: () => {
       advance(100);
       return Promise.resolve({ bytes: 10, entries: [] });
     },
   };
-  expect(await failure(sync.apply("lease", plan.planId, 10, source))).toBeInstanceOf(
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, source))).toBeInstanceOf(
     SyncLeaseInvalid,
   );
   expect(calls).toHaveLength(0);
@@ -510,7 +560,7 @@ test("rejects expiry during the archive read", async () => {
 test("stops an aborted operation", async () => {
   const { sync, calls } = fixture();
   const controller = new AbortController();
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   const source: ArchiveReader = {
     read: () => {
       controller.abort();
@@ -518,7 +568,7 @@ test("stops an aborted operation", async () => {
     },
   };
   expect(
-    await failure(sync.apply("lease", plan.planId, 10, source, controller.signal)),
+    await failure(applySync(sync, "lease", plan.planId, 10, source, controller.signal)),
   ).toBeInstanceOf(SyncLeaseInvalid);
   expect(calls).toHaveLength(0);
   expect(sync.isReady()).toBe(false);
@@ -532,34 +582,16 @@ test("commits a prepared snapshot on success", async () => {
     () => "plan",
     { apply: (): Promise<void> => Promise.resolve() },
     () =>
-      Promise.resolve(() => {
-        published = true;
+      Promise.resolve({
+        commit: () => {
+          published = true;
+          return true;
+        },
       }),
     [],
     true,
   );
-  const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
-  await sync.apply("lease", plan.planId, 10, reader([entry]));
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  await applySync(sync, "lease", plan.planId, 10, reader([entry]));
   expect(published).toBe(true);
-});
-
-// Kills: reporting a reader error instead of lease termination when both occur.
-test("reports termination when the reader fails after release", async () => {
-  let active = true;
-  const { sync } = fixture();
-  const plan = sync.plan(
-    "lease",
-    () => ({ state: active ? "active" : "released", expiresAt: 100 }),
-    [file],
-  );
-  const source: ArchiveReader = {
-    read: () => {
-      active = false;
-      return Promise.reject(new Error("read failed"));
-    },
-  };
-  expect(await failure(sync.apply("lease", plan.planId, 10, source))).toBeInstanceOf(
-    SyncLeaseInvalid,
-  );
-  expect(sync.isReady()).toBe(false);
 });

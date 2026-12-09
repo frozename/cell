@@ -20,6 +20,21 @@ export interface LeaseState {
   expiresAt: number;
 }
 
+/**
+ * Stages a snapshot without publishing it. The returned commit must atomically
+ * recheck the given lease and signal with publication, and return false or throw
+ * without publishing if the lease is inactive, expired or the signal is aborted.
+ * The lease lifecycle and commit must share the synchronization that makes that
+ * check and publication indivisible. Staging must never publish on its own.
+ */
+export type WorkspacePublisher = (
+  manifest: readonly ManifestEntry[],
+  lease: string,
+  leaseState: () => LeaseState,
+  signal: AbortSignal,
+) => Promise<{ commit(): boolean }>;
+
+/** An applier must stop mutating when the lease signal aborts. */
 export interface WorkspaceApplier {
   apply(
     uploads: readonly ArchiveEntry[],
@@ -35,7 +50,6 @@ export interface ArchiveReader {
 interface Plan {
   lease: string;
   generation: number;
-  leaseState: () => LeaseState;
   response: SyncPlanResponse;
   manifest: ManifestEntry[];
 }
@@ -71,9 +85,8 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
     entry.type !== planned.type ||
     sparse !== false ||
     typeof entry.mtime !== "string" ||
-    !Number.isInteger(entry.mode) ||
-    entry.mode < 0 ||
-    entry.mode > 0o777 ||
+    (planned.type !== "symlink" &&
+      (!Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777)) ||
     entry.size !== planned.size ||
     (planned.type !== "symlink" && entry.mode !== planned.mode) ||
     !(entry.data instanceof Uint8Array) ||
@@ -122,6 +135,15 @@ function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: nu
   if (wanted.size !== 0 || !Number.isSafeInteger(bytes) || bytes < 0 || bytes > 536870912) reject();
 }
 
+function manifestInput(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return (value as unknown[]).map((entry) =>
+    typeof entry === "object" && entry !== null && "type" in entry && entry.type === "symlink"
+      ? { ...entry, mode: 0 }
+      : entry,
+  );
+}
+
 export class WorkspaceSync {
   private current: Plan | undefined;
   private readonly ids = new Set<string>();
@@ -133,16 +155,13 @@ export class WorkspaceSync {
   private readonly now: () => number;
   private readonly nextId: () => string;
   private readonly applier: WorkspaceApplier;
-  private readonly publish: (
-    manifest: readonly ManifestEntry[],
-    signal?: AbortSignal,
-  ) => Promise<() => void>;
+  private readonly publish: WorkspacePublisher;
 
   constructor(
     now: () => number,
     nextId: () => string,
     applier: WorkspaceApplier,
-    publish: (manifest: readonly ManifestEntry[], signal?: AbortSignal) => Promise<() => void>,
+    publish: WorkspacePublisher,
     initial: readonly ManifestEntry[] = [],
     ready = false,
   ) {
@@ -164,12 +183,14 @@ export class WorkspaceSync {
     desired: ManifestEntry[],
     inspected?: ManifestEntry[],
   ): SyncPlanResponse {
-    if (this.busy) throw new SyncUnavailable();
-    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: desired });
     this.checkLease(leaseState);
+    if (this.busy) throw new SyncUnavailable();
+    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: manifestInput(desired) });
     if (!parsed.success) reject();
     if (this.needsInspection || inspected !== undefined) {
-      const actual = SyncPlanRequestSchema.shape.args.safeParse({ manifest: inspected });
+      const actual = SyncPlanRequestSchema.shape.args.safeParse({
+        manifest: manifestInput(inspected),
+      });
       if (!actual.success) reject();
       this.snapshot = actual.data.manifest;
       this.needsInspection = false;
@@ -181,7 +202,6 @@ export class WorkspaceSync {
     this.current = {
       lease,
       generation: this.generation,
-      leaseState,
       response,
       manifest: parsed.data.manifest,
     };
@@ -203,7 +223,8 @@ export class WorkspaceSync {
       !("state" in state) ||
       !("expiresAt" in state) ||
       typeof state.expiresAt !== "number" ||
-      !Number.isFinite(state.expiresAt) ||
+      !Number.isSafeInteger(state.expiresAt) ||
+      state.expiresAt < 0 ||
       !Number.isFinite(now) ||
       (state.state !== "active" &&
         state.state !== "released" &&
@@ -216,13 +237,31 @@ export class WorkspaceSync {
       throw new SyncLeaseInvalid();
   }
 
+  private async untilTermination<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+    let abort = (): void => undefined;
+    const stopped = new Promise<never>((_resolve, rejectOperation) => {
+      abort = (): void => {
+        rejectOperation(new SyncLeaseInvalid());
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    try {
+      return await Promise.race([operation, stopped]);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
   async apply(
     lease: string,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
     planId: string,
     bytes: number,
     reader: ArchiveReader,
-    signal?: AbortSignal,
   ): Promise<{ applied: number; bytes: number }> {
+    this.checkLease(leaseState, signal);
     if (this.busy) throw new SyncUnavailable();
     const plan = this.current;
     if (
@@ -231,13 +270,13 @@ export class WorkspaceSync {
       plan.generation !== this.generation
     )
       reject();
-    this.checkLease(plan.leaseState, signal);
+    this.checkLease(leaseState, signal);
     this.current = undefined;
     this.busy = true;
     try {
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 536870912) reject();
-      const archive: unknown = await reader.read(signal);
-      this.checkLease(plan.leaseState, signal);
+      const archive: unknown = await this.untilTermination(reader.read(signal), signal);
+      this.checkLease(leaseState, signal);
       if (
         typeof archive !== "object" ||
         archive === null ||
@@ -250,25 +289,37 @@ export class WorkspaceSync {
       const raw: unknown[] = archive.entries;
       validateArchive(plan, raw as ArchiveEntry[], bytes);
       const entries = structuredClone(raw) as ArchiveEntry[];
-      this.checkLease(plan.leaseState, signal);
+      this.checkLease(leaseState, signal);
       this.ready = false;
       this.generation += 1;
       this.needsInspection = true;
-      await this.applier.apply(entries, plan.response.remove, signal);
-      this.checkLease(plan.leaseState, signal);
-      const commit = await this.publish(structuredClone(plan.manifest), signal);
+      await this.untilTermination(
+        this.applier.apply(entries, plan.response.remove, signal),
+        signal,
+      );
+      this.checkLease(leaseState, signal);
+      const commit = await this.untilTermination(
+        this.publish(structuredClone(plan.manifest), lease, leaseState, signal),
+        signal,
+      );
       const candidate: unknown = commit;
-      this.checkLease(plan.leaseState, signal);
-      if (typeof candidate !== "function") reject();
-      commit();
-      this.checkLease(plan.leaseState, signal);
+      this.checkLease(leaseState, signal);
+      if (
+        typeof candidate !== "object" ||
+        candidate === null ||
+        !("commit" in candidate) ||
+        typeof candidate.commit !== "function"
+      )
+        reject();
+      if (!commit.commit()) reject();
+      this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.needsInspection = false;
       this.ready = true;
       return { applied: entries.length, bytes };
     } catch (error) {
       try {
-        this.checkLease(plan.leaseState, signal);
+        this.checkLease(leaseState, signal);
       } catch (leaseError) {
         this.ready = false;
         this.needsInspection = true;

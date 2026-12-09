@@ -9,5 +9,6 @@ export {
   SyncReject,
   SyncUnavailable,
   type WorkspaceApplier,
+  type WorkspacePublisher,
   WorkspaceSync,
 } from "./sync.js";
