@@ -1,5 +1,18 @@
 import { Database } from "bun:sqlite";
 
+export {
+  type ControlCredentialVerifier,
+  type ControlSignatureAlgorithm,
+  decodeControlClaims,
+  type ExecTokenVerification,
+  isCredentialValue,
+  loadExecTokenSecret,
+  mintExecToken,
+  redactCredentials,
+  verifyControlCredential,
+  verifyExecToken,
+} from "./credentials.js";
+
 export type LeaseState = "active" | "released" | "expired" | "preempted";
 export type Lease = {
   id: string;

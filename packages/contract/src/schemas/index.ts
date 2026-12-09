@@ -1,5 +1,6 @@
 export {
   ExecTokenSchema,
+  matchesCappedExecExpiry,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
   type SandboxClientProcedure,
