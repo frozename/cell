@@ -1,0 +1,190 @@
+import type { DataPlaneVerb, SandboxExecClaimsV1 } from "@cell/contract";
+
+import { mintExecToken } from "../src/credentials.js";
+import {
+  type DataPlaneDependencies,
+  type DataPlaneLease,
+  type DataPlaneVerbHandlers,
+  handleDataPlane,
+} from "../src/data-plane/index.js";
+
+export const key = new Uint8Array(32).fill(7);
+export const claims = {
+  aud: "cell:sandbox-exec",
+  v: 1,
+  leaseId: "a".repeat(32),
+  node: "node-a",
+  client: "client-a",
+  kind: "check",
+  class: "small",
+  workspaceKey: "workspace-a",
+  iat: 1000,
+  exp: 1200,
+  verbs: [
+    "hello",
+    "version",
+    "probe",
+    "sync-plan",
+    "sync-apply",
+    "prepare",
+    "exec",
+    "run",
+    "signal",
+    "gc",
+  ],
+} satisfies SandboxExecClaimsV1;
+
+export const lease = {
+  id: claims.leaseId,
+  client: claims.client,
+  node: claims.node,
+  kind: claims.kind,
+  classId: claims.class,
+  workspaceKey: claims.workspaceKey,
+  expiresAt: claims.exp,
+  state: "active",
+  liveVerbs: claims.verbs,
+  implementedVerbs: claims.verbs,
+  flavour: "linux-container",
+  root: "/workspace",
+  limits: { timeoutS: 5, outputMaxBytes: 1024 },
+  toolchains: { bun: ["1.4.3"] },
+  canServe: true,
+} satisfies DataPlaneLease;
+
+export const execArgs = {
+  execId: "invocation-a",
+  argv: ["check"],
+  cwd: ".",
+  env: {},
+  timeoutS: 1,
+  outputMaxBytes: 64,
+  stdin: null,
+};
+export const prepareArgs = { lockfileDigest: "a".repeat(64), bun: "1.4.3", gitContext: null };
+export const encode = (value: string): Uint8Array => new TextEncoder().encode(value);
+
+export function token(overrides: Partial<SandboxExecClaimsV1> = {}): string {
+  const value = { ...claims, ...overrides };
+  return mintExecToken({ key, claims: value, leaseExpiresAt: value.exp });
+}
+
+export function line(verb: DataPlaneVerb, args: unknown = {}, execToken = token()): string {
+  return `${JSON.stringify({ verb, args, execToken })}\n`;
+}
+
+type Options = {
+  chunks: readonly Uint8Array[];
+  command: string;
+  clientId?: string;
+  record?: DataPlaneLease | null;
+  node?: string;
+  now?: number;
+  admissionNow?: number;
+  admissionRecord?: DataPlaneLease;
+  maintenance?: boolean;
+  ready?: boolean;
+  busy?: boolean;
+  begin?: DataPlaneDependencies["leaseStore"]["begin"];
+  handlers?: Partial<DataPlaneVerbHandlers>;
+};
+
+export type ExchangeResult = {
+  sshExit: number;
+  stdout: string;
+  stderr: string;
+  calls: string[];
+  pulls: number;
+};
+
+export async function exchange(options: Options): Promise<ExchangeResult> {
+  const calls: string[] = [];
+  const stdout: Uint8Array[] = [];
+  const stderr: Uint8Array[] = [];
+  const chunks = options.chunks.values();
+  let pulls = 0;
+  let admitting = false;
+  const stdin = new ReadableStream<Uint8Array>(
+    {
+      pull(controller): void {
+        pulls++;
+        const item = chunks.next();
+        if (item.done === true) controller.close();
+        else controller.enqueue(item.value);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const deps: DataPlaneDependencies = {
+    node: options.node ?? claims.node,
+    execTokenKey: key,
+    now(): number {
+      calls.push("clock");
+      if (admitting && options.admissionNow !== undefined) return options.admissionNow;
+      return options.now ?? 1000;
+    },
+    hasMaintenanceGrant(client) {
+      calls.push(`maintenance ${client}`);
+      return options.maintenance ?? false;
+    },
+    leaseStore: {
+      lookup(id): DataPlaneLease | undefined {
+        calls.push(`lookup ${id}`);
+        return options.record === null ? undefined : (options.record ?? lease);
+      },
+      begin(operation, check): ReturnType<DataPlaneDependencies["leaseStore"]["begin"]> {
+        admitting = true;
+        calls.push(
+          `begin ${String(operation.requiresReadyWorkspace)} ${String(operation.exclusive)}`,
+        );
+        const current = options.admissionRecord ?? options.record ?? lease;
+        const outcome = check(current);
+        if (outcome !== undefined) return { ok: false, code: outcome };
+        if (options.begin !== undefined) return options.begin(operation, check);
+        if (
+          (operation.requiresReadyWorkspace && options.ready === false) ||
+          (operation.exclusive && options.busy === true)
+        ) {
+          return { ok: false, code: "unavailable" };
+        }
+        return { ok: true, signal: new AbortController().signal, finish: () => undefined };
+      },
+    },
+    handlers: {
+      async structured(request, ctx) {
+        calls.push(`handle ${request.verb}`);
+        if (options.handlers?.structured !== undefined)
+          return await options.handlers.structured(request, ctx);
+        return { ok: false, error: { code: "reject", sshExit: 65, message: "Policy refused" } };
+      },
+      async exec(request, ctx) {
+        calls.push(`handle ${request.verb}`);
+        if (options.handlers?.exec !== undefined) return await options.handlers.exec(request, ctx);
+        return {
+          ok: false,
+          error: { code: "reject", sshExit: 65, message: "Policy refused" },
+          outputLimited: false,
+        };
+      },
+    },
+  };
+  const sshExit = await handleDataPlane({
+    clientId: options.clientId ?? claims.client,
+    originalCommand: options.command,
+    stdin,
+    stdout: (bytes) => stdout.push(bytes.slice()),
+    stderr: (bytes) => stderr.push(bytes.slice()),
+    deps,
+  });
+  return {
+    sshExit,
+    get stdout(): string {
+      return Buffer.concat(stdout).toString();
+    },
+    get stderr(): string {
+      return Buffer.concat(stderr).toString();
+    },
+    calls,
+    pulls,
+  };
+}

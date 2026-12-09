@@ -275,6 +275,12 @@ export const SyncPlanRequestSchema = request(
       .refine(confinedManifestLinks, "Unsafe symlink target"),
   }),
 );
+const syncPlanWireArgs = z.strictObject({ manifest: z.array(z.unknown()) });
+export function parseSyncPlanWireArgs(
+  value: unknown,
+): z.infer<typeof syncPlanWireArgs> | undefined {
+  return syncPlanWireArgs.safeParse(value).data;
+}
 const sourcePaths = z
   .array(workspacePath.refine(unmanagedSourcePath, "Managed path"))
   .refine(sortedPaths, "Expected UTF-8 byte order");
@@ -283,12 +289,18 @@ export const SyncPlanResponseSchema = z.strictObject({
   need: sourcePaths,
   remove: sourcePaths,
 });
+const syncApplyWireArgs = z.strictObject({
+  planId: Identifier,
+  bytes: NonnegativeInt,
+});
+export function parseSyncApplyWireArgs(
+  value: unknown,
+): z.infer<typeof syncApplyWireArgs> | undefined {
+  return syncApplyWireArgs.safeParse(value).data;
+}
 export const SyncApplyRequestSchema = request(
   z.literal("sync-apply"),
-  z.strictObject({
-    planId: Identifier,
-    bytes: transferBytes,
-  }),
+  syncApplyWireArgs.extend({ bytes: transferBytes }),
 );
 export const SyncApplyResponseSchema = z.strictObject({
   applied: NonnegativeInt,
@@ -314,13 +326,33 @@ const childText = z
   .string()
   .refine((value) => !value.includes("\0"), "Unexpected NUL in command data")
   .refine(hasNoCredentialContent, "Credential content in command data");
-export const ExecArgsSchema = z.strictObject({
+const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Policy needs every own key; copying through a Zod record drops the prototype setter name.
+const wireEnv = z.custom<Record<string, string>>(
+  (value) =>
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.entries(value).every(([key, text]) => envName.test(key) && typeof text === "string"),
+);
+const execWireArgs = z.strictObject({
   execId: OpaqueCursor,
-  argv: z.tuple([childText.min(1)], childText),
-  cwd: directoryBase.refine(hasNoCredentialContent, "Credential content in cwd"),
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), childText),
+  argv: z
+    .tuple([z.string().min(1)], z.string())
+    .refine((argv) => argv.every((arg) => !arg.includes("\0")), "Unexpected NUL in argv"),
+  cwd: directoryBase,
+  env: wireEnv,
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
+  stdin: z.string().nullable(),
+});
+export function parseExecWireArgs(value: unknown): z.infer<typeof execWireArgs> | undefined {
+  return execWireArgs.safeParse(value).data;
+}
+export const ExecArgsSchema = execWireArgs.omit({ stdin: true }).extend({
+  argv: z.tuple([childText.min(1)], childText),
+  cwd: directoryBase.refine(hasNoCredentialContent, "Credential content in cwd"),
+  env: z.record(z.string().regex(envName), childText),
 });
 
 export const ExecRequestSchema = request(

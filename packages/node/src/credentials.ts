@@ -97,28 +97,23 @@ function matchesLease(claims: SandboxExecClaimsV1, lease: ExecLeaseBinding): boo
 export function verifyExecToken(input: {
   readonly token: string;
   readonly key: Uint8Array;
-  readonly lease: ExecLeaseBinding | undefined;
+  readonly lease:
+    ExecLeaseBinding | undefined | ((claims: SandboxExecClaimsV1) => ExecLeaseBinding | undefined);
   readonly verb: DataPlaneVerb;
   readonly now: number;
+  readonly hasMaintenanceGrant?: () => boolean;
 }): ExecTokenVerification {
-  const [payload, tag, ...extra] = input.token.split(".");
-  if (
-    payload === undefined ||
-    tag === undefined ||
-    extra.length !== 0 ||
-    input.key.byteLength < minExecTokenKeyBytes ||
-    !validMac(input.key, payload, tag)
-  ) {
+  const separator = input.token.indexOf(".");
+  if (separator < 0 || input.key.byteLength < minExecTokenKeyBytes) return invalidLease;
+  if (!validMac(input.key, input.token.slice(0, separator), input.token.slice(separator + 1))) {
     return invalidLease;
   }
   const claims = decodeExecToken(input.token);
-  const { lease, now, verb } = input;
-  if (
-    claims === undefined ||
-    lease === undefined ||
-    !matchesLease(claims, lease) ||
-    !(claims.iat <= now && now < claims.exp && now < lease.expiresAt)
-  ) {
+  if (claims === undefined) return invalidLease;
+  const { now, verb } = input;
+  if (!(claims.iat <= now && now < claims.exp)) return invalidLease;
+  const lease = typeof input.lease === "function" ? input.lease(claims) : input.lease;
+  if (lease === undefined || !matchesLease(claims, lease) || !(now < lease.expiresAt)) {
     return invalidLease;
   }
   if (lease.state === "preempted") return preempted;
@@ -126,7 +121,7 @@ export function verifyExecToken(input: {
   if (
     !claims.verbs.includes(verb) ||
     !lease.liveVerbs.includes(verb) ||
-    (verb === "gc" && !lease.maintenanceGranted)
+    (verb === "gc" && !(input.hasMaintenanceGrant?.() ?? lease.maintenanceGranted))
   ) {
     return rejected;
   }
