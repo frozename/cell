@@ -2,7 +2,9 @@ import type {
   ArchiveEntry,
   IsolationLeaseOptions,
   IsolationUnit,
+  LeaseState,
   WorkspaceApplier,
+  WorkspacePublisher,
 } from "@cell/executor";
 
 import {
@@ -323,6 +325,159 @@ test("WorkspaceSync holds one pause through removals, installations and manifest
     expect(commits).toBe(1);
     expect(sync.isReady()).toBe(true);
     expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toEqual(["unpause"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+function replacementSync(
+  applier: WorkspaceApplier,
+  lease: () => LeaseState,
+  signal: AbortSignal,
+  publish: WorkspacePublisher,
+): Promise<{ applied: number; bytes: number }> {
+  const metadata = { mode: 0o640, mtime: 10123, type: "file" } as const;
+  const before = {
+    ...metadata,
+    path: "old",
+    size: 6,
+    sha256: createHash("sha256").update("before").digest("hex"),
+  };
+  const after = {
+    ...metadata,
+    path: "new",
+    size: 3,
+    sha256: createHash("sha256").update("abc").digest("hex"),
+  };
+  const sync = new WorkspaceSync(
+    () => 1,
+    () => "plan",
+    applier,
+    publish,
+    [before],
+    true,
+  );
+  const plan = sync.plan("sync", lease, [after]);
+  expect(plan).toMatchObject({ need: ["new"], remove: ["old"] });
+  return sync.apply("sync", lease, signal, plan.planId, 3, {
+    read: () => Promise.resolve({ bytes: 3, entries: [file("new")] }),
+  });
+}
+
+// Kills: admitting publication after the lease or request ends during staging.
+test.each(["abort", "release"] as const)(
+  "%s before the publication permit preserves the previous tree and manifest",
+  async (action) => {
+    const state = await fixture();
+    const abort = new AbortController();
+    const lease: LeaseState = { state: "active", expiresAt: 100 };
+    let manifest = "old";
+    const stage = join(state.parent, ".stage");
+    const key = createHash("sha256").update("sync").digest("hex");
+    try {
+      await writeFile(join(state.workspace, "old"), "before");
+      const applied = replacementSync(
+        state.applier,
+        () => lease,
+        abort.signal,
+        async () => {
+          expect(await readdir(join(stage, key))).toEqual(["0"]);
+          expect(await readdir(state.workspace)).toEqual(["old"]);
+          if (action === "abort") abort.abort();
+          else lease.state = "released";
+          return {
+            commit: (): boolean => {
+              manifest = "new";
+              return true;
+            },
+          };
+        },
+      );
+      expect(await failure(applied)).toBeInstanceOf(SyncLeaseInvalid);
+      expect(manifest).toBe("old");
+      expect(await readdir(state.workspace)).toEqual(["old"]);
+      expect(await readFile(join(state.workspace, "old"), "utf8")).toBe("before");
+      expect(await readdir(stage)).toEqual([]);
+      expect(await readFile(state.argvLog, "utf8")).toMatch(/^unpause$/m);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
+
+// Kills: late markers, early clearance, or resuming a unit when publication fails.
+test.each(["commit", "crash"] as const)(
+  "a durable lease marker survives publication until manifest %s",
+  async (outcome) => {
+    const state = await fixture();
+    const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
+    const interrupted = new Error("simulated publisher crash");
+    const key = createHash("sha256").update("sync").digest("hex");
+    const marker = join(state.parent, ".stage", `${key}.publish`);
+    const signal = new AbortController().signal;
+    try {
+      await writeFile(join(state.workspace, "old"), "before");
+      expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(false);
+      const result = replacementSync(state.applier, lease, signal, async () => {
+        expect((await lstat(marker)).isFile()).toBe(true);
+        expect(await readdir(state.workspace)).toEqual(["old"]);
+        return {
+          commit: (): boolean => {
+            expect(readdirSync(state.workspace)).toEqual(["new"]);
+            expect(readFileSync(marker, "utf8")).toBe("");
+            if (outcome === "crash") throw interrupted;
+            return true;
+          },
+        };
+      });
+      if (outcome === "crash") expect(await failure(result)).toBe(interrupted);
+      else expect(await result).toEqual({ applied: 1, bytes: 3 });
+      const unpaused = /^unpause$/m.test(await readFile(state.argvLog, "utf8"));
+      expect(unpaused).toBe(outcome === "commit");
+      await state.unit.cleanup();
+      expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(outcome === "crash");
+      expect(await state.backend.hasUnfinishedWorkspacePublish("other-lease")).toBe(false);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
+
+// Kills: erasing a previous publish marker when a replacement sync is denied.
+test("an aborted resync keeps the marker from the previous interrupted publish", async () => {
+  const state = await fixture();
+  const abort = new AbortController();
+  const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  try {
+    const stage = join(state.parent, ".stage");
+    await mkdir(stage, { mode: 0o700 });
+    const key = createHash("sha256").update("sync").digest("hex");
+    const name = `${key}.publish`;
+    await writeFile(join(stage, name), "", { mode: 0o600 });
+    await writeFile(join(state.workspace, "old"), "before");
+    const result = replacementSync(state.applier, lease, abort.signal, () => {
+      abort.abort();
+      return Promise.resolve({ commit: () => false });
+    });
+    expect(await failure(result)).toBeInstanceOf(SyncLeaseInvalid);
+    expect(await readdir(stage)).toEqual([name]);
+    expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(true);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: following a marker symlink, or treating malformed marker state as a clean workspace.
+test("the restart check rejects a symlink instead of following it", async () => {
+  const state = await fixture();
+  try {
+    const stage = join(state.parent, ".stage");
+    await mkdir(stage, { mode: 0o700 });
+    const key = createHash("sha256").update("sync").digest("hex");
+    await symlink("missing", join(stage, `${key}.publish`));
+    expect(await failure(state.backend.hasUnfinishedWorkspacePublish("sync"))).toBeInstanceOf(
+      SyncUnavailable,
+    );
   } finally {
     await cleanup(state.root);
   }

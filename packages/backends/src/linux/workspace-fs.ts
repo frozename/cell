@@ -5,7 +5,7 @@ import {
   type WorkspaceStorageBudget,
 } from "@cell/executor";
 import { dlopen, read } from "bun:ffi";
-import { constants, fchmod, fchown, fstat, write } from "node:fs";
+import { constants, fchmod, fchown, fstat, fsync, write } from "node:fs";
 import { opendir, statfs } from "node:fs/promises";
 import { constants as os } from "node:os";
 import { getuid } from "node:process";
@@ -20,6 +20,7 @@ const freshFileFlags =
 const stat = promisify(fstat);
 const chmod = promisify(fchmod);
 const chown = promisify(fchown);
+const sync = promisify(fsync);
 
 export type Identity = { readonly uid: number; readonly gid: number };
 
@@ -223,6 +224,72 @@ export class WorkspaceFilesystem {
     } catch (error) {
       this.closeFd(stageFd);
       throw error;
+    }
+  }
+
+  private openPublishMarker(stageFd: number, key: string): number | undefined {
+    const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_RDONLY;
+    const fd = this.native.openat(stageFd, component(`${key}.publish`), flags, 0);
+    if (fd >= 0) return fd;
+    const code = this.native.errno();
+    if (code !== os.errno.ENOENT) filesystemFailure(code);
+    return undefined;
+  }
+
+  private async checkPublishMarker(fd: number): Promise<void> {
+    const entry = await stat(fd);
+    if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== getuid?.()) throw new SyncReject();
+  }
+
+  async markPublish(stageFd: number, parentFd: number, key: string): Promise<boolean> {
+    const created = this.native.openat(stageFd, component(`${key}.publish`), freshFileFlags, 0o600);
+    if (created < 0 && this.native.errno() !== os.errno.EEXIST)
+      filesystemFailure(this.native.errno());
+    const fd = created >= 0 ? created : this.openPublishMarker(stageFd, key);
+    if (fd === undefined) throw new SyncUnavailable("workspace publish marker disappeared");
+    try {
+      if (created >= 0) await chmod(fd, 0o600);
+      await this.checkPublishMarker(fd);
+      await sync(fd);
+      await sync(stageFd);
+      // A newly created .stage must survive a crash too.
+      await sync(parentFd);
+      return created >= 0;
+    } finally {
+      this.closeFd(fd);
+    }
+  }
+
+  async clearPublishMarker(stageFd: number, key: string): Promise<void> {
+    const fd = this.openPublishMarker(stageFd, key);
+    if (fd === undefined) return;
+    try {
+      await this.checkPublishMarker(fd);
+      this.removeEntry(stageFd, `${key}.publish`);
+      await sync(stageFd);
+    } finally {
+      this.closeFd(fd);
+    }
+  }
+
+  async publishMarker(parentFd: number, key: string, clear: boolean): Promise<boolean> {
+    const stageFd = await this.checkedStage(parentFd);
+    if (stageFd === undefined) return false;
+    try {
+      if (clear) {
+        await this.clearPublishMarker(stageFd, key);
+        return false;
+      }
+      const fd = this.openPublishMarker(stageFd, key);
+      if (fd === undefined) return false;
+      try {
+        await this.checkPublishMarker(fd);
+        return true;
+      } finally {
+        this.closeFd(fd);
+      }
+    } finally {
+      this.closeFd(stageFd);
     }
   }
 

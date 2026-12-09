@@ -1,3 +1,4 @@
+import type { ManifestEntry } from "@cell/contract";
 import type {
   ArchiveEntry,
   IsolationLeaseOptions,
@@ -5,8 +6,9 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncQuota, SyncReject } from "@cell/executor";
+import { SyncLeaseInvalid, SyncQuota, SyncReject, WorkspaceSync } from "@cell/executor";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -196,3 +198,63 @@ test("real Podman applies 2,000 files in under 15 seconds", async () => {
     ).toBe("2000");
   });
 }, 60_000);
+
+function manifestFile(path: string, contents: string): ManifestEntry {
+  return {
+    path,
+    type: "file",
+    mode: 0o640,
+    mtime: 10_123,
+    size: Buffer.byteLength(contents),
+    sha256: createHash("sha256").update(contents).digest("hex"),
+  };
+}
+
+// Kills: losing the old tree on a pre-commit abort or failing to publish replacements into the mounted workspace.
+test.each(["commit", "abort"] as const)(
+  "real Podman exec reads the exact tree after WorkspaceSync %s",
+  async (action) => {
+    const leaseId = `sync-d10-${action}`;
+    await withWorkspace(leaseId, async (unit, applier) => {
+      const abort = new AbortController();
+      const lease = () => ({ state: "active", expiresAt: 100 }) as const;
+      let planId = 0;
+      let committed: readonly ManifestEntry[] = [];
+      const sync = new WorkspaceSync(
+        () => 1,
+        () => String(++planId),
+        applier,
+        (manifest) => {
+          if (action === "abort" && manifest[0]?.path === "new") abort.abort();
+          return Promise.resolve({
+            commit: (): boolean => {
+              committed = manifest;
+              return true;
+            },
+          });
+        },
+      );
+      const apply = async (path: string, content: string): Promise<void> => {
+        const plan = sync.plan(leaseId, lease, [manifestFile(path, content)]);
+        const entry = file(path, content);
+        await sync.apply(leaseId, lease, abort.signal, plan.planId, entry.size, {
+          read: () => Promise.resolve({ bytes: entry.size, entries: [entry] }),
+        });
+      };
+      await apply("old", "before");
+      const replaced = apply("new", "after");
+      if (action === "abort")
+        expect(await replaced.catch((error: unknown) => error)).toBeInstanceOf(SyncLeaseInvalid);
+      else await replaced;
+      const expected = action === "abort" ? "old" : "new";
+      expect(committed.map(({ path }) => path)).toEqual([expected]);
+      expect(await runInUnit(unit, "list-synced", ["find", ".", "-mindepth", "1"])).toBe(
+        `./${expected}\n`,
+      );
+      expect(await runInUnit(unit, "read-synced", ["cat", expected])).toBe(
+        action === "abort" ? "before" : "after",
+      );
+    });
+  },
+  60_000,
+);

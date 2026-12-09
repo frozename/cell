@@ -1,6 +1,7 @@
-import type { WorkspaceApplier } from "@cell/executor";
+import type { PrepareWorkspacePublication, WorkspaceApplier } from "@cell/executor";
 
 import { SyncLeaseInvalid, SyncUnavailable } from "@cell/executor";
+import { dirname } from "node:path";
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
@@ -13,6 +14,7 @@ import {
   settledWithin,
   untilWorkspaceAbort,
   WorkspaceHelperUnproven,
+  workspaceMarkerAction,
 } from "./workspace-helper-process.js";
 import {
   type RemainingStorage,
@@ -84,6 +86,7 @@ type IsolatedBatch = (
   batch: WorkspaceUpload,
   signal: AbortSignal | undefined,
   commit?: (signal: AbortSignal) => Promise<void>,
+  prepare?: PrepareWorkspacePublication,
 ) => Promise<void>;
 
 interface WorkspaceLeaseControls {
@@ -116,29 +119,57 @@ async function changePause(
 }
 
 export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
-  const { leaseId, workspace, gate, command, timeoutMs } = controls;
-  return async (batch, signal, commit): Promise<void> => {
+  const { leaseId, gate } = controls;
+  return async (batch, signal, commit, prepare): Promise<void> => {
     controls.assertAvailable();
     const changes = batch.remove.length !== 0 || batch.install.length !== 0;
     if (!changes && commit === undefined) return;
     await gate.apply(leaseId, signal, async (active) => {
-      await whilePaused(
-        (action) => changePause(controls, action),
-        async () => {
-          if (changes) {
-            const request = command(helperArguments("apply", workspace, leaseId));
-            await runWorkspaceHelper({ ...request, timeoutMs }, batch, active);
-          }
-          checkWorkspaceLease(active);
-          if (commit !== undefined) await untilWorkspaceAbort(active, commit(active));
-          checkWorkspaceLease(active);
-        },
-      ).catch((error: unknown) => {
-        if (error instanceof WorkspaceHelperUnproven) controls.retire();
-        throw error;
-      });
+      await pausedBatch(controls, batch, changes, active, commit, prepare);
     });
   };
+}
+
+async function pausedBatch(
+  controls: WorkspaceLeaseControls,
+  batch: WorkspaceUpload,
+  changes: boolean,
+  signal: AbortSignal,
+  commit: ((signal: AbortSignal) => Promise<void>) | undefined,
+  prepare: PrepareWorkspacePublication | undefined,
+): Promise<void> {
+  const { leaseId, workspace, command, timeoutMs } = controls;
+  let unfinished = false;
+  const guarded: PrepareWorkspacePublication | undefined =
+    prepare === undefined
+      ? undefined
+      : async (active) => {
+          const admit = await prepare(active);
+          return (): boolean => {
+            unfinished = admit();
+            return unfinished;
+          };
+        };
+  await whilePaused(
+    (action) => changePause(controls, action),
+    async () => {
+      if (changes || guarded !== undefined) {
+        const action = guarded === undefined ? "apply" : "publish";
+        const request = command(helperArguments(action, workspace, leaseId));
+        await runWorkspaceHelper({ ...request, timeoutMs }, batch, signal, guarded);
+      }
+      checkWorkspaceLease(signal);
+      if (commit !== undefined) await untilWorkspaceAbort(signal, commit(signal));
+      if (guarded !== undefined)
+        await workspaceMarkerAction("clear", dirname(workspace), leaseId, command, controls.run);
+      unfinished = false;
+      checkWorkspaceLease(signal);
+    },
+    () => !unfinished,
+  ).catch((error: unknown) => {
+    if (unfinished || error instanceof WorkspaceHelperUnproven) controls.retire();
+    throw error;
+  });
 }
 
 export function workspaceApplier(
@@ -152,8 +183,8 @@ export function workspaceApplier(
     installEntries: async (entries, signal): Promise<void> => {
       await apply(workspaceUpload([], entries, remaining), signal);
     },
-    applyBatch: async (paths, entries, signal, commit): Promise<void> => {
-      await apply(workspaceUpload(paths, entries, remaining), signal, commit);
+    applyBatch: async (paths, entries, signal, commit, prepare): Promise<void> => {
+      await apply(workspaceUpload(paths, entries, remaining), signal, commit, prepare);
     },
   };
 }
@@ -161,13 +192,15 @@ export function workspaceApplier(
 async function whilePaused(
   toggle: (action: "pause" | "unpause") => Promise<void>,
   apply: () => Promise<void>,
+  canResume: () => boolean,
 ): Promise<void> {
   await toggle("pause");
   try {
     await apply();
   } catch (error) {
-    // A worker that could still be publishing must not race a resumed writer.
-    if (!(error instanceof WorkspaceHelperUnproven)) await toggle("unpause").catch(() => undefined);
+    // Never let a sandbox writer see incomplete publication or race an unproven worker.
+    if (canResume() && !(error instanceof WorkspaceHelperUnproven))
+      await toggle("unpause").catch(() => undefined);
     throw error;
   }
   await toggle("unpause");

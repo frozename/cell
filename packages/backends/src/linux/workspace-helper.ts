@@ -29,6 +29,17 @@ class WorkspaceTransaction {
     await this.input.beginPublication();
   }
 
+  private async permitPublish(stageFd: number, parentFd: number, key: string): Promise<void> {
+    const fresh = await this.fs.markPublish(stageFd, parentFd, key);
+    try {
+      await this.permit();
+    } catch (error) {
+      // EOF before authorization proves this batch never touched the live tree.
+      if (fresh) await this.fs.clearPublishMarker(stageFd, key);
+      throw error;
+    }
+  }
+
   private async removePaths(workspaceFd: number, paths: readonly string[]): Promise<void> {
     for (const path of paths) {
       await setImmediate();
@@ -105,12 +116,13 @@ class WorkspaceTransaction {
     workspaceFd: number,
     batch: WorkspaceBatch,
     owner: Identity,
+    permit: () => Promise<void>,
   ): Promise<void> {
     const ordered = batch.install.map((entry, i) => ({ entry, key: String(i) }));
     const directories = ordered.filter(({ entry }) => entry.type === "directory");
     directories.sort((a, b) => a.entry.path.split("/").length - b.entry.path.split("/").length);
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
-    await this.permit();
+    await permit();
     await this.removePaths(workspaceFd, batch.remove);
     for (const { entry, key } of [
       ...directories,
@@ -132,34 +144,45 @@ class WorkspaceTransaction {
     workspaceFd: number,
     batch: WorkspaceBatch,
     owner: Identity,
+    permit: () => Promise<void>,
   ): Promise<void> {
     const batchFd = this.fs.openBatch(stageFd, key);
     try {
-      await this.applyBatch(batchFd, workspaceFd, batch, owner);
+      await this.applyBatch(batchFd, workspaceFd, batch, owner, permit);
     } finally {
       this.fs.closeFd(batchFd);
     }
   }
 
-  async apply(path: string, key: string): Promise<void> {
+  async apply(path: string, key: string, trackPublish: boolean): Promise<void> {
     const batch = await this.input.readBatch();
     const workspace = this.fs.openWorkspace(path);
     try {
-      if (batch.install.length === 0) {
+      if (batch.install.length === 0 && !trackPublish) {
         await this.permit();
         await this.removePaths(workspace.workspaceFd, batch.remove);
         return;
       }
-      await this.fs.preflight(workspace, { bytes: batch.bytes, entries: batch.install.length });
+      await this.fs.preflight(workspace, {
+        bytes: batch.bytes,
+        entries: batch.install.length + Number(trackPublish),
+      });
       const owner = await this.fs.workspaceOwner(workspace.workspaceFd);
       const stageFd = await this.fs.openStage(workspace.parentFd, key);
       try {
-        await this.applyStagedBatch(stageFd, key, workspace.workspaceFd, batch, owner).catch(
-          async (error: unknown) => {
-            await this.fs.sweepBatch(stageFd, key).catch(() => undefined);
-            throw error;
-          },
-        );
+        const permit = (): Promise<void> =>
+          trackPublish ? this.permitPublish(stageFd, workspace.parentFd, key) : this.permit();
+        await this.applyStagedBatch(
+          stageFd,
+          key,
+          workspace.workspaceFd,
+          batch,
+          owner,
+          permit,
+        ).catch(async (error: unknown) => {
+          await this.fs.sweepBatch(stageFd, key).catch(() => undefined);
+          throw error;
+        });
         await this.fs.sweepBatch(stageFd, key);
         this.input.check();
       } finally {
@@ -172,18 +195,21 @@ class WorkspaceTransaction {
   }
 }
 
-async function run(fs: WorkspaceFilesystem): Promise<void> {
+async function run(fs: WorkspaceFilesystem): Promise<number> {
   const [, , action, path, key] = Bun.argv;
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
-  if (action === "apply") {
-    await new WorkspaceTransaction(fs).apply(path, key);
-    return;
+  if (action === "apply" || action === "publish") {
+    await new WorkspaceTransaction(fs).apply(path, key, action === "publish");
+    return 0;
   }
-  if (action !== "sweep") throw new SyncReject();
   const parentFd = fs.openParent(path);
   try {
+    if (action === "pending" || action === "clear")
+      return (await fs.publishMarker(parentFd, key, action === "clear")) ? batchExit.unfinished : 0;
+    if (action !== "sweep") throw new SyncReject();
     await fs.sweepStage(parentFd, key);
+    return 0;
   } finally {
     fs.closeFd(parentFd);
   }
@@ -191,8 +217,7 @@ async function run(fs: WorkspaceFilesystem): Promise<void> {
 
 export async function workspaceHelperMain(filesystem: () => WorkspaceFilesystem): Promise<void> {
   try {
-    await run(filesystem());
-    exit(0);
+    exit(await run(filesystem()));
   } catch (error) {
     if (error instanceof SyncReject) exit(batchExit.reject);
     if (error instanceof SyncLeaseInvalid) exit(batchExit.cancelled);

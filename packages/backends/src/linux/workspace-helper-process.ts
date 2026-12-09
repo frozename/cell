@@ -1,4 +1,5 @@
 import {
+  type PrepareWorkspacePublication,
   scheduleDeadline,
   SyncLeaseInvalid,
   SyncQuota,
@@ -10,8 +11,9 @@ import { createHash } from "node:crypto";
 import { kill } from "node:process";
 import { fileURLToPath } from "node:url";
 
-import type { CommandRequest } from "./process.js";
+import type { CommandRequest, CommandResult } from "./process.js";
 
+import { podmanFailure } from "./process.js";
 import {
   batchExit,
   frameLength,
@@ -29,7 +31,7 @@ const diagnosticCap = 4096;
 export class WorkspaceHelperUnproven extends SyncUnavailable {}
 
 export function helperArguments(
-  action: "apply" | "sweep",
+  action: "apply" | "publish" | "sweep" | "pending" | "clear",
   path: string,
   leaseId: string,
 ): string[] {
@@ -37,6 +39,25 @@ export function helperArguments(
   if (bun === undefined) throw new SyncUnavailable("workspace helper runtime unavailable");
   const key = createHash("sha256").update(leaseId).digest("hex");
   return ["unshare", "--", bun, "--no-env-file", helper, action, path, key];
+}
+
+export async function workspaceMarkerAction(
+  action: "pending" | "clear",
+  parent: string,
+  leaseId: string,
+  command: (argv: readonly string[]) => CommandRequest,
+  run: (request: CommandRequest) => Promise<CommandResult>,
+): Promise<boolean> {
+  const result = await run({
+    ...command(helperArguments(action, parent, leaseId)),
+    timeoutMs: 2_000,
+    outputMaxBytes: 4096,
+  });
+  if (!result.timedOut && result.code === 0) return false;
+  if (!result.timedOut && action === "pending" && result.code === batchExit.unfinished) return true;
+  throw new SyncUnavailable("could not access Linux workspace publish marker", {
+    cause: podmanFailure("Podman workspace publish marker", result),
+  });
 }
 
 export function checkWorkspaceLease(signal: AbortSignal): void {
@@ -232,6 +253,7 @@ export async function runWorkspaceHelper(
   request: CommandRequest & { readonly timeoutMs: number },
   batch: WorkspaceUpload,
   signal: AbortSignal,
+  prepare: PrepareWorkspacePublication | undefined,
 ): Promise<void> {
   checkWorkspaceLease(signal);
   const header = new TextEncoder().encode(
@@ -267,8 +289,13 @@ export async function runWorkspaceHelper(
           : new SyncUnavailable("Linux workspace upload or staging timed out"),
     );
     stopDeadline();
-    checkWorkspaceLease(signal);
-    if (outcome === "ready") permit.resolve(undefined);
+    if (outcome === "ready") {
+      const commit =
+        prepare === undefined ? undefined : await untilWorkspaceAbort(signal, prepare(signal));
+      checkWorkspaceLease(signal);
+      if (commit?.() === false) throw new SyncLeaseInvalid();
+      permit.resolve(undefined);
+    }
     const code = outcome === "ready" ? await untilWorkspaceAbort(signal, child.exited) : outcome;
     await settledWithin(stderr.done, 50);
     checkWorkspaceLease(signal);

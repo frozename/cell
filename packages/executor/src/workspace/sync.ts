@@ -37,6 +37,9 @@ export type WorkspacePublisher = (
   signal: AbortSignal,
 ) => Promise<{ commit(): boolean }>;
 
+/** Stage the manifest and return the synchronous admission check for tree publication. */
+export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<() => boolean>;
+
 /**
  * Remove old entries before installing replacements. Extraction must use no-follow,
  * workspace-confined semantics. Both calls must stop mutating when the lease signal aborts.
@@ -44,12 +47,20 @@ export type WorkspacePublisher = (
 export interface WorkspaceApplier {
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
-  /** Keep exclusive writer access from the first mutation through the manifest commit. */
+  /**
+   * Stage entries without changing the workspace, then run the optional prepare hook.
+   * Immediately before authorizing publication, call its admission check. False
+   * discards the stage without changing the tree or committing the manifest.
+   * Keep exclusive writer access from the first mutation through the manifest commit.
+   * For Linux, atomicity means no in-unit process can observe a partially published
+   * tree during the pause, not that failures roll back published entries.
+   */
   applyBatch?(
     remove: readonly string[],
     entries: readonly ArchiveEntry[],
     signal: AbortSignal,
     commit: (signal: AbortSignal) => Promise<void>,
+    prepare?: PrepareWorkspacePublication,
   ): Promise<void>;
 }
 
@@ -433,18 +444,17 @@ export class WorkspaceSync {
     return canonical.entries;
   }
 
-  private async publishPlan(
+  private async stageManifest(
     plan: Plan,
     leaseState: () => LeaseState,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ commit(): boolean }> {
     this.checkLease(leaseState, signal);
     const commit = await this.untilTermination(
       this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal),
       signal,
     );
     const candidate: unknown = commit;
-    this.checkLease(leaseState, signal);
     if (
       typeof candidate !== "object" ||
       candidate === null ||
@@ -452,8 +462,17 @@ export class WorkspaceSync {
       typeof candidate.commit !== "function"
     )
       reject();
-    if (!commit.commit()) reject();
-    this.checkLease(leaseState, signal);
+    return commit;
+  }
+
+  private canPublish(leaseState: () => LeaseState, signal: AbortSignal): boolean {
+    try {
+      this.checkLease(leaseState, signal);
+      return true;
+    } catch (error) {
+      if (error instanceof SyncLeaseInvalid || error instanceof SyncPreempted) return false;
+      throw error;
+    }
   }
 
   private async applyAndPublish(
@@ -463,18 +482,29 @@ export class WorkspaceSync {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.applier.applyBatch !== undefined) {
-      await this.untilTermination(
-        this.applier.applyBatch(plan.response.remove, entries, signal, (active) =>
-          this.publishPlan(plan, leaseState, active),
-        ),
+      let manifest: { commit(): boolean } | undefined;
+      await this.applier.applyBatch(
+        plan.response.remove,
+        entries,
         signal,
+        (active) => {
+          this.checkLease(leaseState, active);
+          if (manifest?.commit() !== true) reject();
+          return Promise.resolve();
+        },
+        async (active) => {
+          manifest = await this.stageManifest(plan, leaseState, active);
+          return (): boolean => this.canPublish(leaseState, active);
+        },
       );
       return;
     }
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
     await this.untilTermination(this.applier.installEntries(entries, signal), signal);
-    await this.publishPlan(plan, leaseState, signal);
+    const manifest = await this.stageManifest(plan, leaseState, signal);
+    this.checkLease(leaseState, signal);
+    if (!manifest.commit()) reject();
   }
 
   async apply(
