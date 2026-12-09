@@ -87,6 +87,14 @@ test("finalizes metrics only once", () => {
   expect(tail.peakRssKiB).toBe(2);
 });
 
+// Kills: bytes pushed after finalisation are buffered and re-emitted as user stderr.
+test("ignores output pushed after finalisation", () => {
+  const tail = new MetricsTail("nonce");
+  tail.finish();
+  expect(tail.push(new Uint8Array(4096).fill(120)).byteLength).toBe(0);
+  expect(tail.finish().byteLength).toBe(0);
+});
+
 // Kills: a fixed tail window exposes part of a maximum-length metrics frame near the cap.
 test("strips a maximum-length metrics frame at the output cap", async () => {
   const marker = "m".repeat(128);
