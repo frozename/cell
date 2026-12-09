@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
+import { invocationCleanupScript } from "./cleanup.js";
 import { containerCwd, podmanCreateArgv, probeMountsMatch } from "./paths.js";
+import { type IdMap, parseJson, parseProcMap } from "./probe-data.js";
 import {
   type CommandRequest,
   type CommandResult,
@@ -49,12 +51,6 @@ export interface SpawnInArgs {
   readonly stdin: Uint8Array | null;
   readonly limits: Resources;
   readonly signal: AbortSignal;
-}
-
-interface IdMap {
-  readonly container_id?: number;
-  readonly host_id?: number;
-  readonly size?: number;
 }
 
 interface RemovalResult {
@@ -103,6 +99,7 @@ interface Inspection {
 }
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
+const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const RESERVED_ENV = new Set([
   "CONTAINER_HOST",
   "CONTAINERS_CONF",
@@ -184,36 +181,6 @@ function safeVolumeSource(path: string): boolean {
   );
 }
 
-function parseJson(value: Uint8Array): unknown {
-  return JSON.parse(text(value)) as unknown;
-}
-
-function parseProcMap(value: string): readonly IdMap[] | undefined {
-  const rows = value
-    .trim()
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/).map(Number));
-  if (rows.some((row) => row.length !== 3 || row.some((entry) => !Number.isSafeInteger(entry))))
-    return undefined;
-  const maps: IdMap[] = [];
-  for (const row of rows) {
-    const container_id = row[0];
-    const host_id = row[1];
-    const size = row[2];
-    if (
-      container_id === undefined ||
-      host_id === undefined ||
-      size === undefined ||
-      container_id < 0 ||
-      host_id < 0 ||
-      size < 1
-    )
-      return undefined;
-    maps.push({ container_id, host_id, size });
-  }
-  return maps;
-}
-
 function safeToRemove(code: number, stderr: Uint8Array): boolean {
   return code === 0 || /no such container|container .* not found/i.test(text(stderr));
 }
@@ -264,7 +231,7 @@ function safeProbeConfiguration(
     config.CapDrop !== undefined &&
     config.CapDrop.length > 0 &&
     config.CapDrop.every((capability) => /^CAP_[A-Z0-9_]+$/.test(capability)) &&
-    config.UsernsMode === "auto" &&
+    config.UsernsMode === "private" &&
     value.Config?.User === "1000:1000" &&
     (value.EffectiveCaps === undefined ||
       value.EffectiveCaps === null ||
@@ -381,9 +348,15 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async probe(): Promise<BackendProbe> {
     try {
-      const result = await this.run(this.base(["info", "--format", "json"]));
+      const result = await this.run(
+        this.base(["info", "--format", "json"], {
+          outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+        }),
+      );
       if (result.code !== 0)
         return { available: false, detail: podmanFailure("Podman info", result).message };
+      if (result.outputLimitReached)
+        return { available: false, detail: "Podman info output truncated" };
       const info = parseJson(result.stdout) as PodmanInfo;
       const runtimeProblem = runtimeUnavailableReason(info, this.storageRoot, this.runRoot);
       if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
@@ -451,16 +424,34 @@ export class LinuxContainerBackend implements IsolationBackend {
   ): Promise<boolean> {
     const started = await this.run(this.base(["start", unit]));
     if (started.code !== 0) throw podmanFailure("Podman start probe unit", started);
-    const inspected = await this.run(this.base(["inspect", unit]));
+    const inspected = await this.run(
+      this.base(["inspect", unit], { outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES }),
+    );
     if (inspected.code !== 0) throw podmanFailure("Podman inspect probe unit", inspected);
+    if (inspected.outputLimitReached) throw new Error("Podman inspect probe unit output truncated");
     const values = parseJson(inspected.stdout) as Inspection[];
     const identity = this.identityProvider();
-    const uidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/uid_map"]));
+    const uidCheck = await this.run(
+      this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
     if (uidCheck.code !== 0) throw podmanFailure("Podman probe UID map", uidCheck);
-    const gidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/gid_map"]));
+    if (uidCheck.outputLimitReached) throw new Error("Podman probe UID map output truncated");
+    const gidCheck = await this.run(
+      this.base(["exec", unit, "cat", "/proc/self/gid_map"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
     if (gidCheck.code !== 0) throw podmanFailure("Podman probe GID map", gidCheck);
-    const capsCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/status"]));
+    if (gidCheck.outputLimitReached) throw new Error("Podman probe GID map output truncated");
+    const capsCheck = await this.run(
+      this.base(["exec", unit, "cat", "/proc/self/status"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
     if (capsCheck.code !== 0) throw podmanFailure("Podman probe capabilities", capsCheck);
+    if (capsCheck.outputLimitReached) throw new Error("Podman probe capabilities output truncated");
     const uidMap = parseProcMap(text(uidCheck.stdout));
     const gidMap = parseProcMap(text(gidCheck.stdout));
     const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1];
@@ -641,13 +632,15 @@ export class LinuxContainerBackend implements IsolationBackend {
           safeLeaseName(leaseId),
           "/bin/sh",
           "-c",
-          'marker=$1; self=$(/bin/cat /proc/self/stat) || exit 1; fields=${self##*) }; set -- $fields; management_group=$3; members=""; groups=""; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; /bin/grep -aFq -- "$marker" "/proc/$pid/cmdline" 2>/dev/null || continue; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; [ "$3" = "$management_group" ] && continue; members="$members $pid"; groups="$groups $3"; done; [ -n "$members" ] || exit 1; changed=1; while [ "$changed" = 1 ]; do changed=0; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; parent=$2; group=$3; case " $members " in *" $parent "*) case " $members " in *" $pid "*) : ;; *) [ "$group" = "$management_group" ] && continue; members="$members $pid"; groups="$groups $group"; changed=1 ;; esac ;; esac; done; done; for group in $groups; do /bin/kill -TERM -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -KILL -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -0 -- "-$group" 2>/dev/null && exit 1; done',
+          invocationCleanupScript(),
           "cell-reap",
           invocationMarker,
         ],
         { timeoutMs: 10_000, outputMaxBytes: 4096 },
       ),
     );
+    if (stopped.code === 127)
+      throw new Error("slot must be retired: Podman invocation cleanup tooling is missing");
     if (stopped.code !== 0) throw podmanFailure("Podman invocation cleanup", stopped);
   }
 

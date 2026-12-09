@@ -16,6 +16,40 @@ interface Harness {
   readonly writerPidLog: string;
 }
 
+interface ManagementSettings {
+  readonly infoFailure?: boolean;
+  readonly truncatedInfo?: boolean;
+  readonly truncatedInspection?: boolean;
+}
+
+function managementOutput(
+  settings: ManagementSettings,
+  command: "info" | "inspect",
+  value: string,
+): string {
+  if (command === "info" && settings.infoFailure === true)
+    return "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125";
+  if (
+    (command === "info" && settings.truncatedInfo === true) ||
+    (command === "inspect" && settings.truncatedInspection === true)
+  )
+    return "/usr/bin/head -c 1100000 /dev/zero; exit 0";
+  return `/usr/bin/printf '%s' '${value}'; exit 0`;
+}
+
+function cleanupResponse(
+  settings: {
+    readonly cleanupToolMissing?: boolean;
+    readonly backgroundWriter?: boolean;
+  },
+  writerPidLog: string,
+): string {
+  if (settings.cleanupToolMissing === true) return "exit 127";
+  if (settings.backgroundWriter === true)
+    return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
+  return ":";
+}
+
 async function harness(
   settings: {
     readonly output?: string;
@@ -24,8 +58,11 @@ async function harness(
     readonly delaySeconds?: number;
     readonly immediateExit?: boolean;
     readonly backgroundWriter?: boolean;
+    readonly cleanupToolMissing?: boolean;
     readonly createConflict?: boolean;
     readonly infoFailure?: boolean;
+    readonly truncatedInfo?: boolean;
+    readonly truncatedInspection?: boolean;
     readonly missingPidsController?: boolean;
     readonly nonSystemdCgroupManager?: boolean;
     readonly badInspection?:
@@ -100,7 +137,7 @@ async function harness(
           "CAP_SYS_CHROOT",
         ],
         NetworkMode: "none",
-        UsernsMode: "auto",
+        UsernsMode: "private",
         Privileged: false,
         SecurityOpt: [
           settings.badInspection === "security-opt-substring"
@@ -120,11 +157,11 @@ async function harness(
   const script = `#!/bin/sh
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 shift 4
-case "$*" in *cell-reap*) ${settings.backgroundWriter === true ? `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :` : ":"}; exit 0 ;; esac
+case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog)}; exit 0 ;; esac
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
-  info) ${settings.infoFailure === true ? "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125" : `/usr/bin/printf '%s' '${info}'; exit 0`} ;;
-  inspect) /usr/bin/printf '%s' '${inspection}'; exit 0 ;;
+  info) ${managementOutput(settings, "info", info)} ;;
+  inspect) ${managementOutput(settings, "inspect", inspection)} ;;
   create)
     ${settings.createConflict === true ? `/usr/bin/printf '%s' 'container name is already in use' >&2; exit 125` : ":"} ;;
   exec)
@@ -234,6 +271,21 @@ test("includes bounded Podman stderr in an unavailable probe", async () => {
     });
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: the probe attempts to parse incomplete management JSON after the output bound is reached.
+test("reports truncated Podman management JSON clearly", async () => {
+  for (const [setting, detail] of [
+    ["truncatedInfo", "Podman info output truncated"],
+    ["truncatedInspection", "Podman inspect probe unit output truncated"],
+  ] as const) {
+    const state = await harness({ [setting]: true });
+    try {
+      expect(await state.backend.probe()).toEqual({ available: false, detail });
+    } finally {
+      await cleanup(state.root);
+    }
   }
 });
 
@@ -471,6 +523,31 @@ test("stops only the aborted invocation for terminal units", async () => {
     expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
     expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
     expect(argv).not.toContain("restart");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: cleanup exit 127 is treated as an ordinary Podman failure instead of retiring the slot.
+test("retires a terminal slot when Podman cleanup tooling is missing", async () => {
+  const state = await harness({ cleanupToolMissing: true, delaySeconds: 1 });
+  try {
+    await state.backend.createUnit({ leaseId: "unit-retire", kind: "terminal", limits, image });
+    await state.backend.startUnit("unit-retire");
+    const abort = new AbortController();
+    const execution = state.backend.execUnit({
+      leaseId: "unit-retire",
+      argv: ["sleep-long"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: abort.signal,
+    });
+    setTimeout((): void => {
+      abort.abort();
+    }, 100);
+    expect(await rejectionReason(execution)).toContain("slot must be retired");
   } finally {
     await cleanup(state.root);
   }

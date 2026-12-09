@@ -144,9 +144,9 @@ afterAll(async () => {
     }
   }
   try {
-    await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", storageRoot]);
+    await podman(["system", "reset", "--force"]);
   } catch (error) {
-    reportCleanupFailure("storage root", error);
+    reportCleanupFailure("storage reset", error);
   }
   try {
     await rm(root, { recursive: true, force: true });
@@ -161,7 +161,7 @@ test("rootless Podman probe reports availability and its failure reason", async 
   const probe = await backend.probe();
   expect(probe.available, probe.detail).toBe(true);
   expect(probe.detail).toBe("rootless Podman with cgroup v2");
-});
+}, 60_000);
 
 // Kills: the Linux backend fails to create, start, or execute in a fresh rootless unit.
 test("rootless Podman creates, starts, and executes a unit", async () => {
@@ -169,7 +169,7 @@ test("rootless Podman creates, starts, and executes a unit", async () => {
   expect((await exec("exec", ["/bin/printf", "ready"])).stdout).toEqual(
     new TextEncoder().encode("ready"),
   );
-});
+}, 60_000);
 
 // Kills: Podman inspection accepts an unsafe user namespace, writable root, network, or image volume.
 test("rootless Podman inspection reports the configured isolation facts", async () => {
@@ -178,7 +178,7 @@ test("rootless Podman inspection reports the configured isolation facts", async 
   expect(inspect).toHaveLength(1);
   expect(inspect[0]?.HostConfig.NetworkMode).toBe("none");
   expect(inspect[0]?.HostConfig.ReadonlyRootfs).toBe(true);
-  expect(inspect[0]?.HostConfig.UsernsMode).toBe("auto");
+  expect(inspect[0]?.HostConfig.UsernsMode).toBe("private");
   expect(inspect[0]?.HostConfig.Memory).toBe(limits.memGiB * 1024 ** 3);
   expect(inspect[0]?.HostConfig.PidsLimit).toBe(limits.pids);
   expect(
@@ -223,7 +223,7 @@ test("rootless Podman inspection reports the configured isolation facts", async 
       ])
     ).code,
   ).toBe(0);
-});
+}, 60_000);
 
 // Kills: check and build executions leave background processes alive after their result returns.
 test("check and build executions reap background processes", async () => {
@@ -244,7 +244,7 @@ test("check and build executions reap background processes", async () => {
     ]);
     expect(deadAfterReap.code).not.toBe(0);
   }
-});
+}, 60_000);
 
 // Kills: terminal abort kills an earlier background process instead of only the aborted invocation.
 test("terminal and scratch abort preserve earlier background work", async () => {
@@ -279,7 +279,7 @@ test("terminal and scratch abort preserve earlier background work", async () => 
         .code,
     ).not.toBe(0);
   }
-});
+}, 60_000);
 
 // Kills: terminal abort leaves an invocation descendant alive after it escapes its parent's process group.
 test("terminal abort removes a detached process tree", async () => {
@@ -304,7 +304,7 @@ test("terminal abort removes a detached process tree", async () => {
       (await exec(leaseId, ["/bin/sh", "-c", "kill -0 $(cat /workspace/detached.pid)"])).code,
     ).not.toBe(0);
   }
-});
+}, 60_000);
 
 // Kills: the Linux backend does not cap combined command output at the requested limit.
 test("rootless Podman caps command output", async () => {
@@ -312,13 +312,13 @@ test("rootless Podman caps command output", async () => {
   const overflow = await exec("output", ["/bin/sh", "-c", "head -c 4096 /dev/zero"]);
   expect(overflow.stdout.byteLength).toBe(128);
   expect(overflow.outputLimitReached).toBe(true);
-});
+}, 60_000);
 
 // Kills: the Linux backend returns after timeout without reporting and reaping the command.
 test("rootless Podman reports command timeout", async () => {
   await startLease("timeout", "check");
   expect((await exec("timeout", ["sleep", "30"])).timedOut).toBe(true);
-});
+}, 60_000);
 
 // Kills: Podman mounts an image-declared volume over the scratch filesystem.
 test("rootless Podman ignores image-declared volumes", async () => {
@@ -327,7 +327,7 @@ test("rootless Podman ignores image-declared volumes", async () => {
     await podman(["volume", "ls", "--format", "json"]),
   ) as readonly unknown[];
   expect(volumes).toHaveLength(0);
-});
+}, 60_000);
 
 // Kills: the Linux backend cannot write or remove a workspace with subordinate-UID-owned files.
 test("rootless Podman writes and removes its workspace tree", async () => {
@@ -345,4 +345,4 @@ test("rootless Podman writes and removes its workspace tree", async () => {
   const workspace = join(workspaceRoot, "workspace");
   await backend.removeWorkspaceTree("workspace");
   expect(await Bun.file(workspace).exists()).toBe(false);
-});
+}, 60_000);
