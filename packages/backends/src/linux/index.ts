@@ -676,8 +676,11 @@ export class LinuxContainerBackend implements IsolationBackend {
 }
 
 /** Backend exposed by the Linux platform dispatch. */
-export function linuxBackends(options?: LinuxBackendOptions): readonly IsolationBackend[] {
-  if (options !== undefined) return [new LinuxContainerBackend(options)];
+export function linuxBackends(
+  imageAllowlist: readonly string[],
+  envAllowlist: readonly string[],
+  options?: Partial<Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">>,
+): readonly IsolationBackend[] {
   const root = readEnv("CELL_ROOT") ?? resolveRoot();
   const identityProvider = (): { readonly uid: number; readonly gid: number } => {
     const uid = getuid?.();
@@ -693,7 +696,6 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
       root,
       workspaceRoot: join(root, "workspaces"),
       dependencyRoot: join(root, "dependencies"),
-      imageAllowlist: [],
       podmanPath: "/usr/bin/podman",
       home: join(root, "podman", "home"),
       configHome: join(root, "podman", "config"),
@@ -701,7 +703,9 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
       serviceUid: serviceIdentity.uid,
       serviceGid: serviceIdentity.gid,
       identityProvider,
-      envAllowlist: [],
+      ...options,
+      imageAllowlist,
+      envAllowlist,
     }),
   ];
 }

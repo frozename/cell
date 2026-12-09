@@ -24,7 +24,8 @@ export function backendsForPlatform(
       return darwinBackends();
     }
     case "linux": {
-      return linuxBackends(linuxOptions);
+      const { imageAllowlist = [], envAllowlist = [], ...options } = linuxOptions ?? {};
+      return linuxBackends(imageAllowlist, envAllowlist, options);
     }
     default: {
       return [];
