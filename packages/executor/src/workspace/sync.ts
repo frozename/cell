@@ -35,7 +35,10 @@ export type WorkspacePublisher = (
   signal: AbortSignal,
 ) => Promise<{ commit(): boolean }>;
 
-/** Remove old entries before installing replacements. Both calls must stop mutating when the lease signal aborts. */
+/**
+ * Remove old entries before installing replacements. Extraction must use no-follow,
+ * workspace-confined semantics. Both calls must stop mutating when the lease signal aborts.
+ */
 export interface WorkspaceApplier {
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
@@ -245,7 +248,11 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
  * Synchronizes plain data decoded by the node wire decoder. Wire bytes are untrusted;
  * in-process objects and intrinsics are trusted. Accessors and exotic prototypes are rejected.
  * The clock returns milliseconds since the Unix epoch. The lease signal must abort on
- * release, expiry or preemption and remains aborted thereafter.
+ * release, expiry or preemption and remains aborted thereafter. nextId must never
+ * return an identifier it has returned before. remainingStorage returns bytes.
+ * initial describes the actual workspace snapshot; ready indicates whether it is
+ * usable. After invalidation, inspected must describe the actual workspace snapshot
+ * before a new plan can be issued.
  */
 export class WorkspaceSync {
   private current: Plan | undefined;
@@ -290,40 +297,45 @@ export class WorkspaceSync {
     inspected?: ManifestEntry[],
   ): SyncPlanResponse {
     this.checkLease(leaseState);
-    const input = manifestInput(desired);
-    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
-    if (!parsed.success) reject();
-    const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
-    this.checkLease(leaseState);
-    if (this.busy) throw new SyncUnavailable();
-    if (this.needsInspection || inspected !== undefined) {
-      const actual = SyncPlanRequestSchema.shape.args.safeParse({
-        manifest: inspectedInput,
-      });
-      if (!actual.success) reject();
-      this.snapshot = actual.data.manifest;
-      this.needsInspection = false;
-    }
-    const id = this.nextId();
-    for (const [issued, expiry] of this.ids) {
-      if (this.now() >= expiry) this.ids.delete(issued);
-    }
-    if (this.ids.has(id)) reject();
-    let response: SyncPlanResponse;
     try {
-      response = calculatePlan(this.snapshot, parsed.data.manifest, id);
-    } catch {
-      return reject();
+      const input = manifestInput(desired);
+      const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
+      if (!parsed.success) reject();
+      const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
+      this.checkLease(leaseState);
+      if (this.busy) throw new SyncUnavailable();
+      if (this.needsInspection || inspected !== undefined) {
+        const actual = SyncPlanRequestSchema.shape.args.safeParse({
+          manifest: inspectedInput,
+        });
+        if (!actual.success) reject();
+        this.snapshot = actual.data.manifest;
+        this.needsInspection = false;
+      }
+      const id = this.nextId();
+      for (const [issued, expiry] of this.ids) {
+        if (this.now() >= expiry) this.ids.delete(issued);
+      }
+      if (this.ids.has(id)) reject();
+      let response: SyncPlanResponse;
+      try {
+        response = calculatePlan(this.snapshot, parsed.data.manifest, id);
+      } catch {
+        return reject();
+      }
+      const expiry = this.checkLease(leaseState);
+      this.ids.set(id, expiry);
+      this.current = {
+        lease,
+        generation: this.generation,
+        response,
+        manifest: parsed.data.manifest,
+      };
+      return structuredClone(response);
+    } catch (error) {
+      this.checkLease(leaseState);
+      throw error;
     }
-    const expiry = this.checkLease(leaseState);
-    this.ids.set(id, expiry);
-    this.current = {
-      lease,
-      generation: this.generation,
-      response,
-      manifest: parsed.data.manifest,
-    };
-    return structuredClone(response);
   }
 
   invalidate(): void {
