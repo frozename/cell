@@ -2,24 +2,53 @@ import { checkHello, SUITE_CONTRACT } from "@cell/conformance";
 import { CONTRACT_VERSION } from "@cell/contract";
 import { expect, test } from "bun:test";
 
-// Kills: the suite pinned to a contract version other than the one the contract package exports.
-test("verifies the current contract version", () => {
+const hello =
+  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}\n';
+// Kills: accepting a hello without exactly one bounded, whitespace-free JSON line.
+test("rejects malformed hello framing", () => {
+  for (const text of [hello.trimEnd(), hello + "\n", " " + hello, hello.replace("\n", " \n")])
+    expect(checkHello(text).length).toBeGreaterThan(0);
+});
+
+// Kills: omitting the hello byte cap, counting LF or measuring characters instead of bytes.
+test("enforces the hello byte cap on an otherwise valid response", () => {
+  const cap = 16777216;
+  const atCap = hello.replace('"/"', '"/é' + "x".repeat(cap - hello.length - 1) + '"');
+  expect(new TextEncoder().encode(atCap).length).toBe(cap + 1);
+  expect(checkHello(atCap)).toEqual([]);
+  expect(checkHello(atCap.replace('"/é', '"/éx'))[0]?.detail ?? "").toContain(
+    "Invalid hello framing",
+  );
+});
+// Kills: serializing raw hello wire text before parsing it.
+test("accepts a conforming raw hello", () => {
   expect(SUITE_CONTRACT).toBe(CONTRACT_VERSION);
+  expect(checkHello(hello)).toEqual([]);
 });
-
-// Kills: checkHello reporting violations for a conforming answer.
-test("passes a conforming hello answer", () => {
-  expect(checkHello({ contract: CONTRACT_VERSION, flavour: "linux-container" })).toEqual([]);
+// Kills: accepting duplicate keys or malformed hello fields.
+test("rejects malformed hello wire text", () => {
+  for (const text of [
+    hello.replace('"protocol":3', '"protocol":3,"protocol":3'),
+    hello.replace('"bun":[]', '"bun":[],"bun":[]'),
+    hello.replace('"contract":"v1",', ""),
+    hello.replace('"contract":"v1"', '"contract":"bad"'),
+    hello.replace('"protocol":3,', ""),
+    hello.replace('"protocol":3', '"protocol":"3"'),
+    hello.replace('"root":"/"', '"root":"relative"'),
+    hello.replace('["hello"]', '["hello","hello"]'),
+    hello.replace('"bun":[]', '"bun":["bad"]'),
+    hello.replace('"bun":[]', '"bun":[],"extra":true'),
+    hello.replace('"root":"/"', '"root":"/","extra":true'),
+    hello.replace('["hello"]', '["unknown"]'),
+  ])
+    expect(checkHello(text).length).toBeGreaterThan(0);
 });
-
-// Kills: checkHello skipping the contract check.
-test("flags a hello answer on another contract", () => {
-  const violations = checkHello({ contract: "v9", flavour: "linux-container" });
-  expect(violations.map((violation) => violation.check)).toEqual(["hello.contract"]);
-});
-
-// Kills: checkHello skipping the flavour check.
-test("flags a hello answer with an unknown flavour", () => {
-  const violations = checkHello({ contract: CONTRACT_VERSION, flavour: "bare-metal" });
-  expect(violations.map((violation) => violation.check)).toEqual(["hello.flavour"]);
+// Kills: treating supported-format but unsupported versions as transport failures.
+test("reports unsupported versions as contract mismatches", () => {
+  for (const text of [
+    hello.replace('"v1"', '"v2"'),
+    hello.replace('"protocol":3', '"protocol":4'),
+  ]) {
+    expect(checkHello(text)[0]?.detail).toContain("ContractMismatch");
+  }
 });

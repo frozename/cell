@@ -1,0 +1,120 @@
+{
+  "client.procedure": {
+    "positive": [
+      "sandbox.offer",
+      "sandbox.acquire",
+      "sandbox.renew",
+      "sandbox.release",
+      "sandbox.list",
+      "sandbox.events"
+    ],
+    "negative": "sandbox.drain"
+  },
+  "data-plane.error-code": {
+    "positive": ["reject", "lease_invalid", "quota", "unavailable", "tool_missing", "preempted"],
+    "negative": "transport"
+  },
+  "data-plane.verb": {
+    "positive": [
+      "hello",
+      "version",
+      "probe",
+      "sync-plan",
+      "sync-apply",
+      "prepare",
+      "exec",
+      "run",
+      "signal",
+      "git-in",
+      "sync-out",
+      "fs",
+      "attach",
+      "gc"
+    ],
+    "negative": "acquire"
+  },
+  "defer.reason": {
+    "positive": [
+      "SandboxDisabled",
+      "KindNotOffered",
+      "ClassUnknown",
+      "FlavourUnavailable",
+      "ToolchainMissing",
+      "PoolExhausted",
+      "NoMemoryHeadroom",
+      "CpuSlotsExhausted",
+      "ConcurrencyCap",
+      "LoadHigh",
+      "SwapHigh",
+      "DiskLow",
+      "InodesLow",
+      "OnBattery",
+      "ThermalHigh",
+      "InferenceGuardClosed",
+      "ClientQuotaExceeded",
+      "Draining",
+      "ContractMismatch",
+      "transport",
+      "preempted",
+      "client_error",
+      "ssh",
+      "disabled"
+    ],
+    "negative": "quota"
+  },
+  "node.refusal": {
+    "positive": [
+      "SandboxDisabled",
+      "KindNotOffered",
+      "ClassUnknown",
+      "FlavourUnavailable",
+      "ToolchainMissing",
+      "PoolExhausted",
+      "NoMemoryHeadroom",
+      "CpuSlotsExhausted",
+      "ConcurrencyCap",
+      "LoadHigh",
+      "SwapHigh",
+      "DiskLow",
+      "InodesLow",
+      "OnBattery",
+      "ThermalHigh",
+      "InferenceGuardClosed",
+      "ClientQuotaExceeded",
+      "Draining"
+    ],
+    "negative": "ContractMismatch"
+  },
+  "sandbox.refusal": {
+    "positive": [
+      "SandboxDisabled",
+      "KindNotOffered",
+      "ClassUnknown",
+      "FlavourUnavailable",
+      "ToolchainMissing",
+      "PoolExhausted",
+      "NoMemoryHeadroom",
+      "CpuSlotsExhausted",
+      "ConcurrencyCap",
+      "LoadHigh",
+      "SwapHigh",
+      "DiskLow",
+      "InodesLow",
+      "OnBattery",
+      "ThermalHigh",
+      "InferenceGuardClosed",
+      "ClientQuotaExceeded",
+      "Draining",
+      "ContractMismatch"
+    ],
+    "negative": "transport"
+  },
+  "sandbox.kind": {
+    "positive": ["check", "build", "terminal", "agent", "eval", "service", "scratch", "macos-ui"],
+    "negative": "test"
+  },
+  "sandbox.flavour": {
+    "positive": ["linux-container", "darwin-native", "linux-guest", "darwin-vm"],
+    "negative": "scratch"
+  }
+}

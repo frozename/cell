@@ -1,0 +1,301 @@
+{
+  "exec.request": {
+    "exec": {
+      "positive": {
+        "verb": "exec",
+        "execToken": "$fixture-token",
+        "args": {
+          "execId": "sample-exec",
+          "argv": ["bun", "test"],
+          "cwd": ".",
+          "env": { "SAMPLE_MODE": "test" },
+          "timeoutS": 60,
+          "outputMaxBytes": 1024,
+          "stdin": "YWJj"
+        }
+      },
+      "negative": {
+        "bad-stdin-encoding": { "at": ["args", "stdin"], "value": "!!!" },
+        "empty-command": { "at": ["args", "argv", 0], "value": "" }
+      }
+    },
+    "run": {
+      "positive": {
+        "verb": "run",
+        "execToken": "$fixture-token",
+        "args": {
+          "execId": "sample-run",
+          "argv": ["bun", "test"],
+          "cwd": "src",
+          "env": { "SAMPLE_MODE": "test" },
+          "timeoutS": 60,
+          "outputMaxBytes": 1024,
+          "stdin": null
+        }
+      },
+      "negative": { "zero-timeout": { "at": ["args", "timeoutS"], "value": 0 } }
+    }
+  },
+  "exec.response": {
+    "completed": {
+      "positive": { "rc": 0, "secs": 0.5, "cpuS": 0.1, "peakRssKiB": 32, "timedOut": false },
+      "negative": { "status-out-of-range": { "at": ["rc"], "value": 256 } }
+    },
+    "timed-out": {
+      "positive": { "rc": 124, "secs": 1, "cpuS": 0.5, "peakRssKiB": 32, "timedOut": true },
+      "negative": { "wrong-timeout-status": { "at": ["rc"], "value": 0 } }
+    },
+    "child-exit-124": {
+      "positive": { "rc": 124, "secs": 1, "cpuS": 0.5, "peakRssKiB": 32, "timedOut": false },
+      "negative": {}
+    }
+  },
+  "attach.request": {
+    "stdio": {
+      "positive": {
+        "verb": "attach",
+        "execToken": "$fixture-token",
+        "args": {
+          "execId": "sample-stdio",
+          "argv": ["bun", "test"],
+          "cwd": ".",
+          "env": { "SAMPLE_MODE": "test" },
+          "timeoutS": 60,
+          "outputMaxBytes": 1024,
+          "io": { "mode": "stdio" }
+        }
+      },
+      "negative": { "invalid-command-text": { "at": ["args", "argv", 1], "value": "te\u0000st" } }
+    },
+    "pty": {
+      "positive": {
+        "verb": "attach",
+        "execToken": "$fixture-token",
+        "args": {
+          "execId": "sample-pty",
+          "argv": ["bun", "test"],
+          "cwd": ".",
+          "env": { "SAMPLE_MODE": "test" },
+          "timeoutS": 60,
+          "outputMaxBytes": 1024,
+          "io": { "mode": "pty", "cols": 80, "rows": 24 }
+        }
+      },
+      "negative": { "zero-rows": { "at": ["args", "io", "rows"], "value": 0 } }
+    }
+  },
+  "signal.request": {
+    "interrupt": {
+      "positive": {
+        "verb": "signal",
+        "execToken": "$fixture-token",
+        "args": { "execId": "sample-exec", "sig": "SIGINT" }
+      },
+      "negative": { "unlisted-signal": { "at": ["args", "sig"], "value": "SIGSTOP" } }
+    }
+  },
+  "signal.response": {
+    "signalled": {
+      "positive": { "signalled": true },
+      "negative": { "duplicate-signalled": { "at": [], "duplicate": "signalled" } }
+    }
+  },
+  "git-in.request": {
+    "git-bundle": {
+      "positive": {
+        "verb": "git-in",
+        "execToken": "$fixture-token",
+        "args": { "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "bytes": 256 }
+      },
+      "negative": { "abbreviated-oid": { "at": ["args", "head"], "value": "bbbb" } }
+    }
+  },
+  "git-in.response": {
+    "imported": {
+      "positive": { "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+      "negative": { "symbolic-head": { "at": ["head"], "value": "HEAD" } }
+    }
+  },
+  "sync-out.request": {
+    "base": {
+      "positive": {
+        "verb": "sync-out",
+        "execToken": "$fixture-token",
+        "args": { "since": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+      },
+      "negative": {
+        "uppercase-oid": {
+          "at": ["args", "since"],
+          "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      }
+    }
+  },
+  "sync-out.response": {
+    "git-bundle": {
+      "positive": {
+        "format": "git-bundle",
+        "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "bytes": 256
+      },
+      "negative": {
+        "missing-head": { "at": ["head"] },
+        "symbolic-head": { "at": ["head"], "value": "HEAD" }
+      }
+    },
+    "git-patch": {
+      "positive": {
+        "format": "git-patch",
+        "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 128
+      },
+      "negative": {
+        "bad-bytes": { "at": ["bytes"], "value": "bad" },
+        "patch-too-large": { "at": ["bytes"], "value": 536870913 }
+      }
+    },
+    "none": {
+      "positive": {
+        "format": "none",
+        "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 0
+      },
+      "negative": { "unexpected-body": { "at": ["bytes"], "value": 1 } }
+    },
+    "refused": {
+      "positive": {
+        "format": "refused",
+        "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 0,
+        "refused": [
+          { "reason": "denied-path", "path": "sample" },
+          { "reason": "unsafe-entry", "path": "link" },
+          { "reason": "secret-content" }
+        ]
+      },
+      "negative": {
+        "no-refusals": { "at": ["refused"], "value": [] },
+        "unknown-refusal-reason": { "at": ["refused", 0, "reason"], "value": "unknown" }
+      }
+    }
+  },
+  "fs.request": {
+    "read": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "read", "path": "sample.txt" }
+      },
+      "negative": { "parent-traversal": { "at": ["args", "path"], "value": "../sample.txt" } }
+    },
+    "stat": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "stat", "path": "sample.txt" }
+      },
+      "negative": { "invalid-root-path": { "at": ["args", "path"], "value": "." } }
+    },
+    "list": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "list", "path": "." }
+      },
+      "negative": { "empty-component": { "at": ["args", "path"], "value": "src//sample" } }
+    },
+    "write": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "write", "path": "sample.txt", "data": "YWJj", "mode": 420 }
+      },
+      "negative": {
+        "invalid-mode": { "at": ["args", "mode"], "value": 512 },
+        "bad-encoding": { "at": ["args", "data"], "value": "YQ" }
+      }
+    },
+    "write-without-mode": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "write", "path": "sample.txt", "data": "YWJj" }
+      },
+      "negative": {}
+    },
+    "glob": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "glob", "path": ".", "pattern": "**/*.txt" }
+      },
+      "negative": { "embedded-double-star": { "at": ["args", "pattern"], "value": "src/a**b" } }
+    }
+  },
+  "fs.response": {
+    "read": {
+      "positive": { "op": "read", "data": "YQ==" },
+      "negative": { "noncanonical-base64": { "at": ["data"], "value": "YR==" } }
+    },
+    "write": {
+      "positive": { "op": "write", "bytes": 1 },
+      "negative": { "write-too-large": { "at": ["bytes"], "value": 1048577 } }
+    },
+    "stat-file": {
+      "positive": {
+        "op": "stat",
+        "entry": {
+          "type": "file",
+          "path": "sample",
+          "size": 1,
+          "mtime": 12,
+          "mode": 420,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "negative": { "negative-size": { "at": ["entry", "size"], "value": -1 } }
+    },
+    "stat-directory": {
+      "positive": {
+        "op": "stat",
+        "entry": { "type": "directory", "path": "src", "size": 0, "mtime": 12, "mode": 493 }
+      },
+      "negative": { "nonzero-size": { "at": ["entry", "size"], "value": 1 } }
+    },
+    "stat-symlink": {
+      "positive": {
+        "op": "stat",
+        "entry": {
+          "type": "symlink",
+          "path": "sample",
+          "size": 0,
+          "mtime": 12,
+          "mode": 511,
+          "link": "src/sample"
+        }
+      },
+      "negative": { "escaping-symlink": { "at": ["entry", "link"], "value": "../sample" } }
+    },
+    "list": {
+      "positive": { "op": "list", "paths": ["src/a", "src/b"] },
+      "negative": { "duplicate-path": { "at": ["paths", 1], "value": "src/a" } }
+    },
+    "glob": {
+      "positive": { "op": "glob", "paths": ["src/a", "src/b"] },
+      "negative": { "unsorted-paths": { "at": ["paths"], "value": ["src/b", "src/a"] } }
+    }
+  },
+  "gc.request": {
+    "maintenance": {
+      "positive": { "verb": "gc", "execToken": "$fixture-token", "args": {} },
+      "negative": { "bad-token-encoding": { "at": ["execToken"], "value": "bad!" } }
+    }
+  },
+  "gc.response": {
+    "collected": {
+      "positive": { "removed": 1, "bytes": 4096, "inodes": 2 },
+      "negative": { "fractional-inodes": { "at": ["inodes"], "value": 0.5 } }
+    }
+  }
+}
