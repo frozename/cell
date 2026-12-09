@@ -21,3 +21,7 @@ packages/*/src/**/*.d.ts
 docs/notes/
 docs/plans/
 docs/quality/
+
+# Operator-supplied private identifiers, loaded by scripts/private-identifier-scan.ts:
+# one literal per line. Never committed.
+/.private-identifiers

@@ -17,3 +17,9 @@ test("pre-commit runs lint-staged under Bun", async () => {
   expect(lines).toContain("bunx --bun lint-staged");
   expect(lines.filter((line) => line.includes("lint-staged"))).toEqual(["bunx --bun lint-staged"]);
 });
+
+// Kills: the pre-commit hook dropping the staged private-identifier scan.
+test("pre-commit scans staged content for private identifiers", async () => {
+  const lines = await hookLines("pre-commit");
+  expect(lines).toContain("bun scripts/private-identifier-scan.ts --staged");
+});
