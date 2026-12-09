@@ -1,11 +1,7 @@
 FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598
 
-USER root
-
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
-    && rm -rf /var/lib/apt/lists/* \
-    && if ! getent group 1000 >/dev/null; then groupadd --gid 1000 sandbox; fi \
-    && if ! getent passwd 1000 >/dev/null; then useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin sandbox; fi
+    && rm -rf /var/lib/apt/lists/*
 
 USER 1000:1000

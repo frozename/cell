@@ -24,51 +24,6 @@ const request = (
   args: unknown,
 ): { verb: string; execToken: string; args: unknown } => ({ verb, execToken, args });
 
-// Kills: accepting cache keys that are not lowercase SHA-256 digests, or weakening prepare corpus shapes.
-test("prepare schemas and cache keys match the D2 corpus", () => {
-  const rows = [
-    {
-      schema: contract.CacheKeySchema,
-      valid: [digest, "0".repeat(64)],
-      invalid: ["cache-a", digest.toUpperCase()],
-    },
-    {
-      schema: contract.PrepareRequestSchema,
-      valid: [
-        request("prepare", { lockfileDigest: digest, bun: "1.4.3", gitContext: null }),
-        request("prepare", {
-          lockfileDigest: "c".repeat(64),
-          bun: "1.4.3",
-          gitContext: { head: oid, dirty: false },
-        }),
-      ],
-      invalid: [
-        request("prepare", { lockfileDigest: digest, bun: "1.4", gitContext: null }),
-        request("prepare", {
-          lockfileDigest: digest,
-          bun: "1.4.3",
-          gitContext: { head: oid, dirty: false, fetch: true },
-        }),
-      ],
-    },
-    {
-      schema: contract.PrepareResponseSchema,
-      valid: [
-        { cacheKey: digest, hit: true, secs: 0 },
-        { cacheKey: "e".repeat(64), hit: false, secs: 1.25 },
-      ],
-      invalid: [
-        { cacheKey: "cache-a", hit: true, secs: 0 },
-        { cacheKey: digest, hit: true, secs: -1 },
-      ],
-    },
-  ];
-  for (const { schema, valid, invalid } of rows) {
-    for (const value of valid) expect(schema.safeParse(value).success).toBe(true);
-    for (const value of invalid) expect(schema.safeParse(value).success).toBe(false);
-  }
-});
-
 // Kills: using a signed integer for manifest mtime in EntryMetadataSchema.
 test("manifest entries require nonnegative integer millisecond mtimes", () => {
   const schema = contract.ManifestEntrySchema;
@@ -116,6 +71,12 @@ const requests = [
         gitContext: { head: oid, dirty: false, fetch: true },
       },
     ],
+  ],
+  [
+    "PrepareRequestSchema",
+    "prepare",
+    { lockfileDigest: "c".repeat(64), bun: "1.4.3", gitContext: { head: oid, dirty: false } },
+    [],
   ],
   [
     "ExecRequestSchema",
@@ -205,6 +166,17 @@ const requests = [
   ],
   ["GcRequestSchema", "gc", {}, [{ path: "." }, { age: 0 }]],
 ] as const;
+
+const scalars = [
+  ["CacheKeySchema", [digest, "0".repeat(64)], ["cache-a", digest.toUpperCase()]],
+] as const;
+
+// Kills: accepting non-lowercase or non-SHA-256 cache keys.
+test.each(scalars)("%s accepts only lowercase SHA-256 values", (name, valid, invalid) => {
+  const schema = contract[name];
+  for (const value of valid) expect(schema.safeParse(value).success).toBe(true);
+  for (const value of invalid) expect(schema.safeParse(value).success).toBe(false);
+});
 
 // Kills: loosening any verb's envelope or typed arguments, bypassing alias dispatch, or ignoring path or encoding limits.
 test.each(requests)("%s validates the %s envelope and arguments", (name, verb, args, invalid) => {
@@ -463,10 +435,14 @@ const responses = [
     { cacheKey: digest, hit: true, secs: 0.25 },
     [
       { cacheKey: "cache-a", hit: true },
+      { cacheKey: "cache-a", hit: true, secs: 0 },
       { cacheKey: "cache-a", hit: "yes", secs: 0 },
       { cacheKey: "cache-a", hit: true, secs: 0, bun: "1.4.3" },
+      { cacheKey: digest, hit: true, secs: -1 },
     ],
   ],
+  ["PrepareResponseSchema", { cacheKey: digest, hit: true, secs: 0 }, []],
+  ["PrepareResponseSchema", { cacheKey: "e".repeat(64), hit: false, secs: 1.25 }, []],
   [
     "ExecArgsSchema",
     execArgs,
