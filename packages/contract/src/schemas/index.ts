@@ -26,4 +26,5 @@ export {
   type Toolchains,
   ToolchainsSchema,
 } from "./kinds-and-classes.js";
+export * from "./node-service.js";
 export * from "./verbs.js";

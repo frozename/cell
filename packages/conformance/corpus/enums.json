@@ -1,4 +1,21 @@
 {
+  "admission.refusal": {
+    "positive": [
+      "PoolMemoryExhausted",
+      "CpuQuotaExhausted",
+      "ConcurrencyCap",
+      "HostMemoryHeadroomLow",
+      "LoadHigh",
+      "SwapHigh",
+      "DiskLow",
+      "InodesLow",
+      "OnBattery",
+      "ThermalHigh",
+      "InferenceGuardClosed",
+      "ClientQuotaExceeded"
+    ],
+    "negative": "Draining"
+  },
   "client.procedure": {
     "positive": [
       "sandbox.offer",

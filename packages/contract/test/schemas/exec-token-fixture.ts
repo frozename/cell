@@ -8,6 +8,7 @@ export const execClaims = {
   class: "check-m",
   workspaceKey: "workspace",
   verbs: ["hello", "version", "exec", "run"],
+  iat: 100,
   exp: 1000,
 };
 

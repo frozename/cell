@@ -1,4 +1,5 @@
 import { type DeferReason, DeferReasonSchema } from "./schemas/index.js";
+import { hasCliPrefix } from "./schemas/text.js";
 
 const BUN_COMMANDS = new Set(
   "a add audit auth build bun c check ci cloud completions config create dedupe deploy discord exec fuzzilli getcompletes help i info init install link list login logout outdated patch patch-commit pm prune publish r remove repl rm run test uninstall unlink up update upgrade use whoami why x".split(
@@ -39,8 +40,7 @@ function encodeToken(token: string): string {
 }
 
 export function neutralizeChildLine(line: string): string {
-  const prefixes = ["llamactl sandbox: ", "sandbox-exec: ", "testhost-run: ", "testhost-exec: "];
-  return prefixes.some((prefix) => line.startsWith(prefix)) ? ` ${line}` : line;
+  return hasCliPrefix(line) ? ` ${line}` : line;
 }
 
 export function formatDeferMarker(reason: DeferReason): string {

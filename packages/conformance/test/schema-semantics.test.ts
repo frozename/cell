@@ -138,8 +138,8 @@ test("detects acceptance of self and two-entry link cycles", () => {
   );
 });
 
-// Kills: checking source-path restrictions in need but not in remove.
-test("detects acceptance of managed and denied entries in remove", () => {
+// Kills: checking managed path restrictions in need but not in remove.
+test("detects acceptance of managed entries in remove", () => {
   const violations = checkSchemaRoundTrips({
     roundTrip: (kind, text) => {
       if (kind !== "sync-plan.response") return validateSchemaWire(kind, text);
@@ -151,10 +151,33 @@ test("detects acceptance of managed and denied entries in remove", () => {
       return text;
     },
   });
-  for (const item of ["top/.git", "nested/node_modules", "top/.env.local", "nested/sample.pem"]) {
+  for (const item of ["top/.git", "nested/node_modules"]) {
     expect(violations).toContainEqual({
       check: "schema.sync-plan.response.negative",
       detail: `remove-path/${item}: accepted invalid wire text`,
+    });
+  }
+});
+
+// Kills: rejecting cleanup of stale denied files, including a path that needs a replacement entry.
+test("detects omitting stale denied removals and delete-before-replace paths from plans", () => {
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) => {
+      const result = validateSchemaWire(kind, text);
+      if (kind !== "sync-plan.response") return result;
+      const plan = contract.SyncPlanResponseSchema.parse(decodeWireJson(result));
+      const remove = plan.remove.filter((path) => !path.includes(".env") && !path.endsWith(".pem"));
+      return JSON.stringify({ ...plan, remove });
+    },
+  });
+  for (const name of [
+    "remove-path/top/.env.local",
+    "remove-path/top/sample.pem",
+    "stale-denied-replacement",
+  ]) {
+    expect(violations).toContainEqual({
+      check: "schema.sync-plan.response.positive",
+      detail: `${name}: TypeError: Changed value`,
     });
   }
 });
@@ -195,7 +218,13 @@ test.each(removeMutations)("detects remove adapters %s", (_mutation, normalize, 
     verdict === "negative"
       ? "accepted invalid wire text"
       : "TypeError: Multiple remove paths rejected";
-  expect(violations).toEqual([
+  const expected = [
     { check: `schema.sync-plan.response.${verdict}`, detail: `remove-order/${name}: ${detail}` },
-  ]);
+  ];
+  if (verdict === "positive")
+    expected.unshift({
+      check: "schema.sync-plan.response.positive",
+      detail: `stale-denied-replacement: ${detail}`,
+    });
+  expect(violations).toEqual(expected);
 });

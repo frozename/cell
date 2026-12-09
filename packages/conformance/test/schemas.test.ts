@@ -69,6 +69,55 @@ test("gives every data-plane request case a unique name", () => {
   expect(names.length - new Set(names).size).toBe(0);
 });
 
+const adr6SchemaKinds = [
+  "admission.gate-inputs",
+  "admission.refusal",
+  "trpc.pin",
+  "node.selection",
+  "events.sequence",
+  "cli.steps",
+  "client.claims",
+  "resources",
+  "exec.claims",
+  "exec.token",
+  "lease.id",
+  "lease.info",
+  "acquire.request",
+  "acquire.response",
+  "renew.response",
+  "events.request",
+  "events.response",
+  "node.refusal",
+  "sandbox.refusal",
+  "defer.reason",
+  "data-plane.error",
+  "hello.response",
+  "exec.args",
+  "exec.request",
+  "attach.request",
+  "signal.request",
+  "manifest.entry",
+  "sync-plan.request",
+  "sync-plan.response",
+  "fs.request",
+  "fs.response",
+] as const satisfies readonly SchemaKind[];
+
+// Kills: reducing a changed schema to a single allowed example or relying on malformed JSON as a schema negative.
+test("every D1 schema has multiple typed positive and negative cases", () => {
+  const cases = [...schemaCorpus()];
+  for (const kind of adr6SchemaKinds) {
+    const rows = cases.filter((row) => row.kind === kind && row.name !== "malformed-json");
+    const valid = new Set(rows.filter((row) => row.valid).map((row) => row.text));
+    const invalid = new Set(rows.filter((row) => !row.valid).map((row) => row.text));
+    expect({ kind, examples: valid.size >= 2, negatives: invalid.size >= 2 }).toEqual({
+      kind,
+      examples: true,
+      negatives: true,
+    });
+  }
+});
+
 // Kills: fixtures that never omit AcquireRequest.flavour and therefore miss making it required.
 test("detects an adapter that requires an acquire flavour", () => {
   const violations = checkSchemaRoundTrips({
@@ -87,10 +136,16 @@ test("detects an adapter that requires an acquire flavour", () => {
   });
 });
 
-// Kills: treating duplicate claim keys as settled or allowing duplicates in the enclosing wire.
-test("leaves strict exec claim decoding open without relaxing wire JSON", () => {
+// Kills: dropping unknown or duplicate claim cases, including in the encoded token, or relaxing the enclosing wire.
+test("checks strict exec claim decoding inside and outside tokens", () => {
   const cases = [...schemaCorpus()].filter(({ kind }) => kind === "exec.claims");
-  expect(cases.some(({ name }) => /:(?:duplicate|unknown)$/.test(name))).toBe(false);
+  for (const suffix of [":duplicate", ":unknown"]) {
+    expect(cases.some(({ name, valid }) => !valid && name.endsWith(suffix))).toBe(true);
+  }
+  const tokens = [...schemaCorpus()].filter(({ kind }) => kind === "exec.token");
+  for (const key of ["duplicate-key", "escaped-duplicate-key", "unknown-key"]) {
+    expect(tokens.some(({ name, valid }) => !valid && name === key)).toBe(true);
+  }
   const nested = [...deriveNegatives({ claim: { value: 1 } }, { openObjects: true })];
   expect(nested.some(({ name }) => /:(?:duplicate|unknown)$/.test(name))).toBe(false);
   expect(nested.map(({ name }) => name)).toContain("claim.value:omit");
@@ -107,7 +162,7 @@ test("validates the canonical schema corpus", () => {
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
   const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
-  expect(violations).toHaveLength(8303);
+  expect(violations).toHaveLength(9117);
   expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 

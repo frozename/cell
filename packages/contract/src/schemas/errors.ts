@@ -1,15 +1,13 @@
 import { z } from "zod";
 
-const nodeRefusals = [
-  "SandboxDisabled",
-  "KindNotOffered",
-  "ClassUnknown",
-  "FlavourUnavailable",
-  "ToolchainMissing",
+import { hasNoCredentialContent } from "./credential-policy.js";
+import { DisplayText, hasCliPrefix } from "./text.js";
+
+export const AdmissionRefusalSchema = z.enum([
   "PoolMemoryExhausted",
-  "HostMemoryHeadroomLow",
   "CpuQuotaExhausted",
   "ConcurrencyCap",
+  "HostMemoryHeadroomLow",
   "LoadHigh",
   "SwapHigh",
   "DiskLow",
@@ -18,6 +16,15 @@ const nodeRefusals = [
   "ThermalHigh",
   "InferenceGuardClosed",
   "ClientQuotaExceeded",
+]);
+
+const nodeRefusals = [
+  "SandboxDisabled",
+  "KindNotOffered",
+  "ClassUnknown",
+  "FlavourUnavailable",
+  "ToolchainMissing",
+  ...AdmissionRefusalSchema.options,
   "Draining",
 ] as const;
 const refusals = [...nodeRefusals, "ContractMismatch"] as const;
@@ -35,24 +42,48 @@ export const DeferReasonSchema = z.enum([
   "toolchain_unsupported",
 ]);
 
-const exit65 = ["reject", "lease_invalid", "quota"] as const;
+const exit65 = ["reject", "quota"] as const;
 const exit69 = ["unavailable", "tool_missing", "preempted"] as const;
-export const DataPlaneErrorCodeSchema = z.enum([...exit65, ...exit69]);
+export const DataPlaneErrorCodeSchema = z.enum(["reject", "lease_invalid", "quota", ...exit69]);
 
-const message = z
-  .string()
-  .min(1)
-  .refine(
-    (value) => !/[^ -~]/u.test(value) && !value.includes("@@"),
-    "Expected printable ASCII without marker delimiters",
-  );
+const message = DisplayText.min(1).refine(
+  (value) => !hasCliPrefix(value) && hasNoCredentialContent(value),
+);
 export const DataPlaneErrorSchema = z.discriminatedUnion("code", [
   z.strictObject({ code: z.literal(exit65), sshExit: z.literal(65), message }),
+  z.strictObject({
+    code: z.literal("lease_invalid"),
+    sshExit: z.literal(65),
+    message: z.string().pipe(z.literal("Invalid lease")),
+  }),
   z.strictObject({ code: z.literal(exit69), sshExit: z.literal(69), message }),
 ]);
 
+function validErrorPrefix(lines: readonly string[]): boolean {
+  return lines.every((line, index) => {
+    if (line === "@@SANDBOX-OUTPUT-LIMIT@@") return index === lines.length - 1;
+    return !line.startsWith("@@SANDBOX-") && !line.startsWith("sandbox-exec: ");
+  });
+}
+
+/** Decode an authoritative SSH ERR, leaving invalid or contradictory replies to transport handling. */
+export function decodeDataPlaneError(
+  stderr: string,
+  sshExit: number,
+): DecodedDataPlaneError | undefined {
+  if (!stderr.endsWith("\n")) return undefined;
+  const lines = stderr.slice(0, -1).split("\n");
+  const final = /^@@SANDBOX-ERR ([a-z_]+) ([ -~]{1,256})@@$/.exec(lines.pop() ?? "");
+  if (final === null || !validErrorPrefix(lines)) return undefined;
+  const decoded = DataPlaneErrorSchema.safeParse({ code: final[1], sshExit, message: final[2] });
+  return decoded.success ? decoded.data : undefined;
+}
+
+export type AdmissionRefusal = z.infer<typeof AdmissionRefusalSchema>;
 export type NodeSandboxRefusal = z.infer<typeof NodeSandboxRefusalSchema>;
 export type SandboxRefusal = z.infer<typeof SandboxRefusalSchema>;
 export type DeferReason = z.infer<typeof DeferReasonSchema>;
 export type DataPlaneErrorCode = z.infer<typeof DataPlaneErrorCodeSchema>;
-export type DataPlaneError = z.infer<typeof DataPlaneErrorSchema>;
+// Producers supply unvalidated text; the wire decoder returns the exact validated discriminant.
+export type DataPlaneError = z.input<typeof DataPlaneErrorSchema>;
+export type DecodedDataPlaneError = z.output<typeof DataPlaneErrorSchema>;

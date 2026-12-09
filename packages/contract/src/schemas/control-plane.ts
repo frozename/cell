@@ -1,12 +1,12 @@
 import { z } from "zod";
 
-import { decodeExecToken } from "./claims.js";
+import { decodeExecToken, matchesLeaseDeadline } from "./claims.js";
+import { hasNoCredentialContent } from "./credential-policy.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
   BunVersion,
   EpochSSchema,
   FlavourSchema,
-  Identifier,
   isKindFlavour,
   isKindPreemptibility,
   isOfferedKind,
@@ -20,6 +20,7 @@ import {
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
+import { DisplayText, hasCliPrefix, Identifier, OpaqueCursor } from "./text.js";
 import { DataPlaneVerbSchema } from "./verbs.js";
 
 const nonnegative = z.number().nonnegative();
@@ -42,9 +43,17 @@ const host = z.strictObject({
   onAc: z.boolean().optional(),
   thermal: z.enum(["nominal", "fair", "serious", "critical"]).optional(),
 });
+const guardBand = z.enum(["open", "throttled", "closed"]);
 const guard = z.strictObject({
-  state: z.enum(["open", "throttled", "closed"]),
+  state: guardBand,
   probes: z.array(z.strictObject({ workload: Identifier, value: nonnegative, ok: z.boolean() })),
+});
+
+export const AdmissionGateInputsSchema = z.strictObject({
+  load1: nonnegative,
+  hostMemoryAvailableGiB: nonnegative,
+  swapPct: percent,
+  guardBand,
 });
 
 export const SandboxOfferSchema = z
@@ -80,22 +89,41 @@ export const AcquireRequestSchema = z.strictObject({
   kind: SandboxKindSchema,
   class: Identifier,
   flavour: FlavourSchema.optional(),
-  tag: z.string(),
+  tag: DisplayText.refine(hasNoCredentialContent),
   ttlS: PositiveInt,
   priority: z.literal([0, 1, 2, 3]),
   preemptible: z.boolean(),
   requirements: z.strictObject({
     os: OsSchema.optional(),
     bun: BunVersion.optional(),
-    repoKey: Identifier.optional(),
+    repoKey: Identifier.refine(hasNoCredentialContent).optional(),
   }),
   waitMs: NonnegativeInt.max(30000),
 });
 
+function isDnsLabel(label: string): boolean {
+  return (
+    label.length <= 63 &&
+    /^[A-Za-z0-9-]+$/.test(label) &&
+    !label.startsWith("-") &&
+    !label.endsWith("-")
+  );
+}
+const ipv6 = z.ipv6();
+const sshHost = z
+  .string()
+  .min(1)
+  .max(253)
+  .refine((host) => {
+    if (host.startsWith("[") && host.endsWith("]")) {
+      return ipv6.safeParse(host.slice(1, -1)).success;
+    }
+    return host.split(".").every(isDnsLabel);
+  }, "Expected a DNS name or bracketed IPv6 literal");
 const ssh = z.strictObject({
-  host: Identifier,
+  host: sshHost,
   port: PositiveInt.max(65535),
-  user: Identifier,
+  user: z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/),
   hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/),
 });
 const leaseGrant = {
@@ -108,6 +136,16 @@ const leaseGrant = {
   workspaceKey: Identifier,
   limits: ResourcesSchema,
 };
+const selection = {
+  node: leaseGrant.node,
+  kind: leaseGrant.kind,
+  class: leaseGrant.class,
+  flavour: leaseGrant.flavour,
+};
+export const NodeSelectionResultSchema = z
+  .strictObject(selection)
+  .refine(isKindFlavour, "Expected an offered kind with a compatible flavour");
+
 export const AcquireResponseSchema = z.discriminatedUnion("ok", [
   z
     .strictObject({ ok: z.literal(true), ...leaseGrant, execToken: z.string(), ssh })
@@ -119,7 +157,7 @@ export const AcquireResponseSchema = z.discriminatedUnion("ok", [
           return false;
         }
         return (
-          claims.exp === expiresAt &&
+          matchesLeaseDeadline(claims, expiresAt) &&
           claims.leaseId === leaseId &&
           claims.node === node &&
           claims.kind === kind &&
@@ -132,7 +170,7 @@ export const AcquireResponseSchema = z.discriminatedUnion("ok", [
   z.strictObject({
     ok: z.literal(false),
     reason: NodeSandboxRefusalSchema,
-    detail: z.string(),
+    detail: DisplayText.refine((value) => !hasCliPrefix(value)),
     retryAfterMs: NonnegativeInt.optional(),
   }),
 ]);
@@ -146,15 +184,14 @@ export const LeaseSchema = z
   .strictObject({
     ...leaseGrant,
     client: Identifier,
-    tag: z.string(),
+    tag: DisplayText,
     createdAt: EpochSSchema,
     preemptible: z.boolean(),
     state: z.enum(["active", "released", "expired", "preempted"]),
   })
   .refine(isKindFlavour, "Expected an offered kind with a compatible flavour")
   .refine(isKindPreemptibility, "Preemptibility must match the granted kind");
-const eventCursor = z.string().regex(/^[A-Za-z0-9_-]+$/);
-const event = { id: eventCursor, at: EpochSSchema, node: Identifier, client: Identifier };
+const event = { id: OpaqueCursor, at: EpochSSchema, node: Identifier, client: Identifier };
 export const SandboxEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...event, type: z.literal("refuse"), reason: NodeSandboxRefusalSchema }),
   z.strictObject({
@@ -173,12 +210,13 @@ export const SandboxEventSchema = z.discriminatedUnion("type", [
 export const OfferRequestSchema = z.strictObject({});
 export const RenewRequestSchema = z.strictObject({ leaseId: LeaseIdSchema, ttlS: PositiveInt });
 export const RenewResponseSchema = z.discriminatedUnion("ok", [
-  z
-    .strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: z.string() })
-    .refine(({ execToken, expiresAt }) => decodeExecToken(execToken)?.exp === expiresAt, {
-      path: ["execToken"],
-      message: "Expected a v1 exec token matching the renewed expiry",
-    }),
+  z.strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: z.string() }).refine(
+    ({ execToken, expiresAt }) => {
+      const claims = decodeExecToken(execToken);
+      return claims !== undefined && matchesLeaseDeadline(claims, expiresAt);
+    },
+    { path: ["execToken"], message: "Expected a v1 exec token matching the renewed expiry" },
+  ),
   z.strictObject({ ok: z.literal(false), reason: z.enum(["Expired", "Unknown"]) }),
 ]);
 export const ReleaseRequestSchema = z.strictObject({
@@ -188,7 +226,7 @@ export const ReleaseRequestSchema = z.strictObject({
 export const ReleaseResponseSchema = z.strictObject({ released: z.literal(true) });
 export const ListRequestSchema = z.strictObject({ client: Identifier.optional() });
 export const ListResponseSchema = z.array(LeaseSchema);
-export const EventsRequestSchema = z.strictObject({ lastEventId: eventCursor.optional() });
+export const EventsRequestSchema = z.strictObject({ lastEventId: OpaqueCursor.optional() });
 export const DrainRequestSchema = z.strictObject({ draining: z.boolean() });
 export const DrainResponseSchema = z.strictObject({ draining: z.boolean() });
 
@@ -210,6 +248,8 @@ export const ControlProceduresSchema = z.strictObject({
 });
 
 export type SandboxOffer = z.infer<typeof SandboxOfferSchema>;
+export type AdmissionGateInputs = z.infer<typeof AdmissionGateInputsSchema>;
+export type NodeSelectionResult = z.infer<typeof NodeSelectionResultSchema>;
 export type AcquireRequest = z.infer<typeof AcquireRequestSchema>;
 export type AcquireResponse = z.infer<typeof AcquireResponseSchema>;
 export type LeaseOutcome = z.infer<typeof LeaseOutcomeSchema>;

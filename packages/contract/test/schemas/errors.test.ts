@@ -74,41 +74,47 @@ test.each(cases)("%s accepts exactly its documented enum values", (name, valid, 
   }
 });
 
-// Kills: decoupling SSH exit from the code, or changing the common message rules for any code.
-test("data-plane errors share the documented message rules", () => {
-  for (const [sshExit, codes] of [
-    [65, ["reject", "lease_invalid", "quota"]],
-    [69, ["unavailable", "tool_missing", "preempted"]],
-  ] as const) {
-    for (const code of codes) {
-      const value = {
-        code,
-        sshExit,
-        message: "Operation refused",
-      };
-      const parsed: unknown = contract.DataPlaneErrorSchema.safeParse(value);
-      expect(parsed).toEqual({
-        success: true,
-        data: value,
-      });
-      for (const invalid of [
-        { ...value, message: undefined },
-        { ...value, extra: 1 },
-        { ...value, code: "transport" },
-        { ...value, sshExit: sshExit === 65 ? 69 : 65 },
-        { ...value, message: "" },
-        { ...value, message: "bad\nline" },
-        { ...value, message: "bad\rline" },
-        { ...value, message: "bad\tcharacter" },
-        { ...value, message: "bad\u007Fcharacter" },
-        { ...value, message: "bad\u0085line" },
-        { ...value, message: "bad\u2028line" },
-        { ...value, message: "bad\u2029line" },
-        { ...value, message: "bad@@line" },
-      ]) {
-        expect(contract.DataPlaneErrorSchema.safeParse(invalid).success).toBe(false);
-      }
-    }
+// Kills: decoupling SSH exit from the code, dropping common message rules, or accepting a nonliteral lease error.
+test.each([
+  ["reject", 65],
+  ["lease_invalid", 65],
+  ["quota", 65],
+  ["unavailable", 69],
+  ["tool_missing", 69],
+  ["preempted", 69],
+] as const)("data-plane error %s follows the documented message rules", (code, sshExit) => {
+  const value = {
+    code,
+    sshExit,
+    message: code === "lease_invalid" ? "Invalid lease" : "Operation refused",
+  };
+  const parsed: unknown = contract.DataPlaneErrorSchema.safeParse(value);
+  expect(parsed).toEqual({
+    success: true,
+    data: value,
+  });
+  for (const invalid of [
+    { ...value, message: undefined },
+    { ...value, extra: 1 },
+    { ...value, code: "transport" },
+    { ...value, sshExit: sshExit === 65 ? 69 : 65 },
+    { ...value, message: "" },
+    { ...value, message: "bad\nline" },
+    { ...value, message: "bad\rline" },
+    { ...value, message: "bad\tcharacter" },
+    { ...value, message: "bad\u007Fcharacter" },
+    { ...value, message: "bad\u0085line" },
+    { ...value, message: "bad\u2028line" },
+    { ...value, message: "bad\u2029line" },
+    { ...value, message: "bad@@line" },
+    { ...value, message: "x".repeat(257) },
+    { ...value, message: "llamactl sandbox: message" },
+    { ...value, message: "sandbox-exec: message" },
+    { ...value, message: "testhost-run: message" },
+    { ...value, message: "testhost-exec: message" },
+    ...(code === "lease_invalid" ? [{ ...value, message: "Operation refused" }] : []),
+  ]) {
+    expect(contract.DataPlaneErrorSchema.safeParse(invalid).success).toBe(false);
   }
 });
 
