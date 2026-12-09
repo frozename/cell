@@ -17,6 +17,16 @@ The backend optionally accepts a `cgroupParentSlice`: a systemd slice name (for 
 
 For `createLease`, the executor prepares, retains, and removes the workspace. Linux mounts the canonical path of an existing absolute directory strictly beneath the configured workspaces root. A workspace may be retained from a different lease ID, but a symlink must not lead outside that root. Releasing the unit removes the container, not the workspace. The lease's image must be an allowlisted digest reference. Omit it only when the allowlist contains exactly one image.
 
+### Workspace application
+
+Linux lease handles expose `workspaceApplier` for the executor's validated sync plan. Each batch refuses pending or running invocations, blocks new launches, and pauses the container so detached processes from earlier invocations cannot write during the batch. Release cancels and waits for the helper before removing the unit. The executor still owns exclusivity and readiness across both batches, managed dependency views, and manifest publication. Removal does not recursively sweep a directory. The plan must name its stale source children and the executor must detach any managed views before removing their parent.
+
+Each nonempty install stages in a private batch directory at `<workspace-parent>/.stage/` on the workspace filesystem. The sibling is never mounted in the unit. The helper uses no-follow directory handles, renames complete files and links into place, and applies directory metadata after descendants. It checks the filesystem's available bytes and entries as well as the executor's optional `workspaceStorageRemaining` budget before creating the batch. A failed operation does not publish a manifest. Files already renamed during a failed publication are not rolled back.
+
+The helper runs in one `podman unshare` process per batch, using the node's Bun runtime and Linux libc. The rootless namespace maps the service account to UID/GID 0. The lease's nested `--userns=auto` map is different, so UID/GID 1000 in `unshare` is not necessarily UID/GID 1000 in the lease. Podman's `:U` mount option already sets the workspace root's ownership to the mapped lease UID/GID 1000. The helper reads that owner from the open workspace directory in `unshare` and assigns those IDs to staged entries. [Podman user namespaces and `:U`](https://docs.podman.io/en/v4.9.3/markdown/podman-run.1.html) · [Podman unshare](https://docs.podman.io/en/v4.9.3/markdown/podman-unshare.1.html)
+
+### Podman lifecycle and metrics
+
 The direct `createUnit` API still creates a workspace directory from the lease ID. The direct `removeWorkspaceTree` API runs `rm -rf --one-file-system` through `podman unshare` on that derived path. The sandbox can create symlinks only inside its own workspace, and `rm` removes symlinks without following their targets.
 
 Invocation cleanup does not trust a PID file writable by the sandbox. The backend gives each invocation a fresh marker in an inherited environment variable, matches it in kernel-owned `/proc` environments and command lines, then walks descendants from the management process and signals and verifies their process groups and individual processes. A process that clears its environment (for example with `env -i`) and starts a new session can escape invocation cleanup; lease release still kills everything by removing the unit.

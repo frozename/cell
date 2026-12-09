@@ -8,6 +8,7 @@ export {
   SandboxExecClaimsV1Schema,
 } from "./claims.js";
 export * from "./control-plane.js";
+export { isDeniedFileBasename } from "./credential-policy.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
 export {

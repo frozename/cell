@@ -12,6 +12,8 @@ import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
+import "./workspace-applier.test.js";
+
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 2, outputMaxBytes: 128 };

@@ -81,7 +81,11 @@ export async function confinedWorkspace(path: string, root: string): Promise<str
   } catch {
     throw new Error(invalid);
   }
-  if (!confinedPath(workspace, realRoot)) throw new Error(invalid);
+  if (
+    !confinedPath(workspace, realRoot) ||
+    relative(realRoot, workspace).split(sep).includes(".stage")
+  )
+    throw new Error(invalid);
   return workspace;
 }
 

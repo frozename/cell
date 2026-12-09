@@ -38,6 +38,7 @@ type BadInspection =
   | "pids";
 
 interface HarnessSettings {
+  readonly workspaceSync?: boolean;
   readonly initName?: string;
   readonly output?: string;
   readonly streamBytes?: number;
@@ -197,6 +198,12 @@ function cleanupResponse(
   return ":";
 }
 
+function unshareResponse(settings: HarnessSettings): string {
+  return settings.workspaceSync === true
+    ? 'shift 2; exec "$@"'
+    : `exit ${String(settings.exitCode ?? 0)}`;
+}
+
 function removalResponse(settings: HarnessSettings, removed: string): string {
   if (settings.removeFailure === true) return "exit 125";
   if (settings.missingOnRepeatRemoval === true)
@@ -237,6 +244,7 @@ case "$1" in
   start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removalResponse(settings, join(root, "removed"))} ;;
   restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
+  unshare) ${unshareResponse(settings)} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;

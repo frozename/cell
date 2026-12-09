@@ -1,5 +1,6 @@
 import type { SandboxKind } from "@cell/contract";
 import type {
+  ArchiveEntry,
   BackendProbe,
   IsolationBackend,
   IsolationChild,
@@ -8,7 +9,7 @@ import type {
   IsolationUnit,
 } from "@cell/executor";
 
-import { needsWholeUnit, readEnv, resolveRoot } from "@cell/executor";
+import { needsWholeUnit, readEnv, resolveRoot, SyncUnavailable } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import { getgid, getuid } from "node:process";
@@ -19,9 +20,11 @@ import type {
   LinuxBackendOptions,
   SpawnInArgs,
 } from "./types.js";
+import type { WorkspaceBatch } from "./workspace-protocol.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { execCommand, type ExecutionArgs, invocationMarker } from "./execution.js";
+import { leaseHandle } from "./lease.js";
 import { podmanCreateArgv } from "./paths.js";
 import { LinuxProbe } from "./probe.js";
 import {
@@ -46,6 +49,13 @@ import {
   safeVolumeSource,
   text,
 } from "./validation.js";
+import {
+  helperArguments,
+  runWorkspaceHelper,
+  whilePaused,
+  WorkspaceActivity,
+  workspaceApplier,
+} from "./workspace-applier.js";
 
 export type {
   CommandRequest,
@@ -101,6 +111,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly retiredLeases = new Set<string>();
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
   private readonly teardown = new LeaseTeardown();
+  private readonly workspaceActivity = new WorkspaceActivity();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
@@ -208,7 +219,48 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.releaseFailedStart(leaseId, error);
       throw error;
     }
-    return this.leaseHandle(leaseId, kind);
+    const assertCurrentLease = this.workspaceActivity.bind(leaseId);
+    return leaseHandle({
+      spawn: async (spawn, assertOpen) => await this.spawnLease(leaseId, spawn, assertOpen),
+      knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
+      stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
+      release: () => this.releaseUnit(leaseId),
+      applier: (assertOpen) =>
+        workspaceApplier(async (batch, data, signal) => {
+          assertOpen();
+          assertCurrentLease();
+          await this.applyWorkspace(leaseId, workspace, batch, data, signal);
+        }, options.workspaceStorageRemaining),
+    });
+  }
+
+  private async applyWorkspace(
+    leaseId: string,
+    workspace: string,
+    batch: WorkspaceBatch,
+    data: readonly ArchiveEntry[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.assertNotRetired(leaseId);
+    if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId))
+      throw new SyncUnavailable("workspace lease is stopping or closed");
+    for (const { state } of this.invocations.get(leaseId)?.values() ?? []) {
+      if (state === "pending" || state === "launched")
+        throw new SyncUnavailable("cannot synchronize workspace while an invocation is running");
+    }
+    const toggle = (action: "pause" | "unpause"): Promise<void> =>
+      this.provenCleanup(leaseId, async () => {
+        const result = await this.run(this.base([action, safeLeaseName(leaseId)]));
+        if (result.code !== 0 || result.timedOut)
+          throw new SyncUnavailable("could not change workspace lease pause state");
+      });
+    await this.workspaceActivity.apply(leaseId, signal, async (active) => {
+      const count = "remove" in batch ? batch.remove.length : batch.install.length;
+      if (count === 0) return;
+      await whilePaused(toggle, () =>
+        runWorkspaceHelper(this.base(helperArguments(workspace)), batch, data, active),
+      );
+    });
   }
 
   private defaultLeaseImage(): string {
@@ -218,42 +270,6 @@ export class LinuxContainerBackend implements IsolationBackend {
         "createLease requires an explicit image unless exactly one image is allowlisted",
       );
     return image;
-  }
-
-  private leaseHandle(leaseId: string, kind: SandboxKind): IsolationUnit {
-    let closed = false;
-    let released = false;
-    let pendingRelease: Promise<void> | undefined;
-    const assertOpen = (): void => {
-      if (closed) throw new Error("isolation lease is closed");
-    };
-    const targetsKnownExec = (execId: string | undefined): boolean =>
-      execId === undefined || this.invocations.get(leaseId)?.has(execId) === true;
-    const cleanup = async (): Promise<void> => {
-      if (released) return;
-      closed = true;
-      pendingRelease ??= this.releaseUnit(leaseId)
-        .then(() => {
-          released = true;
-        })
-        .finally(() => {
-          pendingRelease = undefined;
-        });
-      await pendingRelease;
-    };
-    return {
-      spawn: async (options) => await this.spawnLease(leaseId, options, assertOpen),
-      kill: async (execId): Promise<void> => {
-        if (pendingRelease !== undefined) {
-          if (targetsKnownExec(execId)) await pendingRelease;
-          return;
-        }
-        assertOpen();
-        if (!targetsKnownExec(execId)) return;
-        await this.stopExecution(leaseId, kind, execId, cleanup);
-      },
-      cleanup,
-    };
   }
 
   private async releaseFailedStart(leaseId: string, startup: unknown): Promise<void> {
@@ -418,6 +434,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     readonly invocation: InvocationState;
   }> {
     const container = safeLeaseName(args.leaseId);
+    this.workspaceActivity.assertIdle(args.leaseId);
     assertValidExecId(args.execId);
     this.assertNotRetired(args.leaseId);
     const command = execCommand(args, container, this.childEnvironment, this.envAllowlist);
@@ -468,7 +485,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
     throw error;
   }
-
   async execUnit(args: SpawnInArgs): Promise<CommandResult> {
     return await this.spawnIn(args);
   }
@@ -518,12 +534,14 @@ export class LinuxContainerBackend implements IsolationBackend {
   async releaseUnit(leaseId: string): Promise<void> {
     const container = safeLeaseName(leaseId);
     await this.teardown.remove(leaseId, async () => {
+      await this.workspaceActivity.cancel(leaseId);
       const removed = await this.remove(container);
       if (!removed.removed) {
         this.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
       this.kinds.delete(leaseId);
+      this.workspaceActivity.forget(leaseId);
       this.invocations.delete(leaseId);
     });
   }
@@ -534,6 +552,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       if (invocation.state === "pending") invocation.state = "cancelled";
     }
     await this.teardown.stop(leaseId, async () => {
+      await this.workspaceActivity.cancel(leaseId);
       // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
       const restarted = await this.run(
         this.base(["restart", "--time", "0", container], {
@@ -556,6 +575,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (invocation.state === "pending") invocation.state = "cancelled";
     await this.provenCleanup(leaseId, () =>
       this.teardown.stop(leaseId, async () => {
+        await this.workspaceActivity.cancel(leaseId);
         if (invocation.state !== "cancelled")
           await this.scanInvocation(container, execId, invocation);
       }),
@@ -606,7 +626,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (removed.code !== 0) throw podmanFailure("Podman workspace removal", removed);
   }
-
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
   }
