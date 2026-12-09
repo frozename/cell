@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import type { Evaluation } from "../src/admission.js";
+import type { AdmissionEvaluation } from "../src/admission.js";
 
 import { evaluate } from "../src/admission.js";
 
@@ -9,24 +9,24 @@ test("zero CPU quota refuses a positive grant", () => {
   expect(
     evaluate({
       pool: { memGiB: 4, usedGiB: 0, cpuQuotaPct: 0, slots: { used: 0, total: 1 } },
-      activeCpuPct: 0,
-      resources: { memGiB: 1, cpuPct: 1, pids: 1, timeoutS: 1, outputMaxBytes: 1 },
+      grantedCpuPct: 0,
+      requestedResources: { memGiB: 1, cpuPct: 1, pids: 1, timeoutS: 1, outputMaxBytes: 1 },
       higherPriorityPending: false,
       effectivePriority: 0,
       unmeasuredCommitmentsGiB: 0,
       measurements: { load1: 0, hostMemoryAvailableGiB: 4, swapPct: 0, guardBand: "open" },
       thresholds: { hostMemoryReserveGiB: 1, maxLoad1: 1, maxSwapPct: 1 },
-      clientCount: 0,
-      clientLimit: 1,
+      activeLeaseCount: 0,
+      activeLeaseLimit: 1,
     }),
   ).toBe("CpuQuotaExhausted");
 });
 
-function baseline(): Evaluation {
+function baseline(): AdmissionEvaluation {
   return {
     pool: { memGiB: 4, usedGiB: 1, cpuQuotaPct: 100, slots: { used: 0, total: 1 } },
-    activeCpuPct: 50,
-    resources: { memGiB: 1, cpuPct: 50, pids: 1, timeoutS: 1, outputMaxBytes: 1 },
+    grantedCpuPct: 50,
+    requestedResources: { memGiB: 1, cpuPct: 50, pids: 1, timeoutS: 1, outputMaxBytes: 1 },
     higherPriorityPending: false,
     effectivePriority: 2,
     unmeasuredCommitmentsGiB: 1,
@@ -41,8 +41,8 @@ function baseline(): Evaluation {
       maxThermal: "fair",
     },
     hostFacts: { freeDiskGiB: 2, freeInodesPct: 10, onAc: true, thermal: "fair" },
-    clientCount: 0,
-    clientLimit: 1,
+    activeLeaseCount: 0,
+    activeLeaseLimit: 1,
   };
 }
 
@@ -50,10 +50,10 @@ function baseline(): Evaluation {
 test("ordered gates respect their boundaries", () => {
   const b = baseline();
   expect(evaluate(b)).toBeNull();
-  expect(evaluate({ ...b, pool: { ...b.pool, usedGiB: 3.01 }, activeCpuPct: 51 })).toBe(
+  expect(evaluate({ ...b, pool: { ...b.pool, usedGiB: 3.01 }, grantedCpuPct: 51 })).toBe(
     "PoolMemoryExhausted",
   );
-  expect(evaluate({ ...b, activeCpuPct: 51, higherPriorityPending: true })).toBe(
+  expect(evaluate({ ...b, grantedCpuPct: 51, higherPriorityPending: true })).toBe(
     "CpuQuotaExhausted",
   );
   expect(evaluate({ ...b, higherPriorityPending: true, measurements: null })).toBe(
@@ -79,7 +79,7 @@ test("ordered gates respect their boundaries", () => {
     "OnBattery",
   );
   expect(evaluate({ ...b, hostFacts: { ...h, thermal: "serious" } })).toBe("ThermalHigh");
-  expect(evaluate({ ...b, measurements: { ...m, guardBand: "closed" }, clientCount: 1 })).toBe(
+  expect(evaluate({ ...b, measurements: { ...m, guardBand: "closed" }, activeLeaseCount: 1 })).toBe(
     "InferenceGuardClosed",
   );
   expect(
@@ -88,6 +88,19 @@ test("ordered gates respect their boundaries", () => {
   expect(
     evaluate({ ...b, measurements: { ...m, guardBand: "throttled" }, effectivePriority: 2 }),
   ).toBeNull();
-  expect(evaluate({ ...b, clientCount: 1 })).toBe("ClientQuotaExceeded");
+  expect(evaluate({ ...b, activeLeaseCount: 1 })).toBe("ClientQuotaExceeded");
   expect(evaluate({ ...b, measurements: null })).toBe("HostMemoryHeadroomLow");
+});
+
+// Kills: changing the pool-memory inequality to refuse an exact-capacity grant.
+test("pool memory admits exact capacity and refuses the next GiB", () => {
+  const b = baseline();
+  expect(evaluate({ ...b, pool: { ...b.pool, usedGiB: 3 } })).toBeNull();
+  expect(evaluate({ ...b, pool: { ...b.pool, usedGiB: 4 } })).toBe("PoolMemoryExhausted");
+});
+
+// Kills: treating missing host facts as permission to bypass configured gates.
+test("configured host gates fail closed without facts", () => {
+  const { hostFacts: _, ...b } = baseline();
+  expect(evaluate(b)).toBe("DiskLow");
 });

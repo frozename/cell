@@ -229,7 +229,7 @@ test("restart without a lister checks only deadlines and resets busy", () => {
 // Kills: accepting invalid numeric grants or persisting milliseconds, a rounded deadline, or the old epoch column.
 test("grants persist bounded integer seconds and resource fields", () => {
   const store = new LeaseStore(":memory:", clock);
-  for (const field of ["memGiB", "cpuPct", "ttlS", "maxTtlS", "idleTtlS"] as const) {
+  for (const field of ["cpuPct", "ttlS", "maxTtlS", "idleTtlS"] as const) {
     for (const value of [
       0,
       -1,
@@ -240,6 +240,9 @@ test("grants persist bounded integer seconds and resource fields", () => {
     ]) {
       expect(() => store.acquire({ ...grant, [field]: value }, limits)).toThrow(field);
     }
+  }
+  for (const memGiB of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    expect(() => store.acquire({ ...grant, memGiB }, limits)).toThrow("memGiB");
   }
   expect(() => store.acquire({ ...grant, maxTtlS: Number.MAX_SAFE_INTEGER }, limits)).toThrow(
     "maximum expiry",

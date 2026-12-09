@@ -1,117 +1,31 @@
-import type { AcquireRequest, SandboxClass } from "@cell/contract";
-
 import { expect, test } from "bun:test";
 
-import type { AdmissionCatalogue, AdmissionOptions, AdmissionScheduler } from "../src/admission.js";
-
-import { AdmissionQueue, eligibility } from "../src/admission.js";
-
-const selected: SandboxClass = {
-  id: "small",
-  kind: "check",
-  flavours: ["linux-container"],
-  limits: { memGiB: 1, cpuPct: 10, pids: 1, timeoutS: 60, outputMaxBytes: 1 },
-  maxTtlS: 60,
-  network: { runtime: "none", prepare: "none" },
-};
-const request: AcquireRequest = {
-  client: "client",
-  kind: "check",
-  class: "small",
-  tag: "test",
-  ttlS: 100,
-  priority: 2,
-  preemptible: true,
-  requirements: {},
-  waitMs: 10,
-};
-function catalogue(): AdmissionCatalogue {
-  return {
-    enabled: true,
-    draining: false,
-    kinds: ["check"],
-    classes: [selected],
-    flavours: [{ flavour: "linux-container", os: "linux", bun: ["1.4.3"] }],
-  };
-}
-class Scheduler implements AdmissionScheduler {
-  time = 0;
-  callbacks: (() => void)[] = [];
-  now(): number {
-    return this.time;
-  }
-  wait(_ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      this.callbacks.push(resolve);
-    });
-  }
-  wake(): void {
-    for (const callback of this.callbacks.splice(0)) callback();
-  }
-}
-function setup(): {
-  state: {
-    catalogue: AdmissionCatalogue;
-    load: number;
-    calls: number;
-    invalid: boolean;
-    throws: boolean;
-    commits: number;
-  };
-  scheduler: Scheduler;
-  queue: AdmissionQueue;
-} {
-  const scheduler = new Scheduler();
-  const state = {
-    catalogue: catalogue(),
-    load: 2,
-    calls: 0,
-    invalid: false,
-    throws: false,
-    commits: 0,
-  };
-  const options: AdmissionOptions = {
-    catalogue: () => state.catalogue,
-    snapshot: () => ({
-      pool: { memGiB: 10, usedGiB: 0, cpuQuotaPct: 100, slots: { used: 0, total: 1 } },
-      activeCpuPct: 0,
-      unmeasuredCommitmentsGiB: 0,
-    }),
-    gateInputs: () => {
-      state.calls++;
-      if (state.throws) throw new Error("unavailable");
-      return state.invalid
-        ? {}
-        : { load1: state.load, hostMemoryAvailableGiB: 10, swapPct: 0, guardBand: "open" };
-    },
-    thresholds: { hostMemoryReserveGiB: 1, maxLoad1: 1, maxSwapPct: 1 },
-    scheduler,
-    priorityCap: () => 3,
-    clientCount: () => 0,
-    clientLimit: 1,
-    commit: () => {
-      state.commits++;
-    },
-  };
-  return { state, scheduler, queue: new AdmissionQueue(options) };
-}
+import { eligibility } from "../src/admission.js";
+import { catalogue, request, selectedClass, setup } from "./admission-fixtures.js";
 
 // Kills: changing eligibility precedence, allowing reserved kinds or skipping flavour, OS or Bun filtering.
 test("eligibility refuses in contract order", () => {
   const c = catalogue();
-  expect(eligibility(request, { ...c, enabled: false, draining: true, kinds: [] })).toEqual({
+  expect(eligibility(request, { ...c, enabled: false, draining: true, classes: [] })).toEqual({
     reason: "SandboxDisabled",
   });
-  expect(eligibility(request, { ...c, draining: true, kinds: [] })).toEqual({ reason: "Draining" });
-  expect(eligibility({ ...request, kind: "agent" }, { ...c, kinds: ["agent"] })).toEqual({
+  expect(eligibility(request, { ...c, draining: true, classes: [] })).toEqual({
+    reason: "Draining",
+  });
+  expect(
+    eligibility(
+      { ...request, kind: "agent" },
+      { ...c, classes: [{ ...selectedClass, kind: "agent" }] },
+    ),
+  ).toEqual({
     reason: "KindNotOffered",
   });
-  expect(eligibility(request, { ...c, kinds: [] })).toEqual({ reason: "KindNotOffered" });
+  expect(eligibility(request, { ...c, classes: [] })).toEqual({ reason: "KindNotOffered" });
   expect(eligibility({ ...request, class: "missing" }, c)).toEqual({ reason: "ClassUnknown" });
   expect(
     eligibility(request, {
       ...c,
-      classes: [{ ...selected, network: { runtime: "open", prepare: "none" } }],
+      classes: [{ ...selectedClass, network: { runtime: "open", prepare: "none" } }],
     }),
   ).toEqual({ reason: "KindNotOffered" });
   expect(eligibility({ ...request, flavour: "darwin-native" }, c)).toEqual({
@@ -145,8 +59,7 @@ test("deadline and zero wait report the first current failure", async () => {
   expect(await queue.acquire({ ...request, waitMs: 0 })).toEqual({ reason: "LoadHigh" });
   const pending = queue.acquire(request);
   state.invalid = true;
-  scheduler.time = 10;
-  scheduler.wake();
+  scheduler.advance(10);
   expect(await pending).toEqual({ reason: "HostMemoryHeadroomLow" });
   state.throws = true;
   expect(await queue.acquire({ ...request, waitMs: 0 })).toEqual({
@@ -180,4 +93,145 @@ test("disabled and draining refuse queued requests", async () => {
   state.catalogue.draining = true;
   scheduler.wake();
   expect(await second).toEqual({ reason: "Draining" });
+});
+
+// Kills: committing when the gate opens at the deadline rather than before it.
+test("all-clear at the deadline does not commit", async () => {
+  const { queue, state, scheduler } = setup();
+  const pending = queue.acquire(request);
+  state.load = 0;
+  scheduler.advance(request.waitMs);
+  expect(await pending).toEqual({ kind: "failed", failure: "deadline" });
+  expect(state.commits).toBe(0);
+});
+
+// Kills: processing a request that does not pass the wire schema.
+test("malformed requests do not read measurements or commit", async () => {
+  const { queue, state } = setup();
+  state.load = 0;
+  expect(await queue.acquire({ ...request, waitMs: 0, ttlS: 0 })).toEqual({
+    kind: "invalid-request",
+  });
+  expect(state.calls).toBe(0);
+  expect(state.commits).toBe(0);
+});
+
+// Kills: a default wait that never resolves without an external wake.
+test("default scheduler reaches the deadline with no external wake", async () => {
+  const { queue, state } = setup({}, true);
+  const { promise, resolve } = Promise.withResolvers<"timer did not wake">();
+  const timer = setTimeout(() => {
+    resolve("timer did not wake");
+  }, 500);
+  try {
+    expect(await Promise.race([queue.acquire({ ...request, waitMs: 20 }), promise])).toEqual({
+      reason: "LoadHigh",
+    });
+    expect(state.calls).toBe(2);
+    expect(state.commits).toBe(0);
+  } finally {
+    clearTimeout(timer);
+  }
+}, 1000);
+
+// Kills: leaving a decided high-priority acquire pending until a later promise continuation.
+test("grant clears the priority entry synchronously", async () => {
+  const { queue, state, scheduler } = setup();
+  const high = queue.acquire({ ...request, priority: 3 });
+  state.load = 0;
+  scheduler.wake();
+  await Promise.resolve();
+  const low = queue.acquire({ ...request, priority: 1, waitMs: 0 });
+  expect(await low).toMatchObject({ kind: "granted", effectivePriority: 1 });
+  expect(await high).toMatchObject({ kind: "granted", effectivePriority: 3 });
+  expect(state.commits).toBe(2);
+});
+
+// Kills: committing from the initial catalogue after kind, class, flavour, OS, Bun or policy changes during evaluation.
+test.each([
+  ["kind", "KindNotOffered"],
+  ["class", "ClassUnknown"],
+  ["flavour", "FlavourUnavailable"],
+  ["os", "FlavourUnavailable"],
+  ["bun", "ToolchainMissing"],
+  ["network.runtime", "KindNotOffered"],
+] as const)("fresh catalogue changes to %s prevent commit", async (field, reason) => {
+  const c = catalogue();
+  const mergedClass = { ...selectedClass, flavours: ["linux-container", "darwin-native"] } as const;
+  c.classes = [{ ...mergedClass, flavours: [...mergedClass.flavours] }];
+  c.flavours.push({ flavour: "darwin-native", bun: ["1.4.3"] });
+  const { queue, state } = setup({
+    catalogue: () => c,
+    gateInputs: () => {
+      switch (field) {
+        case "kind": {
+          c.classes = [];
+          break;
+        }
+        case "class": {
+          c.classes = [{ ...selectedClass, id: "other" }];
+          break;
+        }
+        case "flavour": {
+          c.flavours = [];
+          break;
+        }
+        case "os": {
+          c.flavours = [{ flavour: "darwin-native", bun: ["1.4.3"] }];
+          break;
+        }
+        case "bun": {
+          c.flavours = [{ flavour: "linux-container", bun: ["1.4.2"] }];
+          break;
+        }
+        case "network.runtime": {
+          c.classes = [
+            { ...selectedClass, network: { ...selectedClass.network, runtime: "brokered" } },
+          ];
+          break;
+        }
+      }
+      return { load1: 0, hostMemoryAvailableGiB: 10, swapPct: 0, guardBand: "open" };
+    },
+  });
+  expect(
+    await queue.acquire({
+      ...request,
+      waitMs: 0,
+      ...(field === "flavour" ? { flavour: "linux-container" } : {}),
+      requirements: { os: "linux", bun: "1.4.3" },
+    }),
+  ).toEqual({ reason });
+  expect(state.commits).toBe(0);
+});
+
+// Kills: losing a waiter's state across many wakes or reevaluating after its terminal decision.
+test("repeated wakes re-evaluate once per wait and settle at the deadline", async () => {
+  const { queue, state, scheduler } = setup();
+  const pending = queue.acquire(request);
+  for (let index = 0; index < 1024; index += 1) {
+    expect(scheduler.callbacks).toHaveLength(1);
+    scheduler.wake();
+    await Promise.resolve();
+  }
+  scheduler.advance(request.waitMs);
+  expect(await pending).toEqual({ reason: "LoadHigh" });
+  expect(state.calls).toBe(1026);
+  expect(scheduler.callbacks).toHaveLength(0);
+});
+
+// Kills: committing a changed class without rechecking its resource limits.
+test("a changed class is accounted for before any commit", async () => {
+  const c = catalogue();
+  const { queue, state, scheduler } = setup({
+    catalogue: () => c,
+    gateInputs: () => {
+      c.classes = [{ ...selectedClass, limits: { ...selectedClass.limits, memGiB: 11 } }];
+      return { load1: 0, hostMemoryAvailableGiB: 100, swapPct: 0, guardBand: "open" };
+    },
+  });
+  const pending = queue.acquire(request);
+  scheduler.advance(request.waitMs);
+  expect(await pending).toEqual({ reason: "PoolMemoryExhausted" });
+  expect(state.commits).toBe(0);
 });
