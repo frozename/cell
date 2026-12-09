@@ -1,6 +1,6 @@
 import { LinuxContainerBackend } from "@cell/backends";
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -66,7 +66,7 @@ function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: strin
   });
 }
 
-function fakeInspection(settings: HarnessSettings, root: string): string {
+function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: string): string {
   return JSON.stringify([
     {
       Config: { User: settings.badInspection === "user" ? "0:0" : "1000:1000" },
@@ -74,18 +74,32 @@ function fakeInspection(settings: HarnessSettings, root: string): string {
       Mounts: [
         {
           Type: "bind",
-          Source: join(root, "workspaces", "probe-fake-probe"),
+          Source: join(canonicalRoot, "workspaces", "probe-fake-probe"),
           Destination: "/workspace",
           RW: true,
+          Options: ["rprivate", "nodev", "rbind", "nosuid"],
         },
         {
           Type: "bind",
-          Source: join(root, "dependencies"),
+          Source: join(canonicalRoot, "dependencies"),
           Destination: "/workspace/node_modules",
           RW: settings.badInspection === "dependency-rw",
+          Options: ["rprivate", "nodev", "ro", "rbind", "nosuid"],
         },
-        { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true },
-        { Type: "tmpfs", Source: "tmpfs", Destination: "/home/sandbox", RW: true },
+        {
+          Type: "tmpfs",
+          Source: "tmpfs",
+          Destination: "/tmp",
+          RW: true,
+          Options: ["rw", "nosuid", "nodev"],
+        },
+        {
+          Type: "tmpfs",
+          Source: "tmpfs",
+          Destination: "/home/sandbox",
+          RW: true,
+          Options: ["rw", "nosuid", "nodev"],
+        },
         ...(settings.badInspection === "extra-mount"
           ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
           : []),
@@ -162,6 +176,7 @@ function cleanupResponse(
 
 async function harness(settings: HarnessSettings = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
+  const canonicalRoot = await realpath(root);
   const argvLog = join(root, "argv.log");
   const envLog = join(root, "env.log");
   const stdinLog = join(root, "stdin.log");
@@ -171,7 +186,7 @@ async function harness(settings: HarnessSettings = {}): Promise<Harness> {
   const storageRoot = join(root, "podman", "root");
   const runRoot = "/run/user/2000/cell-podman";
   const info = fakeInfo(settings, storageRoot, runRoot);
-  const inspection = fakeInspection(settings, root);
+  const inspection = fakeInspection(settings, root, canonicalRoot);
   const output = settings.output ?? "ok";
   const stderr = settings.stderr ?? "";
   const exitCode = settings.exitCode ?? 0;
@@ -380,6 +395,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
     expect(argv).toContain("tool");
     expect(argv).toContain(shellPayload);
     expect(argv).toContain(";");
+    expect(argv).toContain(["CELL", "INVOCATION"].join("_"));
     expect(environment.sort()).toEqual(
       [
         `CI=approved-value`,
@@ -387,6 +403,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/2000/bus",
+        `${["CELL", "INVOCATION"].join("_")}=cell-exec-fake-probe`,
         "PATH=/usr/bin:/bin",
         "XDG_RUNTIME_DIR=/run/user/2000",
       ].sort(),
@@ -611,8 +628,8 @@ test("caps output, enforces timeout, and sends cwd relative to the sandbox", asy
   }
 });
 
-// Kills: the probe reports ready using host mapping data or inspection fields that production does not enforce.
-test("probe validates the created auto-userns unit and production create argv", async () => {
+// Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
+test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
   const state = await harness();
   try {
     expect(await state.backend.probe()).toEqual({

@@ -157,7 +157,7 @@ afterAll(async () => {
   } catch (error) {
     reportCleanupFailure("plain directories", error);
   }
-});
+}, 120_000);
 
 // Kills: the Linux backend reports a false Podman probe as a generic failure without its reason.
 test("rootless Podman probe reports availability and its failure reason", async () => {

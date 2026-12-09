@@ -77,6 +77,7 @@ interface PodmanInfo {
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
+const INVOCATION_ENVIRONMENT_NAME = ["CELL", "INVOCATION"].join("_");
 const RESERVED_ENV = new Set([
   "CONTAINER_HOST",
   "CONTAINERS_CONF",
@@ -92,6 +93,18 @@ const RESERVED_ENV = new Set([
 
 function text(value: Uint8Array): string {
   return new TextDecoder().decode(value);
+}
+
+async function realPath(path: string): Promise<string> {
+  const child = Bun.spawn({
+    cmd: ["/bin/sh", "-c", 'cd "$1" && pwd -P', "cell-realpath", path],
+    env: { PATH: "/usr/bin:/bin" },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  if (code !== 0) throw new Error("probe mount source could not be resolved");
+  return output.endsWith("\n") ? output.slice(0, -1) : output;
 }
 
 async function makeWorkspaceDirectory(path: string): Promise<void> {
@@ -162,13 +175,13 @@ function isDigestImage(image: string | undefined): image is string {
 
 function probeStaticInspectionReason(
   values: readonly Inspection[],
-  workspace: string,
-  dependencies: string,
   limits: Resources,
+  workspaceRealpath: string,
+  dependenciesRealpath: string,
 ): string | undefined {
   const configurationProblem = probeConfigurationReason(values);
   if (configurationProblem !== undefined) return configurationProblem;
-  const mountProblem = probeMountsReason(values[0], workspace, dependencies);
+  const mountProblem = probeMountsReason(values[0], workspaceRealpath, dependenciesRealpath);
   if (mountProblem !== undefined) return mountProblem;
   return probeResourceReason(values[0]?.HostConfig, limits);
 }
@@ -348,9 +361,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     const identity = this.identityProvider();
     const staticProblem = probeStaticInspectionReason(
       values,
-      workspace,
-      this.dependencyRoot,
       limits,
+      await realPath(workspace),
+      await realPath(this.dependencyRoot),
     );
     if (staticProblem !== undefined) return staticProblem;
     const uidCheck = await this.run(
@@ -473,6 +486,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       argv.push("--env", key);
       env[key] = value;
     }
+    argv.push("--env", INVOCATION_ENVIRONMENT_NAME);
+    env[INVOCATION_ENVIRONMENT_NAME] = invocationMarker;
     argv.push(
       container,
       "setsid",

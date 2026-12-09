@@ -5,6 +5,7 @@ interface ProbeMount {
   readonly Source?: string;
   readonly Destination?: string;
   readonly RW?: boolean;
+  readonly Options?: readonly string[];
 }
 
 interface ProbeMountInspection {
@@ -25,52 +26,72 @@ function probeMountEntriesReason(
   mounts: readonly ProbeMount[],
   expectedMounts: readonly Required<ProbeMount>[],
 ): string | undefined {
-  if (mounts.length !== expectedMounts.length)
-    return `probe mount check: observed ${String(mounts.length)} mounts, expected ${String(expectedMounts.length)}`;
+  const observed = mounts.map(formatMount).join("; ").slice(0, 1200);
+  const expectedDetails = expectedMounts.map(formatMount).join("; ").slice(0, 1200);
   for (const expected of expectedMounts) {
     const present = mounts.some(
       (mount) =>
         mount.Type === expected.Type &&
         mount.Source === expected.Source &&
         mount.Destination === expected.Destination &&
-        mount.RW === expected.RW,
+        mount.RW === expected.RW &&
+        expected.Options.every((option) => mount.Options?.includes(option) === true),
     );
     if (!present)
-      return `probe mount check for ${expected.Destination}: expected ${expected.Type} with read-write=${String(expected.RW)}`;
+      return `probe mount check: expected bind is absent (observed ${observed}; expected ${expectedDetails})`;
   }
+  if (mounts.length !== expectedMounts.length)
+    return `probe mount check: observed ${observed}; expected ${expectedDetails}`;
   return undefined;
+}
+
+function formatMount(mount: ProbeMount): string {
+  const source = (mount.Source ?? "missing").slice(0, 160);
+  const destination = (mount.Destination ?? "missing").slice(0, 160);
+  const options = (mount.Options ?? []).slice(0, 12).map((option) => option.slice(0, 40));
+  return `{Source:${source},Destination:${destination},RW:${String(mount.RW)},Options:[${options.join(",")}]}`;
 }
 
 export function probeMountsReason(
   value: ProbeMountInspection | undefined,
-  workspace: string,
-  dependencies: string,
+  workspaceRealpath: string,
+  dependenciesRealpath: string,
 ): string | undefined {
   const config = value?.HostConfig;
   const mounts = value?.Mounts;
   if (config?.Binds === undefined) return "probe mount check: HostConfig.Binds is missing";
   if (config.Tmpfs === undefined) return "probe mount check: HostConfig.Tmpfs is missing";
   if (mounts === undefined) return "probe mount check: Mounts is missing";
-  const expectedBinds = [
-    `${workspace}:/workspace:U,nosuid,nodev`,
-    `${dependencies}:/workspace/node_modules:ro,nosuid,nodev`,
-  ];
   const expectedTmpfs = {
     "/tmp": "rw,noexec,nosuid,nodev,tmpfs-mode=1777,U=true",
     "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
   };
   const expectedMounts: readonly Required<ProbeMount>[] = [
-    { Type: "bind", Source: workspace, Destination: "/workspace", RW: true },
-    { Type: "bind", Source: dependencies, Destination: "/workspace/node_modules", RW: false },
-    { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true },
-    { Type: "tmpfs", Source: "tmpfs", Destination: "/home/sandbox", RW: true },
+    {
+      Type: "bind",
+      Source: workspaceRealpath,
+      Destination: "/workspace",
+      RW: true,
+      Options: ["nosuid", "nodev"],
+    },
+    {
+      Type: "bind",
+      Source: dependenciesRealpath,
+      Destination: "/workspace/node_modules",
+      RW: false,
+      Options: ["ro", "nosuid", "nodev"],
+    },
+    { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true, Options: [] },
+    {
+      Type: "tmpfs",
+      Source: "tmpfs",
+      Destination: "/home/sandbox",
+      RW: true,
+      Options: [],
+    },
   ];
-  for (const bind of expectedBinds) {
-    if (!config.Binds.includes(bind))
-      return `probe mount check: expected bind is absent (observed ${String(config.Binds.length)}, expected 2)`;
-  }
-  if (config.Binds.length !== expectedBinds.length)
-    return `probe mount check: observed ${String(config.Binds.length)} binds, expected ${String(expectedBinds.length)}`;
+  if (config.Binds.length !== 2)
+    return `probe mount check: observed ${String(config.Binds.length)} binds; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;
   for (const [destination, options] of Object.entries(expectedTmpfs)) {
     const observed = config.Tmpfs[destination];
     if (observed?.split(",").sort().join(",") !== options.split(",").sort().join(","))
