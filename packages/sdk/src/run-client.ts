@@ -1,368 +1,304 @@
 import {
-  DeferReasonSchema,
+  AcquireResponseSchema,
+  type DataPlaneVerb,
+  decodeExecToken,
+  type DeferReason,
   formatDeferMarker,
   formatTimeoutMarker,
+  HelloRequestSchema,
+  type LeaseOutcome,
   neutralizeChildLine,
+  PrepareRequestSchema,
+  ReleaseRequestSchema,
+  SignalRequestSchema,
+  SyncApplyRequestSchema,
+  SyncPlanRequestSchema,
+  SyncPlanResponseSchema,
 } from "@cell/contract";
 
-import type { CheckClass } from "./exit.js";
-
+import { prepareArchive } from "./archive-writer.js";
+import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
+import { type ClientOptions, parseClientOptions } from "./client-options.js";
+import { startRenewing } from "./client-renewal.js";
 import { ContractMismatchError } from "./version.js";
-import { mapCliClass, parseHello } from "./wire.js";
+import { buildCliAcquire, buildCliExec, mapCliClass, parseHello } from "./wire.js";
 
-export type ClientSnapshotEntry = { readonly path: string; readonly payload: unknown };
+type LocalClient = Awaited<ReturnType<RunClientDependencies["readLocal"]>>;
+type DataClient = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 
-export type ClientOptions = {
-  worktree: string;
-  cwd: string;
-  checkClass: CheckClass;
-  tag: string;
-  command: readonly [string, ...string[]];
-  timeoutS?: number;
-};
-
-export type ClientSnapshot = {
-  readonly manifest: unknown;
-  readonly entries: readonly ClientSnapshotEntry[];
-  readonly lockfile?: { readonly digest: string };
-  readonly bunVersion?: string;
-};
-
-export type ClientGrant = {
-  readonly leaseId: string;
-  readonly execToken: string;
-  readonly expiresAt: number;
-  readonly tokenIssuedAt: number;
-  readonly tokenExpiresAt: number;
-  readonly limits: { readonly timeoutS: number; readonly outputMaxBytes: number };
-};
-
-export type ClientRunResult = {
-  readonly rc: number;
-  readonly timedOut: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
-};
-
-export interface ClientControlTransport {
-  acquire(input: {
-    readonly client: string;
-    readonly tag: string;
-    readonly repoKey: string;
-    readonly kind: "check" | "build";
-    readonly class: "check-m" | "build-m";
-    readonly ttlS: number;
-    readonly priority: 2 | 3;
-    readonly preemptible: true;
-    readonly waitMs: number;
-    readonly bunVersion?: string;
-  }): Promise<ClientGrant | { readonly refusal: string }>;
-  release(
-    leaseId: string,
-    outcome?: { readonly rc: number; readonly stage: "exec" },
-  ): Promise<void>;
-  renew(
-    leaseId: string,
-    ttlS: number,
-  ): Promise<{
-    readonly execToken: string;
-    readonly expiresAt: number;
-    readonly tokenIssuedAt: number;
-    readonly tokenExpiresAt: number;
-  }>;
+function neutralizeOutput(text: string): string {
+  return text.split("\n").map(neutralizeChildLine).join("\n");
 }
 
-export interface ClientDataTransport {
-  hello(execToken: string): Promise<string>;
-  syncPlan(
-    execToken: string,
-    manifest: unknown,
-  ): Promise<{ readonly planId: string; readonly need: readonly string[] }>;
-  syncApply(
-    execToken: string,
-    planId: string,
-    entries: readonly ClientSnapshotEntry[],
-  ): Promise<void>;
-  prepare(execToken: string, digest: string, bunVersion: string): Promise<void>;
-  exec(
-    execToken: string,
-    input: {
-      readonly cwd: string;
-      readonly argv: readonly [string, ...string[]];
-      readonly env: Readonly<Record<string, string>>;
-      readonly stdin: null;
-      readonly timeoutS: number;
-      readonly outputMaxBytes: number;
-      readonly execId: string;
-    },
-  ): Promise<ClientRunResult>;
-  signal?(execToken: string, execId: string, signal: "SIGTERM"): Promise<void>;
+function markerSuffix(stderr: string, marker: string): string {
+  const separator = stderr.length > 0 && !stderr.endsWith("\n") ? "\n" : "";
+  return separator + marker + "\n";
 }
 
-export interface RunClientDependencies {
-  readonly control: ClientControlTransport;
-  readonly connect: (grant: ClientGrant) => Promise<ClientDataTransport>;
-  readonly readLocal: (worktree: string) => Promise<{
-    readonly client: string;
-    readonly repoKey: string;
-    readonly allowlisted: boolean;
-    readonly disabled: boolean;
-    readonly environment: Readonly<Record<string, string>>;
-    readonly snapshot: ClientSnapshot;
-  }>;
-  readonly disabled: boolean;
-  readonly now: () => number;
-  readonly sleep: (milliseconds: number, active: () => boolean) => Promise<boolean>;
-  readonly randomExecId: () => string;
-  readonly writeStdout: (text: string) => void;
-  readonly writeStderr: (text: string) => void;
-  readonly onSignal: (handler: () => void) => () => void;
+function writeOutput(
+  deps: RunClientDependencies,
+  stdout: string,
+  stderr: string,
+  suffix = "",
+): void {
+  if (stdout.length > 0) deps.writeStdout(neutralizeOutput(stdout));
+  if (stderr.length > 0 || suffix.length > 0) deps.writeStderr(neutralizeOutput(stderr) + suffix);
 }
 
-type ParseResult = { readonly options: ClientOptions } | { readonly usage: true };
-
-function optionValue(
-  argv: readonly string[],
-  state: { index: number },
-  name: string,
-): string | undefined {
-  if (argv[state.index++] !== name) return undefined;
-  return argv[state.index++];
-}
-
-function parse(argv: readonly string[]): ParseResult {
-  const state = { index: 0 };
-  if (argv[state.index++] !== "run") return { usage: true };
-  const values = new Map<string, string>();
-  for (const name of ["--worktree", "--cwd", "--class", "--local", "--shadow"]) {
-    const value = optionValue(argv, state, name);
-    if (value === undefined) return { usage: true };
-    values.set(name, value);
-  }
-  let timeoutS: number | undefined;
-  if (argv[state.index] === "--timeout") {
-    state.index += 1;
-    const raw = argv[state.index++];
-    if (raw === undefined || !/^[1-9][0-9]*$/.test(raw)) return { usage: true };
-    timeoutS = Number(raw);
-    if (!Number.isSafeInteger(timeoutS)) return { usage: true };
-  }
-  const tag = optionValue(argv, state, "--tag");
-  if (argv[state.index++] !== "--" || tag === undefined) return { usage: true };
-  const command = argv.slice(state.index);
-  const worktree = values.get("--worktree");
-  const cwd = values.get("--cwd");
-  const checkClass = values.get("--class");
-  if (
-    worktree === undefined ||
-    cwd === undefined ||
-    !["test", "typecheck", "lint", "build"].includes(checkClass ?? "") ||
-    values.get("--local") !== "defer" ||
-    values.get("--shadow") !== "never" ||
-    command.length === 0 ||
-    command[0] === undefined ||
-    command[0].length === 0
-  )
-    return { usage: true };
-  return {
-    options: {
-      worktree,
-      cwd,
-      checkClass: checkClass as CheckClass,
-      tag,
-      command: command as [string, ...string[]],
-      ...(timeoutS === undefined ? {} : { timeoutS }),
-    },
-  };
-}
-
-function defer(reason: string, deps: RunClientDependencies): 75 {
-  const parsed = DeferReasonSchema.safeParse(reason);
+function reportFailure(error: unknown, deps: RunClientDependencies): 75 {
+  const typed = error instanceof DeferError ? error : undefined;
+  const reason =
+    typed?.reason ?? (error instanceof ContractMismatchError ? "ContractMismatch" : "client_error");
+  const stderr = typed?.output.stderr ?? "";
   try {
-    deps.writeStderr(`${formatDeferMarker(parsed.success ? parsed.data : "client_error")}\n`);
+    writeOutput(
+      deps,
+      typed?.output.stdout ?? "",
+      stderr,
+      markerSuffix(stderr, formatDeferMarker(reason)),
+    );
   } catch {
-    return 75;
+    try {
+      deps.writeStderr(formatDeferMarker("client_error") + "\n");
+    } catch {
+      // Even a broken output sink cannot turn a client failure into a check failure.
+    }
   }
   return 75;
 }
 
-function neutralizeOutput(text: string): string {
-  return text.replaceAll(/[^\n]*\n|[^\n]+$/g, (line) => {
-    const terminated = line.endsWith("\n");
-    const content = terminated ? line.slice(0, -1) : line;
-    return `${neutralizeChildLine(content)}${terminated ? "\n" : ""}`;
-  });
+function classify(error: unknown, fallback: DeferReason): DeferError | ContractMismatchError {
+  if (error instanceof DeferError || error instanceof ContractMismatchError) return error;
+  return new DeferError(fallback);
 }
 
-function hexId(value: string): boolean {
-  return /^[0-9a-f]{32}$/.test(value);
-}
-
-function isProjectBuild(options: ClientOptions): boolean {
-  return (
-    options.checkClass === "build" &&
-    ((options.command[0] === "tsc" && options.command[1] === "-b") ||
-      (options.command[0] === "bun" && options.command[1] === "tsc" && options.command[2] === "-b"))
-  );
-}
-
-type ReadyClient = {
-  readonly grant: ClientGrant;
-  readonly snapshot: ClientSnapshot;
-  readonly mapping: ReturnType<typeof mapCliClass>;
-  readonly environment: Readonly<Record<string, string>>;
-};
-
-function supportsClientVerbs(verbs: readonly string[], snapshot: ClientSnapshot): boolean {
-  return (
-    verbs.includes("sync-plan") &&
-    verbs.includes("sync-apply") &&
-    verbs.includes("exec") &&
-    (snapshot.lockfile === undefined || verbs.includes("prepare"))
-  );
-}
-
-function finishResult(
-  result: ClientRunResult,
-  options: ClientOptions,
-  timeoutS: number,
-  signalReceived: boolean,
-  deps: RunClientDependencies,
-): number {
-  if (result.stdout.length > 0) deps.writeStdout(neutralizeOutput(result.stdout));
-  if (result.stderr.length > 0) deps.writeStderr(neutralizeOutput(result.stderr));
-  if (result.timedOut) {
-    if (result.stderr.length > 0 && !result.stderr.endsWith("\n")) deps.writeStderr("\n");
-    deps.writeStderr(`${formatTimeoutMarker(options.command, timeoutS)}\n`);
-    return 124;
+function parseReply<T>(decode: () => T): T {
+  try {
+    return decode();
+  } catch (error: unknown) {
+    throw classify(error, "transport");
   }
-  if (signalReceived) return defer("client_error", deps);
-  return result.rc;
 }
 
-function tokenDeadline(tokenIssuedAt: number, tokenExpiresAt: number, expiresAt: number): number {
-  if (tokenExpiresAt !== Math.min(expiresAt, tokenIssuedAt + 900))
-    throw new TypeError("Invalid lease token");
-  return Math.min(expiresAt, tokenExpiresAt);
+async function establish(grant: ClientGrant, deps: RunClientDependencies): Promise<DataClient> {
+  try {
+    return await deps.connect(grant);
+  } catch (error: unknown) {
+    throw classify(error, "ssh");
+  }
 }
 
-function renewWhileActive(
-  grant: ClientGrant,
-  ttlS: number,
-  deps: RunClientDependencies,
-): { token(): string; stop(): void } {
-  const state = { active: true };
-  let currentToken = grant.execToken;
-  let deadline = tokenDeadline(grant.tokenIssuedAt, grant.tokenExpiresAt, grant.expiresAt);
-  const renew = async (): Promise<void> => {
-    while (state.active) {
-      const delay = Math.max(0, (deadline - ttlS / 3 - deps.now()) * 1000);
-      const elapsed = await deps.sleep(delay, () => state.active);
-      if (!elapsed) return;
-      const previousDeadline = deadline;
-      const next = await deps.control.renew(grant.leaseId, ttlS);
-      const nextDeadline = tokenDeadline(next.tokenIssuedAt, next.tokenExpiresAt, next.expiresAt);
-      if (nextDeadline <= previousDeadline) return;
-      currentToken = next.execToken;
-      deadline = nextDeadline;
-    }
+async function discover(data: DataClient, token: string): Promise<ReturnType<typeof parseHello>> {
+  const request = HelloRequestSchema.parse({ verb: "hello", execToken: token, args: {} });
+  try {
+    return parseHello(await data.hello(request));
+  } catch (error: unknown) {
+    throw classify(error, "transport");
+  }
+}
+
+function requireVerbs(
+  advertised: readonly DataPlaneVerb[],
+  granted: readonly DataPlaneVerb[],
+  lockfile: boolean,
+): void {
+  const required: DataPlaneVerb[] = ["sync-plan", "sync-apply", "exec", "signal"];
+  if (lockfile) required.push("prepare");
+  if (required.some((verb) => !advertised.includes(verb) || !granted.includes(verb)))
+    throw new DeferError("client_error");
+}
+
+async function syncWorkspace(
+  data: DataClient,
+  token: () => string,
+  snapshot: LocalClient["snapshot"],
+): Promise<void> {
+  const request = SyncPlanRequestSchema.parse({
+    verb: "sync-plan",
+    execToken: token(),
+    args: { manifest: [...snapshot.manifest] },
+  });
+  const reply = await data.syncPlan(request);
+  const plan = parseReply(() => SyncPlanResponseSchema.parse(reply));
+  const entries = new Map(snapshot.entries.map((entry) => [entry.path, entry]));
+  const archive = prepareArchive(
+    plan.need.map((path) => {
+      const entry = entries.get(path);
+      if (entry === undefined) throw new DeferError("transport");
+      return entry;
+    }),
+  );
+  await data.syncApply(
+    SyncApplyRequestSchema.parse({
+      verb: "sync-apply",
+      execToken: token(),
+      args: { planId: plan.planId, bytes: archive.bytes },
+    }),
+    archive.stream(),
+  );
+}
+
+async function prepareDependencies(
+  data: DataClient,
+  token: string,
+  snapshot: LocalClient["snapshot"],
+): Promise<void> {
+  if (snapshot.lockfile === undefined) return;
+  await data.prepare(
+    PrepareRequestSchema.parse({
+      verb: "prepare",
+      execToken: token,
+      args: {
+        lockfileDigest: snapshot.lockfile.digest,
+        bun: snapshot.bunVersion,
+        gitContext: null,
+      },
+    }),
+  );
+}
+
+function signalForwarder(
+  data: DataClient,
+  token: () => string,
+): { forward(execId: string): void; settle(): Promise<void> } {
+  const pending = new Set<Promise<void>>();
+  let active = true;
+  const send = async (execId: string): Promise<void> => {
+    await data.signal(
+      SignalRequestSchema.parse({
+        verb: "signal",
+        execToken: token(),
+        args: { execId, sig: "SIGTERM" },
+      }),
+    );
   };
-  void renew().catch(() => undefined);
   return {
-    token: () => currentToken,
-    stop: (): void => {
-      state.active = false;
+    forward(execId: string): void {
+      if (!active) return;
+      const task = send(execId).catch(() => undefined);
+      pending.add(task);
+      void task.then(() => pending.delete(task));
+    },
+    async settle(): Promise<void> {
+      active = false;
+      await Promise.all(pending);
     },
   };
 }
 
-async function prepare(
+async function execCommand(
+  data: DataClient,
+  token: () => string,
   options: ClientOptions,
+  local: LocalClient,
+  grant: ClientGrant,
   deps: RunClientDependencies,
-): Promise<ReadyClient | number> {
-  if (deps.disabled) return defer("disabled", deps);
-  const local = await deps.readLocal(options.worktree);
-  if (local.disabled) return defer("disabled", deps);
-  if (!local.allowlisted) return defer("repo_not_allowed", deps);
-  const snapshot = local.snapshot;
-  if (snapshot.lockfile !== undefined && snapshot.bunVersion === undefined)
-    return defer("client_error", deps);
-  if (isProjectBuild(options)) return defer("toolchain_unsupported", deps);
-  const mapping = mapCliClass(options.checkClass, options.timeoutS);
-  const acquired = await deps.control.acquire({
-    client: local.client,
-    tag: options.tag,
-    repoKey: local.repoKey,
-    kind: mapping.kind,
-    class: mapping.class,
-    ttlS: mapping.ttlS,
-    priority: mapping.priority,
-    preemptible: true,
-    waitMs: mapping.waitMs,
-    ...(snapshot.bunVersion === undefined ? {} : { bunVersion: snapshot.bunVersion }),
-  });
-  if ("refusal" in acquired) return defer(acquired.refusal, deps);
-  return { grant: acquired, snapshot, mapping, environment: local.environment };
+): Promise<Awaited<ReturnType<DataClient["exec"]>> & { timeoutS: number }> {
+  const execId = deps.randomExecId();
+  const exec = buildCliExec(
+    options.checkClass,
+    {
+      verb: "exec",
+      execToken: token(),
+      args: {
+        argv: options.argv,
+        cwd: options.cwd,
+        env: { ...local.allowlistedExecEnv },
+        stdin: null,
+        execId,
+        timeoutS: grant.limits.timeoutS,
+        outputMaxBytes: grant.limits.outputMaxBytes,
+      },
+    },
+    grant.limits.timeoutS,
+    options.timeoutS,
+  );
+
+  const signals = signalForwarder(data, token);
+  try {
+    const unregister = deps.onSigterm(() => {
+      signals.forward(execId);
+    });
+    try {
+      const result = await data.exec(exec);
+      if (
+        !Number.isInteger(result.rc) ||
+        result.rc < 0 ||
+        result.rc > 255 ||
+        (result.timedOut && result.rc !== 124)
+      ) {
+        throw new DeferError("transport", { stdout: result.stdout, stderr: result.stderr });
+      }
+      return { ...result, timeoutS: exec.args.timeoutS };
+    } finally {
+      try {
+        await unregister();
+      } catch {
+        // Local cleanup must not replace a final result.
+      }
+    }
+  } finally {
+    await signals.settle();
+  }
 }
 
-async function run(options: ClientOptions, deps: RunClientDependencies): Promise<number> {
-  const ready = await prepare(options, deps);
-  if (typeof ready === "number") return ready;
-  const { grant, snapshot, mapping, environment } = ready;
-  let renewal: ReturnType<typeof renewWhileActive> | undefined;
-  let outcome: { rc: number; stage: "exec" } | undefined;
-  const signalState = { received: false };
-  let signalTask: Promise<void> | undefined;
-  let unregister = (): void => undefined;
+async function runWithLease(
+  grant: ClientGrant,
+  options: ClientOptions,
+  local: LocalClient,
+  deps: RunClientDependencies,
+): Promise<number> {
+  let renewal: ReturnType<typeof startRenewing> | undefined;
+  let outcome: LeaseOutcome | undefined;
   try {
-    const activeRenewal = renewWhileActive(grant, mapping.ttlS, deps);
-    renewal = activeRenewal;
-    const data = await deps.connect(grant);
-    const hello = await data.hello(activeRenewal.token());
-    // parseHello checks the version before strict payload validation.
-    const parsed = parseHello(hello);
-    if (!supportsClientVerbs(parsed.verbs, snapshot)) return defer("ContractMismatch", deps);
-    const plan = await data.syncPlan(activeRenewal.token(), snapshot.manifest);
-    const requested = new Set(plan.need);
-    await data.syncApply(
-      activeRenewal.token(),
-      plan.planId,
-      snapshot.entries.filter((entry) => requested.has(entry.path)),
-    );
-    if (snapshot.lockfile !== undefined && snapshot.bunVersion !== undefined)
-      await data.prepare(activeRenewal.token(), snapshot.lockfile.digest, snapshot.bunVersion);
-    const execId = deps.randomExecId();
-    if (!hexId(execId)) throw new TypeError("Invalid execution ID");
-    unregister = deps.onSignal(() => {
-      signalState.received = true;
-      signalTask = data.signal?.(activeRenewal.token(), execId, "SIGTERM");
-    });
-    const result = await data.exec(activeRenewal.token(), {
-      cwd: options.cwd,
-      argv: options.command,
-      env: environment,
-      stdin: null,
-      timeoutS: Math.min(mapping.timeoutS, grant.limits.timeoutS),
-      outputMaxBytes: grant.limits.outputMaxBytes,
-      execId,
-    });
+    const claims = decodeExecToken(grant.execToken);
+    if (claims?.client !== local.client) throw new DeferError("transport");
+    const active = startRenewing(grant, claims, mapCliClass(options.checkClass).ttlS, deps);
+    renewal = active;
+    const data = await establish(grant, deps);
+    const hello = await discover(data, active.token());
+    requireVerbs(hello.verbs, claims.verbs, local.snapshot.lockfile !== undefined);
+    await syncWorkspace(data, active.token, local.snapshot);
+    await prepareDependencies(data, active.token(), local.snapshot);
+    const result = await execCommand(data, active.token, options, local, grant, deps);
     outcome = { rc: result.rc, stage: "exec" };
-    if (signalTask !== undefined) await signalTask;
-    return finishResult(
-      result,
-      options,
-      Math.min(mapping.timeoutS, grant.limits.timeoutS),
-      signalState.received,
-      deps,
-    );
+
+    const suffix = result.timedOut
+      ? markerSuffix(result.stderr, formatTimeoutMarker(options.argv, result.timeoutS))
+      : "";
+    writeOutput(deps, result.stdout, result.stderr, suffix);
+    return result.rc;
   } finally {
     renewal?.stop();
     try {
-      unregister();
-    } finally {
-      await deps.control.release(grant.leaseId, outcome);
+      await deps.control.release(ReleaseRequestSchema.parse({ leaseId: grant.leaseId, outcome }));
+    } catch {
+      // A failed release leaves the final CLI outcome unchanged.
     }
   }
+}
+
+async function run(options: ClientOptions, deps: RunClientDependencies): Promise<number> {
+  const policyReason = deps.deferPolicy?.(options.argv);
+  if (policyReason !== undefined) throw new DeferError(policyReason);
+  if (deps.disabled) throw new DeferError("disabled");
+  const local = await deps.readLocal(options.worktree);
+  if (local.disabled) throw new DeferError("disabled");
+  if (!local.allowlisted) throw new DeferError("repo_not_allowed");
+  const { bunVersion, lockfile } = local.snapshot;
+  if (lockfile !== undefined && bunVersion === undefined) throw new DeferError("client_error");
+  const request = buildCliAcquire(options.checkClass, {
+    client: local.client,
+    tag: options.tag,
+    requirements: {
+      repoKey: local.repoKey,
+      ...(bunVersion === undefined ? {} : { bun: bunVersion }),
+    },
+  });
+  const reply = await deps.control.acquire(request);
+  const acquired = parseReply(() => AcquireResponseSchema.parse(reply));
+  if (!acquired.ok) throw new DeferError(acquired.reason);
+  return await runWithLease(acquired, options, local, deps);
 }
 
 /** Execute the v1 client CLI through injected local and transport capabilities. */
@@ -371,11 +307,10 @@ export async function runClient(
   deps: RunClientDependencies,
 ): Promise<number> {
   try {
-    const parsed = parse(argv);
-    if ("usage" in parsed) return 64;
-    return await run(parsed.options, deps);
+    const options = parseClientOptions(argv);
+    if (options === undefined) return 64;
+    return await run(options, deps);
   } catch (error: unknown) {
-    if (error instanceof ContractMismatchError) return defer("ContractMismatch", deps);
-    return defer("client_error", deps);
+    return reportFailure(error, deps);
   }
 }
