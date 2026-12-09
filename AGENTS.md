@@ -91,7 +91,7 @@ The rules above are static: they see names, not values. Each of these reaches th
 
 ## Private identifiers
 
-- `bun run private-identifiers:scan` scans tracked files for private shapes: absolute home or volume paths (the sandbox home is exempt), RFC1918 and link-local IPv4, mDNS hostnames and email addresses outside a small allowlist (noreply addresses and reserved documentation domains). Findings print the file, line and category, never the matched text. The pre-commit hook runs it over staged content; the `check` workflow runs it over the working tree on both OSes.
+- `bun run private-identifiers:scan` scans tracked files and untracked non-ignored files for private shapes: home or volume paths (the sandbox home is exempt), private-network addresses, mDNS hostnames and email addresses outside the public GitHub noreply domains and reserved example domains. Findings print the file, line and category, never the matched text. The pre-commit hook scans staged content; CI scans the working tree and all refs' history on both OSes. Oversized or unreadable files fail closed.
 - An operator can add their own literals through `.private-identifiers` in the repository root: one literal per line, `#` comments and blank lines ignored. The file is gitignored and must never be committed; the scanner loads it when present and the scan is clean without it.
 
 ## Contract changes

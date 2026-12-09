@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +7,7 @@ import {
   DENY_LIST_CATEGORY,
   parseDenyLiterals,
   RULES,
+  scanBytes,
   scanText,
 } from "../scripts/private-identifier-scan.js";
 import { run } from "../scripts/run.js";
@@ -27,15 +28,19 @@ function ip(...octets: string[]): string {
   return octets.join(".");
 }
 
+function email(local: string, domain: string): string {
+  return `${local}@${domain}`;
+}
+
 const PERSON = "example-person";
 
 // Kills: dropping a rule from RULES (each category must stay covered by a positive control).
 test("every rule has a positive control", () => {
   const controls: Record<string, string> = {
-    "home-path": hostPath(USERS, PERSON),
+    "home-or-volume-path": hostPath(USERS, PERSON),
     "mdns-host": ["node-1", LOCAL].join("."),
-    "private-ip": ip("192", "168", "68", "1"),
-    email: ["jane.doe", ["example-corp", "com"].join(".")].join("@"),
+    "private-network-address": ip("192", "168", "68", "1"),
+    email: email("jane.doe", ["private-domain", "com"].join(".")),
   };
   expect(Object.keys(controls).sort()).toEqual(RULES.map((rule) => rule.id).sort());
   for (const [id, value] of Object.entries(controls)) {
@@ -60,19 +65,52 @@ test("near misses are clean", () => {
     ip("8", "8", "8", "8"),
     ip("127", "0", "0", "1"),
     ip("172", "32", "0", "1"),
-    ["noreply", ["github", "com"].join("@")].join(""),
-    ["no-reply", ["example", "invalid"].join(".")].join("@"),
-    ["fixture", ["example", "invalid"].join(".")].join("@"),
+    email("noreply", "users.noreply.github.com"),
+    email("noreply", "noreply.github.com"),
+    email("fixture", "example.com"),
+    email("fixture", "demo.example"),
+    email("fixture", "demo.test"),
+    email("fixture", "demo.invalid"),
+    email("fixture", "demo.localhost"),
   ];
   expect(scanText(clean.join("\n"), "f")).toEqual([]);
+  const newlyCovered = [
+    email("noreply", ["private-domain", "com"].join(".")),
+    email("no-reply", ["private-domain", "com"].join(".")),
+    ["_service._tcp", LOCAL].join("."),
+    `Host.${LOCAL.toUpperCase()}`,
+    ip("100", "64", "0", "1"),
+    ip("100", "127", "0", "1"),
+    `[${["fc00", "", "1"].join(":")}]`,
+    `[${["fe80", "", "1"].join(":")}]`,
+    ["", "root", "workspace"].join("/"),
+    ["C:", "Users", "someone", "repo"].join("\\"),
+    hostPath(USERS, "someone").slice(0, -1),
+  ];
+  const newCategories = scanText(newlyCovered.join("\n"), "f").map((finding) => finding.category);
+  expect(newCategories).toContain("email");
+  expect(newCategories).toContain("mdns-host");
+  expect(newCategories).toContain("private-network-address");
+  expect(newCategories).toContain("home-or-volume-path");
 });
 
 // Kills: findings that echo the matched identifier back into logs.
 test("findings never contain the matched text", () => {
   const value = hostPath(VOLUMES, PERSON);
   const findings = scanText(`a\npath = "${value}data"\n`, "notes.txt");
-  expect(findings).toEqual([{ file: "notes.txt", line: 2, category: "home-path" }]);
+  expect(findings).toEqual([{ file: "notes.txt", line: 2, category: "home-or-volume-path" }]);
   expect(JSON.stringify(findings)).not.toContain(PERSON);
+});
+
+// Kills: NUL bytes hiding text portions, or private source shapes in paths being skipped.
+test("text portions and path names are scanned", () => {
+  const withNul = new TextEncoder().encode(`prefix\0${hostPath(USERS, PERSON)}repo`);
+  expect(scanBytes(withNul, "plain.txt")).toEqual([
+    { file: "plain.txt", line: 1, category: "home-or-volume-path" },
+  ]);
+  expect(scanText(`${hostPath(USERS, PERSON)}repo`, "f")).toEqual([
+    { file: "f", line: 1, category: "home-or-volume-path" },
+  ]);
 });
 
 // Kills: the deny-list parser keeping blanks or comments as literals, or
@@ -98,6 +136,10 @@ async function scanExit(cwd: string, ...args: readonly string[]): Promise<number
   return await proc.exited;
 }
 
+async function git(cwd: string, ...args: readonly string[]): Promise<number> {
+  return (await run(["git", ...args], cwd)).code;
+}
+
 // Kills: the working-tree scan reading only tracked files, the optional
 // deny-list file never being loaded, or a clean tree being reported dirty.
 test("the scan covers the tree and loads the optional deny-list", async () => {
@@ -118,6 +160,53 @@ test("the scan covers the tree and loads the optional deny-list", async () => {
     expect(await scanExit(dir)).toBe(1);
     await rm(join(dir, ".private-identifiers"));
     expect(await scanExit(dir)).toBe(0);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: the history mode scanning only current files or omitting changes on any ref.
+test("history mode finds removed identifiers on refs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-history-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    expect(await git(dir, "config", "user.name", "Example User")).toBe(0);
+    expect(await git(dir, "config", "user.email", "fixture@example.com")).toBe(0);
+    await writeFile(join(dir, "notes.txt"), `old = ${hostPath(USERS, PERSON)}repo\n`);
+    expect(await git(dir, "add", ".")).toBe(0);
+    expect(await git(dir, "commit", "-qm", "first")).toBe(0);
+    await writeFile(join(dir, "notes.txt"), "clean now\n");
+    expect(await git(dir, "commit", "-qam", "remove old value")).toBe(0);
+    expect(await scanExit(dir)).toBe(0);
+    expect(await scanExit(dir, "--history")).toBe(1);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: symlink targets escaping filename and content scanning.
+test("tree scan examines symlink target text", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-link-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    await symlink(hostPath(USERS, PERSON), join(dir, "link"));
+    expect(await scanExit(dir)).toBe(1);
+    await rm(join(dir, "link"));
+    await writeFile(join(dir, email("person", "private-domain.com")), "clean\n");
+    expect(await scanExit(dir)).toBe(1);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: an oversized text file disappearing from the scan without failing closed.
+test("oversized tree files fail closed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-oversized-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    await writeFile(join(dir, "large.txt"), "x".repeat(5_000_001));
+    expect(await git(dir, "add", "large.txt")).toBe(0);
+    expect(await scanExit(dir)).toBe(1);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }

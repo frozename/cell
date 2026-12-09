@@ -7,9 +7,10 @@
 // never the matched text. An optional git-ignored `.private-identifiers`
 // file (one literal per line) lets an operator add their own names without
 // ever committing them.
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 
 import { gitLines, run } from "./run.js";
+import { MAX_SCAN_BYTES, planScan, repoRoot, scanPlan } from "./scan-plumbing.js";
 
 export interface IdentifierFinding {
   readonly file: string;
@@ -23,38 +24,31 @@ export interface IdentifierRule {
   readonly allow?: (match: string, text: string, index: number) => boolean;
 }
 
-export const DENY_LIST_CATEGORY = "deny-list";
+export const DENY_LIST_CATEGORY = "operator-literal";
 
 /** The sandbox home is part of the public design, never a private path. */
 const SANDBOX_HOME = "/home/sandbox";
 
 /** Reserved documentation domains: they can never be a real inbox. */
-const DOCUMENTATION_DOMAINS = new Set([
-  "example.invalid",
-  "example.com",
-  "example.org",
-  "example.net",
-]);
+const DOCUMENTATION_DOMAINS = new Set(["example.com", "example.net", "example.org"]);
 
 function isAllowlistedEmail(match: string): boolean {
   const at = match.indexOf("@");
   if (at < 0) {
     return false;
   }
-  const local = match.slice(0, at).toLowerCase();
   const domain = match.slice(at + 1).toLowerCase();
   return (
-    local.startsWith("noreply") || local.startsWith("no-reply") || DOCUMENTATION_DOMAINS.has(domain)
+    domain === "users.noreply.github.com" ||
+    domain === "noreply.github.com" ||
+    DOCUMENTATION_DOMAINS.has(domain) ||
+    /\.(?:example|test|invalid|localhost)$/.test(domain)
   );
-}
-
-function isHostnameChar(char: string | undefined): boolean {
-  return char !== undefined && /[A-Za-z0-9-]/.test(char);
 }
 
 // The `[o]` class keeps this source free of the literal mDNS suffix the rule
 // itself matches, so the gate never flags its own scanner.
-const MDNS_SUFFIX = /\.l[o]cal\b/g;
+const MDNS_SUFFIX = /\.l[o]cal\b/gi;
 
 /**
  * A bare suffix hit is not enough: the text before it must be a hostname, not
@@ -62,25 +56,10 @@ const MDNS_SUFFIX = /\.l[o]cal\b/g;
  * in code because a quantifier spanning labels is a risky backtracking shape.
  */
 function isMdnsHost(text: string, index: number): boolean {
-  let cursor = index;
-  while (isHostnameChar(text[cursor - 1])) {
-    cursor -= 1;
-  }
-  if (cursor === index) {
-    return false;
-  }
-  while (cursor > 0 && text[cursor - 1] === ".") {
-    const labelEnd = cursor - 1;
-    cursor -= 1;
-    while (isHostnameChar(text[cursor - 1])) {
-      cursor -= 1;
-    }
-    if (cursor === labelEnd) {
-      return false;
-    }
-  }
-  const before = text[cursor - 1];
-  return before === undefined || (before !== "." && before !== "_");
+  let start = index;
+  while (start > 0 && /[A-Za-z0-9._-]/.test(text[start - 1] ?? "")) start -= 1;
+  const name = text.slice(start, index);
+  return name.length > 0 && !name.startsWith(".") && !name.endsWith(".");
 }
 
 export const RULES: readonly IdentifierRule[] = [
@@ -88,18 +67,16 @@ export const RULES: readonly IdentifierRule[] = [
   // fixture is a placeholder, a volume path with a name and a trailing slash
   // is a real one.
   {
-    id: "home-path",
-    pattern: /\/(?:Users|home|Volumes)\/[A-Za-z0-9._@-]+\//g,
+    id: "home-or-volume-path",
+    pattern:
+      /(?:\/(?:Users|home|Volumes)\/[A-Za-z0-9._@-]+\/|\/root\/|\/Users\/[A-Za-z0-9._@-]+$|C:\\Users\\[A-Za-z0-9._@-]+)/gi,
     allow: (match) => match.startsWith(`${SANDBOX_HOME}/`),
   },
-  // RFC1918 and link-local only; documentation ranges (TEST-NET and friends)
-  // are outside this set by construction, so examples in docs stay clean. Every
-  // branch spells out all four octets: a repeated group trips the
-  // unsafe-regex gate, and a shared prefix would swallow one octet too many.
+  // Every IPv4 branch spells out all four octets to keep range boundaries clear.
   {
-    id: "private-ip",
+    id: "private-network-address",
     pattern:
-      /\b(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3})\b/g,
+      /\b(?:10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|169\.254\.[0-9]{1,3}\.[0-9]{1,3}|100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3}|(?:fc|fd)[0-9a-f]{2}:[0-9a-f:]+|fe[89ab][0-9a-f]:[0-9a-f:]+)\b/gi,
   },
   {
     id: "mdns-host",
@@ -115,37 +92,57 @@ export const RULES: readonly IdentifierRule[] = [
   },
 ];
 
-const MAX_SCAN_BYTES = 5_000_000;
-
 /** Findings never carry the matched text: the report must not re-leak what it found. */
 export function scanText(
   text: string,
   file: string,
   denyLiterals: readonly string[] = [],
 ): IdentifierFinding[] {
+  const lineStarts = [0];
+  let offset = 0;
+  for (const char of text) {
+    if (char === "\n") lineStarts.push(offset + 1);
+    offset += char.length;
+  }
+  return [...scanRules(text, file, lineStarts), ...scanDenyLiterals(text, file, denyLiterals)];
+}
+
+function scanRules(text: string, file: string, lineStarts: readonly number[]): IdentifierFinding[] {
   const findings: IdentifierFinding[] = [];
   for (const rule of RULES) {
     for (const match of text.matchAll(rule.pattern)) {
-      const value = match[0];
-      if (rule.allow?.(value, text, match.index) === true) {
-        continue;
-      }
-      findings.push({
-        file,
-        line: text.slice(0, match.index).split("\n").length,
-        category: rule.id,
-      });
-    }
-  }
-  const lines = text.split("\n");
-  for (const [index, line] of lines.entries()) {
-    for (const literal of denyLiterals) {
-      if (line.includes(literal)) {
-        findings.push({ file, line: index + 1, category: DENY_LIST_CATEGORY });
+      if (rule.allow?.(match[0], text, match.index) !== true) {
+        findings.push({ file, line: lineAt(lineStarts, match.index), category: rule.id });
       }
     }
   }
   return findings;
+}
+
+function scanDenyLiterals(
+  text: string,
+  file: string,
+  denyLiterals: readonly string[],
+): IdentifierFinding[] {
+  const findings: IdentifierFinding[] = [];
+  for (const [index, line] of text.split("\n").entries()) {
+    for (const literal of denyLiterals) {
+      if (line.includes(literal))
+        findings.push({ file, line: index + 1, category: DENY_LIST_CATEGORY });
+    }
+  }
+  return findings;
+}
+
+function lineAt(lineStarts: readonly number[], index: number): number {
+  let low = 0;
+  let high = lineStarts.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if ((lineStarts[mid] ?? 0) <= index) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 export function scanBytes(
@@ -153,7 +150,7 @@ export function scanBytes(
   file: string,
   denyLiterals: readonly string[] = [],
 ): IdentifierFinding[] {
-  if (bytes.byteLength > MAX_SCAN_BYTES || bytes.includes(0)) {
+  if (bytes.byteLength > MAX_SCAN_BYTES) {
     return [];
   }
   return scanText(new TextDecoder().decode(bytes), file, denyLiterals);
@@ -172,79 +169,112 @@ async function readDenyLiterals(root: string): Promise<string[]> {
   return (await file.exists()) ? parseDenyLiterals(await file.text()) : [];
 }
 
-async function readIndexed(root: string, rel: string): Promise<Uint8Array | null> {
-  const proc = Bun.spawn(["git", "show", `:${rel}`], {
+async function scanHistory(root: string): Promise<number> {
+  const commits = await gitLines(["rev-list", "--all"], root);
+  let total = 0;
+  let skipped = 0;
+  for (const commit of commits) {
+    const parentsResult = await run(["git", "rev-list", "--parents", "-n", "1", commit], root);
+    const [, parent] = parentsResult.stdout.trim().split(" ");
+    const paths = await gitLines(
+      ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit],
+      root,
+    );
+    for (const path of paths) {
+      const result = await scanHistoryPath(root, commit, parent, path);
+      if (result === null) {
+        skipped += 1;
+        console.error(`private-identifier-scan: skipped history ${commit} ${path}`);
+        continue;
+      }
+      total += reportAddedLines(result, path, commit);
+      for (const finding of scanText(path, path)) {
+        total += 1;
+        console.error(`${commit} ${path}:${String(finding.line)} ${finding.category}`);
+      }
+    }
+  }
+  if (total > 0 || skipped > 0) {
+    console.error(
+      `private-identifier-scan: ${String(total)} finding(s), ${String(skipped)} skipped file(s)`,
+    );
+    return 1;
+  }
+  console.error(`private-identifier-scan: history clean (${String(commits.length)} commit(s))`);
+  return 0;
+}
+
+async function scanHistoryPath(
+  root: string,
+  commit: string,
+  parent: string | undefined,
+  path: string,
+): Promise<string | null> {
+  const size = await objectSize(root, `${commit}:${path}`);
+  const previousSize = parent === undefined ? null : await objectSize(root, `${parent}:${path}`);
+  if (
+    (size === null && previousSize === null) ||
+    (size !== null && size > MAX_SCAN_BYTES) ||
+    (previousSize !== null && previousSize > MAX_SCAN_BYTES)
+  ) {
+    return null;
+  }
+  const args =
+    parent === undefined
+      ? ["show", "--format=", "--text", "--no-ext-diff", "--unified=0", commit, "--", path]
+      : ["diff", "--text", "--no-ext-diff", "--unified=0", parent, commit, "--", path];
+  const diff = await run(["git", ...args], root);
+  return diff.code === 0 ? diff.stdout : null;
+}
+
+function reportAddedLines(diff: string, path: string, commit: string): number {
+  let count = 0;
+  let line = 1;
+  for (const content of diff.split("\n")) {
+    const hunk = /^@@ .* \+(\d+)/.exec(content);
+    if (hunk?.[1] !== undefined) line = Number(hunk[1]);
+    else if (content.startsWith("+") && !content.startsWith("+++")) {
+      for (const finding of scanText(content.slice(1), path)) {
+        count += 1;
+        console.error(`${commit} ${path}:${String(line)} ${finding.category}`);
+      }
+      line += 1;
+    }
+  }
+  return count;
+}
+
+async function objectSize(root: string, object: string): Promise<number | null> {
+  const proc = Bun.spawn(["git", "cat-file", "-s", object], {
     cwd: root,
     stdout: "pipe",
     stderr: "ignore",
   });
-  const [bytes, code] = await Promise.all([new Response(proc.stdout).bytes(), proc.exited]);
-  return code === 0 ? bytes : null;
-}
-
-async function readDisk(path: string): Promise<Uint8Array | null> {
-  const file = Bun.file(path);
-  return (await file.exists()) ? await file.bytes() : null;
-}
-
-async function repoRoot(): Promise<string> {
-  const result = await run(["git", "rev-parse", "--show-toplevel"]);
-  if (result.code !== 0) {
-    console.error("private-identifier-scan: not inside a git repository");
-    process.exit(2);
-  }
-  return result.stdout.trim();
-}
-
-interface Plan {
-  readonly paths: readonly string[];
-  readonly read: (path: string) => Promise<Uint8Array | null>;
-}
-
-async function plan(argv: readonly string[], root: string): Promise<Plan> {
-  const explicit = argv.filter((arg) => arg !== "--staged");
-  if (explicit.some((arg) => arg.startsWith("-"))) {
-    console.error("usage: private-identifier-scan.ts [--staged] [file ...]");
-    process.exit(2);
-  }
-  if (explicit.length > 0) {
-    return { paths: explicit.map((arg) => resolve(process.cwd(), arg)), read: readDisk };
-  }
-  if (argv.includes("--staged")) {
-    const staged = await gitLines(["diff", "--cached", "--name-only", "--diff-filter=ACMR"], root);
-    return { paths: staged, read: async (path) => await readIndexed(root, path) };
-  }
-  // Tracked plus untracked-but-not-ignored: a new file is scanned before it is added.
-  const present = await gitLines(["ls-files", "--cached", "--others", "--exclude-standard"], root);
-  return {
-    paths: present,
-    read: async (path) => await readDisk(isAbsolute(path) ? path : join(root, path)),
-  };
+  const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) return null;
+  const size = Number(stdout.trim());
+  return Number.isFinite(size) ? size : null;
 }
 
 async function main(argv: readonly string[]): Promise<void> {
-  const root = await repoRoot();
-  const { paths, read } = await plan(argv, root);
+  const root = await repoRoot("private-identifier-scan");
+  if (argv.includes("--history")) {
+    process.exit(await scanHistory(root));
+  }
+  const plan = await planScan(argv, root, "private-identifier-scan", {
+    includeHistoryOption: true,
+  });
   const denyLiterals = await readDenyLiterals(root);
-  const findings: IdentifierFinding[] = [];
-  let scanned = 0;
-  for (const path of paths) {
-    const bytes = await read(path);
-    if (bytes !== null) {
-      scanned += 1;
-      findings.push(...scanBytes(bytes, path, denyLiterals));
-    }
-  }
-  for (const finding of findings) {
-    console.error(`${finding.file}:${String(finding.line)} ${finding.category}`);
-  }
-  if (findings.length > 0) {
-    console.error(`private-identifier-scan: ${String(findings.length)} finding(s)`);
-    process.exit(1);
-  }
-  console.error(
-    `private-identifier-scan: clean (${String(scanned)} file(s) scanned, ${String(denyLiterals.length)} deny literal(s))`,
+  const code = await scanPlan(
+    plan,
+    (bytes, path) => [
+      ...scanBytes(bytes, path, denyLiterals),
+      ...scanText(path, path, denyLiterals),
+    ],
+    (finding) => `${finding.file}:${String(finding.line)} ${finding.category}`,
+    "private-identifier-scan",
   );
+  process.exit(code);
 }
 
 if (import.meta.main) {

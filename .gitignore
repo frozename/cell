@@ -24,4 +24,4 @@ docs/quality/
 
 # Operator-supplied private identifiers, loaded by scripts/private-identifier-scan.ts:
 # one literal per line. Never committed.
-.private-identifiers
+/.private-identifiers
