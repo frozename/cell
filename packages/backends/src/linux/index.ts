@@ -366,6 +366,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       await realPath(this.dependencyRoot),
     );
     if (staticProblem !== undefined) return staticProblem;
+    const initProblem = await this.probeInitReason(unit);
+    if (initProblem !== undefined) return initProblem;
     const uidCheck = await this.run(
       this.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -399,6 +401,20 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (identityProblem !== undefined) return identityProblem;
     return probeCapEffReason(capEff);
+  }
+
+  private async probeInitReason(unit: string): Promise<string | undefined> {
+    const initCheck = await this.run(
+      this.base(["exec", unit, "cat", "/proc/1/comm"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    if (initCheck.code !== 0)
+      return `Podman --init is unavailable: ${podmanFailure("Podman init probe", initCheck).message}`;
+    if (initCheck.outputLimitReached) throw new Error("Podman init probe output truncated");
+    if (text(initCheck.stdout).trim() !== "catatonit")
+      return `Podman --init probe expected catatonit as PID 1, observed ${text(initCheck.stdout).trim().slice(0, 120) || "empty output"}`;
+    return undefined;
   }
 
   async createUnit(args: CreateUnitArgs): Promise<void> {

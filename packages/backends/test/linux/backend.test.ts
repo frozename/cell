@@ -41,6 +41,7 @@ interface HarnessSettings {
   readonly exitCode?: number;
   readonly delaySeconds?: number;
   readonly immediateExit?: boolean;
+  readonly initMissing?: boolean;
   readonly backgroundWriter?: boolean;
   readonly cleanupToolMissing?: boolean;
   readonly createConflict?: boolean;
@@ -111,8 +112,8 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
         ],
         Tmpfs: {
-          "/tmp": `rw,noexec,nosuid,nodev,tmpfs-mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},U=true`,
-          "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
+          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup`,
+          "/home/sandbox": "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup",
         },
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
@@ -205,6 +206,7 @@ case "$1" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
+      */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : "/usr/bin/printf 'catatonit\\n'; exit 0"} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
@@ -345,6 +347,7 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain("--image-volume=ignore");
     expect(argv).toContain("--read-only");
     expect(argv).toContain("--entrypoint");
+    expect(argv).toContain("--init");
     expect(argv).toContain('["sleep","infinity"]');
     expect(argv).toContain(
       `${join(state.root, "workspaces", "unit-flags")}:/workspace:U,nosuid,nodev`,
@@ -639,13 +642,36 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
     const argv = (await readFile(state.argvLog, "utf8")).split("\n");
     expect(argv).toContain("--image-volume=ignore");
     expect(argv).toContain("--entrypoint");
+    expect(argv).toContain("--init");
     expect(argv).toContain("/proc/self/uid_map");
     expect(argv).toContain("/proc/self/gid_map");
     expect(argv).toContain("/proc/self/status");
+    expect(argv).toContain("/proc/1/comm");
     expect(argv).toContain("cell-probe-fake-probe");
   } finally {
     await cleanup(state.root);
   }
+});
+
+// Kills: the probe reports a Podman runner available when the --init executable is missing.
+test("reports a clear unavailable reason when Podman init cannot run", async () => {
+  const state = await harness({ initMissing: true });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(false);
+    expect(probe.detail).toContain("Podman --init is unavailable");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: invocation cleanup can signal PID 1, PID 1's group, or the management process group.
+test("cleanup script filters protected process ids and groups before signalling", async () => {
+  const source = await readFile(new URL("../../src/linux/cleanup.ts", import.meta.url), "utf8");
+  expect(source).toContain('[ "$pid" = 1 ] && continue');
+  expect(source).toContain('[ "$process_group" = 1 ] && continue');
+  expect(source).toContain('[ "$process_group" = "$management_group" ] && continue');
+  expect(source).toContain('case "$1" in Z) continue ;; esac');
 });
 
 // Kills: the probe accepts an extra mount, a writable dependency mount, tmpfs option drift, or a substring security option.

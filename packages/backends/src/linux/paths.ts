@@ -63,8 +63,8 @@ export function probeMountsReason(
   if (config.Tmpfs === undefined) return "probe mount check: HostConfig.Tmpfs is missing";
   if (mounts === undefined) return "probe mount check: Mounts is missing";
   const expectedTmpfs = {
-    "/tmp": "rw,noexec,nosuid,nodev,tmpfs-mode=1777,U=true",
-    "/home/sandbox": "rw,noexec,nosuid,nodev,tmpfs-mode=0700,U=true",
+    "/tmp": "1777",
+    "/home/sandbox": "0700",
   };
   const expectedMounts: readonly Required<ProbeMount>[] = [
     {
@@ -92,10 +92,12 @@ export function probeMountsReason(
   ];
   if (config.Binds.length !== 2)
     return `probe mount check: observed ${String(config.Binds.length)} binds; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;
-  for (const [destination, options] of Object.entries(expectedTmpfs)) {
+  for (const [destination, mode] of Object.entries(expectedTmpfs)) {
     const observed = config.Tmpfs[destination];
-    if (observed?.split(",").sort().join(",") !== options.split(",").sort().join(","))
-      return `probe tmpfs check for ${destination}: observed ${diagnosticOption(observed)}, expected ${options}`;
+    const options = observed?.split(",") ?? [];
+    const required = ["rw", "noexec", "nosuid", "nodev", `mode=${mode}`, "uid=1000", "gid=1000"];
+    if (observed === undefined || required.some((option) => !options.includes(option)))
+      return `probe tmpfs check for ${destination}: observed ${diagnosticOption(observed)}, expected rw,noexec,nosuid,nodev,mode=${mode},uid=1000,gid=1000`;
   }
   if (Object.keys(config.Tmpfs).length !== 2)
     return `probe tmpfs check: observed ${String(Object.keys(config.Tmpfs).length)} entries, expected 2`;
@@ -133,6 +135,7 @@ export function podmanCreateArgv(args: {
     "--read-only",
     "--entrypoint",
     '["sleep","infinity"]',
+    "--init",
     "--mount",
     "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev",
     "--mount",
