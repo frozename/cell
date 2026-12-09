@@ -13,3 +13,5 @@ export {
   type WorkspacePublisher,
   WorkspaceSync,
 } from "./sync.js";
+
+export { TarArchiveReader } from "./tar-reader.js";

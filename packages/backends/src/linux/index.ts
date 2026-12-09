@@ -7,6 +7,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 import { getgid, getuid } from "node:process";
 
+import type {
+  CreateUnitArgs,
+  InvocationStopResult,
+  LinuxBackendOptions,
+  SpawnInArgs,
+} from "./types.js";
+
 import { invocationCleanupScript } from "./cleanup.js";
 import { INVOCATION_ENVIRONMENT_NAME, isAllowedCommandEnvironment } from "./environment.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
@@ -19,6 +26,8 @@ import {
   type CommandResult,
   podmanFailure,
   runPodmanProcess,
+  type StreamingCommandResult,
+  streamPodmanProcess,
 } from "./process.js";
 import {
   assertValidExecId,
@@ -36,48 +45,13 @@ import {
   text,
 } from "./validation.js";
 
-export type { CommandRequest, CommandResult } from "./process.js";
-
-export interface LinuxBackendOptions {
-  readonly root?: string;
-  readonly workspaceRoot: string;
-  readonly dependencyRoot: string;
-  readonly imageAllowlist: readonly string[];
-  readonly podmanPath: string;
-  readonly home: string;
-  readonly configHome: string;
-  readonly containersConfig: string;
-  readonly serviceUid: number;
-  readonly serviceGid: number;
-  readonly identityProvider: () => { readonly uid: number; readonly gid: number };
-  readonly idSource?: () => string;
-  readonly envAllowlist: readonly string[];
-  /** Bound on the probe's `podman info`; a cold rootless start can take several seconds. Default 30 s. */
-  readonly probeInfoTimeoutMs?: number;
-}
-
-export interface CreateUnitArgs {
-  readonly leaseId: string;
-  readonly kind: SandboxKind;
-  readonly limits: Resources;
-  readonly image: string;
-  readonly runtimeNetwork?: "none" | "brokered" | "lease-private" | "open";
-}
-
-/** Outcome of a public invocation stop. `"unproven"` means the lease's slot must be retired. */
-export type InvocationStopResult = "proven" | "unproven";
-
-export interface SpawnInArgs {
-  readonly leaseId: string;
-  /** Addresses this invocation for `stopInvocation`; validated like a lease id. */
-  readonly execId: string;
-  readonly argv: readonly [string, ...string[]];
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly stdin: Uint8Array | null;
-  readonly limits: Resources;
-  readonly signal: AbortSignal;
-}
+export type { CommandRequest, CommandResult, StreamingCommandResult } from "./process.js";
+export type {
+  CreateUnitArgs,
+  InvocationStopResult,
+  LinuxBackendOptions,
+  SpawnInArgs,
+} from "./types.js";
 
 interface RemovalResult {
   readonly removed: boolean;
@@ -417,6 +391,36 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
+    const execution = await this.executionRequest(args);
+    try {
+      return await this.run(execution.request);
+    } catch (error) {
+      if (execution.invocation.state === "launched") execution.invocation.state = "exited";
+      return await this.handleExecFailure(error, args, execution.kind);
+    }
+  }
+
+  async spawnInStream(args: SpawnInArgs): Promise<StreamingCommandResult> {
+    const execution = await this.executionRequest(args);
+    try {
+      const result = streamPodmanProcess(execution.request);
+      return {
+        ...result,
+        exited: result.exited.catch(async (error: unknown): Promise<never> => {
+          return await this.handleExecFailure(error, args, execution.kind);
+        }),
+      };
+    } catch (error) {
+      if (execution.invocation.state === "launched") execution.invocation.state = "exited";
+      return await this.handleExecFailure(error, args, execution.kind);
+    }
+  }
+
+  private async executionRequest(args: SpawnInArgs): Promise<{
+    readonly request: CommandRequest;
+    readonly kind: SandboxKind | undefined;
+    readonly invocation: InvocationState;
+  }> {
     const container = safeLeaseName(args.leaseId);
     assertValidExecId(args.execId);
     if (this.retiredLeases.has(args.leaseId))
@@ -430,6 +434,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     await Promise.resolve();
     if (invocation.state === "cancelled") throw new Error("invocation cancelled before launch");
     const marker = invocationMarker(args.execId);
+    const metricsMarker = `cell-metrics-${randomUUID()}`;
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -452,35 +457,34 @@ export class LinuxContainerBackend implements IsolationBackend {
       "-c",
       EXEC_WRAPPER,
       "cell-exec",
-      marker,
+      metricsMarker,
       ...args.argv,
     );
     const kind = this.kinds.get(args.leaseId);
-    const request: CommandRequest = {
-      argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
-      env,
-      ...(args.stdin === null ? {} : { stdin: args.stdin }),
-      outputMaxBytes: args.limits.outputMaxBytes,
-      streamsClosedMarker: `${marker}:streams-closed`,
-      timeoutMs: args.limits.timeoutS * 1000,
-      signal: args.signal,
-      onExit: (): void => {
-        invocation.state = "exited";
-      },
-      afterExit: async (): Promise<void> => {
-        await this.cleanupAfterCommand(args.leaseId, kind, args.execId, args.signal.aborted);
-      },
-      onDrainTimeout: async (): Promise<void> => {
-        await this.cleanupAfterCommand(args.leaseId, kind, args.execId, true);
+    invocation.state = "launched";
+    return {
+      kind,
+      invocation,
+      request: {
+        argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
+        env,
+        ...(args.stdin === null ? {} : { stdin: args.stdin }),
+        outputMaxBytes: args.limits.outputMaxBytes,
+        streamsClosedMarker: `${metricsMarker}:streams-closed`,
+        metricsMarker,
+        timeoutMs: args.limits.timeoutS * 1000,
+        signal: args.signal,
+        onExit: (): void => {
+          invocation.state = "exited";
+        },
+        afterExit: async (): Promise<void> => {
+          await this.cleanupAfterCommand(args.leaseId, kind, args.execId, args.signal.aborted);
+        },
+        onDrainTimeout: async (): Promise<void> => {
+          await this.cleanupAfterCommand(args.leaseId, kind, args.execId, true);
+        },
       },
     };
-    try {
-      invocation.state = "launched";
-      return await this.run(request);
-    } catch (error) {
-      if (invocation.state === "launched") invocation.state = "exited";
-      return await this.handleExecFailure(error, args, kind);
-    }
   }
 
   private validateSpawnArgs(args: SpawnInArgs): string {

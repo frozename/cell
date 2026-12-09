@@ -2,7 +2,7 @@
 
 Rules for every contributor to cell, human or agent. This file is the single source of truth; `CLAUDE.md` and `CONTRIBUTING.md` point here. Read [docs/product.md](docs/product.md) for what cell is and is not, and [docs/architecture.md](docs/architecture.md) for the layers before writing code.
 
-cell is a public repository. Never commit host names, user names, internal paths, credentials or session notes. `docs/notes/`, `docs/plans/` and `docs/quality/` are gitignored for that reason.
+cell is a public repository. Never commit host names, user names, internal paths, credentials or session notes. `docs/notes/`, `docs/plans/` and `docs/quality/` are gitignored for that reason. The private-identifier gate (`bun run private-identifiers:scan`) enforces this on every commit and in CI.
 
 ## Stack
 
@@ -37,6 +37,7 @@ bun run typecheck                # tsc on the root project and every package
 bun run lint                     # eslint, zero warnings
 bun run format                   # prettier --write
 bun run secrets:scan             # credential scan of tracked files
+bun run private-identifiers:scan # private-identifier scan of tracked files
 ```
 
 Run tests per file while working. `bun run test` runs each file in its own process so a crash or leaked state in one file cannot hide another.
@@ -87,6 +88,11 @@ The rules above are static: they see names, not values. Each of these reaches th
 - Never put a credential in a sandbox, a fixture, a log line, an error message or a test. Error messages name what could not be found; they never echo a value.
 - Test sentinels that look like credentials are assembled at runtime (`"ghp_" + body`) so the file never contains the shape.
 - The pre-commit hook scans staged content; CI scans the working tree and the full Git history (Gitleaks, inline `gitleaks:allow` ignored).
+
+## Private identifiers
+
+- `bun run private-identifiers:scan` scans tracked files and untracked non-ignored files for private shapes: home or volume paths (the sandbox home is exempt), private-network addresses, mDNS hostnames and email addresses outside the public GitHub noreply domains and reserved example domains. Findings print the file, line and category, never the matched text. The pre-commit hook scans staged content; CI scans the working tree and all refs' history on both OSes. Oversized or unreadable files fail closed.
+- An operator can add their own literals through `.private-identifiers` in the repository root: one literal per line, `#` comments and blank lines ignored. The file is gitignored and must never be committed; the scanner loads it when present and the scan is clean without it.
 
 ## Contract changes
 

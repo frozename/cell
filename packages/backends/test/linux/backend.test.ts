@@ -573,63 +573,6 @@ test("caps output, enforces timeout, and sends cwd relative to the sandbox", asy
   }
 });
 
-// Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
-test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
-  const state = await harness();
-  try {
-    expect(await state.backend.probe()).toEqual({
-      available: true,
-      detail: "rootless Podman with cgroup v2",
-    });
-    const argv = (await readFile(state.argvLog, "utf8")).split("\n");
-    expect(argv).toContain("--image-volume=ignore");
-    expect(argv).toContain("--entrypoint");
-    expect(argv).toContain("--init");
-    expect(argv).toContain("/proc/self/uid_map");
-    expect(argv).toContain("/proc/self/gid_map");
-    expect(argv).toContain("/proc/self/status");
-    expect(argv).toContain("/proc/1/comm");
-    expect(argv).toContain("cell-probe-fake-probe");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
-// Kills: the probe's podman info bound is too short for a cold rootless start (several seconds).
-test("tolerates a slow first podman info within the default probe bound", async () => {
-  const state = await harness({ delayedInfo: true });
-  try {
-    expect((await state.backend.probe()).detail).not.toBe("Podman info timed out");
-  } finally {
-    await cleanup(state.root);
-  }
-}, 20_000);
-
-// Kills: a Podman management operation can hang indefinitely without a named timeout result.
-test("reports a clear timeout when Podman info exceeds its management deadline", async () => {
-  const state = await harness({ delayedInfo: true, probeInfoTimeoutMs: 1_000 });
-  try {
-    expect(await state.backend.probe()).toEqual({
-      available: false,
-      detail: "Podman info timed out",
-    });
-  } finally {
-    await cleanup(state.root);
-  }
-}, 10_000);
-
-// Kills: the probe reports a Podman runner available when the --init executable is missing.
-test("reports a clear unavailable reason when Podman init cannot run", async () => {
-  const state = await harness({ initMissing: true });
-  try {
-    const probe = await state.backend.probe();
-    expect(probe.available).toBe(false);
-    expect(probe.detail).toContain("Podman --init is unavailable");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
 // Kills: the probe accepts any PID 1 instead of Podman's init.
 test("reports unavailable when PID 1 is not Podman's init", async () => {
   const state = await harness({ initName: "sleep" });

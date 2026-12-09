@@ -25,6 +25,7 @@ Every gate blocks. There is no advisory step and no warning budget.
 | ---------------------------------------- | ---------------------------------------------------- | -------------- |
 | Frozen lockfile                          | `bun install --frozen-lockfile`                      | `check`        |
 | Credential scan (tree)                   | `bun run secrets:scan`                               | `check`        |
+| Private identifier scan (tree)           | `bun run private-identifiers:scan`                   | `check`        |
 | Format                                   | `bun run format:check`                               | `check`        |
 | Lint, zero warnings                      | `bun run lint`                                       | `check`        |
 | Typecheck, every project                 | `bun run typecheck`                                  | `check`        |
@@ -36,7 +37,7 @@ Every gate blocks. There is no advisory step and no warning budget.
 
 ## Hooks
 
-- `pre-commit`: credential scan of staged content, then `bunx --bun lint-staged` (prettier check on every staged file, eslint on staged TypeScript and root `.mjs` config modules).
+- `pre-commit`: credential scan and private-identifier scan of staged content, then `bunx --bun lint-staged` (prettier check on every staged file, eslint on staged TypeScript and root `.mjs` config modules).
 - `commit-msg`: strips tool attribution trailers.
 - `pre-push`: format check, lint and typecheck.
 
