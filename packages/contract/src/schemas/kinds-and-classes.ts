@@ -77,6 +77,13 @@ export const NetworkPolicySchema = z.strictObject({
 
 export type SandboxKind = z.infer<typeof SandboxKindSchema>;
 type Flavour = z.infer<typeof FlavourSchema>;
+export const FLAVOUR_OS = Object.freeze({
+  "linux-container": "linux",
+  "darwin-native": "darwin",
+  "linux-guest": "linux",
+  "darwin-vm": "darwin",
+} satisfies Record<Flavour, z.infer<typeof OsSchema>>);
+
 export type EpochS = z.infer<typeof EpochSSchema>;
 export type Resources = z.infer<typeof ResourcesSchema>;
 export type NetworkPolicy = z.infer<typeof NetworkPolicySchema>;

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 
 import {
   type ExpiryReason,
+  isFiniteMemory,
   isInteger,
   isPositiveInteger,
   isText,
@@ -25,6 +26,7 @@ export type AcquireLeaseInput = Pick<
   | "cpuPct"
   | "maxTtlS"
   | "idleTtlS"
+  | "admission"
 > & { ttlS: number };
 
 export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
@@ -38,24 +40,43 @@ type Renewal =
   | { kind: "unknown" }
   | { kind: "not-owned" };
 
-const ACQUIRE = `
+export type PoolRefusal = "PoolMemoryExhausted" | "CpuQuotaExhausted" | "ConcurrencyCap";
+
+type Acquisition =
+  | { granted: true; lease: StoredLease }
+  | { granted: false; reason: PoolRefusal | "deadline" | null };
+
+const OCCUPANCY = `
   WITH occupied AS (
     SELECT slot, memGiB, cpuPct FROM leases
     WHERE pool = $pool AND (state = 'active' OR cleanupPending = 1)
-  )
+  )`;
+
+const MEMORY_FITS = "(COALESCE((SELECT SUM(memGiB) FROM occupied), 0) + $memGiB <= $totalMemGiB)";
+const CPU_FITS = "(COALESCE((SELECT SUM(cpuPct) FROM occupied), 0) <= $cpuQuotaPct - $cpuPct)";
+const SLOT_FITS = `(NOT EXISTS (SELECT 1 FROM occupied WHERE slot = $slot)
+    AND NOT EXISTS (SELECT 1 FROM retired WHERE pool = $pool AND slot = $slot)
+    AND (SELECT COUNT(*) FROM occupied) < $slots)`;
+
+const ACQUIRE = `${OCCUPANCY}
   INSERT INTO leases (
     id, client, kind, class, pool, slot, memGiB, cpuPct,
-    createdAtS, expiresAtS, maxTtlS, idleTtlS, lastActivityS, state
+    createdAtS, expiresAtS, maxTtlS, idleTtlS, lastActivityS, state,
+    flavour, effectivePriority, preemptible
   )
   SELECT $id, $client, $kind, $class, $pool, $slot, $memGiB, $cpuPct,
-    $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active'
-  WHERE NOT EXISTS (SELECT 1 FROM occupied WHERE slot = $slot)
-    AND NOT EXISTS (SELECT 1 FROM retired WHERE pool = $pool AND slot = $slot)
-    AND (SELECT COUNT(*) FROM occupied) < $slots
-    AND COALESCE((SELECT SUM(memGiB) FROM occupied), 0) <= $totalMemGiB - $memGiB
-    AND COALESCE((SELECT SUM(cpuPct) FROM occupied), 0) <= $cpuQuotaPct - $cpuPct
+    $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active',
+    $flavour, $effectivePriority, $preemptible
+  WHERE ${MEMORY_FITS} AND ${CPU_FITS} AND ${SLOT_FITS}
   ON CONFLICT (id) DO NOTHING
   RETURNING *`;
+
+const POOL_REFUSAL = `${OCCUPANCY}
+  SELECT CASE
+    WHEN NOT ${MEMORY_FITS} THEN 'PoolMemoryExhausted'
+    WHEN NOT ${CPU_FITS} THEN 'CpuQuotaExhausted'
+    WHEN NOT ${SLOT_FITS} THEN 'ConcurrencyCap'
+  END AS reason`;
 
 function positive(value: number, name: string): void {
   if (!isPositiveInteger(value)) {
@@ -65,13 +86,19 @@ function positive(value: number, name: string): void {
 
 function validateGrant(input: AcquireLeaseInput, limits: PoolLimits): void {
   const { memGiB, cpuPct, ttlS, maxTtlS, idleTtlS } = input;
-  for (const [name, value] of Object.entries({ memGiB, cpuPct, ttlS, maxTtlS })) {
+  if (!isFiniteMemory(memGiB) || memGiB === 0)
+    throw new Error("memGiB must be positive and finite");
+  if (!isFiniteMemory(limits.memGiB)) throw new Error("Pool memGiB must be nonnegative and finite");
+  for (const [name, value] of Object.entries({ cpuPct, ttlS, maxTtlS })) {
     positive(value, name);
   }
   if (idleTtlS !== null) {
     positive(idleTtlS, "idleTtlS");
   }
-  for (const [name, value] of Object.entries(limits)) {
+  for (const [name, value] of Object.entries({
+    slots: limits.slots,
+    cpuQuotaPct: limits.cpuQuotaPct,
+  })) {
     if (!isInteger(value) || value < 0) {
       throw new Error(`Pool ${name} must be a nonnegative safe integer`);
     }
@@ -217,27 +244,47 @@ export class LeaseStore {
    * Grants are class-configured values or TTLs normalized by admission, not raw request data.
    * D15 owns host gates and client quota. A zero pool budget permits no positive grant.
    */
-  acquire(input: AcquireLeaseInput, limits: PoolLimits): { granted: boolean } & Transitions {
+  acquire(
+    input: AcquireLeaseInput,
+    limits: PoolLimits,
+    withinDeadline: () => boolean = () => true,
+  ): Acquisition & Transitions {
     validateGrant(input, limits);
-    return this.mutate(null, (now, events) => {
+    return this.mutate<Acquisition>(null, (now, events) => {
       if (!isInteger(now + input.maxTtlS)) {
         throw new Error("Invalid maximum expiry in epoch seconds");
       }
-      const { ttlS, ...grant } = input;
+      const { ttlS, admission, pool, slot, cpuPct, memGiB, ...grant } = input;
+      const budget = {
+        pool,
+        slot,
+        cpuPct,
+        memGiB,
+        slots: limits.slots,
+        totalMemGiB: limits.memGiB,
+        cpuQuotaPct: limits.cpuQuotaPct,
+      };
+      // Taking the write lock can consume the rest of the admission window.
+      if (!withinDeadline()) return { granted: false, reason: "deadline" };
       const lease = optionalLease(
         this.db.query(ACQUIRE).get({
           ...grant,
+          ...budget,
           now,
           expiry: now + Math.min(ttlS, input.maxTtlS),
-          slots: limits.slots,
-          totalMemGiB: limits.memGiB,
-          cpuQuotaPct: limits.cpuQuotaPct,
+          flavour: admission?.flavour ?? null,
+          effectivePriority: admission?.effectivePriority ?? null,
+          preemptible: admission === undefined ? null : Number(admission.preemptible),
         }),
       );
       if (lease !== null) {
         events.push(this.emit(lease, "acquire", now));
+        return { granted: true, lease };
       }
-      return { granted: lease !== null };
+      const refusal = this.db
+        .query<{ reason: PoolRefusal | null }, typeof budget>(POOL_REFUSAL)
+        .get(budget);
+      return { granted: false, reason: refusal?.reason ?? null };
     });
   }
 

@@ -1,4 +1,5 @@
 export {
+  decodeExecToken,
   ExecTokenSchema,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
@@ -14,7 +15,10 @@ export * from "./errors.js";
 export {
   type EpochS,
   EpochSSchema,
+  FLAVOUR_OS,
   FlavourSchema,
+  isKindPreemptibility,
+  isOfferedKind,
   LeaseIdSchema,
   type NetworkPolicy,
   NetworkPolicySchema,
