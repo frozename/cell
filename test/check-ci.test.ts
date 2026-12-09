@@ -38,7 +38,63 @@ test("only provisioning steps are skipped", () => {
       },
     },
   };
-  expect(selectSteps(workflow)).toEqual([{ name: "lint", run: "bun run lint" }]);
+  expect(selectSteps(workflow, "Linux")).toEqual([{ name: "lint", run: "bun run lint" }]);
+});
+
+// Kills: check:ci replays a workflow step restricted to another runner OS or guesses an unknown condition.
+test("check:ci selects OS-specific steps and rejects conditions it cannot evaluate", () => {
+  const workflow = {
+    jobs: {
+      a: {
+        steps: [
+          { name: "linux", run: "podman test", if: "runner.os == 'Linux'" },
+          { name: "mac", run: "seatbelt test", if: "runner.os == 'macOS'" },
+        ],
+      },
+    },
+  };
+  expect(selectSteps(workflow, "macOS")).toEqual([
+    { name: "mac", run: "seatbelt test", condition: "runner.os == 'macOS'" },
+  ]);
+  expect(() =>
+    selectSteps(
+      { jobs: { a: { steps: [{ name: "unknown", run: "true", if: "always()" }] } } },
+      "Linux",
+    ),
+  ).toThrow("cannot evaluate");
+});
+
+// Kills: check:ci runs the Linux-only Podman steps on macOS, omits them on Linux, or runs the suite before cgroup delegation is provisioned.
+test("check:ci applies the real Podman workflow condition", async () => {
+  const linuxStepName = "test rootless Podman backend on Linux";
+  const macSteps = await loadSteps(ROOT, "macOS");
+  const linuxSteps = await loadSteps(ROOT, "Linux");
+  const linuxStep = linuxSteps.find((step) => step.name === linuxStepName);
+  expect(macSteps.some((step) => step.name === linuxStepName)).toBe(false);
+  expect(linuxStep?.condition).toBe("runner.os == 'Linux'");
+  expect(linuxStep?.run.trim().split("\n").slice(-2)).toEqual([
+    "cd packages/backends",
+    "bun test ./test/linux-real/backend.test.ts",
+  ]);
+  // Provisioning steps are never replayed locally, so read this one from the workflow itself.
+  const provisionStepName = "provision rootless Podman cgroup delegation on Linux";
+  expect(macSteps.some((step) => step.name === provisionStepName)).toBe(false);
+  expect(linuxSteps.some((step) => step.name === provisionStepName)).toBe(false);
+  const workflow: unknown = Bun.YAML.parse(
+    await Bun.file(join(ROOT, ".github/workflows/check.yml")).text(),
+  );
+  const jobs = isRecord(workflow) && isRecord(workflow["jobs"]) ? workflow["jobs"] : {};
+  const steps = Object.values(jobs).flatMap((job) =>
+    listOf(isRecord(job) ? job["steps"] : undefined).filter(isRecord),
+  );
+  const names = steps.map((step) => step["name"]);
+  const provision = steps.find((step) => step["name"] === provisionStepName);
+  expect(provision?.["if"]).toBe("runner.os == 'Linux'");
+  expect(provision?.["run"]).toContain("sudo usermod --add-subuids 100000-165535");
+  expect(provision?.["run"]).toContain("sudo usermod --add-subgids 100000-165535");
+  expect(provision?.["run"]).toContain("Delegate=cpu cpuset io memory pids");
+  expect(names.indexOf(provisionStepName)).toBeGreaterThanOrEqual(0);
+  expect(names.indexOf(provisionStepName)).toBeLessThan(names.indexOf(linuxStepName));
 });
 
 function listOf(value: unknown): unknown[] {

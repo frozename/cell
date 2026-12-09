@@ -3,3 +3,4 @@ exact = true
 
 [test]
 preload = ["./test/setup.ts"]
+pathIgnorePatterns = ["packages/backends/test/linux-real/**"]
