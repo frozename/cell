@@ -50,6 +50,8 @@ export interface LinuxBackendOptions {
   readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   readonly idSource?: () => string;
   readonly envAllowlist: readonly string[];
+  /** Bound on the probe's `podman info`; a cold rootless start can take several seconds. Default 30 s. */
+  readonly probeInfoTimeoutMs?: number;
 }
 
 export interface CreateUnitArgs {
@@ -77,7 +79,7 @@ interface RemovalResult {
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
-const TIMEOUT_MS = { management: 30_000, probe: 5_000, cleanup: 2_000 };
+const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
   readonly flavour = "linux-container" as const;
@@ -92,6 +94,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
   private readonly idSource: () => string;
+  private readonly probeInfoTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly retiredLeases = new Set<string>();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
@@ -148,6 +151,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
       throw new Error("invalid command environment allowlist");
     this.idSource = options.idSource ?? randomUUID;
+    this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
@@ -168,7 +172,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       const result = await this.run(
         this.base(["info", "--format", "json"], {
           outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
-          timeoutMs: TIMEOUT_MS.probe,
+          timeoutMs: this.probeInfoTimeoutMs,
         }),
       );
       if (result.code !== 0)

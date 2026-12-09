@@ -18,6 +18,7 @@ interface Harness {
 interface ManagementSettings {
   readonly infoFailure?: boolean;
   readonly delayedInfo?: boolean;
+  readonly probeInfoTimeoutMs?: number;
   readonly truncatedInfo?: boolean;
   readonly truncatedInspection?: boolean;
 }
@@ -45,6 +46,7 @@ interface HarnessSettings {
   readonly initMissing?: boolean;
   readonly backgroundWriter?: boolean;
   readonly delayedInfo?: boolean;
+  readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
   readonly createConflict?: boolean;
   readonly infoFailure?: boolean;
@@ -242,6 +244,9 @@ esac
     }),
     idSource: (): string => "fake-probe",
     envAllowlist: settings.envAllowlist ?? ["CI"],
+    ...(settings.probeInfoTimeoutMs === undefined
+      ? {}
+      : { probeInfoTimeoutMs: settings.probeInfoTimeoutMs }),
   });
   return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
 }

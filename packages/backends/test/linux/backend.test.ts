@@ -577,9 +577,19 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
   }
 });
 
+// Kills: the probe's podman info bound is too short for a cold rootless start (several seconds).
+test("tolerates a slow first podman info within the default probe bound", async () => {
+  const state = await harness({ delayedInfo: true });
+  try {
+    expect((await state.backend.probe()).detail).not.toBe("Podman info timed out");
+  } finally {
+    await cleanup(state.root);
+  }
+}, 20_000);
+
 // Kills: a Podman management operation can hang indefinitely without a named timeout result.
 test("reports a clear timeout when Podman info exceeds its management deadline", async () => {
-  const state = await harness({ delayedInfo: true });
+  const state = await harness({ delayedInfo: true, probeInfoTimeoutMs: 1_000 });
   try {
     expect(await state.backend.probe()).toEqual({
       available: false,
