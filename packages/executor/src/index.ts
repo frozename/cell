@@ -19,3 +19,4 @@ export type {
   IsolationSpawnOptions,
   IsolationUnit,
 } from "./exec/types.js";
+export * from "./workspace/index.js";
