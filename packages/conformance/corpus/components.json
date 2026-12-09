@@ -1,0 +1,187 @@
+{
+  "client.claims": {
+    "v1": {
+      "positive": {
+        "v": 1,
+        "iss": "sample-issuer",
+        "aud": "cell:sandbox-control",
+        "node": "sample-node",
+        "client": "sample-client",
+        "verbs": ["sandbox.offer", "sandbox.acquire"],
+        "iat": 100,
+        "exp": 1000
+      },
+      "negative": {
+        "duplicate-procedures": { "at": ["verbs", 1], "value": "sandbox.offer" },
+        "excess-lifetime": { "at": ["exp"], "value": 1001 }
+      }
+    }
+  },
+  "exec.claims": {
+    "v1": {
+      "positive": {
+        "v": 1,
+        "aud": "cell:sandbox-exec",
+        "node": "sample-node",
+        "leaseId": "sample-lease",
+        "client": "sample-client",
+        "kind": "check",
+        "class": "check-m",
+        "workspaceKey": "sample-workspace",
+        "verbs": [
+          "hello",
+          "version",
+          "probe",
+          "exec",
+          "run",
+          "signal",
+          "sync-plan",
+          "sync-apply",
+          "prepare",
+          "gc"
+        ],
+        "exp": 1000
+      },
+      "negative": {
+        "duplicate-grants": { "at": ["verbs", 1], "value": "hello" },
+        "missing-alias-grant": { "at": ["verbs", 1] }
+      }
+    }
+  },
+  "data-plane.error": {
+    "reject": {
+      "positive": { "code": "reject", "sshExit": 65, "message": "invalid request" },
+      "negative": { "wrong-exit": { "at": ["sshExit"], "value": 69 } }
+    },
+    "lease-invalid": {
+      "positive": { "code": "lease_invalid", "sshExit": 65, "message": "inactive lease" },
+      "negative": { "empty-message": { "at": ["message"], "value": "" } }
+    },
+    "quota": {
+      "positive": { "code": "quota", "sshExit": 65, "message": "bound exceeded" },
+      "negative": { "embedded-delimiter": { "at": ["message"], "value": "bound @@ exceeded" } }
+    },
+    "unavailable": {
+      "positive": { "code": "unavailable", "sshExit": 69, "message": "not ready" },
+      "negative": { "wrong-exit": { "at": ["sshExit"], "value": 65 } }
+    },
+    "tool-missing": {
+      "positive": { "code": "tool_missing", "sshExit": 69, "message": "tool unavailable" },
+      "negative": { "multiline-message": { "at": ["message"], "value": "tool\nunavailable" } }
+    },
+    "preempted": {
+      "positive": { "code": "preempted", "sshExit": 69, "message": "lease preempted" },
+      "negative": { "non-ascii-message": { "at": ["message"], "value": "lease préempted" } }
+    }
+  },
+  "entry.metadata": {
+    "file": {
+      "positive": { "path": "sample", "size": 1, "mtime": 12, "mode": 420 },
+      "negative": { "negative-mtime": { "at": ["mtime"], "value": -1 } }
+    }
+  },
+  "exec.args": {
+    "command": {
+      "positive": {
+        "execId": "sample-exec",
+        "argv": ["bun", "test"],
+        "cwd": ".",
+        "env": { "SAMPLE_MODE": "test" },
+        "timeoutS": 60,
+        "outputMaxBytes": 1024
+      },
+      "negative": { "invalid-env-key": { "at": ["env"], "value": { "SAMPLE-MODE": "test" } } }
+    }
+  },
+  "git.oid": {
+    "sha1": {
+      "positive": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "negative": { "abbreviated-oid": { "at": [], "value": "aaaa" } }
+    },
+    "sha256": {
+      "positive": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "negative": {
+        "nonhex-oid": {
+          "at": [],
+          "value": "gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  },
+  "network.policy": {
+    "no-network": {
+      "positive": { "runtime": "none", "prepare": "registry" },
+      "negative": { "unlisted-policy": { "at": ["runtime"], "value": "host" } }
+    }
+  },
+  "resources": {
+    "limits": {
+      "positive": {
+        "memGiB": 6,
+        "cpuPct": 200,
+        "pids": 64,
+        "timeoutS": 60,
+        "outputMaxBytes": 1024
+      },
+      "negative": { "fractional-pids": { "at": ["pids"], "value": 1.5 } }
+    }
+  },
+  "sandbox.class": {
+    "scratch": {
+      "positive": {
+        "id": "sample-scratch",
+        "kind": "scratch",
+        "flavours": ["linux-container"],
+        "limits": {
+          "memGiB": 3,
+          "cpuPct": 100,
+          "pids": 32,
+          "timeoutS": 60,
+          "outputMaxBytes": 1024
+        },
+        "maxTtlS": 3600,
+        "idleTtlS": 900,
+        "network": { "runtime": "none", "prepare": "none" }
+      },
+      "negative": {
+        "idle-ttl-too-long": { "at": ["idleTtlS"], "value": 1801 },
+        "idle-ttl-required": { "at": ["idleTtlS"] }
+      }
+    }
+  },
+  "toolchains": {
+    "bun": {
+      "positive": { "bun": ["1.4.3", "1.5.0-beta.1"] },
+      "negative": { "invalid-toolchain": { "at": ["bun", 0], "value": "latest" } }
+    }
+  },
+  "write-back.refusal": {
+    "denied-path": {
+      "positive": { "reason": "denied-path", "path": "sample" },
+      "negative": { "parent-traversal": { "at": ["path"], "value": "../sample" } }
+    },
+    "unsafe-entry": {
+      "positive": { "reason": "unsafe-entry", "path": "link" },
+      "negative": { "invalid-reason": { "at": ["reason"], "value": "bad-link" } }
+    },
+    "secret-content": {
+      "positive": { "reason": "secret-content" },
+      "negative": { "invalid-reason": { "at": ["reason"], "value": "secret" } }
+    }
+  },
+  "epoch.seconds": {
+    "safe-int": {
+      "positive": 1000,
+      "negative": { "fractional-epoch": { "at": [], "value": 1000.5 } }
+    }
+  },
+  "lease.id": {
+    "id": { "positive": "sample-lease", "negative": { "empty-id": { "at": [], "value": "" } } }
+  },
+  "exec.token": {
+    "envelope": {
+      "positive": "$fixture-token",
+      "negative": { "missing-mac": { "at": [], "value": "e30" } }
+    }
+  }
+}

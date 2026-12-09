@@ -1,0 +1,177 @@
+import { type CandidateAdapter, checkExitTable } from "@cell/conformance";
+import { EXIT_TABLE } from "@cell/contract";
+import { interpretExit, interpretRunner, isNodeTimeout } from "@cell/sdk";
+import { expect, test } from "bun:test";
+
+const reference: CandidateAdapter = {
+  interpret: interpretExit,
+  runner: interpretRunner,
+  nodeTimeout: isNodeTimeout,
+};
+
+// Kills: allowing only the original four successful timeout frames.
+test("detects an exact-frame-only adapter", () => {
+  const marker = "sandbox-exec: bun timed out after 300s\n";
+  const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
+  const limit = "@@SANDBOX-OUTPUT-LIMIT@@\n";
+  const exactFrames = new Set([
+    marker + trailer,
+    trailer,
+    limit + marker + trailer,
+    limit + trailer,
+  ]);
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      exactFrames.has(stderr)
+        ? isNodeTimeout(rc, stderr, argv, seconds)
+        : { kind: "transport-error", reason: "unrecognized frame" },
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.child-before-limit",
+    "timeout.child-before-timeout",
+    "timeout.limit-rc-zero",
+    "timeout.escaped-timeout",
+    "timeout.escaped-protocol",
+  ]);
+});
+
+// Kills: rejecting the output-limit line when ordinary child stderr precedes it.
+test("detects an adapter rejecting child output before the output limit", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      stderr.startsWith("child\n@@SANDBOX-OUTPUT-LIMIT@@\n")
+        ? { kind: "transport-error", reason: "rejected" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.child-before-limit",
+  ]);
+});
+
+// Kills: treating leading zeros in trailer uint fields as canonical.
+test("detects an adapter accepting noncanonical trailer integers", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, stderr.replaceAll(/ 0+(?=[0-9])/g, " "), argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.leading-zero-rc");
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.leading-zero-rss");
+});
+
+// Kills: rejecting the output-limit metadata line or skipping no-marker trailer validation.
+test("detects broken output-limit and trailer handling", () => {
+  const rejectLimit: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      stderr.includes("@@SANDBOX-OUTPUT-LIMIT@@")
+        ? { kind: "transport-error", reason: "rejected" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  const skipTrailer: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      !stderr.includes("sandbox-exec: ")
+        ? { kind: "not-timeout" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(rejectLimit).length).toBeGreaterThan(0);
+  expect(checkExitTable(skipTrailer).length).toBeGreaterThan(0);
+});
+
+// Kills: omitting or misinterpreting any exit-table row or valid timeout marker.
+test("replays every exit-table row against the reference", () => {
+  expect(checkExitTable(reference)).toEqual([]);
+});
+
+// Kills: accepting the Bun crash code as a completed check.
+test("reports a candidate that treats rc 133 as ran", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    interpret: (rc, stderr, checkClass) =>
+      rc === 133 ? { ran: true, timedOut: false } : interpretExit(rc, stderr, checkClass),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("exit.bun-crash-133");
+});
+
+// Kills: treating rc 75 without a marker as a completed check.
+test("reports a candidate that accepts bare rc 75", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    interpret: (rc, stderr, checkClass) =>
+      rc === 75 && !stderr.includes("DEFER")
+        ? { ran: true, timedOut: false }
+        : interpretExit(rc, stderr, checkClass),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("exit.notrun-75-bare");
+});
+
+// Kills: ignoring command tokens when validating a timeout marker.
+test("reports an argv-ignoring timeout adapter", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, _argv, seconds) =>
+      isNodeTimeout(rc, stderr, ["bun", "test"], seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.argv");
+});
+
+// Kills: allowing the timeout line's LF to be omitted.
+test("reports an LF-insensitive timeout adapter", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, stderr.replace("s@@SANDBOX-RC", "s\n@@SANDBOX-RC"), argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.lf");
+});
+
+// Kills: omitting a timeout frame with bytes after the final RC trailer.
+test("reports an adapter that ignores bytes after the RC trailer", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) => {
+      const trailer = /(?:^|\n)@@SANDBOX-RC [^\n]*@@\n/.exec(stderr);
+      const frame = trailer === null ? stderr : stderr.slice(0, trailer.index + trailer[0].length);
+      return isNodeTimeout(rc, frame, argv, seconds);
+    },
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual(["timeout.trailing-bytes"]);
+});
+
+// Kills: omitting a timeout frame with a zero-padded timeout value.
+test("reports an adapter that normalizes zero-padded timeout values", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, stderr.replace(/( timed out after )0+(?=\d)/, "$1"), argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.zero-padded-value",
+  ]);
+});
+
+// Kills: accepting a valid timeout marker when the SSH exit code is not 124.
+test("reports an adapter that ignores the SSH exit code", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      rc === 0 && stderr.includes("timed out")
+        ? { kind: "timeout" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.non-124");
+});
+
+// Kills: exporting a mutable exit table or mutable nested verdicts.
+test("freezes the exported exit table deeply", () => {
+  expect(Object.isFrozen(EXIT_TABLE)).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0])).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0]?.penumbra_verdict)).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0]?.argv)).toBe(true);
+  expect(Reflect.set(EXIT_TABLE[0]?.argv ?? [], "0", "changed")).toBe(false);
+  expect(() => Reflect.set(EXIT_TABLE, "0", null)).not.toThrow();
+  expect(Reflect.set(EXIT_TABLE, "0", null)).toBe(false);
+});

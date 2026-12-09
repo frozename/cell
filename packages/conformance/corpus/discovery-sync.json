@@ -1,0 +1,141 @@
+{
+  "header.request": {
+    "opaque-args": {
+      "positive": { "verb": "probe", "execToken": "$fixture-token", "args": { "bun": "1.4.3" } },
+      "negative": { "unknown-verb": { "at": ["verb"], "value": "acquire" } }
+    }
+  },
+  "hello.request": {
+    "hello": {
+      "positive": { "verb": "hello", "execToken": "$fixture-token", "args": {} },
+      "negative": { "malformed-envelope": { "at": ["execToken"], "value": "!." } }
+    },
+    "version": {
+      "positive": { "verb": "version", "execToken": "$fixture-token", "args": {} },
+      "negative": { "missing-mac": { "at": ["execToken"], "value": "e30" } }
+    }
+  },
+  "hello.response": {
+    "discovery": {
+      "positive": {
+        "protocol": 3,
+        "contract": "v1",
+        "flavour": "linux-container",
+        "toolchains": { "bun": ["1.4.3"] },
+        "root": "/",
+        "verbs": ["hello", "version", "exec", "run"]
+      },
+      "negative": {
+        "duplicate-verbs": { "at": ["verbs", 1], "value": "hello" },
+        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "v1.4.3" }
+      }
+    }
+  },
+  "probe.request": {
+    "version": {
+      "positive": { "verb": "probe", "execToken": "$fixture-token", "args": { "bun": "1.4.3" } },
+      "negative": { "version-range": { "at": ["args", "bun"], "value": "1.x" } }
+    },
+    "no-bun": {
+      "positive": { "verb": "probe", "execToken": "$fixture-token", "args": {} },
+      "negative": {}
+    }
+  },
+  "probe.response": {
+    "tools": {
+      "positive": {
+        "flavour": "linux-container",
+        "toolchains": { "bun": ["1.4.3", "1.5.0-beta.1"] }
+      },
+      "negative": { "duplicate-toolchain": { "at": ["toolchains", "bun", 1], "value": "1.4.3" } }
+    }
+  },
+  "sync-plan.request": {
+    "manifest": {
+      "positive": {
+        "verb": "sync-plan",
+        "execToken": "$fixture-token",
+        "args": {
+          "manifest": [
+            { "type": "directory", "path": "src", "size": 0, "mtime": 12, "mode": 493 },
+            {
+              "type": "file",
+              "path": "src/sample.txt",
+              "size": 3,
+              "mtime": 12,
+              "mode": 420,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "type": "symlink",
+              "path": "sample",
+              "size": 0,
+              "mtime": 12,
+              "mode": 511,
+              "link": "src/sample.txt"
+            }
+          ]
+        }
+      },
+      "negative": {
+        "nonzero-directory-size": { "at": ["args", "manifest", 0, "size"], "value": 1 },
+        "nonhex-digest": { "at": ["args", "manifest", 1, "sha256"], "value": "xyz" },
+        "escaping-symlink": { "at": ["args", "manifest", 2, "link"], "value": "../sample" }
+      }
+    }
+  },
+  "sync-plan.response": {
+    "plan": {
+      "positive": { "planId": "sample-plan", "need": ["src", "src/sample.txt"], "remove": ["old"] },
+      "negative": { "unsorted-paths": { "at": ["need"], "value": ["src/sample.txt", "src"] } }
+    }
+  },
+  "sync-apply.request": {
+    "pax-tar": {
+      "positive": {
+        "verb": "sync-apply",
+        "execToken": "$fixture-token",
+        "args": { "planId": "sample-plan", "bytes": 2048 }
+      },
+      "negative": { "archive-too-large": { "at": ["args", "bytes"], "value": 536870913 } }
+    }
+  },
+  "sync-apply.response": {
+    "applied": {
+      "positive": { "applied": 2, "bytes": 2048 },
+      "negative": { "negative-entry-count": { "at": ["applied"], "value": -1 } }
+    }
+  },
+  "prepare.request": {
+    "git-context": {
+      "positive": {
+        "verb": "prepare",
+        "execToken": "$fixture-token",
+        "args": {
+          "lockfileDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bun": "1.4.3",
+          "gitContext": { "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "dirty": true }
+        }
+      },
+      "negative": { "bad-git-oid": { "at": ["args", "gitContext", "head"], "value": "HEAD" } }
+    },
+    "no-git-context": {
+      "positive": {
+        "verb": "prepare",
+        "execToken": "$fixture-token",
+        "args": {
+          "lockfileDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bun": "1.4.3",
+          "gitContext": null
+        }
+      },
+      "negative": { "invalid-toolchain": { "at": ["args", "bun"], "value": "latest" } }
+    }
+  },
+  "prepare.response": {
+    "cache": {
+      "positive": { "cacheKey": "sample-cache", "hit": false, "secs": 0.25 },
+      "negative": { "negative-duration": { "at": ["secs"], "value": -0.25 } }
+    }
+  }
+}
