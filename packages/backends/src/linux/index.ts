@@ -436,8 +436,9 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("slot must be retired: lease cleanup could not be proven");
     const cwd = this.validateSpawnArgs(args);
     const invocationId = this.idSource();
-    if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(invocationId)) throw new Error("invalid invocation id");
     const marker = `cell-exec-${invocationId}`;
+    const metricsMarker = `cell-metrics-${randomUUID()}`;
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -460,7 +461,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       "-c",
       EXEC_WRAPPER,
       "cell-exec",
-      marker,
+      metricsMarker,
       ...args.argv,
     );
     const kind = this.kinds.get(args.leaseId);
@@ -472,8 +473,8 @@ export class LinuxContainerBackend implements IsolationBackend {
         env,
         ...(args.stdin === null ? {} : { stdin: args.stdin }),
         outputMaxBytes: args.limits.outputMaxBytes,
-        streamsClosedMarker: `${marker}:streams-closed`,
-        metricsMarker: marker,
+        streamsClosedMarker: `${metricsMarker}:streams-closed`,
+        metricsMarker,
         timeoutMs: args.limits.timeoutS * 1000,
         signal: args.signal,
         afterExit: async (): Promise<void> => {

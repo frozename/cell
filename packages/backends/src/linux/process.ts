@@ -1,5 +1,7 @@
 import { isAbsolute } from "node:path";
 
+import { MetricsTail } from "./metrics.js";
+
 export interface CommandRequest {
   readonly argv: readonly string[];
   readonly stdin?: Uint8Array;
@@ -24,7 +26,9 @@ export interface CommandResult {
    * marker can be forged by sandboxed code, so this flag must not drive protocol decisions.
    */
   readonly streamsClosedByBound: boolean;
+  /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
   readonly cpuS: number;
+  /** Diagnostic lease-scoped memory peak upper bound; zero when unavailable. */
   readonly peakRssKiB: number;
 }
 
@@ -33,17 +37,14 @@ export interface StreamingCommandResult {
   readonly stderr: ReadableStream<Uint8Array>;
   readonly exited: Promise<{
     readonly rc: number;
-    /** Zero when rootless Podman cannot read cgroup v2 cpu.stat. */
+    /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
     readonly cpuS: number;
-    /** Zero when rootless Podman cannot read cgroup v2 memory.peak. */
+    /** Diagnostic lease-scoped memory peak upper bound; zero when unavailable. */
     readonly peakRssKiB: number;
     readonly timedOut: boolean;
     readonly outputLimitReached: boolean;
+    readonly streamsClosedByBound: boolean;
   }>;
-}
-
-interface ReaderCancellation {
-  cancel(): Promise<void>;
 }
 
 type ProcessRead = { readonly done: true } | { readonly done: false; readonly value: Uint8Array };
@@ -104,35 +105,6 @@ export function podmanFailure(operation: string, result: CommandResult): Error {
 
 const DEFAULT_OUTPUT_MAX = 1_048_576;
 
-async function collect(
-  stream: ReadableStream<Uint8Array>,
-  chunks: Uint8Array[],
-  budget: { count: number; cap: number; hit: boolean },
-  readers: ReaderCancellation[],
-): Promise<void> {
-  const reader = stream.getReader();
-  readers.push(reader);
-  try {
-    let done = false;
-    while (!done) {
-      const read = await reader.read();
-      if (read.done) {
-        done = true;
-        continue;
-      }
-      const remaining = Math.max(budget.cap - budget.count, 0);
-      const accepted = read.value.slice(0, remaining);
-      if (accepted.byteLength > 0) {
-        chunks.push(accepted);
-        budget.count += accepted.byteLength;
-      }
-      if (read.value.byteLength > remaining || budget.count === budget.cap) budget.hit = true;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}
-
 function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
   const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
   let offset = 0;
@@ -141,56 +113,6 @@ function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
     offset += chunk.byteLength;
   }
   return result;
-}
-
-function stripSuffix(value: Uint8Array, suffix: Uint8Array): Uint8Array | undefined {
-  if (value.byteLength < suffix.byteLength) return undefined;
-  const offset = value.byteLength - suffix.byteLength;
-  for (let index = 0; index < suffix.byteLength; index += 1) {
-    if (value[offset + index] !== suffix[index]) return undefined;
-  }
-  return value.slice(0, offset);
-}
-
-function extractMetrics(
-  value: Uint8Array,
-  marker: string | undefined,
-): { readonly stderr: Uint8Array; readonly cpuS: number; readonly peakRssKiB: number } {
-  if (marker === undefined) return { stderr: value, cpuS: 0, peakRssKiB: 0 };
-  const text = new TextDecoder().decode(value);
-  const prefix = `\n${marker}:metrics:`;
-  const start = text.lastIndexOf(prefix);
-  if (start < 0 || !text.endsWith("\n")) return { stderr: value, cpuS: 0, peakRssKiB: 0 };
-  const values = text.slice(start + prefix.length, -1).split(":");
-  const cpuValue = values[0];
-  const peakValue = values[1];
-  if (
-    cpuValue === undefined ||
-    peakValue === undefined ||
-    !/^\d+$/.test(cpuValue) ||
-    !/^\d+$/.test(peakValue)
-  )
-    return { stderr: value, cpuS: 0, peakRssKiB: 0 };
-  const cpuUsec = Number(cpuValue);
-  const peakBytes = Number(peakValue);
-  if (!Number.isSafeInteger(cpuUsec) || !Number.isSafeInteger(peakBytes))
-    return { stderr: value, cpuS: 0, peakRssKiB: 0 };
-  return {
-    stderr: new TextEncoder().encode(text.slice(0, start)),
-    cpuS: cpuUsec / 1_000_000,
-    peakRssKiB: Math.floor(peakBytes / 1024),
-  };
-}
-
-function boundedOutput(
-  stdout: Uint8Array,
-  stderr: Uint8Array,
-  cap: number,
-): { readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly reached: boolean } {
-  const reached = stdout.byteLength + stderr.byteLength >= cap;
-  const boundedStdout = stdout.slice(0, cap);
-  const remaining = Math.max(cap - boundedStdout.byteLength, 0);
-  return { stdout: boundedStdout, stderr: stderr.slice(0, remaining), reached };
 }
 
 function isClosedInput(error: unknown): boolean {
@@ -234,6 +156,10 @@ function bunProcess(request: CommandRequest): {
 }
 
 function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
+  for (const marker of [request.metricsMarker, request.streamsClosedMarker]) {
+    if (marker !== undefined && !/^[A-Za-z0-9_:-]{1,128}$/.test(marker))
+      throw new Error("invalid output marker");
+  }
   if (request.argv.length === 0 || !isAbsolute(request.argv[0] ?? ""))
     throw new Error("Podman path must be absolute");
   return bunProcess(request);
@@ -269,14 +195,16 @@ async function finishStream(
   getDrainTask: () => Promise<void> | undefined,
   drain: () => Promise<void>,
   closeOutputs: () => void,
+  flushTail: () => void,
   budget: { count: number; reached: boolean; closed: boolean },
-  metrics: { cpuS: number; peakRssKiB: number },
+  metrics: { cpuS: number; peakRssKiB: number; closed: boolean },
 ): Promise<{
   readonly rc: number;
   readonly cpuS: number;
   readonly peakRssKiB: number;
   readonly timedOut: boolean;
   readonly outputLimitReached: boolean;
+  readonly streamsClosedByBound: boolean;
 }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const childExit = child.exited.then((rc) => ({ rc, timedOut: false }));
@@ -294,12 +222,14 @@ async function finishStream(
     if (timer !== undefined) clearTimeout(timer);
     await cleanStreamProcess(request, outcome.timedOut);
     await inputTask;
+    const activeDrain = getDrainTask() ?? drain();
     let drained = await waitWithin(Promise.all(streamProgress.ended), DRAIN_BOUND_MS);
+    const streamsClosedByBound = !drained;
     if (!drained) {
       if (!outcome.timedOut) await cleanStreamDrain(request);
+      flushTail();
       closeOutputs();
-      const settledDrains = getDrainTask() ?? drain();
-      drained = await waitWithin(settledDrains, DRAIN_BOUND_MS);
+      drained = await waitWithin(activeDrain, DRAIN_BOUND_MS);
     }
     if (!drained) {
       child.kill();
@@ -311,6 +241,7 @@ async function finishStream(
       peakRssKiB: metrics.peakRssKiB,
       timedOut: outcome.timedOut,
       outputLimitReached: budget.reached,
+      streamsClosedByBound: streamsClosedByBound || metrics.closed,
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -371,130 +302,33 @@ async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: numb
   }
 }
 
-async function drainProcess(
-  drains: Promise<unknown>,
-  readers: ReaderCancellation[],
-  child: ReturnType<typeof bunProcess>,
-  request: CommandRequest,
-  timedOut: boolean,
-  deadline: number,
-): Promise<boolean> {
-  if (timedOut && request.onDrainTimeout !== undefined)
-    await requireCleanupWithin(request.onDrainTimeout, deadline);
-  let streamsClosedByBound = !(await waitWithin(
-    drains,
-    Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
-  ));
-  if (streamsClosedByBound) {
-    if (!timedOut && request.onDrainTimeout !== undefined)
-      await requireCleanupWithin(request.onDrainTimeout, deadline);
-    streamsClosedByBound = !(await waitWithin(
-      drains,
-      Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
-    ));
+async function collectStream(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  const reader = stream.getReader();
+  for (;;) {
+    const item = await reader.read();
+    if (item.done) return joinBytes(chunks);
+    chunks.push(item.value);
   }
-  if (streamsClosedByBound) {
-    child.kill();
-    for (const reader of readers) {
-      void reader.cancel().catch(() => undefined);
-    }
-  }
-  return streamsClosedByBound;
 }
 
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
-  const child = launchRequest(request);
-  const startedAt = Date.now();
-  const operationDeadline =
-    startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS + DRAIN_BOUND_MS;
-  const markerSuffix =
-    request.streamsClosedMarker === undefined
-      ? undefined
-      : new TextEncoder().encode(`\n${request.streamsClosedMarker}\n`);
-  const metricsSuffixLength =
-    request.metricsMarker === undefined
-      ? 0
-      : new TextEncoder().encode(`\n${request.metricsMarker}:metrics:\n`).byteLength + 40;
-  const outputCap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
-  const budget = {
-    count: 0,
-    cap: outputCap + (markerSuffix?.byteLength ?? 0) + metricsSuffixLength,
-    hit: false,
+  const result = streamPodmanProcess(request);
+  const [stdout, stderr, exit] = await Promise.all([
+    collectStream(result.stdout),
+    collectStream(result.stderr),
+    result.exited,
+  ]);
+  return {
+    code: exit.rc,
+    stdout,
+    stderr,
+    timedOut: exit.timedOut,
+    outputLimitReached: exit.outputLimitReached,
+    streamsClosedByBound: exit.streamsClosedByBound,
+    cpuS: exit.cpuS,
+    peakRssKiB: exit.peakRssKiB,
   };
-  const stdoutChunks: Uint8Array[] = [];
-  const stderrChunks: Uint8Array[] = [];
-  const timeout = { occurred: false };
-  const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
-  const outputDrain = collect(child.stdout, stdoutChunks, budget, readers).catch(() => undefined);
-  const errorDrain = collect(child.stderr, stderrChunks, budget, readers).catch(() => undefined);
-  const inputTask = (async (): Promise<void> => {
-    if (request.stdin === undefined) return;
-    if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
-    let offset = 0;
-    while (offset < request.stdin.byteLength) {
-      try {
-        offset += await child.stdin.write(request.stdin.slice(offset));
-      } catch (error) {
-        if (isClosedInput(error)) return;
-        throw error;
-      }
-    }
-    await child.stdin.end();
-  })();
-  const exited = child.exited.then((code) => ({ code }));
-  const inputResult = inputTask;
-  void inputResult.catch(() => undefined);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<{ code: number }>((resolve) => {
-    if (request.timeoutMs === undefined) return;
-    timer = setTimeout(() => {
-      timeout.occurred = true;
-      child.kill();
-      resolve({ code: 124 });
-    }, request.timeoutMs);
-  });
-  try {
-    const outcome = await (request.timeoutMs === undefined
-      ? exited
-      : Promise.race([exited, timedOut]));
-    const commandTimedOut = timeout.occurred;
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (request.afterExit !== undefined && !timeout.occurred)
-      await requireCleanupWithin(request.afterExit, operationDeadline);
-    await inputResult;
-    const drains = Promise.all([outputDrain, errorDrain]);
-    const streamsClosedByBound = await drainProcess(
-      drains,
-      readers,
-      child,
-      request,
-      timeout.occurred,
-      operationDeadline,
-    );
-    const rawStdout = joinBytes(stdoutChunks);
-    const rawStderr = joinBytes(stderrChunks);
-    const metrics = extractMetrics(rawStderr, request.metricsMarker);
-    const cleanedStderr =
-      markerSuffix === undefined ? undefined : stripSuffix(metrics.stderr, markerSuffix);
-    const wrapperClosedStreams = cleanedStderr !== undefined;
-    const actualStderr = cleanedStderr ?? metrics.stderr;
-    const bounded = boundedOutput(rawStdout, actualStderr, outputCap);
-    return {
-      code: commandTimedOut ? 124 : outcome.code,
-      stdout: bounded.stdout,
-      stderr: bounded.stderr,
-      timedOut: commandTimedOut,
-      outputLimitReached: budget.hit || bounded.reached,
-      streamsClosedByBound: streamsClosedByBound || wrapperClosedStreams,
-      cpuS: metrics.cpuS,
-      peakRssKiB: metrics.peakRssKiB,
-    };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 export function streamPodmanProcess(request: CommandRequest): StreamingCommandResult {
@@ -506,45 +340,31 @@ export function streamPodmanProcess(request: CommandRequest): StreamingCommandRe
   ];
   const controllers: (ReadableStreamDefaultController<Uint8Array> | undefined)[] = [];
   const closedOutputs = [false, false];
+  const ended = [false, false];
   const budget = { count: 0, reached: false, closed: false };
-  const metrics = { cpuS: 0, peakRssKiB: 0 };
+  const metrics = new MetricsTail(request.metricsMarker, request.streamsClosedMarker);
   const streamProgress = createStreamProgress();
-  let stderrTail = new Uint8Array();
   let drainTask: Promise<void> | undefined;
+  let pumping = false;
+  const inFlight: (Promise<void> | undefined)[] = [];
 
-  const collectMetrics = (chunk: Uint8Array, final: boolean): Uint8Array => {
-    if (request.metricsMarker === undefined) return chunk;
-    const combined = new Uint8Array(stderrTail.byteLength + chunk.byteLength);
-    combined.set(stderrTail);
-    combined.set(chunk, stderrTail.byteLength);
-    if (final) {
-      const extracted = extractMetrics(combined, request.metricsMarker);
-      metrics.cpuS = extracted.cpuS;
-      metrics.peakRssKiB = extracted.peakRssKiB;
-      stderrTail = new Uint8Array();
-      if (request.streamsClosedMarker === undefined) return extracted.stderr;
-      const suffix = new TextEncoder().encode(`\n${request.streamsClosedMarker}\n`);
-      return stripSuffix(extracted.stderr, suffix) ?? extracted.stderr;
-    }
-    const retain = Math.min(combined.byteLength, 128);
-    const emitLength = combined.byteLength - retain;
-    stderrTail = combined.slice(emitLength);
-    return combined.slice(0, emitLength);
-  };
   const drain = async (): Promise<void> => {
-    await Promise.all(
-      readers.map(async (reader, index): Promise<void> => {
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) {
-            streamProgress.finish(index === 0 ? 0 : 1);
-            if (index === 1) collectMetrics(new Uint8Array(), true);
-            return;
-          }
-          if (index === 1) collectMetrics(chunk.value, false);
+    if (drainTask !== undefined) {
+      await drainTask;
+      return;
+    }
+    pumping = true;
+    drainTask = Promise.all(
+      ([0, 1] as const).map(async (index): Promise<void> => {
+        await inFlight[index];
+        while (ended[index] !== true) {
+          const controller = controllers[index];
+          if (controller === undefined) return;
+          await readOutput(index, controller);
         }
       }),
-    );
+    ).then(() => undefined);
+    await drainTask;
   };
   const closeOutputs = (): void => {
     if (budget.closed) return;
@@ -554,7 +374,44 @@ export function streamPodmanProcess(request: CommandRequest): StreamingCommandRe
       controllers[index]?.close();
       closedOutputs[index] = true;
     }
-    drainTask ??= drain().catch(() => undefined);
+    void drain().catch(() => undefined);
+  };
+  const finishOutput = (
+    index: 0 | 1,
+    controller: ReadableStreamDefaultController<Uint8Array>,
+  ): void => {
+    streamProgress.finish(index);
+    ended[index] = true;
+    const pending = index === 1 ? metrics.finish() : new Uint8Array();
+    if (!budget.closed) {
+      enqueueCapped(controller, pending, budget, cap, closeOutputs);
+      if (closedOutputs[index] !== true) controller.close();
+    }
+    closedOutputs[index] = true;
+  };
+  const readOutput = async (
+    index: 0 | 1,
+    controller: ReadableStreamDefaultController<Uint8Array>,
+  ): Promise<void> => {
+    try {
+      const result = await readers[index].read();
+      if (result.done) {
+        finishOutput(index, controller);
+        return;
+      }
+      const payload = index === 1 ? metrics.push(result.value) : result.value;
+      if (!budget.closed) enqueueCapped(controller, payload, budget, cap, closeOutputs);
+    } catch (error) {
+      ended[index] = true;
+      streamProgress.finish(index);
+      if (!budget.closed) controller.error(error);
+      closeOutputs();
+    }
+  };
+  const flushTail = (): void => {
+    const controller = controllers[1];
+    if (!budget.closed && closedOutputs[1] !== true && controller !== undefined)
+      enqueueCapped(controller, metrics.finish(), budget, cap, closeOutputs);
   };
   const makeOutput = (index: 0 | 1): ReadableStream<Uint8Array> =>
     new ReadableStream<Uint8Array>(
@@ -562,25 +419,11 @@ export function streamPodmanProcess(request: CommandRequest): StreamingCommandRe
         start(controller): void {
           controllers[index] = controller;
         },
-        async pull(controller): Promise<void> {
-          if (budget.closed) return;
-          try {
-            const result = await readers[index].read();
-            if (result.done) {
-              streamProgress.finish(index);
-              closedOutputs[index] = true;
-              const pending =
-                index === 1 ? collectMetrics(new Uint8Array(), true) : new Uint8Array();
-              enqueueCapped(controller, pending, budget, cap, closeOutputs);
-              controller.close();
-              return;
-            }
-            const payload = index === 1 ? collectMetrics(result.value, false) : result.value;
-            enqueueCapped(controller, payload, budget, cap, closeOutputs);
-          } catch (error) {
-            controller.error(error);
-            closeOutputs();
-          }
+        pull(controller): Promise<void> | undefined {
+          if (budget.closed || pumping) return undefined;
+          const task = readOutput(index, controller);
+          inFlight[index] = task;
+          return task;
         },
         cancel(): void {
           closedOutputs[index] = true;
@@ -603,6 +446,7 @@ export function streamPodmanProcess(request: CommandRequest): StreamingCommandRe
     (): Promise<void> | undefined => drainTask,
     drain,
     closeOutputs,
+    flushTail,
     budget,
     metrics,
   );

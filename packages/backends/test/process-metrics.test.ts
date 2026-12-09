@@ -1,0 +1,152 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { EXEC_WRAPPER } from "../src/linux/exec-wrapper.js";
+import { MetricsTail } from "../src/linux/metrics.js";
+import { runPodmanProcess, streamPodmanProcess } from "../src/linux/process.js";
+
+// Kills: metrics extraction decodes and re-encodes arbitrary stderr bytes.
+test("preserves binary stderr when removing metrics", async () => {
+  const result = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", "printf '\\377\\000\\376\\nnonce:metrics:1230000:2048\\n' >&2"],
+    env: {},
+    metricsMarker: "nonce",
+  });
+  expect([...result.stderr]).toEqual([255, 0, 254]);
+  expect(result.cpuS).toBe(1.23);
+  expect(result.peakRssKiB).toBe(2);
+});
+
+// Kills: a second empty finalisation overwrites metrics after stderr reaches EOF.
+test("retains metrics with quiet stderr and large stdout", async () => {
+  const result = streamPodmanProcess({
+    argv: [
+      "/bin/sh",
+      "-c",
+      "printf '\\nnonce:metrics:1230000:2048\\n' >&2; head -c 200000 /dev/zero",
+    ],
+    env: {},
+    metricsMarker: "nonce",
+    outputMaxBytes: 300000,
+  });
+  const [, , exit] = await Promise.all([
+    new Response(result.stdout).arrayBuffer(),
+    new Response(result.stderr).arrayBuffer(),
+    result.exited,
+  ]);
+  expect(exit.cpuS).toBe(1.23);
+  expect(exit.peakRssKiB).toBe(2);
+});
+
+// Kills: stderr beyond the output cap prevents the final metrics marker from being parsed.
+test("finds buffered metrics after stderr exceeds the cap", async () => {
+  const result = await runPodmanProcess({
+    argv: [
+      "/bin/sh",
+      "-c",
+      "head -c 10000 /dev/zero >&2; printf '\\nnonce:metrics:1230000:2048\\n' >&2",
+    ],
+    env: {},
+    metricsMarker: "nonce",
+    outputMaxBytes: 32,
+  });
+  expect(result.stderr.byteLength).toBe(32);
+  expect(result.cpuS).toBe(1.23);
+  expect(result.peakRssKiB).toBe(2);
+});
+
+// Kills: the post-exit pipe deadline closes output while the consumer is slow.
+test("preserves output for a slow consumer after the child exits", async () => {
+  const result = streamPodmanProcess({
+    argv: [
+      "/bin/sh",
+      "-c",
+      "i=0; while [ $i -lt 8 ]; do head -c 4096 /dev/zero; sleep 0.02; i=$((i+1)); done",
+    ],
+    env: {},
+    outputMaxBytes: 100000,
+  });
+  await new Promise<void>((resolve) => setTimeout(resolve, 700));
+  const [output, exit] = await Promise.all([
+    new Response(result.stdout).arrayBuffer(),
+    result.exited,
+  ]);
+  expect(output.byteLength).toBe(32768);
+  expect(exit.outputLimitReached).toBe(false);
+});
+
+// Kills: a repeated EOF finalisation clears metrics already parsed from the tail.
+test("finalizes metrics only once", () => {
+  const tail = new MetricsTail("nonce");
+  tail.push(new TextEncoder().encode("\nnonce:metrics:1230000:2048\n"));
+  tail.finish();
+  tail.finish();
+  expect(tail.cpuS).toBe(1.23);
+  expect(tail.peakRssKiB).toBe(2);
+});
+
+// Kills: a fixed tail window exposes part of a maximum-length metrics frame near the cap.
+test("strips a maximum-length metrics frame at the output cap", async () => {
+  const marker = "m".repeat(128);
+  const result = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", `printf '1234567890\\n${marker}:metrics:1230000:2048\\n' >&2`],
+    env: {},
+    metricsMarker: marker,
+    outputMaxBytes: 10,
+  });
+  expect(new TextDecoder().decode(result.stderr)).toBe("1234567890");
+  expect(result.cpuS).toBe(1.23);
+  expect(result.outputLimitReached).toBe(true);
+});
+
+// Kills: valid large cgroup counters leave the metrics frame in user stderr.
+test("strips a full-width metrics frame", async () => {
+  const marker = "m".repeat(128);
+  const result = await runPodmanProcess({
+    argv: [
+      "/bin/sh",
+      "-c",
+      `printf 'ok\\n${marker}:metrics:9223372036854775807:18446744073709551615\\n' >&2`,
+    ],
+    env: {},
+    metricsMarker: marker,
+  });
+  expect(new TextDecoder().decode(result.stderr)).toBe("ok");
+  expect(result.cpuS).toBeGreaterThan(0);
+  expect(result.peakRssKiB).toBeGreaterThan(0);
+});
+
+// Kills: a trailing cpu.stat field resets the measured usage to zero instead of reporting a delta.
+test("measures CPU usage around the primary command", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-cpu-stat-"));
+  const cpu = join(root, "cpu.stat");
+  try {
+    await writeFile(cpu, "usage_usec 1000000\nlast 1\n");
+    const wrapper = EXEC_WRAPPER.replaceAll("/sys/fs/cgroup/cpu.stat", cpu).replaceAll(
+      "/sys/fs/cgroup/memory.peak",
+      join(root, "missing"),
+    );
+    const result = await runPodmanProcess({
+      argv: [
+        "/bin/sh",
+        "-c",
+        wrapper,
+        "cell-exec",
+        "nonce",
+        "/bin/sh",
+        "-c",
+        "printf 'usage_usec 5000000\\nlast 1\\n' > \"$1\"",
+        "child",
+        cpu,
+      ],
+      env: { PATH: "/usr/bin:/bin" },
+      metricsMarker: "nonce",
+    });
+    expect(result.code).toBe(0);
+    expect(result.cpuS).toBe(4);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
