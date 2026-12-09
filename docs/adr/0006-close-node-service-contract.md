@@ -48,9 +48,13 @@ The follow-up implementation must make these changes in `@cell/contract`. They a
 
 ### Fixture follow-up
 
-In the implementation slice, update `packages/contract/fixtures/sandbox-v1/exit-table.json` row `v1-defer-pool` from `PoolExhausted` to `PoolMemoryExhausted` in the emitted text, the marker line and the expected verdict reason. Until then, this is the only tracked exception to the draft's rc-75 sandbox DEFER reason set. Leave `v1-defer-line-wrong-rc` unchanged because its marker-looking text is child output, not a DEFER at rc 1.
+In the implementation slice, update `packages/contract/fixtures/sandbox-v1/exit-table.json` row `v1-defer-pool` from `PoolExhausted` to `PoolMemoryExhausted` in the emitted text, the marker line and the expected verdict reason. Leave `v1-defer-line-wrong-rc` unchanged because its marker-looking text is child output, not a DEFER at rc 1.
+
+This fixture update is done; penumbra's vendored copy must be re-synced in plan slice D40.
 
 ### Adjacent follow-ups
+
+For the next contract revision, credential-content coverage is limited to the §6 enumerated set; id_xmss, PuTTY key bodies, and xoxb-, glpat-, hf_ and npm_ tokens are not detected.
 
 Update duplicate-member checking in `decodeExecToken` (§3.5), the ERR decoder (§4.7), and the sync removal conformance assertions (§4.2).
 

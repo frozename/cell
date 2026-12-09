@@ -27,8 +27,21 @@
       },
       "negative": {
         "duplicate-verbs": { "at": ["verbs", 1], "value": "hello" },
-        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "v1.4.3" }
+        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "v1.4.3" },
+        "unpaired-hello": { "at": ["verbs"], "value": ["hello", "exec", "run"] },
+        "unpaired-exec": { "at": ["verbs"], "value": ["hello", "version", "exec"] }
       }
+    },
+    "no-aliases": {
+      "positive": {
+        "protocol": 3,
+        "contract": "v1",
+        "flavour": "linux-container",
+        "toolchains": { "bun": [] },
+        "root": "/",
+        "verbs": ["probe"]
+      },
+      "negative": { "unpaired-version": { "at": ["verbs"], "value": ["probe", "version"] } }
     }
   },
   "probe.request": {
@@ -88,6 +101,13 @@
     "plan": {
       "positive": { "planId": "sample-plan", "need": ["src", "src/sample.txt"], "remove": ["old"] },
       "negative": { "unsorted-paths": { "at": ["need"], "value": ["src/sample.txt", "src"] } }
+    },
+    "stale-denied-replacement": {
+      "positive": { "planId": "sample-plan", "need": [".env"], "remove": [".env", "old/key.pem"] },
+      "negative": {
+        "protected-removal": { "at": ["remove", 0], "value": ".git" },
+        "protected-replacement": { "at": ["need", 0], "value": "node_modules" }
+      }
     }
   },
   "sync-apply.request": {

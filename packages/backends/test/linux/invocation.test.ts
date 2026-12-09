@@ -175,7 +175,17 @@ test("rejects invalid exec ids before spawning", async () => {
       image,
     });
     await state.backend.startUnit("unit-bad-invocation");
-    for (const execId of ["", "a b", "a@b", "a@@b", "../escape", "a\nb", "a\\b", "ünïcode"]) {
+    for (const execId of [
+      "",
+      "a b",
+      "a@b",
+      "a@@b",
+      "../escape",
+      "a\nb",
+      "a\\b",
+      "ünïcode",
+      "x".repeat(129),
+    ]) {
       expect(
         await rejectionReason(
           state.backend.execUnit({

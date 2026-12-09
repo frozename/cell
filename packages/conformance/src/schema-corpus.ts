@@ -5,6 +5,7 @@ import control from "../corpus/control.json" with { type: "json" };
 import discoverySync from "../corpus/discovery-sync.json" with { type: "json" };
 import enums from "../corpus/enums.json" with { type: "json" };
 import executionFiles from "../corpus/execution-files.json" with { type: "json" };
+import nodeService from "../corpus/node-service.json" with { type: "json" };
 import {
   deriveNegatives,
   type Edit,
@@ -125,6 +126,8 @@ const corpus: Record<SchemaKind, Variants> = {
   ...control,
   ...requests,
   ...components,
+  ...nodeService,
+  "admission.refusal": enumCases(enums["admission.refusal"]),
   "attach.response": executionFiles["exec.response"],
   "client.procedure": enumCases(enums["client.procedure"]),
   "control.procedures": {
@@ -204,7 +207,7 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
   "release.request": { optional: releaseOptional },
   "lease.outcome": { optional: outcomeOptional },
   "list.request": { optional: ["client"] },
-  "events.request": { optional: ["sinceId"] },
+  "events.request": { optional: ["lastEventId"] },
   "header.request": { opaque: ["args"] },
   "probe.request": { optional: ["args.bun"] },
   "prepare.request": { nullable: ["args.gitContext"] },
@@ -221,19 +224,19 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
       "sandbox.acquire.response.retryAfterMs",
       ...releaseOptional.map((key) => `sandbox.release.request.${key}`),
       "sandbox.list.request.client",
-      "sandbox.events.request.sinceId",
+      "sandbox.events.request.lastEventId",
     ],
   },
-  // §8 leaves strict exec-token claim decoding (unknown and duplicate keys) open.
-  // This does not cover the enclosing wire JSON.
-  "exec.claims": { openObjects: true },
 };
 
 const fixtureClaims = components["exec.claims"].v1.positive;
 
+function encodeTokenPayload(payload: string): string {
+  return `${btoa(payload).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}.${"A".repeat(43)}`;
+}
+
 function encodeFixtureToken(kind: string, sandboxClass: string, verbs: readonly string[]): string {
-  const claims = { ...fixtureClaims, kind, class: sandboxClass, verbs };
-  return `${btoa(JSON.stringify(claims)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}.${"A".repeat(43)}`;
+  return encodeTokenPayload(JSON.stringify({ ...fixtureClaims, kind, class: sandboxClass, verbs }));
 }
 
 const fixtureToken = encodeFixtureToken(
@@ -299,6 +302,22 @@ export interface SchemaWireCase {
   readonly valid: boolean;
 }
 
+function* encodedClaimCases(): Generator<SchemaWireCase> {
+  const short = JSON.stringify(components["exec.claims"]["short-lived"].positive);
+  const claims = JSON.stringify(fixtureClaims);
+  const payloads = [
+    ["short-lived", short, true],
+    ["duplicate-key", '{"node":"sample-node",' + claims.slice(1), false],
+    ["escaped-duplicate-key", '{"\\u006eode":"sample-node",' + claims.slice(1), false],
+    ["unknown-key", '{"extra":true,' + claims.slice(1), false],
+    ["missing-iat", editJson(fixtureClaims, { at: ["iat"] }), false],
+    ["lifetime-too-long", editJson(fixtureClaims, { at: ["exp"], value: 1001 }), false],
+  ] as const;
+  for (const [name, payload, valid] of payloads) {
+    yield { kind: "exec.token", name, text: JSON.stringify(encodeTokenPayload(payload)), valid };
+  }
+}
+
 function* negatives(fixture: Fixture, value: Json, rules: Exceptions): Generator<Negative> {
   for (const [name, edit] of Object.entries(fixture.negative))
     yield { name, text: editJson(value, edit) };
@@ -341,4 +360,5 @@ export function* schemaCorpus(): Generator<SchemaWireCase> {
       yield { kind: "data-plane.request", name: `${kind}/${name}`, text, valid };
   }
   yield* lineCapCases();
+  yield* encodedClaimCases();
 }
