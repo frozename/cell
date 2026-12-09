@@ -1,9 +1,18 @@
 import type { ExecRequest, Resources, SandboxKind, StreamResult } from "@cell/contract";
 
+import type { WorkspaceApplier } from "../workspace/sync.js";
+
+export interface WorkspaceStorageBudget {
+  readonly bytes: number;
+  readonly entries: number;
+}
+
 export interface IsolationLeaseOptions {
   readonly leaseId: string;
   /** Existing workspace prepared, retained and removed by the executor. The backend only mounts it. */
   readonly workspaceRoot: string;
+  /** Optional node storage budget, queried anew before each installation. */
+  readonly workspaceStorageRemaining?: () => WorkspaceStorageBudget;
   /** Requested allowlisted image. When omitted, an image backend requires a unique allowlist entry. */
   readonly image?: string;
   readonly kind: SandboxKind;
@@ -35,6 +44,7 @@ export interface IsolationChild {
 }
 
 export interface IsolationUnit {
+  readonly workspaceApplier?: WorkspaceApplier;
   spawn(options: IsolationSpawnOptions): Promise<IsolationChild>;
   /**
    * Kill the registered invocation with the given ID, or stop the whole unit when no ID is given.
