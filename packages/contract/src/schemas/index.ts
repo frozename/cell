@@ -8,8 +8,10 @@ export {
   SandboxClientProcedureSchema,
   type SandboxExecClaimsV1,
   SandboxExecClaimsV1Schema,
+  uniqueClaimKeys,
 } from "./claims.js";
 export * from "./control-plane.js";
+export { hasNoCredentialContent } from "./credential-policy.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
 export {

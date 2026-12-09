@@ -77,7 +77,8 @@ const base64url = z.base64url();
 const macSegment = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-function uniqueClaimKeys(json: string): boolean {
+/** Call only after schema validation has ruled out nested objects. */
+export function uniqueClaimKeys(json: string): boolean {
   // The validated claims contain only scalar values and arrays of strings.
   const keys = new Set<unknown>();
   for (const match of json.matchAll(/"(?:\\.|[^"\\])*"/g)) {
