@@ -9,6 +9,7 @@
         "@cell/conformance": "workspace:*",
         "@cell/contract": "workspace:*",
         "@cell/executor": "workspace:*",
+        "@cell/node": "workspace:*",
         "@cell/sdk": "workspace:*",
         "@eslint/js": "10.0.1",
         "@types/bun": "1.4.3",
@@ -60,6 +61,15 @@
         "@cell/contract": "workspace:*",
       },
     },
+    "packages/node": {
+      "name": "@cell/node",
+      "version": "0.0.0",
+      "dependencies": {
+        "@cell/backends": "workspace:*",
+        "@cell/contract": "workspace:*",
+        "@cell/executor": "workspace:*",
+      },
+    },
     "packages/sdk": {
       "name": "@cell/sdk",
       "version": "0.0.0",
@@ -85,6 +95,8 @@
     "@cell/contract": ["@cell/contract@workspace:packages/contract"],
 
     "@cell/executor": ["@cell/executor@workspace:packages/executor"],
+
+    "@cell/node": ["@cell/node@workspace:packages/node"],
 
     "@cell/sdk": ["@cell/sdk@workspace:packages/sdk"],
 

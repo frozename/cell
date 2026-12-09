@@ -14,6 +14,7 @@ interface Harness {
   readonly envLog: string;
   readonly stdinLog: string;
   readonly writerPidLog: string;
+  readonly streamProgressLog: string;
 }
 
 interface ManagementSettings {
@@ -219,6 +220,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const stdinLog = join(root, "stdin.log");
   const procRoot = join(root, "proc");
   const writerPidLog = join(root, "writer.pid");
+  const streamProgressLog = join(root, "stream.progress");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
   const runRoot = "/run/user/2000/cell-podman";
@@ -255,7 +257,19 @@ case "$1" in
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     case "$*" in
-      *stream-output*) /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' x; /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2; exit ${String(exitCode)} ;;
+      *stream-output*)
+        stream_written=0
+        while [ "$stream_written" -lt ${String(settings.streamBytes ?? 0)} ]; do
+          stream_chunk=32768
+          stream_remaining=$(( ${String(settings.streamBytes ?? 0)} - stream_written ))
+          if [ "$stream_remaining" -lt "$stream_chunk" ]; then stream_chunk="$stream_remaining"; fi
+          printf "%\${stream_chunk}s" "" | /usr/bin/tr ' ' x
+          stream_written=$((stream_written + stream_chunk))
+          /usr/bin/printf '%s' "$stream_written" > '${streamProgressLog}.tmp'
+          /bin/mv '${streamProgressLog}.tmp' '${streamProgressLog}'
+        done
+        /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2
+        exit ${String(exitCode)} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
@@ -276,6 +290,7 @@ esac
     await mkdir(join(procRoot, "self"), { recursive: true });
     await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
   }
+  await writeFile(streamProgressLog, "0");
   await chmod(fakePath, 0o755);
   let backend: LinuxContainerBackend;
   try {
@@ -306,7 +321,7 @@ esac
     await cleanup(root);
     throw error;
   }
-  return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
+  return { backend, root, argvLog, envLog, stdinLog, writerPidLog, streamProgressLog };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
