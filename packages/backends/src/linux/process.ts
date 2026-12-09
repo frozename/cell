@@ -6,6 +6,7 @@ export interface CommandRequest {
   readonly env: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly outputMaxBytes?: number;
+  readonly streamsClosedMarker?: string;
   readonly signal?: AbortSignal;
   readonly afterExit?: () => Promise<void>;
   readonly onDrainTimeout?: () => Promise<void>;
@@ -17,6 +18,7 @@ export interface CommandResult {
   readonly stderr: Uint8Array;
   readonly timedOut: boolean;
   readonly outputLimitReached: boolean;
+  // True when the host bound or the wrapper relay cutoff may have dropped late descendant output.
   readonly streamsClosedByBound: boolean;
 }
 
@@ -73,6 +75,26 @@ function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
     offset += chunk.byteLength;
   }
   return result;
+}
+
+function stripSuffix(value: Uint8Array, suffix: Uint8Array): Uint8Array | undefined {
+  if (value.byteLength < suffix.byteLength) return undefined;
+  const offset = value.byteLength - suffix.byteLength;
+  for (let index = 0; index < suffix.byteLength; index += 1) {
+    if (value[offset + index] !== suffix[index]) return undefined;
+  }
+  return value.slice(0, offset);
+}
+
+function boundedOutput(
+  stdout: Uint8Array,
+  stderr: Uint8Array,
+  cap: number,
+): { readonly stdout: Uint8Array; readonly stderr: Uint8Array; readonly reached: boolean } {
+  const reached = stdout.byteLength + stderr.byteLength >= cap;
+  const boundedStdout = stdout.slice(0, cap);
+  const remaining = Math.max(cap - boundedStdout.byteLength, 0);
+  return { stdout: boundedStdout, stderr: stderr.slice(0, remaining), reached };
 }
 
 function isClosedInput(error: unknown): boolean {
@@ -176,7 +198,16 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
   const child = launchRequest(request);
   const startedAt = Date.now();
   const operationDeadline = startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS;
-  const budget = { count: 0, cap: request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX, hit: false };
+  const markerSuffix =
+    request.streamsClosedMarker === undefined
+      ? undefined
+      : new TextEncoder().encode(`\n${request.streamsClosedMarker}\n`);
+  const outputCap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
+  const budget = {
+    count: 0,
+    cap: outputCap + (markerSuffix?.byteLength ?? 0),
+    hit: false,
+  };
   const stdoutChunks: Uint8Array[] = [];
   const stderrChunks: Uint8Array[] = [];
   const timeout = { occurred: false };
@@ -230,13 +261,19 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
       timeout.occurred,
       operationDeadline,
     );
+    const rawStdout = joinBytes(stdoutChunks);
+    const rawStderr = joinBytes(stderrChunks);
+    const cleanedStderr =
+      markerSuffix === undefined ? undefined : stripSuffix(rawStderr, markerSuffix);
+    const wrapperClosedStreams = cleanedStderr !== undefined;
+    const bounded = boundedOutput(rawStdout, cleanedStderr ?? rawStderr, outputCap);
     return {
       code: commandTimedOut ? 124 : outcome.code,
-      stdout: joinBytes(stdoutChunks),
-      stderr: joinBytes(stderrChunks),
+      stdout: bounded.stdout,
+      stderr: bounded.stderr,
       timedOut: commandTimedOut,
-      outputLimitReached: budget.hit,
-      streamsClosedByBound,
+      outputLimitReached: budget.hit || bounded.reached,
+      streamsClosedByBound: streamsClosedByBound || wrapperClosedStreams,
     };
   } finally {
     if (timer !== undefined) clearTimeout(timer);

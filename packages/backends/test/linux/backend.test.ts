@@ -189,6 +189,55 @@ test("production wrapper forwards inline stdin to a background command", async (
   }
 });
 
+// Kills: the production wrapper waits indefinitely for an escaped holder of its stdout FIFO.
+test("production wrapper exits with the primary status when a background holder keeps output open", async () => {
+  const state = await harness();
+  try {
+    await state.backend.execUnit({
+      leaseId: "wrapper-holder",
+      argv: ["returns-first"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    const args = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    const wrapper = args[args.indexOf("-c") + 1] ?? "";
+    const holderPidFile = join(state.root, "holder.pid");
+    const startedAt = Date.now();
+    const child = Bun.spawn({
+      cmd: [
+        "/bin/sh",
+        "-c",
+        wrapper,
+        "cell-exec",
+        "marker",
+        "/bin/sh",
+        "-c",
+        'sleep 5 & echo $! > "$1"; echo primary; exit 7',
+        "holder",
+        holderPidFile,
+      ],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(code).toBe(7);
+    expect(stdout).toContain("primary");
+    expect(stderr).toContain("streams-closed");
+    const holderPid = (await readFile(holderPidFile, "utf8")).trim();
+    await Bun.spawn({ cmd: ["/bin/kill", holderPid], stdout: "ignore", stderr: "ignore" }).exited;
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the runner retries writes after EPIPE instead of returning from the write loop.
 test("returns the primary result when the child closes a large stdin stream", async () => {
   const state = await harness({ immediateExit: true });

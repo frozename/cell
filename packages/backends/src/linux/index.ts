@@ -8,6 +8,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { invocationCleanupScript } from "./cleanup.js";
+import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { containerCwd, podmanCreateArgv, probeMountsReason } from "./paths.js";
 import {
   type Inspection,
@@ -79,7 +80,6 @@ interface PodmanInfo {
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const TIMEOUT_MS = { management: 30_000, probe: 5_000, cleanup: 2_000 };
-export const EXEC_WRAPPER = 'marker=$1; shift; exec 3<&0; "$@" <&3 3<&- & child=$!; wait "$child"';
 const INVOCATION_ENVIRONMENT_NAME = ["CELL", "INVOCATION"].join("_");
 const RESERVED_ENV = new Set([
   "CONTAINER_HOST",
@@ -435,7 +435,8 @@ export class LinuxContainerBackend implements IsolationBackend {
         { stdin: new TextEncoder().encode("probe stdin\nsecond line\n") },
       ),
     );
-    if (stdinProbe.code !== 0) throw podmanFailure("Podman probe exec wrapper", stdinProbe);
+    if (stdinProbe.code !== 0)
+      return "Podman probe exec wrapper requires mktemp, mkfifo, cat, and sleep";
     if (text(stdinProbe.stdout) !== "probe stdin\nsecond line\n")
       return "Podman probe exec wrapper did not preserve stdin";
     return undefined;
@@ -560,6 +561,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       env,
       ...(args.stdin === null ? {} : { stdin: args.stdin }),
       outputMaxBytes: args.limits.outputMaxBytes,
+      streamsClosedMarker: `${invocationMarker}:streams-closed`,
       timeoutMs: args.limits.timeoutS * 1000,
       signal: args.signal,
       afterExit: async (): Promise<void> => {
