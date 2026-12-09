@@ -20,7 +20,7 @@ import { ExecOutput } from "./output.js";
 const errors = {
   reject: { code: "reject", sshExit: 65, message: "Environment not allowed" },
   quota: { code: "quota", sshExit: 65, message: "Requested limits exceed the grant" },
-  lease_invalid: { code: "lease_invalid", sshExit: 65, message: "Lease ended" },
+  lease_invalid: { code: "lease_invalid", sshExit: 65, message: "Invalid lease" },
   preempted: { code: "preempted", sshExit: 69, message: "Lease preempted" },
   unavailable: { code: "unavailable", sshExit: 69, message: "Execution unavailable" },
 } as const satisfies Partial<Record<DataPlaneErrorCode, DataPlaneError>>;

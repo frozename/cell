@@ -1,4 +1,21 @@
 {
+  "admission.refusal": {
+    "positive": [
+      "PoolMemoryExhausted",
+      "CpuQuotaExhausted",
+      "ConcurrencyCap",
+      "HostMemoryHeadroomLow",
+      "LoadHigh",
+      "SwapHigh",
+      "DiskLow",
+      "InodesLow",
+      "OnBattery",
+      "ThermalHigh",
+      "InferenceGuardClosed",
+      "ClientQuotaExceeded"
+    ],
+    "negative": "Draining"
+  },
   "client.procedure": {
     "positive": [
       "sandbox.offer",
@@ -40,9 +57,9 @@
       "ClassUnknown",
       "FlavourUnavailable",
       "ToolchainMissing",
-      "PoolExhausted",
-      "NoMemoryHeadroom",
-      "CpuSlotsExhausted",
+      "PoolMemoryExhausted",
+      "HostMemoryHeadroomLow",
+      "CpuQuotaExhausted",
       "ConcurrencyCap",
       "LoadHigh",
       "SwapHigh",
@@ -58,7 +75,9 @@
       "preempted",
       "client_error",
       "ssh",
-      "disabled"
+      "disabled",
+      "repo_not_allowed",
+      "toolchain_unsupported"
     ],
     "negative": "quota"
   },
@@ -69,9 +88,9 @@
       "ClassUnknown",
       "FlavourUnavailable",
       "ToolchainMissing",
-      "PoolExhausted",
-      "NoMemoryHeadroom",
-      "CpuSlotsExhausted",
+      "PoolMemoryExhausted",
+      "HostMemoryHeadroomLow",
+      "CpuQuotaExhausted",
       "ConcurrencyCap",
       "LoadHigh",
       "SwapHigh",
@@ -92,9 +111,9 @@
       "ClassUnknown",
       "FlavourUnavailable",
       "ToolchainMissing",
-      "PoolExhausted",
-      "NoMemoryHeadroom",
-      "CpuSlotsExhausted",
+      "PoolMemoryExhausted",
+      "HostMemoryHeadroomLow",
+      "CpuQuotaExhausted",
       "ConcurrencyCap",
       "LoadHigh",
       "SwapHigh",

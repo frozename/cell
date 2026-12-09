@@ -1,5 +1,4 @@
-import type { Resources } from "@cell/contract";
-
+import { OpaqueCursor, type Resources } from "@cell/contract";
 import { isAbsolute, relative, sep } from "node:path";
 
 import { probeMountsReason } from "./paths.js";
@@ -54,7 +53,7 @@ export function isSafeId(id: string): boolean {
 }
 
 export function assertValidExecId(execId: string): void {
-  if (!isSafeId(execId)) throw new Error("invalid exec id");
+  if (!OpaqueCursor.safeParse(execId).success) throw new Error("invalid exec id");
 }
 
 export function confinedPath(path: string, root: string): boolean {

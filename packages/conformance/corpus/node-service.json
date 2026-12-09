@@ -1,0 +1,122 @@
+{
+  "admission.gate-inputs": {
+    "open": {
+      "positive": { "load1": 0, "hostMemoryAvailableGiB": 8.5, "swapPct": 0, "guardBand": "open" },
+      "negative": {
+        "negative-memory": { "at": ["hostMemoryAvailableGiB"], "value": -1 },
+        "out-of-range-swap": { "at": ["swapPct"], "value": 101 }
+      }
+    },
+    "throttled": {
+      "positive": {
+        "load1": 2.5,
+        "hostMemoryAvailableGiB": 0,
+        "swapPct": 100,
+        "guardBand": "throttled"
+      },
+      "negative": { "invented-state": { "at": ["guardBand"], "value": "busy" } }
+    }
+  },
+  "node.selection": {
+    "check": {
+      "positive": {
+        "node": "sample-node",
+        "kind": "check",
+        "class": "check-m",
+        "flavour": "darwin-native"
+      },
+      "negative": { "incompatible-flavour": { "at": ["flavour"], "value": "linux-guest" } }
+    },
+    "terminal": {
+      "positive": {
+        "node": "sample-node",
+        "kind": "terminal",
+        "class": "term-s",
+        "flavour": "linux-guest"
+      },
+      "negative": { "incompatible-kind": { "at": ["kind"], "value": "scratch" } }
+    }
+  },
+  "trpc.pin": {
+    "profile": {
+      "positive": {
+        "transport": "https",
+        "rpcVersion": 11,
+        "trackedSseVersion": "11.19.0",
+        "tlsPin": "leaf-public-key"
+      },
+      "negative": {
+        "plaintext-transport": { "at": ["transport"], "value": "http" },
+        "wrong-sse-pin": { "at": ["trackedSseVersion"], "value": "11.19.1" }
+      }
+    },
+    "reordered-json": {
+      "positive": {
+        "rpcVersion": 11,
+        "trackedSseVersion": "11.19.0",
+        "tlsPin": "leaf-public-key",
+        "transport": "https"
+      },
+      "negative": { "wrong-key-binding": { "at": ["tlsPin"], "value": "certificate" } }
+    }
+  },
+  "events.sequence": {
+    "empty": {
+      "positive": [],
+      "negative": { "missing-event": { "at": [], "value": [null] } }
+    },
+    "opaque-cursor-order": {
+      "positive": [
+        {
+          "id": "z",
+          "node": "sample-node",
+          "client": "sample-client",
+          "at": 1000,
+          "type": "expire",
+          "leaseId": "sample-lease"
+        },
+        {
+          "id": "a",
+          "node": "sample-node",
+          "client": "sample-client",
+          "at": 999,
+          "type": "reap",
+          "leaseId": "sample-lease"
+        }
+      ],
+      "negative": {
+        "duplicate-cursor": { "at": [1, "id"], "value": "z" },
+        "different-client": { "at": [1, "client"], "value": "other-client" },
+        "different-node": { "at": [1, "node"], "value": "other-node" }
+      }
+    }
+  },
+  "cli.steps": {
+    "without-lockfile": {
+      "positive": [
+        "sandbox.acquire",
+        "hello",
+        "sync-plan",
+        "sync-apply",
+        "exec",
+        "sandbox.release"
+      ],
+      "negative": {
+        "missing-release": { "at": [5] },
+        "misordered-sync": { "at": [2], "value": "sync-apply" }
+      }
+    },
+    "with-lockfile": {
+      "positive": [
+        "sandbox.acquire",
+        "hello",
+        "sync-plan",
+        "sync-apply",
+        "prepare",
+        "exec",
+        "sandbox.release"
+      ],
+      "negative": { "prepare-after-exec": { "at": [5], "value": "prepare" } }
+    }
+  }
+}
