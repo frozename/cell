@@ -9,6 +9,7 @@
         "@cell/conformance": "workspace:*",
         "@cell/contract": "workspace:*",
         "@cell/executor": "workspace:*",
+        "@cell/node": "workspace:*",
         "@cell/sdk": "workspace:*",
         "@eslint/js": "10.0.1",
         "@types/bun": "1.4.3",
