@@ -18,7 +18,10 @@ export interface CommandResult {
   readonly stderr: Uint8Array;
   readonly timedOut: boolean;
   readonly outputLimitReached: boolean;
-  // True when the host bound or the wrapper relay cutoff may have dropped late descendant output.
+  /**
+   * Diagnostic only: output from descendants after the relay grace may be dropped. The wrapper
+   * marker can be forged by sandboxed code, so this flag must not drive protocol decisions.
+   */
   readonly streamsClosedByBound: boolean;
 }
 
@@ -144,7 +147,7 @@ function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
 }
 
 const DRAIN_BOUND_MS = 250;
-const CLEANUP_BUDGET_MS = 2_000;
+const CLEANUP_BUDGET_MS = 3_000;
 
 async function waitWithin<T>(promise: Promise<T>, durationMs: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -163,6 +166,15 @@ async function waitWithin<T>(promise: Promise<T>, durationMs: number): Promise<b
   return completed;
 }
 
+async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: number): Promise<void> {
+  try {
+    const settled = await waitWithin(cleanup(), Math.max(deadline - Date.now(), 0));
+    if (!settled) throw new Error("cleanup deadline expired");
+  } catch {
+    throw new Error("slot must be retired: command cleanup could not be proven");
+  }
+}
+
 async function drainProcess(
   drains: Promise<unknown>,
   readers: ReaderCancellation[],
@@ -172,14 +184,14 @@ async function drainProcess(
   deadline: number,
 ): Promise<boolean> {
   if (timedOut && request.onDrainTimeout !== undefined)
-    await waitWithin(request.onDrainTimeout(), Math.max(deadline - Date.now(), 0));
+    await requireCleanupWithin(request.onDrainTimeout, deadline);
   let streamsClosedByBound = !(await waitWithin(
     drains,
     Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
   ));
   if (streamsClosedByBound) {
     if (!timedOut && request.onDrainTimeout !== undefined)
-      await waitWithin(request.onDrainTimeout(), Math.max(deadline - Date.now(), 0));
+      await requireCleanupWithin(request.onDrainTimeout, deadline);
     streamsClosedByBound = !(await waitWithin(
       drains,
       Math.min(DRAIN_BOUND_MS, deadline - Date.now()),
@@ -197,7 +209,8 @@ async function drainProcess(
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const child = launchRequest(request);
   const startedAt = Date.now();
-  const operationDeadline = startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS;
+  const operationDeadline =
+    startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS + DRAIN_BOUND_MS;
   const markerSuffix =
     request.streamsClosedMarker === undefined
       ? undefined
@@ -250,7 +263,7 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
       timer = undefined;
     }
     if (request.afterExit !== undefined && !timeout.occurred)
-      await waitWithin(request.afterExit(), Math.max(operationDeadline - Date.now(), 0));
+      await requireCleanupWithin(request.afterExit, operationDeadline);
     await inputResult;
     const drains = Promise.all([outputDrain, errorDrain]);
     const streamsClosedByBound = await drainProcess(

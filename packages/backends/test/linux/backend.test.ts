@@ -338,6 +338,109 @@ test("restarts a check unit after exec while preserving its lease", async () => 
   }
 });
 
+// Kills: check cleanup can exceed its deadline while the backend returns the command result and reuses the lease.
+test("retires a check lease when bounded reap cleanup times out", async () => {
+  const state = await harness({ slowReap: true });
+  try {
+    await state.backend.createUnit({ leaseId: "unit-slow-reap", kind: "check", limits, image });
+    await state.backend.startUnit("unit-slow-reap");
+    const args = {
+      leaseId: "unit-slow-reap",
+      argv: ["check"] as const,
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    };
+    expect(await rejectionReason(state.backend.execUnit(args))).toContain("slot must be retired");
+    expect(await rejectionReason(state.backend.execUnit(args))).toContain("slot must be retired");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: terminal timeout can return its timeout result while invocation cleanup is still running.
+test("retires a terminal lease when bounded invocation cleanup times out", async () => {
+  const state = await harness({
+    slowStopInvocation: true,
+    backgroundWriter: true,
+    delaySeconds: 3,
+  });
+  try {
+    await state.backend.createUnit({ leaseId: "unit-slow-stop", kind: "terminal", limits, image });
+    await state.backend.startUnit("unit-slow-stop");
+    const result = state.backend.execUnit({
+      leaseId: "unit-slow-stop",
+      argv: ["sleep-long"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(await rejectionReason(result)).toContain("slot must be retired");
+    expect(
+      await rejectionReason(
+        state.backend.execUnit({
+          leaseId: "unit-slow-stop",
+          argv: ["check"],
+          cwd: ".",
+          env: {},
+          stdin: null,
+          limits,
+          signal: new AbortController().signal,
+        }),
+      ),
+    ).toContain("slot must be retired");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a configured env allowlist lets user values alter the host Podman client environment.
+test("rejects host-affecting client environment keys despite configured allowlisting", async () => {
+  const keys = [
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "CONTAINERS_CONF",
+    "CONTAINER_HOST",
+    "PODMAN_CONNECTIONS_CONF",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "BASH_ENV",
+    "ENV",
+    "SHELL",
+    "IFS",
+    "CELL_INVOCATION",
+  ];
+  const state = await harness({ envAllowlist: keys });
+  try {
+    await state.backend.createUnit({ leaseId: "unit-host-env", kind: "terminal", limits, image });
+    await state.backend.startUnit("unit-host-env");
+    for (const key of keys) {
+      expect(
+        await rejectionReason(
+          state.backend.execUnit({
+            leaseId: "unit-host-env",
+            argv: ["tool"],
+            cwd: ".",
+            env: { [key]: "blocked" },
+            stdin: null,
+            limits,
+            signal: new AbortController().signal,
+          }),
+        ),
+      ).toContain("invalid command environment or arguments");
+    }
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the production runner discards Podman exit status or stderr bytes.
 test("preserves scripted fake Podman output and exit status", async () => {
   const state = await harness({ output: "partial", stderr: "error", exitCode: 7 });

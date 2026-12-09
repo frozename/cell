@@ -4,19 +4,14 @@ import type { BackendProbe, IsolationBackend } from "@cell/executor";
 import { ExecArgsSchema } from "@cell/contract";
 import { readEnv, resolveRoot } from "@cell/executor";
 import { randomUUID } from "node:crypto";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { invocationCleanupScript } from "./cleanup.js";
+import { INVOCATION_ENVIRONMENT_NAME, isAllowedCommandEnvironment } from "./environment.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
-import { containerCwd, podmanCreateArgv, probeMountsReason } from "./paths.js";
-import {
-  type Inspection,
-  probeCapEffReason,
-  probeConfigurationReason,
-  probeIdentityReason,
-  probeResourceReason,
-} from "./probe-checks.js";
+import { containerCwd, podmanCreateArgv } from "./paths.js";
+import { type Inspection, probeCapEffReason, probeIdentityReason } from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
 import {
@@ -25,6 +20,19 @@ import {
   podmanFailure,
   runPodmanProcess,
 } from "./process.js";
+import {
+  confinedPath,
+  isDigestImage,
+  makeWorkspaceDirectory,
+  type PodmanInfo,
+  probeStaticInspectionReason,
+  realPath,
+  runtimeUnavailableReason,
+  safeLeaseName,
+  safeToRemove,
+  safeVolumeSource,
+  text,
+} from "./validation.js";
 
 export type { CommandRequest, CommandResult } from "./process.js";
 
@@ -67,128 +75,9 @@ interface RemovalResult {
   readonly error?: Error;
 }
 
-interface PodmanInfo {
-  readonly host?: {
-    readonly security?: { readonly rootless?: boolean };
-    readonly cgroupManager?: string;
-    readonly cgroupVersion?: string;
-    readonly cgroupControllers?: readonly string[];
-  };
-  readonly store?: { readonly graphRoot?: string; readonly runRoot?: string };
-}
-
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 const TIMEOUT_MS = { management: 30_000, probe: 5_000, cleanup: 2_000 };
-const INVOCATION_ENVIRONMENT_NAME = ["CELL", "INVOCATION"].join("_");
-const RESERVED_ENV = new Set([
-  "CONTAINER_HOST",
-  "CONTAINERS_CONF",
-  "CONTAINERS_CONF_OVERRIDE",
-  "CONTAINERS_STORAGE_CONF",
-  "DBUS_SESSION_BUS_ADDRESS",
-  "DOCKER_HOST",
-  "HOME",
-  "PATH",
-  "XDG_CONFIG_HOME",
-  "XDG_RUNTIME_DIR",
-]);
-
-function text(value: Uint8Array): string {
-  return new TextDecoder().decode(value);
-}
-
-async function realPath(path: string): Promise<string> {
-  const child = Bun.spawn({
-    cmd: ["/bin/sh", "-c", 'cd "$1" && pwd -P', "cell-realpath", path],
-    env: { PATH: "/usr/bin:/bin" },
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  if (code !== 0) throw new Error("probe mount source could not be resolved");
-  return output.endsWith("\n") ? output.slice(0, -1) : output;
-}
-
-async function makeWorkspaceDirectory(path: string): Promise<void> {
-  const created = await Bun.spawn({
-    cmd: ["/bin/mkdir", path],
-    env: { PATH: "/usr/bin:/bin" },
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
-  if (created !== 0) throw new Error("workspace directory could not be created");
-}
-function safeLeaseName(leaseId: string): string {
-  if (!/^[A-Za-z0-9_-]+$/.test(leaseId)) throw new Error("invalid lease id");
-  return `cell-${leaseId}`;
-}
-
-function confinedPath(path: string, root: string): boolean {
-  if (!isAbsolute(path) || path.includes(":") || path.includes(",")) return false;
-  const segments = path.slice(1).split(sep);
-  if (segments.some((part) => part === ".." || part === "." || part === "")) return false;
-  const pathRelative = relative(root, path);
-  return (
-    pathRelative !== "" &&
-    pathRelative !== ".." &&
-    !pathRelative.startsWith(`..${sep}`) &&
-    !isAbsolute(pathRelative)
-  );
-}
-
-function safeVolumeSource(path: string): boolean {
-  return (
-    isAbsolute(path) &&
-    !path.includes(":") &&
-    !path.includes(",") &&
-    !path
-      .slice(1)
-      .split(sep)
-      .some((part) => part === ".." || part === "." || part === "")
-  );
-}
-
-function safeToRemove(code: number, stderr: Uint8Array): boolean {
-  return code === 0 || /no such container|container .* not found/i.test(text(stderr));
-}
-
-function runtimeUnavailableReason(
-  info: PodmanInfo,
-  storageRoot: string,
-  runRoot: string,
-): string | undefined {
-  if (info.host?.security?.rootless !== true) return "Podman is not running rootless";
-  if (info.host.cgroupManager !== "systemd") return "Podman requires the systemd cgroup manager";
-  if (info.host.cgroupVersion !== "v2") return "Podman requires cgroup v2";
-  const controllers = new Set(info.host.cgroupControllers ?? []);
-  const missingControllers = ["memory", "pids", "cpu"].filter(
-    (controller) => !controllers.has(controller),
-  );
-  if (missingControllers.length > 0)
-    return `Podman cgroup v2 controllers are not delegated: ${missingControllers.join(", ")}`;
-  if (info.store?.graphRoot !== storageRoot || info.store.runRoot !== runRoot)
-    return "Podman is using an unexpected storage root";
-  return undefined;
-}
-
-function isDigestImage(image: string | undefined): image is string {
-  return image !== undefined && !image.startsWith("-") && /^.+@sha256:[a-f0-9]{64}$/.test(image);
-}
-
-function probeStaticInspectionReason(
-  values: readonly Inspection[],
-  limits: Resources,
-  workspaceRealpath: string,
-  dependenciesRealpath: string,
-): string | undefined {
-  const configurationProblem = probeConfigurationReason(values);
-  if (configurationProblem !== undefined) return configurationProblem;
-  const mountProblem = probeMountsReason(values[0], workspaceRealpath, dependenciesRealpath);
-  if (mountProblem !== undefined) return mountProblem;
-  return probeResourceReason(values[0]?.HostConfig, limits);
-}
-
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
   readonly flavour = "linux-container" as const;
@@ -204,6 +93,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly envAllowlist: ReadonlySet<string>;
   private readonly idSource: () => string;
   private readonly kinds = new Map<string, SandboxKind>();
+  private readonly retiredLeases = new Set<string>();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
@@ -255,11 +145,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.serviceGid = options.serviceGid;
     this.identityProvider = options.identityProvider;
     this.envAllowlist = new Set(options.envAllowlist);
-    if (
-      options.envAllowlist.some(
-        (key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || RESERVED_ENV.has(key),
-      )
-    )
+    if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
       throw new Error("invalid command environment allowlist");
     this.idSource = options.idSource ?? randomUUID;
     this.storageRoot = join(this.root, "podman", "root");
@@ -511,22 +397,10 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
-    const cwd = containerCwd(args.cwd);
-    // Resolving this path inside the isolation unit keeps symlink targets within the container boundary.
-    const checked = ExecArgsSchema.safeParse({
-      execId: "backend",
-      argv: args.argv,
-      cwd: args.cwd,
-      env: args.env,
-      timeoutS: args.limits.timeoutS,
-      outputMaxBytes: args.limits.outputMaxBytes,
-    });
-    if (
-      !checked.success ||
-      Object.keys(args.env).some((key) => !this.envAllowlist.has(key) || RESERVED_ENV.has(key))
-    )
-      throw new Error("invalid command environment or arguments");
     const container = safeLeaseName(args.leaseId);
+    if (this.retiredLeases.has(args.leaseId))
+      throw new Error("slot must be retired: lease cleanup could not be proven");
+    const cwd = this.validateSpawnArgs(args);
     const invocationId = this.idSource();
     if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
     const invocationMarker = `cell-exec-${invocationId}`;
@@ -565,41 +439,108 @@ export class LinuxContainerBackend implements IsolationBackend {
       timeoutMs: args.limits.timeoutS * 1000,
       signal: args.signal,
       afterExit: async (): Promise<void> => {
-        if (kind === "check" || kind === "build") {
-          await this.reap(args.leaseId);
-        } else if (args.signal.aborted) {
-          await this.stopInvocation(args.leaseId, invocationMarker);
-        }
+        await this.cleanupAfterExit(args.leaseId, kind, args.signal, invocationMarker);
       },
       onDrainTimeout: async (): Promise<void> => {
-        if (kind === "check" || kind === "build") {
-          await this.reap(args.leaseId);
-        } else {
-          await this.stopInvocation(args.leaseId, invocationMarker);
-        }
+        await this.cleanupAfterDrainTimeout(args.leaseId, kind, invocationMarker);
       },
     };
-    let result: CommandResult;
     try {
-      result = await this.run(request);
+      return await this.run(request);
     } catch (error) {
-      if (kind === "check" || kind === "build") {
-        await this.requireReap(args.leaseId);
-      } else if (args.signal.aborted) {
-        await this.stopInvocation(args.leaseId, invocationMarker);
-      }
+      return await this.handleExecFailure(error, args, kind, invocationMarker);
+    }
+  }
+
+  private validateSpawnArgs(args: SpawnInArgs): string {
+    const cwd = containerCwd(args.cwd);
+    // Resolving this path inside the isolation unit keeps symlink targets within the container boundary.
+    const checked = ExecArgsSchema.safeParse({
+      execId: "backend",
+      argv: args.argv,
+      cwd: args.cwd,
+      env: args.env,
+      timeoutS: args.limits.timeoutS,
+      outputMaxBytes: args.limits.outputMaxBytes,
+    });
+    if (!checked.success || !isAllowedCommandEnvironment(args.env, this.envAllowlist))
+      throw new Error("invalid command environment or arguments");
+    return cwd;
+  }
+
+  private async handleExecFailure(
+    error: unknown,
+    args: SpawnInArgs,
+    kind: SandboxKind | undefined,
+    marker: string,
+  ): Promise<never> {
+    if (error instanceof Error && error.message.startsWith("slot must be retired:")) {
+      this.retiredLeases.add(args.leaseId);
       throw error;
     }
-    return result;
+    if (this.retiredLeases.has(args.leaseId)) throw error;
+    if (kind === "check" || kind === "build") {
+      await this.requireReap(args.leaseId);
+    } else if (args.signal.aborted) {
+      await this.provenCleanup(args.leaseId, async (): Promise<void> => {
+        await this.stopInvocation(args.leaseId, marker);
+      });
+    }
+    throw error;
   }
 
   async execUnit(args: SpawnInArgs): Promise<CommandResult> {
     return await this.spawnIn(args);
   }
 
+  private async cleanupAfterExit(
+    leaseId: string,
+    kind: SandboxKind | undefined,
+    signal: AbortSignal,
+    marker: string,
+  ): Promise<void> {
+    if (kind === "check" || kind === "build") {
+      await this.provenCleanup(leaseId, async (): Promise<void> => {
+        await this.reap(leaseId);
+      });
+    } else if (signal.aborted) {
+      await this.provenCleanup(leaseId, async (): Promise<void> => {
+        await this.stopInvocation(leaseId, marker);
+      });
+    }
+  }
+
+  private async cleanupAfterDrainTimeout(
+    leaseId: string,
+    kind: SandboxKind | undefined,
+    marker: string,
+  ): Promise<void> {
+    if (kind === "check" || kind === "build") {
+      await this.provenCleanup(leaseId, async (): Promise<void> => {
+        await this.reap(leaseId);
+      });
+    } else {
+      await this.provenCleanup(leaseId, async (): Promise<void> => {
+        await this.stopInvocation(leaseId, marker);
+      });
+    }
+  }
+
+  private async provenCleanup(leaseId: string, operation: () => Promise<void>): Promise<void> {
+    try {
+      await operation();
+    } catch {
+      this.retiredLeases.add(leaseId);
+      throw new Error("slot must be retired: command cleanup could not be proven");
+    }
+  }
+
   async killUnit(leaseId: string): Promise<boolean> {
     const removed = await this.remove(safeLeaseName(leaseId));
-    if (removed.removed) this.kinds.delete(leaseId);
+    if (removed.removed) {
+      this.kinds.delete(leaseId);
+      this.retiredLeases.delete(leaseId);
+    }
     return removed.removed;
   }
 
@@ -608,6 +549,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (!removed.removed)
       throw removed.error ?? new Error("slot must be retired: unit cleanup could not be proven");
     this.kinds.delete(leaseId);
+    this.retiredLeases.delete(leaseId);
   }
 
   async reap(leaseId: string): Promise<void> {
@@ -702,6 +644,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     try {
       await this.reap(leaseId);
     } catch (error) {
+      this.retiredLeases.add(leaseId);
       const detail = error instanceof Error ? error.message : "Podman lease reaping failed";
       throw new Error(`slot must be retired: lease processes could not be reaped: ${detail}`, {
         cause: error,

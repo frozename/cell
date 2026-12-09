@@ -1,3 +1,7 @@
+/**
+ * Lets output relays drain for 200 ms after the primary exits. Descendant output after that grace
+ * may be dropped; the wrapper marker only feeds a diagnostic flag that sandboxed code can forge.
+ */
 export const EXEC_WRAPPER = [
   'marker=$1; shift; directory=$(mktemp -d) || exit 125; trap \'rm -rf "$directory"\' EXIT; chmod 700 "$directory" || exit 125',
   'mkfifo "$directory/out" "$directory/err" || exit 125',

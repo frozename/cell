@@ -53,6 +53,9 @@ interface HarnessSettings {
   readonly missingPidsController?: boolean;
   readonly nonSystemdCgroupManager?: boolean;
   readonly runCleanupScript?: boolean;
+  readonly slowReap?: boolean;
+  readonly slowStopInvocation?: boolean;
+  readonly envAllowlist?: readonly string[];
   readonly badInspection?: BadInspection;
 }
 
@@ -160,6 +163,7 @@ function cleanupResponse(
   procRoot: string,
 ): string {
   if (settings.cleanupToolMissing === true) return "exit 127";
+  if (settings.slowStopInvocation === true) return "/bin/sleep 5";
   if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}'`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
@@ -186,6 +190,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 shift 4
 case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
+if [ "$1" = restart ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
@@ -236,7 +241,7 @@ esac
       gid: 2000,
     }),
     idSource: (): string => "fake-probe",
-    envAllowlist: ["CI"],
+    envAllowlist: settings.envAllowlist ?? ["CI"],
   });
   return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
 }
