@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import { paxMilliseconds } from "./mtime.js";
 import { calculatePlan } from "./plan.js";
+import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
 export interface ArchiveEntry {
   path: string;
@@ -12,6 +13,7 @@ export interface ArchiveEntry {
   mode: number;
   data: Uint8Array;
   sparse: boolean;
+  /** Raw wire target. WorkspaceSync validates it only by matching the planned link. */
   link?: string;
 }
 
@@ -119,23 +121,23 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
 }
 
 function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: number): void {
-  const wanted = new Set(plan.response.need);
+  const { need } = plan.response;
   const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
-  if (!Array.isArray(entries)) reject();
-  for (const value of entries as unknown[]) {
+  if (!Array.isArray(entries) || entries.length !== need.length) reject();
+  for (const [index, value] of (entries as unknown[]).entries()) {
     if (
       typeof value !== "object" ||
       value === null ||
       !("path" in value) ||
-      typeof value.path !== "string"
+      value.path !== need[index]
     )
       reject();
     const entry = value as ArchiveEntry;
     const expected = manifest.get(entry.path);
-    if (!wanted.delete(entry.path) || expected === undefined) reject();
+    if (expected === undefined) reject();
     validateEntry(entry, expected);
   }
-  if (wanted.size !== 0 || !Number.isSafeInteger(bytes) || bytes < 0) reject();
+  if (!Number.isSafeInteger(bytes) || bytes < 0) reject();
 }
 
 const arrayIsArray = Array.isArray;
@@ -164,11 +166,7 @@ function dataDescriptor(value: object, key: string | symbol): PropertyDescriptor
 function copyBytes(value: object): Uint8Array {
   if (byteLength === undefined) return reject();
   const length = apply(byteLength, value, []) as number;
-  for (const key of ownKeys(value)) {
-    dataDescriptor(value, key);
-    if (typeof key !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(key) || Number(key) >= length)
-      reject();
-  }
+  // Integer-indexed elements cannot be accessors; ignore all expando properties.
   const result = new ByteArray(length);
   for (let index = 0; index < length; index += 1) result[index] = (value as Uint8Array)[index] ?? 0;
   return result;
@@ -246,7 +244,8 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
 
 /**
  * Synchronizes plain data decoded by the node wire decoder. Wire bytes are untrusted;
- * in-process objects and intrinsics are trusted. Accessors and exotic prototypes are rejected.
+ * in-process objects and intrinsics are trusted. Record accessors and exotic prototypes
+ * are rejected. Byte arrays contribute only their indexed data.
  * The clock returns milliseconds since the Unix epoch. The lease signal must abort on
  * release, expiry or preemption and remains aborted thereafter. nextId must never
  * return an identifier it has returned before. remainingStorage returns bytes.
@@ -392,7 +391,7 @@ export class WorkspaceSync {
       bytes < 0
     )
       reject();
-    if (bytes > 536870912) throw new SyncQuota();
+    if (bytes > maxArchiveWireBytes) throw new SyncQuota();
   }
 
   private async readArchive(
@@ -405,7 +404,7 @@ export class WorkspaceSync {
     this.checkLease(leaseState, signal);
     const canonical = canonicalArchive(archive);
     if (!Number.isSafeInteger(canonical.bytes) || canonical.bytes < 0) reject();
-    if (canonical.bytes > 536870912) throw new SyncQuota();
+    if (canonical.bytes > maxArchiveWireBytes) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();
     let total = 0;
     for (const entry of canonical.entries as unknown[]) {
@@ -419,7 +418,7 @@ export class WorkspaceSync {
       )
         reject();
       total += entry.size;
-      if (total > 536870912) throw new SyncQuota();
+      if (total > maxEntryPayloadBytes) throw new SyncQuota();
     }
     const remaining = this.remainingStorage();
     if (!Number.isSafeInteger(remaining) || remaining < 0) reject();

@@ -180,6 +180,72 @@ test("copies bytes before removal mutates the source", async () => {
   expect(installed).toBe(97);
 });
 
+// Kills: enumerating typed-array indices during the byte copy.
+test("copies multi-MiB byte arrays without enumerating their keys", async () => {
+  const source = new Uint8Array(8 * 1024 * 1024);
+  source[0] = 97;
+  source[source.length - 1] = 98;
+  const size = source.length;
+  const sha256 = createHash("sha256").update(source).digest("hex");
+  const { sync, calls } = fixture();
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
+    { ...file, size, sha256 },
+  ]);
+  const started = performance.now();
+  expect(
+    await applySync(
+      sync,
+      "lease",
+      plan.planId,
+      size,
+      reader([{ ...entry, size, data: source }], size),
+    ),
+  ).toEqual({ applied: 1, bytes: size });
+  expect(performance.now() - started).toBeLessThan(750);
+  const installed = calls[0]?.uploads[0]?.data;
+  expect(installed).not.toBe(source);
+  expect(installed?.length).toBe(size);
+  expect([installed?.[0], installed?.[size - 1]]).toEqual([97, 98]);
+}, 10000);
+
+// Kills: reading a caller-defined length property instead of the captured typed-array getter.
+test("copies only indexed byte data without invoking expandos", async () => {
+  const source = Uint8Array.of(97);
+  let reads = 0;
+  Object.defineProperty(source, "length", {
+    get: () => {
+      reads += 1;
+      return 0;
+    },
+  });
+  const { sync, calls } = fixture();
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  expect(
+    await applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, data: source }])),
+  ).toEqual({
+    applied: 1,
+    bytes: 10,
+  });
+  expect(reads).toBe(0);
+  expect(calls[0]?.uploads[0]?.data).toEqual(Uint8Array.of(97));
+});
+
+// Kills: comparing need and archive paths as sets, accepting a child before its parent.
+test("rejects archive entries out of plan order before mutation", async () => {
+  const { sync, calls } = fixture();
+  const dir: ManifestEntry = { path: "dir", type: "directory", size: 0, mtime: 1000, mode: 0o755 };
+  const child = { ...file, path: "dir/a" };
+  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [child, dir]);
+  expect(plan.need).toEqual(["dir", "dir/a"]);
+  const parent: ArchiveEntry = { ...dir, mtime: "1", data: new Uint8Array(), sparse: false };
+  expect(
+    await failure(
+      applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, path: child.path }, parent])),
+    ),
+  ).toBeInstanceOf(SyncReject);
+  expect(calls).toEqual([]);
+});
+
 // Kills: checking plan identity before reading and enforcing expanded content limits.
 test("reads unknown plans and enforces expanded size first", async () => {
   const { sync } = fixture();

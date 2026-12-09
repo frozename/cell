@@ -11,8 +11,8 @@ export {
   type CreateUnitArgs,
   type LinuxBackendConfiguration,
   type LinuxBackendOptions,
-  LinuxContainerBackend,
   type SpawnInArgs,
+  type StreamingCommandResult,
 } from "./linux/index.js";
 
 /** The backends a host of this platform can offer. Unknown platforms offer none. */

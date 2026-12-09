@@ -4,6 +4,8 @@ The contract is the only coupling between cell and its users. It consists of the
 
 The current draft is [`sandbox-v1.md`](sandbox-v1.md). It is not published until the schemas and conformance suites land. Its exit and stderr examples are in [`packages/contract/fixtures/sandbox-v1/exit-table.json`](../../packages/contract/fixtures/sandbox-v1/exit-table.json).
 
+Embedder policy is outside the contract. The [llamactl placement profile](../embedders/llamactl-placement-v1.md) is versioned independently and does not change node compatibility or conformance.
+
 ## Versioning policy
 
 - The contract has a single version, `CONTRACT_VERSION` in `packages/contract/src/index.ts` (`v1`, `v2`, …). Every node reports it in `hello`; a client that speaks another version refuses the node (`ContractMismatchError`).

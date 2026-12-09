@@ -1,7 +1,8 @@
-import { LinuxContainerBackend } from "@cell/backends";
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { LinuxContainerBackend } from "#linux-backend";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
 export const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
@@ -39,6 +40,7 @@ type BadInspection =
 interface HarnessSettings {
   readonly initName?: string;
   readonly output?: string;
+  readonly streamBytes?: number;
   readonly stderr?: string;
   readonly exitCode?: number;
   readonly delaySeconds?: number;
@@ -177,8 +179,9 @@ function cleanupResponse(
   procRoot: string,
 ): string {
   if (settings.cleanupToolMissing === true) return "exit 127";
-  if (settings.slowStopInvocation === true) return "/bin/sleep 5";
-  if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}'`;
+  if (settings.slowStopInvocation === true)
+    return "/usr/bin/printf 'cleanup delayed' >&2; /bin/sleep 5";
+  if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}' "\${10}"`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
   return ":";
@@ -222,6 +225,9 @@ case "$1" in
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
+    esac
+    case "$*" in
+      *stream-output*) /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' x; /usr/bin/head -c ${String(settings.streamBytes ?? 0)} /dev/zero | /usr/bin/tr '\\000' y >&2; exit ${String(exitCode)} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
