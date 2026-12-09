@@ -133,55 +133,69 @@ function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: nu
   if (wanted.size !== 0 || !Number.isSafeInteger(bytes) || bytes < 0) reject();
 }
 
-function manifestInput(value: unknown): unknown {
-  if (!Array.isArray(value)) return value;
-  return (value as unknown[]).map((item) => {
-    if (typeof item !== "object" || item === null) return item;
-    const entry = item as ManifestEntry;
-    const type = entry.type;
-    return {
-      path: entry.path,
-      type,
-      size: entry.size,
-      mtime: entry.mtime,
-      mode: type === "symlink" ? 0 : entry.mode,
-      ...(type === "file" ? { sha256: entry.sha256 } : {}),
-      ...(type === "symlink" ? { link: entry.link } : {}),
-    };
-  });
+const arrayIsArray = Array.isArray;
+const ownKeys = Object.keys;
+const defineProperty = Object.defineProperty;
+const sliceBytes = Reflect.get(Uint8Array.prototype, "slice") as (this: Uint8Array) => Uint8Array;
+
+function copyInput(value: unknown): unknown {
+  if (value instanceof Uint8Array) return sliceBytes.call(value);
+  if (arrayIsArray(value)) {
+    const length = value.length;
+    const result: unknown[] = [];
+    for (let index = 0; index < length; index += 1) result.push(copyInput(value[index]));
+    return result;
+  }
+  if (typeof value !== "object" || value === null) return value;
+  const result: Record<string, unknown> = {};
+  for (const key of ownKeys(value)) {
+    defineProperty(result, key, {
+      value: copyInput((value as Record<string, unknown>)[key]),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return result;
 }
 
-function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntry[] } {
+function canonicalInput(value: unknown): unknown {
   try {
-    if (
-      typeof value !== "object" ||
-      value === null ||
-      !("bytes" in value) ||
-      !("entries" in value) ||
-      !Array.isArray(value.entries)
-    )
-      reject();
-    const entries = (value.entries as unknown[]).map((item) => {
-      if (typeof item !== "object" || item === null) reject();
-      const entry = item as ArchiveEntry;
-      const data = entry.data;
-      const link = entry.link;
-      if (!(data instanceof Uint8Array)) reject();
-      return {
-        path: entry.path,
-        type: entry.type,
-        size: entry.size,
-        mtime: entry.mtime,
-        mode: entry.mode,
-        sparse: entry.sparse,
-        ...(link === undefined ? {} : { link }),
-        data: new Uint8Array(data),
-      };
-    });
-    return { bytes: value.bytes as number, entries };
+    return copyInput(value);
   } catch {
     return reject();
   }
+}
+
+function manifestInput(value: unknown): unknown {
+  const copy = canonicalInput(value);
+  if (arrayIsArray(copy)) {
+    for (const item of copy as unknown[]) {
+      if (
+        typeof item === "object" &&
+        item !== null &&
+        "type" in item &&
+        item.type === "symlink" &&
+        Object.hasOwn(item, "mode")
+      ) {
+        defineProperty(item, "mode", { value: 0 });
+      }
+    }
+  }
+  return copy;
+}
+
+function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntry[] } {
+  const copy = canonicalInput(value);
+  if (
+    typeof copy !== "object" ||
+    copy === null ||
+    !("bytes" in copy) ||
+    !("entries" in copy) ||
+    !arrayIsArray(copy.entries)
+  )
+    reject();
+  return { bytes: copy.bytes as number, entries: copy.entries as ArchiveEntry[] };
 }
 
 export class WorkspaceSync {
@@ -227,20 +241,10 @@ export class WorkspaceSync {
     inspected?: ManifestEntry[],
   ): SyncPlanResponse {
     this.checkLease(leaseState);
-    let input: unknown;
-    try {
-      input = manifestInput(desired);
-    } catch {
-      return reject();
-    }
+    const input = manifestInput(desired);
     const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
     if (!parsed.success) reject();
-    let inspectedInput: unknown;
-    try {
-      inspectedInput = manifestInput(inspected);
-    } catch {
-      return reject();
-    }
+    const inspectedInput = manifestInput(inspected);
     if (this.busy) throw new SyncUnavailable();
     if (this.needsInspection || inspected !== undefined) {
       const actual = SyncPlanRequestSchema.shape.args.safeParse({
@@ -313,7 +317,7 @@ export class WorkspaceSync {
     }
   }
 
-  private validateRequest(lease: string, planId: string, bytes: number): Plan | undefined {
+  private validateRequest(planId: string, bytes: number): void {
     if (
       typeof planId !== "string" ||
       planId.length === 0 ||
@@ -322,16 +326,6 @@ export class WorkspaceSync {
     )
       reject();
     if (bytes > 536870912) throw new SyncQuota();
-    const plan = this.current;
-    if (plan?.response.planId === planId && plan.lease === lease) {
-      const total = plan.manifest
-        .filter((entry) => plan.response.need.includes(entry.path))
-        .reduce((sum, entry) => sum + entry.size, 0);
-      const remaining = this.remainingStorage();
-      if (!Number.isSafeInteger(remaining) || remaining < 0) reject();
-      if (total > 536870912 || total > remaining) throw new SyncQuota();
-    }
-    return plan;
   }
 
   private async readArchive(
@@ -346,6 +340,23 @@ export class WorkspaceSync {
     if (!Number.isSafeInteger(canonical.bytes) || canonical.bytes < 0) reject();
     if (canonical.bytes > 536870912) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();
+    let total = 0;
+    for (const entry of canonical.entries as unknown[]) {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        !("size" in entry) ||
+        typeof entry.size !== "number" ||
+        !Number.isSafeInteger(entry.size) ||
+        entry.size < 0
+      )
+        reject();
+      total += entry.size;
+      if (total > 536870912) throw new SyncQuota();
+    }
+    const remaining = this.remainingStorage();
+    if (!Number.isSafeInteger(remaining) || remaining < 0) reject();
+    if (total > remaining) throw new SyncQuota();
     return canonical.entries;
   }
 
@@ -358,22 +369,32 @@ export class WorkspaceSync {
     reader: ArchiveReader,
   ): Promise<{ applied: number; bytes: number }> {
     this.checkLease(leaseState, signal);
-    const plan = this.validateRequest(lease, planId, bytes);
-    if (this.busy) {
-      await this.readArchive(reader, signal, leaseState, bytes);
-      throw new SyncUnavailable();
+    this.validateRequest(planId, bytes);
+    let entries: ArchiveEntry[];
+    try {
+      entries = await this.readArchive(reader, signal, leaseState, bytes);
+    } catch (error) {
+      try {
+        this.checkLease(leaseState, signal);
+      } catch (leaseError) {
+        this.ready = false;
+        this.needsInspection = true;
+        throw leaseError;
+      }
+      throw error;
     }
+    const plan = this.current;
     if (
       plan?.response.planId !== planId ||
       plan.lease !== lease ||
       plan.generation !== this.generation
     )
       reject();
+    if (this.busy) throw new SyncUnavailable();
     this.checkLease(leaseState, signal);
     this.busy = true;
     this.ready = false;
     try {
-      const entries = await this.readArchive(reader, signal, leaseState, bytes);
       validateArchive(plan, entries, bytes);
       this.checkLease(leaseState, signal);
       this.ready = false;

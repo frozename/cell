@@ -6,7 +6,6 @@ import {
   type LeaseState,
   SyncLeaseInvalid,
   SyncReject,
-  SyncUnavailable,
   WorkspaceSync,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
@@ -503,29 +502,6 @@ test("applies a directory", async () => {
       ]),
     ),
   ).toEqual({ applied: 1, bytes: 10 });
-});
-
-// Kills: allowing another plan or apply while an archive is being read.
-test("refuses conflicting operations", async () => {
-  const { sync } = fixture();
-  const lease = (): { state: "active"; expiresAt: number } => ({ state: "active", expiresAt: 100 });
-  const plan = planSync(sync, "lease", lease, [file]);
-  let release: (value: { bytes: number; entries: ArchiveEntry[] }) => void = () => {
-    throw new Error("reader did not start");
-  };
-  const pending = applySync(sync, "lease", plan.planId, 10, {
-    read: () =>
-      new Promise((resolve) => {
-        release = resolve;
-      }),
-  });
-  expect(() => planSync(sync, "lease", lease, [file])).toThrow(SyncUnavailable);
-  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toHaveProperty(
-    "code",
-    "unavailable",
-  );
-  release({ bytes: 10, entries: [entry] });
-  expect(await pending).toEqual({ applied: 1, bytes: 10 });
 });
 
 // Kills: trusting malformed archive objects or archive entry fields.

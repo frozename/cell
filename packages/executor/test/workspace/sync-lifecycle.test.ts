@@ -564,14 +564,21 @@ test("removes a type change before installing it", async () => {
   expect(events).toEqual(["remove:a", "install:a"]);
 });
 
-// Kills: removing the expanded-content cap on the planned uploads.
+// Kills: removing the expanded-content cap on the archive entries.
 test("enforces the expanded content cap", async () => {
   const { sync } = fixture();
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const plan = sync.plan("lease", query, [{ ...file, size: 536870913 }]);
   expect(
     await failure(
-      sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([])),
+      sync.apply(
+        "lease",
+        query,
+        new AbortController().signal,
+        plan.planId,
+        10,
+        reader([{ ...entry, size: 536870913 }]),
+      ),
     ),
   ).toHaveProperty("code", "quota");
 });
