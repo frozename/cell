@@ -9,9 +9,7 @@ export {
   type CommandRequest,
   type CommandResult,
   type CreateUnitArgs,
-  type InvocationStop,
   type LinuxBackendOptions,
-  LinuxContainerBackend,
   type SpawnInArgs,
 } from "./linux/index.js";
 

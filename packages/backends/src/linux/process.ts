@@ -10,6 +10,7 @@ export interface CommandRequest {
   readonly signal?: AbortSignal;
   readonly afterExit?: () => Promise<void>;
   readonly onDrainTimeout?: () => Promise<void>;
+  readonly onExit?: () => void;
 }
 
 export interface CommandResult {
@@ -30,8 +31,9 @@ interface ReaderCancellation {
 }
 
 export function podmanFailure(operation: string, result: CommandResult): Error {
-  if (result.timedOut) return new Error(`${operation} timed out`);
   const stderr = new TextDecoder().decode(result.stderr).slice(0, 4096).trim();
+  if (result.timedOut)
+    return new Error(`${operation} timed out${stderr.length === 0 ? "" : `: ${stderr}`}`);
   return new Error(
     stderr.length === 0
       ? `${operation} failed with exit code ${String(result.code)}`
@@ -170,8 +172,11 @@ async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: numb
   try {
     const settled = await waitWithin(cleanup(), Math.max(deadline - Date.now(), 0));
     if (!settled) throw new Error("cleanup deadline expired");
-  } catch {
-    throw new Error("slot must be retired: command cleanup could not be proven");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown cleanup failure";
+    throw new Error(`slot must be retired: command cleanup could not be proven: ${detail}`, {
+      cause: error,
+    });
   }
 }
 
@@ -208,6 +213,7 @@ async function drainProcess(
 
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const child = launchRequest(request);
+  void child.exited.then(() => request.onExit?.());
   const startedAt = Date.now();
   const operationDeadline =
     startedAt + (request.timeoutMs ?? 0) + CLEANUP_BUDGET_MS + DRAIN_BOUND_MS;

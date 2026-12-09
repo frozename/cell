@@ -45,12 +45,16 @@ export async function makeWorkspaceDirectory(path: string): Promise<void> {
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
 export function safeLeaseName(leaseId: string): string {
-  if (!SAFE_ID.test(leaseId)) throw new Error("invalid lease id");
+  if (!isSafeId(leaseId)) throw new Error("invalid lease id");
   return `cell-${leaseId}`;
 }
 
-export function safeInvocationId(invocationId: string): void {
-  if (!SAFE_ID.test(invocationId)) throw new Error("invalid invocation id");
+export function isSafeId(id: string): boolean {
+  return SAFE_ID.test(id);
+}
+
+export function assertValidExecId(execId: string): void {
+  if (!isSafeId(execId)) throw new Error("invalid exec id");
 }
 
 export function confinedPath(path: string, root: string): boolean {

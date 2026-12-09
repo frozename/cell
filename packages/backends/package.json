@@ -8,6 +8,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#linux-backend": "./src/linux/index.ts"
+  },
   "scripts": {
     "test": "bun test",
     "typecheck": "bun --bun tsc -p tsconfig.json"

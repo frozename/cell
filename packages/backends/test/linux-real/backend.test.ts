@@ -1,9 +1,12 @@
-import { type CommandResult, LinuxContainerBackend, type SpawnInArgs } from "@cell/backends";
+import type { CommandResult, SpawnInArgs } from "@cell/backends";
+
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
+
+import { LinuxContainerBackend } from "#linux-backend";
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -89,12 +92,12 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
 
 function request(
   leaseId: string,
-  invocationId: string,
+  execId: string,
   signal: AbortSignal = new AbortController().signal,
 ): SpawnInArgs {
   return {
     leaseId,
-    invocationId,
+    execId,
     argv: ["/bin/sh", "-c", "true"] as [string, ...string[]],
     cwd: ".",
     env: {},
@@ -112,8 +115,8 @@ async function exec(
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   invocationCount += 1;
-  const invocationId = `inv-${String(invocationCount)}`;
-  return await backend.execUnit({ ...request(leaseId, invocationId, signal), argv });
+  const execId = `inv-${String(invocationCount)}`;
+  return await backend.execUnit({ ...request(leaseId, execId, signal), argv });
 }
 
 async function startLease(
@@ -314,7 +317,7 @@ test("stopping one invocation leaves a concurrent invocation and the unit runnin
   const workspace = join(workspaceRoot, "concurrent");
   const stopped = backend.execUnit({
     ...request("concurrent", "concurrent-stopped"),
-    argv: ["/bin/sh", "-c", "sleep 30"],
+    argv: ["/bin/sh", "-c", "printf ready > /workspace/stopped.ready; sleep 30"],
     limits: { ...limits, timeoutS: 10 },
   });
   const survivor = backend.execUnit({
@@ -322,9 +325,12 @@ test("stopping one invocation leaves a concurrent invocation and the unit runnin
     argv: ["/bin/sh", "-c", "printf ready > /workspace/survivor.ready; sleep 3"],
     limits: { ...limits, timeoutS: 10 },
   });
-  const deadline = Date.now() + 15_000;
-  while (!(await Bun.file(join(workspace, "survivor.ready")).exists())) {
-    if (Date.now() > deadline) throw new Error("survivor invocation never started");
+  const deadline = Date.now() + 5_000;
+  while (
+    !(await Bun.file(join(workspace, "stopped.ready")).exists()) ||
+    !(await Bun.file(join(workspace, "survivor.ready")).exists())
+  ) {
+    if (Date.now() > deadline) throw new Error("concurrent invocations never started");
     await Bun.sleep(50);
   }
   expect(await backend.stopInvocation("concurrent", "concurrent-stopped")).toBe("proven");
