@@ -1,13 +1,15 @@
-import { invalid } from "./tar-fields.js";
+import { SyncQuota } from "./sync.js";
+import { rejectMalformedTar } from "./tar-fields.js";
+import { maxArchiveWireBytes } from "./transfer-limits.js";
 
-const limit = 536870912;
+export const tarBlockBytes = 512;
 
+/** Single-use cursor over one source iterator. */
 export class TarStream {
   private readonly iterator: AsyncIterator<Uint8Array>;
   private chunk: Uint8Array = new Uint8Array(0);
   private readonly signal: AbortSignal | undefined;
   private offset = 0;
-  private ended = false;
   bytes = 0;
 
   constructor(source: AsyncIterable<Uint8Array>, signal?: AbortSignal) {
@@ -15,47 +17,43 @@ export class TarStream {
     this.iterator = source[Symbol.asyncIterator]();
   }
 
-  private async next(): Promise<void> {
+  private async pull(): Promise<IteratorResult<Uint8Array>> {
+    const signal = this.signal;
+    if (signal === undefined) return await this.iterator.next();
+    signal.throwIfAborted();
     let abort = (): void => undefined;
     const stopped = new Promise<never>((_resolve, reject) => {
       abort = (): void => {
-        reject(new Error("Aborted"));
+        reject(new Error("Archive read aborted"));
       };
-      this.signal?.addEventListener("abort", abort, { once: true });
+      signal.addEventListener("abort", abort, { once: true });
     });
+    const next = async (): Promise<IteratorResult<Uint8Array>> => await this.iterator.next();
     try {
-      const result = await Promise.race([this.iterator.next(), stopped]);
-      if (result.done === true) {
-        this.ended = true;
-      } else {
-        if (!(result.value instanceof Uint8Array)) invalid();
-        this.bytes += result.value.length;
-        if (this.bytes > limit) invalid();
-        this.chunk = result.value;
-        this.offset = 0;
-      }
-    } catch {
-      invalid();
+      return await Promise.race([next(), stopped]);
     } finally {
-      this.signal?.removeEventListener("abort", abort);
+      signal.removeEventListener("abort", abort);
     }
   }
 
-  async take(length: number): Promise<Uint8Array>;
-  async take(length: number, allowEnd: true): Promise<Uint8Array | undefined>;
-  async take(length: number, allowEnd = false): Promise<Uint8Array | undefined> {
+  private async refill(): Promise<boolean> {
+    const result = await this.pull();
+    if (result.done === true) return false;
+    const chunk = result.value;
+    if (!(chunk instanceof Uint8Array) || chunk.length === 0) rejectMalformedTar();
+    this.bytes += chunk.length;
+    if (this.bytes > maxArchiveWireBytes) throw new SyncQuota();
+    this.chunk = chunk;
+    this.offset = 0;
+    return true;
+  }
+
+  async take(length: number): Promise<Uint8Array> {
+    this.signal?.throwIfAborted();
     const result = new Uint8Array(length);
     let filled = 0;
     while (filled < length) {
-      if (this.signal?.aborted === true) invalid();
-      if (this.offset === this.chunk.length) {
-        if (this.ended) {
-          this.end(filled, allowEnd);
-          return;
-        }
-        await this.next();
-        continue;
-      }
+      if (this.offset === this.chunk.length && !(await this.refill())) rejectMalformedTar();
       const count = Math.min(length - filled, this.chunk.length - this.offset);
       result.set(this.chunk.subarray(this.offset, this.offset + count), filled);
       this.offset += count;
@@ -64,16 +62,19 @@ export class TarStream {
     return result;
   }
 
-  private end(filled: number, allowEnd: boolean): undefined {
-    if (filled === 0 && allowEnd) return undefined;
-    return invalid();
+  async readTrailingZeroBlocks(): Promise<void> {
+    while (this.offset !== this.chunk.length || (await this.refill())) {
+      const block = await this.take(tarBlockBytes);
+      if (block.some((byte) => byte !== 0)) rejectMalformedTar();
+    }
   }
 
-  async finish(): Promise<void> {
-    for (;;) {
-      const block = await this.take(512, true);
-      if (block === undefined) return;
-      if (block.some((byte) => byte !== 0)) invalid();
+  close(): void {
+    // An async generator can queue return behind a stalled next. Cleanup must not delay termination.
+    try {
+      void Promise.resolve(this.iterator.return?.()).catch(() => undefined);
+    } catch {
+      // A cleanup failure must not replace the read result.
     }
   }
 }

@@ -1,27 +1,27 @@
-import type { ArchiveEntry, ArchiveReader } from "./sync.js";
+import {
+  type ArchiveEntry,
+  type ArchiveReader,
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+} from "./sync.js";
+import {
+  decimal,
+  field,
+  octal,
+  pathName,
+  pax,
+  rejectMalformedTar,
+  validateHeader,
+  validateTimestamp,
+} from "./tar-fields.js";
+import { tarBlockBytes, TarStream } from "./tar-stream.js";
+import { maxArchiveEntries, maxEntryPayloadBytes, maxPaxMetadataBytes } from "./transfer-limits.js";
 
-import { decimal, field, header, invalid, octal, pathName, pax, timestamp } from "./tar-fields.js";
-import { TarStream } from "./tar-stream.js";
-
-const limit = 536870912;
-const metadataLimit = 1048576;
-
-async function body(stream: TarStream, size: number): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let remaining = size;
-  while (remaining > 0) {
-    const chunk = await stream.take(Math.min(remaining, 65536));
-    chunks.push(chunk);
-    remaining -= chunk.length;
-  }
-  const padding = (512 - (size % 512)) % 512;
-  if (padding > 0) await stream.take(padding);
-  const data = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    data.set(chunk, offset);
-    offset += chunk.length;
-  }
+async function readBlockAlignedPayload(stream: TarStream, size: number): Promise<Uint8Array> {
+  const data = await stream.take(size);
+  const padding = (tarBlockBytes - (size % tarBlockBytes)) % tarBlockBytes;
+  if (padding !== 0) await stream.take(padding);
   return data;
 }
 
@@ -30,11 +30,15 @@ function entryType(block: Uint8Array): "file" | "directory" | "symlink" {
   if (kind === 0 || kind === 48) return "file";
   if (kind === 53) return "directory";
   if (kind === 50) return "symlink";
-  return invalid();
+  return rejectMalformedTar();
 }
 
-function entry(block: Uint8Array, attributes: Map<string, string>, data: Uint8Array): ArchiveEntry {
-  const type = entryType(block);
+function entry(
+  block: Uint8Array,
+  attributes: Map<string, string>,
+  type: "file" | "directory" | "symlink",
+  data: Uint8Array,
+): ArchiveEntry {
   const prefix = field(block, 345, 155);
   const name = field(block, 0, 100);
   const path = pathName(
@@ -42,26 +46,18 @@ function entry(block: Uint8Array, attributes: Map<string, string>, data: Uint8Ar
     type === "directory",
   );
   const mode = octal(block, 100, 8);
-  if (mode > 0o777 || (type !== "file" && data.length !== 0)) invalid();
-  const mtime = timestamp(attributes.get("mtime") ?? String(octal(block, 136, 12)));
+  if (mode > 0o777) rejectMalformedTar();
+  const mtime = validateTimestamp(attributes.get("mtime") ?? String(octal(block, 136, 12)));
   const result: ArchiveEntry = { path, type, size: data.length, mtime, mode, data, sparse: false };
   if (type === "symlink") result.link = attributes.get("linkpath") ?? field(block, 157, 100);
   return result;
 }
 
-async function finish(stream: TarStream, pending: boolean): Promise<void> {
-  if (pending) invalid();
-  const second = await stream.take(512);
-  if (second.some((byte) => byte !== 0)) invalid();
-  await stream.finish();
-}
-
 class Parser {
-  readonly entries: ArchiveEntry[] = [];
+  private readonly entries: ArchiveEntry[] = [];
   private readonly seen = new Set<string>();
-  private attributes = new Map<string, string>();
-  private readonly global = new Map<string, string>();
-  private pending = false;
+  private localPaxAttributes: Map<string, string> | undefined;
+  private readonly globalPaxAttributes = new Map<string, string>();
   private expanded = 0;
 
   private readonly stream: TarStream;
@@ -70,68 +66,89 @@ class Parser {
     this.stream = stream;
   }
 
-  async read(): Promise<void> {
+  async read(): Promise<ArchiveEntry[]> {
     for (;;) {
-      const block = await this.stream.take(512);
+      const block = await this.stream.take(tarBlockBytes);
       if (block.every((byte) => byte === 0)) {
-        await finish(this.stream, this.pending);
-        return;
+        await this.readArchiveEnd();
+        return this.entries;
       }
-      await this.record(block);
+      await this.processHeaderBlock(block);
     }
   }
 
-  private async extension(global: boolean, size: number): Promise<void> {
-    if (this.pending || size > metadataLimit) invalid();
-    const values = pax(await body(this.stream, size));
+  private async readArchiveEnd(): Promise<void> {
+    if (this.localPaxAttributes !== undefined) rejectMalformedTar();
+    const second = await this.stream.take(tarBlockBytes);
+    if (second.some((byte) => byte !== 0)) rejectMalformedTar();
+    await this.stream.readTrailingZeroBlocks();
+  }
+
+  private async readPaxAttributes(global: boolean, size: number): Promise<void> {
+    if (this.localPaxAttributes !== undefined) rejectMalformedTar();
+    if (size > maxPaxMetadataBytes) throw new SyncQuota();
+    const values = pax(await readBlockAlignedPayload(this.stream, size));
     if (global) {
       for (const [key, value] of values) {
-        if (value === "") this.global.delete(key);
-        else this.global.set(key, value);
+        if (value === "") this.globalPaxAttributes.delete(key);
+        else this.globalPaxAttributes.set(key, value);
       }
     } else {
-      this.attributes = values;
-      this.pending = true;
+      this.localPaxAttributes = values;
     }
   }
 
-  private async record(block: Uint8Array): Promise<void> {
-    header(block);
+  private async processHeaderBlock(block: Uint8Array): Promise<void> {
+    validateHeader(block);
     const rawSize = octal(block, 124, 12);
     if (block[156] === 120 || block[156] === 103) {
-      await this.extension(block[156] === 103, rawSize);
+      await this.readPaxAttributes(block[156] === 103, rawSize);
       return;
     }
-    entryType(block);
-    const effective = new Map(this.global);
-    for (const [key, value] of this.attributes) {
+    const type = entryType(block);
+    if (this.entries.length >= maxArchiveEntries) throw new SyncQuota();
+    const effective = new Map(this.globalPaxAttributes);
+    for (const [key, value] of this.localPaxAttributes ?? []) {
       if (value === "") effective.delete(key);
       else effective.set(key, value);
     }
     const sizeOverride = effective.get("size");
     const size = sizeOverride === undefined ? rawSize : decimal(sizeOverride);
     this.expanded += size;
-    if (this.expanded > limit) invalid();
-    const parsed = entry(block, effective, await body(this.stream, size));
-    if (this.seen.has(parsed.path)) invalid();
+    if (this.expanded > maxEntryPayloadBytes) throw new SyncQuota();
+    if (type !== "file" && size !== 0) rejectMalformedTar();
+    const parsed = entry(block, effective, type, await readBlockAlignedPayload(this.stream, size));
+    if (this.seen.has(parsed.path)) rejectMalformedTar();
     this.seen.add(parsed.path);
     this.entries.push(parsed);
-    this.attributes = new Map();
-    this.pending = false;
+    this.localPaxAttributes = undefined;
   }
 }
 
+/** Reads one archive once, buffering the decoded entries for WorkspaceSync. */
 export class TarArchiveReader implements ArchiveReader {
-  private readonly source: AsyncIterable<Uint8Array>;
+  private source: AsyncIterable<Uint8Array> | undefined;
 
   constructor(source: AsyncIterable<Uint8Array>) {
     this.source = source;
   }
 
   async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
-    const stream = new TarStream(this.source, signal);
-    const parser = new Parser(stream);
-    await parser.read();
-    return { bytes: stream.bytes, entries: parser.entries };
+    const source = this.source;
+    this.source = undefined;
+    let stream: TarStream | undefined;
+    try {
+      if (source === undefined) rejectMalformedTar();
+      stream = new TarStream(source, signal);
+      const entries = await new Parser(stream).read();
+      signal?.throwIfAborted();
+      return { bytes: stream.bytes, entries };
+    } catch (error) {
+      if (signal?.aborted === true) throw new SyncLeaseInvalid();
+      if (error instanceof SyncQuota || error instanceof SyncReject) throw error;
+      return rejectMalformedTar();
+    } finally {
+      stream?.close();
+    }
   }
 }

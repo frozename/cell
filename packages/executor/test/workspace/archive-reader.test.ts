@@ -1,5 +1,11 @@
-import { SyncReject, TarArchiveReader, WorkspaceSync } from "@cell/executor";
-import { expect, test } from "bun:test";
+import {
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  TarArchiveReader,
+  WorkspaceSync,
+} from "@cell/executor";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 
 const goldenPath = `dir/entry-${"0".repeat(100)}`;
@@ -56,10 +62,10 @@ test("aborts a stalled stream", async () => {
     result.catch((error: unknown) => error),
     Bun.sleep(100).then(() => "still waiting"),
   ]);
-  expect(outcome).toBeInstanceOf(SyncReject);
+  expect(outcome).toBeInstanceOf(SyncLeaseInvalid);
 });
 
-// Kills: leaking unexpected errors or hanging while parsing mutated header, PAX, body or trailer bytes.
+// Kills: misclassifying size quotas, leaking unexpected errors, or hanging on mutated archive bytes.
 test("handles ten thousand deterministic archive mutations", async () => {
   const bytes = paxArchive(
     [paxRecord("mtime", "1.2345")],
@@ -69,6 +75,7 @@ test("handles ten thousand deterministic archive mutations", async () => {
   let seed = 0x12345678;
   let accepted = 0;
   let rejected = 0;
+  let overQuota = 0;
   for (let index = 0; index < 10000; index += 1) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     const mutated = bytes.slice();
@@ -82,13 +89,18 @@ test("handles ten thousand deterministic archive mutations", async () => {
       await new TarArchiveReader(chunks(mutated, mutated.length)).read();
       accepted += 1;
     } catch (error) {
-      expect(error).toBeInstanceOf(SyncReject);
-      rejected += 1;
+      if (error instanceof SyncQuota) {
+        overQuota += 1;
+      } else {
+        expect(error).toBeInstanceOf(SyncReject);
+        rejected += 1;
+      }
     }
   }
-  expect(accepted + rejected).toBe(10000);
+  expect(accepted + rejected + overQuota).toBe(10000);
   expect(accepted).toBeGreaterThan(0);
   expect(rejected).toBeGreaterThan(0);
+  expect(overQuota).toBe(2);
 }, 10000);
 
 function checksum(block: Uint8Array): void {
@@ -155,10 +167,11 @@ test("rejects hostile valid-checksum headers", async () => {
     archive(tarHeader("entry", "0", 0, 0o4644)),
     archive(tarHeader("entry"), tarHeader("entry")),
     archive(tarHeader("entry", "5", 1), new Uint8Array(512)),
-    archive(tarHeader("extended", "x", 1048577)),
-    archive(tarHeader("large", "0", 536870913)),
   ];
   for (const value of cases) expect(await rejection(value)).toBeInstanceOf(SyncReject);
+  for (const header of [tarHeader("extended", "x", 1048577), tarHeader("large", "0", 536870913)]) {
+    expect(await rejection(archive(header))).toBeInstanceOf(SyncQuota);
+  }
 });
 
 // Kills: accepting malformed PAX records, sparse metadata, or a dangling extension.
@@ -465,7 +478,7 @@ test("rejects a pre-aborted archive without pulling a chunk", async () => {
   const source = sourceFrom([new Uint8Array(1024)], () => {
     pulls += 1;
   });
-  expect(await readOutcome(source, AbortSignal.abort())).toBeInstanceOf(SyncReject);
+  expect(await readOutcome(source, AbortSignal.abort())).toBeInstanceOf(SyncLeaseInvalid);
   expect(pulls).toBe(0);
 });
 
@@ -488,7 +501,7 @@ test.each(oversized)("rejects oversized %s before pulling the body", async (_lab
   const source = sourceFrom([first], () => {
     pulls += 1;
   });
-  expect(await readOutcome(source)).toBeInstanceOf(SyncReject);
+  expect(await readOutcome(source)).toBeInstanceOf(SyncQuota);
   expect(pulls).toBe(1);
 });
 
@@ -496,5 +509,146 @@ test.each(oversized)("rejects oversized %s before pulling the body", async (_lab
 test("caps raw wire bytes before consuming an oversized chunk", async () => {
   // A zeroed backing buffer keeps this fixture independent of file bodies and parser expansion.
   const bytes = new Uint8Array(536870912 + 512);
-  expect(await readOutcome(sourceFrom([bytes]))).toBeInstanceOf(SyncReject);
+  expect(await readOutcome(sourceFrom([bytes]))).toBeInstanceOf(SyncQuota);
+});
+
+// Kills: staging an entry body in smaller buffers before making a second contiguous copy.
+test("reads the payload directly into a single buffer", async () => {
+  const payload = new Uint8Array(65537).fill(97);
+  const bytes = archive(tarHeader("file", "0", payload.length), padded(payload));
+  const set = spyOn(Uint8Array.prototype, "set");
+  try {
+    const { entries } = await new TarArchiveReader(sourceFrom([bytes])).read();
+    expect(set.mock.calls.map(([source]) => source.length)).toEqual([
+      512,
+      payload.length,
+      511,
+      512,
+      512,
+    ]);
+    expect(entries[0]?.data).toStrictEqual(payload);
+  } finally {
+    set.mockRestore();
+  }
+});
+
+async function* directoryHeaders(count: number): AsyncGenerator<Uint8Array> {
+  for (let index = 0; index < count; index += 1)
+    yield await Promise.resolve(tarHeader(String(index), "5"));
+  yield new Uint8Array(1024);
+}
+
+// Kills: removing the buffered entry-count quota or rejecting at the exact quota.
+test("bounds the number of buffered archive entries", async () => {
+  const limit = 100_000;
+  const { entries } = await new TarArchiveReader(directoryHeaders(limit)).read();
+  expect(entries).toHaveLength(limit);
+  const outcome = await readOutcome(directoryHeaders(limit + 1));
+  expect(outcome instanceof SyncQuota).toBe(true);
+}, 10000);
+
+// Kills: rejecting inert standard or vendor metadata or using it to reinterpret entry fields.
+test("accepts inert PAX metadata without carrying it into archive entries", async () => {
+  const rawXattr = paxRecord("SCHILY.xattr.user.sample", "xx");
+  rawXattr.set([255, 0], rawXattr.length - 3);
+  const records = [
+    paxRecord("comment", "text"),
+    paxRecord("charset", "ISO-8859-1"),
+    paxRecord("hdrcharset", "BINARY"),
+    paxRecord("LIBARCHIVE.creationtime", "42"),
+    paxRecord("LIBARCHIVE.xattr.user.sample", "YQ=="),
+    paxRecord("SCHILY.fflags", "archived"),
+    rawXattr,
+  ];
+  const bytes = paxArchive(records, tarHeader("é"));
+  const { entries } = await new TarArchiveReader(chunks(archive(tarHeader("é")))).read();
+  expect(await readOutcome(chunks(bytes))).toEqual({ bytes: bytes.length, entries });
+});
+
+// Kills: accepting all vendor extensions or bypassing duplicate checks on ignored keys.
+test("keeps vendor representation changes and duplicate metadata invalid", async () => {
+  for (const key of [
+    "SCHILY.realsize",
+    "SCHILY.filetype",
+    "SCHILY.mode",
+    "SCHILY.mtime",
+    "SCHILY.path",
+    "LIBARCHIVE.linkpath",
+    "LIBARCHIVE.symlinktype",
+  ]) {
+    expect(await rejection(paxArchive([paxRecord(key, "1")]))).toBeInstanceOf(SyncReject);
+  }
+  expect(
+    await rejection(paxArchive([paxRecord("comment", "one"), paxRecord("comment", "two")])),
+  ).toBeInstanceOf(SyncReject);
+});
+
+// Kills: accepting empty chunks as progress or skipping iterator cleanup after malformed input.
+test("rejects an empty chunk without pulling again and calls return once", async () => {
+  let pulls = 0;
+  let returns = 0;
+  const source: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      return {
+        next(): Promise<IteratorResult<Uint8Array>> {
+          pulls += 1;
+          if (pulls === 3) return Promise.resolve({ done: true, value: undefined });
+          return Promise.resolve({ done: false, value: new Uint8Array(pulls === 1 ? 0 : 1024) });
+        },
+        return(): Promise<IteratorResult<Uint8Array>> {
+          returns += 1;
+          throw new Error("cleanup failed");
+        },
+      };
+    },
+  };
+  expect(await readOutcome(source)).toBeInstanceOf(SyncReject);
+  expect(pulls).toBe(1);
+  expect(returns).toBe(1);
+});
+
+// Kills: skipping return on success, replacing success with a cleanup failure, or reusing a reader.
+test("calls return once even after EOF and cannot be reused", async () => {
+  let iterators = 0;
+  let returns = 0;
+  const source: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      iterators += 1;
+      const input = sourceFrom([new Uint8Array(1024)])[Symbol.asyncIterator]();
+      return {
+        next: (): Promise<IteratorResult<Uint8Array>> => input.next(),
+        return(): Promise<IteratorResult<Uint8Array>> {
+          returns += 1;
+          return Promise.reject(new Error("cleanup failed"));
+        },
+      };
+    },
+  };
+  const reader = new TarArchiveReader(source);
+  expect(await reader.read()).toEqual({ bytes: 1024, entries: [] });
+  expect(await reader.read().catch((error: unknown) => error)).toBeInstanceOf(SyncReject);
+  expect([iterators, returns]).toEqual([1, 1]);
+});
+
+// Kills: waiting for iterator cleanup on abort, losing the abort classification, or omitting return.
+test("notifies a stalled iterator without waiting for its return", async () => {
+  const controller = new AbortController();
+  let returns = 0;
+  const source: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]() {
+      return {
+        next: () => new Promise(() => undefined),
+        return(): Promise<IteratorResult<Uint8Array>> {
+          returns += 1;
+          return new Promise(() => undefined);
+        },
+      };
+    },
+  };
+  const outcome = readOutcome(source, controller.signal);
+  controller.abort();
+  expect(await Promise.race([outcome, Bun.sleep(100).then(() => "still waiting")])).toBeInstanceOf(
+    SyncLeaseInvalid,
+  );
+  expect(returns).toBe(1);
 });
