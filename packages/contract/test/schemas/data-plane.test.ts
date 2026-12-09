@@ -184,60 +184,15 @@ test.each(requests)("%s validates the %s envelope and arguments", (name, verb, a
   }
 });
 
-// Kills: imposing a length cap on a valid exec ID.
+// Kills: using an exclusive 128-byte cap for an exec ID.
 test("command wire fields accept long exec IDs", () => {
   const value = request("exec", {
     ...execArgs,
-    execId: "R_1-".repeat(40),
+    execId: "R_1-".repeat(32),
     stdin: btoa("input"),
   });
   const parsed: unknown = contract.ExecRequestSchema.safeParse(value);
   expect(parsed).toEqual({ success: true, data: value });
-});
-
-const deniedComponents = [
-  ".EnV",
-  ".eNv.test",
-  ".PEM",
-  "key.PeM",
-  "ID_",
-  "iD_test",
-  ".NPMRC",
-  "CREDENTIALS",
-  "Credentials-cache",
-  ".NeTrC",
-];
-
-// Kills: dropping a deny-list pattern, requiring case-sensitive matching, or checking only the final component of sync paths.
-test.each(deniedComponents)("sync-plan rejects the denied path component %s", (component) => {
-  const deniedDir = { ...dir, path: component };
-  const deniedFile = { ...file, path: `${component}/main.ts` };
-  for (const manifest of [
-    [deniedDir],
-    [deniedDir, deniedFile],
-    [dir, { ...file, path: `src/${component}` }],
-  ]) {
-    expect(
-      contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success,
-    ).toBe(false);
-  }
-  for (const path of [`${component}/main.ts`, `src/${component}`]) {
-    const plan = { planId: "p", need: [], remove: [] };
-    expect(contract.SyncPlanResponseSchema.safeParse({ ...plan, need: [path] }).success).toBe(
-      false,
-    );
-    expect(contract.SyncPlanResponseSchema.safeParse({ ...plan, remove: [path] }).success).toBe(
-      false,
-    );
-  }
-});
-
-// Kills: checking only the normalized symlink destination or overlooking denied or managed target components.
-test("sync-plan rejects symlinks that traverse denied or managed components", () => {
-  for (const target of ["../private/cert.PEM", "../.EnV/../safe.txt", "../.GIT/../safe.txt"]) {
-    const header = request("sync-plan", { manifest: [dir, { ...link, link: target }] });
-    expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(false);
-  }
 });
 
 // Kills: drop cycle detection for self-links and multi-entry cycles.
@@ -308,68 +263,6 @@ test("sync-plan accepts revisiting a resolved symlink within a target", () => {
   expect(contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success).toBe(
     true,
   );
-});
-
-// Kills: bypassing deny-list checks at either fs read or fs write.
-test("fs reads and writes reject denied components anywhere in the path", () => {
-  for (const path of ["dir/.NetRC", "dir/ID_demo/safe.txt"]) {
-    expect(contract.FsRequestSchema.safeParse(request("fs", { op: "read", path })).success).toBe(
-      false,
-    );
-    expect(
-      contract.FsRequestSchema.safeParse(request("fs", { op: "write", path, data: "" })).success,
-    ).toBe(false);
-  }
-});
-
-const deniedFsPath = "dir/.EnV";
-
-// Kills: bypassing the path deny-list for stat, list or the glob base directory.
-test.each([
-  { op: "stat", path: deniedFsPath },
-  { op: "list", path: deniedFsPath },
-  { op: "glob", path: deniedFsPath, pattern: "**" },
-])("fs $op rejects a denied request path", (args) => {
-  expect(contract.FsRequestSchema.safeParse(request("fs", args)).success).toBe(false);
-});
-
-// Kills: skipping denied literal glob components or treating wildcard components as literal paths.
-test("fs glob rejects a denied literal component, including before later wildcards", () => {
-  for (const pattern of [deniedFsPath, `**/${deniedFsPath}/*`]) {
-    const header = request("fs", { op: "glob", path: ".", pattern });
-    expect(contract.FsRequestSchema.safeParse(header).success).toBe(false);
-  }
-  const header = request("fs", { op: "glob", path: ".", pattern: "dir/id_?" });
-  expect(contract.FsRequestSchema.safeParse(header).success).toBe(true);
-});
-
-// Kills: letting denied paths through a stat, list or glob result.
-test.each([
-  { op: "stat", entry: { ...file, path: deniedFsPath } },
-  { op: "list", paths: [deniedFsPath, "dir/README"] },
-  { op: "glob", paths: [deniedFsPath] },
-])("fs $op rejects a denied result path", (result) => {
-  expect(contract.FsResponseSchema.safeParse(result).success).toBe(false);
-});
-
-// Kills: widening exact-name or anchored wildcard matches, or using Unicode instead of ASCII case folding.
-test("the path deny-list accepts names that only resemble its patterns", () => {
-  for (const component of [
-    "a.env",
-    "key.pem.txt",
-    "key_id_",
-    ".npmrc-backup",
-    "mycredentials",
-    ".netrc.txt",
-    "credentialſ",
-  ]) {
-    const path = `src/${component}`;
-    const header = request("sync-plan", { manifest: [dir, { ...file, path }] });
-    expect(contract.SyncPlanRequestSchema.safeParse(header).success).toBe(true);
-    expect(contract.FsRequestSchema.safeParse(request("fs", { op: "read", path })).success).toBe(
-      true,
-    );
-  }
 });
 
 const credentialPrefixes = ["ll_agt_", "ghp_", "gho_", "sk-"];

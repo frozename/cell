@@ -2,6 +2,8 @@ import { z } from "zod";
 
 import type { DataPlaneVerb } from "./verbs.js";
 
+import { Identifier } from "./text.js";
+
 export const SandboxKindSchema = z.enum([
   "check",
   "build",
@@ -23,7 +25,6 @@ export const EpochSSchema = z.int();
 export const NonnegativeInt = z.int().nonnegative();
 export const PositiveInt = z.int().positive();
 
-export const Identifier = z.string().min(1);
 export const LeaseIdSchema = Identifier;
 
 const semverPart = /^[0-9A-Za-z-]+$/;

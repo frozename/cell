@@ -143,8 +143,8 @@ test("wire refusal names identify the admission dimension", async () => {
   expect(source).toContain("`pool.slots.used` counts active leases");
 });
 
-// Kills: accepting a stale or unknown sandbox-v1 DEFER reason outside the one tracked frozen row.
-test("rc-75 sandbox DEFER fixture reasons match the draft except for the tracked rename", async () => {
+// Kills: accepting a stale or unknown sandbox-v1 DEFER reason.
+test("rc-75 sandbox DEFER fixture reasons match the draft", async () => {
   const [source, decision] = await Promise.all([contract.text(), adr.text()]);
   const refusalType = /type SandboxRefusal =\n([^;]+);/.exec(source)?.[1] ?? "";
   const refusalNames = Array.from(refusalType.matchAll(/\| "([A-Za-z]+)"/g), ([, name]) => name);
@@ -156,6 +156,8 @@ test("rc-75 sandbox DEFER fixture reasons match the draft except for the tracked
     "client_error",
     "ssh",
     "disabled",
+    "repo_not_allowed",
+    "toolchain_unsupported",
   ]);
   const exceptions: { id: string; reason: string }[] = [];
   // The frozen legacy testhost markers are not sandbox-v1 DEFER lines.
@@ -174,7 +176,7 @@ test("rc-75 sandbox DEFER fixture reasons match the draft except for the tracked
       }
     }
   }
-  expect(exceptions).toEqual([{ id: "v1-defer-pool", reason: "PoolExhausted" }]);
+  expect(exceptions).toEqual([]);
   const followUp = decision.split("### Fixture follow-up")[1]?.split("\n### ")[0];
   expect(followUp).toContain("`v1-defer-pool`");
   expect(followUp).toContain("`PoolExhausted` to `PoolMemoryExhausted`");

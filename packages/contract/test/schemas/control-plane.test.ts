@@ -76,6 +76,64 @@ const offer = {
   toolchains: { bun: ["1.4.3"] },
 };
 
+// Kills: treating SSH arguments as general identifiers, requiring only expiry equality, or dropping response-token bindings.
+test("acquire checks the capped token and validates the SSH target", () => {
+  for (const host of ["example.invalid", "x", "[2001:db8::1]", "[::ffff:192.0.2.1]"]) {
+    expect(
+      contract.AcquireResponseSchema.safeParse({ ...grant, expiresAt: 1200, ssh: { ...ssh, host } })
+        .success,
+    ).toBe(true);
+  }
+  for (const host of [
+    "-flag",
+    "label-.invalid",
+    "a..invalid",
+    "wrong host",
+    "2001:db8::1",
+    "[::1%zone]",
+    "[not:ip]",
+    "a".repeat(64) + ".invalid",
+    "a\n",
+  ]) {
+    expect(
+      contract.AcquireResponseSchema.safeParse({ ...grant, ssh: { ...ssh, host } }).success,
+    ).toBe(false);
+  }
+  for (const user of ["-flag", "name@target", "name with space", "a".repeat(129)]) {
+    expect(
+      contract.AcquireResponseSchema.safeParse({ ...grant, ssh: { ...ssh, user } }).success,
+    ).toBe(false);
+  }
+});
+
+// Kills: omitting acquire content scanning, dropping bounded display grammar, or treating a refusal detail like a tag.
+test("acquire and lease display fields enforce their distinct policies", () => {
+  const hit = "ghr_" + "a".repeat(20);
+  for (const tag of ["x".repeat(257), "tag@@", "tag\n", "café"]) {
+    expect(contract.AcquireRequestSchema.safeParse({ ...acquire, tag }).success).toBe(false);
+    expect(contract.LeaseSchema.safeParse({ ...lease, tag }).success).toBe(false);
+  }
+  for (const fields of [{ tag: hit }, { requirements: { repoKey: hit } }]) {
+    expect(contract.AcquireRequestSchema.safeParse({ ...acquire, ...fields }).success).toBe(false);
+  }
+  const refusal = { ok: false, reason: "Draining" };
+  for (const detail of ["", "x".repeat(256), "not ready: testhost-run: example"]) {
+    expect(contract.AcquireResponseSchema.safeParse({ ...refusal, detail }).success).toBe(true);
+  }
+  for (const detail of [
+    "x".repeat(257),
+    "bad@@",
+    "bad\n",
+    "café",
+    "llamactl sandbox: text",
+    "sandbox-exec: text",
+    "testhost-run: text",
+    "testhost-exec: text",
+  ]) {
+    expect(contract.AcquireResponseSchema.safeParse({ ...refusal, detail }).success).toBe(false);
+  }
+});
+
 // Kills: dropping the expiry, lease, node, kind, class or workspace comparison from acquire.
 test.each([
   ["exp", 999],
@@ -309,8 +367,8 @@ const cases = [
   ["ListResponseSchema", [lease], [[{ ...lease, state: "done" }], [{ ...lease, execToken }], [{}]]],
   [
     "EventsRequestSchema",
-    { sinceId: "cursor-a" },
-    [null, { lastEventId: "cursor-a" }, { sinceId: "" }],
+    { lastEventId: "cursor-a" },
+    [null, { sinceId: "cursor-a" }, { lastEventId: "" }],
   ],
   [
     "DrainRequestSchema",

@@ -151,13 +151,15 @@
       },
       "negative": {
         "port-out-of-range": { "at": ["ssh", "port"], "value": 65536 },
-        "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 1001 }
+        "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 999 },
+        "unsafe-ssh-host": { "at": ["ssh", "host"], "value": "-option" },
+        "unsafe-ssh-user": { "at": ["ssh", "user"], "value": "account@destination" }
       }
     },
     "refusal": {
       "positive": {
         "ok": false,
-        "reason": "PoolExhausted",
+        "reason": "PoolMemoryExhausted",
         "detail": "busy",
         "retryAfterMs": 2000
       },
@@ -167,8 +169,11 @@
       }
     },
     "refusal-without-retry": {
-      "positive": { "ok": false, "reason": "PoolExhausted", "detail": "busy" },
-      "negative": {}
+      "positive": { "ok": false, "reason": "PoolMemoryExhausted", "detail": "busy" },
+      "negative": {
+        "cli-prefix": { "at": ["detail"], "value": "sandbox-exec: message" },
+        "marker-delimiter": { "at": ["detail"], "value": "message@@example" }
+      }
     }
   },
   "renew.request": {
@@ -180,7 +185,11 @@
   "renew.response": {
     "grant": {
       "positive": { "ok": true, "expiresAt": 1000, "execToken": "$fixture-token" },
-      "negative": { "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 1001 } }
+      "negative": { "claims-expiry-mismatch": { "at": ["expiresAt"], "value": 999 } }
+    },
+    "capped-grant": {
+      "positive": { "ok": true, "expiresAt": 1900, "execToken": "$fixture-token" },
+      "negative": { "deadline-at-issuance": { "at": ["expiresAt"], "value": 100 } }
     },
     "expired": {
       "positive": { "ok": false, "reason": "Expired" },
@@ -259,12 +268,18 @@
   },
   "events.request": {
     "cursor": {
-      "positive": { "sinceId": "sample-event" },
-      "negative": { "empty-cursor": { "at": ["sinceId"], "value": "" } }
+      "positive": { "lastEventId": "sample-event" },
+      "negative": {
+        "empty-cursor": { "at": ["lastEventId"], "value": "" },
+        "invalid-cursor": { "at": ["lastEventId"], "value": "sample cursor" }
+      }
     },
     "empty": {
       "positive": {},
-      "negative": { "unexpected-argument": { "at": [], "value": { "extra": true } } }
+      "negative": {
+        "unexpected-argument": { "at": [], "value": { "extra": true } },
+        "legacy-cursor": { "at": [], "value": { "sinceId": "sample-event" } }
+      }
     }
   },
   "events.response": {
@@ -275,7 +290,7 @@
         "node": "sample-node",
         "client": "sample-client",
         "type": "refuse",
-        "reason": "PoolExhausted"
+        "reason": "PoolMemoryExhausted"
       },
       "negative": { "client-only-reason": { "at": ["reason"], "value": "ContractMismatch" } }
     },

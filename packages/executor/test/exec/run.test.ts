@@ -1,3 +1,4 @@
+import { decodeDataPlaneError } from "@cell/contract";
 import { type ExecOptions, type ExecResult, runExec } from "@cell/executor";
 import { expect, test } from "bun:test";
 
@@ -308,7 +309,23 @@ test("cancellation kills the unit and does not await foreground exit", async () 
   expect(unit.spawns[0]?.signal.aborted).toBe(true);
   clock.advance(1000);
   expect(await result).toEqual({ sshExit: 65, retireSlot: false });
-  expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Lease ended@@\n");
+  expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Invalid lease@@\n");
+});
+
+// Kills: emitting a lease invalid error that the contract decoder rejects.
+test("lease cancellation emits a decodable error", async () => {
+  const { options, abort, stderr, clock } = fixture();
+  const result = runExec(options);
+  await turn();
+  abort.abort("lease_invalid");
+  await turn();
+  clock.advance(1000);
+  const outcome = await result;
+  expect(decodeDataPlaneError(payload(stderr), outcome.sshExit)).toEqual({
+    code: "lease_invalid",
+    sshExit: 65,
+    message: "Invalid lease",
+  });
 });
 
 // Kills: waiting for output EOF before kill or awaiting pipe cancellation/EOF without a bound.
@@ -369,7 +386,7 @@ test("cancellation during spawn waits for force-stop, not for spawn", async () =
   expect(payload(stderr)).toBe("");
   unit.killing.resolve(undefined);
   expect(await result).toEqual({ sshExit: 65, retireSlot: false });
-  expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Lease ended@@\n");
+  expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Invalid lease@@\n");
 });
 
 // Kills: letting cancellation bypass in-progress cleanup or reporting the child result after preemption.
