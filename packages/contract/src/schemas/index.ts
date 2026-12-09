@@ -11,7 +11,7 @@ export {
   uniqueClaimKeys,
 } from "./claims.js";
 export * from "./control-plane.js";
-export { hasNoCredentialContent } from "./credential-policy.js";
+export { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
 export {

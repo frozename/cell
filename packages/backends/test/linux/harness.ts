@@ -1,6 +1,7 @@
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
@@ -39,6 +40,9 @@ type BadInspection =
   | "pids";
 
 interface HarnessSettings {
+  readonly workspaceSync?: boolean;
+  readonly workspaceHelperScript?: string;
+  readonly workspaceStagingTimeoutMs?: number;
   readonly initName?: string;
   readonly output?: string;
   readonly streamBytes?: number;
@@ -198,11 +202,37 @@ function cleanupResponse(
   return ":";
 }
 
+function unshareResponse(settings: HarnessSettings): string {
+  if (settings.workspaceSync !== true) return `exit ${String(settings.exitCode ?? 0)}`;
+  const fixture = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
+  return `
+    if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
+    case "$5" in
+      */workspace-helper.ts)
+        if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" ;;
+    esac
+    shift 2; exec "$@"`;
+}
+
 function removalResponse(settings: HarnessSettings, removed: string): string {
   if (settings.removeFailure === true) return "exit 125";
   if (settings.missingOnRepeatRemoval === true)
     return `if [ -f '${removed}' ]; then /usr/bin/printf 'no such container' >&2; exit 1; fi; : > '${removed}'`;
   return `exit ${String(settings.exitCode ?? 0)}`;
+}
+
+function timeoutOptions(
+  settings: HarnessSettings,
+): Pick<HarnessSettings, "probeInfoTimeoutMs" | "workspaceStagingTimeoutMs"> {
+  return {
+    ...(settings.probeInfoTimeoutMs === undefined
+      ? {}
+      : { probeInfoTimeoutMs: settings.probeInfoTimeoutMs }),
+    ...(settings.workspaceStagingTimeoutMs === undefined
+      ? {}
+      : { workspaceStagingTimeoutMs: settings.workspaceStagingTimeoutMs }),
+  };
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -239,6 +269,8 @@ case "$1" in
   start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removalResponse(settings, join(root, "removed"))} ;;
   restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
+  pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
+  unshare) ${unshareResponse(settings)} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
@@ -303,9 +335,7 @@ esac
       }),
       idSource: (): string => "fake-probe",
       envAllowlist: settings.envAllowlist ?? ["CI"],
-      ...(settings.probeInfoTimeoutMs === undefined
-        ? {}
-        : { probeInfoTimeoutMs: settings.probeInfoTimeoutMs }),
+      ...timeoutOptions(settings),
       ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
     });
   } catch (error) {
@@ -333,5 +363,12 @@ export async function rejectionReason(promise: Promise<unknown>): Promise<string
   return await promise.then(
     () => "resolved",
     (error: unknown) => String(error),
+  );
+}
+
+export async function failure(promise: Promise<unknown>): Promise<unknown> {
+  return await promise.then(
+    () => undefined,
+    (error: unknown) => error,
   );
 }

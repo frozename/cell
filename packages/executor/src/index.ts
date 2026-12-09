@@ -19,5 +19,6 @@ export type {
   IsolationLeaseOptions,
   IsolationSpawnOptions,
   IsolationUnit,
+  WorkspaceStorageBudget,
 } from "./exec/types.js";
 export * from "./workspace/index.js";

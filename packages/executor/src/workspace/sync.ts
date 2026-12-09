@@ -44,6 +44,13 @@ export type WorkspacePublisher = (
 export interface WorkspaceApplier {
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
+  /** Keep exclusive writer access from the first mutation through the manifest commit. */
+  applyBatch?(
+    remove: readonly string[],
+    entries: readonly ArchiveEntry[],
+    signal: AbortSignal,
+    commit: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void>;
 }
 
 export interface ArchiveReader {
@@ -426,6 +433,50 @@ export class WorkspaceSync {
     return canonical.entries;
   }
 
+  private async publishPlan(
+    plan: Plan,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.checkLease(leaseState, signal);
+    const commit = await this.untilTermination(
+      this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal),
+      signal,
+    );
+    const candidate: unknown = commit;
+    this.checkLease(leaseState, signal);
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      !("commit" in candidate) ||
+      typeof candidate.commit !== "function"
+    )
+      reject();
+    if (!commit.commit()) reject();
+    this.checkLease(leaseState, signal);
+  }
+
+  private async applyAndPublish(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.applier.applyBatch !== undefined) {
+      await this.untilTermination(
+        this.applier.applyBatch(plan.response.remove, entries, signal, (active) =>
+          this.publishPlan(plan, leaseState, active),
+        ),
+        signal,
+      );
+      return;
+    }
+    await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
+    this.checkLease(leaseState, signal);
+    await this.untilTermination(this.applier.installEntries(entries, signal), signal);
+    await this.publishPlan(plan, leaseState, signal);
+  }
+
   async apply(
     lease: string,
     leaseState: () => LeaseState,
@@ -468,24 +519,7 @@ export class WorkspaceSync {
       this.ready = false;
       this.generation += 1;
       this.needsInspection = true;
-      await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
-      this.checkLease(leaseState, signal);
-      await this.untilTermination(this.applier.installEntries(entries, signal), signal);
-      this.checkLease(leaseState, signal);
-      const commit = await this.untilTermination(
-        this.publish(structuredClone(plan.manifest), lease, leaseState, signal),
-        signal,
-      );
-      const candidate: unknown = commit;
-      this.checkLease(leaseState, signal);
-      if (
-        typeof candidate !== "object" ||
-        candidate === null ||
-        !("commit" in candidate) ||
-        typeof candidate.commit !== "function"
-      )
-        reject();
-      if (!commit.commit()) reject();
+      await this.applyAndPublish(plan, entries, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.needsInspection = false;

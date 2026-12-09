@@ -72,7 +72,7 @@ export function confinedPath(path: string, root: string): boolean {
 
 export async function confinedWorkspace(path: string, root: string): Promise<string> {
   const invalid =
-    "lease workspace root must be an existing directory beneath the configured workspaces root";
+    "lease workspace root must be an existing direct child of the configured workspaces root";
   if (!confinedPath(path, root)) throw new Error(invalid);
   let workspace: string;
   let realRoot: string;
@@ -81,7 +81,10 @@ export async function confinedWorkspace(path: string, root: string): Promise<str
   } catch {
     throw new Error(invalid);
   }
-  if (!confinedPath(workspace, realRoot)) throw new Error(invalid);
+  // A nested mount could expose another lease's staging sibling.
+  const leaf = relative(realRoot, workspace);
+  if (!confinedPath(workspace, realRoot) || leaf.includes(sep) || leaf === ".stage")
+    throw new Error(invalid);
   return workspace;
 }
 
