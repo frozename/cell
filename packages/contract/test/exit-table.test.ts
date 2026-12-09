@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { readFixture, readFixtureBytes } from "./fixture.js";
 
 const REQUIRED_FIELDS = ["id", "rc", "penumbra_verdict", "stream", "text", "v1_new"];
-const FIXTURE_SHA256 = "9918db153f29c491045145af7cb6fc27c64c11a7c206f9d589859709fa905e3b";
+const FIXTURE_SHA256 = "8489e8578567916f7bc698e4a351a4fb2c5b1c364406c9fb8d4e11af0420381e";
 
 async function rows(): Promise<Record<string, unknown>[]> {
   const fixture: unknown = await readFixture();

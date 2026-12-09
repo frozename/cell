@@ -2,15 +2,30 @@ import * as contract from "@cell/contract";
 import { expect, test } from "bun:test";
 
 const invalidValues = [undefined, "other", { reason: "Draining", extra: true }];
+
+// Kills: retaining obsolete admission dimensions or omitting the new fixed DEFER tokens.
+test("refusal dimensions and fixed defer tokens follow the draft", () => {
+  for (const value of ["PoolMemoryExhausted", "CpuQuotaExhausted", "HostMemoryHeadroomLow"]) {
+    expect(contract.NodeSandboxRefusalSchema.safeParse(value).success).toBe(true);
+    expect(contract.SandboxRefusalSchema.safeParse(value).success).toBe(true);
+  }
+  for (const value of ["PoolExhausted", "CpuSlotsExhausted", "NoMemoryHeadroom"]) {
+    expect(contract.NodeSandboxRefusalSchema.safeParse(value).success).toBe(false);
+    expect(contract.SandboxRefusalSchema.safeParse(value).success).toBe(false);
+  }
+  for (const value of ["repo_not_allowed", "toolchain_unsupported"]) {
+    expect(contract.DeferReasonSchema.safeParse(value).success).toBe(true);
+  }
+});
 const nodeRefusals = [
   "SandboxDisabled",
   "KindNotOffered",
   "ClassUnknown",
   "FlavourUnavailable",
   "ToolchainMissing",
-  "PoolExhausted",
-  "NoMemoryHeadroom",
-  "CpuSlotsExhausted",
+  "PoolMemoryExhausted",
+  "HostMemoryHeadroomLow",
+  "CpuQuotaExhausted",
   "ConcurrencyCap",
   "LoadHigh",
   "SwapHigh",
@@ -28,7 +43,16 @@ const cases = [
   ["NodeSandboxRefusalSchema", nodeRefusals, [...invalidValues, "ContractMismatch"]],
   [
     "DeferReasonSchema",
-    [...refusals, "transport", "preempted", "client_error", "ssh", "disabled"],
+    [
+      ...refusals,
+      "transport",
+      "preempted",
+      "client_error",
+      "ssh",
+      "disabled",
+      "repo_not_allowed",
+      "toolchain_unsupported",
+    ],
     [...invalidValues, "lease_invalid"],
   ],
   [

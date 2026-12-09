@@ -157,7 +157,7 @@
     "refusal": {
       "positive": {
         "ok": false,
-        "reason": "PoolExhausted",
+        "reason": "PoolMemoryExhausted",
         "detail": "busy",
         "retryAfterMs": 2000
       },
@@ -167,7 +167,7 @@
       }
     },
     "refusal-without-retry": {
-      "positive": { "ok": false, "reason": "PoolExhausted", "detail": "busy" },
+      "positive": { "ok": false, "reason": "PoolMemoryExhausted", "detail": "busy" },
       "negative": {}
     }
   },
@@ -275,7 +275,7 @@
         "node": "sample-node",
         "client": "sample-client",
         "type": "refuse",
-        "reason": "PoolExhausted"
+        "reason": "PoolMemoryExhausted"
       },
       "negative": { "client-only-reason": { "at": ["reason"], "value": "ContractMismatch" } }
     },

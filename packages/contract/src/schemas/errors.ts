@@ -6,9 +6,9 @@ const nodeRefusals = [
   "ClassUnknown",
   "FlavourUnavailable",
   "ToolchainMissing",
-  "PoolExhausted",
-  "NoMemoryHeadroom",
-  "CpuSlotsExhausted",
+  "PoolMemoryExhausted",
+  "HostMemoryHeadroomLow",
+  "CpuQuotaExhausted",
   "ConcurrencyCap",
   "LoadHigh",
   "SwapHigh",
@@ -31,6 +31,8 @@ export const DeferReasonSchema = z.enum([
   "client_error",
   "ssh",
   "disabled",
+  "repo_not_allowed",
+  "toolchain_unsupported",
 ]);
 
 const exit65 = ["reject", "lease_invalid", "quota"] as const;
