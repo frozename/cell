@@ -2,30 +2,37 @@ import { checkHello, SUITE_CONTRACT } from "@cell/conformance";
 import { CONTRACT_VERSION } from "@cell/contract";
 import { expect, test } from "bun:test";
 
-const hello = {
-  protocol: 3,
-  contract: CONTRACT_VERSION,
-  flavour: "linux-container",
-  toolchains: { bun: [] },
-  root: "/",
-  verbs: ["hello"],
-};
-// Kills: pinning the suite to a different version or rejecting a valid hello.
-test("accepts a conforming hello", () => {
+const hello =
+  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}';
+// Kills: serializing raw hello wire text before parsing it.
+test("accepts a conforming raw hello", () => {
   expect(SUITE_CONTRACT).toBe(CONTRACT_VERSION);
   expect(checkHello(hello)).toEqual([]);
 });
-// Kills: accepting malformed or unsupported discovery replies.
-test("rejects malformed hello answers", () => {
-  for (const answer of [
-    { ...hello, protocol: 4 },
-    { ...hello, protocol: undefined },
-    { ...hello, root: "relative" },
-    { ...hello, verbs: ["hello", "hello"] },
-    { ...hello, toolchains: {} },
-    { ...hello, extra: true },
-    { ...hello, contract: "v2" },
+// Kills: accepting duplicate keys or malformed hello fields.
+test("rejects malformed hello wire text", () => {
+  for (const text of [
+    hello.replace('"protocol":3', '"protocol":3,"protocol":3'),
+    hello.replace('"bun":[]', '"bun":[],"bun":[]'),
+    hello.replace('"contract":"v1",', ""),
+    hello.replace('"contract":"v1"', '"contract":"bad"'),
+    hello.replace('"protocol":3,', ""),
+    hello.replace('"protocol":3', '"protocol":"3"'),
+    hello.replace('"root":"/"', '"root":"relative"'),
+    hello.replace('["hello"]', '["hello","hello"]'),
+    hello.replace('"bun":[]', '"bun":["bad"]'),
+    hello.replace('"bun":[]', '"bun":[],"extra":true'),
+    hello.replace('"root":"/"', '"root":"/","extra":true'),
+    hello.replace('["hello"]', '["unknown"]'),
+  ])
+    expect(checkHello(text).length).toBeGreaterThan(0);
+});
+// Kills: treating supported-format but unsupported versions as transport failures.
+test("reports unsupported versions as contract mismatches", () => {
+  for (const text of [
+    hello.replace('"v1"', '"v2"'),
+    hello.replace('"protocol":3', '"protocol":4'),
   ]) {
-    expect(checkHello(answer).length).toBeGreaterThan(0);
+    expect(checkHello(text)[0]?.detail).toContain("ContractMismatch");
   }
 });

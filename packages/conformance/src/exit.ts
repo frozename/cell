@@ -51,23 +51,28 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
   const marker = "sandbox-exec: bun timed out after 300s\n";
   const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
   const cases = [
-    ["valid", marker + trailer, argv, 300, "timeout"],
-    ["argv", marker + trailer, ["other"], 300, "transport-error"],
-    ["seconds", marker + trailer, argv, 301, "transport-error"],
+    ["valid", 124, marker + trailer, argv, 300, "timeout"],
+    ["non-124", 0, marker + "@@SANDBOX-RC 0 0 0 0@@\n", argv, 300, "transport-error"],
+    ["mismatch", 0, marker + trailer, argv, 300, "transport-error"],
+    ["no-marker", 124, trailer, argv, 300, "not-timeout"],
+    ["argv", 124, marker + trailer, ["other"], 300, "transport-error"],
+    ["seconds", 124, marker + trailer, argv, 301, "transport-error"],
     [
       "escaping",
+      124,
+
       "sandbox-exec: \\u0062un timed out after 300s\n" + trailer,
       argv,
       300,
       "transport-error",
     ],
-    ["lf", marker.trimEnd() + trailer, argv, 300, "transport-error"],
-    ["trailer", marker, argv, 300, "transport-error"],
-    ["misplaced", marker + "child\n" + trailer, argv, 300, "transport-error"],
-    ["duplicate", marker + marker + trailer, argv, 300, "transport-error"],
+    ["lf", 124, marker.trimEnd() + trailer, argv, 300, "transport-error"],
+    ["trailer", 124, marker, argv, 300, "transport-error"],
+    ["misplaced", 124, marker + "child\n" + trailer, argv, 300, "transport-error"],
+    ["duplicate", 124, marker + marker + trailer, argv, 300, "transport-error"],
   ] as const;
-  for (const [name, text, command, timeout, expected] of cases) {
-    if (candidate.nodeTimeout(124, text, command, timeout).kind !== expected)
+  for (const [name, rc, text, command, timeout, expected] of cases) {
+    if (candidate.nodeTimeout(rc, text, command, timeout).kind !== expected)
       violations.push({ check: `timeout.${name}`, detail: `expected ${expected}` });
   }
   return violations;

@@ -1,4 +1,5 @@
 import { type CandidateAdapter, checkExitTable } from "@cell/conformance";
+import { EXIT_TABLE } from "@cell/contract";
 import { interpretExit, interpretRunner, isNodeTimeout } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
@@ -53,4 +54,27 @@ test("reports an LF-insensitive timeout adapter", () => {
       isNodeTimeout(rc, stderr.replace("s@@SANDBOX-RC", "s\n@@SANDBOX-RC"), argv, seconds),
   };
   expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.lf");
+});
+
+// Kills: accepting a valid timeout marker when the SSH exit code is not 124.
+test("reports an adapter that ignores the SSH exit code", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      rc === 0 && stderr.includes("timed out")
+        ? { kind: "timeout" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.non-124");
+});
+
+// Kills: exporting a mutable exit table or mutable nested verdicts.
+test("freezes the exported exit table deeply", () => {
+  expect(Object.isFrozen(EXIT_TABLE)).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0])).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0]?.penumbra_verdict)).toBe(true);
+  expect(Object.isFrozen(EXIT_TABLE[0]?.argv)).toBe(true);
+  expect(Reflect.set(EXIT_TABLE[0]?.argv ?? [], "0", "changed")).toBe(false);
+  expect(() => Reflect.set(EXIT_TABLE, "0", null)).not.toThrow();
+  expect(Reflect.set(EXIT_TABLE, "0", null)).toBe(false);
 });

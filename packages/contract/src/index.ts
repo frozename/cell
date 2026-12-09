@@ -21,4 +21,12 @@ export function isFlavour(value: string): value is Flavour {
 export * from "./markers.js";
 export * from "./schemas/index.js";
 
-export const EXIT_TABLE = exitTable.rows;
+export const EXIT_TABLE = Object.freeze(
+  exitTable.rows.map((row) =>
+    Object.freeze({
+      ...row,
+      argv: Object.freeze([...row.argv]),
+      penumbra_verdict: Object.freeze({ ...row.penumbra_verdict }),
+    }),
+  ),
+);

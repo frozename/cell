@@ -6,9 +6,9 @@ import type { ConformanceViolation } from "./types.js";
 export * from "./exit.js";
 export const SUITE_CONTRACT: ContractVersion = CONTRACT_VERSION;
 
-export function checkHello(answer: unknown): readonly ConformanceViolation[] {
+export function checkHello(answer: string): readonly ConformanceViolation[] {
   try {
-    parseHello(JSON.stringify(answer));
+    parseHello(answer);
     return [];
   } catch (error: unknown) {
     return [{ check: "hello", detail: String(error) }];
