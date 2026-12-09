@@ -179,16 +179,20 @@ async function supervise(
     if (end !== undefined && end.kind !== "exit") {
       controller.abort();
     }
+    const stoppedOnEnd =
+      end !== undefined && cancellation === undefined ? killOnEnd(options, end, kill) : true;
+    // A lease-wide cancellation can supersede an in-flight invocation stop.
     const [killed, drained] = await Promise.all([
-      end !== undefined && cancellation === undefined ? killOnEnd(options, end, kill) : true,
+      Promise.race([stoppedOnEnd, cancelled.promise]),
       output.drain(clock),
     ]);
     if (cancellation !== undefined) {
       const stopped = await cancellation.stopped;
-      return finalize({ kind: "error", code: cancellation.code }, !killed || !stopped);
+      return finalize({ kind: "error", code: cancellation.code }, !stopped);
     }
-    if (!killed || !drained || end === undefined || end.kind === "failed") {
-      return finalize({ kind: "error", code: "unavailable" }, !killed);
+    const stopFailed = killed !== true;
+    if (stopFailed || !drained || end === undefined || end.kind === "failed") {
+      return finalize({ kind: "error", code: "unavailable" }, stopFailed);
     }
     const timedOut = end.kind === "timeout";
     return finalize({

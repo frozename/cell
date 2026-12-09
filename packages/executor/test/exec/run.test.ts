@@ -1,4 +1,4 @@
-import { type ExecOptions, runExec } from "@cell/executor";
+import { type ExecOptions, type ExecResult, runExec } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import { FakeBackend, FakeClock } from "./fakes.js";
@@ -207,13 +207,49 @@ test.each(["\\", "@@SANDBOX-", "sandbox-exec: "])(
   },
 );
 
-// Kills: dropping or escaping an incomplete marker at the cap or failing to separate its trailer.
-test("flushes only the retained part of an incomplete stderr marker at the cap", async () => {
+// Kills: classifying truncated stderr by retained bytes only or escaping every truncated candidate.
+test.each([
+  [["@@SANDBOX-RC 0 0 0 0@@\n"], "\\@@SA"],
+  [["@@SA", "NDB", "OX-RC 0 0 0 0@@\n"], "\\@@SA"],
+  [["@@SA", "ND", "Y\n@@SANDBOX-"], "@@SA"],
+])("classifies a capped stderr prefix from child chunks %j", async (chunks, retained) => {
   const { options, unit, stderr } = fixture({ outputMaxBytes: 4 });
   const result = runExec(options);
-  line(unit.stderr, "@@SANDBOX-RC 0 0 0 0@@\n");
+  for (const chunk of chunks) {
+    line(unit.stderr, chunk);
+    await turn();
+  }
+  expect(payload(stderr)).toBe(retained);
+  unit.closePipes();
+  unit.exit();
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+  expect(payload(stderr)).toBe(
+    `${retained}\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 0 0 0.125 42@@\n`,
+  );
+});
+
+// Kills: flushing an undecided stderr prefix when stdout fills the cap or forwarding discarded LF.
+test("stdout can fill the cap while stderr still needs classification", async () => {
+  const { options, unit, stdout, stderr } = fixture({ outputMaxBytes: 5 });
+  const result = runExec(options);
+  line(unit.stderr, "@@SA");
   await turn();
-  expect(payload(stderr)).toBe("@@SA");
+  line(unit.stdout, "ab");
+  await turn();
+  expect(payload(stdout)).toBe("a");
+  expect(payload(stderr)).toBe("");
+  line(unit.stderr, "NDBOX-RC 0 0 0 0@@\n");
+  unit.closePipes();
+  unit.exit();
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+  expect(payload(stderr)).toBe("\\@@SA\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 0 0 0.125 42@@\n");
+});
+
+// Kills: dropping an undecided capped prefix on EOF or escaping a prefix the child never completed.
+test("flushes a capped incomplete stderr prefix unescaped at EOF", async () => {
+  const { options, unit, stderr } = fixture({ outputMaxBytes: 4 });
+  const result = runExec(options);
+  line(unit.stderr, "@@SANDB");
   unit.closePipes();
   unit.exit();
   expect(await result).toEqual({ sshExit: 0, retireSlot: false });
@@ -374,6 +410,50 @@ test("preemption during a terminal timeout waits for the whole unit to stop", as
   expect(await result).toEqual({ sshExit: 69, retireSlot: false });
   expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
 });
+
+// Kills: waiting for or combining the outcome of a superseded group kill with the whole-unit stop.
+test.each([
+  ["pending", false],
+  ["rejected before preemption", false],
+  ["rejected after preemption", false],
+  ["pending", true],
+])(
+  "preemption supersedes a %s group kill with whole-unit failure %j",
+  async (group, retireSlot) => {
+    const { options, unit, abort, clock, stderr } = fixture({}, "scratch");
+    unit.stallGroupKill = true;
+    unit.stallKill = true;
+    let settled: ExecResult | undefined;
+    void runExec(options).then((result) => {
+      settled = result;
+    });
+    clock.advance(5000);
+    await turn();
+    expect(unit.kills).toStrictEqual(["invocation"]);
+    if (group === "rejected before preemption") {
+      unit.killingGroup.reject(new Error("Group stop failed"));
+      await turn();
+    }
+    abort.abort("preempted");
+    unit.closePipes();
+    await turn();
+    expect(unit.kills).toStrictEqual(["invocation", undefined]);
+    expect(settled).toBeUndefined();
+    expect(payload(stderr)).toBe("");
+    if (retireSlot) {
+      unit.killing.reject(new Error("Whole-unit stop failed"));
+    } else {
+      unit.killing.resolve(undefined);
+    }
+    await turn();
+    expect(settled).toEqual({ sshExit: 69, retireSlot });
+    expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
+    if (group === "rejected after preemption") {
+      unit.killingGroup.reject(new Error("Group stop failed"));
+      await turn();
+    }
+  },
+);
 
 // Kills: swallowing a rejected kill or losing the original cancellation code on cleanup failure.
 test("reports that a slot must be retired if a cancellation kill rejects", async () => {

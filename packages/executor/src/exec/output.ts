@@ -13,6 +13,7 @@ class StderrLines {
   private readonly write: Sink;
   private marker: Uint8Array | undefined;
   private matched = 0;
+  private retained = 0;
   private atStart = true;
 
   constructor(write: Sink) {
@@ -23,7 +24,7 @@ class StderrLines {
     return !this.atStart;
   }
 
-  private consumePrefix(bytes: Uint8Array): number {
+  private consumePrefix(bytes: Uint8Array, retain: boolean): number {
     let index = 0;
     while (index < bytes.length && this.atStart) {
       const byte = bytes[index];
@@ -35,6 +36,9 @@ class StderrLines {
       }
       this.marker = marker;
       this.matched += 1;
+      if (retain) {
+        this.retained = this.matched;
+      }
       index += 1;
       if (this.matched === marker.length) {
         this.write(Uint8Array.of(0x5c));
@@ -45,7 +49,7 @@ class StderrLines {
   }
 
   private writePart(bytes: Uint8Array, endsLine: boolean): void {
-    const consumed = this.atStart ? this.consumePrefix(bytes) : 0;
+    const consumed = this.atStart ? this.consumePrefix(bytes, true) : 0;
     if (consumed < bytes.length) {
       this.write(bytes.subarray(consumed));
       this.atStart = false;
@@ -53,7 +57,7 @@ class StderrLines {
     this.atStart ||= endsLine;
   }
 
-  push(bytes: Uint8Array): void {
+  private pushRetained(bytes: Uint8Array): void {
     let start = 0;
     while (start < bytes.length) {
       const lf = bytes.indexOf(LF, start);
@@ -63,11 +67,22 @@ class StderrLines {
     }
   }
 
+  push(bytes: Uint8Array, count: number): void {
+    if (count > 0) {
+      this.pushRetained(bytes.subarray(0, count));
+    }
+    if (this.marker !== undefined && count < bytes.length) {
+      // Discarded bytes may finish classifying a line, but must never reach the sink.
+      this.consumePrefix(bytes.subarray(count), false);
+    }
+  }
+
   finish(): void {
     if (this.marker !== undefined) {
-      this.write(this.marker.slice(0, this.matched));
+      this.write(this.marker.slice(0, this.retained));
       this.marker = undefined;
       this.matched = 0;
+      this.retained = 0;
       this.atStart = false;
     }
   }
@@ -100,11 +115,15 @@ export class ExecOutput {
       return;
     }
     this.draining = Promise.all([
-      this.read(child.stdout, this.options.stdout),
+      this.read(child.stdout, (bytes, count) => {
+        if (count > 0) {
+          this.options.stdout(bytes.subarray(0, count));
+        }
+      }),
       this.read(
         child.stderr,
-        (bytes) => {
-          this.stderr.push(bytes);
+        (bytes, count) => {
+          this.stderr.push(bytes, count);
         },
         () => {
           this.stderr.finish();
@@ -113,21 +132,9 @@ export class ExecOutput {
     ]).then(() => undefined);
   }
 
-  private forward(chunk: Uint8Array, write: Sink): void {
-    const count = Math.min(chunk.length, this.remaining);
-    if (count === 0) {
-      return;
-    }
-    this.remaining -= count;
-    write(chunk.subarray(0, count));
-    if (this.remaining === 0) {
-      this.stderr.finish();
-    }
-  }
-
   private async read(
     stream: ReadableStream<Uint8Array>,
-    write: Sink,
+    write: (bytes: Uint8Array, count: number) => void,
     onEnd?: () => void,
   ): Promise<void> {
     try {
@@ -137,7 +144,9 @@ export class ExecOutput {
       });
       let chunks = 0;
       for (let item = await reader.read(); !item.done && !this.sealed; item = await reader.read()) {
-        this.forward(item.value, write);
+        const count = Math.min(item.value.length, this.remaining);
+        this.remaining -= count;
+        write(item.value, count);
         chunks += 1;
         if (chunks % 32 === 0) {
           // An always-readable pipe must not monopolize the event loop past a deadline.
