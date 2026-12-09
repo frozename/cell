@@ -49,7 +49,7 @@ function formatMount(mount: ProbeMount): string {
   const source = (mount.Source ?? "missing").slice(0, 160);
   const destination = (mount.Destination ?? "missing").slice(0, 160);
   const options = (mount.Options ?? []).slice(0, 12).map((option) => option.slice(0, 40));
-  return `{Source:${source},Destination:${destination},RW:${String(mount.RW)},Options:[${options.join(",")}]}`;
+  return `{Type:${(mount.Type ?? "missing").slice(0, 16)},Source:${source},Destination:${destination},RW:${String(mount.RW)},Options:[${options.join(",")}]}`;
 }
 
 export function probeMountsReason(
@@ -78,17 +78,11 @@ export function probeMountsReason(
       Type: "bind",
       Source: dependenciesRealpath,
       Destination: "/workspace/node_modules",
+      // Podman reports read-only binds as RW:false; it does not list "ro" in Options.
       RW: false,
-      Options: ["ro", "nosuid", "nodev"],
+      Options: ["nosuid", "nodev"],
     },
-    { Type: "tmpfs", Source: "tmpfs", Destination: "/tmp", RW: true, Options: [] },
-    {
-      Type: "tmpfs",
-      Source: "tmpfs",
-      Destination: "/home/sandbox",
-      RW: true,
-      Options: [],
-    },
+    // tmpfs mounts are not listed in Mounts; they are checked through HostConfig.Tmpfs below.
   ];
   if (config.Binds.length !== 2)
     return `probe mount check: observed ${String(config.Binds.length)} binds; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;

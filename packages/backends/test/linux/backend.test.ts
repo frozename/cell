@@ -78,28 +78,15 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           Source: join(canonicalRoot, "workspaces", "probe-fake-probe"),
           Destination: "/workspace",
           RW: true,
-          Options: ["rprivate", "nodev", "rbind", "nosuid"],
+          Options: ["nosuid", "nodev", "rbind"],
         },
         {
           Type: "bind",
           Source: join(canonicalRoot, "dependencies"),
           Destination: "/workspace/node_modules",
           RW: settings.badInspection === "dependency-rw",
-          Options: ["rprivate", "nodev", "ro", "rbind", "nosuid"],
-        },
-        {
-          Type: "tmpfs",
-          Source: "tmpfs",
-          Destination: "/tmp",
-          RW: true,
-          Options: ["rw", "nosuid", "nodev"],
-        },
-        {
-          Type: "tmpfs",
-          Source: "tmpfs",
-          Destination: "/home/sandbox",
-          RW: true,
-          Options: ["rw", "nosuid", "nodev"],
+          // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
+          Options: ["nosuid", "nodev", "rbind"],
         },
         ...(settings.badInspection === "extra-mount"
           ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
