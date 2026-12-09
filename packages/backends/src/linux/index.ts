@@ -412,8 +412,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (initCheck.code !== 0)
       return `Podman --init is unavailable: ${podmanFailure("Podman init probe", initCheck).message}`;
     if (initCheck.outputLimitReached) throw new Error("Podman init probe output truncated");
-    if (text(initCheck.stdout).trim() !== "catatonit")
-      return `Podman --init probe expected catatonit as PID 1, observed ${text(initCheck.stdout).trim().slice(0, 120) || "empty output"}`;
+    // Podman bind-mounts its init (catatonit) as /run/podman-init, so PID 1 reports either name.
+    const initName = text(initCheck.stdout).trim();
+    if (initName !== "podman-init" && initName !== "catatonit")
+      return `Podman --init probe expected podman-init or catatonit as PID 1, observed ${initName.slice(0, 120) || "empty output"}`;
     return undefined;
   }
 

@@ -36,6 +36,7 @@ type BadInspection =
   | "pids";
 
 interface HarnessSettings {
+  readonly initName?: string;
   readonly output?: string;
   readonly stderr?: string;
   readonly exitCode?: number;
@@ -193,7 +194,7 @@ case "$1" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
-      */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : "/usr/bin/printf 'catatonit\\n'; exit 0"} ;;
+      */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
@@ -647,6 +648,18 @@ test("reports a clear unavailable reason when Podman init cannot run", async () 
     const probe = await state.backend.probe();
     expect(probe.available).toBe(false);
     expect(probe.detail).toContain("Podman --init is unavailable");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the probe accepts any PID 1 instead of Podman's init.
+test("reports unavailable when PID 1 is not Podman's init", async () => {
+  const state = await harness({ initName: "sleep" });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(false);
+    expect(probe.detail).toContain("observed sleep");
   } finally {
     await cleanup(state.root);
   }
