@@ -346,7 +346,7 @@ test("does not mark ready after a refused commit", async () => {
   expect(sync.isReady()).toBe(false);
 });
 
-// Kills: applying the permission-mask constraint to ignored symlink manifest modes.
+// Kills: rejecting valid symlink manifest modes.
 test("ignores the symlink mode in the manifest", () => {
   const { sync } = fixture();
   const link: ManifestEntry = {
@@ -355,7 +355,7 @@ test("ignores the symlink mode in the manifest", () => {
     link: "a",
     size: 0,
     mtime: 1000,
-    mode: 0o4777,
+    mode: 0o777,
   };
   expect(planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [link]).need).toEqual(
     ["link"],
@@ -501,8 +501,8 @@ test("enforces remaining storage before mutation", async () => {
   ).toHaveProperty("code", "quota");
 });
 
-// Kills: validating an accessor then applying a different value.
-test("copies archive data before validating it", async () => {
+// Kills: evaluating an archive accessor before validation.
+test("rejects archive data accessors without invoking them", async () => {
   const { sync, calls } = fixture();
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const plan = sync.plan("lease", query, [file]);
@@ -510,13 +510,17 @@ test("copies archive data before validating it", async () => {
   const upload = {
     ...entry,
     get data(): Uint8Array {
-      return new Uint8Array([++count === 1 ? 97 : 98]);
+      count++;
+      return data;
     },
-    extra: (): undefined => undefined,
   };
-  await sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([upload]));
-  expect(calls[0]?.uploads[0]?.data[0]).toBe(97);
-  expect(count).toBe(1);
+  expect(
+    await failure(
+      sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([upload])),
+    ),
+  ).toBeInstanceOf(SyncReject);
+  expect(calls).toEqual([]);
+  expect(count).toBe(0);
 });
 
 // Kills: starting installation before removal resolves or omitting the old type-change path.

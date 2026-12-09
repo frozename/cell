@@ -81,67 +81,31 @@ async function failure(operation: Promise<unknown>): Promise<unknown> {
   }
 }
 
-// Kills: creating a plan after the lease expires during manifest canonicalization.
+// Kills: omitting the lease check after manifest validation.
 test("rechecks expiry after manifest validation", () => {
-  const { sync, advance } = fixture();
-  const desired = Array.from({ length: 30000 }, (_, index) => ({
-    ...file,
-    get path(): string {
-      if (index === 29999) advance(100);
-      return `file${String(index)}`;
-    },
-  }));
-  expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), desired)).toThrow(
-    SyncLeaseInvalid,
-  );
+  let checks = 0;
+  const { sync } = fixture();
+  expect(() =>
+    sync.plan("lease", () => ({ state: ++checks >= 2 ? "released" : "active", expiresAt: 100 }), [
+      file,
+    ]),
+  ).toThrow(SyncLeaseInvalid);
 });
 
-// Kills: reporting a stale plan or conflict after lease termination during archive canonicalization.
-test("lease termination precedes stale plan and conflict after canonicalization", async () => {
-  for (const conflict of [false, true]) {
-    let active = true;
-    let finish = (): void => undefined;
-    let started = (): void => undefined;
-    const pendingRemoval = new Promise<void>((resolve) => {
-      started = resolve;
-    });
-    const sync = new WorkspaceSync(
-      () => 0,
-      () => "plan",
-      {
-        removeEntries: (): Promise<void> =>
-          new Promise<void>((resolve) => {
-            finish = resolve;
-            started();
-          }),
-        installEntries: (): Promise<void> => Promise.resolve(),
-      },
-      () => Promise.resolve({ commit: () => true }),
-    );
-    const query = (): LeaseState => ({ state: active ? "active" : "released", expiresAt: 100 });
-    const plan = sync.plan("lease", query, [file]);
-    const signal = new AbortController().signal;
-    const first = conflict
-      ? sync.apply("lease", query, signal, plan.planId, 10, reader([entry]))
-      : undefined;
-    if (conflict) await pendingRemoval;
-    const upload = {
-      ...entry,
-      get path(): string {
-        active = false;
-        return "a";
-      },
-    };
-    expect(
-      await failure(
-        sync.apply("lease", query, signal, conflict ? plan.planId : "stale", 10, reader([upload])),
-      ),
-    ).toBeInstanceOf(SyncLeaseInvalid);
-    if (first !== undefined) {
-      finish();
-      await failure(first);
-    }
-  }
+// Kills: reporting a stale plan after termination while reading the archive.
+test("lease termination precedes a stale plan after reading", async () => {
+  let active = true;
+  const { sync } = fixture();
+  const query = (): LeaseState => ({ state: active ? "active" : "released", expiresAt: 100 });
+  const source: ArchiveReader = {
+    read: () => {
+      active = false;
+      return Promise.resolve({ bytes: 10, entries: [entry] });
+    },
+  };
+  expect(
+    await failure(sync.apply("lease", query, new AbortController().signal, "stale", 10, source)),
+  ).toBeInstanceOf(SyncLeaseInvalid);
 });
 
 // Kills: removing any of the plan, invalidate, or apply busy guards during a live mutation.

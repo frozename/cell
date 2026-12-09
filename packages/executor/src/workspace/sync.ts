@@ -15,6 +15,7 @@ export interface ArchiveEntry {
   link?: string;
 }
 
+/** Lease expiration is expressed in milliseconds since the Unix epoch. */
 export interface LeaseState {
   state: "active" | "released" | "expired" | "preempted";
   expiresAt: number;
@@ -86,8 +87,9 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
     entry.type !== planned.type ||
     sparse !== false ||
     typeof entry.mtime !== "string" ||
-    (planned.type !== "symlink" &&
-      (!Number.isInteger(entry.mode) || entry.mode < 0 || entry.mode > 0o777)) ||
+    !Number.isInteger(entry.mode) ||
+    entry.mode < 0 ||
+    (planned.type !== "symlink" && entry.mode > 0o777) ||
     entry.size !== planned.size ||
     (planned.type !== "symlink" && entry.mode !== planned.mode) ||
     !(entry.data instanceof Uint8Array) ||
@@ -134,7 +136,9 @@ function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: nu
 }
 
 const arrayIsArray = Array.isArray;
-const ownKeys = Object.keys;
+const ownKeys = Reflect.ownKeys;
+const getPrototypeOf = Object.getPrototypeOf;
+const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const hasOwn = Object.hasOwn;
 const defineProperty = Object.defineProperty;
 const apply = Reflect.apply;
@@ -148,31 +152,51 @@ const byteLength =
     ? undefined
     : (Reflect.get(byteLengthDescriptor, "get") as (this: Uint8Array) => number);
 
-function copyInput(value: unknown): unknown {
-  if (value instanceof ByteArray) {
-    if (byteLength === undefined) return reject();
-    const length = apply(byteLength, value, []);
-    const result = new ByteArray(length);
-    for (let index = 0; index < length; index += 1) result[index] = value[index] ?? 0;
-    return result;
-  }
-  if (arrayIsArray(value)) {
-    const length = value.length;
-    const result: unknown[] = [];
-    for (let index = 0; index < length; index += 1) result[index] = copyInput(value[index]);
-    return result;
-  }
-  if (typeof value !== "object" || value === null) return value;
-  const result: Record<string, unknown> = {};
+function dataDescriptor(value: object, key: string | symbol): PropertyDescriptor {
+  const descriptor = getOwnPropertyDescriptor(value, key);
+  if (typeof key !== "string" || descriptor === undefined || !("value" in descriptor)) reject();
+  return descriptor;
+}
+
+function copyBytes(value: object): Uint8Array {
+  if (byteLength === undefined) return reject();
+  const length = apply(byteLength, value, []) as number;
   for (const key of ownKeys(value)) {
+    dataDescriptor(value, key);
+    if (typeof key !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(key) || Number(key) >= length)
+      reject();
+  }
+  const result = new ByteArray(length);
+  for (let index = 0; index < length; index += 1) result[index] = (value as Uint8Array)[index] ?? 0;
+  return result;
+}
+
+function copyObject(value: object, array: boolean): unknown {
+  const result: unknown[] | Record<string, unknown> = array ? [] : {};
+  for (const key of ownKeys(value)) {
+    const descriptor = dataDescriptor(value, key);
+    if (array && key === "length") continue;
     defineProperty(result, key, {
-      value: copyInput((value as Record<string, unknown>)[key]),
-      enumerable: true,
+      value: copyInput(descriptor.value as unknown),
+      enumerable: descriptor.enumerable === true,
       writable: true,
       configurable: true,
     });
   }
+  if (array) (result as unknown[]).length = (value as unknown[]).length;
   return result;
+}
+
+function copyInput(value: unknown): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : reject();
+  if (typeof value !== "object") return reject();
+  const prototype: unknown = getPrototypeOf(value);
+  if (prototype === ByteArray.prototype) return copyBytes(value);
+  const array = arrayIsArray(value);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null)
+    return reject();
+  return copyObject(value, array);
 }
 
 function canonicalInput(value: unknown): unknown {
@@ -194,6 +218,9 @@ function manifestInput(value: unknown): unknown {
         item.type === "symlink" &&
         hasOwn(item, "mode")
       ) {
+        const mode: unknown = Reflect.get(item, "mode");
+        if (!Number.isInteger(mode) || typeof mode !== "number" || mode < 0 || mode > 0o777)
+          reject();
         defineProperty(item, "mode", { value: 0 });
       }
     }
@@ -214,9 +241,15 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
   return { bytes: copy.bytes as number, entries: copy.entries as ArchiveEntry[] };
 }
 
+/**
+ * Synchronizes plain data decoded by the node wire decoder. Wire bytes are untrusted;
+ * in-process objects and intrinsics are trusted. Accessors and exotic prototypes are rejected.
+ * The clock returns milliseconds since the Unix epoch. The lease signal must abort on
+ * release, expiry or preemption and remains aborted thereafter.
+ */
 export class WorkspaceSync {
   private current: Plan | undefined;
-  private readonly ids = new Set<string>();
+  private readonly ids = new Map<string, number>();
   private snapshot: ManifestEntry[];
   private generation = 0;
   private ready: boolean;
@@ -260,7 +293,7 @@ export class WorkspaceSync {
     const input = manifestInput(desired);
     const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
     if (!parsed.success) reject();
-    const inspectedInput = manifestInput(inspected);
+    const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
     this.checkLease(leaseState);
     if (this.busy) throw new SyncUnavailable();
     if (this.needsInspection || inspected !== undefined) {
@@ -272,6 +305,9 @@ export class WorkspaceSync {
       this.needsInspection = false;
     }
     const id = this.nextId();
+    for (const [issued, expiry] of this.ids) {
+      if (this.now() >= expiry) this.ids.delete(issued);
+    }
     if (this.ids.has(id)) reject();
     let response: SyncPlanResponse;
     try {
@@ -279,8 +315,8 @@ export class WorkspaceSync {
     } catch {
       return reject();
     }
-    this.checkLease(leaseState);
-    this.ids.add(id);
+    const expiry = this.checkLease(leaseState);
+    this.ids.set(id, expiry);
     this.current = {
       lease,
       generation: this.generation,
@@ -296,7 +332,7 @@ export class WorkspaceSync {
     this.needsInspection = true;
   }
 
-  private checkLease(query: () => LeaseState, signal?: AbortSignal): void {
+  private checkLease(query: () => LeaseState, signal?: AbortSignal): number {
     const state: unknown = query();
     const now = this.now();
     if (
@@ -317,6 +353,7 @@ export class WorkspaceSync {
     if (state.state === "preempted") throw new SyncPreempted();
     if (state.state !== "active" || now >= state.expiresAt || signal?.aborted === true)
       throw new SyncLeaseInvalid();
+    return state.expiresAt;
   }
 
   private async untilTermination<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -453,6 +490,7 @@ export class WorkspaceSync {
       }
       throw error;
     } finally {
+      this.ids.delete(plan.response.planId);
       this.current = undefined;
       this.busy = false;
     }

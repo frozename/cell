@@ -109,25 +109,24 @@ function applySync(
   return sync.apply(lease, query, signal, planId, bytes, source);
 }
 
-// Kills: invoking caller-owned array methods or reading a field twice during canonicalization.
-test("snapshots hostile arrays and changing accessors", async () => {
+// Kills: invoking accessors or caller-owned array methods during canonicalization.
+test("rejects hostile arrays and accessors", () => {
   const { sync, calls } = fixture();
   let reads = 0;
   const desired = [
     {
       ...file,
       get path(): string {
-        return ++reads === 1 ? "a" : "../evil";
+        reads++;
+        return "a";
       },
     },
   ];
-  Object.defineProperty(desired, "map", { value: () => [{ ...file, path: "../evil" }] });
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), desired);
-  const uploads = [{ ...entry }];
-  Object.defineProperty(uploads, "map", { value: () => [{ ...entry, path: "../evil" }] });
-  await applySync(sync, "lease", plan.planId, 10, reader(uploads));
-  expect(reads).toBe(1);
-  expect(calls[0]?.uploads[0]?.path).toBe("a");
+  expect(() =>
+    planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), desired),
+  ).toThrow(SyncReject);
+  expect(reads).toBe(0);
+  expect(calls).toEqual([]);
 });
 
 // Kills: letting an accessor exception escape canonicalization.
@@ -281,43 +280,25 @@ test("samples conflict after the body and enforces quota first", async () => {
   expect(await failure(second)).toBeInstanceOf(SyncReject);
 });
 
-// Kills: copying archive bytes with the caller's typed-array species constructor.
-test("copies bytes independently of typed array species and length overrides", async () => {
-  let source: Uint8Array = new Uint8Array([97]);
+// Kills: accepting typed-array subclasses with a caller-controlled species.
+test("rejects typed array subclasses", async () => {
   class Evil extends Uint8Array {}
-  function species(): Uint8Array {
-    return source;
-  }
-  Object.defineProperty(Evil, Symbol.species, { value: species });
-  source = new Evil([97]);
-  Object.defineProperty(source, "length", { value: 0 });
-  let installed = 0;
-  const sync = new WorkspaceSync(
-    () => 0,
-    () => "plan",
-    {
-      removeEntries: (): Promise<void> => {
-        source[0] = 98;
-        return Promise.resolve();
-      },
-      installEntries: (entries): Promise<void> => {
-        installed = entries[0]?.data[0] ?? 0;
-        return Promise.resolve();
-      },
-    },
-    () => Promise.resolve({ commit: () => true }),
-  );
+  const { sync, calls } = fixture();
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const plan = sync.plan("lease", query, [file]);
-  await sync.apply(
-    "lease",
-    query,
-    new AbortController().signal,
-    plan.planId,
-    10,
-    reader([{ ...entry, data: source }]),
-  );
-  expect(installed).toBe(97);
+  expect(
+    await failure(
+      sync.apply(
+        "lease",
+        query,
+        new AbortController().signal,
+        plan.planId,
+        10,
+        reader([{ ...entry, data: new Evil([97]) }]),
+      ),
+    ),
+  ).toBeInstanceOf(SyncReject);
+  expect(calls).toEqual([]);
 });
 
 // Kills: looking up Object.hasOwn after reading an untrusted manifest accessor.
