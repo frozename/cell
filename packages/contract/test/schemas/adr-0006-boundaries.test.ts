@@ -44,6 +44,24 @@ test("exec tokens reject ambiguous claim objects", () => {
   }
 });
 
+// Kills: treating a quoted key-like fragment inside a claim value as a JSON member.
+test("exec claims allow escaped key-like text in string values", () => {
+  const token = encodeToken(JSON.stringify({ ...execClaims, node: 'node "fake":value' }));
+  expect(contract.ExecTokenSchema.safeParse(token).success).toBe(true);
+});
+
+// Kills: accepting nested claim objects where duplicate-key checking assumes flat claims.
+test("exec claims reject nested objects", () => {
+  for (const claims of [
+    { ...execClaims, node: { value: "node" } },
+    { ...execClaims, extra: {} },
+  ]) {
+    expect(contract.ExecTokenSchema.safeParse(encodeToken(JSON.stringify(claims))).success).toBe(
+      false,
+    );
+  }
+});
+
 // Kills: allowing missing issuance time, a nonpositive lifetime or more than 900 signed seconds.
 test("exec claims require a positive bounded lifetime", () => {
   for (const [iat, exp, valid] of [

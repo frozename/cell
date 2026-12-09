@@ -54,7 +54,7 @@ export const DataPlaneErrorSchema = z.discriminatedUnion("code", [
   z.strictObject({
     code: z.literal("lease_invalid"),
     sshExit: z.literal(65),
-    message: z.string().pipe(z.literal("Invalid lease")),
+    message: z.literal("Invalid lease"),
   }),
   z.strictObject({ code: z.literal(exit69), sshExit: z.literal(69), message }),
 ]);
@@ -67,10 +67,7 @@ function validErrorPrefix(lines: readonly string[]): boolean {
 }
 
 /** Decode an authoritative SSH ERR, leaving invalid or contradictory replies to transport handling. */
-export function decodeDataPlaneError(
-  stderr: string,
-  sshExit: number,
-): DecodedDataPlaneError | undefined {
+export function decodeDataPlaneError(stderr: string, sshExit: number): DataPlaneError | undefined {
   if (!stderr.endsWith("\n")) return undefined;
   const lines = stderr.slice(0, -1).split("\n");
   const final = /^@@SANDBOX-ERR ([a-z_]+) ([ -~]{1,256})@@$/.exec(lines.pop() ?? "");
@@ -84,6 +81,5 @@ export type NodeSandboxRefusal = z.infer<typeof NodeSandboxRefusalSchema>;
 export type SandboxRefusal = z.infer<typeof SandboxRefusalSchema>;
 export type DeferReason = z.infer<typeof DeferReasonSchema>;
 export type DataPlaneErrorCode = z.infer<typeof DataPlaneErrorCodeSchema>;
-// Producers supply unvalidated text; the wire decoder returns the exact validated discriminant.
-export type DataPlaneError = z.input<typeof DataPlaneErrorSchema>;
-export type DecodedDataPlaneError = z.output<typeof DataPlaneErrorSchema>;
+export type DataPlaneErrorInput = z.input<typeof DataPlaneErrorSchema>;
+export type DataPlaneError = z.output<typeof DataPlaneErrorSchema>;

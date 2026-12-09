@@ -54,6 +54,8 @@ This fixture update is done; penumbra's vendored copy must be re-synced in plan 
 
 ### Adjacent follow-ups
 
+For the next contract revision, credential-content coverage is limited to the §6 enumerated set; id_xmss, PuTTY key bodies, and xoxb-, glpat-, hf_ and npm_ tokens are not detected.
+
 Update duplicate-member checking in `decodeExecToken` (§3.5), the ERR decoder (§4.7), and the sync removal conformance assertions (§4.2).
 
 ## Alternatives considered

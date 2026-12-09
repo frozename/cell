@@ -85,22 +85,33 @@ function* sourcePathCases(
   };
   const cases = [
     [
+      "source-path",
       "sync-plan.request",
       { ...syncPlan, args: { manifest: [...parents, { ...directory, path }] } },
       unmanaged,
     ],
-    ["sync-plan.request", { ...syncPlan, args: { manifest: [...parents, regularFile] } }, writable],
-    ["sync-plan.response", { planId: "sample-plan", need: [path], remove: [] }, unmanaged],
-    ["fs.request", { ...fsWrite, args: { ...fsWrite.args, path } }, writable],
     [
+      "source-file",
+      "sync-plan.request",
+      { ...syncPlan, args: { manifest: [...parents, regularFile] } },
+      writable,
+    ],
+    [
+      "source-path",
+      "sync-plan.response",
+      { planId: "sample-plan", need: [path], remove: [] },
+      unmanaged,
+    ],
+    ["source-path", "fs.request", { ...fsWrite, args: { ...fsWrite.args, path } }, writable],
+    [
+      "source-path",
       "manifest.entry",
       { ...directory, type: "symlink", path: "sample-link", link: path },
       unmanaged,
     ],
-    ["fs.response", { op: "list", paths: [path] }, true],
-  ] as const satisfies readonly [SchemaKind, Json, boolean][];
-  for (const [index, [kind, value, valid]] of cases.entries()) {
-    const prefix = index === 1 ? "source-file" : "source-path";
+    ["source-path", "fs.response", { op: "list", paths: [path] }, true],
+  ] as const satisfies readonly [string, SchemaKind, Json, boolean][];
+  for (const [prefix, kind, value, valid] of cases) {
     yield { kind, name: `${prefix}/${name}`, value, valid };
   }
   if (!writable)

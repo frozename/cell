@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import { ExecTokenSchema } from "./claims.js";
-import { hasNoCredentialContent, isDeniedFilePath } from "./credential-policy.js";
+import { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 import {
   BunVersion,
   FlavourSchema,
@@ -54,7 +54,7 @@ function isSourceComponent(component: string): boolean {
   return folded !== ".git" && folded !== "node_modules";
 }
 
-function sourcePath(value: string): boolean {
+function unmanagedSourcePath(value: string): boolean {
   return value.split("/").every(isSourceComponent);
 }
 
@@ -220,7 +220,7 @@ function followLink(
 }
 
 const regularFilePath = workspacePath.refine(
-  (path) => !isDeniedFilePath(path),
+  (path) => !isDeniedFileBasename(path),
   "Denied regular filename",
 );
 const manifestEntry = z.discriminatedUnion("type", [
@@ -245,7 +245,9 @@ function validManifest(entries: readonly z.infer<typeof ManifestEntrySchema>[]):
     byPath.size === entries.length &&
     entries.every(({ path }) => {
       const parent = path.slice(0, path.lastIndexOf("/"));
-      return sourcePath(path) && (!path.includes("/") || byPath.get(parent) === "directory");
+      return (
+        unmanagedSourcePath(path) && (!path.includes("/") || byPath.get(parent) === "directory")
+      );
     })
   );
 }
@@ -274,7 +276,7 @@ export const SyncPlanRequestSchema = request(
   }),
 );
 const sourcePaths = z
-  .array(workspacePath.refine(sourcePath, "Managed path"))
+  .array(workspacePath.refine(unmanagedSourcePath, "Managed path"))
   .refine(sortedPaths, "Expected UTF-8 byte order");
 export const SyncPlanResponseSchema = z.strictObject({
   planId: Identifier,
@@ -403,7 +405,7 @@ export const FsRequestSchema = request(
     z.strictObject({ op: z.literal("list"), path: directoryBase }),
     z.strictObject({
       op: z.literal("write"),
-      path: regularFilePath.refine(sourcePath, "Managed path"),
+      path: regularFilePath.refine(unmanagedSourcePath, "Managed path"),
       data: inlineBase64,
       mode: permissionMask.optional(),
     }),

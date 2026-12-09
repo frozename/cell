@@ -1,6 +1,6 @@
 # Sandbox contract v1 (`sandbox-contract v1`)
 
-Status: draft v1, pending passing conformance suites. The normative text takes precedence over the current schemas until the [schema follow-up](../adr/0006-close-node-service-contract.md#schema-follow-ups) lands.
+Status: draft v1, pending passing conformance suites.
 
 ## 1. Purpose
 

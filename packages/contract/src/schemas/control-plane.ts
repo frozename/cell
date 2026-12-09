@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { decodeExecToken, matchesLeaseDeadline } from "./claims.js";
+import { decodeExecToken, matchesCappedExecExpiry } from "./claims.js";
 import { hasNoCredentialContent } from "./credential-policy.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
@@ -142,7 +142,7 @@ const selection = {
   class: leaseGrant.class,
   flavour: leaseGrant.flavour,
 };
-export const NodeSelectionResultSchema = z
+export const NodeGrantSchema = z
   .strictObject(selection)
   .refine(isKindFlavour, "Expected an offered kind with a compatible flavour");
 
@@ -157,7 +157,7 @@ export const AcquireResponseSchema = z.discriminatedUnion("ok", [
           return false;
         }
         return (
-          matchesLeaseDeadline(claims, expiresAt) &&
+          matchesCappedExecExpiry(claims, expiresAt) &&
           claims.leaseId === leaseId &&
           claims.node === node &&
           claims.kind === kind &&
@@ -213,7 +213,7 @@ export const RenewResponseSchema = z.discriminatedUnion("ok", [
   z.strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: z.string() }).refine(
     ({ execToken, expiresAt }) => {
       const claims = decodeExecToken(execToken);
-      return claims !== undefined && matchesLeaseDeadline(claims, expiresAt);
+      return claims !== undefined && matchesCappedExecExpiry(claims, expiresAt);
     },
     { path: ["execToken"], message: "Expected a v1 exec token matching the renewed expiry" },
   ),
@@ -249,7 +249,7 @@ export const ControlProceduresSchema = z.strictObject({
 
 export type SandboxOffer = z.infer<typeof SandboxOfferSchema>;
 export type AdmissionGateInputs = z.infer<typeof AdmissionGateInputsSchema>;
-export type NodeSelectionResult = z.infer<typeof NodeSelectionResultSchema>;
+export type NodeGrant = z.infer<typeof NodeGrantSchema>;
 export type AcquireRequest = z.infer<typeof AcquireRequestSchema>;
 export type AcquireResponse = z.infer<typeof AcquireResponseSchema>;
 export type LeaseOutcome = z.infer<typeof LeaseOutcomeSchema>;

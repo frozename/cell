@@ -162,7 +162,7 @@ test("validates the canonical schema corpus", () => {
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
   const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
-  expect(violations).toHaveLength(9117);
+  expect(violations).toHaveLength([...schemaCorpus()].filter(({ valid }) => !valid).length);
   expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 

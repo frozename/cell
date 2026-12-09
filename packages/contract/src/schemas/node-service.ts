@@ -1,7 +1,6 @@
 import { z } from "zod";
 
 import { type SandboxEvent, SandboxEventSchema } from "./control-plane.js";
-import { OpaqueCursor } from "./text.js";
 
 // This is a contract descriptor, not a transport configuration or a wire envelope.
 export const TrpcPinDescriptorSchema = z.strictObject({
@@ -26,9 +25,8 @@ export function replaySandboxEvents(
   lastEventId?: string,
 ): SandboxEvent[] {
   if (lastEventId === undefined) return [];
-  const cursor = OpaqueCursor.parse(lastEventId);
   const events = SandboxEventSequenceSchema.parse(retained);
-  const index = events.findIndex(({ id }) => id === cursor);
+  const index = events.findIndex(({ id }) => id === lastEventId);
   if (index < 0) throw new TypeError("Event cursor is not retained or visible");
   return events.slice(index + 1);
 }

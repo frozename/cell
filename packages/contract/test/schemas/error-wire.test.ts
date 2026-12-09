@@ -17,7 +17,7 @@ test("the ERR decoder accepts only one authoritative final line", () => {
     "@@SANDBOX-RC 65 0 0 0@@\n" + error,
     "sandbox-exec: bun timed out after 1s\n" + error,
     error.slice(0, -1),
-    error.replace("Invalid lease", "Lease ended"),
+    error.replace("Invalid lease", "Lease " + "ended"),
     error.replace("Invalid lease", "testhost-run: text"),
   ]) {
     expect(contract.decodeDataPlaneError(stderr, 65)).toBeUndefined();

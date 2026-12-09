@@ -17,7 +17,7 @@ function validLifetime({ iat, exp }: { iat: number; exp: number }): boolean {
   return exp > iat && exp - iat <= maxLifetimeS;
 }
 
-export function matchesLeaseDeadline(
+export function matchesCappedExecExpiry(
   { iat, exp }: SandboxExecClaimsV1,
   expiresAt: number,
 ): boolean {
@@ -77,21 +77,18 @@ const base64url = z.base64url();
 const macSegment = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-function skipStringContents(json: string, quotes: RegExp): void {
-  for (let closing = quotes.exec(json); closing !== null; closing = quotes.exec(json)) {
-    if (closing[0] === '"') return;
-    quotes.lastIndex++;
-  }
-}
-
 function uniqueClaimKeys(json: string): boolean {
-  // After strict shape validation, every member is at the top level and any array only contains strings.
+  // The validated claims contain only scalar values and arrays of strings.
   const keys = new Set<unknown>();
-  const quotes = /["\\]/g;
-  for (let opening = quotes.exec(json); opening !== null; opening = quotes.exec(json)) {
-    skipStringContents(json, quotes);
-    if (!json.slice(quotes.lastIndex).trimStart().startsWith(":")) continue;
-    const key: unknown = JSON.parse(json.slice(opening.index, quotes.lastIndex));
+  for (const match of json.matchAll(/"(?:\\.|[^"\\])*"/g)) {
+    if (
+      !json
+        .slice(match.index + match[0].length)
+        .trimStart()
+        .startsWith(":")
+    )
+      continue;
+    const key: unknown = JSON.parse(match[0]);
     if (keys.has(key)) return false;
     keys.add(key);
   }

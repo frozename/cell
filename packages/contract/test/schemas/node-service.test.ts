@@ -60,17 +60,14 @@ test("the tRPC pin descriptor represents the fixed contract profile", () => {
 
 // Kills: accepting a kind-incompatible selected flavour or adding placement information to a contract result.
 test("node selection describes only the granted node and class", () => {
-  expect(contract).toHaveProperty("NodeSelectionResultSchema");
+  expect(contract).toHaveProperty("NodeGrantSchema");
   const selection = { node: "node", kind: "check", class: "check-m", flavour: "linux-container" };
-  expect(contract.NodeSelectionResultSchema.safeParse(selection).success).toBe(true);
+  expect(contract.NodeGrantSchema.safeParse(selection).success).toBe(true);
   expect(
-    contract.NodeSelectionResultSchema.safeParse({ ...selection, flavour: "darwin-native" })
-      .success,
+    contract.NodeGrantSchema.safeParse({ ...selection, flavour: "darwin-native" }).success,
   ).toBe(true);
   for (const change of [{ node: "" }, { flavour: "linux-guest" }, { rank: 0 }]) {
-    expect(contract.NodeSelectionResultSchema.safeParse({ ...selection, ...change }).success).toBe(
-      false,
-    );
+    expect(contract.NodeGrantSchema.safeParse({ ...selection, ...change }).success).toBe(false);
   }
 });
 

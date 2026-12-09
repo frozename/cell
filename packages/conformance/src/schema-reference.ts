@@ -69,7 +69,7 @@ export const wireSchemas = {
   "manifest.entry": contract.ManifestEntrySchema,
   "network.policy": contract.NetworkPolicySchema,
   "node.refusal": contract.NodeSandboxRefusalSchema,
-  "node.selection": contract.NodeSelectionResultSchema,
+  "node.selection": contract.NodeGrantSchema,
   resources: contract.ResourcesSchema,
   "sandbox.class": contract.SandboxClassSchema,
   "sandbox.flavour": contract.FlavourSchema,
