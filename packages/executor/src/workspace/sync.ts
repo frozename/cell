@@ -135,15 +135,31 @@ function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: nu
 
 const arrayIsArray = Array.isArray;
 const ownKeys = Object.keys;
+const hasOwn = Object.hasOwn;
 const defineProperty = Object.defineProperty;
-const sliceBytes = Reflect.get(Uint8Array.prototype, "slice") as (this: Uint8Array) => Uint8Array;
+const apply = Reflect.apply;
+const ByteArray = Uint8Array;
+const byteLengthDescriptor = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(ByteArray.prototype),
+  "length",
+);
+const byteLength =
+  byteLengthDescriptor === undefined
+    ? undefined
+    : (Reflect.get(byteLengthDescriptor, "get") as (this: Uint8Array) => number);
 
 function copyInput(value: unknown): unknown {
-  if (value instanceof Uint8Array) return sliceBytes.call(value);
+  if (value instanceof ByteArray) {
+    if (byteLength === undefined) return reject();
+    const length = apply(byteLength, value, []);
+    const result = new ByteArray(length);
+    for (let index = 0; index < length; index += 1) result[index] = value[index] ?? 0;
+    return result;
+  }
   if (arrayIsArray(value)) {
     const length = value.length;
     const result: unknown[] = [];
-    for (let index = 0; index < length; index += 1) result.push(copyInput(value[index]));
+    for (let index = 0; index < length; index += 1) result[index] = copyInput(value[index]);
     return result;
   }
   if (typeof value !== "object" || value === null) return value;
@@ -176,7 +192,7 @@ function manifestInput(value: unknown): unknown {
         item !== null &&
         "type" in item &&
         item.type === "symlink" &&
-        Object.hasOwn(item, "mode")
+        hasOwn(item, "mode")
       ) {
         defineProperty(item, "mode", { value: 0 });
       }
@@ -245,6 +261,7 @@ export class WorkspaceSync {
     const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
     if (!parsed.success) reject();
     const inspectedInput = manifestInput(inspected);
+    this.checkLease(leaseState);
     if (this.busy) throw new SyncUnavailable();
     if (this.needsInspection || inspected !== undefined) {
       const actual = SyncPlanRequestSchema.shape.args.safeParse({
@@ -262,6 +279,7 @@ export class WorkspaceSync {
     } catch {
       return reject();
     }
+    this.checkLease(leaseState);
     this.ids.add(id);
     this.current = {
       lease,
@@ -383,14 +401,16 @@ export class WorkspaceSync {
       }
       throw error;
     }
+    this.checkLease(leaseState, signal);
     const plan = this.current;
+    if (plan?.response.planId === planId && plan.lease === lease && this.busy)
+      throw new SyncUnavailable();
     if (
       plan?.response.planId !== planId ||
       plan.lease !== lease ||
       plan.generation !== this.generation
     )
       reject();
-    if (this.busy) throw new SyncUnavailable();
     this.checkLease(leaseState, signal);
     this.busy = true;
     this.ready = false;
