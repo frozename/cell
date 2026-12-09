@@ -118,7 +118,7 @@ test("keeps the producer blocked while a streamed reader applies backpressure", 
   }
 });
 
-// Kills: streaming timeout fails to stop Podman or reports timeout as a normal child rc.
+// Kills: streaming timeout skips invocation cleanup or reports timeout as a normal child rc.
 test("enforces timeout while output is streamed", async () => {
   const state = await harness({ delaySeconds: 3 });
   try {
@@ -141,6 +141,7 @@ test("enforces timeout while output is streamed", async () => {
     const result = await stream.exited;
     expect(result.timedOut).toBe(true);
     expect(result.rc).toBe(124);
+    expect(await Bun.file(state.argvLog).text()).toContain("\ncell-reap\n");
   } finally {
     await cleanup(state.root);
   }
