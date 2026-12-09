@@ -5,6 +5,12 @@
       "negative": { "unknown-verb": { "at": ["verb"], "value": "acquire" } }
     }
   },
+  "cache.key": {
+    "sha256": {
+      "positive": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "negative": { "invalid-format": { "at": [], "value": "sample-cache" } }
+    }
+  },
   "hello.request": {
     "hello": {
       "positive": { "verb": "hello", "execToken": "$fixture-token", "args": {} },
@@ -154,8 +160,15 @@
   },
   "prepare.response": {
     "cache": {
-      "positive": { "cacheKey": "sample-cache", "hit": false, "secs": 0.25 },
-      "negative": { "negative-duration": { "at": ["secs"], "value": -0.25 } }
+      "positive": {
+        "cacheKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "hit": false,
+        "secs": 0.25
+      },
+      "negative": {
+        "negative-duration": { "at": ["secs"], "value": -0.25 },
+        "invalid-cache-key": { "at": ["cacheKey"], "value": "sample-cache" }
+      }
     }
   }
 }

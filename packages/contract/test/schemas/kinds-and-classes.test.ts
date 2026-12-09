@@ -100,6 +100,47 @@ test.each(cases)("%s accepts only the documented shape", (name, valid, invalid) 
   }
 });
 
+// Kills: allowing registry preparation for kinds whose catalogue policy requires prepare network none.
+test("only check and build classes may opt into registry preparation", () => {
+  for (const kind of ["check", "build"]) {
+    expect(
+      contract.SandboxClassSchema.safeParse({
+        ...checkClass,
+        kind,
+        id: `${kind}-class`,
+        maxTtlS: kind === "check" ? 900 : 1800,
+        network: { ...network, prepare: "registry" },
+      }).success,
+    ).toBe(true);
+  }
+  for (const value of [
+    {
+      ...checkClass,
+      kind: "terminal",
+      id: "terminal-class",
+      flavours: ["linux-guest"],
+      maxTtlS: 120,
+      network,
+    },
+    {
+      ...checkClass,
+      kind: "scratch",
+      id: "scratch-class",
+      flavours: ["linux-container"],
+      maxTtlS: 7200,
+      idleTtlS: 1800,
+      network,
+    },
+  ]) {
+    expect(
+      contract.SandboxClassSchema.safeParse({
+        ...value,
+        network: { ...network, prepare: "registry" },
+      }).success,
+    ).toBe(false);
+  }
+});
+
 const enumCases = [
   [
     "SandboxKindSchema",

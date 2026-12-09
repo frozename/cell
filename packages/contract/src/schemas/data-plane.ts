@@ -32,6 +32,8 @@ export type Request<V extends DataPlaneVerb, Args = Record<string, never>> = z.i
 
 const empty = z.strictObject({});
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+export const CacheKeySchema = sha256;
+export type CacheKey = z.infer<typeof CacheKeySchema>;
 const permissionMask = NonnegativeInt.max(0o777);
 const transferBytes = NonnegativeInt.max(536870912);
 const maxInlineBytes = 1048576;
@@ -305,7 +307,7 @@ export const PrepareRequestSchema = request(
   }),
 );
 export const PrepareResponseSchema = z.strictObject({
-  cacheKey: Identifier,
+  cacheKey: CacheKeySchema,
   hit: z.boolean(),
   secs: nonnegative,
 });

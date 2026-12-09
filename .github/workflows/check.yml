@@ -70,6 +70,11 @@ jobs:
           done
           grep -qw cpu "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
           test -S "/run/user/$(id -u)/bus"
+      - name: build Linux sandbox image with Podman
+        if: runner.os == 'Linux'
+        run: |
+          podman build -f images/Containerfile -t localhost/cell-linux-sandbox:ci .
+          podman image inspect --format '{{.Id}}' localhost/cell-linux-sandbox:ci
       - name: test rootless Podman backend on Linux
         if: runner.os == 'Linux'
         run: |

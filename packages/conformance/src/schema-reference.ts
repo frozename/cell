@@ -14,6 +14,7 @@ const dataPlaneJsonLines = {
   "sync-apply.response": contract.SyncApplyResponseSchema,
   "prepare.request": contract.PrepareRequestSchema,
   "prepare.response": contract.PrepareResponseSchema,
+  "cache.key": contract.CacheKeySchema,
   "exec.request": contract.ExecRequestSchema,
   "attach.request": contract.AttachRequestSchema,
   "signal.request": contract.SignalRequestSchema,

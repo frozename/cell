@@ -72,18 +72,18 @@ type SandboxClass = {
 
 A class is for one kind. Nodes can omit catalogue entries, advertise additional size classes within the same kind policy and offer a subset of the listed flavours. They must not widen the kind's allowed flavours or network policy. If the backend cannot enforce the selected policy, it must refuse instead of substituting weaker isolation. The granted `limits` are no larger than the class limits.
 
-| Kind       | Allowed flavours                   | Runtime network | Size guidance (GiB / cpuPct) | Lease bound                          |
-| ---------- | ---------------------------------- | --------------- | ---------------------------- | ------------------------------------ |
-| `check`    | `linux-container`, `darwin-native` | `none`          | `check-m` 6 / 200            | At most 900 s                        |
-| `build`    | `linux-container`, `darwin-native` | `none`          | `build-m` 8 / 400            | At most 1800 s                       |
-| `terminal` | `linux-container`, `linux-guest`   | `none`          | `term-s` 4 / 100             | At most class `timeoutS + 60` s      |
-| `agent`    | `linux-container`, `linux-guest`   | `brokered`      | `agent-m` 6–8 / 200          | At most 3600 s                       |
-| `eval`     | `linux-container`                  | `brokered`      | `l` 12 / 400                 | At most 7200 s                       |
-| `service`  | `linux-container`                  | `lease-private` | `svc-s` 2 / 100              | At most 14400 s                      |
-| `scratch`  | `linux-container`                  | `none`          | `s` 3 / 100                  | At most 1800 s idle and 7200 s total |
-| `macos-ui` | `darwin-vm`                        | `brokered`      | 8 or more / 400              | At most 7200 s                       |
+| Kind       | Allowed flavours                   | Runtime network | Prepare network      | Size guidance (GiB / cpuPct) | Lease bound                          |
+| ---------- | ---------------------------------- | --------------- | -------------------- | ---------------------------- | ------------------------------------ |
+| `check`    | `linux-container`, `darwin-native` | `none`          | `none` or `registry` | `check-m` 6 / 200            | At most 900 s                        |
+| `build`    | `linux-container`, `darwin-native` | `none`          | `none` or `registry` | `build-m` 8 / 400            | At most 1800 s                       |
+| `terminal` | `linux-container`, `linux-guest`   | `none`          | `none`               | `term-s` 4 / 100             | At most class `timeoutS + 60` s      |
+| `agent`    | `linux-container`, `linux-guest`   | `brokered`      | `none`               | `agent-m` 6–8 / 200          | At most 3600 s                       |
+| `eval`     | `linux-container`                  | `brokered`      | `none`               | `l` 12 / 400                 | At most 7200 s                       |
+| `service`  | `linux-container`                  | `lease-private` | `none`               | `svc-s` 2 / 100              | At most 14400 s                      |
+| `scratch`  | `linux-container`                  | `none`          | `none`               | `s` 3 / 100                  | At most 1800 s idle and 7200 s total |
+| `macos-ui` | `darwin-vm`                        | `brokered`      | `none`               | 8 or more / 400              | At most 7200 s                       |
 
-The table records policy bounds, not availability. The service and brokered rows are reserved and must not be offered in v1 (section 7). Every advertised class publishes exact numeric limits, not ranges. The node sets `pids`, `timeoutS` and `outputMaxBytes` explicitly. A scratch class requires `idleTtlS`. Idle time starts at grant or the last completion of a successful workspace or execution verb, whichever is later. An in-progress workspace or execution verb is not idle. Handshake, probe, signal, GC and renewal do not reset idle time. When an idle scratch lease reaches `idleTtlS`, it transitions to `expired`, emits an `expire` event and the node kills all its lease processes. The absolute expiry applies even while a verb is in progress.
+The table records policy bounds, not availability. The service and brokered rows are reserved and must not be offered in v1 (section 7). A class may set `network.prepare` to `registry` only for `check` or `build`; all other kinds require `none`. A node must reject a class with a prepare policy outside this table. Every advertised class publishes exact numeric limits, not ranges. The node sets `pids`, `timeoutS` and `outputMaxBytes` explicitly. A scratch class requires `idleTtlS`. Idle time starts at grant or the last completion of a successful workspace or execution verb, whichever is later. An in-progress workspace or execution verb is not idle. Handshake, probe, signal, GC and renewal do not reset idle time. When an idle scratch lease reaches `idleTtlS`, it transitions to `expired`, emits an `expire` event and the node kills all its lease processes. The absolute expiry applies even while a verb is in progress.
 
 - `none` denies external network. Private loopback is allowed. On `darwin-native`, only the slot's reserved loopback ports are allowed (section 6).
 - `brokered` permits only lease-scoped model and tool endpoints. The broker enforces the lease's allowed aliases and capabilities and keeps its credentials outside the sandbox. It does not provide arbitrary IP egress.
@@ -417,12 +417,13 @@ type PrepareRequest = Request<
     gitContext: { head: GitOid; dirty: boolean } | null;
   }
 >;
-type PrepareResponse = { cacheKey: string; hit: boolean; secs: number };
+type CacheKey = string; // lowercase SHA-256 digest
+type PrepareResponse = { cacheKey: CacheKey; hit: boolean; secs: number };
 ```
 
-Prepare requires a ready workspace. Ignore workspace `.npmrc` and bunfig files. Use only node-configured package manager settings and the registry policy in section 3.1. Verify `lockfileDigest` as SHA-256 of the raw bytes of the root `bun.lock`, or `bun.lockb` if the text lockfile is absent. Refuse if both are absent or the digest differs. `gitContext` is descriptive and does not authorize fetching, checking out or running hooks. `bun` must exactly match a verified toolchain. `cacheKey` is opaque and scoped at least by client, repository namespace (use the workspace key without a repo key), backend/toolchain and dependency input digests. Never accept a cache key from the client. A verified warm hit may use a shared lock. Fill misses exclusively and publish only validated results. Quarantine a failed build of that key for 600 s and return `unavailable` during quarantine. `secs` is nonnegative wall time for the verb, including any cache wait.
+Prepare requires a ready workspace. Ignore workspace `.npmrc` and bunfig files. Use only node-configured package manager settings and the registry policy in section 3.1. Verify `lockfileDigest` as SHA-256 of the raw bytes of the root `bun.lock`, or `bun.lockb` if the text lockfile is absent. Refuse if both are absent or the digest differs. `gitContext` is descriptive and does not authorize fetching, checking out or running hooks. `bun` must exactly match a verified toolchain. Compute `cacheKey` as lowercase SHA-256 over a versioned, length-prefixed encoding of the raw lockfile bytes, exact Bun version, local image digest, sandbox OS, sandbox architecture and kind. The node stores entries under the authenticated client and workspace namespace; never accept a key or namespace from the client. A verified warm hit may use a shared lock. Fill misses exclusively and publish only validated results. Quarantine a failed build of that key for 600 s and return `unavailable` during quarantine. `secs` is nonnegative wall time for the verb, including any cache wait.
 
-Offline prepare may run inside lease isolation as the sandbox identity. A required cold registry fetch without registry permission returns `unavailable`. For a permitted fetch, kill all lease processes before network access starts and prevent new lease processes from starting until the fetch unit has shut down. Fetch in a separate short-lived isolation unit, with no lease processes or write access to the workspace. Give it only the validated dependency inputs it needs and a separate staging area. Do not execute repository code or package lifecycle scripts in that unit. Stop the fetch if the lease terminates. Never enable registry egress in the lease's own isolation unit.
+Offline prepare may run inside lease isolation as the sandbox identity. A required cold registry fetch without registry permission returns `unavailable`. For a permitted fetch, kill all lease processes before network access starts and prevent new lease processes from starting until the fetch unit has shut down. Fetch in a separate short-lived isolation unit, with no lease processes or write access to the workspace. Give it only the validated dependency inputs it needs and a separate staging area. Run `bun install --frozen-lockfile --ignore-scripts`, ignoring repository `.npmrc` and bunfig files. Reject git, `file:`, link and tarball dependencies. Do not execute repository code or package lifecycle scripts in that unit. Repositories requiring install scripts are ineligible and must be rejected by the repository allowlist; the shadow phase validates this. Stop the fetch if the lease terminates. Publish the validated staged tree atomically under its `cacheKey`, then expose it read-only at `/workspace/node_modules`. Never enable registry egress in the lease's own isolation unit; exec units always use `--network=none`.
 
 Expose managed `node_modules` only at the sandbox root from `hello` and directly under package-workspace member directories declared by the root package manifest. Do not treat arbitrary nested directories as members. These trees are not writable by the sandbox identity during `exec`, `run` or `attach` on any flavour, even if a cache is shared across leases. Use read-only mounts or, on `darwin-native`, deny writes to the dependency trees in Seatbelt, including through alternate paths.
 
@@ -710,12 +711,10 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 ## 8. Open issues before publication
 
 - Specify the `git-in` ref.
-- Add `kind` to the `cacheKey` scope. Fill on a miss only with no lease processes alive and lifecycle scripts disabled, and verify integrity hashes against the lockfile before publishing the fill.
 - Prevent `hello.root` on `darwin-native` from exposing the operator's username or home directory, and name the system runtime paths Seatbelt may read.
 - List the sandbox OS by flavour and define what `offer.toolchains` means across flavours.
 - Require `darwin-native` port-0 loopback binds to succeed within the slot's port range, or do not offer `darwin-native` for that class.
-- Add a "Prepare network" column to the section 3.1 catalogue and do not offer a class whose `network.prepare` is disallowed for its kind.
 - Mark ADR 0004 `proposed; supersedes 0003 in part` or put the flavour narrowing in its own ADR because ADR 0004 is about credentials. On acceptance of ADR 0004, update ADR 0003's status as required by ADR 0001. Mark `eval`, `service` and `agent` reserved in v1 in the `linux-container` row of `docs/architecture.md`.
-- Keep the full normative rules in section 4 and make section 6 items 6–8 one-line references. Name `hello`, `version`, `probe`, `exec`, `run` and `signal` in section 4's common-verbs line, and clarify the repository namespace in `cacheKey`.
+- Keep the full normative rules in section 4 and make section 6 items 6–8 one-line references. Name `hello`, `version`, `probe`, `exec`, `run` and `signal` in section 4's common-verbs line.
 - Flag the agent-authored change to `AGENTS.md` and the contract README allowing unversioned pre-publication revisions for owner sign-off in the PR description.
 - In a later fixture revision, replace the fixture's `source` path with `penumbra testhost executor (interpreter)`.
