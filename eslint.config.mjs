@@ -31,6 +31,7 @@ export const LAYERS = {
   conformance: ["contract", "sdk"],
   executor: ["contract"],
   backends: ["contract", "executor"],
+  node: ["contract", "executor", "backends"],
 };
 
 const DEEP_RELATIVE = {
