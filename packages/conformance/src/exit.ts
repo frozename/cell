@@ -42,6 +42,7 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
     ["no-marker", 124, trailer, argv, 300, "not-timeout"],
     ["no-marker-mismatch", 0, trailer, argv, 300, "transport-error"],
     ["limit", 124, limit + marker + trailer, argv, 300, "timeout"],
+    ["child-before-limit", 124, "child\n" + limit + marker + trailer, argv, 300, "timeout"],
     ["limit-no-marker", 124, limit + trailer, argv, 300, "not-timeout"],
     ["child-before-timeout", 124, "child\n" + marker + trailer, argv, 300, "timeout"],
     ["limit-rc-zero", 0, limit + "@@SANDBOX-RC 0 1.250 0.5 2048@@\n", argv, 300, "not-timeout"],

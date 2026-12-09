@@ -69,7 +69,7 @@ test("validates the canonical schema corpus", () => {
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
   const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
-  expect(violations).toHaveLength(8234);
+  expect(violations).toHaveLength(8300);
   expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 
@@ -139,6 +139,28 @@ test("covers every exported schema and every data-plane verb", () => {
     .filter(({ kind, valid }) => valid && kind === "data-plane.request")
     .map(({ text }) => contract.DataPlaneRequestSchema.parse(decodeWireJson(text)).verb);
   expect(new Set(verbs)).toEqual(new Set(contract.DataPlaneVerbSchema.options));
+});
+
+// Kills: reusing a token whose kind or verb grants do not cover a positive request.
+test("positive v1 data-plane requests carry a grant for their wire verb", () => {
+  const violations: string[] = [];
+  for (const { valid, kind, name, text } of schemaCorpus()) {
+    if (!valid || !kind.endsWith(".request")) continue;
+    const header = contract.RequestHeaderSchema.safeParse(decodeWireJson(text));
+    if (!header.success) continue;
+    const { verb, execToken } = header.data;
+    if (verb === "fs" || verb === "attach") continue;
+    const [payload = ""] = execToken.split(".", 1);
+    const binary = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const claims = contract.SandboxExecClaimsV1Schema.parse(
+      decodeWireJson(new TextDecoder().decode(bytes)),
+    );
+    if (!claims.verbs.includes(verb)) {
+      violations.push(`${kind}/${name}`);
+    }
+  }
+  expect(violations).toEqual([]);
 });
 
 // Kills: accepting the sync-out envelope without checking variant-specific semantics.

@@ -28,10 +28,25 @@ test("detects an exact-frame-only adapter", () => {
         : { kind: "transport-error", reason: "unrecognized frame" },
   };
   expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.child-before-limit",
     "timeout.child-before-timeout",
     "timeout.limit-rc-zero",
     "timeout.escaped-timeout",
     "timeout.escaped-protocol",
+  ]);
+});
+
+// Kills: rejecting the output-limit line when ordinary child stderr precedes it.
+test("detects an adapter rejecting child output before the output limit", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      stderr.startsWith("child\n@@SANDBOX-OUTPUT-LIMIT@@\n")
+        ? { kind: "transport-error", reason: "rejected" }
+        : isNodeTimeout(rc, stderr, argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.child-before-limit",
   ]);
 });
 

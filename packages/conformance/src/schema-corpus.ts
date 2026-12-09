@@ -1,3 +1,5 @@
+import type { DataPlaneVerb, SandboxKind } from "@cell/contract";
+
 import components from "../corpus/components.json" with { type: "json" };
 import control from "../corpus/control.json" with { type: "json" };
 import discoverySync from "../corpus/discovery-sync.json" with { type: "json" };
@@ -228,13 +230,48 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
 };
 
 const fixtureClaims = components["exec.claims"].v1.positive;
-// The schema checks the envelope and claims, not the MAC or live verb grant.
-const fixtureToken = `${btoa(JSON.stringify(fixtureClaims)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}.${"A".repeat(43)}`;
+
+function encodeFixtureToken(kind: string, sandboxClass: string, verbs: readonly string[]): string {
+  const claims = { ...fixtureClaims, kind, class: sandboxClass, verbs };
+  return `${btoa(JSON.stringify(claims)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}.${"A".repeat(43)}`;
+}
+
+const fixtureToken = encodeFixtureToken(
+  fixtureClaims.kind,
+  fixtureClaims.class,
+  fixtureClaims.verbs,
+);
+
+// §§3.5 and 4: common verbs, paired aliases, per-kind workspace grants and a separate GC grant.
+const fixtureGrants = [
+  ["check", "check-m", ["hello", "version"]],
+  ["check", "check-m", ["probe"]],
+  ["check", "check-m", ["sync-plan"]],
+  ["check", "check-m", ["sync-apply"]],
+  ["build", "build-m", ["prepare"]],
+  ["check", "check-m", ["exec", "run"]],
+  ["check", "check-m", ["signal"]],
+  ["terminal", "term-s", ["git-in"]],
+  ["scratch", "s", ["sync-out"]],
+  ["check", "check-m", ["gc"]],
+] as const satisfies readonly [SandboxKind, string, readonly DataPlaneVerb[]][];
+
+const requestTokens = new Map<string, string>(
+  fixtureGrants.flatMap(([kind, sandboxClass, verbs]) => {
+    const token = encodeFixtureToken(kind, sandboxClass, verbs);
+    return verbs.map((verb): [string, string] => [verb, token]);
+  }),
+);
 
 function materialize(value: Json): Json {
   if (value === "$fixture-token") return fixtureToken;
   if (Array.isArray(value)) return value.map(materialize);
   if (value === null || typeof value !== "object") return value;
+  const verb = value["verb"];
+  // fs and attach use the default token for syntax only. No offered v1 kind can grant them.
+  const token = typeof verb === "string" ? requestTokens.get(verb) : undefined;
+  if (token !== undefined && value["execToken"] === "$fixture-token")
+    return { ...value, execToken: token };
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, materialize(item)]));
 }
 
@@ -282,6 +319,10 @@ function* casesFor(kind: SchemaKind): Generator<SchemaWireCase> {
   yield { kind, name: "malformed-json", text: "{", valid: false };
 }
 
+/**
+ * Load schema examples with dummy MACs, not credentials usable on a live lease.
+ * fs and attach positives are syntax-only because they require agent, which v1 does not offer (§7).
+ */
 export function* schemaCorpus(): Generator<SchemaWireCase> {
   for (const kind of Object.keys(wireSchemas) as SchemaKind[]) yield* casesFor(kind);
   for (const { kind, name, value, valid } of semanticCases()) {
