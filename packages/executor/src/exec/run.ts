@@ -6,7 +6,13 @@ import {
 } from "@cell/contract";
 import { Buffer } from "node:buffer";
 
-import type { ExecClock, ExecOptions, IsolationExit, IsolationSpawnOptions } from "./types.js";
+import type {
+  ExecClock,
+  ExecOptions,
+  ExecResult,
+  IsolationExit,
+  IsolationSpawnOptions,
+} from "./types.js";
 
 import { scheduleDeadline, systemClock } from "./clock.js";
 import { ExecOutput } from "./output.js";
@@ -20,7 +26,8 @@ const errors = {
 } as const satisfies Partial<Record<DataPlaneErrorCode, DataPlaneError>>;
 
 type ErrorCode = keyof typeof errors;
-type Cancellation = "lease_invalid" | "preempted" | "unavailable";
+type CancellationCode = "lease_invalid" | "preempted" | "unavailable";
+type Cancellation = { code: CancellationCode; stopped: Promise<boolean> };
 type End = { kind: "exit"; exit: IsolationExit } | { kind: "timeout" } | { kind: "failed" };
 type Completion =
   | { kind: "error"; code: ErrorCode }
@@ -29,15 +36,12 @@ type Completion =
 const noUsage: IsolationExit = { rc: 124, cpuS: 0, peakRssKiB: 0 };
 const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
 
-function abortCode(signal: AbortSignal): Cancellation {
+function abortCode(signal: AbortSignal): CancellationCode {
   const reason: unknown = signal.reason;
   return reason === "preempted" || reason === "lease_invalid" ? reason : "unavailable";
 }
 
 function rejected(options: ExecOptions): ErrorCode | undefined {
-  if (options.signal.aborted) {
-    return abortCode(options.signal);
-  }
   const { args, limits } = options;
   if (args.timeoutS > limits.timeoutS || args.outputMaxBytes > limits.outputMaxBytes) {
     return "quota";
@@ -75,24 +79,21 @@ function childOptions(options: ExecOptions, signal: AbortSignal): IsolationSpawn
 function unitKiller(options: ExecOptions): (whole: boolean) => Promise<boolean> {
   let wholeKill: Promise<boolean> | undefined;
   let groupKill: Promise<boolean> | undefined;
-  async function kill(execId?: string): Promise<boolean> {
-    try {
-      if (execId === undefined) {
-        await options.unit.kill();
-      } else {
-        await options.unit.kill(execId);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+  function kill(stop: () => Promise<void>): Promise<boolean> {
+    // Publish the shared promise before invoking the backend, which may trigger abort itself.
+    return Promise.resolve()
+      .then(stop)
+      .then(
+        () => true,
+        () => false,
+      );
   }
   return (whole) => {
     if (whole) {
-      wholeKill ??= kill();
+      wholeKill ??= kill(() => options.unit.kill());
       return wholeKill;
     }
-    groupKill ??= kill(options.args.execId);
+    groupKill ??= kill(() => options.unit.kill(options.args.execId));
     return groupKill;
   };
 }
@@ -121,6 +122,10 @@ function needsWholeUnit(kind: ExecOptions["kind"]): boolean {
   return kind === "check" || kind === "build";
 }
 
+function stopsWholeUnitOnAbort(kind: ExecOptions["kind"], code: CancellationCode): boolean {
+  return code !== "unavailable" || needsWholeUnit(kind);
+}
+
 function killOnEnd(
   options: ExecOptions,
   end: End,
@@ -136,17 +141,23 @@ async function supervise(
   options: ExecOptions,
   output: ExecOutput,
   clock: ExecClock,
-): Promise<number> {
+): Promise<ExecResult> {
   const started = clock.now();
   const controller = new AbortController();
   const deadline = Promise.withResolvers<End>();
-  const cancelled = Promise.withResolvers<Cancellation>();
+  const cancelled = Promise.withResolvers<undefined>();
   const kill = unitKiller(options);
+  let cancellation: Cancellation | undefined;
   const onAbort = (): void => {
     const code = abortCode(options.signal);
+    cancellation = { code, stopped: kill(stopsWholeUnitOnAbort(options.kind, code)) };
     controller.abort();
-    void kill(code !== "unavailable" || needsWholeUnit(options.kind));
-    cancelled.resolve(code);
+    cancelled.resolve(undefined);
+  };
+  const finalize = (finished: Completion, retireSlot = false): ExecResult => {
+    // Once wire status starts, cancellation belongs to the lease owner, not this exec.
+    options.signal.removeEventListener("abort", onAbort);
+    return finish(options, output, finished, retireSlot);
   };
 
   options.signal.addEventListener("abort", onAbort, { once: true });
@@ -165,25 +176,22 @@ async function supervise(
     ]);
     stopDeadline();
     const secs = (clock.now() - started) / 1000;
-    if (typeof end === "string") {
-      await output.drain(clock);
-      return finish(options, output, { kind: "error", code: end });
-    }
-    if (end.kind !== "exit") {
+    if (end !== undefined && end.kind !== "exit") {
       controller.abort();
     }
     const [killed, drained] = await Promise.all([
-      Promise.race([killOnEnd(options, end, kill), cancelled.promise]),
+      end !== undefined && cancellation === undefined ? killOnEnd(options, end, kill) : true,
       output.drain(clock),
     ]);
-    if (typeof killed === "string" || options.signal.aborted) {
-      return finish(options, output, { kind: "error", code: abortCode(options.signal) });
+    if (cancellation !== undefined) {
+      const stopped = await cancellation.stopped;
+      return finalize({ kind: "error", code: cancellation.code }, !killed || !stopped);
     }
-    if (!killed || !drained || end.kind === "failed") {
-      return finish(options, output, { kind: "error", code: "unavailable" });
+    if (!killed || !drained || end === undefined || end.kind === "failed") {
+      return finalize({ kind: "error", code: "unavailable" }, !killed);
     }
     const timedOut = end.kind === "timeout";
-    return finish(options, output, {
+    return finalize({
       kind: "exit",
       exit: timedOut ? { ...usage, rc: 124 } : end.exit,
       secs,
@@ -195,13 +203,17 @@ async function supervise(
   }
 }
 
-function finish(options: ExecOptions, output: ExecOutput, finished: Completion): number {
+function finish(
+  options: ExecOptions,
+  output: ExecOutput,
+  finished: Completion,
+  retireSlot = false,
+): ExecResult {
   output.finish();
-  if (options.signal.aborted) {
-    return writeError(output, abortCode(options.signal));
-  }
   if (finished.kind === "error") {
-    return writeError(output, finished.code);
+    const { sshExit, message } = errors[finished.code];
+    output.protocol(`@@SANDBOX-ERR ${finished.code} ${message}@@\n`);
+    return { sshExit, retireSlot };
   }
   const {
     exit: { rc, cpuS, peakRssKiB },
@@ -213,21 +225,24 @@ function finish(options: ExecOptions, output: ExecOutput, finished: Completion):
   output.protocol(
     `@@SANDBOX-RC ${String(rc)} ${seconds.format(secs)} ${seconds.format(Math.max(0, cpuS))} ${String(peakRssKiB)}@@\n`,
   );
-  return rc;
+  return { sshExit: rc, retireSlot };
 }
 
-function writeError(output: ExecOutput, code: ErrorCode): number {
-  const { sshExit, message } = errors[code];
-  output.protocol(`@@SANDBOX-ERR ${code} ${message}@@\n`);
-  return sshExit;
+async function cancelBeforeSpawn(options: ExecOptions, output: ExecOutput): Promise<ExecResult> {
+  const code = abortCode(options.signal);
+  const stopped = !stopsWholeUnitOnAbort(options.kind, code) || (await unitKiller(options)(true));
+  return finish(options, output, { kind: "error", code }, !stopped);
 }
 
 /** Run one admitted exec request. The synchronous sinks consume or queue bytes in stream order. */
-export async function runExec(options: ExecOptions): Promise<number> {
+export async function runExec(options: ExecOptions): Promise<ExecResult> {
   const output = new ExecOutput(options);
-  const rejection = rejected(options);
-  if (rejection !== undefined || options.signal.aborted) {
-    return finish(options, output, { kind: "error", code: rejection ?? abortCode(options.signal) });
+  const rejection = options.signal.aborted ? undefined : rejected(options);
+  if (options.signal.aborted) {
+    return await cancelBeforeSpawn(options, output);
+  }
+  if (rejection !== undefined) {
+    return finish(options, output, { kind: "error", code: rejection });
   }
   return await supervise(options, output, options.clock ?? systemClock);
 }

@@ -1,64 +1,56 @@
-import { neutralizeChildLine } from "@cell/contract";
 import { setImmediate } from "node:timers/promises";
 
 import type { ExecClock, ExecOptions, IsolationChild } from "./types.js";
 
 const DRAIN_MS = 100;
 const LF = 0x0a;
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 const encoder = new TextEncoder();
+const sshPrefixes = ["\\", "@@SANDBOX-", "sandbox-exec: "].map((prefix) => encoder.encode(prefix));
 
 type Sink = ExecOptions["stdout"];
 
-class ChildLines {
-  // The longest marker prefix is "llamactl sandbox: ". Buffer only a prefix, not an unbounded line.
-  private readonly prefix = new Uint8Array(18);
+class StderrLines {
   private readonly write: Sink;
-  private readonly control: boolean;
-  private buffered = 0;
+  private marker: Uint8Array | undefined;
+  private matched = 0;
   private atStart = true;
 
-  constructor(write: Sink, control: boolean) {
+  constructor(write: Sink) {
     this.write = write;
-    this.control = control;
   }
 
   get needsSeparator(): boolean {
     return !this.atStart;
   }
 
-  private writePrefix(): void {
-    const bytes = this.prefix.slice(0, this.buffered);
-    const text = decoder.decode(bytes);
-    const neutralized = neutralizeChildLine(text);
-    // SSH stderr escapes are removed by the receiver after it reads node-owned status lines.
-    if (
-      this.control &&
-      (text.startsWith("\\") || text.startsWith("@@SANDBOX-") || text.startsWith("sandbox-exec: "))
-    ) {
-      this.write(Uint8Array.of(0x5c));
-    } else if (neutralized !== text) {
-      this.write(Uint8Array.of(0x20));
+  private consumePrefix(bytes: Uint8Array): number {
+    let index = 0;
+    while (index < bytes.length && this.atStart) {
+      const byte = bytes[index];
+      // Each SSH prefix starts with a different byte, so there is at most one candidate.
+      const marker = this.marker ?? sshPrefixes.find((prefix) => prefix[0] === byte);
+      if (marker === undefined || byte !== marker[this.matched]) {
+        this.finish();
+        break;
+      }
+      this.marker = marker;
+      this.matched += 1;
+      index += 1;
+      if (this.matched === marker.length) {
+        this.write(Uint8Array.of(0x5c));
+        this.finish();
+      }
     }
-    this.write(bytes);
-    this.buffered = 0;
-    this.atStart = false;
+    return index;
   }
 
   private writePart(bytes: Uint8Array, endsLine: boolean): void {
-    let consumed = 0;
-    if (this.atStart) {
-      consumed = Math.min(bytes.length, this.prefix.length - this.buffered);
-      this.prefix.set(bytes.subarray(0, consumed), this.buffered);
-      this.buffered += consumed;
-      if (this.buffered === this.prefix.length || endsLine) {
-        this.writePrefix();
-      }
-    }
+    const consumed = this.atStart ? this.consumePrefix(bytes) : 0;
     if (consumed < bytes.length) {
       this.write(bytes.subarray(consumed));
+      this.atStart = false;
     }
-    this.atStart = endsLine || this.atStart;
+    this.atStart ||= endsLine;
   }
 
   push(bytes: Uint8Array): void {
@@ -72,16 +64,18 @@ class ChildLines {
   }
 
   finish(): void {
-    if (this.buffered > 0) {
-      this.writePrefix();
+    if (this.marker !== undefined) {
+      this.write(this.marker.slice(0, this.matched));
+      this.marker = undefined;
+      this.matched = 0;
+      this.atStart = false;
     }
   }
 }
 
 export class ExecOutput {
   private readonly options: ExecOptions;
-  private readonly stdout: ChildLines;
-  private readonly stderr: ChildLines;
+  private readonly stderr: StderrLines;
   private readonly failed = Promise.withResolvers<undefined>();
   private readonly cancelReads: (() => void)[] = [];
   private draining = Promise.resolve();
@@ -92,8 +86,7 @@ export class ExecOutput {
   constructor(options: ExecOptions) {
     this.options = options;
     this.remaining = options.args.outputMaxBytes;
-    this.stdout = new ChildLines(options.stdout, false);
-    this.stderr = new ChildLines(options.stderr, true);
+    this.stderr = new StderrLines(options.stderr);
   }
 
   get failure(): Promise<void> {
@@ -107,25 +100,36 @@ export class ExecOutput {
       return;
     }
     this.draining = Promise.all([
-      this.read(child.stdout, this.stdout),
-      this.read(child.stderr, this.stderr),
+      this.read(child.stdout, this.options.stdout),
+      this.read(
+        child.stderr,
+        (bytes) => {
+          this.stderr.push(bytes);
+        },
+        () => {
+          this.stderr.finish();
+        },
+      ),
     ]).then(() => undefined);
   }
 
-  private forward(chunk: Uint8Array, lines: ChildLines): void {
+  private forward(chunk: Uint8Array, write: Sink): void {
     const count = Math.min(chunk.length, this.remaining);
     if (count === 0) {
       return;
     }
     this.remaining -= count;
-    lines.push(chunk.subarray(0, count));
+    write(chunk.subarray(0, count));
     if (this.remaining === 0) {
-      this.stdout.finish();
       this.stderr.finish();
     }
   }
 
-  private async read(stream: ReadableStream<Uint8Array>, lines: ChildLines): Promise<void> {
+  private async read(
+    stream: ReadableStream<Uint8Array>,
+    write: Sink,
+    onEnd?: () => void,
+  ): Promise<void> {
     try {
       const reader = stream.getReader();
       this.cancelReads.push(() => {
@@ -133,7 +137,7 @@ export class ExecOutput {
       });
       let chunks = 0;
       for (let item = await reader.read(); !item.done && !this.sealed; item = await reader.read()) {
-        this.forward(item.value, lines);
+        this.forward(item.value, write);
         chunks += 1;
         if (chunks % 32 === 0) {
           // An always-readable pipe must not monopolize the event loop past a deadline.
@@ -141,7 +145,7 @@ export class ExecOutput {
         }
       }
       if (!this.sealed) {
-        lines.finish();
+        onEnd?.();
       }
     } catch {
       this.broken = true;
@@ -161,6 +165,7 @@ export class ExecOutput {
     for (const stop of this.cancelReads) {
       stop();
     }
+    this.stderr.finish();
     return !this.broken;
   }
 
@@ -169,8 +174,6 @@ export class ExecOutput {
   }
 
   finish(): void {
-    this.stdout.finish();
-    this.stderr.finish();
     if (this.stderr.needsSeparator) {
       this.protocol("\n");
     }

@@ -64,8 +64,10 @@ class FakeUnit implements IsolationUnit {
   running = false;
   stallSpawn = false;
   stallKill = false;
+  stallGroupKill = false;
   readonly spawning = Promise.withResolvers<undefined>();
   readonly killing = Promise.withResolvers<undefined>();
+  readonly killingGroup = Promise.withResolvers<undefined>();
 
   async spawn(options: IsolationSpawnOptions): Promise<{
     stdout: ReadableStream<Uint8Array>;
@@ -86,10 +88,12 @@ class FakeUnit implements IsolationUnit {
 
   async kill(execId?: string): Promise<void> {
     this.kills.push(execId);
-    this.running = false;
-    if (this.stallKill) {
+    if (execId !== undefined && this.stallGroupKill) {
+      await this.killingGroup.promise;
+    } else if (this.stallKill) {
       await this.killing.promise;
     }
+    this.running = false;
   }
 
   cleanup(): Promise<void> {

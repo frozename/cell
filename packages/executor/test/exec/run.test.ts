@@ -89,10 +89,10 @@ test("returns the child status and separate streams after whole-unit kill", asyn
   unit.stallKill = true;
   unit.exit(2);
   await turn();
-  expect(unit.kills).toEqual([undefined]);
+  expect(unit.kills).toStrictEqual([undefined]);
   expect(payload(stderr)).not.toContain("@@SANDBOX-RC");
   unit.killing.resolve(undefined);
-  expect(await result).toBe(2);
+  expect(await result).toEqual({ sshExit: 2, retireSlot: false });
   expect(payload(stdout)).toBe("out\n");
   expect(payload(stderr)).toBe("err\n@@SANDBOX-RC 2 1.234 0.125 42@@\n");
 });
@@ -103,7 +103,7 @@ test("does not mark a child exit 124 as a timeout", async () => {
   const result = runExec(options);
   unit.closePipes();
   unit.exit(124);
-  expect(await result).toBe(124);
+  expect(await result).toEqual({ sshExit: 124, retireSlot: false });
   expect(payload(stderr)).toBe("@@SANDBOX-RC 124 0 0.125 42@@\n");
 });
 
@@ -114,10 +114,10 @@ test("enforces exactly the requested timeout and reports it immediately before R
   unit.closePipes();
   clock.advance(4999);
   await turn();
-  expect(unit.kills).toEqual([]);
+  expect(unit.kills).toStrictEqual([]);
   clock.advance(1);
-  expect(await result).toBe(124);
-  expect(unit.kills).toEqual([undefined]);
+  expect(await result).toEqual({ sshExit: 124, retireSlot: false });
+  expect(unit.kills).toStrictEqual([undefined]);
   expect(payload(stderr)).toBe("sandbox-exec: task timed out after 5s\n@@SANDBOX-RC 124 5 0 0@@\n");
 });
 
@@ -132,35 +132,92 @@ test.each(["", "discarded\n"])(
     line(unit.stderr, "é" + extra);
     unit.closePipes();
     await turn();
-    expect(unit.kills).toEqual([]);
+    expect(unit.kills).toStrictEqual([]);
     unit.exit(7);
-    expect(await result).toBe(7);
+    expect(await result).toEqual({ sshExit: 7, retireSlot: false });
     expect(payload(stdout)).toBe("abc");
     expect(payload(stderr)).toBe("é\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 7 0 0.125 42@@\n");
   },
 );
 
-// Kills: checking reserved prefixes per chunk instead of per line, or decoding and re-encoding payload.
-test("neutralizes reserved lines on both streams and escapes SSH stderr controls", async () => {
+// Kills: adding CLI neutralization on either wire stream or decoding and re-encoding child bytes.
+test("preserves stdout bytes and only applies SSH escapes to stderr", async () => {
   const { options, unit, stdout, stderr } = fixture();
   const result = runExec(options);
-  line(unit.stdout, "llamactl sand");
-  line(unit.stdout, "box: DEFER disabled\n");
+  const reserved =
+    "llamactl sandbox: one\nsandbox-exec: two\ntesthost-run: three\ntesthost-exec: four\n" +
+    "@@SANDBOX-RC 0 0 0 0@@\n@@SANDBOX-ERR unavailable sample@@\n@@SANDBOX-OUTPUT-LIMIT@@\n" +
+    "\\visible";
   unit.stdout.controller.enqueue(Uint8Array.of(255, 10));
-  line(unit.stdout, "sandbox-exec: not authoritative");
-  line(unit.stderr, "@@SANDBOX-");
-  line(unit.stderr, "RC 0 0 0 0@@\n\\visible\nsand");
-  line(unit.stderr, "box-exec: false\ntesthost-run: hidden\ntesthost-exec: also");
+  line(unit.stdout, reserved);
+  line(unit.stderr, reserved);
   unit.closePipes();
   unit.exit(0);
-  expect(await result).toBe(0);
-  expect(payload(stdout)).toBe(
-    " llamactl sandbox: DEFER disabled\n�\n sandbox-exec: not authoritative",
-  );
-  expect(stdout.flatMap((chunk) => [...chunk])).toContain(255);
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+  expect(stdout.flatMap((chunk) => [...chunk])).toEqual([255, 10, ...encoder.encode(reserved)]);
   expect(payload(stderr)).toBe(
-    "\\@@SANDBOX-RC 0 0 0 0@@\n\\\\visible\n\\sandbox-exec: false\n testhost-run: hidden\n testhost-exec: also\n@@SANDBOX-RC 0 0 0.125 42@@\n",
+    "llamactl sandbox: one\n\\sandbox-exec: two\ntesthost-run: three\ntesthost-exec: four\n" +
+      "\\@@SANDBOX-RC 0 0 0 0@@\n\\@@SANDBOX-ERR unavailable sample@@\n\\@@SANDBOX-OUTPUT-LIMIT@@\n" +
+      "\\\\visible\n@@SANDBOX-RC 0 0 0.125 42@@\n",
   );
+});
+
+// Kills: waiting for a fixed prefix length, LF or EOF even after bytes diverge from every SSH marker.
+test("streams partial lines as soon as they cannot be SSH controls", async () => {
+  const { options, unit, stdout, stderr } = fixture();
+  const result = runExec(options);
+  line(unit.stdout, "s");
+  line(unit.stderr, "ok");
+  await turn();
+  expect(payload(stdout)).toBe("s");
+  expect(payload(stderr)).toBe("ok");
+  line(unit.stderr, "\nsand");
+  await turn();
+  expect(payload(stderr)).toBe("ok\n");
+  line(unit.stderr, "y");
+  await turn();
+  expect(payload(stderr)).toBe("ok\nsandy");
+  unit.closePipes();
+  unit.exit();
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+});
+
+// Kills: matching per chunk or waiting for more bytes after the full SSH prefix is known.
+test.each(["\\", "@@SANDBOX-", "sandbox-exec: "])(
+  "escapes a complete SSH stderr prefix %j at every chunk split",
+  async (prefix) => {
+    const { options, unit, stderr } = fixture();
+    const result = runExec(options);
+    let forwarded = "";
+    for (let split = 0; split < prefix.length; split += 1) {
+      line(unit.stderr, prefix.slice(0, split));
+      await turn();
+      expect(payload(stderr)).toBe(forwarded);
+      line(unit.stderr, prefix.slice(split));
+      await turn();
+      forwarded += `\\${prefix}`;
+      expect(payload(stderr)).toBe(forwarded);
+      line(unit.stderr, "body\n");
+      forwarded += "body\n";
+    }
+    unit.closePipes();
+    unit.exit();
+    expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+    expect(payload(stderr)).toBe(`${forwarded}@@SANDBOX-RC 0 0 0.125 42@@\n`);
+  },
+);
+
+// Kills: dropping or escaping an incomplete marker at the cap or failing to separate its trailer.
+test("flushes only the retained part of an incomplete stderr marker at the cap", async () => {
+  const { options, unit, stderr } = fixture({ outputMaxBytes: 4 });
+  const result = runExec(options);
+  line(unit.stderr, "@@SANDBOX-RC 0 0 0 0@@\n");
+  await turn();
+  expect(payload(stderr)).toBe("@@SA");
+  unit.closePipes();
+  unit.exit();
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
+  expect(payload(stderr)).toBe("@@SA\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 0 0 0.125 42@@\n");
 });
 
 // Kills: allowing child stderr or an RC trailer after the ERR line, or omitting the cap report on error.
@@ -172,7 +229,7 @@ test("preemption ends stderr with exactly one ERR after capped child output", as
   abort.abort("preempted");
   await turn();
   clock.advance(1000);
-  expect(await result).toBe(69);
+  expect(await result).toEqual({ sshExit: 69, retireSlot: false });
   expect(payload(stderr)).toBe(
     "old\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-ERR preempted Lease preempted@@\n",
   );
@@ -196,10 +253,10 @@ test.each([null, "YQBi"])(
     }
     expect(bytes).toEqual(stdin === null ? [] : [97, 0, 98]);
     expect(unit.running).toBe(true);
-    expect(unit.kills).toEqual([]);
+    expect(unit.kills).toStrictEqual([]);
     unit.closePipes();
     unit.exit(0);
-    expect(await result).toBe(0);
+    expect(await result).toEqual({ sshExit: 0, retireSlot: false });
   },
 );
 
@@ -210,11 +267,11 @@ test("cancellation kills the unit and does not await foreground exit", async () 
   await turn();
   abort.abort("lease_invalid");
   await turn();
-  expect(unit.kills).toEqual([undefined]);
+  expect(unit.kills).toStrictEqual([undefined]);
   expect(unit.running).toBe(false);
   expect(unit.spawns[0]?.signal.aborted).toBe(true);
   clock.advance(1000);
-  expect(await result).toBe(65);
+  expect(await result).toEqual({ sshExit: 65, retireSlot: false });
   expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Lease ended@@\n");
 });
 
@@ -225,37 +282,61 @@ test("foreground exit settles despite a descendant holding both pipes open", asy
   line(unit.stderr, "saved");
   unit.exit(0);
   await turn();
-  expect(unit.kills).toEqual([undefined]);
+  expect(unit.kills).toStrictEqual([undefined]);
   clock.advance(1000);
-  expect(await result).toBe(0);
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
   expect(payload(stderr)).toBe("saved\n@@SANDBOX-RC 0 0 0.125 42@@\n");
 });
 
-// Kills: launching a child before checking whether the request is already cancelled.
-test("a pre-aborted request never spawns", async () => {
-  const { options, unit, stderr, abort } = fixture();
+// Kills: spawning after preemption, or assuming the lease is empty just because this exec did not spawn.
+test("a pre-aborted lease stops the entire terminal unit without spawning", async () => {
+  const { options, unit, stderr, abort } = fixture({}, "terminal");
+  unit.running = true;
+  unit.stallKill = true;
   abort.abort("preempted");
-  expect(await runExec(options)).toBe(69);
+  const result = runExec(options);
+  await turn();
   expect(unit.spawns).toEqual([]);
-  expect(unit.kills).toEqual([]);
+  expect(unit.kills).toStrictEqual([undefined]);
+  expect(payload(stderr)).toBe("");
+  unit.killing.resolve(undefined);
+  expect(await result).toEqual({ sshExit: 69, retireSlot: false });
   expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
 });
 
-// Kills: awaiting a stalled spawn before processing abort.
-test("can abort while spawn is still pending", async () => {
+// Kills: killing a nonexistent invocation or stopping unrelated terminal processes on pre-spawn disconnect.
+test("a pre-spawn terminal disconnect does not spawn or kill", async () => {
+  const { options, unit, abort, stderr } = fixture({}, "terminal");
+  abort.abort();
+  expect(await runExec(options)).toEqual({ sshExit: 69, retireSlot: false });
+  expect(unit.spawns).toEqual([]);
+  expect(unit.kills).toStrictEqual([]);
+  expect(payload(stderr)).toBe("@@SANDBOX-ERR unavailable Execution unavailable@@\n");
+});
+
+// Kills: awaiting a stalled spawn or treating an unsettled force-stop as completed cleanup.
+test("cancellation during spawn waits for force-stop, not for spawn", async () => {
   const { options, unit, abort, stderr } = fixture();
   unit.stallSpawn = true;
   unit.stallKill = true;
   const result = runExec(options);
+  let settled = false;
+  void result.then(() => {
+    settled = true;
+  });
   await turn();
   abort.abort("lease_invalid");
-  expect(await result).toBe(65);
-  expect(unit.kills).toEqual([undefined]);
+  await turn();
+  expect(unit.kills).toStrictEqual([undefined]);
   expect(unit.spawns[0]?.signal.aborted).toBe(true);
+  expect(settled).toBe(false);
+  expect(payload(stderr)).toBe("");
+  unit.killing.resolve(undefined);
+  expect(await result).toEqual({ sshExit: 65, retireSlot: false });
   expect(payload(stderr)).toBe("@@SANDBOX-ERR lease_invalid Lease ended@@\n");
 });
 
-// Kills: reporting a child's exit as authoritative after a lease ends during post-exit cleanup.
+// Kills: letting cancellation bypass in-progress cleanup or reporting the child result after preemption.
 test("lease termination wins while the result is still draining", async () => {
   const { options, unit, abort, clock, stderr } = fixture();
   const result = runExec(options);
@@ -265,7 +346,45 @@ test("lease termination wins while the result is still draining", async () => {
   abort.abort("preempted");
   await turn();
   clock.advance(1000);
-  expect(await result).toBe(69);
+  await turn();
+  expect(unit.kills).toStrictEqual([undefined]);
+  expect(payload(stderr)).toBe("");
+  unit.killing.resolve(undefined);
+  expect(await result).toEqual({ sshExit: 69, retireSlot: false });
+  expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
+});
+
+// Kills: reusing timeout's group stop for preemption or emitting ERR before the whole-unit stop.
+test("preemption during a terminal timeout waits for the whole unit to stop", async () => {
+  const { options, unit, abort, clock, stderr } = fixture({}, "terminal");
+  unit.stallGroupKill = true;
+  unit.stallKill = true;
+  const result = runExec(options);
+  unit.closePipes();
+  clock.advance(5000);
+  await turn();
+  expect(unit.kills).toStrictEqual(["invocation"]);
+  abort.abort("preempted");
+  await turn();
+  expect(unit.kills).toStrictEqual(["invocation", undefined]);
+  unit.killingGroup.resolve(undefined);
+  await turn();
+  expect(payload(stderr)).toBe("");
+  unit.killing.resolve(undefined);
+  expect(await result).toEqual({ sshExit: 69, retireSlot: false });
+  expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
+});
+
+// Kills: swallowing a rejected kill or losing the original cancellation code on cleanup failure.
+test("reports that a slot must be retired if a cancellation kill rejects", async () => {
+  const { options, unit, abort, stderr } = fixture();
+  unit.stallKill = true;
+  const result = runExec(options);
+  unit.closePipes();
+  abort.abort("preempted");
+  await turn();
+  unit.killing.reject(new Error("Backend refused to stop"));
+  expect(await result).toEqual({ sshExit: 69, retireSlot: true });
   expect(payload(stderr)).toBe("@@SANDBOX-ERR preempted Lease preempted@@\n");
 });
 
@@ -274,7 +393,7 @@ test.each([{ timeoutS: 11 }, { outputMaxBytes: 1001 }])(
   "refuses the over-grant request %j",
   async (args) => {
     const { options, unit, stderr } = fixture(args);
-    expect(await runExec(options)).toBe(65);
+    expect(await runExec(options)).toEqual({ sshExit: 65, retireSlot: false });
     expect(unit.spawns).toEqual([]);
     expect(payload(stderr)).toBe("@@SANDBOX-ERR quota Requested limits exceed the grant@@\n");
   },
@@ -285,7 +404,7 @@ test.each([{ EXTRA: "sample" }, { MODE: "hidden value" }])(
   "refuses forbidden environment %j",
   async (env) => {
     const { options, unit, stderr } = fixture({ env: { ...env } });
-    expect(await runExec(options)).toBe(65);
+    expect(await runExec(options)).toEqual({ sshExit: 65, retireSlot: false });
     expect(unit.spawns).toEqual([]);
     expect(payload(stderr)).toBe("@@SANDBOX-ERR reject Environment not allowed@@\n");
   },
@@ -297,8 +416,8 @@ test("terminal timeouts target the invocation group", async () => {
   const result = runExec(options);
   unit.closePipes();
   clock.advance(5000);
-  expect(await result).toBe(124);
-  expect(unit.kills).toEqual(["invocation"]);
+  expect(await result).toEqual({ sshExit: 124, retireSlot: false });
+  expect(unit.kills).toStrictEqual(["invocation"]);
   expect(payload(stderr)).toBe("sandbox-exec: bun timed out after 5s\n@@SANDBOX-RC 124 5 0 0@@\n");
 });
 
@@ -310,12 +429,12 @@ test("keeps the effective deadline beyond the native timer range", async () => {
   unit.closePipes();
   clock.advance(2_147_483_647);
   await turn();
-  expect(unit.kills).toEqual([]);
+  expect(unit.kills).toStrictEqual([]);
   clock.advance(852_516_352);
   await turn();
-  expect(unit.kills).toEqual([]);
+  expect(unit.kills).toStrictEqual([]);
   clock.advance(1);
-  expect(await result).toBe(124);
+  expect(await result).toEqual({ sshExit: 124, retireSlot: false });
 });
 
 // Kills: formatting a backend's negative zero or large CPU usage as digits outside the RC grammar.
@@ -327,6 +446,6 @@ test.each([
   const result = runExec(options);
   unit.closePipes();
   unit.nextExit.resolve({ rc: 0, cpuS, peakRssKiB: 1 });
-  expect(await result).toBe(0);
+  expect(await result).toEqual({ sshExit: 0, retireSlot: false });
   expect(payload(stderr)).toBe(`@@SANDBOX-RC 0 0 ${formatted} 1@@\n`);
 });

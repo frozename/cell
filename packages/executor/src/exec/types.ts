@@ -58,3 +58,9 @@ export interface ExecOptions {
   readonly stderr: (bytes: Uint8Array) => void;
   readonly clock?: ExecClock;
 }
+
+export interface ExecResult {
+  readonly sshExit: number;
+  /** A required stop failed. The lease owner must retire the slot rather than re-use it. */
+  readonly retireSlot: boolean;
+}
