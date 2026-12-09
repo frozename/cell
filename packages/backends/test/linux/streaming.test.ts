@@ -79,12 +79,25 @@ test("keeps the producer blocked while a streamed reader applies backpressure", 
     });
     const reader = stream.stdout.getReader();
     const first = await reader.read();
-    let completed = false;
-    void stream.exited.then((): void => {
-      completed = true;
-    });
-    await new Promise<void>((resolve) => setTimeout(resolve, 100));
-    expect(completed).toBe(false);
+    let progress = Number((await Bun.file(state.streamProgressLog).text()) || "0");
+    let stableSince = Date.now();
+    const deadline = stableSince + 1_000;
+    while (Date.now() < deadline && progress === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      progress = Number((await Bun.file(state.streamProgressLog).text()) || "0");
+    }
+    expect(progress).toBeGreaterThan(0);
+    stableSince = Date.now();
+    while (Date.now() < deadline && Date.now() - stableSince < 100) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      const current = Number((await Bun.file(state.streamProgressLog).text()) || "0");
+      if (current !== progress) {
+        progress = current;
+        stableSince = Date.now();
+      }
+    }
+    expect(Date.now() - stableSince).toBeGreaterThanOrEqual(100);
+    expect(progress).toBeLessThan(700_000);
     const stdoutLength = (async (): Promise<number> => {
       let count = first.value?.byteLength ?? 0;
       for (;;) {
@@ -105,7 +118,7 @@ test("keeps the producer blocked while a streamed reader applies backpressure", 
   }
 });
 
-// Kills: streaming timeout fails to stop Podman or reports timeout as a normal child rc.
+// Kills: streaming timeout skips invocation cleanup or reports timeout as a normal child rc.
 test("enforces timeout while output is streamed", async () => {
   const state = await harness({ delaySeconds: 3 });
   try {
@@ -128,6 +141,7 @@ test("enforces timeout while output is streamed", async () => {
     const result = await stream.exited;
     expect(result.timedOut).toBe(true);
     expect(result.rc).toBe(124);
+    expect(await Bun.file(state.argvLog).text()).toContain("\ncell-reap\n");
   } finally {
     await cleanup(state.root);
   }

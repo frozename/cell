@@ -12,6 +12,7 @@ export {
   type LinuxBackendConfiguration,
   type LinuxBackendOptions,
   type SpawnInArgs,
+  type StreamCommandRequest,
   type StreamingCommandResult,
 } from "./linux/index.js";
 
