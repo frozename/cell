@@ -3,7 +3,7 @@ import { CONTRACT_VERSION } from "@cell/contract";
 import { expect, test } from "bun:test";
 
 const hello =
-  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}\n';
+  '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello","version"]}\n';
 // Kills: accepting a hello without exactly one bounded, whitespace-free JSON line.
 test("rejects malformed hello framing", () => {
   for (const text of [hello.trimEnd(), hello + "\n", " " + hello, hello.replace("\n", " \n")])
@@ -35,11 +35,11 @@ test("rejects malformed hello wire text", () => {
     hello.replace('"protocol":3,', ""),
     hello.replace('"protocol":3', '"protocol":"3"'),
     hello.replace('"root":"/"', '"root":"relative"'),
-    hello.replace('["hello"]', '["hello","hello"]'),
+    hello.replace('["hello","version"]', '["hello","hello"]'),
     hello.replace('"bun":[]', '"bun":["bad"]'),
     hello.replace('"bun":[]', '"bun":[],"extra":true'),
     hello.replace('"root":"/"', '"root":"/","extra":true'),
-    hello.replace('["hello"]', '["unknown"]'),
+    hello.replace('["hello","version"]', '["unknown"]'),
   ])
     expect(checkHello(text).length).toBeGreaterThan(0);
 });

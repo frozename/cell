@@ -153,7 +153,8 @@ export const LeaseSchema = z
   })
   .refine(isKindFlavour, "Expected an offered kind with a compatible flavour")
   .refine(isKindPreemptibility, "Preemptibility must match the granted kind");
-const event = { id: Identifier, at: EpochSSchema, node: Identifier, client: Identifier };
+const eventCursor = z.string().regex(/^[A-Za-z0-9_-]+$/);
+const event = { id: eventCursor, at: EpochSSchema, node: Identifier, client: Identifier };
 export const SandboxEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ ...event, type: z.literal("refuse"), reason: NodeSandboxRefusalSchema }),
   z.strictObject({
@@ -187,7 +188,7 @@ export const ReleaseRequestSchema = z.strictObject({
 export const ReleaseResponseSchema = z.strictObject({ released: z.literal(true) });
 export const ListRequestSchema = z.strictObject({ client: Identifier.optional() });
 export const ListResponseSchema = z.array(LeaseSchema);
-export const EventsRequestSchema = z.strictObject({ sinceId: Identifier.optional() });
+export const EventsRequestSchema = z.strictObject({ lastEventId: eventCursor.optional() });
 export const DrainRequestSchema = z.strictObject({ draining: z.boolean() });
 export const DrainResponseSchema = z.strictObject({ draining: z.boolean() });
 

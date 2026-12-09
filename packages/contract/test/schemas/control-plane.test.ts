@@ -309,8 +309,8 @@ const cases = [
   ["ListResponseSchema", [lease], [[{ ...lease, state: "done" }], [{ ...lease, execToken }], [{}]]],
   [
     "EventsRequestSchema",
-    { sinceId: "cursor-a" },
-    [null, { lastEventId: "cursor-a" }, { sinceId: "" }],
+    { lastEventId: "cursor-a" },
+    [null, { sinceId: "cursor-a" }, { lastEventId: "" }],
   ],
   [
     "DrainRequestSchema",

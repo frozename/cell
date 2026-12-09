@@ -120,7 +120,13 @@ export const HelloResponseSchema = z.strictObject({
       (value) => value.startsWith("/") && isPathText(value),
       "Expected an absolute sandbox path",
     ),
-  verbs: z.array(DataPlaneVerbSchema).refine(unique, "Duplicate advertised verb"),
+  verbs: z
+    .array(DataPlaneVerbSchema)
+    .refine(unique, "Duplicate advertised verb")
+    .refine((verbs) => {
+      const names = new Set(verbs);
+      return names.has("hello") === names.has("version") && names.has("exec") === names.has("run");
+    }, "Advertise both names of an aliased verb"),
 });
 
 export const ProbeRequestSchema = request(
@@ -307,7 +313,7 @@ export const ExecArgsSchema = z.strictObject({
   execId,
   argv: z.tuple([childArgument.min(1)], childArgument),
   cwd: directoryBase,
-  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()),
+  env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), childArgument),
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
 });

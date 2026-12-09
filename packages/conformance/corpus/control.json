@@ -259,8 +259,8 @@
   },
   "events.request": {
     "cursor": {
-      "positive": { "sinceId": "sample-event" },
-      "negative": { "empty-cursor": { "at": ["sinceId"], "value": "" } }
+      "positive": { "lastEventId": "sample-event" },
+      "negative": { "empty-cursor": { "at": ["lastEventId"], "value": "" } }
     },
     "empty": {
       "positive": {},

@@ -204,7 +204,7 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
   "release.request": { optional: releaseOptional },
   "lease.outcome": { optional: outcomeOptional },
   "list.request": { optional: ["client"] },
-  "events.request": { optional: ["sinceId"] },
+  "events.request": { optional: ["lastEventId"] },
   "header.request": { opaque: ["args"] },
   "probe.request": { optional: ["args.bun"] },
   "prepare.request": { nullable: ["args.gitContext"] },
@@ -221,7 +221,7 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
       "sandbox.acquire.response.retryAfterMs",
       ...releaseOptional.map((key) => `sandbox.release.request.${key}`),
       "sandbox.list.request.client",
-      "sandbox.events.request.sinceId",
+      "sandbox.events.request.lastEventId",
     ],
   },
   // §8 leaves strict exec-token claim decoding (unknown and duplicate keys) open.
