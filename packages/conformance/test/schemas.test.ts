@@ -31,6 +31,44 @@ test("enforces the wire byte cap on an otherwise valid exec request", () => {
   }
 });
 
+// Kills: omitting either side of the inclusive UTF-8 byte boundary from the corpus.
+test("includes data-plane lines at the cap and one byte over", () => {
+  const boundaries = Array.from(schemaCorpus()).filter(
+    ({ kind, name }) => kind === "exec.request" && name.startsWith("line-cap/"),
+  );
+  const encoder = new TextEncoder();
+  expect(
+    boundaries.map(({ name, text, valid }) => [name, encoder.encode(text).length, valid]),
+  ).toEqual([
+    ["line-cap/at-cap", 16777216, true],
+    ["line-cap/over-cap", 16777217, false],
+  ]);
+});
+
+// Kills: letting an adapter parse an over-cap JSON line without a violation.
+test("detects an exec request validator without a line cap", () => {
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) =>
+      kind === "exec.request"
+        ? JSON.stringify(contract.ExecRequestSchema.parse(decodeWireJson(text)))
+        : validateSchemaWire(kind, text),
+  });
+  expect(violations).toEqual([
+    {
+      check: "schema.exec.request.negative",
+      detail: "line-cap/over-cap: accepted invalid wire text",
+    },
+  ]);
+});
+
+// Kills: projecting same-named source cases without distinguishing their request kinds.
+test("gives every data-plane request case a unique name", () => {
+  const names = Array.from(schemaCorpus())
+    .filter(({ kind }) => kind === "data-plane.request")
+    .map(({ name }) => name);
+  expect(names.length - new Set(names).size).toBe(0);
+});
+
 // Kills: fixtures that never omit AcquireRequest.flavour and therefore miss making it required.
 test("detects an adapter that requires an acquire flavour", () => {
   const violations = checkSchemaRoundTrips({
@@ -69,7 +107,7 @@ test("validates the canonical schema corpus", () => {
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
   const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
-  expect(violations).toHaveLength(8300);
+  expect(violations).toHaveLength(8303);
   expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 

@@ -319,6 +319,15 @@ function* casesFor(kind: SchemaKind): Generator<SchemaWireCase> {
   yield { kind, name: "malformed-json", text: "{", valid: false };
 }
 
+function* lineCapCases(): Generator<SchemaWireCase> {
+  const exec = executionFiles["exec.request"].exec.positive;
+  const line = JSON.stringify(materialize({ ...exec, args: { ...exec.args, argv: ["é"] } }));
+  // §4 counts UTF-8 bytes, not characters or the terminating LF.
+  const atCap = line + " ".repeat(16777216 - new TextEncoder().encode(line).length);
+  yield { kind: "exec.request", name: "line-cap/at-cap", text: atCap, valid: true };
+  yield { kind: "exec.request", name: "line-cap/over-cap", text: atCap + " ", valid: false };
+}
+
 /**
  * Load schema examples with dummy MACs, not credentials usable on a live lease.
  * fs and attach positives are syntax-only because they require agent, which v1 does not offer (§7).
@@ -326,9 +335,10 @@ function* casesFor(kind: SchemaKind): Generator<SchemaWireCase> {
 export function* schemaCorpus(): Generator<SchemaWireCase> {
   for (const kind of Object.keys(wireSchemas) as SchemaKind[]) yield* casesFor(kind);
   for (const { kind, name, value, valid } of semanticCases()) {
-    const kinds: SchemaKind[] =
-      kind === "fs.request" || kind === "sync-plan.request" ? [kind, "data-plane.request"] : [kind];
     const text = JSON.stringify(materialize(value));
-    for (const target of kinds) yield { kind: target, name, text, valid };
+    yield { kind, name, text, valid };
+    if (kind === "fs.request" || kind === "sync-plan.request")
+      yield { kind: "data-plane.request", name: `${kind}/${name}`, text, valid };
   }
+  yield* lineCapCases();
 }
