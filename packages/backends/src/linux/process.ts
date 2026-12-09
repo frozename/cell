@@ -19,6 +19,15 @@ export interface CommandResult {
   readonly outputLimitReached: boolean;
 }
 
+export function podmanFailure(operation: string, result: CommandResult): Error {
+  const stderr = new TextDecoder().decode(result.stderr).slice(0, 4096).trim();
+  return new Error(
+    stderr.length === 0
+      ? `${operation} failed with exit code ${String(result.code)}`
+      : `${operation} failed with exit code ${String(result.code)}: ${stderr}`,
+  );
+}
+
 const DEFAULT_OUTPUT_MAX = 1_048_576;
 
 async function collect(

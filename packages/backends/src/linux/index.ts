@@ -8,7 +8,12 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { containerCwd, podmanCreateArgv, probeMountsMatch } from "./paths.js";
-import { type CommandRequest, type CommandResult, runPodmanProcess } from "./process.js";
+import {
+  type CommandRequest,
+  type CommandResult,
+  podmanFailure,
+  runPodmanProcess,
+} from "./process.js";
 
 export type { CommandRequest, CommandResult } from "./process.js";
 
@@ -50,6 +55,11 @@ interface IdMap {
   readonly container_id?: number;
   readonly host_id?: number;
   readonly size?: number;
+}
+
+interface RemovalResult {
+  readonly removed: boolean;
+  readonly error?: Error;
 }
 
 interface PodmanInfo {
@@ -254,7 +264,7 @@ function safeProbeConfiguration(
     config.CapDrop !== undefined &&
     config.CapDrop.length > 0 &&
     config.CapDrop.every((capability) => /^CAP_[A-Z0-9_]+$/.test(capability)) &&
-    config.UsernsMode === "private" &&
+    config.UsernsMode === "auto" &&
     value.Config?.User === "1000:1000" &&
     (value.EffectiveCaps === undefined ||
       value.EffectiveCaps === null ||
@@ -372,7 +382,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   async probe(): Promise<BackendProbe> {
     try {
       const result = await this.run(this.base(["info", "--format", "json"]));
-      if (result.code !== 0) return { available: false, detail: "Podman probe failed" };
+      if (result.code !== 0)
+        return { available: false, detail: podmanFailure("Podman info", result).message };
       const info = parseJson(result.stdout) as PodmanInfo;
       const runtimeProblem = runtimeUnavailableReason(info, this.storageRoot, this.runRoot);
       if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
@@ -382,8 +393,9 @@ export class LinuxContainerBackend implements IsolationBackend {
       if (!/^[A-Za-z0-9_-]+$/.test(probeId))
         return { available: false, detail: "Podman probe id source returned an invalid id" };
       return await this.probeUnit(probeImage, probeId);
-    } catch {
-      return { available: false, detail: UNAVAILABLE };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : UNAVAILABLE;
+      return { available: false, detail: detail.slice(0, 4096) };
     }
   }
 
@@ -412,19 +424,24 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (created.code !== 0) {
       await this.removeProbeWorkspace(workspace);
-      return { available: false, detail: UNAVAILABLE };
+      return {
+        available: false,
+        detail: podmanFailure("Podman create probe unit", created).message,
+      };
     }
     let safe = false;
+    let cleanupFailure: Error | undefined;
     try {
       safe = await this.inspectProbeUnit(unit, workspace, limits);
     } finally {
       const removedUnit = await this.remove(unit);
       const removedWorkspace = await this.removeProbeWorkspace(workspace);
-      safe = safe && removedUnit && removedWorkspace;
+      cleanupFailure = removedUnit.error ?? removedWorkspace.error;
+      safe = safe && removedUnit.removed && removedWorkspace.removed;
     }
     return safe
       ? { available: true, detail: "rootless Podman with cgroup v2" }
-      : { available: false, detail: UNAVAILABLE };
+      : { available: false, detail: cleanupFailure?.message ?? UNAVAILABLE };
   }
 
   private async inspectProbeUnit(
@@ -433,21 +450,21 @@ export class LinuxContainerBackend implements IsolationBackend {
     limits: Resources,
   ): Promise<boolean> {
     const started = await this.run(this.base(["start", unit]));
+    if (started.code !== 0) throw podmanFailure("Podman start probe unit", started);
     const inspected = await this.run(this.base(["inspect", unit]));
+    if (inspected.code !== 0) throw podmanFailure("Podman inspect probe unit", inspected);
     const values = parseJson(inspected.stdout) as Inspection[];
     const identity = this.identityProvider();
     const uidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/uid_map"]));
+    if (uidCheck.code !== 0) throw podmanFailure("Podman probe UID map", uidCheck);
     const gidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/gid_map"]));
+    if (gidCheck.code !== 0) throw podmanFailure("Podman probe GID map", gidCheck);
     const capsCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/status"]));
-    const uidMap = uidCheck.code === 0 ? parseProcMap(text(uidCheck.stdout)) : undefined;
-    const gidMap = gidCheck.code === 0 ? parseProcMap(text(gidCheck.stdout)) : undefined;
-    const capEff =
-      capsCheck.code === 0
-        ? /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1]
-        : undefined;
+    if (capsCheck.code !== 0) throw podmanFailure("Podman probe capabilities", capsCheck);
+    const uidMap = parseProcMap(text(uidCheck.stdout));
+    const gidMap = parseProcMap(text(gidCheck.stdout));
+    const capEff = /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1];
     return (
-      started.code === 0 &&
-      inspected.code === 0 &&
       safeProbeConfiguration(values, capEff) &&
       probeMountsMatch(values[0], workspace, this.dependencyRoot) &&
       safeProbeResources(values[0]?.HostConfig, limits) &&
@@ -481,10 +498,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (created.code !== 0) {
       if (/already exists|name .* in use/i.test(text(created.stderr))) {
         await this.removeProbeWorkspace(workspace);
-        throw new Error("isolation unit name conflict");
+        throw new Error(
+          `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}`,
+        );
       }
       await this.removeProbeWorkspace(workspace);
-      throw new Error("could not create isolation unit");
+      throw podmanFailure("Podman create isolation unit", created);
     }
     this.kinds.set(args.leaseId, args.kind);
   }
@@ -493,11 +512,14 @@ export class LinuxContainerBackend implements IsolationBackend {
     const container = safeLeaseName(leaseId);
     try {
       const started = await this.run(this.base(["start", container]));
-      if (started.code !== 0) throw new Error("could not start isolation unit");
+      if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
     } catch (error) {
       const removed = await this.remove(container);
-      if (!removed)
-        throw new Error("slot must be retired: unit cleanup could not be proven", { cause: error });
+      if (!removed.removed)
+        throw new Error(
+          `slot must be retired: unit cleanup could not be proven: ${removed.error?.message ?? "Podman removal failed"}`,
+          { cause: error },
+        );
       throw error;
     }
   }
@@ -588,13 +610,14 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async killUnit(leaseId: string): Promise<boolean> {
     const removed = await this.remove(safeLeaseName(leaseId));
-    if (removed) this.kinds.delete(leaseId);
-    return removed;
+    if (removed.removed) this.kinds.delete(leaseId);
+    return removed.removed;
   }
 
   async releaseUnit(leaseId: string): Promise<void> {
-    const removed = await this.killUnit(leaseId);
-    if (!removed) throw new Error("slot must be retired: unit cleanup could not be proven");
+    const removed = await this.remove(safeLeaseName(leaseId));
+    if (!removed.removed)
+      throw removed.error ?? new Error("slot must be retired: unit cleanup could not be proven");
     this.kinds.delete(leaseId);
   }
 
@@ -606,8 +629,7 @@ export class LinuxContainerBackend implements IsolationBackend {
         outputMaxBytes: 4096,
       }),
     );
-    if (restarted.code !== 0)
-      throw new Error("slot must be retired: lease processes could not be reaped");
+    if (restarted.code !== 0) throw podmanFailure("Podman restart for lease reaping", restarted);
   }
 
   private async stopInvocation(leaseId: string, invocationMarker: string): Promise<void> {
@@ -619,15 +641,14 @@ export class LinuxContainerBackend implements IsolationBackend {
           safeLeaseName(leaseId),
           "/bin/sh",
           "-c",
-          'marker=$1; self=$(/bin/cat /proc/self/stat) || exit 1; fields=${self##*) }; set -- $fields; management_group=$3; groups=""; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; /bin/grep -aFq -- "$marker" "/proc/$pid/cmdline" 2>/dev/null || continue; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; [ "$3" = "$management_group" ] && continue; groups="$groups $3"; done; [ -n "$groups" ] || exit 1; for group in $groups; do /bin/kill -TERM -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -KILL -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -0 -- "-$group" 2>/dev/null && exit 1; done',
+          'marker=$1; self=$(/bin/cat /proc/self/stat) || exit 1; fields=${self##*) }; set -- $fields; management_group=$3; members=""; groups=""; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; /bin/grep -aFq -- "$marker" "/proc/$pid/cmdline" 2>/dev/null || continue; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; [ "$3" = "$management_group" ] && continue; members="$members $pid"; groups="$groups $3"; done; [ -n "$members" ] || exit 1; changed=1; while [ "$changed" = 1 ]; do changed=0; for stat in /proc/[0-9]*/stat; do [ -r "$stat" ] || continue; pid=${stat#/proc/}; pid=${pid%/stat}; row=$(/bin/cat "$stat") || continue; fields=${row##*) }; set -- $fields; parent=$2; group=$3; case " $members " in *" $parent "*) case " $members " in *" $pid "*) : ;; *) [ "$group" = "$management_group" ] && continue; members="$members $pid"; groups="$groups $group"; changed=1 ;; esac ;; esac; done; done; for group in $groups; do /bin/kill -TERM -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -KILL -- "-$group" 2>/dev/null || :; done; /bin/sleep 0.1; for group in $groups; do /bin/kill -0 -- "-$group" 2>/dev/null && exit 1; done',
           "cell-reap",
           invocationMarker,
         ],
         { timeoutMs: 10_000, outputMaxBytes: 4096 },
       ),
     );
-    if (stopped.code !== 0)
-      throw new Error("slot must be retired: lease invocation cleanup could not be proven");
+    if (stopped.code !== 0) throw podmanFailure("Podman invocation cleanup", stopped);
   }
 
   async removeWorkspaceTree(leaseId: string): Promise<void> {
@@ -638,14 +659,14 @@ export class LinuxContainerBackend implements IsolationBackend {
         outputMaxBytes: 4096,
       }),
     );
-    if (removed.code !== 0) throw new Error("workspace tree could not be removed");
+    if (removed.code !== 0) throw podmanFailure("Podman workspace removal", removed);
   }
 
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
   }
 
-  private async remove(container: string): Promise<boolean> {
+  private async remove(container: string): Promise<RemovalResult> {
     try {
       const removed = await this.run(
         this.base(["rm", "--force", "--volumes", "--time", "0", container], {
@@ -653,13 +674,18 @@ export class LinuxContainerBackend implements IsolationBackend {
           outputMaxBytes: 4096,
         }),
       );
-      return safeToRemove(removed.code, removed.stderr);
-    } catch {
-      return false;
+      if (safeToRemove(removed.code, removed.stderr)) return { removed: true };
+      const error = podmanFailure("Podman unit removal", removed);
+      console.error(error.message);
+      return { removed: false, error };
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error("Podman unit removal failed");
+      console.error(failure.message);
+      return { removed: false, error: failure };
     }
   }
 
-  private async removeProbeWorkspace(path: string): Promise<boolean> {
+  private async removeProbeWorkspace(path: string): Promise<RemovalResult> {
     try {
       const removed = await this.run(
         this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
@@ -667,9 +693,15 @@ export class LinuxContainerBackend implements IsolationBackend {
           outputMaxBytes: 4096,
         }),
       );
-      return removed.code === 0;
-    } catch {
-      return false;
+      if (removed.code === 0) return { removed: true };
+      const error = podmanFailure("Podman probe workspace removal", removed);
+      console.error(error.message);
+      return { removed: false, error };
+    } catch (error) {
+      const failure =
+        error instanceof Error ? error : new Error("Podman probe workspace removal failed");
+      console.error(failure.message);
+      return { removed: false, error: failure };
     }
   }
 
@@ -677,7 +709,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     try {
       await this.reap(leaseId);
     } catch (error) {
-      throw new Error("slot must be retired: lease processes could not be reaped", {
+      const detail = error instanceof Error ? error.message : "Podman lease reaping failed";
+      throw new Error(`slot must be retired: lease processes could not be reaped: ${detail}`, {
         cause: error,
       });
     }

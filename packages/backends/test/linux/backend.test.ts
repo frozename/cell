@@ -25,6 +25,7 @@ async function harness(
     readonly immediateExit?: boolean;
     readonly backgroundWriter?: boolean;
     readonly createConflict?: boolean;
+    readonly infoFailure?: boolean;
     readonly missingPidsController?: boolean;
     readonly nonSystemdCgroupManager?: boolean;
     readonly badInspection?:
@@ -99,7 +100,7 @@ async function harness(
           "CAP_SYS_CHROOT",
         ],
         NetworkMode: "none",
-        UsernsMode: "private",
+        UsernsMode: "auto",
         Privileged: false,
         SecurityOpt: [
           settings.badInspection === "security-opt-substring"
@@ -122,7 +123,7 @@ shift 4
 case "$*" in *cell-reap*) ${settings.backgroundWriter === true ? `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :` : ":"}; exit 0 ;; esac
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
-  info) /usr/bin/printf '%s' '${info}'; exit 0 ;;
+  info) ${settings.infoFailure === true ? "/usr/bin/printf '%s' 'rootless info denied' >&2; exit 125" : `/usr/bin/printf '%s' '${info}'; exit 0`} ;;
   inspect) /usr/bin/printf '%s' '${inspection}'; exit 0 ;;
   create)
     ${settings.createConflict === true ? `/usr/bin/printf '%s' 'container name is already in use' >&2; exit 125` : ":"} ;;
@@ -206,7 +207,7 @@ test("derives a fresh workspace from the lease id and refuses an existing direct
   }
 });
 
-// Kills: a Podman create name conflict triggers cleanup of a unit that existed before this call.
+// Kills: a Podman create name conflict triggers cleanup of a unit that existed before this call or hides Podman stderr.
 test("does not remove a pre-existing unit after a create name conflict", async () => {
   const state = await harness({ createConflict: true });
   try {
@@ -214,10 +215,23 @@ test("does not remove a pre-existing unit after a create name conflict", async (
       await rejectionReason(
         state.backend.createUnit({ leaseId: "unit-conflict", kind: "check", limits, image }),
       ),
-    ).toContain("isolation unit name conflict");
+    ).toContain("isolation unit name conflict: container name is already in use");
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).not.toContain("--force");
     expect(argv.filter((value) => value === "cell-unit-conflict")).toHaveLength(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the probe drops Podman's stderr when the info command fails.
+test("includes bounded Podman stderr in an unavailable probe", async () => {
+  const state = await harness({ infoFailure: true });
+  try {
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman info failed with exit code 125: rootless info denied",
+    });
   } finally {
     await cleanup(state.root);
   }
@@ -427,7 +441,7 @@ test("preserves scripted fake Podman output and exit status", async () => {
   }
 });
 
-// Kills: an abort kills earlier terminal work instead of only the aborted invocation.
+// Kills: an abort kills earlier terminal work or omits ancestry checks for detached invocation descendants.
 test("stops only the aborted invocation for terminal units", async () => {
   const state = await harness({ delaySeconds: 3 });
   try {
@@ -454,6 +468,8 @@ test("stops only the aborted invocation for terminal units", async () => {
     await execution;
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).toContain("cell-reap");
+    expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
+    expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
     expect(argv).not.toContain("restart");
   } finally {
     await cleanup(state.root);

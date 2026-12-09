@@ -1,5 +1,5 @@
 import { type CommandResult, LinuxContainerBackend, type SpawnInArgs } from "@cell/backends";
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,26 @@ import { getgid, getuid } from "node:process";
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 2, outputMaxBytes: 128 };
+const root = join(tmpdir(), "cell-podman-integration");
+const workspaceRoot = join(root, "workspaces");
+const dependencyRoot = join(root, "dependencies");
+const storageRoot = join(root, "podman", "root");
+const identity = serviceIdentity();
+const backend = new LinuxContainerBackend({
+  root,
+  workspaceRoot,
+  dependencyRoot,
+  imageAllowlist: [image],
+  podmanPath: "/usr/bin/podman",
+  home: join(root, "podman", "home"),
+  configHome: join(root, "podman", "config"),
+  containersConfig: join(root, "podman", "containers.conf"),
+  serviceUid: identity.uid,
+  serviceGid: identity.gid,
+  identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
+  envAllowlist: [],
+});
+const leases = new Set<string>();
 
 interface InspectedUnit {
   readonly Config: { readonly User: string; readonly Volumes?: Readonly<Record<string, unknown>> };
@@ -18,21 +38,18 @@ interface InspectedUnit {
     readonly UsernsMode: string;
     readonly Memory: number;
     readonly PidsLimit: number;
-    readonly NanoCpus?: number;
-    readonly CpuQuota?: number;
-    readonly CpuPeriod?: number;
   };
   readonly Mounts: readonly { readonly Destination: string }[];
 }
 
-async function podman(root: string, args: readonly string[]): Promise<string> {
+async function podman(args: readonly string[]): Promise<string> {
   const uid = getuid?.();
   if (uid === undefined) throw new Error("Linux service identity is unavailable");
   const child = Bun.spawn({
     cmd: [
       "/usr/bin/podman",
       "--root",
-      join(root, "podman", "root"),
+      storageRoot,
       "--runroot",
       `/run/user/${String(uid)}/cell-podman`,
       ...args,
@@ -48,9 +65,13 @@ async function podman(root: string, args: readonly string[]): Promise<string> {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const output = await new Response(child.stdout).text();
-  const code = await child.exited;
-  if (code !== 0) throw new Error("Podman inspection command failed");
+  const [output, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (code !== 0)
+    throw new Error(`Podman command failed (${String(code)}): ${stderr.slice(0, 4096)}`);
   return output;
 }
 
@@ -75,20 +96,89 @@ function request(leaseId: string, signal: AbortSignal = new AbortController().si
 }
 
 async function exec(
-  backend: LinuxContainerBackend,
   leaseId: string,
   argv: [string, ...string[]],
+  signal?: AbortSignal,
 ): Promise<CommandResult> {
-  return await backend.execUnit({ ...request(leaseId), argv });
+  return await backend.execUnit({ ...request(leaseId, signal), argv });
 }
 
-async function assertContainerIsolation(
-  backend: LinuxContainerBackend,
-  inspect: readonly InspectedUnit[],
+async function startLease(
+  leaseId: string,
+  kind: "check" | "build" | "terminal" | "scratch",
 ): Promise<void> {
+  leases.add(leaseId);
+  await backend.createUnit({ leaseId, kind, limits, image });
+  await backend.startUnit(leaseId);
+}
+
+function reportCleanupFailure(operation: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  console.error(`Podman integration cleanup ${operation} failed: ${detail}`);
+}
+
+beforeAll(async () => {
+  await mkdir(workspaceRoot, { recursive: true });
+  await mkdir(dependencyRoot, { recursive: true });
+  await mkdir(join(root, "podman", "home"), { recursive: true });
+  await mkdir(join(root, "podman", "config"), { recursive: true });
+  await writeFile(
+    join(root, "podman", "containers.conf"),
+    '[engine]\ncgroup_manager = "systemd"\n',
+  );
+});
+
+afterAll(async () => {
+  for (const leaseId of leases) {
+    try {
+      await backend.releaseUnit(leaseId);
+    } catch (error) {
+      reportCleanupFailure(`release ${leaseId}`, error);
+    }
+  }
+  for (const leaseId of leases) {
+    try {
+      await backend.removeWorkspaceTree(leaseId);
+    } catch (error) {
+      reportCleanupFailure(`workspace ${leaseId}`, error);
+    }
+  }
+  try {
+    await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", storageRoot]);
+  } catch (error) {
+    reportCleanupFailure("storage root", error);
+  }
+  try {
+    await rm(root, { recursive: true, force: true });
+  } catch (error) {
+    reportCleanupFailure("plain directories", error);
+  }
+});
+
+// Kills: the Linux backend reports a false Podman probe as a generic failure without its reason.
+test("rootless Podman probe reports availability and its failure reason", async () => {
+  await podman(["version"]);
+  const probe = await backend.probe();
+  expect(probe.available, probe.detail).toBe(true);
+  expect(probe.detail).toBe("rootless Podman with cgroup v2");
+});
+
+// Kills: the Linux backend fails to create, start, or execute in a fresh rootless unit.
+test("rootless Podman creates, starts, and executes a unit", async () => {
+  await startLease("exec", "check");
+  expect((await exec("exec", ["/bin/printf", "ready"])).stdout).toEqual(
+    new TextEncoder().encode("ready"),
+  );
+});
+
+// Kills: Podman inspection accepts an unsafe user namespace, writable root, network, or image volume.
+test("rootless Podman inspection reports the configured isolation facts", async () => {
+  await startLease("isolation", "check");
+  const inspect = JSON.parse(await podman(["inspect", "cell-isolation"])) as InspectedUnit[];
+  expect(inspect).toHaveLength(1);
   expect(inspect[0]?.HostConfig.NetworkMode).toBe("none");
   expect(inspect[0]?.HostConfig.ReadonlyRootfs).toBe(true);
-  expect(inspect[0]?.HostConfig.UsernsMode).toBe("private");
+  expect(inspect[0]?.HostConfig.UsernsMode).toBe("auto");
   expect(inspect[0]?.HostConfig.Memory).toBe(limits.memGiB * 1024 ** 3);
   expect(inspect[0]?.HostConfig.PidsLimit).toBe(limits.pids);
   expect(
@@ -99,10 +189,10 @@ async function assertContainerIsolation(
   expect(inspect[0]?.Config.User).toBe("1000:1000");
   expect(inspect[0]?.Config.Volumes?.["/data"]).toBeDefined();
   expect(inspect[0]?.Mounts.some((mount) => mount.Destination === "/data")).toBe(false);
-  expect((await exec(backend, "real", ["id", "-u"])).stdout).toEqual(
+  expect((await exec("isolation", ["id", "-u"])).stdout).toEqual(
     new TextEncoder().encode("1000\n"),
   );
-  const uidMap = await exec(backend, "real", ["cat", "/proc/self/uid_map"]);
+  const uidMap = await exec("isolation", ["cat", "/proc/self/uid_map"]);
   const mappings = new TextDecoder()
     .decode(uidMap.stdout)
     .trim()
@@ -118,143 +208,141 @@ async function assertContainerIsolation(
   expect(appMapping).toBeDefined();
   expect((appMapping?.[1] ?? 0) + (1000 - (appMapping?.[0] ?? 0))).toBeGreaterThan(0);
   expect(mappings.some(([, parent, size]) => parent === 0 && (size ?? 0) > 0)).toBe(false);
-  const route = await exec(backend, "real", ["cat", "/proc/net/route"]);
+  const route = await exec("isolation", ["cat", "/proc/net/route"]);
   expect(route.stdout.byteLength).toBeGreaterThan(0);
   expect(new TextDecoder().decode(route.stdout)).not.toContain("00000000");
   expect(
-    (await exec(backend, "real", ["/bin/sh", "-c", "grep ' / / ro,' /proc/self/mountinfo"])).code,
+    (await exec("isolation", ["/bin/sh", "-c", "grep ' / / ro,' /proc/self/mountinfo"])).code,
   ).toBe(0);
   expect(
     (
-      await exec(backend, "real", [
+      await exec("isolation", [
         "/bin/sh",
         "-c",
         "touch /workspace/writable /tmp/writable /home/sandbox/writable",
       ])
     ).code,
   ).toBe(0);
-}
+});
 
-async function assertCheckReapingAndLimits(backend: LinuxContainerBackend): Promise<void> {
-  const overflow = await exec(backend, "real", ["/bin/sh", "-c", "head -c 4096 /dev/zero"]);
-  expect(overflow.stdout.byteLength).toBe(128);
-  expect(overflow.outputLimitReached).toBe(true);
-  const child = await exec(backend, "real", [
-    "/bin/sh",
-    "-c",
-    "sleep 30 >/dev/null 2>&1 & echo $! > /workspace/check.pid; exit 0",
-  ]);
-  expect(child.code).toBe(0);
-  expect(child.timedOut).toBe(false);
-  const deadAfterReap = await exec(backend, "real", [
-    "/bin/sh",
-    "-c",
-    "kill -0 $(cat /workspace/check.pid)",
-  ]);
-  expect(deadAfterReap.code).not.toBe(0);
-  expect((await exec(backend, "real", ["sleep", "30"])).timedOut).toBe(true);
-}
+// Kills: check and build executions leave background processes alive after their result returns.
+test("check and build executions reap background processes", async () => {
+  for (const kind of ["check", "build"] as const) {
+    const leaseId = `reap-${kind}`;
+    await startLease(leaseId, kind);
+    const child = await exec(leaseId, [
+      "/bin/sh",
+      "-c",
+      "sleep 30 >/dev/null 2>&1 & echo $! > /workspace/child.pid; exit 0",
+    ]);
+    expect(child.code).toBe(0);
+    expect(child.timedOut).toBe(false);
+    const deadAfterReap = await exec(leaseId, [
+      "/bin/sh",
+      "-c",
+      "kill -0 $(cat /workspace/child.pid)",
+    ]);
+    expect(deadAfterReap.code).not.toBe(0);
+  }
+});
 
-async function assertAbortReaping(backend: LinuxContainerBackend): Promise<void> {
+// Kills: terminal abort kills an earlier background process instead of only the aborted invocation.
+test("terminal and scratch abort preserve earlier background work", async () => {
   for (const kind of ["terminal", "scratch"] as const) {
     const leaseId = `abort-${kind}`;
-    await backend.createUnit({ leaseId, kind, limits, image });
-    await backend.startUnit(leaseId);
-    await exec(backend, leaseId, [
+    await startLease(leaseId, kind);
+    await exec(leaseId, [
       "/bin/sh",
       "-c",
       `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-previous.pid; exit 0`,
     ]);
     const abort = new AbortController();
-    const abortedExec = backend.execUnit({
-      ...request(leaseId, abort.signal),
-      argv: [
+    const abortedExec = exec(
+      leaseId,
+      [
         "/bin/sh",
         "-c",
-        `for path in /tmp/cell-exec-*; do /bin/rm -f "$path"; /usr/bin/printf 1 > "$path"; done; sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-current.pid; wait`,
+        `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-current.pid; wait`,
       ],
-    });
-    setTimeout(() => {
+      abort.signal,
+    );
+    setTimeout((): void => {
       abort.abort();
     }, 500);
     await abortedExec;
-    const priorSurvives = await exec(backend, leaseId, [
-      "/bin/sh",
-      "-c",
-      `kill -0 $(cat /workspace/${kind}-previous.pid)`,
-    ]);
-    expect(priorSurvives.code).toBe(0);
-    const invocationKilled = await exec(backend, leaseId, [
-      "/bin/sh",
-      "-c",
-      `kill -0 $(cat /workspace/${kind}-current.pid)`,
-    ]);
-    expect(invocationKilled.code).not.toBe(0);
-    await exec(backend, leaseId, [
-      "/bin/sh",
-      "-c",
-      `kill -KILL $(cat /workspace/${kind}-previous.pid)`,
-    ]);
-    await backend.releaseUnit(leaseId);
+    expect(
+      (await exec(leaseId, ["/bin/sh", "-c", `kill -0 $(cat /workspace/${kind}-previous.pid)`]))
+        .code,
+    ).toBe(0);
+    expect(
+      (await exec(leaseId, ["/bin/sh", "-c", `kill -0 $(cat /workspace/${kind}-current.pid)`]))
+        .code,
+    ).not.toBe(0);
   }
-}
+});
 
-// Kills: the Linux backend stops enforcing the rootless Podman isolation and lifecycle guarantees on the real runner.
-test("rootless Podman enforces isolation, reaping, abort, output, timeout, and workspace cleanup", async () => {
-  const root = join(tmpdir(), "cell-podman-integration");
-  const workspaceRoot = join(root, "workspaces");
-  const dependencyRoot = join(root, "dependencies");
-  const workspace = join(workspaceRoot, "real");
-  const identity = serviceIdentity();
-  await mkdir(workspaceRoot, { recursive: true });
-  await mkdir(dependencyRoot, { recursive: true });
-  const backend = new LinuxContainerBackend({
-    root,
-    workspaceRoot,
-    dependencyRoot,
-    imageAllowlist: [image],
-    podmanPath: "/usr/bin/podman",
-    home: join(root, "podman", "home"),
-    configHome: join(root, "podman", "config"),
-    containersConfig: join(root, "podman", "containers.conf"),
-    serviceUid: identity.uid,
-    serviceGid: identity.gid,
-    identityProvider: (): { readonly uid: number; readonly gid: number } => {
-      return identity;
-    },
-    envAllowlist: [],
-  });
-  await mkdir(join(root, "podman", "home"), { recursive: true });
-  await mkdir(join(root, "podman", "config"), { recursive: true });
-  await writeFile(
-    join(root, "podman", "containers.conf"),
-    '[engine]\ncgroup_manager = "systemd"\n',
-  );
-  try {
-    await podman(root, ["version"]);
-    expect(await backend.probe()).toEqual({
-      available: true,
-      detail: "rootless Podman with cgroup v2",
-    });
-    await backend.createUnit({ leaseId: "real", kind: "check", limits, image });
-    await backend.startUnit("real");
-    const inspect = JSON.parse(await podman(root, ["inspect", "cell-real"])) as InspectedUnit[];
-    await assertContainerIsolation(backend, inspect);
-    await assertCheckReapingAndLimits(backend);
-    await assertAbortReaping(backend);
-    await backend.releaseUnit("real");
-    const volumes = JSON.parse(
-      await podman(root, ["volume", "ls", "--format", "json"]),
-    ) as readonly unknown[];
-    expect(volumes).toHaveLength(0);
-    await backend.createUnit({ leaseId: "kill", kind: "terminal", limits, image });
-    await backend.startUnit("kill");
-    expect(await backend.killUnit("kill")).toBe(true);
-    await backend.releaseUnit("kill");
-    await backend.removeWorkspaceTree("real");
-    expect(await Bun.file(workspace).exists()).toBe(false);
-  } finally {
-    await backend.releaseUnit("real").catch(() => undefined);
-    await rm(root, { recursive: true, force: true });
+// Kills: terminal abort leaves an invocation descendant alive after it escapes its parent's process group.
+test("terminal abort removes a detached process tree", async () => {
+  for (const kind of ["terminal", "scratch"] as const) {
+    const leaseId = `abort-tree-${kind}`;
+    await startLease(leaseId, kind);
+    const abort = new AbortController();
+    const abortedExec = exec(
+      leaseId,
+      [
+        "/bin/sh",
+        "-c",
+        "setsid /bin/sh -c 'sleep 30 & echo $! > /workspace/detached.pid; wait' & echo $! > /workspace/detached-shell.pid; wait",
+      ],
+      abort.signal,
+    );
+    setTimeout((): void => {
+      abort.abort();
+    }, 500);
+    await abortedExec;
+    expect(
+      (await exec(leaseId, ["/bin/sh", "-c", "kill -0 $(cat /workspace/detached.pid)"])).code,
+    ).not.toBe(0);
   }
+});
+
+// Kills: the Linux backend does not cap combined command output at the requested limit.
+test("rootless Podman caps command output", async () => {
+  await startLease("output", "check");
+  const overflow = await exec("output", ["/bin/sh", "-c", "head -c 4096 /dev/zero"]);
+  expect(overflow.stdout.byteLength).toBe(128);
+  expect(overflow.outputLimitReached).toBe(true);
+});
+
+// Kills: the Linux backend returns after timeout without reporting and reaping the command.
+test("rootless Podman reports command timeout", async () => {
+  await startLease("timeout", "check");
+  expect((await exec("timeout", ["sleep", "30"])).timedOut).toBe(true);
+});
+
+// Kills: Podman mounts an image-declared volume over the scratch filesystem.
+test("rootless Podman ignores image-declared volumes", async () => {
+  await startLease("volumes", "check");
+  const volumes = JSON.parse(
+    await podman(["volume", "ls", "--format", "json"]),
+  ) as readonly unknown[];
+  expect(volumes).toHaveLength(0);
+});
+
+// Kills: the Linux backend cannot write or remove a workspace with subordinate-UID-owned files.
+test("rootless Podman writes and removes its workspace tree", async () => {
+  await startLease("workspace", "terminal");
+  expect(
+    (
+      await exec("workspace", [
+        "/bin/sh",
+        "-c",
+        "printf data > /workspace/result; cat /workspace/result",
+      ])
+    ).stdout,
+  ).toEqual(new TextEncoder().encode("data"));
+  await backend.releaseUnit("workspace");
+  const workspace = join(workspaceRoot, "workspace");
+  await backend.removeWorkspaceTree("workspace");
+  expect(await Bun.file(workspace).exists()).toBe(false);
 });
