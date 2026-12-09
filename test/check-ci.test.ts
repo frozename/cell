@@ -38,7 +38,46 @@ test("only provisioning steps are skipped", () => {
       },
     },
   };
-  expect(selectSteps(workflow)).toEqual([{ name: "lint", run: "bun run lint" }]);
+  expect(selectSteps(workflow, "Linux")).toEqual([{ name: "lint", run: "bun run lint" }]);
+});
+
+// Kills: check:ci replays a workflow step restricted to another runner OS or guesses an unknown condition.
+test("check:ci selects OS-specific steps and rejects conditions it cannot evaluate", () => {
+  const workflow = {
+    jobs: {
+      a: {
+        steps: [
+          { name: "linux", run: "podman test", if: "runner.os == 'Linux'" },
+          { name: "mac", run: "seatbelt test", if: "runner.os == 'macOS'" },
+        ],
+      },
+    },
+  };
+  expect(selectSteps(workflow, "macOS")).toEqual([
+    { name: "mac", run: "seatbelt test", condition: "runner.os == 'macOS'" },
+  ]);
+  expect(() =>
+    selectSteps(
+      { jobs: { a: { steps: [{ name: "unknown", run: "true", if: "always()" }] } } },
+      "Linux",
+    ),
+  ).toThrow("cannot evaluate");
+});
+
+// Kills: check:ci runs the Linux-only Podman command on macOS or omits it on Linux.
+test("check:ci applies the real Podman workflow condition", async () => {
+  const linuxStepName = "test rootless Podman backend on Linux";
+  const macSteps = await loadSteps(ROOT, "macOS");
+  const linuxSteps = await loadSteps(ROOT, "Linux");
+  const linuxStep = linuxSteps.find((step) => step.name === linuxStepName);
+  expect(macSteps.some((step) => step.name === linuxStepName)).toBe(false);
+  expect(linuxStep?.condition).toBe("runner.os == 'Linux'");
+  expect(linuxStep?.run.trim().split("\n").slice(-2)).toEqual([
+    "cd packages/backends",
+    "bun test ./test/linux-real/backend.test.ts",
+  ]);
+  expect(linuxStep?.run).toContain("sudo usermod --add-subuids 100000-165535");
+  expect(linuxStep?.run).toContain("sudo usermod --add-subgids 100000-165535");
 });
 
 function listOf(value: unknown): unknown[] {

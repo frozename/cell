@@ -1,6 +1,6 @@
 import { LinuxContainerBackend } from "@cell/backends";
 import { expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,6 +13,7 @@ interface Harness {
   readonly argvLog: string;
   readonly envLog: string;
   readonly stdinLog: string;
+  readonly writerPidLog: string;
 }
 
 async function harness(
@@ -21,32 +22,63 @@ async function harness(
     readonly stderr?: string;
     readonly exitCode?: number;
     readonly delaySeconds?: number;
+    readonly immediateExit?: boolean;
+    readonly backgroundWriter?: boolean;
+    readonly createConflict?: boolean;
+    readonly missingPidsController?: boolean;
   } = {},
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
   const argvLog = join(root, "argv.log");
   const envLog = join(root, "env.log");
   const stdinLog = join(root, "stdin.log");
+  const writerPidLog = join(root, "writer.pid");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
   const runRoot = join(root, "podman", "runroot");
   const info = JSON.stringify({
-    host: { security: { rootless: true }, cgroupVersion: "v2" },
+    host: {
+      security: { rootless: true },
+      cgroupVersion: "v2",
+      cgroupControllers:
+        settings.missingPidsController === true ? ["memory", "cpu"] : ["memory", "pids", "cpu"],
+    },
     store: { graphRoot: storageRoot, runRoot },
   });
   const inspection = JSON.stringify([
     {
       Config: { User: "1000:1000" },
-      EffectiveCaps: [],
+      EffectiveCaps: null,
       Mounts: [{ Destination: "/workspace", RW: true }],
       HostConfig: {
-        Binds: ["workspace:/workspace:U,nosuid,nodev"],
-        CapDrop: ["ALL"],
+        Binds: [
+          "workspace:/workspace:U,nosuid,nodev",
+          "dependencies:/workspace/node_modules:ro,nosuid,nodev",
+        ],
+        CapDrop: [
+          "CAP_AUDIT_WRITE",
+          "CAP_CHOWN",
+          "CAP_DAC_OVERRIDE",
+          "CAP_FOWNER",
+          "CAP_FSETID",
+          "CAP_KILL",
+          "CAP_MKNOD",
+          "CAP_NET_BIND_SERVICE",
+          "CAP_NET_RAW",
+          "CAP_SETFCAP",
+          "CAP_SETGID",
+          "CAP_SETPCAP",
+          "CAP_SETUID",
+          "CAP_SYS_CHROOT",
+        ],
         NetworkMode: "none",
         UsernsMode: "private",
         Privileged: false,
         SecurityOpt: ["no-new-privileges"],
         ReadonlyRootfs: true,
+        Memory: 1073741824,
+        PidsLimit: 32,
+        NanoCpus: 1000000000,
       },
     },
   ]);
@@ -55,33 +87,35 @@ async function harness(
   const exitCode = settings.exitCode ?? 0;
   const script = `#!/bin/sh
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
-/usr/bin/env -0 > '${envLog}'
 shift 4
+case "$*" in *cell-reap*) ${settings.backgroundWriter === true ? `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :` : ":"}; exit 0 ;; esac
+/usr/bin/env -0 > '${envLog}'
 case "$1" in
   info) /usr/bin/printf '%s' '${info}'; exit 0 ;;
   inspect) /usr/bin/printf '%s' '${inspection}'; exit 0 ;;
+  create)
+    ${settings.createConflict === true ? `/usr/bin/printf '%s' 'container name is already in use' >&2; exit 125` : ":"} ;;
   exec)
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
+      */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
     esac
     case "$*" in
       *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
     esac
+    ${settings.backgroundWriter === true ? `/bin/sleep 30 & /usr/bin/printf '%s' "$!" > '${writerPidLog}'` : ":"}
     /usr/bin/printf '%s' '${output}'
     /usr/bin/printf '%s' '${stderr}' >&2
-    /bin/cat > '${stdinLog}'
+    ${settings.immediateExit === true ? ":" : `/bin/cat > '${stdinLog}'`}
     exit ${String(exitCode)} ;;
   *) exit ${String(exitCode)} ;;
 esac
 `;
   await Bun.write(join(root, "fake-script"), script);
   await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
-  await Bun.spawn({
-    cmd: ["/bin/mkdir", "-p", join(root, "workspaces"), join(root, "dependencies")],
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
+  await mkdir(join(root, "workspaces"));
+  await mkdir(join(root, "dependencies"));
   await chmod(fakePath, 0o755);
   const backend = new LinuxContainerBackend({
     root,
@@ -100,7 +134,7 @@ esac
     }),
     envAllowlist: ["CI"],
   });
-  return { backend, root, argvLog, envLog, stdinLog };
+  return { backend, root, argvLog, envLog, stdinLog, writerPidLog };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
@@ -123,25 +157,35 @@ async function rejectionReason(promise: Promise<unknown>): Promise<string> {
   );
 }
 
-// Kills: a symlinked workspace component passes the default root confinement hook.
-test("default workspace hook rejects symlinked path components", async () => {
+// Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory.
+test("derives a fresh workspace from the lease id and refuses an existing directory", async () => {
   const state = await harness();
-  const workspaceRoot = join(state.root, "workspaces");
-  const real = join(workspaceRoot, "real");
-  const link = join(workspaceRoot, "link");
+  const workspace = join(state.root, "workspaces", "unit-derived");
   try {
-    await Bun.spawn({ cmd: ["/bin/mkdir", "-p", real], stdout: "ignore", stderr: "ignore" }).exited;
-    await symlink(real, link);
-    const reason = await rejectionReason(
-      state.backend.createUnit({
-        leaseId: "unit-symlink",
-        kind: "check",
-        limits,
-        image,
-        workspace: link,
-      }),
-    );
-    expect(reason).toContain("workspace path contains a symlink");
+    await state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image });
+    expect((await stat(workspace)).isDirectory()).toBe(true);
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image }),
+      ),
+    ).toContain("workspace directory could not be created");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a Podman create name conflict triggers cleanup of a unit that existed before this call.
+test("does not remove a pre-existing unit after a create name conflict", async () => {
+  const state = await harness({ createConflict: true });
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({ leaseId: "unit-conflict", kind: "check", limits, image }),
+      ),
+    ).toContain("isolation unit name conflict");
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv).not.toContain("--force");
+    expect(argv.filter((value) => value === "cell-unit-conflict")).toHaveLength(1);
   } finally {
     await cleanup(state.root);
   }
@@ -156,8 +200,6 @@ test("creates a confined digest-pinned unit with the production isolation shape"
       kind: "check",
       limits,
       image,
-      workspace: join(state.root, "workspaces", "lease"),
-      dependencies: join(state.root, "dependencies", "deps"),
     });
     const argv = (await readFile(state.argvLog, "utf8")).split("\n");
     expect(argv).toContain("--network=none");
@@ -165,9 +207,12 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain("--image-volume=ignore");
     expect(argv).toContain("--read-only");
     expect(argv).toContain("--entrypoint");
-    expect(argv).toContain(`${join(state.root, "workspaces", "lease")}:/workspace:U,nosuid,nodev`);
+    expect(argv).toContain('["sleep","infinity"]');
     expect(argv).toContain(
-      `${join(state.root, "dependencies", "deps")}:/workspace/node_modules:ro,nosuid,nodev`,
+      `${join(state.root, "workspaces", "unit-flags")}:/workspace:U,nosuid,nodev`,
+    );
+    expect(argv).toContain(
+      `${join(state.root, "dependencies")}:/workspace/node_modules:ro,nosuid,nodev`,
     );
   } finally {
     await cleanup(state.root);
@@ -194,16 +239,61 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
       .split("\0")
       .filter((entry) => entry !== "" && !/^(?:PWD|SHLVL|_)=/.test(entry));
     expect(await Bun.file(join(state.root, "marker")).exists()).toBe(false);
-    expect(argv.slice(-5)).toEqual(["CI", "cell-unit-argv", "tool", shellPayload, ";"]);
+    expect(argv).toContain("tool");
+    expect(argv).toContain(shellPayload);
+    expect(argv).toContain(";");
     expect(environment.sort()).toEqual(
       [
         `CI=approved-value`,
         `CONTAINERS_CONF=${join(state.root, "podman", "containers.conf")}`,
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
+        "PATH=/usr/bin:/bin",
+        "XDG_RUNTIME_DIR=/run/user/2000",
       ].sort(),
     );
     expect((await readFile(state.stdinLog)).toString("hex")).toBe("00ff41");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a child that closes stdin early rejects the backend while a large input buffer is still being written.
+test("returns the primary result when the child closes a large stdin stream", async () => {
+  const state = await harness({ immediateExit: true });
+  try {
+    const result = await state.backend.execUnit({
+      leaseId: "unit-closed-stdin",
+      argv: ["exit-now"],
+      cwd: ".",
+      env: {},
+      stdin: new Uint8Array(1_048_576),
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(result.code).toBe(0);
+    expect(result.timedOut).toBe(false);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a descendant holding stdout changes a successful primary exit into a timeout or blocks stream draining.
+test("kills stream-holding descendants after a terminal command exits", async () => {
+  const state = await harness({ backgroundWriter: true });
+  try {
+    const result = await state.backend.execUnit({
+      leaseId: "unit-writer",
+      argv: ["returns-first"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(result.code).toBe(0);
+    expect(result.timedOut).toBe(false);
+    expect(new TextDecoder().decode(result.stdout)).toBe("ok");
   } finally {
     await cleanup(state.root);
   }
@@ -218,7 +308,6 @@ test("restarts a check unit after exec while preserving its lease", async () => 
       kind: "check",
       limits,
       image,
-      workspace: join(state.root, "workspaces", "lease"),
     });
     await state.backend.startUnit("unit-reap");
     const result = await state.backend.execUnit({
@@ -269,7 +358,6 @@ test("reaps container processes on abort for terminal units", async () => {
       kind: "terminal",
       limits,
       image,
-      workspace: join(state.root, "workspaces", "lease"),
     });
     await state.backend.startUnit("unit-abort");
     const abort = new AbortController();
@@ -338,6 +426,21 @@ test("probe validates the created auto-userns unit and production create argv", 
     expect(argv).toContain("--entrypoint");
     expect(argv).toContain("/proc/self/uid_map");
     expect(argv).toContain("/proc/self/gid_map");
+    expect(argv).toContain("/proc/self/status");
+    expect(argv.some((value) => /^cell-probe-[0-9a-f-]{36}$/.test(value))).toBe(true);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the backend reports ready when the runner has no delegated pids controller.
+test("reports missing delegated resource controllers as unavailable", async () => {
+  const state = await harness({ missingPidsController: true });
+  try {
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman cgroup v2 controllers are not delegated: pids",
+    });
   } finally {
     await cleanup(state.root);
   }

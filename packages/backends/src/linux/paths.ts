@@ -30,7 +30,7 @@ export function podmanCreateArgv(args: {
     "--security-opt=no-new-privileges",
     "--read-only",
     "--entrypoint",
-    "sleep",
+    '["sleep","infinity"]',
     "--tmpfs",
     "/tmp:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=1777",
     "--tmpfs",
@@ -51,6 +51,6 @@ export function podmanCreateArgv(args: {
   ];
   if (args.dependencies !== undefined)
     argv.push("--volume", `${args.dependencies}:/workspace/node_modules:ro,nosuid,nodev`);
-  argv.push("--workdir", "/workspace", "--", args.image, "sleep", "infinity");
+  argv.push("--workdir", "/workspace", "--", args.image);
   return argv;
 }

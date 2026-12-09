@@ -15,6 +15,16 @@ export const WORKFLOWS = [".github/workflows/check.yml", ".github/workflows/secu
 export interface Step {
   readonly name: string;
   readonly run: string;
+  readonly condition?: string;
+}
+
+export type RunnerOS = "Linux" | "macOS" | "Windows";
+
+function localRunnerOS(): RunnerOS {
+  if (process.platform === "linux") return "Linux";
+  if (process.platform === "darwin") return "macOS";
+  if (process.platform === "win32") return "Windows";
+  throw new Error("check:ci cannot identify the local runner OS");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -31,25 +41,42 @@ function stepsOf(job: unknown): Step[] {
       continue;
     }
     const name = typeof step["name"] === "string" ? step["name"] : step["run"];
-    steps.push({ name, run: step["run"] });
+    const condition = step["if"];
+    if (condition !== undefined && typeof condition !== "string")
+      throw new Error("workflow step has an unsupported condition");
+    steps.push({ name, run: step["run"], ...(condition === undefined ? {} : { condition }) });
   }
   return steps;
 }
 
-export function selectSteps(workflow: unknown): Step[] {
+function conditionMatches(condition: string, runnerOS: RunnerOS): boolean {
+  const match = /^runner\.os\s*(!=|==)\s*['"](Linux|macOS|Windows)['"]$/.exec(condition.trim());
+  if (match === null) throw new Error(`check:ci cannot evaluate workflow condition: ${condition}`);
+  const operator = match[1];
+  const conditionOS = match[2];
+  if (operator === undefined || conditionOS === undefined)
+    throw new Error("check:ci cannot evaluate workflow condition");
+  return operator === "==" ? runnerOS === conditionOS : runnerOS !== conditionOS;
+}
+
+export function selectSteps(workflow: unknown, runnerOS: RunnerOS): Step[] {
   if (!isRecord(workflow) || !isRecord(workflow["jobs"])) {
     throw new Error("workflow has no jobs");
   }
   return Object.values(workflow["jobs"])
     .flatMap((job) => stepsOf(job))
-    .filter((step) => !step.name.startsWith("provision"));
+    .filter((step) => !step.name.startsWith("provision"))
+    .filter((step) => step.condition === undefined || conditionMatches(step.condition, runnerOS));
 }
 
-export async function loadSteps(root: string = process.cwd()): Promise<Step[]> {
+export async function loadSteps(
+  root: string = process.cwd(),
+  runnerOS: RunnerOS = localRunnerOS(),
+): Promise<Step[]> {
   const steps: Step[] = [];
   for (const path of WORKFLOWS) {
     const text = await Bun.file(join(root, path)).text();
-    steps.push(...selectSteps(Bun.YAML.parse(text)));
+    steps.push(...selectSteps(Bun.YAML.parse(text), runnerOS));
   }
   return steps;
 }

@@ -6,7 +6,10 @@ import { gitLines, runInherit } from "./run.js";
 async function main(): Promise<void> {
   const files = (
     await gitLines(["ls-files", "--cached", "--others", "--exclude-standard", "--", "*.test.ts"])
-  ).sort();
+  )
+    // The dedicated Linux workflow step owns this real-host suite; the ordinary matrix test pass must stay portable.
+    .filter((file) => !file.startsWith("packages/backends/test/linux-real/"))
+    .sort();
   if (files.length === 0) {
     console.error("test-each: no test files found");
     process.exit(1);

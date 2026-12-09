@@ -58,27 +58,8 @@ function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
   return result;
 }
 
-async function drainUntilDeadline(
-  drains: Promise<void>,
-  timeoutMs: number | undefined,
-  startedAt: number,
-): Promise<boolean> {
-  if (timeoutMs === undefined) {
-    await drains;
-    return false;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<"deadline">((resolve) => {
-    timer = setTimeout(
-      () => {
-        resolve("deadline");
-      },
-      Math.max(timeoutMs - (Date.now() - startedAt), 0),
-    );
-  });
-  const outcome = await Promise.race([drains.then(() => "drained" as const), deadline]);
-  if (timer !== undefined) clearTimeout(timer);
-  return outcome === "deadline";
+function isClosedInput(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
 }
 
 function bunProcess(request: CommandRequest): {
@@ -124,7 +105,6 @@ function launchRequest(request: CommandRequest): ReturnType<typeof bunProcess> {
 }
 
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
-  const startedAt = Date.now();
   const child = launchRequest(request);
   const budget = { count: 0, cap: request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX, hit: false };
   const stdoutChunks: Uint8Array[] = [];
@@ -137,11 +117,20 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
     if (child.stdin === undefined) throw new Error("Podman stdin pipe unavailable");
     let offset = 0;
     while (offset < request.stdin.byteLength) {
-      offset += await child.stdin.write(request.stdin.slice(offset));
+      try {
+        offset += await child.stdin.write(request.stdin.slice(offset));
+      } catch (error) {
+        if (isClosedInput(error)) return;
+        throw error;
+      }
     }
     await child.stdin.end();
   })();
-  const exited = Promise.all([child.exited, inputTask]).then(([code]) => ({ code }));
+  const exited = child.exited.then((code) => ({ code }));
+  const inputResult = inputTask.catch((error: unknown) => {
+    if (!isClosedInput(error)) throw error;
+  });
+  void inputResult.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<{ code: number }>((resolve) => {
     if (request.timeoutMs === undefined) return;
@@ -156,18 +145,11 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
       ? exited
       : Promise.race([exited, timedOut]));
     if (request.afterExit !== undefined && !timeout.occurred) await request.afterExit();
-    const drainExpired = await drainUntilDeadline(
-      Promise.all([outputDrain, errorDrain]).then(() => undefined),
-      request.timeoutMs,
-      startedAt,
-    );
-    if (drainExpired) {
-      timeout.occurred = true;
-      child.kill();
-      if (request.onDrainTimeout !== undefined) await request.onDrainTimeout();
-    } else if (timeout.occurred && request.onDrainTimeout !== undefined) {
+    await inputResult;
+    if (timeout.occurred && request.onDrainTimeout !== undefined) {
       await request.onDrainTimeout();
     }
+    await Promise.all([outputDrain, errorDrain]);
     return {
       code: timeout.occurred ? 124 : outcome.code,
       stdout: joinBytes(stdoutChunks),

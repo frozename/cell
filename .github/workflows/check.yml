@@ -51,7 +51,16 @@ jobs:
           export HOME="$PODMAN_TEST_ROOT/podman/home"
           export XDG_CONFIG_HOME="$PODMAN_TEST_ROOT/podman/config"
           export CONTAINERS_CONF="$PODMAN_TEST_ROOT/podman/containers.conf"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           mkdir -p "$HOME" "$XDG_CONFIG_HOME"
           touch "$CONTAINERS_CONF"
+          if ! grep -q "^${USER}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 "$USER"
+          fi
+          if ! grep -q "^${USER}:" /etc/subgid; then
+            sudo usermod --add-subgids 100000-165535 "$USER"
+          fi
+          sudo loginctl enable-linger "$USER"
           podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$PODMAN_TEST_ROOT/podman/runroot" pull docker.io/library/redis@sha256:943056354c6a0d2d0cf70e76f1111895c2ea96940a5462b7b2c0125ad403c5e6
-          bun test --config packages/backends/real-bunfig.toml packages/backends/test/linux-real/backend.ts
+          cd packages/backends
+          bun test ./test/linux-real/backend.test.ts

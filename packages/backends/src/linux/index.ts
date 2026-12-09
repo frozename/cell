@@ -3,6 +3,7 @@ import type { BackendProbe, IsolationBackend } from "@cell/executor";
 
 import { ExecArgsSchema } from "@cell/contract";
 import { readEnv, resolveRoot } from "@cell/executor";
+import { randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { getgid, getuid } from "node:process";
 
@@ -23,8 +24,8 @@ export interface LinuxBackendOptions {
   readonly serviceUid: number;
   readonly serviceGid: number;
   readonly identityProvider: () => { readonly uid: number; readonly gid: number };
+  readonly idSource?: () => string;
   readonly envAllowlist: readonly string[];
-  readonly assertWorkspacePathNoFollow?: (path: string, root: string) => Promise<void>;
 }
 
 export interface CreateUnitArgs {
@@ -32,8 +33,6 @@ export interface CreateUnitArgs {
   readonly kind: SandboxKind;
   readonly limits: Resources;
   readonly image: string;
-  readonly workspace: string;
-  readonly dependencies?: string;
   readonly runtimeNetwork?: "none" | "brokered" | "lease-private" | "open";
 }
 
@@ -57,6 +56,7 @@ interface PodmanInfo {
   readonly host?: {
     readonly security?: { readonly rootless?: boolean };
     readonly cgroupVersion?: string;
+    readonly cgroupControllers?: readonly string[];
   };
   readonly store?: { readonly graphRoot?: string; readonly runRoot?: string };
 }
@@ -64,7 +64,7 @@ interface PodmanInfo {
 interface Inspection {
   readonly Mounts?: readonly { readonly Destination?: string; readonly RW?: boolean }[];
   readonly Config?: { readonly User?: string };
-  readonly EffectiveCaps?: readonly string[];
+  readonly EffectiveCaps?: readonly string[] | null;
   readonly IdMappings?: { readonly UIDMap?: readonly IdMap[]; readonly GIDMap?: readonly IdMap[] };
   readonly HostConfig?: {
     readonly Binds?: readonly string[];
@@ -75,6 +75,11 @@ interface Inspection {
     readonly SecurityOpt?: readonly string[];
     readonly User?: string;
     readonly ReadonlyRootfs?: boolean;
+    readonly Memory?: number;
+    readonly PidsLimit?: number;
+    readonly NanoCpus?: number;
+    readonly CpuQuota?: number;
+    readonly CpuPeriod?: number;
   };
 }
 
@@ -88,12 +93,23 @@ const RESERVED_ENV = new Set([
   "HOME",
   "PATH",
   "XDG_CONFIG_HOME",
+  "XDG_RUNTIME_DIR",
 ]);
 
 function text(value: Uint8Array): string {
   return new TextDecoder().decode(value);
 }
-function mapsServiceIdentity(maps: readonly IdMap[] | undefined, serviceId: number): boolean {
+
+async function makeWorkspaceDirectory(path: string): Promise<void> {
+  const created = await Bun.spawn({
+    cmd: ["/bin/mkdir", path],
+    env: { PATH: "/usr/bin:/bin" },
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exited;
+  if (created !== 0) throw new Error("workspace directory could not be created");
+}
+function mapsSandboxIdentity(maps: readonly IdMap[] | undefined): boolean {
   return (
     maps?.some((mapping) => {
       const containerId = mapping.container_id;
@@ -105,7 +121,14 @@ function mapsServiceIdentity(maps: readonly IdMap[] | undefined, serviceId: numb
         size !== undefined &&
         containerId <= 1000 &&
         containerId + size > 1000 &&
-        hostId + (1000 - containerId) !== serviceId
+        hostId + (1000 - containerId) >= 1 &&
+        !maps.some(
+          (range) =>
+            range.host_id !== undefined &&
+            range.size !== undefined &&
+            range.host_id <= 0 &&
+            range.host_id + range.size > 0,
+        )
       );
     }) ?? false
   );
@@ -129,6 +152,18 @@ function confinedPath(path: string, root: string): boolean {
   );
 }
 
+function safeVolumeSource(path: string): boolean {
+  return (
+    isAbsolute(path) &&
+    !path.includes(":") &&
+    !path.includes(",") &&
+    !path
+      .slice(1)
+      .split(sep)
+      .some((part) => part === ".." || part === "." || part === "")
+  );
+}
+
 function parseJson(value: Uint8Array): unknown {
   return JSON.parse(text(value)) as unknown;
 }
@@ -145,52 +180,98 @@ function parseProcMap(value: string): readonly IdMap[] | undefined {
     const container_id = row[0];
     const host_id = row[1];
     const size = row[2];
-    if (container_id === undefined || host_id === undefined || size === undefined) return undefined;
+    if (
+      container_id === undefined ||
+      host_id === undefined ||
+      size === undefined ||
+      container_id < 0 ||
+      host_id < 0 ||
+      size < 1
+    )
+      return undefined;
     maps.push({ container_id, host_id, size });
   }
   return maps;
-}
-
-export async function assertWorkspacePathNoFollow(path: string, root: string): Promise<void> {
-  if (!confinedPath(path, root)) throw new Error("workspace path must be beneath its root");
-  const symlink = async (value: string): Promise<boolean> =>
-    (await Bun.spawn({
-      cmd: ["/bin/test", "-L", value],
-      env: { PATH: "/usr/bin:/bin" },
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exited) === 0;
-  const directory = async (value: string): Promise<boolean> =>
-    (await Bun.spawn({
-      cmd: ["/bin/test", "-d", value],
-      env: { PATH: "/usr/bin:/bin" },
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exited) === 0;
-  if ((await symlink(root)) || !(await directory(root)))
-    throw new Error("workspace root must be a real directory");
-  let current = root;
-  for (const segment of relative(root, path).split(sep)) {
-    current = join(current, segment);
-    if (await symlink(current)) throw new Error("workspace path contains a symlink");
-  }
 }
 
 function safeToRemove(code: number, stderr: Uint8Array): boolean {
   return code === 0 || /no such container|container .* not found/i.test(text(stderr));
 }
 
-function hasSafeRuntimeInfo(info: PodmanInfo, storageRoot: string, runRoot: string): boolean {
-  return (
-    info.host?.security?.rootless === true &&
-    info.host.cgroupVersion === "v2" &&
-    info.store?.graphRoot === storageRoot &&
-    info.store.runRoot === runRoot
+function runtimeUnavailableReason(
+  info: PodmanInfo,
+  storageRoot: string,
+  runRoot: string,
+): string | undefined {
+  if (info.host?.security?.rootless !== true) return "Podman is not running rootless";
+  if (info.host.cgroupVersion !== "v2") return "Podman requires cgroup v2";
+  const controllers = new Set(info.host.cgroupControllers ?? []);
+  const missingControllers = ["memory", "pids", "cpu"].filter(
+    (controller) => !controllers.has(controller),
   );
+  if (missingControllers.length > 0)
+    return `Podman cgroup v2 controllers are not delegated: ${missingControllers.join(", ")}`;
+  if (info.store?.graphRoot !== storageRoot || info.store.runRoot !== runRoot)
+    return "Podman is using an unexpected storage root";
+  return undefined;
 }
 
 function isDigestImage(image: string | undefined): image is string {
   return image !== undefined && !image.startsWith("-") && /^.+@sha256:[a-f0-9]{64}$/.test(image);
+}
+
+function safeProbeResources(config: Inspection["HostConfig"], limits: Resources): boolean {
+  return (
+    config?.Memory === limits.memGiB * 1024 ** 3 &&
+    config.PidsLimit === limits.pids &&
+    (config.NanoCpus === (limits.cpuPct / 100) * 1_000_000_000 ||
+      (config.CpuQuota === limits.cpuPct * 1000 && config.CpuPeriod === 100_000))
+  );
+}
+
+function safeProbeConfiguration(
+  values: readonly Inspection[],
+  capEff: string | undefined,
+): boolean {
+  const value = values[0];
+  if (value === undefined) return false;
+  const config = value.HostConfig;
+  return (
+    values.length === 1 &&
+    config?.NetworkMode === "none" &&
+    config.Privileged === false &&
+    config.CapDrop !== undefined &&
+    config.CapDrop.length > 0 &&
+    config.CapDrop.every((capability) => /^CAP_[A-Z0-9_]+$/.test(capability)) &&
+    config.UsernsMode === "private" &&
+    value.Config?.User === "1000:1000" &&
+    (value.EffectiveCaps === undefined ||
+      value.EffectiveCaps === null ||
+      value.EffectiveCaps.length === 0) &&
+    capEff === "0000000000000000" &&
+    config.Binds?.length === 2 &&
+    config.ReadonlyRootfs === true &&
+    value.Mounts?.some((mount) => mount.Destination === "/workspace" && mount.RW === true) ===
+      true &&
+    config.SecurityOpt?.some((option) => option.includes("no-new-privileges")) === true
+  );
+}
+
+function safeProbeIdentity(
+  identity: { readonly uid: number; readonly gid: number },
+  serviceUid: number,
+  serviceGid: number,
+  uidMap: readonly IdMap[] | undefined,
+  gidMap: readonly IdMap[] | undefined,
+): boolean {
+  return (
+    identity.uid === serviceUid &&
+    identity.gid === serviceGid &&
+    uidMap !== undefined &&
+    gidMap !== undefined &&
+    mapsSandboxIdentity(uidMap) &&
+    mapsSandboxIdentity(gidMap)
+  );
 }
 
 /** Rootless Podman backend with one fresh container per lease. */
@@ -206,7 +287,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly serviceGid: number;
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   private readonly envAllowlist: ReadonlySet<string>;
-  private readonly assertWorkspacePathNoFollow: (path: string, root: string) => Promise<void>;
+  private readonly idSource: () => string;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
@@ -227,12 +308,18 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("backend roots must be absolute");
     }
     if (
+      !confinedPath(options.workspaceRoot, this.root) ||
+      !safeVolumeSource(options.dependencyRoot)
+    )
+      throw new Error("workspace and dependency roots must be safe volume sources");
+    if (
       ![options.home, options.configHome, options.containersConfig].every((path) =>
         confinedPath(path, this.root),
       )
     )
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
+    const serviceIdentity = options.identityProvider();
     this.workspaceRoot = options.workspaceRoot;
     this.dependencyRoot = options.dependencyRoot;
     this.images = new Set(options.imageAllowlist);
@@ -241,6 +328,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       HOME: options.home,
       XDG_CONFIG_HOME: options.configHome,
       CONTAINERS_CONF: options.containersConfig,
+      PATH: "/usr/bin:/bin",
+      XDG_RUNTIME_DIR: `/run/user/${String(serviceIdentity.uid)}`,
     };
     this.serviceUid = options.serviceUid;
     this.serviceGid = options.serviceGid;
@@ -252,9 +341,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       )
     )
       throw new Error("invalid command environment allowlist");
-    // The workspace layer owns race-safe resolution after this component-wise no-follow check.
-    this.assertWorkspacePathNoFollow =
-      options.assertWorkspacePathNoFollow ?? assertWorkspacePathNoFollow;
+    this.idSource = options.idSource ?? randomUUID;
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = join(this.root, "podman", "runroot");
     this.run = (request): Promise<CommandResult> => runPodmanProcess(request);
@@ -273,84 +360,80 @@ export class LinuxContainerBackend implements IsolationBackend {
       const result = await this.run(this.base(["info", "--format", "json"]));
       if (result.code !== 0) return { available: false, detail: "Podman probe failed" };
       const info = parseJson(result.stdout) as PodmanInfo;
-      if (!hasSafeRuntimeInfo(info, this.storageRoot, this.runRoot))
-        return { available: false, detail: UNAVAILABLE };
+      const runtimeProblem = runtimeUnavailableReason(info, this.storageRoot, this.runRoot);
+      if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
       const probeImage = [...this.images][0];
       if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
-      const unit = "cell-probe";
-      const probeWorkspace = join(this.root, "podman", "probe-workspace");
-      const madeWorkspace = await Bun.spawn({
-        cmd: ["/bin/mkdir", "-p", probeWorkspace],
-        env: { PATH: "/usr/bin:/bin" },
-        stdout: "ignore",
-        stderr: "ignore",
-      }).exited;
-      if (madeWorkspace !== 0) return { available: false, detail: UNAVAILABLE };
-      const limits: Resources = {
-        memGiB: 1,
-        cpuPct: 100,
-        pids: 32,
-        timeoutS: 5,
-        outputMaxBytes: 4096,
-      };
-      const created = await this.run(
-        this.base(
-          podmanCreateArgv({
-            container: unit,
-            image: probeImage,
-            workspace: probeWorkspace,
-            limits,
-          }),
-        ),
-      );
-      if (created.code !== 0) {
-        await this.remove(unit);
-        await this.removeProbeWorkspace(probeWorkspace);
-        return { available: false, detail: UNAVAILABLE };
-      }
-      let inspectionSafe = false;
-      try {
-        const started = await this.run(this.base(["start", unit]));
-        const inspected = await this.run(this.base(["inspect", unit]));
-        const values = parseJson(inspected.stdout) as Inspection[];
-        const config = values[0]?.HostConfig;
-        const identity = this.identityProvider();
-        const uidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/uid_map"]));
-        const gidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/gid_map"]));
-        const uidMap = uidCheck.code === 0 ? parseProcMap(text(uidCheck.stdout)) : undefined;
-        const gidMap = gidCheck.code === 0 ? parseProcMap(text(gidCheck.stdout)) : undefined;
-        const safe =
-          identity.uid === this.serviceUid &&
-          identity.gid === this.serviceGid &&
-          started.code === 0 &&
-          inspected.code === 0 &&
-          config?.NetworkMode === "none" &&
-          config.Privileged === false &&
-          config.CapDrop?.includes("ALL") === true &&
-          config.UsernsMode === "private" &&
-          values[0]?.Config?.User === "1000:1000" &&
-          values.length === 1 &&
-          values[0].EffectiveCaps?.length === 0 &&
-          config.Binds?.length === 1 &&
-          config.ReadonlyRootfs === true &&
-          values[0].Mounts?.some(
-            (mount) => mount.Destination === "/workspace" && mount.RW === true,
-          ) === true &&
-          config.SecurityOpt?.some((option) => option.includes("no-new-privileges")) === true &&
-          uidMap !== undefined &&
-          gidMap !== undefined &&
-          mapsServiceIdentity(uidMap, identity.uid) &&
-          mapsServiceIdentity(gidMap, identity.gid);
-        inspectionSafe = safe;
-      } finally {
-        inspectionSafe = inspectionSafe && (await this.remove(unit));
-        inspectionSafe = inspectionSafe && (await this.removeProbeWorkspace(probeWorkspace));
-      }
-      if (!inspectionSafe) return { available: false, detail: UNAVAILABLE };
-      return { available: true, detail: "rootless Podman with cgroup v2" };
+      const probeId = this.idSource();
+      if (!/^[A-Za-z0-9_-]+$/.test(probeId))
+        return { available: false, detail: "Podman probe id source returned an invalid id" };
+      return await this.probeUnit(probeImage, probeId);
     } catch {
       return { available: false, detail: UNAVAILABLE };
     }
+  }
+
+  private async probeUnit(image: string, probeId: string): Promise<BackendProbe> {
+    const leaseId = `probe-${probeId}`;
+    const unit = safeLeaseName(leaseId);
+    const workspace = join(this.workspaceRoot, leaseId);
+    const limits: Resources = {
+      memGiB: 1,
+      cpuPct: 100,
+      pids: 32,
+      timeoutS: 5,
+      outputMaxBytes: 4096,
+    };
+    await makeWorkspaceDirectory(workspace);
+    const created = await this.run(
+      this.base(
+        podmanCreateArgv({
+          container: unit,
+          image,
+          workspace,
+          limits,
+          dependencies: this.dependencyRoot,
+        }),
+      ),
+    );
+    if (created.code !== 0) {
+      await this.removeProbeWorkspace(workspace);
+      return { available: false, detail: UNAVAILABLE };
+    }
+    let safe = false;
+    try {
+      safe = await this.inspectProbeUnit(unit, limits);
+    } finally {
+      const removedUnit = await this.remove(unit);
+      const removedWorkspace = await this.removeProbeWorkspace(workspace);
+      safe = safe && removedUnit && removedWorkspace;
+    }
+    return safe
+      ? { available: true, detail: "rootless Podman with cgroup v2" }
+      : { available: false, detail: UNAVAILABLE };
+  }
+
+  private async inspectProbeUnit(unit: string, limits: Resources): Promise<boolean> {
+    const started = await this.run(this.base(["start", unit]));
+    const inspected = await this.run(this.base(["inspect", unit]));
+    const values = parseJson(inspected.stdout) as Inspection[];
+    const identity = this.identityProvider();
+    const uidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/uid_map"]));
+    const gidCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/gid_map"]));
+    const capsCheck = await this.run(this.base(["exec", unit, "cat", "/proc/self/status"]));
+    const uidMap = uidCheck.code === 0 ? parseProcMap(text(uidCheck.stdout)) : undefined;
+    const gidMap = gidCheck.code === 0 ? parseProcMap(text(gidCheck.stdout)) : undefined;
+    const capEff =
+      capsCheck.code === 0
+        ? /^CapEff:\s*([0-9a-f]+)$/m.exec(text(capsCheck.stdout))?.[1]
+        : undefined;
+    return (
+      started.code === 0 &&
+      inspected.code === 0 &&
+      safeProbeConfiguration(values, capEff) &&
+      safeProbeResources(values[0]?.HostConfig, limits) &&
+      safeProbeIdentity(identity, this.serviceUid, this.serviceGid, uidMap, gidMap)
+    );
   }
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
@@ -366,30 +449,25 @@ export class LinuxContainerBackend implements IsolationBackend {
       !/^.+@sha256:[a-f0-9]{64}$/.test(args.image)
     )
       throw new Error("image is not allowlisted");
-    if (!confinedPath(args.workspace, this.workspaceRoot))
-      throw new Error("invalid workspace path");
-    await this.assertWorkspacePathNoFollow(args.workspace, this.workspaceRoot);
-    if (args.dependencies !== undefined) {
-      if (!confinedPath(args.dependencies, this.dependencyRoot))
-        throw new Error("invalid dependency path");
-      await this.assertWorkspacePathNoFollow(args.dependencies, this.dependencyRoot);
-    }
+    const workspace = join(this.workspaceRoot, args.leaseId);
+    await makeWorkspaceDirectory(workspace);
     const argv = podmanCreateArgv({
       container,
       image: args.image,
-      workspace: args.workspace,
+      workspace,
       limits: args.limits,
-      ...(args.dependencies === undefined ? {} : { dependencies: args.dependencies }),
+      dependencies: this.dependencyRoot,
     });
-    try {
-      const created = await this.run(this.base(argv));
-      if (created.code !== 0) throw new Error("could not create isolation unit");
-      this.kinds.set(args.leaseId, args.kind);
-    } catch (error) {
-      if (!(await this.remove(container)))
-        throw new Error("slot must be retired: unit cleanup could not be proven", { cause: error });
-      throw error;
+    const created = await this.run(this.base(argv));
+    if (created.code !== 0) {
+      if (/already exists|name .* in use/i.test(text(created.stderr))) {
+        await this.removeProbeWorkspace(workspace);
+        throw new Error("isolation unit name conflict");
+      }
+      await this.removeProbeWorkspace(workspace);
+      throw new Error("could not create isolation unit");
     }
+    this.kinds.set(args.leaseId, args.kind);
   }
 
   async startUnit(leaseId: string): Promise<void> {
@@ -422,6 +500,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     )
       throw new Error("invalid command environment or arguments");
     const container = safeLeaseName(args.leaseId);
+    const invocationId = this.idSource();
+    if (!/^[A-Za-z0-9_-]+$/.test(invocationId)) throw new Error("invalid invocation id");
+    const invocationPath = `/tmp/cell-exec-${invocationId}`;
     const argv = [
       "exec",
       ...(args.stdin === null ? [] : ["--interactive"]),
@@ -435,7 +516,15 @@ export class LinuxContainerBackend implements IsolationBackend {
       argv.push("--env", key);
       env[key] = value;
     }
-    argv.push(container, ...args.argv);
+    argv.push(
+      container,
+      "/bin/sh",
+      "-c",
+      'path=$1; shift; setsid "$@" & child=$!; printf \'%s\' "$child" > "$path"; wait "$child"',
+      "cell-exec",
+      invocationPath,
+      ...args.argv,
+    );
     const kind = this.kinds.get(args.leaseId);
     const request: CommandRequest = {
       argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
@@ -447,6 +536,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       afterExit: async (): Promise<void> => {
         if (kind === "check" || kind === "build" || args.signal.aborted) {
           await this.reap(args.leaseId);
+        } else {
+          await this.stopInvocation(args.leaseId, invocationPath);
         }
       },
       onDrainTimeout: async (): Promise<void> => {
@@ -492,11 +583,29 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("slot must be retired: lease processes could not be reaped");
   }
 
-  async removeWorkspaceTree(path: string): Promise<void> {
-    if (!confinedPath(path, this.workspaceRoot)) throw new Error("invalid workspace path");
-    await this.assertWorkspacePathNoFollow(path, this.workspaceRoot);
+  private async stopInvocation(leaseId: string, invocationPath: string): Promise<void> {
+    const stopped = await this.run(
+      this.base(
+        [
+          "exec",
+          "--user=1000:1000",
+          safeLeaseName(leaseId),
+          "/bin/sh",
+          "-c",
+          'if [ -r "$1" ]; then pid=$(/bin/cat "$1"); /bin/kill -TERM -- "-$pid" 2>/dev/null || true; /bin/kill -KILL -- "-$pid" 2>/dev/null || true; /bin/rm -f -- "$1"; fi',
+          "cell-reap",
+          invocationPath,
+        ],
+        { timeoutMs: 10_000, outputMaxBytes: 4096 },
+      ),
+    );
+    if (stopped.code !== 0) throw new Error("lease invocation processes could not be stopped");
+  }
+
+  async removeWorkspaceTree(leaseId: string): Promise<void> {
+    const path = join(this.workspaceRoot, safeLeaseName(leaseId).slice("cell-".length));
     const removed = await this.run(
-      this.base(["unshare", "/bin/rm", "-rf", "--", path], {
+      this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
         timeoutMs: 30_000,
         outputMaxBytes: 4096,
       }),
@@ -525,7 +634,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private async removeProbeWorkspace(path: string): Promise<boolean> {
     try {
       const removed = await this.run(
-        this.base(["unshare", "/bin/rm", "-rf", "--", path], {
+        this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
           timeoutMs: 10_000,
           outputMaxBytes: 4096,
         }),
@@ -573,7 +682,6 @@ export function linuxBackends(options?: LinuxBackendOptions): readonly Isolation
       serviceGid: serviceIdentity.gid,
       identityProvider,
       envAllowlist: [],
-      assertWorkspacePathNoFollow,
     }),
   ];
 }
