@@ -6,14 +6,19 @@ const hello =
   '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[]},"root":"/","verbs":["hello"]}\n';
 // Kills: accepting a hello without exactly one bounded, whitespace-free JSON line.
 test("rejects malformed hello framing", () => {
-  for (const text of [
-    hello.trimEnd(),
-    hello + "\n",
-    " " + hello,
-    hello.replace("\n", " \n"),
-    " ".repeat(16777216) + hello,
-  ])
+  for (const text of [hello.trimEnd(), hello + "\n", " " + hello, hello.replace("\n", " \n")])
     expect(checkHello(text).length).toBeGreaterThan(0);
+});
+
+// Kills: omitting the hello byte cap, counting LF or measuring characters instead of bytes.
+test("enforces the hello byte cap on an otherwise valid response", () => {
+  const cap = 16777216;
+  const atCap = hello.replace('"/"', '"/é' + "x".repeat(cap - hello.length - 1) + '"');
+  expect(new TextEncoder().encode(atCap).length).toBe(cap + 1);
+  expect(checkHello(atCap)).toEqual([]);
+  expect(checkHello(atCap.replace('"/é', '"/éx'))[0]?.detail ?? "").toContain(
+    "Invalid hello framing",
+  );
 });
 // Kills: serializing raw hello wire text before parsing it.
 test("accepts a conforming raw hello", () => {

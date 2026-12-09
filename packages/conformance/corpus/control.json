@@ -113,6 +113,20 @@
         "waitMs": 5000
       },
       "negative": { "wait-out-of-range": { "at": ["waitMs"], "value": 30001 } }
+    },
+    "minimal": {
+      "positive": {
+        "client": "sample-client",
+        "kind": "check",
+        "class": "check-m",
+        "tag": "sample",
+        "ttlS": 900,
+        "priority": 3,
+        "preemptible": true,
+        "requirements": {},
+        "waitMs": 5000
+      },
+      "negative": {}
     }
   },
   "acquire.response": {
@@ -151,6 +165,10 @@
         "negative-retry-delay": { "at": ["retryAfterMs"], "value": -1 },
         "client-only-refusal": { "at": ["reason"], "value": "ContractMismatch" }
       }
+    },
+    "refusal-without-retry": {
+      "positive": { "ok": false, "reason": "PoolExhausted", "detail": "busy" },
+      "negative": {}
     }
   },
   "renew.request": {
@@ -184,6 +202,14 @@
     "no-outcome": {
       "positive": { "leaseId": "sample-lease" },
       "negative": { "empty-lease-id": { "at": ["leaseId"], "value": "" } }
+    },
+    "empty-outcome": {
+      "positive": { "leaseId": "sample-lease", "outcome": {} },
+      "negative": {}
+    },
+    "partial-outcome": {
+      "positive": { "leaseId": "sample-lease", "outcome": { "rc": 1 } },
+      "negative": {}
     }
   },
   "release.response": {

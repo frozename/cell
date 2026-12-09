@@ -12,7 +12,7 @@ export interface Exceptions {
   readonly optional?: readonly string[];
   readonly nullable?: readonly string[];
   readonly maps?: readonly string[];
-  readonly openObjects?: readonly string[];
+  readonly openObjects?: boolean;
   readonly opaque?: readonly string[];
 }
 
@@ -112,13 +112,10 @@ function* walk(value: Json, path: Path, rules: Exceptions): Generator<[string, E
   }
   if (isObject(value)) {
     const key = exceptionPath(path);
-    if (
-      rules.maps?.includes(key) !== true &&
-      rules.openObjects?.includes(key) !== true &&
-      !isOpaque(path, rules)
-    )
+    if (rules.maps?.includes(key) !== true && rules.openObjects !== true && !isOpaque(path, rules))
       yield ["unknown", { at: path, extra: true }];
-    yield ["duplicate", { at: path, duplicate: Object.keys(value)[0] ?? "extra" }];
+    if (rules.openObjects !== true)
+      yield ["duplicate", { at: path, duplicate: Object.keys(value)[0] ?? "extra" }];
     for (const [prop, item] of Object.entries(value)) yield* walk(item, [...path, prop], rules);
   }
 }

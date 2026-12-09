@@ -29,24 +29,8 @@ function equalVerdict(actual: Verdict, expected: Verdict): boolean {
     ? actual.timedOut === expected.timedOut
     : !actual.ran && !expected.ran && actual.reason === expected.reason;
 }
-/** Replay the contract exit table against an adapter. */
-export function checkExitTable(candidate: CandidateAdapter): readonly ConformanceViolation[] {
+function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[] {
   const violations: ConformanceViolation[] = [];
-  for (const row of EXIT_TABLE as readonly ExitRow[]) {
-    const actual =
-      row.verify_via === "runner" && row.runner_case !== undefined
-        ? candidate.runner(row.runner_case)
-        : candidate.interpret(
-            row.rc ?? 0,
-            row.text,
-            row.argv_class === "any" ? undefined : row.argv_class,
-          );
-    if (!equalVerdict(actual, row.penumbra_verdict))
-      violations.push({
-        check: `exit.${row.id}`,
-        detail: `expected ${JSON.stringify(row.penumbra_verdict)}, received ${JSON.stringify(actual)}`,
-      });
-  }
   const argv: [string, ...string[]] = ["bun", "test"];
   const marker = "sandbox-exec: bun timed out after 300s\n";
   const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
@@ -59,6 +43,18 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
     ["no-marker-mismatch", 0, trailer, argv, 300, "transport-error"],
     ["limit", 124, limit + marker + trailer, argv, 300, "timeout"],
     ["limit-no-marker", 124, limit + trailer, argv, 300, "not-timeout"],
+    ["child-before-timeout", 124, "child\n" + marker + trailer, argv, 300, "timeout"],
+    ["limit-rc-zero", 0, limit + "@@SANDBOX-RC 0 1.250 0.5 2048@@\n", argv, 300, "not-timeout"],
+    ["escaped-timeout", 124, "\\" + marker + trailer, argv, 300, "not-timeout"],
+    [
+      "escaped-protocol",
+      124,
+      "\\@@SANDBOX-OTHER@@\n" + marker + "@@SANDBOX-RC 124 300.125 2 4096@@\n",
+      argv,
+      300,
+      "timeout",
+    ],
+    ["unknown-protocol", 124, "@@SANDBOX-OTHER@@\n" + trailer, argv, 300, "transport-error"],
     ["limit-after-marker", 124, marker + limit + trailer, argv, 300, "transport-error"],
     ["limit-duplicate", 124, limit + limit + trailer, argv, 300, "transport-error"],
     ["limit-child-after", 124, limit + "child\n" + trailer, argv, 300, "transport-error"],
@@ -82,5 +78,40 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
     if (candidate.nodeTimeout(rc, text, command, timeout).kind !== expected)
       violations.push({ check: `timeout.${name}`, detail: `expected ${expected}` });
   }
+  for (const [name, text] of [
+    ["leading-zero-rc", "@@SANDBOX-RC 0124 0 0 0@@\n"],
+    ["leading-zero-rss", "@@SANDBOX-RC 124 0 0 01@@\n"],
+    ["leading-zero-seconds", "@@SANDBOX-RC 124 01.2 0 0@@\n"],
+    ["overprecision", "@@SANDBOX-RC 124 1.2345 0 0@@\n"],
+    ["fractional-rss", "@@SANDBOX-RC 124 0 0 0.1@@\n"],
+    ["unsafe-rss", "@@SANDBOX-RC 124 0 0 9007199254740992@@\n"],
+    ["extra-space", "@@SANDBOX-RC 124  0 0 0@@\n"],
+    ["crlf", "@@SANDBOX-RC 124 0 0 0@@\r\n"],
+    ["missing-trailer-lf", "@@SANDBOX-RC 124 0 0 0@@"],
+  ] as const) {
+    if (candidate.nodeTimeout(124, marker + text, argv, 300).kind !== "transport-error")
+      violations.push({ check: `timeout.${name}`, detail: "expected transport-error" });
+  }
   return violations;
+}
+
+/** Replay the contract exit table and data-plane completion frames against an adapter. */
+export function checkExitTable(candidate: CandidateAdapter): readonly ConformanceViolation[] {
+  const violations: ConformanceViolation[] = [];
+  for (const row of EXIT_TABLE as readonly ExitRow[]) {
+    const actual =
+      row.verify_via === "runner" && row.runner_case !== undefined
+        ? candidate.runner(row.runner_case)
+        : candidate.interpret(
+            row.rc ?? 0,
+            row.text,
+            row.argv_class === "any" ? undefined : row.argv_class,
+          );
+    if (!equalVerdict(actual, row.penumbra_verdict))
+      violations.push({
+        check: `exit.${row.id}`,
+        detail: `expected ${JSON.stringify(row.penumbra_verdict)}, received ${JSON.stringify(actual)}`,
+      });
+  }
+  return [...violations, ...checkTimeoutFrames(candidate)];
 }

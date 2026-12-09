@@ -12,6 +12,7 @@ import {
   type Negative,
 } from "./schema-deriver.js";
 import { type SchemaKind, wireSchemas } from "./schema-reference.js";
+import { semanticCases } from "./schema-semantics.js";
 
 interface Fixture {
   readonly positive: Json;
@@ -62,7 +63,7 @@ function dataPlaneCases(): Variants {
   );
 }
 
-const procedures: Variants = {
+const procedures = {
   catalogue: {
     positive: {
       "sandbox.offer": {
@@ -98,6 +99,24 @@ const procedures: Variants = {
       "negative-duration": { at: ["sandbox.release", "request", "outcome", "secs"], value: -1 },
     },
   },
+} satisfies Variants;
+
+const catalogue = procedures.catalogue.positive;
+const minimalProcedures = {
+  ...catalogue,
+  "sandbox.offer": {
+    ...catalogue["sandbox.offer"],
+    response: control["offer.response"].disabled.positive,
+  },
+  "sandbox.acquire": {
+    request: control["acquire.request"].minimal.positive,
+    response: control["acquire.response"]["refusal-without-retry"].positive,
+  },
+  "sandbox.list": { ...catalogue["sandbox.list"], request: control["list.request"].empty.positive },
+  "sandbox.events": {
+    ...catalogue["sandbox.events"],
+    request: control["events.request"].empty.positive,
+  },
 };
 
 const corpus: Record<SchemaKind, Variants> = {
@@ -106,7 +125,29 @@ const corpus: Record<SchemaKind, Variants> = {
   ...components,
   "attach.response": executionFiles["exec.response"],
   "client.procedure": enumCases(enums["client.procedure"]),
-  "control.procedures": procedures,
+  "control.procedures": {
+    ...procedures,
+    minimal: {
+      positive: {
+        ...minimalProcedures,
+        "sandbox.release": {
+          ...catalogue["sandbox.release"],
+          request: control["release.request"]["no-outcome"].positive,
+        },
+      },
+      negative: {},
+    },
+    "empty-outcome": {
+      positive: {
+        ...minimalProcedures,
+        "sandbox.release": {
+          ...catalogue["sandbox.release"],
+          request: control["release.request"]["empty-outcome"].positive,
+        },
+      },
+      negative: {},
+    },
+  },
   "data-plane.error-code": enumCases(enums["data-plane.error-code"]),
   "data-plane.request": dataPlaneCases(),
   "data-plane.verb": enumCases(enums["data-plane.verb"]),
@@ -121,6 +162,11 @@ const corpus: Record<SchemaKind, Variants> = {
     run: {
       positive: control["release.request"].outcome.positive.outcome,
       negative: { "negative-duration": { at: ["secs"], value: -1 } },
+    },
+    empty: { positive: control["release.request"]["empty-outcome"].positive.outcome, negative: {} },
+    partial: {
+      positive: control["release.request"]["partial-outcome"].positive.outcome,
+      negative: {},
     },
   },
   "manifest.entry": {
@@ -170,13 +216,15 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
     optional: [
       ...offerOptional.map((key) => `sandbox.offer.response.${key}`),
       ...acquireOptional.map((key) => `sandbox.acquire.request.${key}`),
+      "sandbox.acquire.response.retryAfterMs",
       ...releaseOptional.map((key) => `sandbox.release.request.${key}`),
       "sandbox.list.request.client",
       "sandbox.events.request.sinceId",
     ],
   },
-  // §8 leaves unknown exec claim keys open. Duplicate keys in the enclosing wire JSON are still invalid.
-  "exec.claims": { openObjects: [""] },
+  // §8 leaves strict exec-token claim decoding (unknown and duplicate keys) open.
+  // This does not cover the enclosing wire JSON.
+  "exec.claims": { openObjects: true },
 };
 
 const fixtureClaims = components["exec.claims"].v1.positive;
@@ -236,4 +284,10 @@ function* casesFor(kind: SchemaKind): Generator<SchemaWireCase> {
 
 export function* schemaCorpus(): Generator<SchemaWireCase> {
   for (const kind of Object.keys(wireSchemas) as SchemaKind[]) yield* casesFor(kind);
+  for (const { kind, name, value, valid } of semanticCases()) {
+    const kinds: SchemaKind[] =
+      kind === "fs.request" || kind === "sync-plan.request" ? [kind, "data-plane.request"] : [kind];
+    const text = JSON.stringify(materialize(value));
+    for (const target of kinds) yield { kind: target, name, text, valid };
+  }
 }

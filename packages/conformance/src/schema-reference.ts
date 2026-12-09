@@ -1,7 +1,35 @@
 import * as contract from "@cell/contract";
 import { decodeWireJson } from "@cell/sdk";
 
+const dataPlaneJsonLines = {
+  "header.request": contract.RequestHeaderSchema,
+  "data-plane.request": contract.DataPlaneRequestSchema,
+  "hello.request": contract.HelloRequestSchema,
+  "hello.response": contract.HelloResponseSchema,
+  "probe.request": contract.ProbeRequestSchema,
+  "probe.response": contract.ProbeResponseSchema,
+  "sync-plan.request": contract.SyncPlanRequestSchema,
+  "sync-plan.response": contract.SyncPlanResponseSchema,
+  "sync-apply.request": contract.SyncApplyRequestSchema,
+  "sync-apply.response": contract.SyncApplyResponseSchema,
+  "prepare.request": contract.PrepareRequestSchema,
+  "prepare.response": contract.PrepareResponseSchema,
+  "exec.request": contract.ExecRequestSchema,
+  "attach.request": contract.AttachRequestSchema,
+  "signal.request": contract.SignalRequestSchema,
+  "signal.response": contract.SignalResponseSchema,
+  "git-in.request": contract.GitInRequestSchema,
+  "git-in.response": contract.GitInResponseSchema,
+  "sync-out.request": contract.SyncOutRequestSchema,
+  "sync-out.response": contract.SyncOutResponseSchema,
+  "fs.request": contract.FsRequestSchema,
+  "fs.response": contract.FsResponseSchema,
+  "gc.request": contract.GcRequestSchema,
+  "gc.response": contract.GcResponseSchema,
+} as const;
+
 export const wireSchemas = {
+  ...dataPlaneJsonLines,
   "offer.request": contract.OfferRequestSchema,
   "offer.response": contract.SandboxOfferSchema,
   "acquire.request": contract.AcquireRequestSchema,
@@ -16,32 +44,8 @@ export const wireSchemas = {
   "events.response": contract.SandboxEventSchema,
   "drain.request": contract.DrainRequestSchema,
   "drain.response": contract.DrainResponseSchema,
-  "header.request": contract.RequestHeaderSchema,
-  "data-plane.request": contract.DataPlaneRequestSchema,
-  "hello.request": contract.HelloRequestSchema,
-  "hello.response": contract.HelloResponseSchema,
-  "probe.request": contract.ProbeRequestSchema,
-  "probe.response": contract.ProbeResponseSchema,
-  "sync-plan.request": contract.SyncPlanRequestSchema,
-  "sync-plan.response": contract.SyncPlanResponseSchema,
-  "sync-apply.request": contract.SyncApplyRequestSchema,
-  "sync-apply.response": contract.SyncApplyResponseSchema,
-  "prepare.request": contract.PrepareRequestSchema,
-  "prepare.response": contract.PrepareResponseSchema,
-  "exec.request": contract.ExecRequestSchema,
   "exec.response": contract.StreamResultSchema,
-  "attach.request": contract.AttachRequestSchema,
   "attach.response": contract.StreamResultSchema,
-  "signal.request": contract.SignalRequestSchema,
-  "signal.response": contract.SignalResponseSchema,
-  "git-in.request": contract.GitInRequestSchema,
-  "git-in.response": contract.GitInResponseSchema,
-  "sync-out.request": contract.SyncOutRequestSchema,
-  "sync-out.response": contract.SyncOutResponseSchema,
-  "fs.request": contract.FsRequestSchema,
-  "fs.response": contract.FsResponseSchema,
-  "gc.request": contract.GcRequestSchema,
-  "gc.response": contract.GcResponseSchema,
   "client.claims": contract.SandboxClientClaimsV1Schema,
   "client.procedure": contract.SandboxClientProcedureSchema,
   "control.procedures": contract.ControlProceduresSchema,
@@ -73,5 +77,7 @@ export const wireSchemas = {
 export type SchemaKind = keyof typeof wireSchemas;
 
 export function validateSchemaWire(kind: SchemaKind, text: string): string {
+  if (Object.hasOwn(dataPlaneJsonLines, kind) && new TextEncoder().encode(text).length > 16777216)
+    throw new TypeError("Data-plane JSON line exceeds the byte limit");
   return JSON.stringify(wireSchemas[kind].parse(decodeWireJson(text)));
 }

@@ -9,6 +9,43 @@ const reference: CandidateAdapter = {
   nodeTimeout: isNodeTimeout,
 };
 
+// Kills: allowing only the original four successful timeout frames.
+test("detects an exact-frame-only adapter", () => {
+  const marker = "sandbox-exec: bun timed out after 300s\n";
+  const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
+  const limit = "@@SANDBOX-OUTPUT-LIMIT@@\n";
+  const exactFrames = new Set([
+    marker + trailer,
+    trailer,
+    limit + marker + trailer,
+    limit + trailer,
+  ]);
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      exactFrames.has(stderr)
+        ? isNodeTimeout(rc, stderr, argv, seconds)
+        : { kind: "transport-error", reason: "unrecognized frame" },
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "timeout.child-before-timeout",
+    "timeout.limit-rc-zero",
+    "timeout.escaped-timeout",
+    "timeout.escaped-protocol",
+  ]);
+});
+
+// Kills: treating leading zeros in trailer uint fields as canonical.
+test("detects an adapter accepting noncanonical trailer integers", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, stderr.replaceAll(/ 0+(?=[0-9])/g, " "), argv, seconds),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.leading-zero-rc");
+  expect(checkExitTable(candidate).map(({ check }) => check)).toContain("timeout.leading-zero-rss");
+});
+
 // Kills: rejecting the output-limit metadata line or skipping no-marker trailer validation.
 test("detects broken output-limit and trailer handling", () => {
   const rejectLimit: CandidateAdapter = {

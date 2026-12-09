@@ -44,6 +44,10 @@
     "timed-out": {
       "positive": { "rc": 124, "secs": 1, "cpuS": 0.5, "peakRssKiB": 32, "timedOut": true },
       "negative": { "wrong-timeout-status": { "at": ["rc"], "value": 0 } }
+    },
+    "child-exit-124": {
+      "positive": { "rc": 124, "secs": 1, "cpuS": 0.5, "peakRssKiB": 32, "timedOut": false },
+      "negative": {}
     }
   },
   "attach.request": {
@@ -211,6 +215,14 @@
         "invalid-mode": { "at": ["args", "mode"], "value": 512 },
         "bad-encoding": { "at": ["args", "data"], "value": "YQ" }
       }
+    },
+    "write-without-mode": {
+      "positive": {
+        "verb": "fs",
+        "execToken": "$fixture-token",
+        "args": { "op": "write", "path": "sample.txt", "data": "YWJj" }
+      },
+      "negative": {}
     },
     "glob": {
       "positive": {

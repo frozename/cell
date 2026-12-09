@@ -23,6 +23,29 @@ test("reports contract drift before schema errors", () => {
   );
 });
 
+// Kills: rejecting duplicate non-version keys before checking unsupported discovery versions.
+test("reports version drift before rejecting duplicate payload keys", () => {
+  expect(() => framedHello('{"contract":"v2","protocol":3,"extra":1,"extra":1}')).toThrow(
+    ContractMismatchError,
+  );
+  expect(() =>
+    framedHello('{"contract":"v1","protocol":4,"toolchains":{"bun":[],"bun":[]}}'),
+  ).toThrow(ContractMismatchError);
+  expect(() => parseOffer('{"contract":"v2","extra":{"contract":"v1","contract":"v2"}}')).toThrow(
+    ContractMismatchError,
+  );
+});
+
+// Kills: failing to reject duplicate payload keys once both versions match.
+test("rejects duplicate payload keys after matching discovery versions", () => {
+  expect(() =>
+    framedHello(
+      '{"protocol":3,"contract":"v1","flavour":"linux-container","toolchains":{"bun":[],"bun":[]},"root":"/","verbs":[]}',
+    ),
+  ).toThrow(TypeError);
+  expect(() => parseOffer('{"contract":"v1","extra":1,"extra":1}')).toThrow(TypeError);
+});
+
 // Kills: accepting an extra field after the version check.
 test("strictly decodes hello after checking versions", () => {
   expect(() => framedHello(JSON.stringify({ contract: "v1", protocol: 3, extra: true }))).toThrow();
@@ -128,6 +151,13 @@ test("preserves protocol mismatch details", () => {
 
 // Kills: accepting duplicate version fields in discovery responses.
 test("rejects duplicate discovery version fields", () => {
-  expect(() => framedHello('{"contract":"v1","contract":"v1","protocol":3}')).toThrow();
-  expect(() => parseOffer('{"contract":"v1","contract":"v1"}')).toThrow();
+  for (const text of [
+    '{"contract":"v2","\\u0063ontract":"v3","protocol":3}',
+    '{"contract":"v2","protocol":3,"\\u0070rotocol":4}',
+    '{"contract":"v2","protocol":null}',
+  ]) {
+    expect(() => framedHello(text)).toThrow(TypeError);
+  }
+  expect(() => parseOffer('{"contract":"v2","contract":"v3"}')).toThrow(TypeError);
+  expect(() => parseOffer('{"contract":"future"}')).toThrow(TypeError);
 });

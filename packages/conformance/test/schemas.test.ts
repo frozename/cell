@@ -3,9 +3,63 @@ import * as contract from "@cell/contract";
 import { decodeWireJson } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
+import components from "../corpus/components.json" with { type: "json" };
 import { schemaCorpus } from "../src/schema-corpus.js";
 import { deriveNegatives } from "../src/schema-deriver.js";
 import { wireSchemas } from "../src/schema-reference.js";
+
+// Kills: ignoring the UTF-8 data-plane line cap or rejecting the inclusive boundary.
+test("enforces the wire byte cap on an otherwise valid exec request", () => {
+  const claims = btoa(JSON.stringify(components["exec.claims"].v1.positive)).replace(/=+$/, "");
+  const input = {
+    verb: "exec",
+    execToken: `${claims}.${"A".repeat(43)}`,
+    args: { ...components["exec.args"].command.positive, stdin: null, argv: ["é"] },
+  };
+  const cap = 16777216;
+  const encoder = new TextEncoder();
+  const padding = "x".repeat(cap - encoder.encode(JSON.stringify(input)).length);
+  const atCap = JSON.stringify({ ...input, args: { ...input.args, argv: ["é" + padding] } });
+  expect(encoder.encode(atCap).length).toBe(cap);
+  expect(validateSchemaWire("exec.request", atCap)).toBe(atCap);
+  expect(validateSchemaWire("data-plane.request", atCap)).toBe(atCap);
+  const tooLong = atCap.replace('"é', '"éx');
+  for (const kind of ["exec.request", "data-plane.request"] as const) {
+    expect(() => {
+      validateSchemaWire(kind, tooLong);
+    }).toThrow(TypeError);
+  }
+});
+
+// Kills: fixtures that never omit AcquireRequest.flavour and therefore miss making it required.
+test("detects an adapter that requires an acquire flavour", () => {
+  const violations = checkSchemaRoundTrips({
+    roundTrip: (kind, text) => {
+      const result = validateSchemaWire(kind, text);
+      if (kind === "acquire.request") {
+        const request = contract.AcquireRequestSchema.parse(decodeWireJson(result));
+        if (request.flavour === undefined) throw new TypeError("Missing flavour");
+      }
+      return result;
+    },
+  });
+  expect(violations).toContainEqual({
+    check: "schema.acquire.request.positive",
+    detail: "minimal: TypeError: Missing flavour",
+  });
+});
+
+// Kills: treating duplicate claim keys as settled or allowing duplicates in the enclosing wire.
+test("leaves strict exec claim decoding open without relaxing wire JSON", () => {
+  const cases = [...schemaCorpus()].filter(({ kind }) => kind === "exec.claims");
+  expect(cases.some(({ name }) => /:(?:duplicate|unknown)$/.test(name))).toBe(false);
+  const nested = [...deriveNegatives({ claim: { value: 1 } }, { openObjects: true })];
+  expect(nested.some(({ name }) => /:(?:duplicate|unknown)$/.test(name))).toBe(false);
+  expect(nested.map(({ name }) => name)).toContain("claim.value:omit");
+  expect(() =>
+    validateSchemaWire("hello.request", '{"verb":"hello","verb":"hello","args":{}}'),
+  ).toThrow("Duplicate JSON key");
+});
 
 // Kills: rejecting a valid schema example or accepting an invalid example.
 test("validates the canonical schema corpus", () => {
@@ -15,7 +69,7 @@ test("validates the canonical schema corpus", () => {
 // Kills: accepting a validation-free identity adapter.
 test("rejects an identity adapter", () => {
   const violations = checkSchemaRoundTrips({ roundTrip: (_kind, text) => text });
-  expect(violations.length).toBeGreaterThanOrEqual(514);
+  expect(violations).toHaveLength(8234);
   expect(violations.every(({ check }) => check.endsWith(".negative"))).toBe(true);
 });
 

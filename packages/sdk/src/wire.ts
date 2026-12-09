@@ -13,10 +13,14 @@ import {
   SandboxOfferSchema,
 } from "@cell/contract";
 
-import { decodeWireJson } from "./json.js";
+import { decodeDiscoveryJson, decodeWireJson } from "./json.js";
 import { assertContractMatch, ContractMismatchError } from "./version.js";
 
-function checkVersion(value: unknown, hello: boolean): void {
+const offerVersionKeys = new Set(["contract"]);
+const helloVersionKeys = new Set(["contract", "protocol"]);
+
+function checkVersion(text: string, hello: boolean): void {
+  const value = decodeDiscoveryJson(text, hello ? helloVersionKeys : offerVersionKeys);
   if (
     typeof value !== "object" ||
     value === null ||
@@ -47,9 +51,8 @@ export function buildDataRequest(request: DataPlaneRequest): DataPlaneRequest {
   return DataPlaneRequestSchema.parse(request);
 }
 export function parseOffer(text: string): SandboxOffer {
-  const value = decodeWireJson(text);
-  checkVersion(value, false);
-  return SandboxOfferSchema.parse(value);
+  checkVersion(text, false);
+  return SandboxOfferSchema.parse(decodeWireJson(text));
 }
 export function parseHello(text: string): HelloResponse {
   if (!text.endsWith("\n")) throw new TypeError("Invalid hello framing");
@@ -61,9 +64,8 @@ export function parseHello(text: string): HelloResponse {
     new TextEncoder().encode(line).length > 16777216
   )
     throw new TypeError("Invalid hello framing");
-  const value = decodeWireJson(line);
-  checkVersion(value, true);
-  return HelloResponseSchema.parse(value);
+  checkVersion(line, true);
+  return HelloResponseSchema.parse(decodeWireJson(line));
 }
 export function parseAcquire(text: string): AcquireResponse {
   return AcquireResponseSchema.parse(decodeWireJson(text));

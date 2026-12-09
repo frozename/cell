@@ -35,6 +35,10 @@
     "version": {
       "positive": { "verb": "probe", "execToken": "$fixture-token", "args": { "bun": "1.4.3" } },
       "negative": { "version-range": { "at": ["args", "bun"], "value": "1.x" } }
+    },
+    "no-bun": {
+      "positive": { "verb": "probe", "execToken": "$fixture-token", "args": {} },
+      "negative": {}
     }
   },
   "probe.response": {
