@@ -16,6 +16,7 @@ import {
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate, retryBusy } from "./lease-transactions.js";
+import { WorkspaceGcStore } from "./workspace-gc-store.js";
 import { parseWorkspace, type WorkspaceRecord, type WorkspaceState } from "./workspace-state.js";
 
 export type AcquireLeaseInput = Pick<
@@ -66,11 +67,11 @@ const ACQUIRE = `${OCCUPANCY}
   INSERT INTO leases (
     id, client, kind, class, pool, slot, memGiB, cpuPct,
     createdAtS, expiresAtS, maxTtlS, idleTtlS, lastActivityS, state,
-    flavour, effectivePriority, preemptible
+    flavour, effectivePriority, preemptible, workspaceOwned
   )
   SELECT $id, $client, $kind, $class, $pool, $slot, $memGiB, $cpuPct,
     $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active',
-    $flavour, $effectivePriority, $preemptible
+    $flavour, $effectivePriority, $preemptible, 1
   WHERE ${MEMORY_FITS} AND ${CPU_FITS} AND ${SLOT_FITS}
   ON CONFLICT (id) DO NOTHING
   RETURNING *`;
@@ -143,6 +144,7 @@ async function probeWorkspacePublish(
 }
 
 export class LeaseStore {
+  readonly workspaceGc: WorkspaceGcStore;
   private readonly db: Database;
   private readonly clock: () => number;
   private workspaceRecovery: "pending" | "running" | "complete" = "pending";
@@ -151,6 +153,7 @@ export class LeaseStore {
   constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
     this.clock = clock;
     this.db = new Database(path, { create: true, strict: true });
+    this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
     try {
       this.db.run("PRAGMA busy_timeout = 100");
       this.db.run("PRAGMA foreign_keys = ON");
@@ -191,7 +194,7 @@ export class LeaseStore {
       }
       this.expire(now, null);
       for (const { id } of missing) {
-        const lease = this.end(id, null, "expired", "unit_missing");
+        const lease = this.end(id, null, "expired", now, "unit_missing");
         if (lease !== null) {
           this.emit(lease, "expire", now, lease.reason);
         }
@@ -228,18 +231,19 @@ export class LeaseStore {
     id: string,
     client: string | null,
     state: Exclude<StoredLease["state"], "active">,
+    now: number,
     reason: ExpiryReason | null = null,
   ): StoredLease | null {
     const lease = optionalLease(
       this.db
         .query(
           `
-      UPDATE leases SET state = $state, reason = $reason, cleanupPending = 1, busy = 0
+      UPDATE leases SET state = $state, reason = $reason, cleanupPending = 1, busy = 0, endedAtS = $now
       WHERE id = $id AND state = 'active' AND ($client IS NULL OR client = $client)
       RETURNING *
     `,
         )
-        .get({ id, client, state, reason }),
+        .get({ id, client, state, reason, now }),
     );
     if (lease !== null) this.deleteWorkspace(id);
     return lease;
@@ -256,7 +260,7 @@ export class LeaseStore {
         `
       UPDATE leases
       SET state = 'expired', reason = CASE WHEN expiresAtS <= $now THEN 'absolute' ELSE 'idle' END,
-        cleanupPending = 1, busy = 0
+        cleanupPending = 1, busy = 0, endedAtS = $now
       WHERE state = 'active' AND ($client IS NULL OR client = $client)
         AND (expiresAtS <= $now OR (busy = 0 AND lastActivityS <= $now - idleTtlS))
       RETURNING *
@@ -356,7 +360,7 @@ export class LeaseStore {
 
   private finishLease(id: string, client: string | null, state: "released" | "preempted"): Changed {
     return this.mutate(client, (now, events) => {
-      const lease = this.end(id, client, state);
+      const lease = this.end(id, client, state, now);
       if (lease !== null) {
         events.push(this.emit(lease, state === "released" ? "release" : "preempt", now));
       }
@@ -372,6 +376,7 @@ export class LeaseStore {
     return this.finishLease(id, null, "preempted");
   }
 
+  /** Only after the backend proves the unit is gone and cannot still access its workspace. */
   markCleaned(id: string): Changed {
     return immediate(this.db, () => {
       const lease = optionalLease(
@@ -581,7 +586,7 @@ export class LeaseStore {
         if (workspace.ready) {
           restored.set(id, workspace);
         } else {
-          const lease = this.end(id, null, "expired", workspace.reason);
+          const lease = this.end(id, null, "expired", now, workspace.reason);
           if (lease !== null) {
             events.push(this.emit(lease, "expire", now, lease.reason));
           }

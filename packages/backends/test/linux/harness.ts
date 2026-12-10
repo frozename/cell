@@ -214,7 +214,7 @@ function unshareResponse(settings: HarnessSettings): string {
         if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
     esac
     shift 2; exec "$@"`;
 }

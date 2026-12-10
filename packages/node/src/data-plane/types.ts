@@ -37,6 +37,8 @@ export type DataPlaneOperation = {
   readonly clientId: string;
   readonly requiresReadyWorkspace: boolean;
   readonly exclusive: boolean;
+  /** Do not hold the scratch idle timer while this operation is in flight. */
+  readonly idleNeutral?: true;
   readonly execId?: string;
 };
 
@@ -48,7 +50,7 @@ type Admission =
       readonly ok: true;
       readonly signal: AbortSignal;
       // Release the activity and atomically report any terminal state before publishing the result.
-      finish(success: boolean): Terminated | undefined;
+      finish(refreshIdle: boolean): Terminated | undefined;
     };
 
 export interface DataPlaneLeaseStore {

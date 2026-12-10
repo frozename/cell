@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { LeaseStore } from "../src/lease-store.js";
-import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
+import { clock, grant, limits, stripFixtureV5, temporaryDatabase } from "./fixtures.js";
 
 // Kills: dropping synchronous = FULL after changing the store connection to WAL mode.
 test("the store connection uses SQLite FULL synchronization", () => {
@@ -73,6 +73,7 @@ test("v3 workspace rows survive migration and cascade when their lease is delete
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using write = new Database(database.path);
+  stripFixtureV5(write);
   write.run(`
     DROP TABLE workspaces;
     CREATE TABLE workspaces (

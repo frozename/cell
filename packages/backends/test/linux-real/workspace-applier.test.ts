@@ -9,7 +9,7 @@ import type {
 import { SyncLeaseInvalid, SyncQuota, SyncReject, WorkspaceSync } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
@@ -268,3 +268,34 @@ test.each(["commit", "abort"] as const)(
   },
   60_000,
 );
+
+// Kills: measuring link targets, deleting through an outside-pointing symlink, or failing to remove subordinate-UID entries.
+test("measures and reclaims a retained Linux workspace without following symlinks", async () => {
+  const backend = makeBackend();
+  const leaseId = "gc-links";
+  const outside = await mkdtemp(join(tmpdir(), "cell-gc-outside-"));
+  try {
+    await writeFile(join(outside, "sentinel"), new Uint8Array(64 * 1024));
+    await withWorkspace(leaseId, async (unit) => {
+      expect(
+        await runInUnit(unit, "gc-input", [
+          "/bin/sh",
+          "-c",
+          'printf data > input && ln -s "$1" outside',
+          "gc-input",
+          outside,
+        ]),
+      ).toBe("");
+      await unit.cleanup();
+      const usage = await backend.measureWorkspaceTree(leaseId);
+      expect(usage?.inodes).toBe(3);
+      expect(usage?.bytes).toBeGreaterThan(0);
+      expect(usage?.bytes).toBeLessThan(64 * 1024);
+      await backend.removeWorkspaceTree(leaseId);
+      expect(await backend.measureWorkspaceTree(leaseId)).toBeUndefined();
+    });
+    expect((await readFile(join(outside, "sentinel"))).length).toBe(64 * 1024);
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+}, 60_000);

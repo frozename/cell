@@ -256,11 +256,11 @@ test("runExec owns the output quota and reserved-prefix classification", async (
   }
 });
 
-// Kills: createLease derives the mount from the new lease ID or takes ownership of a retained workspace.
+// Kills: rejecting an existing lease-ID directory or deleting its retained contents during unit cleanup.
 test("mounts a prepared retained workspace without creating or removing it", async () => {
   const state = await harness();
   try {
-    const workspaceRoot = await prepareWorkspace(state, "old-lease");
+    const workspaceRoot = await prepareWorkspace(state);
     const file = join(workspaceRoot, "retained.txt");
     await writeFile(file, "retained");
     const unit = await createLease(state, "terminal", { workspaceRoot });
@@ -269,7 +269,23 @@ test("mounts a prepared retained workspace without creating or removing it", asy
     expect(log).toContain(`\n${await realpath(workspaceRoot)}:/workspace:U,nosuid,nodev\n`);
     expect(log).not.toContain("\nunshare\n");
     expect(await readFile(file, "utf8")).toBe("retained");
-    expect(await readdir(join(state.root, "workspaces"))).toEqual(["old-lease"]);
+    expect(await readdir(join(state.root, "workspaces"))).toEqual([leaseId]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: allowing createLease to mount a different lease's direct child.
+test("rejects another lease's workspace before creating a container", async () => {
+  const state = await harness();
+  try {
+    const workspaceRoot = await prepareWorkspace(state, "other-lease");
+    const refusal = await createLease(state, "terminal", { workspaceRoot }).then(
+      () => "accepted",
+      (error: unknown) => (error instanceof Error ? error.message : "unknown error"),
+    );
+    expect(refusal).toContain("match the lease ID");
+    expect(await Bun.file(state.argvLog).exists()).toBe(false);
   } finally {
     await cleanup(state.root);
   }

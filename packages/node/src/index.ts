@@ -29,3 +29,10 @@ export {
   handleDataPlane,
   type HandleDataPlaneInput,
 } from "./data-plane/index.js";
+export { LeaseStore } from "./lease-store.js";
+export {
+  collectWorkspaces,
+  type CollectWorkspacesOptions,
+  createGcHandler,
+  type WorkspaceRetentionPolicy,
+} from "./workspace-gc.js";

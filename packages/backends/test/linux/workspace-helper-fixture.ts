@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 
 import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
+import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
   const darwin = suffix === "dylib";
@@ -54,4 +55,15 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
-if (import.meta.main) await workspaceHelperMain(portableWorkspaceFilesystem);
+const portableTreeCommand: TreeCommand = async (argv) => {
+  const parent = Bun.argv[3];
+  const leaf = argv.at(-1);
+  if (parent === undefined || leaf === undefined) throw new Error("missing workspace tree");
+  await appendFile(join(dirname(parent), "tree-tools.log"), `${argv.join(" ")}\n`);
+  if (argv[0] === "/usr/bin/du") {
+    return { code: 0, stdout: `${argv.includes("--inodes") ? "1" : "4096"}\t${leaf}\n` };
+  }
+  return await runTreeCommand(["/bin/rm", "-rf", "--", leaf]);
+};
+
+if (import.meta.main) await workspaceHelperMain(portableWorkspaceFilesystem, portableTreeCommand);

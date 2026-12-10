@@ -1,5 +1,5 @@
 import { OpaqueCursor, type Resources } from "@cell/contract";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import { probeMountsReason } from "./paths.js";
 import { type Inspection, probeConfigurationReason, probeResourceReason } from "./probe-checks.js";
@@ -70,7 +70,11 @@ export function confinedPath(path: string, root: string): boolean {
   );
 }
 
-export async function confinedWorkspace(path: string, root: string): Promise<string> {
+export async function confinedWorkspace(
+  path: string,
+  root: string,
+  leaseId: string,
+): Promise<string> {
   const invalid =
     "lease workspace root must be an existing direct child of the configured workspaces root";
   if (!confinedPath(path, root)) throw new Error(invalid);
@@ -85,6 +89,8 @@ export async function confinedWorkspace(path: string, root: string): Promise<str
   const leaf = relative(realRoot, workspace);
   if (!confinedPath(workspace, realRoot) || leaf.includes(sep) || leaf === ".stage")
     throw new Error(invalid);
+  if (workspace !== join(realRoot, leaseId))
+    throw new Error("lease workspace root must match the lease ID");
   return workspace;
 }
 

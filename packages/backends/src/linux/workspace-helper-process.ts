@@ -31,14 +31,24 @@ const diagnosticCap = 4096;
 export class WorkspaceHelperUnproven extends SyncUnavailable {}
 
 export function helperArguments(
-  action: "apply" | "publish" | "sweep" | "pending" | "clear",
+  action: "apply" | "publish" | "sweep" | "pending" | "clear" | "measure-tree" | "remove-tree",
   path: string,
   leaseId: string,
 ): string[] {
   const bun = Bun.argv[0];
   if (bun === undefined) throw new SyncUnavailable("workspace helper runtime unavailable");
   const key = createHash("sha256").update(leaseId).digest("hex");
-  return ["unshare", "--", bun, "--no-env-file", helper, action, path, key];
+  return [
+    "unshare",
+    "--",
+    bun,
+    "--no-env-file",
+    helper,
+    action,
+    path,
+    key,
+    ...(action === "measure-tree" || action === "remove-tree" ? [leaseId] : []),
+  ];
 }
 
 export async function workspaceMarkerAction(

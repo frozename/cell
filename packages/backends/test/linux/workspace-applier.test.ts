@@ -36,7 +36,7 @@ async function fixture(remaining?: () => Quota): Promise<{
 }> {
   const state = await harness({ workspaceSync: true, delaySeconds: 1 });
   const parent = join(state.root, "workspaces");
-  const workspace = join(parent, "retained");
+  const workspace = join(parent, "sync");
   try {
     await mkdir(workspace);
     const options = {
@@ -105,8 +105,7 @@ test("keeps stage unmountable and binds an applier to its original lease instanc
     expect(await rejectionReason(backend.createLease({ ...options, workspaceRoot }))).toContain(
       "workspace root",
     );
-    const next = join(parent, "next");
-    await mkdir(next);
+    const next = join(parent, "sync");
     const unit = await backend.createLease({ ...options, workspaceRoot: next });
     try {
       expect(
@@ -614,16 +613,17 @@ test("installation and workspace removal sweep only the same lease's staging res
     await state.applier.installEntries([file("result")]);
     expect(await readdir(stage)).toEqual([otherKey]);
     expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("kept");
-    await mkdir(ours, { mode: 0o700 });
-    await writeFile(join(ours, "0"), "stale");
-    await writeFile(`${ours}.publish`, "", { mode: 0o600 });
+    const collected = join(stage, createHash("sha256").update("collect").digest("hex"));
+    await mkdir(collected, { mode: 0o700 });
+    await writeFile(join(collected, "0"), "stale");
+    await writeFile(`${collected}.publish`, "", { mode: 0o600 });
     await state.unit.cleanup();
-    const derived = join(state.parent, "sync");
+    const derived = join(state.parent, "collect");
     await mkdir(derived);
-    await state.backend.removeWorkspaceTree("sync");
+    await state.backend.removeWorkspaceTree("collect");
     expect(await failure(lstat(derived))).toHaveProperty("code", "ENOENT");
-    expect(await failure(lstat(ours))).toHaveProperty("code", "ENOENT");
-    expect(await failure(lstat(`${ours}.publish`))).toHaveProperty("code", "ENOENT");
+    expect(await failure(lstat(collected))).toHaveProperty("code", "ENOENT");
+    expect(await failure(lstat(`${collected}.publish`))).toHaveProperty("code", "ENOENT");
     expect(await readdir(stage)).toEqual([otherKey]);
     expect(await readFile(join(state.workspace, "result"), "utf8")).toBe("abc");
   } finally {

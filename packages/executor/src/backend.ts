@@ -7,6 +7,11 @@ export interface BackendProbe {
   readonly detail: string;
 }
 
+export interface WorkspaceTreeUsage {
+  readonly bytes: number;
+  readonly inodes: number;
+}
+
 /** One isolation mechanism. Implementations live in @cell/backends, one directory per host OS. */
 export interface IsolationBackend {
   readonly flavour: Flavour;
@@ -21,6 +26,10 @@ export interface IsolationBackend {
    * workspace unready and the node may end the lease.
    */
   hasUnfinishedWorkspacePublish?(leaseId: string): Promise<boolean>;
+  /** Implement together with removeWorkspaceTree. Missing directory returns undefined. */
+  measureWorkspaceTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
+  /** Idempotently remove only this lease's tree and staging residue without following links. */
+  removeWorkspaceTree?(leaseId: string): Promise<void>;
 }
 
 /** The first backend of the requested flavour whose probe reports it available. */
