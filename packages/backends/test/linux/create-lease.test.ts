@@ -597,7 +597,7 @@ test("runExec retires a slot when terminal whole-unit removal fails", async () =
   }
 });
 
-// Kills: adopting an existing directory, creating outside the per-lease root, or provisioning a nonempty workspace.
+// Kills: adopting an existing directory, creating outside the per-lease root, or omitting the empty dependency mount point.
 test("creates an empty lease workspace exclusively", async () => {
   const state = await harness();
   try {
@@ -614,6 +614,7 @@ test("creates an empty lease workspace exclusively", async () => {
       "invalid lease id",
     );
     await (await createLease(state, "terminal", { workspaceRoot: path })).cleanup();
+    expect(await readdir(join(path, "node_modules"))).toEqual([]);
   } finally {
     await cleanup(state.root);
   }

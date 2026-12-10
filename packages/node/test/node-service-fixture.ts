@@ -47,6 +47,7 @@ type BackendState = {
   spawnHold?: Latch;
   spawned: Latch;
   failMkdir: boolean;
+  failCreate: boolean;
   failCleanup: boolean;
   failStop: boolean;
   marker(leaseId: string): Promise<boolean>;
@@ -66,6 +67,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
     },
     createLease({ leaseId, workspaceRoot }: IsolationLeaseOptions): Promise<IsolationUnit> {
       state.roots.push(workspaceRoot);
+      if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
       const exited = Promise.withResolvers<IsolationExit>();
       return Promise.resolve({
         workspaceApplier: {
@@ -145,6 +147,7 @@ export function configure(databasePath: string): {
     received: [],
     spawned: Promise.withResolvers<undefined>(),
     failMkdir: false,
+    failCreate: false,
     failCleanup: false,
     failStop: false,
     marker: () => Promise.resolve(false),

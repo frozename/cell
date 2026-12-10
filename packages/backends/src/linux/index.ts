@@ -43,6 +43,7 @@ import {
   isDigestImage,
   isSystemdSliceName,
   makeWorkspaceDirectory,
+  prepareDependencyMount,
   realPath,
   safeLeaseName,
   safeToRemove,
@@ -318,6 +319,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   private async createContainer(args: CreateUnitArgs, workspace: string): Promise<void> {
+    await prepareDependencyMount(workspace);
     const argv = podmanCreateArgv({
       container: safeLeaseName(args.leaseId),
       image: args.image,

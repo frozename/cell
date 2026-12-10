@@ -42,6 +42,7 @@ export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
 
 type Transitions = { transitions: LeaseEvent[] };
 type Changed = { changed: boolean } & Transitions;
+type StoppedUnit = { id: string; cleaned: boolean; retire?: string };
 type LeaseResults = { leases: StoredLease[] } & Transitions;
 type Renewal =
   | { kind: "renewed"; expiresAtS: number }
@@ -206,10 +207,7 @@ export class LeaseStore {
       }
       this.expire(now, null);
       for (const { id } of missing) {
-        const lease = this.end(id, null, "expired", now, "unit_missing");
-        if (lease !== null) {
-          this.emit(lease, "expire", now, lease.reason);
-        }
+        this.endMissingUnit(id, now);
       }
     });
   }
@@ -267,6 +265,11 @@ export class LeaseStore {
   private deleteWorkspace(id: string): void {
     // Only the snapshot record is removed. The retained tree belongs to workspace GC.
     this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
+  }
+
+  private endMissingUnit(id: string, now: number): void {
+    const lease = this.end(id, null, "expired", now, "unit_missing");
+    if (lease !== null) this.emit(lease, "expire", now, lease.reason);
   }
 
   private expire(now: number, client: string | null): LeaseResults {
@@ -413,17 +416,42 @@ export class LeaseStore {
 
   /** Call only after the backend proves the unit is gone, not just that cleanup was requested. */
   markCleaned(id: string): Changed {
-    return immediate(this.db, () => {
-      const lease = optionalLease(
-        this.db
-          .query(
-            "UPDATE leases SET cleanupPending = 0 WHERE id = ? AND cleanupPending = 1 RETURNING *",
-          )
-          .get(id),
-      );
-      const transitions = lease === null ? [] : [this.emit(lease, "cleaned", this.now())];
-      return { changed: lease !== null, transitions };
+    return immediate(this.db, () => this.markUnitCleaned(id, this.now()));
+  }
+
+  private markUnitCleaned(id: string, now: number): Changed {
+    const lease = optionalLease(
+      this.db
+        .query(
+          "UPDATE leases SET cleanupPending = 0 WHERE id = ? AND cleanupPending = 1 RETURNING *",
+        )
+        .get(id),
+    );
+    const transitions = lease === null ? [] : [this.emit(lease, "cleaned", now)];
+    return { changed: lease !== null, transitions };
+  }
+
+  recordStoppedUnits(units: readonly StoppedUnit[]): void {
+    if (units.length === 0) return;
+    immediate(this.db, () => {
+      const now = this.now();
+      for (const unit of units) this.recordStoppedUnit(unit, now);
     });
+  }
+
+  private recordStoppedUnit({ id, cleaned, retire }: StoppedUnit, now: number): void {
+    if (cleaned) {
+      this.endMissingUnit(id, now);
+    } else {
+      // Active rows cannot carry cleanupPending, and an unproven stop is not a missing unit.
+      const lease = this.end(id, null, "released", now);
+      if (lease !== null) this.emit(lease, "release", now);
+    }
+    if (retire !== undefined) {
+      const lease = this.lookupLease(id);
+      if (lease !== null) this.recordRetirement(lease.pool, lease.slot, retire, now);
+    }
+    if (cleaned) this.markUnitCleaned(id, now);
   }
 
   retireSlot(pool: string, slot: string, reason: string): Changed {
@@ -432,30 +460,31 @@ export class LeaseStore {
         throw new Error(`Invalid retirement ${name}`);
       }
     }
-    return immediate(this.db, () => {
-      const now = this.now();
-      const { changes } = this.db
-        .query(
-          "INSERT INTO retired (pool, slot, reason, atS) VALUES (?, ?, ?, ?) ON CONFLICT (pool, slot) DO NOTHING",
-        )
-        .run(pool, slot, reason, now);
-      const transitions: LeaseEvent[] = [];
-      if (changes === 1) {
-        const lease = optionalLease(
-          this.db
-            .query(
-              `
+    return immediate(this.db, () => this.recordRetirement(pool, slot, reason, this.now()));
+  }
+
+  private recordRetirement(pool: string, slot: string, reason: string, now: number): Changed {
+    const { changes } = this.db
+      .query(
+        "INSERT INTO retired (pool, slot, reason, atS) VALUES (?, ?, ?, ?) ON CONFLICT (pool, slot) DO NOTHING",
+      )
+      .run(pool, slot, reason, now);
+    const transitions: LeaseEvent[] = [];
+    if (changes === 1) {
+      const lease = optionalLease(
+        this.db
+          .query(
+            `
           SELECT * FROM leases WHERE pool = ? AND slot = ? AND (state = 'active' OR cleanupPending = 1)
         `,
-            )
-            .get(pool, slot),
-        );
-        if (lease !== null) {
-          transitions.push(this.emit(lease, "retire", now, reason));
-        }
+          )
+          .get(pool, slot),
+      );
+      if (lease !== null) {
+        transitions.push(this.emit(lease, "retire", now, reason));
       }
-      return { changed: changes === 1, transitions };
-    });
+    }
+    return { changed: changes === 1, transitions };
   }
 
   expireDue(): LeaseResults {

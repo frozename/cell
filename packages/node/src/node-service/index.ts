@@ -55,6 +55,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
   );
   try {
     // A previous process's absent registry entry is not proof an isolation unit is gone.
+    // Without a backend lister, production crash orphans keep their slots reserved.
     const unconfirmed = new Set(
       store.unconfirmedUnitIds().filter((id) => observed.live?.has(id) ?? true),
     );
@@ -86,9 +87,13 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     let closed: Promise<void> | undefined;
     async function close(): Promise<void> {
       closing.abort();
-      await plane.close();
-      await Promise.all([registry.close(), activities.close()]);
-      store.close();
+      try {
+        await plane.close();
+        const [stopped] = await Promise.all([registry.close(), activities.close()]);
+        store.recordStoppedUnits(stopped);
+      } finally {
+        store.close();
+      }
     }
     return {
       control: plane,

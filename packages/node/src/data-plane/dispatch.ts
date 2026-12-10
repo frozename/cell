@@ -10,7 +10,7 @@ import {
   validateBody,
 } from "./arguments.js";
 import { reserveSyncBody } from "./body-budget.js";
-import { applyPolicy, isImplemented, workspacePolicy } from "./policy.js";
+import { applyPolicy, idleNeutralVerbs, isImplemented, workspacePolicy } from "./policy.js";
 import { errors, failure, type Outcome, ReplyPipe } from "./result.js";
 import { readHeader, RequestPipe } from "./wire.js";
 
@@ -59,8 +59,7 @@ async function operate(
   output: ReplyPipe,
 ): Promise<Outcome> {
   const { deps, clientId } = input;
-  const idleNeutral =
-    args.verb === "gc" || args.verb === "hello" || args.verb === "version" || args.verb === "probe";
+  const idleNeutral = (args.verb === "version" ? "hello" : args.verb) in idleNeutralVerbs;
   const { exclusive, requiresReady } = workspacePolicy[args.verb];
   const invocation =
     args.verb === "exec" || args.verb === "run" ? { execId: args.args.execId } : {};

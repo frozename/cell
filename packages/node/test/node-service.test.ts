@@ -53,7 +53,7 @@ test("an invocation ID survives completion, resync and database reopen", async (
   expect(f.controls.received).toHaveLength(1);
   using db = new Database(f.path);
   expect(status(db, granted.leaseId)).toMatchObject({ busy: 0 });
-  await f.service.close();
+  // Keep the original process open to model a restart without shutdown bookkeeping.
   const reopened = new LeaseStore(f.path, () => f.base.state.now);
   try {
     await reopened.recoverWorkspaces(() => f.deps.resolveBackend(granted.flavour, granted.class));
@@ -156,12 +156,9 @@ test("data plane garbage collection requires maintenance and stays within the ca
 
 // Kills: exposing frontends before marker recovery resolves or treating recovered readiness as a recovered runtime.
 test("service startup waits for recovery, then refuses workspace operations without a runtime", async () => {
-  using db = temporaryDatabase();
-  const f = configure(db.path);
-  const original = await createNodeService(f.deps);
-  const granted = await lease(original, f);
-  await ready(original, granted);
-  await original.close();
+  await using f = await setup();
+  const granted = await lease(f.service, f);
+  await ready(f.service, granted);
   const marker = Promise.withResolvers<boolean>();
   const called = Promise.withResolvers<string>();
   f.controls.marker = (id): Promise<boolean> => {

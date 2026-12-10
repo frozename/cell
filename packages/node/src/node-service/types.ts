@@ -18,6 +18,8 @@ export type NodeServiceDataPlaneConfig = {
 };
 
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
+  /** Production embedders must list live units at startup or crash-orphaned slots stay reserved. */
+  liveLeaseIds?: () => ReadonlySet<string>;
   /** Resolve the original storage owner, including for recovery and GC of older grants. */
   resolveBackend(flavour: Flavour, classId: string): IsolationBackend | undefined;
   describeDataPlane(flavour: Flavour, classId: string): NodeServiceDataPlaneConfig;

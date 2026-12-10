@@ -17,6 +17,7 @@ export function canProvision(kind: SandboxKind): boolean {
 }
 
 type Termination = Parameters<ControlUnits["terminate"]>[1];
+type Stopped = Awaited<ReturnType<ControlUnits["terminate"]>>;
 type Entry = { runtime: LeaseRuntime; retire?: string };
 type AbortActivities = (id: string, reason: "preempted" | "lease_invalid") => void;
 
@@ -127,7 +128,12 @@ export class RuntimeRegistry {
     terminate: (id, reason) => this.terminate(id, reason),
   };
 
-  async close(): Promise<void> {
-    await Promise.allSettled([...this.entries.keys()].map((id) => this.terminate(id, "released")));
+  async close(): Promise<(Stopped & { id: string })[]> {
+    return await Promise.all(
+      [...this.entries.keys()].map(async (id) => {
+        const stopped = await this.terminate(id, "released").catch(() => ({ cleaned: false }));
+        return { id, ...stopped };
+      }),
+    );
   }
 }
