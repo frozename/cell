@@ -1,13 +1,93 @@
 import type { ArchiveEntry, IsolationUnit, WorkspaceApplier } from "@cell/executor";
 
 import { SyncLeaseInvalid, SyncReject, SyncUnavailable } from "@cell/executor";
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { WorkspaceHelperUnproven } from "#linux-workspace-helper-process";
+import { signalGroup, WorkspaceHelperUnproven } from "#linux-workspace-helper-process";
 
 import { cleanup, failure, harness, limits, rejectionReason } from "./harness.js";
+
+function signalFailure(code: string): Error {
+  return Object.assign(new Error("signal failed"), { code });
+}
+
+// Kills: treating ESRCH as unproven or sending the signal to the leader PID instead of the group.
+test("signalGroup accepts ESRCH without waiting for the leader", async () => {
+  const { promise } = Promise.withResolvers<undefined>();
+  const sendSignal = mock((_pid: number, _signal: "SIGTERM" | "SIGKILL" | 0) => {
+    throw signalFailure("ESRCH");
+  });
+  await signalGroup(123, "SIGTERM", promise, { sendSignal });
+  expect(sendSignal.mock.calls).toEqual([[-123, "SIGTERM"]]);
+});
+
+// Kills: rejecting Darwin EPERM even when the helper has stopped and the group is gone.
+test("signalGroup accepts Darwin EPERM once the leader exits and the group is gone", async () => {
+  const { promise, resolve } = Promise.withResolvers<undefined>();
+  const sendSignal = mock((_pid: number, signal: "SIGTERM" | "SIGKILL" | 0) => {
+    if (signal === 0) throw signalFailure("ESRCH");
+    queueMicrotask(() => {
+      resolve(undefined);
+    });
+    throw signalFailure("EPERM");
+  });
+  await signalGroup(123, "SIGTERM", promise, { sendSignal, platform: "darwin" });
+  expect(sendSignal.mock.calls).toEqual([
+    [-123, "SIGTERM"],
+    [-123, 0],
+  ]);
+});
+
+// Kills: accepting Darwin EPERM before the helper has stopped.
+test("signalGroup rejects Darwin EPERM while the leader is live", async () => {
+  const { promise } = Promise.withResolvers<undefined>();
+  const sendSignal = mock((_pid: number, _signal: "SIGTERM" | "SIGKILL" | 0) => {
+    throw signalFailure("EPERM");
+  });
+  const result = await signalGroup(123, "SIGKILL", promise, {
+    sendSignal,
+    platform: "darwin",
+  }).catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(WorkspaceHelperUnproven);
+  expect(sendSignal.mock.calls).toEqual([[-123, "SIGKILL"]]);
+});
+
+// Kills: treating leader exit or an inconclusive probe as proof the group is gone.
+test.each(["success", "EPERM"] as const)(
+  "signalGroup rejects Darwin EPERM when the group probe returns %s",
+  async (probe) => {
+    const sendSignal = mock((_pid: number, signal: "SIGTERM" | "SIGKILL" | 0) => {
+      if (signal !== 0 || probe === "EPERM") throw signalFailure("EPERM");
+    });
+    const result = await signalGroup(123, "SIGTERM", Promise.resolve(), {
+      sendSignal,
+      platform: "darwin",
+    }).catch((error: unknown) => error);
+    expect(result).toBeInstanceOf(WorkspaceHelperUnproven);
+    expect(sendSignal.mock.calls).toEqual([
+      [-123, "SIGTERM"],
+      [-123, 0],
+    ]);
+  },
+);
+
+// Kills: retrying a non-EPERM signal error or enabling the Darwin EPERM recovery on Linux.
+test.each([
+  ["darwin", "EINVAL"],
+  ["linux", "EPERM"],
+] as const)("signalGroup rejects %s %s even after leader exit", async (platform, code) => {
+  const sendSignal = mock((_pid: number, signal: "SIGTERM" | "SIGKILL" | 0) => {
+    throw signalFailure(signal === 0 ? "ESRCH" : code);
+  });
+  const result = await signalGroup(123, "SIGTERM", Promise.resolve(), {
+    sendSignal,
+    platform,
+  }).catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(WorkspaceHelperUnproven);
+  expect(sendSignal.mock.calls).toEqual([[-123, "SIGTERM"]]);
+});
 
 interface TestLease {
   readonly workspace: string;
