@@ -12,17 +12,17 @@ test("schema version is durable and newer databases are refused", () => {
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 3");
+  newer.run("PRAGMA user_version = 5");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 3",
+    "Unsupported lease database schema version 5",
   );
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -178,6 +178,29 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
     lease: { memGiB: 0.25 },
   });
   expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  migrated.close();
+});
+
+// Kills: discarding v2 lease/outbox rows or creating a workspace table without strict readiness or lease binding.
+test("v2 leases survive migration to a strict, lease-bound workspace table", () => {
+  using database = temporaryDatabase();
+  const initial = new LeaseStore(database.path, clock);
+  expect(initial.acquire(grant, limits).granted).toBe(true);
+  const leases = initial.list(grant.client).leases;
+  const events = initial.readEvents(grant.client, 0, 10);
+  initial.close();
+  using old = new Database(database.path);
+  old.run("DROP TABLE IF EXISTS workspaces; PRAGMA user_version = 2");
+  const migrated = new LeaseStore(database.path, clock);
+  expect(migrated.list(grant.client).leases).toEqual(leases);
+  expect(migrated.readEvents(grant.client, 0, 10)).toEqual(events);
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  expect(old.query("SELECT * FROM workspaces").all()).toEqual([]);
+  old.run("PRAGMA foreign_keys = ON");
+  const insert = old.query("INSERT INTO workspaces VALUES (?, '[]', ?, ?)");
+  expect(() => insert.run("missing", 1, 1)).toThrow("FOREIGN KEY");
+  expect(() => insert.run(grant.id, 2, 1)).toThrow("CHECK");
+  expect(() => insert.run(grant.id, 1, "not an integer")).toThrow("cannot store");
   migrated.close();
 });

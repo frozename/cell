@@ -341,7 +341,7 @@ test("invalidates old plans and uses the inspected workspace", async () => {
   const { sync } = fixture([file]);
   const lease = (): { state: "active"; expiresAt: number } => ({ state: "active", expiresAt: 100 });
   const old = planSync(sync, "lease", lease, [file]);
-  sync.invalidate();
+  sync.invalidate("lease");
   expect(await failure(applySync(sync, "lease", old.planId, 10, reader([])))).toBeInstanceOf(
     SyncReject,
   );
