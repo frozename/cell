@@ -19,8 +19,8 @@ function configured(databasePath: string): node.AdmissionServiceOptions {
 }
 
 // Kills: leaking the queue, store, scheduler constructor or policy evaluator through the package root.
-test("only the admission and data-plane entry points are exported as runtime values", () => {
-  expect(Object.keys(node)).toEqual(["createAdmission", "handleDataPlane"]);
+test("only the admission, control-plane and data-plane entry points are exported as runtime values", () => {
+  expect(Object.keys(node)).toEqual(["createAdmission", "createControlPlane", "handleDataPlane"]);
 });
 
 // Kills: constructing a grant separately from the persisted lease, dropping normalization or bypassing the store outbox.
