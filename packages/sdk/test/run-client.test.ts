@@ -1,4 +1,9 @@
-import { type ExecRequest, parseMarkers, type ReleaseRequest } from "@cell/contract";
+import {
+  type ExecRequest,
+  parseMarkers,
+  type PrepareResponse,
+  type ReleaseRequest,
+} from "@cell/contract";
 import { DeferError, runClient, type RunClientDependencies } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
@@ -366,7 +371,7 @@ test.each([true, false])("reports prepare hit %s before child output", async (hi
           rc: 1,
           timedOut: false,
           stdout: "child",
-          stderr: "llamactl sandbox: CACHE_HIT 1\n",
+          stderr: "llamactl sandbox: CACHE_HIT 1",
         }),
     },
     {
@@ -385,9 +390,60 @@ test.each([true, false])("reports prepare hit %s before child output", async (hi
   expect(writes).toEqual([
     `stderr:llamactl sandbox: CACHE_HIT ${hit ? "1" : "0"}\n`,
     "stdout:child",
-    "stderr: llamactl sandbox: CACHE_HIT 1\n",
+    "stderr: llamactl sandbox: CACHE_HIT 1",
   ]);
   expect(parseMarkers(output.stderr(), rc).cacheHit).toBe(hit);
+});
+
+// Kills: accepting malformed prepare replies and treating truthy non-booleans as cache hits.
+test.each([
+  undefined,
+  { cacheKey: "a".repeat(64), hit: "false", secs: 0 },
+  { cacheKey: "a".repeat(64), hit: 1, secs: 0 },
+  { hit: false, secs: 0 },
+])("defers before exec for malformed prepare reply %j", async (reply) => {
+  const output = recordOutput();
+  let execCalls = 0;
+  const deps = leased(
+    {
+      prepare: () => Promise.resolve(reply as unknown as PrepareResponse),
+      exec: () => {
+        execCalls += 1;
+        return Promise.resolve({ rc: 0, timedOut: false, stdout: "", stderr: "" });
+      },
+    },
+    { ...output.sinks, readLocal: () => Promise.resolve(preparedLocal) },
+  );
+  expect(await runClient(argv, deps)).toBe(75);
+  expect(execCalls).toBe(0);
+  expect(output.stderr()).toBe("llamactl sandbox: DEFER transport\n");
+  expect(output.stderr()).not.toContain("CACHE_HIT");
+});
+
+// Kills: dropping the cache marker on timeout or losing the separator before the timeout marker.
+test("reports cache evidence before child stderr and the timeout marker", async () => {
+  const writes: string[] = [];
+  const deps = leased(
+    {
+      prepare: () => Promise.resolve({ cacheKey: "a".repeat(64), hit: true, secs: 0 }),
+      exec: () => Promise.resolve({ rc: 124, timedOut: true, stdout: "", stderr: "partial" }),
+    },
+    {
+      readLocal: () => Promise.resolve(preparedLocal),
+      writeStderr: (text) => {
+        writes.push(text);
+      },
+    },
+  );
+  expect(await runClient(argv, deps)).toBe(124);
+  expect(writes).toEqual([
+    "llamactl sandbox: CACHE_HIT 1\n",
+    "partial\nsandbox-exec: bun timed out after 300s\n",
+  ]);
+  expect(parseMarkers(writes.join(""), 124)).toEqual({
+    marker: { kind: "timeout" },
+    cacheHit: true,
+  });
 });
 
 // Kills: emitting cache evidence when prepare did not run or execution did not yield a result.

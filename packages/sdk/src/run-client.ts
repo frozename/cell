@@ -10,6 +10,7 @@ import {
   neutralizeChildLine,
   PrepareRequestSchema,
   type PrepareResponse,
+  PrepareResponseSchema,
   ReleaseRequestSchema,
   SignalRequestSchema,
   SyncApplyRequestSchema,
@@ -145,7 +146,7 @@ async function prepareDependencies(
   snapshot: LocalClient["snapshot"],
 ): Promise<PrepareResponse | undefined> {
   if (snapshot.lockfile === undefined) return;
-  return await data.prepare(
+  const reply = await data.prepare(
     PrepareRequestSchema.parse({
       verb: "prepare",
       execToken: token,
@@ -156,6 +157,7 @@ async function prepareDependencies(
       },
     }),
   );
+  return parseReply(() => PrepareResponseSchema.parse(reply));
 }
 
 function signalForwarder(
