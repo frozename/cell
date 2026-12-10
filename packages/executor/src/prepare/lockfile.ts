@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 
-import { parseLockfileJson } from "./lockfile-json.js";
+import { parseLockfileJson, parseManifestJson } from "./lockfile-json.js";
+import {
+  hasAllowedDependencyMaps,
+  hasCaseCollision,
+  isExactSemVer,
+  readPolicyFields,
+  validateManifestCatalogs,
+  validateWorkspaceDependencies,
+  validateWorkspaceManifest,
+} from "./lockfile-specs.js";
 import { isDeclaredMember, parseMemberPatterns } from "./members.js";
 import {
   type DependencyInputs,
@@ -41,8 +50,9 @@ export function selectLockfile(
   return { name: "bun.lock", bytes: text };
 }
 
-interface BunLock {
+interface BunLock extends Readonly<Record<string, unknown>> {
   readonly lockfileVersion: 1 | 2;
+  readonly configVersion: 0 | 1;
   readonly workspaces: Readonly<Record<string, unknown>>;
   readonly packages: Readonly<Record<string, unknown>>;
 }
@@ -53,6 +63,7 @@ const allowedKeys = new Set([
   "workspaces",
   "packages",
   "overrides",
+  "resolutions",
   "catalog",
   "catalogs",
   "trustedDependencies",
@@ -76,13 +87,13 @@ export function parseBunLock(
   maxBytes = DEFAULT_DEPENDENCY_INPUT_LIMITS.lockfileBytes,
 ): BunLock {
   checkLockfileSize(bytes, maxBytes);
-  const { value: lock, versionToken } = parseBytes(
-    bytes,
-    "Invalid Bun lockfile",
-    parseLockfileJson,
-  );
+  const {
+    value: lock,
+    versionToken,
+    configToken,
+  } = parseBytes(bytes, "Invalid Bun lockfile", parseLockfileJson);
   if (!isRecord(lock)) throw new PrepareInputError("Invalid Bun lockfile");
-  const { lockfileVersion, configVersion, workspaces, packages } = lock;
+  const { lockfileVersion, configVersion = 0, workspaces, packages } = lock;
   // Bun 1.4.3 writes v2 with the same workspace, package and config shapes checked here as v1.
   if (
     (lockfileVersion !== 1 && lockfileVersion !== 2) ||
@@ -90,7 +101,10 @@ export function parseBunLock(
   ) {
     throw new PrepareInputError("Unsupported Bun lockfile version");
   }
-  if (configVersion !== undefined && configVersion !== 1) {
+  if (
+    (configVersion !== 0 && configVersion !== 1) ||
+    (configToken !== undefined && configToken !== String(configVersion))
+  ) {
     throw new PrepareInputError("Unsupported Bun config version");
   }
   if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
@@ -98,42 +112,12 @@ export function parseBunLock(
   }
   if (!isRecord(workspaces) || !isRecord(packages))
     throw new PrepareInputError("Invalid Bun lockfile");
-  return { ...lock, lockfileVersion, workspaces, packages };
+  return { ...lock, lockfileVersion, configVersion, workspaces, packages };
 }
 
-const versionNumber = /^(?:0|[1-9]\d*)$/u;
-const versionIdentifier = /^[\dA-Za-z-]+$/u;
-const leadingZero = /^0\d+$/u;
 const packageComponent = /^[\w.~-]+$/u;
+// Use SHA-512 for ADR 0007's artifact verification because SHA-1 is not collision resistant.
 const sha512 = /^sha512-[\dA-Za-z+/]{86}==$/u;
-
-function isExactSemVer(version: string): boolean {
-  const [release = "", build, extra] = version.split("+");
-  if (
-    extra !== undefined ||
-    (build !== undefined && !build.split(".").every(isVersionIdentifier))
-  ) {
-    return false;
-  }
-  const dash = release.indexOf("-");
-  const core = (dash === -1 ? release : release.slice(0, dash)).split(".");
-  if (core.length !== 3 || !core.every((part) => versionNumber.test(part))) return false;
-  return (
-    dash === -1 ||
-    release
-      .slice(dash + 1)
-      .split(".")
-      .every(isPrereleaseIdentifier)
-  );
-}
-
-function isVersionIdentifier(part: string): boolean {
-  return versionIdentifier.test(part);
-}
-
-function isPrereleaseIdentifier(part: string): boolean {
-  return isVersionIdentifier(part) && !leadingZero.test(part);
-}
 
 function isPackageComponent(part: string): boolean {
   return (
@@ -195,6 +179,7 @@ function isRegistryTuple(
     isExactSemVer(version) &&
     isAllowedRegistry(registry, name, version, origins) &&
     isRecord(metadata) &&
+    hasAllowedDependencyMaps(metadata) &&
     typeof integrity === "string" &&
     sha512.test(integrity)
   );
@@ -226,10 +211,22 @@ export function validateLockfilePolicy(
   members: readonly string[],
   registryOrigins: readonly string[],
 ): void {
+  validateLockedInputs(lock, members, registryOrigins);
+}
+
+function validateLockedInputs(
+  lock: BunLock,
+  members: readonly string[],
+  registryOrigins: readonly string[],
+): ReturnType<typeof readPolicyFields> {
   const memberSet = new Set(members);
   const lockMembers = Object.keys(lock.workspaces).filter((name) => name !== "");
   if (lockMembers.length !== memberSet.size || lockMembers.some((path) => !memberSet.has(path))) {
     throw new PrepareInputError("Lockfile workspace members do not match");
+  }
+  for (const fields of Object.values(lock.workspaces)) validateWorkspaceDependencies(fields);
+  if (hasCaseCollision(Object.keys(lock.packages))) {
+    throw new PrepareInputError("Disallowed lockfile package");
   }
   const origins = new Set(registryOrigins);
   for (const [key, tuple] of Object.entries(lock.packages)) {
@@ -237,11 +234,15 @@ export function validateLockfilePolicy(
       throw new PrepareInputError("Disallowed lockfile package");
     }
   }
+  return readPolicyFields(lock);
 }
 
-function parseManifest(bytes: Uint8Array, maxBytes: number): Record<string, unknown> {
+function checkManifestSize(bytes: Uint8Array, maxBytes: number): void {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Manifest exceeds size limit");
-  const value = parseBytes<unknown>(bytes, "Invalid package.json", JSON.parse);
+}
+
+function parseManifest(bytes: Uint8Array): Record<string, unknown> {
+  const value = parseBytes(bytes, "Invalid package.json", parseManifestJson);
   if (!isRecord(value)) throw new PrepareInputError("Invalid package.json");
   return value;
 }
@@ -259,7 +260,7 @@ function validateMembers(
       throw new PrepareInputError("Undeclared workspace member");
     if (seen.has(path)) throw new PrepareInputError("Duplicate workspace member");
     seen.add(path);
-    parseManifest(manifest, limits.manifestBytes);
+    checkManifestSize(manifest, limits.manifestBytes);
   }
   return members.toSorted((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
@@ -279,16 +280,22 @@ export function validateDependencyInputs(
   const lockfile = selectLockfile(candidates(inputs.lockfile), digest, limits.lockfileBytes);
   const { rootManifest } = inputs;
   if (rootManifest === null) throw new PrepareInputError("Root package.json is missing");
-  const root = parseManifest(rootManifest, limits.manifestBytes);
+  checkManifestSize(rootManifest, limits.manifestBytes);
+  const root = parseManifest(rootManifest);
   if (Object.hasOwn(root, "patchedDependencies")) {
     throw new PrepareInputError("Patched dependencies are unsupported");
   }
   const members = validateMembers(inputs.members, parseMemberPatterns(root["workspaces"]), limits);
   const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes);
-  validateLockfilePolicy(
+  const catalogs = validateLockedInputs(
     lock,
     members.map(({ path }) => path),
     origins,
   );
+  validateWorkspaceManifest(root, lock.workspaces[""]);
+  for (const { path, manifest } of members) {
+    validateWorkspaceManifest(parseManifest(manifest), lock.workspaces[path]);
+  }
+  validateManifestCatalogs(root, catalogs);
   return { lockfile, rootManifest, members };
 }

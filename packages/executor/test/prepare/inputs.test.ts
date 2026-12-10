@@ -18,6 +18,7 @@ import {
   lockfile,
   memberPaths,
   origin,
+  workspaceInputsV2,
   workspaceLockfileV2,
 } from "./fixture.js";
 
@@ -77,13 +78,16 @@ test.each(malformed)("Bun parser rejects %s", (source) => {
 
 const lockHeader = '"lockfileVersion":1,"workspaces":{},"packages":{}';
 
-// Kills: restricting the accepted text format to v1 or rewriting the reported version to v1.
+// Kills: rejecting Bun's v2 output, rewriting its version, or rejecting its matching manifests.
 test("policy accepts the workspace lockfile format emitted by Bun 1.4.3", () => {
   const lock = parseBunLock(workspaceLockfileV2);
   expect(lock).toMatchObject({ lockfileVersion: 2, configVersion: 1 });
   expect(() => {
     validateLockfilePolicy(lock, ["packages/app", "packages/lib"], []);
   }).not.toThrow();
+  expect(validateDependencyInputs(workspaceInputsV2, digest(workspaceLockfileV2), [])).toEqual(
+    workspaceInputsV2,
+  );
 });
 
 // Kills: treating a mathematically equivalent or rounded JSON number as an exact version token.
@@ -105,11 +109,20 @@ test("only the root lockfileVersion has a token constraint", () => {
   });
 });
 
-// Kills: ignoring configVersion or allowing a linker layout other than version 1.
-test.each(["0", "2", "null", "true", '"1"'])("Bun parser rejects configVersion %s", (token) => {
-  expect(() => parseBunLock(bytes(`{${lockHeader},"configVersion":${token}}`))).toThrow(
-    "Unsupported Bun config version",
-  );
+// Kills: ignoring configVersion or allowing a linker layout other than version 0 or 1.
+test.each(["2", "-1", "0.5", "-0", "0.0", "1e0", "null", "true", '"1"'])(
+  "Bun parser rejects configVersion %s",
+  (token) => {
+    expect(() => parseBunLock(bytes(`{${lockHeader},"configVersion":${token}}`))).toThrow(
+      "Unsupported Bun config version",
+    );
+  },
+);
+
+// Kills: refusing configVersion 0 or giving an absent configVersion a different default.
+test("Bun parser accepts the hoisted config version explicitly and by default", () => {
+  expect(parseBunLock(bytes(`{${lockHeader},"configVersion":0}`)).configVersion).toBe(0);
+  expect(parseBunLock(bytes(`{${lockHeader}}`)).configVersion).toBe(0);
 });
 
 const duplicateKeys = [

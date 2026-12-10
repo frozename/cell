@@ -35,16 +35,22 @@ function patternSegments(pattern: string): string[] {
 
 export function parseMemberPatterns(workspaces: unknown): string[] {
   if (workspaces === undefined) return [];
-  const values =
-    isRecord(workspaces) && Object.keys(workspaces).length === 1
-      ? workspaces["packages"]
-      : workspaces;
+  const values = isRecord(workspaces) ? workspacePackages(workspaces) : workspaces;
   if (!Array.isArray(values)) throw new PrepareInputError("Invalid workspaces declaration");
   return values.map((pattern: unknown) => {
     if (typeof pattern !== "string") throw new PrepareInputError("Invalid workspace pattern");
     patternSegments(pattern);
     return pattern;
   });
+}
+
+const workspaceKeys = new Set(["packages", "overrides", "resolutions", "catalog", "catalogs"]);
+
+function workspacePackages(workspaces: Record<string, unknown>): unknown {
+  if (Object.keys(workspaces).some((key) => !workspaceKeys.has(key))) {
+    throw new PrepareInputError("Invalid workspaces declaration");
+  }
+  return workspaces["packages"];
 }
 
 function memberNameMatches(name: string, target: string): boolean {

@@ -1,6 +1,7 @@
 import type { DependencyInputs } from "@cell/executor";
 
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const encoder = new TextEncoder();
 export const bytes = (value: string): Uint8Array => encoder.encode(value);
@@ -25,7 +26,7 @@ export const lockfileText = `{
     "@demo/beta": ["@demo/beta@workspace:packages/beta"],
     "@demo/gamma": ["@demo/gamma@workspace:packages/tools/gamma"],
     "tiny-gear": ["tiny-gear@1.2.3", "", {}, "${integrity}",],
-    "@demo/paint": ["@demo/paint@1.2.3-rc.1+test", "${origin}/@demo/paint/-/paint-1.2.3-rc.1+test.tgz", {}, "${integrity}"],
+    "@demo/paint": ["@demo/paint@1.2.3-rc.1", "${origin}/@demo/paint/-/paint-1.2.3-rc.1.tgz", {}, "${integrity}"],
   },
 }`;
 
@@ -33,37 +34,32 @@ export const lockfile = { name: "bun.lock", bytes: bytes(lockfileText) } as cons
 export const inputs = {
   lockfile,
   rootManifest: bytes(
-    '{"name":"demo-root","workspaces":{"packages":["packages/alpha","packages/beta","packages/tools/*"]}}',
+    '{"name":"demo-root","dependencies":{"tiny-gear":"1.2.3"},"workspaces":{"packages":["packages/alpha","packages/beta","packages/tools/*"]}}',
   ),
   members: [
-    { path: "packages/tools/gamma", manifest: bytes('{"name":"@demo/gamma"}') },
-    { path: "packages/alpha", manifest: bytes('{"name":"@demo/alpha"}') },
-    { path: "packages/beta", manifest: bytes('{"name":"@demo/beta"}') },
+    {
+      path: "packages/tools/gamma",
+      manifest: bytes('{"name":"@demo/gamma","dependencies":{"@demo/alpha":"workspace:*"}}'),
+    },
+    {
+      path: "packages/alpha",
+      manifest: bytes('{"name":"@demo/alpha","dependencies":{"@demo/beta":"workspace:*"}}'),
+    },
+    {
+      path: "packages/beta",
+      manifest: bytes('{"name":"@demo/beta","dependencies":{"tiny-gear":"1.2.3"}}'),
+    },
   ],
 } satisfies DependencyInputs;
 
-export const workspaceLockfileV2 = bytes(`{
-  "lockfileVersion": 2,
-  "configVersion": 1,
-  "workspaces": {
-    "": {
-      "name": "probe-root",
-    },
-    "packages/app": {
-      "name": "app",
-      "version": "1.0.0",
-      "dependencies": {
-        "@sample/lib": "workspace:*",
-      },
-    },
-    "packages/lib": {
-      "name": "@sample/lib",
-      "version": "1.0.0",
-    },
-  },
-  "packages": {
-    "@sample/lib": ["@sample/lib@workspace:packages/lib"],
-
-    "app": ["app@workspace:packages/app"],
-  }
-}`);
+// Generated with Bun 1.4.3 using install --ignore-scripts --lockfile-only --linker isolated.
+const workspaceFixture = new URL("../../fixtures/prepare/bun-1.4.3-workspaces/", import.meta.url);
+export const workspaceLockfileV2 = readFileSync(new URL("bun.lock", workspaceFixture));
+export const workspaceInputsV2 = {
+  lockfile: { name: "bun.lock", bytes: workspaceLockfileV2 },
+  rootManifest: readFileSync(new URL("manifest.json", workspaceFixture)),
+  members: ["packages/app", "packages/lib"].map((path) => ({
+    path,
+    manifest: readFileSync(new URL(`${path}/manifest.json`, workspaceFixture)),
+  })),
+} satisfies DependencyInputs;

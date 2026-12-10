@@ -8,27 +8,31 @@ const loneSurrogate = /[\uD800-\uDFFF]/u;
 interface ParsedLockfileJson {
   readonly value: unknown;
   readonly versionToken: string | undefined;
+  readonly configToken: string | undefined;
 }
 
-class LockfileParser {
+class DependencyJsonParser {
   private at = 0;
   private versionToken: string | undefined;
+  private configToken: string | undefined;
   private readonly digits = /\d+/uy;
   private readonly source: string;
+  private readonly lockfile: boolean;
 
-  constructor(source: string) {
+  constructor(source: string, dialect: "lockfile" | "manifest") {
     this.source = source;
+    this.lockfile = dialect === "lockfile";
   }
 
   parse(): ParsedLockfileJson {
     const value = this.value(0);
     this.skipWhitespace();
     if (this.at !== this.source.length) throw this.invalid();
-    return { value, versionToken: this.versionToken };
+    return { value, versionToken: this.versionToken, configToken: this.configToken };
   }
 
   private invalid(): SyntaxError {
-    return new SyntaxError("Invalid lockfile JSON");
+    return new SyntaxError("Invalid dependency input JSON");
   }
 
   private skipWhitespace(): void {
@@ -87,40 +91,48 @@ class LockfileParser {
   }
 
   private object(depth: number): Record<string, unknown> {
-    const object: Record<string, unknown> = {};
-    while (!this.take("}")) {
+    if (this.take("}")) return {};
+    const entries = new Map<string, unknown>();
+    do {
       const key = this.string();
-      if (forbiddenKeys.has(key) || Object.hasOwn(object, key)) throw this.invalid();
+      if ((this.lockfile && forbiddenKeys.has(key)) || entries.has(key)) throw this.invalid();
       this.expect(":");
-      object[key] = this.propertyValue(depth, key);
-      if (!this.take(",")) {
-        this.expect("}");
-        break;
-      }
-    }
-    return object;
+      entries.set(key, this.propertyValue(depth, key));
+      if (this.take("}")) break;
+      this.expect(",");
+    } while (!this.lockfile || !this.take("}"));
+    return Object.fromEntries(entries);
   }
 
   private propertyValue(depth: number, key: string): unknown {
     this.skipWhitespace();
     const start = this.at;
     const value = this.value(depth);
-    if (depth === 1 && key === "lockfileVersion") {
-      this.versionToken = this.source.slice(start, this.at);
+    if (this.lockfile && depth === 1) {
+      if (key === "lockfileVersion") this.versionToken = this.source.slice(start, this.at);
+      if (key === "configVersion") this.configToken = this.source.slice(start, this.at);
     }
     return value;
   }
 
   private array(depth: number): unknown[] {
     const array: unknown[] = [];
-    while (!this.take("]")) {
+    if (this.take("]")) return array;
+    do {
       array.push(this.value(depth));
-      if (!this.take(",")) {
-        this.expect("]");
-        break;
-      }
-    }
+      if (this.take("]")) break;
+      this.expect(",");
+    } while (!this.lockfile || !this.take("]"));
     return array;
+  }
+
+  private decodeString(start: number): string {
+    // Decode only this token so duplicate detection sees the same key after JSON escapes.
+    const token: unknown = JSON.parse(this.source.slice(start, this.at));
+    if (typeof token !== "string" || (this.lockfile && loneSurrogate.test(token))) {
+      throw this.invalid();
+    }
+    return token;
   }
 
   private string(): string {
@@ -129,14 +141,11 @@ class LockfileParser {
     while (this.at < this.source.length) {
       const char = this.source[this.at];
       this.at += 1;
-      if (char === '"') {
-        // Decode only this token so duplicate detection sees the same key after JSON escapes.
-        const token: unknown = JSON.parse(this.source.slice(start, this.at));
-        if (typeof token !== "string" || loneSurrogate.test(token)) throw this.invalid();
-        return token;
-      }
+      if (char === '"') return this.decodeString(start);
       if (char === "\\") {
-        if (controlEscape.test(this.source.slice(this.at, this.at + 5))) throw this.invalid();
+        if (this.lockfile && controlEscape.test(this.source.slice(this.at, this.at + 5))) {
+          throw this.invalid();
+        }
         this.at += 1;
       }
     }
@@ -145,5 +154,9 @@ class LockfileParser {
 }
 
 export function parseLockfileJson(source: string): ParsedLockfileJson {
-  return new LockfileParser(source).parse();
+  return new DependencyJsonParser(source, "lockfile").parse();
+}
+
+export function parseManifestJson(source: string): unknown {
+  return new DependencyJsonParser(source, "manifest").parse().value;
 }
