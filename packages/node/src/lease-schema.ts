@@ -37,10 +37,17 @@ const MIGRATIONS = [
   ALTER TABLE leases ADD COLUMN flavour TEXT;
   ALTER TABLE leases ADD COLUMN effectivePriority INTEGER;
   ALTER TABLE leases ADD COLUMN preemptible INTEGER;`,
+  `CREATE TABLE IF NOT EXISTS workspaces (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    manifest TEXT NOT NULL,
+    ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
+    generation INTEGER NOT NULL CHECK (generation >= ready)
+  ) STRICT;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
-export type ExpiryReason = "absolute" | "idle" | "unit_missing";
+const EXPIRY_REASONS = ["absolute", "idle", "unit_missing", "workspace_unrecoverable"] as const;
+export type ExpiryReason = (typeof EXPIRY_REASONS)[number];
 export type StoredAdmission = {
   flavour: Flavour;
   effectivePriority: AcquireRequest["priority"];
@@ -132,7 +139,7 @@ function validLifecycle(row: Record<string, unknown>): row is RawLease {
     return false;
   }
   if (state === "expired") {
-    return busy === 0 && (reason === "absolute" || reason === "idle" || reason === "unit_missing");
+    return busy === 0 && EXPIRY_REASONS.some((candidate) => candidate === reason);
   }
   if (state === "active") {
     return reason === null && cleanupPending === 0;

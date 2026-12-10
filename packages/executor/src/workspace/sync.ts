@@ -271,8 +271,10 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
  * release, expiry or preemption and remains aborted thereafter. nextId must never
  * return an identifier it has returned before. remainingStorage returns bytes.
  * initial describes the actual workspace snapshot; ready indicates whether it is
- * usable. After invalidation, inspected must describe the actual workspace snapshot
- * before a new plan can be issued.
+ * usable. To restore a workspace, pass its manifest and readiness after recovery
+ * has verified them. After invalidation, inspected must describe the actual workspace
+ * snapshot before a new plan can be issued. beforeMutation must durably invalidate
+ * readiness for the authenticated lease and throw if it cannot do so.
  */
 export class WorkspaceSync {
   private current: Plan | undefined;
@@ -287,6 +289,7 @@ export class WorkspaceSync {
   private readonly applier: WorkspaceApplier;
   private readonly publish: WorkspacePublisher;
   private readonly remainingStorage: () => number;
+  private readonly beforeMutation: ((lease: string) => void) | undefined;
 
   constructor(
     now: () => number,
@@ -296,6 +299,7 @@ export class WorkspaceSync {
     initial: readonly ManifestEntry[] = [],
     ready = false,
     remainingStorage: () => number = () => Number.MAX_SAFE_INTEGER,
+    beforeMutation?: (lease: string) => void,
   ) {
     this.remainingStorage = remainingStorage;
     this.now = now;
@@ -304,6 +308,7 @@ export class WorkspaceSync {
     this.publish = publish;
     this.snapshot = structuredClone([...initial]);
     this.ready = ready;
+    this.beforeMutation = beforeMutation;
   }
 
   isReady(): boolean {
@@ -543,6 +548,7 @@ export class WorkspaceSync {
     this.busy = true;
     this.ready = false;
     try {
+      this.beforeMutation?.(lease);
       validateArchive(plan, entries, bytes);
       this.checkLease(leaseState, signal);
       this.ready = false;

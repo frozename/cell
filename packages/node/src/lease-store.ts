@@ -1,3 +1,6 @@
+import type { ManifestEntry } from "@cell/contract";
+
+import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
 import {
@@ -13,6 +16,7 @@ import {
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate, retryBusy } from "./lease-transactions.js";
+import { parseWorkspace, type WorkspaceState } from "./workspace-state.js";
 
 export type AcquireLeaseInput = Pick<
   StoredLease,
@@ -78,6 +82,10 @@ const POOL_REFUSAL = `${OCCUPANCY}
     WHEN NOT ${SLOT_FITS} THEN 'ConcurrencyCap'
   END AS reason`;
 
+const LIVE_WORKSPACE_LEASE = `
+  FROM leases WHERE id = $id AND state = 'active' AND expiresAtS > $now
+    AND (busy > 0 OR idleTtlS IS NULL OR lastActivityS > $now - idleTtlS)`;
+
 function positive(value: number, name: string): void {
   if (!isPositiveInteger(value)) {
     throw new Error(`${name} must be a positive safe integer`);
@@ -109,6 +117,25 @@ function optionalLease(row: unknown): StoredLease | null {
   return row === null ? null : parseLease(row);
 }
 
+type RecoveryBackend = Pick<IsolationBackend, "hasUnfinishedWorkspacePublish">;
+type ResolveBackend = (lease: StoredLease) => RecoveryBackend | undefined;
+
+async function publishIsClear(
+  lease: StoredLease,
+  resolveBackend: ResolveBackend,
+): Promise<boolean> {
+  try {
+    const backend = resolveBackend(lease);
+    return (
+      backend !== undefined &&
+      (backend.hasUnfinishedWorkspacePublish === undefined ||
+        !(await backend.hasUnfinishedWorkspacePublish(lease.id)))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class LeaseStore {
   private readonly db: Database;
   private readonly clock: () => number;
@@ -122,6 +149,7 @@ export class LeaseStore {
       this.db.run("PRAGMA foreign_keys = ON");
       migrate(this.db);
       retryBusy(() => this.db.run("PRAGMA journal_mode = WAL"));
+      this.db.run("PRAGMA synchronous = FULL");
       this.restart(liveLeaseIds);
     } catch (error) {
       this.db.close();
@@ -421,6 +449,76 @@ export class LeaseStore {
           [success ? 1 : 0, now, id, client],
         ).changes === 1,
     }));
+  }
+
+  /** Readiness is meaningful only after checking the authenticated lease is live. */
+  loadWorkspace(id: string): WorkspaceState {
+    return parseWorkspace(
+      this.db.query("SELECT manifest, ready, generation FROM workspaces WHERE leaseId = ?").get(id),
+    );
+  }
+
+  markWorkspaceUnready(id: string): void {
+    const marked = immediate(this.db, () =>
+      this.db
+        .query(
+          `INSERT INTO workspaces (leaseId, manifest, ready, generation)
+          SELECT id, '[]', 0, 0 ${LIVE_WORKSPACE_LEASE}
+          ON CONFLICT (leaseId) DO UPDATE SET ready = 0`,
+        )
+        .run({ id, now: this.now() }),
+    );
+    if (marked.changes !== 1) throw new SyncLeaseInvalid();
+  }
+
+  commitWorkspace(id: string, manifest: readonly ManifestEntry[], signal: AbortSignal): boolean {
+    const snapshot = JSON.stringify(manifest);
+    return immediate(this.db, () => {
+      const now = this.now();
+      if (signal.aborted) return false;
+      return (
+        this.db
+          .query(
+            `INSERT INTO workspaces (leaseId, manifest, ready, generation)
+          SELECT id, $snapshot, 1, 1 ${LIVE_WORKSPACE_LEASE}
+          ON CONFLICT (leaseId) DO UPDATE SET
+            manifest = excluded.manifest, ready = 1, generation = workspaces.generation + 1`,
+          )
+          .run({ id, now, snapshot }).changes === 1
+      );
+    });
+  }
+
+  /** After restart reconciliation and before admitting operations, restore only proven snapshots. */
+  async recoverWorkspaces(
+    resolveBackend: ResolveBackend,
+  ): Promise<ReadonlyMap<string, WorkspaceState>> {
+    const candidates = this.db
+      .query("SELECT * FROM leases WHERE state = 'active'")
+      .all()
+      .map(parseLease);
+    const checked = new Map<string, boolean>();
+    for (const lease of candidates) {
+      checked.set(lease.id, await publishIsClear(lease, resolveBackend));
+    }
+    return this.mutate(null, (now, events) => {
+      const restored = new Map<string, WorkspaceState>();
+      const active = this.db.query("SELECT id FROM leases WHERE id = ? AND state = 'active'");
+      for (const [id, clear] of checked) {
+        if (active.get(id) === null) continue;
+        const workspace = this.loadWorkspace(id);
+        if (clear && workspace.ready) {
+          restored.set(id, workspace);
+        } else {
+          const lease = this.end(id, null, "expired", "workspace_unrecoverable");
+          if (lease !== null) {
+            this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
+            events.push(this.emit(lease, "expire", now, lease.reason));
+          }
+        }
+      }
+      return { restored };
+    }).restored;
   }
 
   close(): void {
