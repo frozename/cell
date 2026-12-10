@@ -94,31 +94,31 @@ function matchesLease(claims: SandboxExecClaimsV1, lease: ExecLeaseBinding): boo
  * the verb's admission. The transport must supply authenticatedClient from the
  * forced-command identity, never from token claims, the header or the lease owner.
  */
-export function verifyExecToken(input: {
-  readonly token: string;
-  readonly key: Uint8Array;
-  readonly lease: ExecLeaseBinding | undefined;
-  readonly verb: DataPlaneVerb;
-  readonly now: number;
-}): ExecTokenVerification {
-  const [payload, tag, ...extra] = input.token.split(".");
-  if (
-    payload === undefined ||
-    tag === undefined ||
-    extra.length !== 0 ||
-    input.key.byteLength < minExecTokenKeyBytes ||
-    !validMac(input.key, payload, tag)
-  ) {
+export function verifyExecToken(
+  input: {
+    readonly token: string;
+    readonly key: Uint8Array;
+    readonly verb: DataPlaneVerb;
+    readonly now: number;
+  } & (
+    | { readonly leaseBinding: ExecLeaseBinding | undefined; readonly resolveLeaseBinding?: never }
+    | {
+        readonly leaseBinding?: never;
+        readonly resolveLeaseBinding: (claims: SandboxExecClaimsV1) => ExecLeaseBinding | undefined;
+      }
+  ),
+): ExecTokenVerification {
+  const separator = input.token.indexOf(".");
+  if (separator < 0 || input.key.byteLength < minExecTokenKeyBytes) return invalidLease;
+  if (!validMac(input.key, input.token.slice(0, separator), input.token.slice(separator + 1))) {
     return invalidLease;
   }
   const claims = decodeExecToken(input.token);
-  const { lease, now, verb } = input;
-  if (
-    claims === undefined ||
-    lease === undefined ||
-    !matchesLease(claims, lease) ||
-    !(claims.iat <= now && now < claims.exp && now < lease.expiresAt)
-  ) {
+  if (claims === undefined) return invalidLease;
+  const { now, verb } = input;
+  if (!(claims.iat <= now && now < claims.exp)) return invalidLease;
+  const lease = input.resolveLeaseBinding?.(claims) ?? input.leaseBinding;
+  if (lease === undefined || !matchesLease(claims, lease) || !(now < lease.expiresAt)) {
     return invalidLease;
   }
   if (lease.state === "preempted") return preempted;

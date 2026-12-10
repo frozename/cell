@@ -29,3 +29,38 @@ test("the ERR decoder accepts only one authoritative final line", () => {
     message: "Preempted",
   });
 });
+
+// Kills: emitting incorrect ERR spacing, delimiters or status, including at the message limit.
+test("the ERR encoder round-trips each code with byte-exact framing", () => {
+  expect(contract).toHaveProperty("encodeDataPlaneError");
+  const cases: contract.DataPlaneError[] = [
+    { code: "reject", sshExit: 65, message: "!" },
+    { code: "quota", sshExit: 65, message: "~".repeat(256) },
+    { code: "lease_invalid", sshExit: 65, message: "Invalid lease" },
+    { code: "unavailable", sshExit: 69, message: "Unavailable" },
+    { code: "tool_missing", sshExit: 69, message: "Tool missing" },
+    { code: "preempted", sshExit: 69, message: "Lease preempted" },
+  ];
+  for (const error of cases) {
+    const encoded = contract.encodeDataPlaneError(error);
+    expect(encoded).toEqual({
+      line: `@@SANDBOX-ERR ${error.code} ${error.message}@@\n`,
+      sshExit: error.sshExit,
+    });
+    expect(contract.decodeDataPlaneError(encoded.line, encoded.sshExit)).toEqual(error);
+  }
+});
+
+// Kills: bypassing the error schema and interpolating an invalid message, status or code into stderr.
+test("the ERR encoder rejects input outside the error schema", () => {
+  expect(contract).toHaveProperty("encodeDataPlaneError");
+  const encode = (value: unknown): unknown =>
+    contract.encodeDataPlaneError(value as contract.DataPlaneError);
+  const reject = { code: "reject", sshExit: 65, message: "Bad request" };
+  for (const message of ["", "x".repeat(257), "é", "\r", "\n", "x@@y", "sandbox-exec: x"]) {
+    expect(() => encode({ ...reject, message })).toThrow();
+  }
+  expect(() => encode({ ...reject, sshExit: 69 })).toThrow();
+  expect(() => encode({ ...reject, code: "lease_invalid" })).toThrow();
+  expect(() => encode({ ...reject, code: "other" })).toThrow();
+});
