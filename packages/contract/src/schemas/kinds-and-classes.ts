@@ -205,6 +205,7 @@ export const SandboxClassSchema = z
     return (
       value.maxTtlS <= maxTtlS &&
       value.network.runtime === bounds.runtime &&
+      (value.network.prepare === "none" || value.kind === "check" || value.kind === "build") &&
       value.flavours.every((flavour) => bounds.flavours.includes(flavour))
     );
   }, "Class exceeds the kind policy")

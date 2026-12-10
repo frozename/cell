@@ -59,6 +59,11 @@ export const DataPlaneErrorSchema = z.discriminatedUnion("code", [
   z.strictObject({ code: z.literal(exit69), sshExit: z.literal(69), message }),
 ]);
 
+export function encodeDataPlaneError(error: DataPlaneError): { line: string; sshExit: 65 | 69 } {
+  const { code, message, sshExit } = DataPlaneErrorSchema.parse(error);
+  return { line: `@@SANDBOX-ERR ${code} ${message}@@\n`, sshExit };
+}
+
 function validErrorPrefix(lines: readonly string[]): boolean {
   return lines.every((line, index) => {
     if (line === "@@SANDBOX-OUTPUT-LIMIT@@") return index === lines.length - 1;

@@ -18,3 +18,14 @@ export type {
   ExecLeaseBinding,
   ExecTokenVerification,
 } from "./credentials.js";
+export {
+  type DataPlaneDependencies,
+  type DataPlaneExecRequest,
+  type DataPlaneLease,
+  type DataPlaneLeaseStore,
+  type DataPlaneOperation,
+  type DataPlaneStructuredRequest,
+  type DataPlaneVerbHandlers,
+  handleDataPlane,
+  type HandleDataPlaneInput,
+} from "./data-plane/index.js";
