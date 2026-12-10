@@ -364,6 +364,52 @@ function replacementSync(
   });
 }
 
+// Kills: deleting the lease check immediately before transaction.commit(signal).
+test("an abort after helper completion prevents manifest commit", async () => {
+  const state = await fixture();
+  const abort = new AbortController();
+  let admitted = false;
+  let commits = 0;
+  let manifest = "old";
+  try {
+    if (state.applier.applyBatch === undefined) throw new Error("missing transaction support");
+    await writeFile(join(state.workspace, "old"), "before");
+    // Promise resolution probes then after the successful helper returns its transaction.
+    Object.defineProperty(Object.prototype, "then", {
+      configurable: true,
+      get(this: object): undefined {
+        if (admitted && Object.hasOwn(this, "admit") && Object.hasOwn(this, "commit")) {
+          abort.abort();
+        }
+        return undefined;
+      },
+    });
+    const result = await failure(
+      state.applier.applyBatch(["old"], [file("new")], abort.signal, () =>
+        Promise.resolve({
+          admit: () => {
+            admitted = true;
+            return true;
+          },
+          commit: () => {
+            commits += 1;
+            manifest = "new";
+            return Promise.resolve();
+          },
+        }),
+      ),
+    );
+    expect(result).toBeInstanceOf(SyncLeaseInvalid);
+    expect(admitted).toBe(true);
+    expect(await readdir(state.workspace)).toEqual(["new"]);
+    expect(commits).toBe(0);
+    expect(manifest).toBe("old");
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "then");
+    await cleanup(state.root);
+  }
+});
+
 // Kills: admitting publication after the lease or request ends during staging.
 test.each(["abort", "release"] as const)(
   "%s before the publication permit preserves the previous tree and manifest",
@@ -607,7 +653,7 @@ test("an empty sync commits without a helper", async () => {
   }
 });
 
-// Kills: retiring a lease after a clean post-permit removal failure instead of allowing a resync.
+// Kills: changing the resume condition to !unfinished after a clean post-permit helper failure, or retiring that lease.
 test("a partial removal can be replanned on the same lease", async () => {
   const state = await fixture();
   const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
@@ -634,6 +680,7 @@ test("a partial removal can be replanned on the same lease", async () => {
         sync.apply("sync", lease, new AbortController().signal, first.planId, 0, reader),
       ),
     ).toBeInstanceOf(SyncReject);
+    expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toEqual(["unpause"]);
     expect(sync.isReady()).toBe(false);
     expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(true);
     await state.applier.removeEntries(["dir/untracked"]);
