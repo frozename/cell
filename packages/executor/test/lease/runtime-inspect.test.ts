@@ -144,6 +144,37 @@ test("retains stale paths across plans and clears them after apply", async () =>
   expect(calls).toBe(1);
 });
 
+// Kills: omitting file path/size hints, or reusing an inspection for different wanted files before apply.
+test("inspects again when the wanted file size changes before apply", async () => {
+  const a = {
+    path: "a",
+    type: "file" as const,
+    size: 1,
+    mode: 0o640,
+    mtime: 0,
+    sha256: "0".repeat(64),
+  };
+  const b = { path: "dir", type: "directory" as const, size: 0 as const, mode: 0o750, mtime: 0 };
+  const calls: unknown[] = [];
+  const { mtime: _mtime, ...retained } = a;
+  const { runtime } = fixture((_signal, wanted) => {
+    calls.push(wanted);
+    return Promise.resolve(
+      wanted?.[0]?.size === 1 ? [{ ...retained, mtimeNs: 0n }] : [{ path: "a", type: "other" }],
+    );
+  });
+  await runtime.start();
+  expect(await runtime.syncPlan([{ ...a, size: 2 }])).toMatchObject({
+    ok: true,
+    reply: { need: ["a"], remove: ["a"] },
+  });
+  expect(await runtime.syncPlan([a, b])).toMatchObject({
+    ok: true,
+    reply: { need: ["dir"], remove: [] },
+  });
+  expect(calls).toEqual([[{ path: "a", size: 2 }], [{ path: "a", size: 1 }]]);
+});
+
 // Kills: appending a new inspection's stale paths to the previous failed apply's stale list.
 test("replaces stale paths after an apply failure", async () => {
   let calls = 0;

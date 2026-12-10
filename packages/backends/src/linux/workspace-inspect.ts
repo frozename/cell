@@ -4,10 +4,18 @@ import type { BigIntStats } from "node:fs";
 import { SyncQuota, SyncReject } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { read } from "node:fs";
-import { readdir } from "node:fs/promises";
 import { promisify } from "node:util";
 
 import type { WorkspaceFilesystem } from "./workspace-fs.js";
+
+import { readWantedFiles } from "./workspace-inspect-input.js";
+import { maxBatchEntries } from "./workspace-protocol.js";
+import {
+  decodeSourceText,
+  protectedComponent,
+  readSourceNames,
+  type WorkspaceMount,
+} from "./workspace-source.js";
 
 interface InspectionLimits {
   readonly entries: number;
@@ -15,24 +23,10 @@ interface InspectionLimits {
 }
 
 type Identity = Pick<BigIntStats, "dev" | "ino">;
-type WorkspaceMount = { readonly dev: bigint; readonly id: string | undefined };
 
-const limits: InspectionLimits = { entries: 100_000, bytes: 512 * 1024 * 1024 };
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const chunkBytes = 64 * 1024;
+const limits: InspectionLimits = { entries: maxBatchEntries, bytes: 512 * 1024 * 1024 };
 const readChunk = promisify(read);
-
-function decode(bytes: Uint8Array): string | undefined {
-  try {
-    return utf8.decode(bytes);
-  } catch {
-    return undefined;
-  }
-}
-
-function protectedComponent(name: string): boolean {
-  const folded = name.toLowerCase();
-  return folded === ".git" || folded === "node_modules";
-}
 
 function sameInode(a: Identity, b: Identity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
@@ -42,27 +36,34 @@ class WorkspaceInspection {
   private readonly fs: WorkspaceFilesystem;
   private readonly root: WorkspaceMount;
   private readonly budget: InspectionLimits;
+  private readonly wanted: ReadonlyMap<string, number> | undefined;
   private readonly hashes = new Map<string, string>();
-  private readonly buffer = Buffer.alloc(64 * 1024);
+  private readonly buffer = Buffer.alloc(chunkBytes);
+  private readonly lines: string[] = [];
+  private pendingBytes = 0;
   private entries = 0;
   private bytes = 0;
 
-  constructor(fs: WorkspaceFilesystem, root: WorkspaceMount, budget: InspectionLimits) {
+  constructor(
+    fs: WorkspaceFilesystem,
+    root: WorkspaceMount,
+    budget: InspectionLimits,
+    wanted: ReadonlyMap<string, number> | undefined,
+  ) {
     this.fs = fs;
     this.root = root;
     this.budget = budget;
+    this.wanted = wanted;
   }
 
   async walk(fd: number, prefix: string): Promise<void> {
-    this.fs.enterDirectory(fd);
-    const names = await readdir(".", { encoding: "buffer" });
-    for (const raw of names) {
-      const name = decode(raw);
-      if (name === undefined || name.includes("\\")) throw new SyncReject();
-      if (protectedComponent(name)) continue;
+    const names = await readSourceNames(this.fs, fd, (raw) => {
       if (++this.entries > this.budget.entries) throw new SyncQuota();
-      await this.inspect(fd, name, prefix + name);
-    }
+      const name = decodeSourceText(raw);
+      if (name === undefined || name.includes("\\")) throw new SyncReject();
+      return protectedComponent(name) ? undefined : name;
+    });
+    for (const name of names) await this.inspect(fd, name, prefix + name);
   }
 
   private async checkedStat(fd: number): Promise<BigIntStats> {
@@ -74,32 +75,47 @@ class WorkspaceInspection {
 
   private async inspect(parent: number, name: string, path: string): Promise<void> {
     const handle = this.fs.openEntry(parent, name);
+    let stat: BigIntStats;
+    let child: number;
     try {
-      const stat = await this.checkedStat(handle);
-      if (stat.isDirectory()) await this.directory(parent, name, path, stat);
-      else await emit(await this.leaf(handle, parent, name, path, stat));
+      stat = await this.checkedStat(handle);
+      if (!stat.isDirectory()) {
+        await this.emit(await this.leaf(handle, parent, name, path, stat));
+        return;
+      }
+      child = await this.openCheckedDirectory(parent, name, stat);
     } finally {
       this.fs.closeFd(handle);
     }
+    await this.directory(child, path, stat);
   }
 
-  private async directory(
+  private async openCheckedDirectory(
     parent: number,
     name: string,
-    path: string,
     stat: BigIntStats,
-  ): Promise<void> {
+  ): Promise<number> {
     const fd = this.fs.childDirectory(parent, name);
     if (fd === undefined) throw new SyncReject();
     try {
       if (!sameInode(stat, await this.checkedStat(fd))) throw new SyncReject();
-      await emit({
+      return fd;
+    } catch (error) {
+      this.fs.closeFd(fd);
+      throw error;
+    }
+  }
+
+  private async directory(fd: number, path: string, stat: BigIntStats): Promise<void> {
+    try {
+      await this.emit({
         path,
         type: "directory",
         mode: Number(stat.mode & 0o7777n),
         mtimeNs: stat.mtimeNs,
       });
-      await this.walk(fd, path + "/");
+      // The executor marks setuid/sticky directories stale. Reporting children would orphan them.
+      if ((stat.mode & 0o5000n) === 0n) await this.walk(fd, path + "/");
     } finally {
       this.fs.closeFd(fd);
     }
@@ -115,7 +131,7 @@ class WorkspaceInspection {
     if (stat.isFile()) return await this.file(parent, name, path, stat);
     if (stat.isSymbolicLink()) {
       const target = this.fs.readLink(handle, parent, name);
-      const link = target === undefined ? undefined : decode(target);
+      const link = target === undefined ? undefined : decodeSourceText(target);
       if (link !== undefined) return { path, type: "symlink", mtimeNs: stat.mtimeNs, link };
     }
     return { path, type: "other" };
@@ -127,10 +143,12 @@ class WorkspaceInspection {
     path: string,
     stat: BigIntStats,
   ): Promise<InspectedEntry> {
+    if (!this.shouldHash(path, stat.size)) return { path, type: "other" };
     const fd = this.fs.openRegular(parent, name);
     try {
       const opened = await this.checkedStat(fd);
       if (!opened.isFile() || !sameInode(stat, opened)) throw new SyncReject();
+      if (!this.shouldHash(path, opened.size)) return { path, type: "other" };
       return {
         path,
         type: "file",
@@ -144,8 +162,14 @@ class WorkspaceInspection {
     }
   }
 
+  private shouldHash(path: string, size: bigint): boolean {
+    if (this.wanted === undefined) return true;
+    const wantedSize = this.wanted.get(path);
+    return wantedSize !== undefined && BigInt(wantedSize) === size;
+  }
+
   private async digest(fd: number, stat: BigIntStats): Promise<string> {
-    const inode = `${String(stat.dev)}:${String(stat.ino)}`;
+    const inode = `${String(stat.dev)}:${String(stat.ino)}:${String(stat.size)}:${String(stat.mtimeNs)}`;
     const cached = this.hashes.get(inode);
     if (cached !== undefined) return cached;
     if (stat.size > BigInt(this.budget.bytes - this.bytes)) throw new SyncQuota();
@@ -164,11 +188,20 @@ class WorkspaceInspection {
     this.hashes.set(inode, result);
     return result;
   }
-}
+  private async emit(entry: InspectedEntry): Promise<void> {
+    const row = entry.type === "other" ? entry : { ...entry, mtimeNs: String(entry.mtimeNs) };
+    const line = JSON.stringify(row) + "\n";
+    this.lines.push(line);
+    this.pendingBytes += Buffer.byteLength(line);
+    if (this.pendingBytes >= chunkBytes) await this.flush();
+  }
 
-async function emit(entry: InspectedEntry): Promise<void> {
-  const line = entry.type === "other" ? entry : { ...entry, mtimeNs: String(entry.mtimeNs) };
-  await Bun.write(Bun.stdout, JSON.stringify(line) + "\n");
+  async flush(): Promise<void> {
+    if (this.pendingBytes === 0) return;
+    await Bun.write(Bun.stdout, this.lines.join(""));
+    this.lines.length = 0;
+    this.pendingBytes = 0;
+  }
 }
 
 export async function inspectWorkspace(
@@ -176,11 +209,14 @@ export async function inspectWorkspace(
   path: string,
   budget: InspectionLimits = limits,
 ): Promise<void> {
+  const wanted = await readWantedFiles();
   const { parentFd, workspaceFd } = fs.openWorkspace(path);
   try {
     const { dev } = await fs.entryStat(workspaceFd);
     const id = await fs.mountId(workspaceFd);
-    await new WorkspaceInspection(fs, { dev, id }, budget).walk(workspaceFd, "");
+    const inspection = new WorkspaceInspection(fs, { dev, id }, budget, wanted);
+    await inspection.walk(workspaceFd, "");
+    await inspection.flush();
   } finally {
     fs.closeFd(workspaceFd);
     fs.closeFd(parentFd);

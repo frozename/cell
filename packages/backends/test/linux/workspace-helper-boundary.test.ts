@@ -193,7 +193,7 @@ test("file and directory syncs precede successful worker exit", async () => {
 // Kills: removing the helper's safe-ID check before opening a child directory.
 test("the helper rejects reserved and escaping tree IDs before any filesystem access", async () => {
   const fs = portableWorkspaceFilesystem();
-  const opened: string[] = [];
+  const opened: (string | Buffer)[] = [];
   const commands: string[][] = [];
   fs.childDirectory = (_fd, name): undefined => {
     opened.push(name);

@@ -82,7 +82,7 @@ type LaunchControls = Pick<
   "signal" | "afterExit" | "onHostDrainBound" | "onBackendDeadline" | "outputMaxBytes" | "timeoutMs"
 >;
 
-const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
+const TIMEOUT_MS = { management: 30_000, cleanup: 2_000, workspaceInspection: 60_000 };
 // Leave the executor time to fire its deadline before the backend backstop can fire.
 const BACKEND_BACKSTOP_GRACE_MS = 1_000;
 
@@ -103,6 +103,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
   private readonly workspaceStagingTimeoutMs: number;
+  private readonly workspaceInspectionTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly retiredLeases = new Set<string>();
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
@@ -168,11 +169,18 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.idSource = options.idSource ?? randomUUID;
     this.probeInfoTimeoutMs = options.probeInfoTimeoutMs ?? TIMEOUT_MS.management;
     this.workspaceStagingTimeoutMs = options.workspaceStagingTimeoutMs ?? TIMEOUT_MS.management;
+    this.workspaceInspectionTimeoutMs =
+      options.workspaceInspectionTimeoutMs ?? TIMEOUT_MS.workspaceInspection;
     if (
       !Number.isSafeInteger(this.workspaceStagingTimeoutMs) ||
       this.workspaceStagingTimeoutMs <= 0
     )
       throw new Error("workspace staging deadline must be a positive integer");
+    if (
+      !Number.isSafeInteger(this.workspaceInspectionTimeoutMs) ||
+      this.workspaceInspectionTimeoutMs <= 0
+    )
+      throw new Error("workspace inspection deadline must be a positive integer");
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
@@ -250,6 +258,7 @@ export class LinuxContainerBackend implements IsolationBackend {
             command: (argv) => this.base(argv),
             run: this.run,
             timeoutMs: this.workspaceStagingTimeoutMs,
+            inspectionTimeoutMs: this.workspaceInspectionTimeoutMs,
           },
           options.workspaceStorageRemaining,
         ),

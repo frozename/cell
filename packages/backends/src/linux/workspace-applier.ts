@@ -16,6 +16,7 @@ import {
   WorkspaceHelperUnproven,
   workspaceMarkerAction,
 } from "./workspace-helper-process.js";
+import { encodeWantedFiles } from "./workspace-inspect-input.js";
 import { runWorkspaceInspection } from "./workspace-inspect-process.js";
 import {
   type RemainingStorage,
@@ -98,6 +99,7 @@ interface WorkspaceLeaseControls {
   readonly command: (argv: readonly string[]) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly timeoutMs: number;
+  readonly inspectionTimeoutMs: number;
 }
 
 async function changePause(
@@ -133,22 +135,17 @@ export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
 function isolatedInspect(
   controls: WorkspaceLeaseControls,
 ): NonNullable<WorkspaceApplier["inspect"]> {
-  const { leaseId, workspace, gate, command, run, timeoutMs } = controls;
-  return async (signal) => {
+  const { leaseId, workspace, gate, command, run, inspectionTimeoutMs } = controls;
+  return async (signal, wanted) => {
     controls.assertAvailable();
     // D9 reserves the pause for apply. Check/build units are reaped after every
     // exec, and the runtime fences plans against changes to the workspace generation.
-    return await gate.apply(
-      leaseId,
-      signal,
-      async (active) =>
-        await runWorkspaceInspection(
-          command(helperArguments("inspect", workspace, leaseId)),
-          run,
-          timeoutMs,
-          active,
-        ),
-    );
+    return await gate.apply(leaseId, signal, async (active) => {
+      const request = command(helperArguments("inspect", workspace, leaseId));
+      const input =
+        wanted === undefined ? request : { ...request, stdin: encodeWantedFiles(wanted) };
+      return await runWorkspaceInspection(input, run, inspectionTimeoutMs, active);
+    });
   };
 }
 

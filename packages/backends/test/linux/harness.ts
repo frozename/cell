@@ -46,6 +46,7 @@ interface HarnessSettings {
   readonly workspaceClearScript?: string;
   readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
+  readonly workspaceInspectionTimeoutMs?: number;
   readonly workspaceGcTimeoutMs?: number;
   readonly initName?: string;
   readonly output?: string;
@@ -236,7 +237,10 @@ function timeoutOptions(
   settings: HarnessSettings,
 ): Pick<
   HarnessSettings,
-  "probeInfoTimeoutMs" | "workspaceStagingTimeoutMs" | "workspaceGcTimeoutMs"
+  | "probeInfoTimeoutMs"
+  | "workspaceStagingTimeoutMs"
+  | "workspaceInspectionTimeoutMs"
+  | "workspaceGcTimeoutMs"
 > {
   return {
     ...(settings.probeInfoTimeoutMs === undefined
@@ -245,6 +249,9 @@ function timeoutOptions(
     ...(settings.workspaceStagingTimeoutMs === undefined
       ? {}
       : { workspaceStagingTimeoutMs: settings.workspaceStagingTimeoutMs }),
+    ...(settings.workspaceInspectionTimeoutMs === undefined
+      ? {}
+      : { workspaceInspectionTimeoutMs: settings.workspaceInspectionTimeoutMs }),
     ...(settings.workspaceGcTimeoutMs === undefined
       ? {}
       : { workspaceGcTimeoutMs: settings.workspaceGcTimeoutMs }),

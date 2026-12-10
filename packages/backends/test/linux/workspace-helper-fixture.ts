@@ -41,6 +41,16 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
             await statfs(path, { bigint: true }),
         })
       : linuxWorkspaceFilesystem();
+  if (Bun.argv[5] === "removal-mount") {
+    const open = fs.childDirectory.bind(fs);
+    let foreign: number | undefined;
+    fs.childDirectory = (parent, name): number | undefined => {
+      const fd = open(parent, name);
+      if (name.toString() === "foreign") foreign = fd;
+      return fd;
+    };
+    fs.mountId = (fd): Promise<string> => Promise.resolve(fd === foreign ? "foreign" : "root");
+  }
   if (Bun.argv[5] === "trace") {
     const path = Bun.argv[3];
     if (path === undefined) throw new Error("missing workspace");
@@ -100,8 +110,65 @@ async function rootInode(fs: WorkspaceFilesystem, path: string): Promise<bigint>
   }
 }
 
+function alterRegularStat(
+  fs: WorkspaceFilesystem,
+  alter: (info: Awaited<ReturnType<WorkspaceFilesystem["entryStat"]>>) => void,
+): void {
+  const open = fs.openRegular.bind(fs);
+  const stat = fs.entryStat.bind(fs);
+  let opened: number | undefined;
+  fs.openRegular = (parent, name): number => (opened = open(parent, name));
+  fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+    const info = await stat(fd);
+    if (fd === opened) alter(info);
+    return info;
+  };
+}
+
+function inspectionFault(fs: WorkspaceFilesystem, scenario: string | undefined): void {
+  switch (scenario) {
+    case "inspection-dir-swap": {
+      const open = fs.childDirectory.bind(fs);
+      fs.childDirectory = (parent, name): number | undefined =>
+        open(parent, name === "target" ? "alternate" : name);
+      return;
+    }
+    case "inspection-file-swap": {
+      const open = fs.openRegular.bind(fs);
+      fs.openRegular = (parent, name): number =>
+        open(parent, name === "target" ? "alternate" : name);
+      return;
+    }
+    case "inspection-file-not-regular":
+      alterRegularStat(fs, (info) => {
+        info.mode = BigInt(constants.S_IFDIR) | (info.mode & 0o7777n);
+      });
+      return;
+    case "inspection-size-changed":
+    case "inspection-size-precheck":
+      alterRegularStat(fs, (info) => {
+        info.size = scenario === "inspection-size-precheck" ? 5n : 1n;
+      });
+      return;
+    case "inspection-special-mode": {
+      // Portable filesystems may clear setuid/setgid on chmod, so inject the stat bits.
+      const stat = fs.entryStat.bind(fs);
+      fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+        const info = await stat(fd);
+        info.mode |= 0o7000n;
+        return info;
+      };
+      return;
+    }
+    case undefined:
+    default:
+      return;
+  }
+}
+
 const portableInspect: typeof inspectWorkspace = async (fs, path) => {
   const scenario = Bun.argv[5];
+  inspectionFault(fs, scenario);
   if (scenario === "inspection-device" || scenario === "inspection-mount") {
     const root = await rootInode(fs, path);
     const entryStat = fs.entryStat.bind(fs);
@@ -115,7 +182,10 @@ const portableInspect: typeof inspectWorkspace = async (fs, path) => {
       fs.mountId = async (fd): Promise<string> =>
         (await entryStat(fd)).ino === root ? "root" : "foreign";
   }
-  const limits = scenario === "inspection-budget" ? { entries: 2, bytes: 4 } : undefined;
+  const limits =
+    scenario === "inspection-budget" || scenario === "inspection-size-precheck"
+      ? { entries: 2, bytes: 4 }
+      : undefined;
   await inspectWorkspace(fs, path, limits);
 };
 

@@ -61,8 +61,11 @@ export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<{
  * workspace-confined semantics. Both calls must stop mutating when the lease signal aborts.
  */
 export interface WorkspaceApplier {
-  /** Read-only, workspace-confined inspection under exclusive access; never follows symlinks and skips protected components, including the node_modules mount. */
-  inspect?(signal: AbortSignal): Promise<readonly InspectedEntry[]>;
+  /** Confined, read-only inspection under exclusive access. With file hints, nonmatching files may be reported as stale instead of hashed. */
+  inspect?(
+    signal: AbortSignal,
+    wanted?: readonly Pick<ManifestEntry, "path" | "size">[],
+  ): Promise<readonly InspectedEntry[]>;
   /** Recursive removal of protected descendants in stale directories is not yet supported. */
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
@@ -266,6 +269,12 @@ function manifestInput(value: unknown): unknown {
   return copy;
 }
 
+export function validateDesiredManifest(value: unknown): ManifestEntry[] {
+  const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: manifestInput(value) });
+  if (!parsed.success) return reject();
+  return parsed.data.manifest;
+}
+
 function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntry[] } {
   const copy = canonicalInput(value);
   if (
@@ -379,9 +388,7 @@ export class WorkspaceSync {
   ): SyncPlanResponse {
     this.checkLease(leaseState);
     try {
-      const input = manifestInput(desired);
-      const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: input });
-      if (!parsed.success) reject();
+      const manifest = validateDesiredManifest(desired);
       const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
       this.checkLease(leaseState);
       if (this.busy) throw new SyncUnavailable();
@@ -399,7 +406,7 @@ export class WorkspaceSync {
       if (this.ids.has(id)) reject();
       let response: SyncPlanResponse;
       try {
-        response = calculatePlan(this.snapshot, parsed.data.manifest, id, this.stale);
+        response = calculatePlan(this.snapshot, manifest, id, this.stale);
       } catch {
         return reject();
       }
@@ -409,7 +416,7 @@ export class WorkspaceSync {
         lease,
         generation: this.generation,
         response,
-        manifest: parsed.data.manifest,
+        manifest,
       };
       return structuredClone(response);
     } catch (error) {

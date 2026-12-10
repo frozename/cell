@@ -113,10 +113,11 @@ async function linuxMountId(libc: WorkspaceLibc, fd: number): Promise<string> {
   }
 }
 
-function component(name: string): Buffer {
-  if (name === "" || name === "." || name === ".." || name.includes("/") || name.includes("\0"))
+function component(name: string | Buffer): Buffer {
+  const text = typeof name === "string" ? name : name.toString("latin1");
+  if (text === "" || text === "." || text === ".." || text.includes("/") || text.includes("\0"))
     throw new SyncReject();
-  return Buffer.from(name + "\0");
+  return typeof name === "string" ? Buffer.from(name + "\0") : Buffer.concat([name, Buffer.of(0)]);
 }
 
 export function filesystemFailure(code: number): never {
@@ -144,7 +145,7 @@ export class WorkspaceFilesystem {
     this.native.close(fd);
   }
 
-  childDirectory(parentFd: number, name: string): number | undefined {
+  childDirectory(parentFd: number, name: string | Buffer): number | undefined {
     const childFd = this.native.openat(parentFd, component(name), directoryFlags, 0);
     if (childFd >= 0) return childFd;
     const code = this.native.errno();
@@ -423,16 +424,18 @@ export class WorkspaceFilesystem {
       filesystemFailure(this.native.errno());
   }
 
-  removeEntry(parentFd: number, name: string): void {
+  removeEntry(parentFd: number, name: string | Buffer, allowNonEmpty = false): boolean {
     const path = component(name);
-    if (this.native.unlinkat(parentFd, path, 0) === 0) return;
+    if (this.native.unlinkat(parentFd, path, 0) === 0) return true;
     const code = this.native.errno();
-    if (code === os.errno.ENOENT) return;
+    if (code === os.errno.ENOENT) return true;
     if (code !== os.errno.EISDIR && code !== os.errno.EPERM) filesystemFailure(code);
     if (this.native.unlinkat(parentFd, path, this.abi.atRemoveDir) !== 0) {
       const directoryError = this.native.errno();
+      if (allowNonEmpty && directoryError === os.errno.ENOTEMPTY) return false;
       filesystemFailure(directoryError === os.errno.ENOTDIR ? code : directoryError);
     }
+    return true;
   }
 
   setTimestamp(parentFd: number, name: string, ms: number): void {

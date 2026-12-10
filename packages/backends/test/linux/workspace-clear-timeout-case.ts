@@ -49,6 +49,7 @@ test("a clear timeout after commit leaves the lease usable", async () => {
             peakRssKiB: 0,
           }),
         timeoutMs: 10_000,
+        inspectionTimeoutMs: 60_000,
       }),
     );
     if (applier.applyBatch === undefined) throw new Error("missing transaction support");

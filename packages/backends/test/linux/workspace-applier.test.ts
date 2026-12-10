@@ -663,6 +663,8 @@ test("a partial removal can be replanned on the same lease", async () => {
   try {
     await mkdir(join(state.workspace, "dir"));
     await writeFile(join(state.workspace, "dir", "untracked"), "x");
+    const managed = join(state.workspace, "dir", ".git");
+    await mkdir(managed);
     const sync = new WorkspaceSync(
       () => 1,
       () => String(id++),
@@ -684,6 +686,8 @@ test("a partial removal can be replanned on the same lease", async () => {
     expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toEqual(["unpause"]);
     expect(sync.isReady()).toBe(false);
     expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(true);
+    expect((await lstat(managed)).isDirectory()).toBe(true);
+    await cleanup(managed);
     await state.applier.removeEntries(["dir/untracked"]);
     const retry = sync.plan("sync", lease, [], [dir]);
     expect(

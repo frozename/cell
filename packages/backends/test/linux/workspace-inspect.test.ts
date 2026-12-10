@@ -1,9 +1,12 @@
 import {
+  LeaseRuntime,
+  type LeaseState,
   SyncLeaseInvalid,
   SyncQuota,
   SyncReject,
   SyncUnavailable,
   type WorkspaceApplier,
+  type WorkspacePublisher,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -26,6 +29,7 @@ async function withInspector(
     workspace: string;
     root: string;
     argvLog: string;
+    applier: WorkspaceApplier;
     inspect: NonNullable<WorkspaceApplier["inspect"]>;
   }) => Promise<void>,
   settings: Parameters<typeof harness>[0] = {},
@@ -44,8 +48,9 @@ async function withInspector(
       const applier = unit.workspaceApplier;
       const inspect = applier?.inspect?.bind(applier);
       expect(inspect).toBeDefined();
-      if (inspect === undefined) throw new Error("Linux workspace inspector unavailable");
-      await run({ ...state, workspace, inspect });
+      if (applier === undefined || inspect === undefined)
+        throw new Error("Linux workspace inspector unavailable");
+      await run({ ...state, workspace, applier, inspect });
     } finally {
       await unit.cleanup();
     }
@@ -198,13 +203,13 @@ test("returns quota when helper output reaches 32 MiB", async () => {
   );
 });
 
-// Kills: ignoring the staging deadline or treating timeout as malformed output.
+// Kills: ignoring the inspection deadline, using the staging deadline, or treating timeout as malformed output.
 test("returns unavailable on a timed-out inspector", async () => {
   await withInspector(
     async ({ inspect }) => {
       expect(await failure(inspect(active()))).toBeInstanceOf(SyncUnavailable);
     },
-    { workspaceInspectScript: "exec /bin/sleep 5", workspaceStagingTimeoutMs: 100 },
+    { workspaceInspectScript: "exec /bin/sleep 5", workspaceInspectionTimeoutMs: 100 },
   );
 });
 
@@ -222,5 +227,190 @@ test("keeps inspections exclusive and cancels with the lease signal", async () =
       expect(await result).toBeInstanceOf(SyncLeaseInvalid);
     },
     { workspaceInspectScript: ': > "$7/../inspection-ready"; exec /bin/sleep 5' },
+  );
+});
+
+// Kills: dir-mode-drops-special and file-mode-drops-special.
+test("preserves all special mode bits in inspected directories and files", async () => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      await mkdir(join(workspace, "dir"));
+      await writeFile(join(workspace, "file"), "data");
+      await chmod(join(workspace, "dir"), 0o751);
+      await chmod(join(workspace, "file"), 0o640);
+      const entries = await inspect(active());
+      expect(entries.find(({ path }) => path === "dir")).toMatchObject({
+        type: "directory",
+        mode: 0o7751,
+      });
+      expect(entries.find(({ path }) => path === "file")).toMatchObject({
+        type: "file",
+        mode: 0o7640,
+      });
+    },
+    { workspaceInspectScript: 'set -- "$@" inspection-special-mode' },
+  );
+});
+
+// Kills: dir-swap-unchecked.
+test("rejects a directory reopened at a different inode", async () => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      await mkdir(join(workspace, "target"));
+      await mkdir(join(workspace, "alternate"));
+      expect(await failure(inspect(active()))).toBeInstanceOf(SyncReject);
+    },
+    { workspaceInspectScript: 'set -- "$@" inspection-dir-swap' },
+  );
+});
+
+// Kills: file-swap-unchecked, including dropping either the inode or regular type check.
+test.each(["swap", "not-regular"] as const)("rejects file reopen %s", async (variant) => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      await writeFile(join(workspace, "target"), "same size");
+      if (variant === "swap") await writeFile(join(workspace, "alternate"), "different");
+      expect(await failure(inspect(active()))).toBeInstanceOf(SyncReject);
+    },
+    { workspaceInspectScript: `set -- "$@" inspection-file-${variant}` },
+  );
+});
+
+// Kills: size-mismatch-unchecked and size-precheck-removed. Reading the empty file would end below the quota.
+test.each([
+  ["changed", SyncReject],
+  ["precheck", SyncQuota],
+] as const)("handles inspection size %s", async (variant, error) => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      await writeFile(join(workspace, "file"), "");
+      expect(await failure(inspect(active()))).toBeInstanceOf(error);
+    },
+    { workspaceInspectScript: `set -- "$@" inspection-size-${variant}` },
+  );
+});
+
+// Kills: process-duplicate-path.
+test("rejects duplicate paths in successful helper output", async () => {
+  await withInspector(
+    async ({ inspect }) => {
+      expect(await failure(inspect(active()))).toBeInstanceOf(SyncReject);
+    },
+    {
+      workspaceInspectScript: `printf '%s\\n' '{"path":"file","type":"other"}' '{"path":"file","type":"other"}'; exit 0`,
+    },
+  );
+});
+
+// Kills: hashing unrequested or size-mismatched files, or omitting the digest of a matching file.
+test("charges only wanted files with the matching size", async () => {
+  await withInspector(async ({ inspect, workspace }) => {
+    for (const name of ["generated", "resized"]) {
+      const path = join(workspace, name);
+      await writeFile(path, "");
+      await truncate(path, 512 * 1024 * 1024 + 1);
+    }
+    await writeFile(join(workspace, "wanted"), "data");
+    const entries = await inspect(active(), [
+      { path: "resized", size: 4 },
+      { path: "wanted", size: 4 },
+    ]);
+    expect(entries).toHaveLength(3);
+    expect(entries.find(({ path }) => path === "generated")).toEqual({
+      path: "generated",
+      type: "other",
+    });
+    expect(entries.find(({ path }) => path === "resized")).toEqual({
+      path: "resized",
+      type: "other",
+    });
+    expect(entries.find(({ path }) => path === "wanted")).toMatchObject({
+      type: "file",
+      sha256: createHash("sha256").update("data").digest("hex"),
+    });
+  });
+});
+
+// Kills: dropping the threshold flush or the final partial batch when writing NDJSON.
+test("returns complete inspection records across the output buffer boundary", async () => {
+  await withInspector(async ({ inspect, workspace }) => {
+    const names = Array.from({ length: 400 }, (_, i) => `${String(i)}-${"x".repeat(200)}`);
+    for (const name of names) await writeFile(join(workspace, name), "");
+    expect((await inspect(active(), [])).map(({ path }) => path).sort()).toEqual(names.sort());
+  });
+});
+
+async function stickyPlan(protectedName?: string): Promise<void> {
+  const state = await harness({ workspaceSync: true });
+  const workspaceRoot = join(state.root, "workspaces", "sticky");
+  const stale = join(workspaceRoot, "stale");
+  let id = 0;
+  const runtime = new LeaseRuntime({
+    backend: state.backend,
+    leaseId: "sticky",
+    workspaceRoot,
+    kind: "check",
+    limits,
+    leaseState: (): LeaseState => ({ state: "active", expiresAt: 1000 }),
+    now: (): number => 0,
+    nextId: (): string => `plan-${String(++id)}`,
+    workspace: { origin: "restored", manifest: [], ready: false },
+    publish: (): ReturnType<WorkspacePublisher> => Promise.resolve({ commit: (): boolean => true }),
+    allowedEnv: new Set(),
+    isCredentialValue: (): boolean => false,
+  });
+  try {
+    await mkdir(join(stale, "nested"), { recursive: true });
+    await writeFile(join(stale, "nested", "file"), "content");
+    await writeFile(join(stale, "nested", "literal\\name"), "content");
+    const outside = join(state.root, "outside");
+    await writeFile(outside, "sentinel");
+    await symlink(outside, join(stale, "link"));
+    if (protectedName !== undefined) await mkdir(join(stale, "nested", protectedName));
+    await chmod(stale, 0o1755);
+    expect(await runtime.start()).toMatchObject({ ok: true });
+    expect(await runtime.syncPlan([])).toMatchObject({
+      ok: true,
+      reply: { need: [], remove: ["stale"] },
+    });
+    const apply = await runtime.syncApply({ planId: "plan-1", entries: [], bytes: 1024 });
+    if (protectedName === undefined) {
+      expect(apply).toMatchObject({ ok: true });
+      expect(await failure(lstat(stale))).toMatchObject({ code: "ENOENT" });
+      expect(runtime.isReady()).toBe(true);
+    } else {
+      expect(apply).toMatchObject({ ok: false, error: { code: "reject" } });
+      expect((await lstat(join(stale, "nested", protectedName))).isDirectory()).toBe(true);
+      expect(runtime.isReady()).toBe(false);
+    }
+    expect(await readFile(outside, "utf8")).toBe("sentinel");
+  } finally {
+    await runtime.terminate("released");
+    await cleanup(state.root);
+  }
+}
+
+// Kills: descending into a stale sticky directory, using flat removal, or following a stale symlink.
+test("plans one sticky-directory removal and applies it recursively", async () => {
+  await stickyPlan();
+});
+
+// Kills: removing or silently skipping a protected descendant in recursive source removal.
+test.each(["NoDe_MoDuLeS", ".GIT"])("rejects a nested protected %s during apply", async (name) => {
+  await stickyPlan(name);
+});
+
+// Kills: recursing into a same-device directory on a different mount during apply.
+test("recursive removal rejects a nested mount without touching its content", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const foreign = join(workspace, "stale", "foreign");
+      await mkdir(foreign, { recursive: true });
+      const sentinel = join(foreign, "sentinel");
+      await writeFile(sentinel, "mounted");
+      expect(await failure(applier.removeEntries(["stale"]))).toBeInstanceOf(SyncReject);
+      expect(await readFile(sentinel, "utf8")).toBe("mounted");
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-mount' },
   );
 });

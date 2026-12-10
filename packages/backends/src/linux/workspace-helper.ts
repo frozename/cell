@@ -9,6 +9,7 @@ import { linuxWorkspaceFilesystem } from "./workspace-fs.js";
 import { WorkspaceInput } from "./workspace-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
 import { batchExit, stagingReadyByte } from "./workspace-protocol.js";
+import { WorkspaceRemovalTree } from "./workspace-source.js";
 import { runTreeCommand, type TreeCommand, workspaceTreeAction } from "./workspace-tree.js";
 
 function target(path: string): { parts: string[]; name: string } {
@@ -39,6 +40,12 @@ class WorkspaceTransaction {
   }
 
   private async removePaths(workspaceFd: number, paths: readonly string[]): Promise<void> {
+    if (paths.length === 0) return;
+    const { dev } = await this.fs.entryStat(workspaceFd);
+    const id = await this.fs.mountId(workspaceFd);
+    const tree = new WorkspaceRemovalTree(this.fs, { dev, id }, () => {
+      this.input.check();
+    });
     for (const path of paths) {
       await setImmediate();
       this.input.check();
@@ -46,7 +53,8 @@ class WorkspaceTransaction {
       const parentFd = this.fs.pathParent(workspaceFd, parts);
       if (parentFd < 0) continue;
       try {
-        this.fs.removeEntry(parentFd, name);
+        await tree.checkMount(parentFd);
+        await tree.remove(parentFd, name);
         await this.fs.syncDirectory(parentFd);
       } finally {
         this.fs.closeFd(parentFd);
