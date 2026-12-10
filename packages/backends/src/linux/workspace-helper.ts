@@ -243,7 +243,7 @@ async function run(fs: WorkspaceFilesystem, command: TreeCommand): Promise<numbe
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
-      return await workspaceTreeAction(fs, parentFd, action, leaseId, command);
+      return await workspaceTreeAction(fs, parentFd, path, action, leaseId, command);
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();

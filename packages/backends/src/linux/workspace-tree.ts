@@ -23,6 +23,29 @@ export async function runTreeCommand(cmd: string[]): ReturnType<TreeCommand> {
   return { code, stdout };
 }
 
+const mountEscape = new Map([
+  [" ", "\\040"],
+  ["\t", "\\011"],
+  ["\n", "\\012"],
+  ["\\", "\\134"],
+]);
+
+async function assertUnmounted(command: TreeCommand, path: string): Promise<void> {
+  const escaped = path.replaceAll(
+    /[ \t\n\\]/gu,
+    (character) => mountEscape.get(character) ?? character,
+  );
+  const { code, stdout } = await command(["/bin/cat", "/proc/self/mountinfo"]);
+  if (code !== 0 || stdout === "") throw new SyncUnavailable("could not check workspace mounts");
+  for (const line of stdout.split("\n")) {
+    if (line === "") continue;
+    const target = line.split(" ", 5)[4];
+    if (target === undefined) throw new SyncUnavailable("could not check workspace mounts");
+    // Device checks in du and rm do not detect same-device bind mounts.
+    if (target === escaped || target.startsWith(`${escaped}/`)) throw new SyncReject();
+  }
+}
+
 async function count(command: TreeCommand, id: string, flags: string[]): Promise<string> {
   const { code, stdout } = await command(["/usr/bin/du", "-P", "-sx", ...flags, "--", id]);
   const value = /^(\d+)\t/u.exec(stdout)?.[1];
@@ -52,6 +75,7 @@ async function remove(command: TreeCommand, leaseId: string): Promise<void> {
 export async function workspaceTreeAction(
   fs: WorkspaceFilesystem,
   parentFd: number,
+  parentPath: string,
   action: "measure-tree" | "remove-tree",
   leaseId: string | undefined,
   command: TreeCommand,
@@ -65,6 +89,7 @@ export async function workspaceTreeAction(
       // The parent is node-owned and never mounted into a sandbox. Anchor the tools
       // here so a replaced path ancestor cannot retarget traversal.
       fs.enterDirectory(parentFd);
+      await assertUnmounted(command, `${parentPath}/${leaseId}`);
       if (action === "measure-tree") await measure(command, leaseId);
       else await remove(command, leaseId);
     } finally {

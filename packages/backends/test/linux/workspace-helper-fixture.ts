@@ -59,6 +59,15 @@ const portableTreeCommand: TreeCommand = async (argv) => {
   const parent = Bun.argv[3];
   const leaf = argv.at(-1);
   if (parent === undefined || leaf === undefined) throw new Error("missing workspace tree");
+  if (argv[0] === "/bin/cat" && leaf === "/proc/self/mountinfo") {
+    const mountinfo = Bun.file(join(dirname(parent), "tree-mountinfo"));
+    return {
+      code: 0,
+      stdout: (await mountinfo.exists())
+        ? await mountinfo.text()
+        : "20 1 0:30 / / rw - ext4 source rw\n",
+    };
+  }
   await appendFile(join(dirname(parent), "tree-tools.log"), `${argv.join(" ")}\n`);
   if (argv[0] === "/usr/bin/du") {
     return { code: 0, stdout: `${argv.includes("--inodes") ? "1" : "4096"}\t${leaf}\n` };

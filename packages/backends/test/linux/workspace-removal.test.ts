@@ -60,3 +60,30 @@ test("workspace GC refuses symlink leaves, stage IDs and escaping IDs, but toler
     await cleanup(root);
   }
 });
+
+// Kills: trusting device IDs alone and descending into a same-device mount during GC.
+test("workspace GC leaves mounted trees alone without excluding similarly named siblings", async () => {
+  const { root, backend } = await harness({ workspaceSync: true });
+  try {
+    const parent = await realpath(join(root, "workspaces"));
+    const mounted = join(parent, "mounted");
+    const sibling = join(parent, "mounted-other");
+    await mkdir(join(mounted, "nested mount"), { recursive: true });
+    await mkdir(sibling);
+    const sentinel = join(mounted, "nested mount", "keep");
+    await writeFile(sentinel, "kept");
+    const mount = (path: string): string =>
+      `21 20 0:30 / ${path.replaceAll(" ", "\\040")} rw - ext4 source rw\n`;
+    await writeFile(join(root, "tree-mountinfo"), mount(join(mounted, "nested mount")));
+    expect(await rejectionReason(backend.measureWorkspaceTree("mounted"))).toContain("measurement");
+    expect(await rejectionReason(backend.removeWorkspaceTree("mounted"))).toContain("removal");
+    expect(await readFile(sentinel, "utf8")).toBe("kept");
+    await writeFile(join(root, "tree-mountinfo"), mount(mounted));
+    expect(await rejectionReason(backend.measureWorkspaceTree("mounted"))).toContain("measurement");
+    expect(await backend.measureWorkspaceTree("mounted-other")).toEqual({ bytes: 4096, inodes: 1 });
+    await backend.removeWorkspaceTree("mounted-other");
+    expect(await backend.measureWorkspaceTree("mounted-other")).toBeUndefined();
+  } finally {
+    await cleanup(root);
+  }
+});
