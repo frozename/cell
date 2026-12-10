@@ -7,12 +7,7 @@ import {
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import type {
-  AdmissionCatalogue,
-  AdmissionPoolAccounting,
-  ControlPlaneDependencies,
-  ControlUnits,
-} from "../src/index.js";
+import type { AdmissionCatalogue, ControlPlaneDependencies, ControlUnits } from "../src/index.js";
 
 import { catalogue, selectedClass } from "./admission-fixtures.js";
 import {
@@ -53,31 +48,19 @@ const refusalCases: RefusalCase[] = [
   {
     reason: "PoolMemoryExhausted",
     change: ({ deps }): void => {
-      deps.admission.snapshot = (): AdmissionPoolAccounting => ({
-        pool: { memGiB: 0, usedGiB: 0, cpuQuotaPct: 100, slots: { total: 1, used: 0 } },
-        grantedCpuPct: 0,
-        unmeasuredCommitmentsGiB: 0,
-      });
+      deps.admission.poolTotals.memGiB = 0;
     },
   },
   {
     reason: "CpuQuotaExhausted",
     change: ({ deps }): void => {
-      deps.admission.snapshot = (): AdmissionPoolAccounting => ({
-        pool: { memGiB: 10, usedGiB: 0, cpuQuotaPct: 0, slots: { total: 1, used: 0 } },
-        grantedCpuPct: 0,
-        unmeasuredCommitmentsGiB: 0,
-      });
+      deps.admission.poolTotals.cpuQuotaPct = 0;
     },
   },
   {
     reason: "ConcurrencyCap",
     change: ({ deps }): void => {
-      deps.admission.snapshot = (): AdmissionPoolAccounting => ({
-        pool: { memGiB: 10, usedGiB: 0, cpuQuotaPct: 100, slots: { total: 0, used: 0 } },
-        grantedCpuPct: 0,
-        unmeasuredCommitmentsGiB: 0,
-      });
+      deps.admission.poolTotals.slots = 0;
     },
   },
   { reason: "HostMemoryHeadroomLow", change: measurements({ hostMemoryAvailableGiB: 0 }) },
@@ -240,7 +223,7 @@ test.each(["provider", "deadline", "commit"])(
   async (failure) => {
     await using f = setup(({ deps, scheduler }) => {
       if (failure === "provider")
-        deps.admission.snapshot = (): AdmissionPoolAccounting => {
+        deps.admission.unmeasuredCommitmentsGiB = (): number => {
           throw new Error("snapshot failed");
         };
       if (failure === "deadline")

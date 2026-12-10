@@ -86,8 +86,9 @@ const POOL_REFUSAL = `${OCCUPANCY}
     WHEN NOT ${SLOT_FITS} THEN 'ConcurrencyCap'
   END AS reason`;
 
-const LIVE_LEASE = `WHERE id = $id AND state = 'active' AND expiresAtS > $now
+const LIVE = `state = 'active' AND expiresAtS > $now
     AND (busy > 0 OR idleTtlS IS NULL OR lastActivityS > $now - idleTtlS)`;
+const LIVE_LEASE = `WHERE id = $id AND ${LIVE}`;
 const LIVE_WORKSPACE_LEASE = `FROM leases ${LIVE_LEASE}`;
 
 function positive(value: number, name: string): void {
@@ -453,6 +454,43 @@ export class LeaseStore {
     return immediate(this.db, () => this.expire(this.now(), null));
   }
 
+  sweepDue(unconfirmedGraceS: number): Transitions {
+    return this.mutate(null, (now, events) => {
+      const candidates = this.db
+        .query<{ id: string }, [number]>(
+          `SELECT id FROM leases WHERE state = 'active' AND execVerbs IS NULL
+          AND limits IS NOT NULL AND createdAtS <= ?`,
+        )
+        .all(now - unconfirmedGraceS);
+      for (const { id } of candidates) {
+        const lease = this.end(id, null, "released", now);
+        if (lease !== null) events.push(this.emit(lease, "release", now));
+      }
+      return {};
+    });
+  }
+
+  activePoolUsage(pool: string): { slots: number; memGiB: number; cpuPct: number } {
+    return (
+      this.db
+        .query<{ slots: number; memGiB: number; cpuPct: number }, { pool: string; now: number }>(
+          `SELECT COUNT(*) AS slots, TOTAL(memGiB) AS memGiB, COALESCE(SUM(cpuPct), 0) AS cpuPct
+       FROM leases WHERE pool = $pool AND ${LIVE}`,
+        )
+        .all({ pool, now: this.now() })[0] ?? { slots: 0, memGiB: 0, cpuPct: 0 }
+    );
+  }
+
+  activeLeaseCount(client: string): number {
+    return (
+      this.db
+        .query<{ count: number }, { client: string; now: number }>(
+          `SELECT COUNT(*) AS count FROM leases WHERE client = $client AND ${LIVE}`,
+        )
+        .get({ client, now: this.now() })?.count ?? 0
+    );
+  }
+
   list(client: string): LeaseResults {
     return this.mutate(client, () => ({
       leases: this.db
@@ -473,9 +511,8 @@ export class LeaseStore {
   bindExecVerbs(id: string, verbs: SandboxExecClaimsV1["verbs"], now = this.now()): void {
     const bound = this.db
       .query<never, { now: number; id: string; verbs: string }>(
-        `UPDATE leases SET limits = json_object('limits', json(limits), 'execVerbs', json($verbs))
-         ${LIVE_LEASE}
-         AND limits IS NOT NULL AND json_type(limits, '$.execVerbs') IS NULL`,
+        `UPDATE leases SET execVerbs = $verbs ${LIVE_LEASE}
+         AND limits IS NOT NULL AND execVerbs IS NULL`,
       )
       .run({ now, id, verbs: JSON.stringify(verbs) });
     if (bound.changes !== 1) throw new Error("Cannot bind an exec grant to this lease");

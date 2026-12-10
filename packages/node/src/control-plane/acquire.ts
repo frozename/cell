@@ -17,6 +17,7 @@ import type { LeaseStore } from "../lease-store.js";
 import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./types.js";
 
 import { mintExecToken } from "../credentials.js";
+import { retryBusy } from "../lease-transactions.js";
 import { type ControlAuth, forbidden, internalError, reply } from "./auth.js";
 import { type Lifecycle, renderLease } from "./leases.js";
 
@@ -103,6 +104,28 @@ type AcquireContext = {
   notify: () => void;
 };
 
+async function rollbackGrant(context: AcquireContext, { id, client }: StoredLease): Promise<void> {
+  let released;
+  try {
+    released = retryBusy(() => context.store.release(id, client));
+  } catch {
+    const { deps } = context;
+    try {
+      const diagnostic = { kind: "acquire-rollback-failed", leaseId: id } as const;
+      if (deps.onDiagnostic === undefined) console.warn(diagnostic);
+      else deps.onDiagnostic(diagnostic);
+    } catch {
+      // A diagnostic sink must not prevent termination.
+    }
+    // Keep the slot occupied until a later sweep can commit the release and confirm cleanup.
+    await Promise.resolve()
+      .then(() => deps.units.terminate(id, "released"))
+      .catch(() => undefined);
+    return;
+  }
+  await context.lifecycle.transitions(released.transitions);
+}
+
 async function finishGrant(
   context: AcquireContext,
   stored: StoredLease,
@@ -138,11 +161,14 @@ async function finishGrant(
       execToken,
       ssh: deps.sshEndpoint(flavour),
     });
-    if (current.grant?.execVerbs === undefined) store.bindExecVerbs(leaseId, verbs);
+    if (current.grant?.execVerbs === undefined)
+      retryBusy(() => {
+        store.bindExecVerbs(leaseId, verbs);
+      });
     return reply(data);
   } catch {
     // §3.3: "Release, expiry and preemption kill all lease processes".
-    await lifecycle.transitions(store.release(stored.id, stored.client).transitions);
+    await rollbackGrant(context, stored);
     return internalError();
   } finally {
     lifecycle.finished(stored.id);

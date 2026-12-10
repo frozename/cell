@@ -42,6 +42,7 @@ type Fixture = {
 type Setup = Fixture & { plane: ControlPlane; path: string } & AsyncDisposable;
 
 export function fixture(databasePath: string): Fixture {
+  const admission = options();
   const state = { now: 100, calls: 0, restarts: 0, clockCalls: 0 };
   const scheduler = new Scheduler();
   const issued = new Map<string, Uint8Array>();
@@ -75,10 +76,14 @@ export function fixture(databasePath: string): Fixture {
       return new Set();
     },
     admission: {
-      ...options(),
+      gateInputs: admission.gateInputs,
+      thresholds: admission.thresholds,
+      priorityCap: (client) => admission.priorityCap(client),
+      activeLeaseLimit: admission.activeLeaseLimit,
       catalogue,
       scheduler,
       pool: "control",
+      poolTotals: { memGiB: 10, cpuQuotaPct: 100, slots: 1 },
       selectSlot: () => "slot",
     },
     controlKeys: [

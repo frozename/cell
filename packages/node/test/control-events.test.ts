@@ -115,3 +115,21 @@ test("an idle live pull wakes on committed events and close", async () => {
   await f.plane.close();
   expect(await waiting).toEqual({ done: true, value: undefined });
 });
+
+// Kills: deleting the per-row liveness check while delivering a buffered event page.
+test("expiry stops a buffered page after its first event", async () => {
+  await using f = setup(({ deps }) => {
+    deps.eventPageSize = 2;
+  });
+  const events = data(
+    await f.plane.events({
+      ...f.auth({}, { exp: 101 }),
+      signal: new AbortController().signal,
+    }),
+  )[Symbol.asyncIterator]();
+  const { leaseId } = await acquire(f);
+  data(await f.plane.renew(f.auth({ leaseId, ttlS: 10 })));
+  expect((await events.next()).value).toMatchObject({ data: { type: "acquire", leaseId } });
+  f.state.now = 101;
+  expect(await events.next()).toEqual({ done: true, value: undefined });
+});

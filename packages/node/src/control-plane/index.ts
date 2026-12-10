@@ -1,5 +1,7 @@
+import type { AdmissionPoolAccounting } from "../admission-gates.js";
 import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./types.js";
 
+import { createScheduler } from "../admission-scheduler.js";
 import { createAdmissionWithStore } from "../admission-service.js";
 import { LeaseStore } from "../lease-store.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
@@ -52,11 +54,30 @@ function operations(closed: AbortController): Operations {
   return { track, wrap, close };
 }
 
+function poolAccounting(
+  { pool, poolTotals }: ControlPlaneDependencies["admission"],
+  store: LeaseStore,
+): () => Pick<AdmissionPoolAccounting, "pool" | "grantedCpuPct"> {
+  const { memGiB, cpuQuotaPct, slots: total } = poolTotals;
+  return () => {
+    const usage = store.activePoolUsage(pool);
+    return {
+      pool: { memGiB, usedGiB: usage.memGiB, cpuQuotaPct, slots: { total, used: usage.slots } },
+      grantedCpuPct: usage.cpuPct,
+    };
+  };
+}
+
+/**
+ * Owns the database and its restart reconciliation. The embedder must not call createAdmission
+ * or open another LeaseStore on the same database.
+ */
 export function createControlPlane(deps: ControlPlaneDependencies): ControlPlane {
   const wall = (): number => Date.now() / 1000;
   const clock = deps.epochSeconds ?? wall;
   const now = deps.epochSeconds ?? ((): number => Math.floor(wall()));
   const closed = new AbortController();
+  const unconfirmedGraceS = positiveInt(deps.unconfirmedGraceS ?? 60);
   const eventOptions = {
     node: deps.node,
     clock,
@@ -71,17 +92,24 @@ export function createControlPlane(deps: ControlPlaneDependencies): ControlPlane
   // ADR 0006: "The embedder owns the tRPC and SSH transports, including HTTPS/SSE".
   const store = new LeaseStore(deps.databasePath, now, deps.liveLeaseIds?.bind(deps));
   try {
+    const accounting = poolAccounting(deps.admission, store);
     const pending = operations(closed);
     const notify = (): void => {
       eventOptions.wake.wake();
       admission.wake();
     };
-    const lifecycle = createLifecycle(store, deps.units, notify);
+    const lifecycle = createLifecycle(store, deps.units, notify, unconfirmedGraceS);
     const admission = createAdmissionWithStore(
       {
         ...deps.admission,
         databasePath: deps.databasePath,
         catalogue: catalogue.get.bind(catalogue),
+        snapshot: () => ({
+          ...accounting(),
+          unmeasuredCommitmentsGiB: deps.admission.unmeasuredCommitmentsGiB?.() ?? 0,
+        }),
+        activeLeaseCount: store.activeLeaseCount.bind(store),
+        scheduler: deps.admission.scheduler ?? createScheduler(eventOptions.pollMs),
       },
       store,
       (events) => {
@@ -90,13 +118,33 @@ export function createControlPlane(deps: ControlPlaneDependencies): ControlPlane
       },
     );
     const auth = createAuth(deps, now);
-    const { offer, drain } = offerDrainHandlers(auth, deps, catalogue, (draining) => {
-      if (draining) {
-        admission.refuseQueued(catalogue.get().enabled ? "Draining" : "SandboxDisabled");
-      } else {
+    const wake = (): void => {
+      if (closed.signal.aborted) return;
+      let current;
+      try {
+        current = catalogue.get();
+      } catch {
+        // Let each waiting request handle a failing provider through its normal reply path.
         admission.wake();
+        return;
       }
-    });
+      if (!current.enabled) admission.refuseQueued("SandboxDisabled");
+      else if (current.draining) admission.refuseQueued("Draining");
+      else admission.wake();
+    };
+    const { offer, drain } = offerDrainHandlers(
+      auth,
+      deps,
+      catalogue,
+      (draining) => {
+        if (draining) {
+          admission.refuseQueued(catalogue.get().enabled ? "Draining" : "SandboxDisabled");
+        } else {
+          admission.wake();
+        }
+      },
+      () => accounting().pool,
+    );
     const { renew, release, list } = leaseHandlers(auth, store, deps.node, lifecycle, issuer);
     return {
       offer: pending.wrap(offer),
@@ -108,7 +156,13 @@ export function createControlPlane(deps: ControlPlaneDependencies): ControlPlane
       list: pending.wrap(list),
       events: pending.wrap(eventsHandler(auth, store, eventOptions)),
       drain: pending.wrap(drain),
-      sweep: () => (closed.signal.aborted ? Promise.resolve() : pending.track(lifecycle.sweep())),
+      wake,
+      sweep: (): Promise<void> => {
+        if (closed.signal.aborted) return Promise.resolve();
+        const swept = pending.track(lifecycle.sweep());
+        wake();
+        return swept;
+      },
       close: () =>
         pending.close(admission.wake, () => {
           store.close();

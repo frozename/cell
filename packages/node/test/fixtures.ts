@@ -37,6 +37,7 @@ export const clock = (): number => 100;
 
 export function stripFixtureV6(db: Database): void {
   db.run(`
+    ALTER TABLE leases DROP COLUMN execVerbs;
     ALTER TABLE leases DROP COLUMN tag;
     ALTER TABLE leases DROP COLUMN workspaceKey;
     ALTER TABLE leases DROP COLUMN limits;

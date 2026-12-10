@@ -71,6 +71,7 @@ export function createLifecycle(
   store: LeaseStore,
   units: ControlUnits,
   notify: () => void,
+  unconfirmedGraceS: number,
 ): Lifecycle {
   const starting = new Map<string, Promise<Started>>();
   const stopping = new Map<string, Promise<void>>();
@@ -118,7 +119,7 @@ export function createLifecycle(
   }
 
   async function sweep(): Promise<void> {
-    const expired = transitions(store.expireDue().transitions);
+    const expired = transitions(store.sweepDue(unconfirmedGraceS).transitions);
     const pending = store
       .pendingCleanup()
       .flatMap((lease) => (lease.state === "active" ? [] : [stop(lease, lease.state)]));

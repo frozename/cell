@@ -2,7 +2,7 @@ import { type DataPlaneVerb, decodeExecToken, RenewResponseSchema } from "@cell/
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { type AdmissionCatalogue, createControlPlane } from "../src/index.js";
+import { type AdmissionCatalogue, type ControlUnits, createControlPlane } from "../src/index.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { catalogue, selectedClass } from "./admission-fixtures.js";
 import { acquire, acquireInput, data, fixture, setup } from "./control-fixtures.js";
@@ -159,6 +159,64 @@ test("sweep terminates a preempted unit without shortening its expiry", async ()
     expect(data(await plane.list(f.auth({}, { client: grant.client })))).toMatchObject([
       { leaseId: grant.id, expiresAt: 110, state: "preempted" },
     ]);
+  } finally {
+    await plane.close();
+  }
+});
+
+// Kills: waiting for a foreign unit's start before returning Unknown.
+test("foreign renewal returns Unknown while the unit start is still pending", async () => {
+  const entered = Promise.withResolvers<string>();
+  const start = Promise.withResolvers<{ ok: true }>();
+  await using f = setup(({ deps }) => {
+    deps.units.start = ({ leaseId }): ReturnType<ControlUnits["start"]> => {
+      entered.resolve(leaseId);
+      return start.promise;
+    };
+  });
+  const acquiring = f.plane.acquire(f.auth(acquireInput));
+  const leaseId = await entered.promise;
+  const renew = f.plane.renew(f.auth({ leaseId, ttlS: 10 }, { client: "other" }));
+  try {
+    expect(await Promise.race([renew, Bun.sleep(0).then(() => "still waiting")])).toEqual({
+      ok: true,
+      data: { ok: false, reason: "Unknown" },
+    });
+  } finally {
+    start.resolve({ ok: true });
+  }
+  expect(await acquiring).toMatchObject({ ok: true, data: { ok: true } });
+});
+
+// Kills: committing a proposed expiry or renew event when exec token preparation throws.
+test("a mint failure leaves the original expiry and outbox untouched", async () => {
+  let unavailable = false;
+  let failures = 0;
+  using db = temporaryDatabase();
+  const id = "f".repeat(32);
+  const f = fixture(db.path);
+  f.deps.liveLeaseIds = (): ReadonlySet<string> => new Set([id]);
+  f.deps.execVerbs = (): DataPlaneVerb[] => {
+    if (unavailable) {
+      failures++;
+      throw new Error("grant policy unavailable");
+    }
+    return ["hello", "version"];
+  };
+  const store = new LeaseStore(db.path, clock);
+  expect(store.acquire({ ...grant, id }, limits).granted).toBe(true);
+  store.close();
+  const plane = createControlPlane(f.deps);
+  try {
+    unavailable = true;
+    expect(await plane.renew(f.auth({ leaseId: id, ttlS: 20 }, { client: grant.client }))).toEqual({
+      ok: false,
+      error: { code: "INTERNAL_SERVER_ERROR", message: "Internal error" },
+    });
+    expect(failures).toBe(1);
+    using sqlite = new Database(db.path);
+    expect(sqlite.query("SELECT expiresAtS FROM leases").get()).toEqual({ expiresAtS: 110 });
+    expect(sqlite.query("SELECT kind FROM events").all()).toEqual([{ kind: "acquire" }]);
   } finally {
     await plane.close();
   }

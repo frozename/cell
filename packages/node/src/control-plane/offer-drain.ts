@@ -3,6 +3,7 @@ import {
   DrainRequestSchema,
   isOfferedKind,
   OfferRequestSchema,
+  type SandboxOffer,
   SandboxOfferSchema,
 } from "@cell/contract";
 
@@ -35,6 +36,7 @@ export function offerDrainHandlers(
   deps: ControlPlaneDependencies,
   catalogue: Catalogue,
   wakeAdmission: (draining: boolean) => void,
+  pool: () => SandboxOffer["pool"],
 ): Pick<ControlPlane, "offer" | "drain"> {
   return {
     // §3.3: "offer and list are queries. events is a subscription. All other procedures are mutations."
@@ -54,7 +56,7 @@ export function offerDrainHandlers(
           kinds: [...new Set(offered.map(({ kind }) => kind))],
           flavours: flavours.map(({ flavour }) => flavour),
           toolchains: { bun: [...new Set(flavours.flatMap(({ bun }) => bun))] },
-          pool: deps.admission.snapshot().pool,
+          pool: pool(),
           contract: CONTRACT_VERSION,
         }),
       );
