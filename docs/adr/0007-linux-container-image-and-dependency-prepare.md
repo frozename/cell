@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-09
 - Accepted: 2026-12-10
+- Amended: 2026-12-10
 
 ## Context
 
@@ -31,13 +32,19 @@ Expected `Docker-Content-Digest`: `sha256:ec06c3b6cea04192ae6770c434f668ca41d343
 
 **Lease process ordering.** Before creating the fetch unit, kill all lease processes by removing the lease container and proving that it is gone. Block new lease processes until dependency views have been exposed. Lease termination stops the fetch unit. Lease execution retains the class's runtime network policy (§6 item 8), including `--network=none` when that policy is `none`.
 
-**Lockfile policy and integrity.** Accept only the root text `bun.lock`. Reject repositories with only `bun.lockb` in v1, even if its digest matches. Allow only registry tuples at exact versions from configured registries with `sha512` integrity and workspace tuples pointing to members declared in the root manifest. The lockfile's member set must match the manifest's declared member set. Reject all other dependency specifications or tuple shapes, including git, `file:`, link and tarball dependencies, and reject `patchedDependencies` in the lockfile or root manifest. Policy failures return `reject` without quarantine.
+**Lockfile policy and integrity.** Accept only the root text `bun.lock`. Reject repositories with only `bun.lockb` in v1, even if its digest matches. Allow only registry tuples at exact versions from configured registries with `sha512` integrity and workspace tuples pointing to members declared in the root manifest. The lockfile's member set must match the manifest's declared member set. Reject all other dependency specifications or tuple shapes, including git, `file:`, link and tarball dependencies. Policy failures return `reject` without quarantine.
 
-Run `bun install --frozen-lockfile --ignore-scripts` with node-configured settings, ignoring repository `bunfig.toml` and `.npmrc`. Run no repository code or lifecycle scripts. Require `sha512` integrity for every registry package before fetching. The frozen install verifies each fetched artifact against its lockfile integrity. A mismatch fails the fill and nothing is published.
+**Patched dependencies (2026-12-10 amendment).** The original decision rejected `patchedDependencies`. This amendment allows it in the root `package.json` and `bun.lock` because repositories use Bun patches to carry local fixes to registry packages. The two maps must contain the same keys and path values, treating an omitted map as empty. Before cache lookup, return `reject` without quarantine if any member manifest declares `patchedDependencies`. Each key is `<package name>@<exact version without build metadata>` and must name an existing registry package tuple in the lockfile. Each value is a workspace-root-relative UTF-8 POSIX path ending in `.patch`, with no leading slash, empty, `.` or `..` segment, backslash or NUL. No component may be `node_modules` or `.git`, matched ASCII case-insensitively as in sandbox v1 §4.2.
+
+Patch files are dependency inputs. As with the lockfile and manifests, the node must read them confined to the workspace root without following symlinks. Before cache lookup or fetch, enforce node-configured byte caps for each patch file and for their total size. Exceeding either cap is a policy `reject`, not `quota`, and does not trigger quarantine. An invalid map or path, or a missing or non-regular patch file, returns `reject` without quarantine.
+
+Before cache lookup, the node must parse each patch file's unified diff headers (`---`, `+++` and `diff --git`) and interpret each target relative to the patched package's directory in the staged dependency tree. Return `reject` without quarantine if a file has no parseable header or if any target is absolute, contains an empty, `.` or `..` segment, a backslash, a NUL or a `node_modules` or `.git` component (matched ASCII case-insensitively), or would resolve outside that package directory.
+
+Give the fetch unit the patch files at their validated relative paths with the lockfile and manifests, using the same patch bytes that were validated and hashed. Run `bun install --frozen-lockfile --ignore-scripts` with node-configured settings, ignoring repository `bunfig.toml` and `.npmrc`. Bun applies the patches during the frozen install. Run no repository code or lifecycle scripts. Require `sha512` integrity for every registry package before fetching. The frozen install verifies each fetched artifact against its lockfile integrity. A mismatch fails the fill and nothing is published.
 
 **Cache identity.** Derive the workspace namespace from the authenticated client and lease kind, never from `repoKey`, `leaseId` or a caller-supplied namespace. The namespace is lowercase hex SHA-256 of the domain separator `cell.prepare.namespace.v1\0` followed by the client and kind in that order. Encode each field as its UTF-8 byte length in unsigned 64-bit big-endian form, then its UTF-8 bytes. Store entries and scope the exclusive fill lock and quarantine to `(client, namespace, cacheKey)`, never to `cacheKey` alone.
 
-For `linux-container`, the node-defined `cacheKey` is lowercase hex SHA-256. Start with the domain separator `cell.prepare.cacheKey.v1\0` (`\0` denotes a NUL byte in both separators). Append each of the seven contract fields prefixed with its unsigned 64-bit big-endian byte length, in this order:
+For `linux-container`, the node-defined `cacheKey` is lowercase hex SHA-256. Start with the domain separator `cell.prepare.cacheKey.v2\0` (`\0` denotes a NUL byte in both separators). Append each of the eight contract fields prefixed with its unsigned 64-bit big-endian byte length, in this order:
 
 1. Raw lockfile bytes, not the request's digest text.
 2. Exact Bun version.
@@ -46,12 +53,15 @@ For `linux-container`, the node-defined `cacheKey` is lowercase hex SHA-256. Sta
 5. Sandbox architecture from the lease image.
 6. Lease kind.
 7. Node registry configuration identity.
+8. SHA-256 digest of the patch set (32 raw bytes).
 
-Encode the six text fields as UTF-8. The contract fixes the inputs and digest shape, not this encoding. A successful prepare reports `hit: true` if it exposed a published, verified tree for the tuple without running a fetch unit. The tree may already have existed or may have been published by a concurrent filler while this verb waited. Otherwise it reports `hit: false`.
+Encode the six text fields as UTF-8. To compute the patch-set digest, encode the entry count as an unsigned 64-bit big-endian integer, then append the entries in ascending UTF-8 byte order of the key. Encode each entry as its key and path, each prefixed with its unsigned 64-bit big-endian UTF-8 byte length, followed by the 32 raw SHA-256 bytes of the patch file. The empty set encodes as eight zero bytes before hashing, giving the fixed digest `af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc` in hexadecimal. For repositories without patches, the eighth field is always that fixed empty-set digest and the original seven inputs are unchanged. The encoding version changes from `v1` to `v2`, and entries from the previous encoding are not reused. The contract fixes the inputs, the empty-set digest and the 64 lowercase hexadecimal output, not the node-defined encoding.
+
+A successful prepare reports `hit: true` if it exposed a published, verified tree for the tuple without running a fetch unit. The tree may already have existed or may have been published by a concurrent filler while this verb waited. Otherwise it reports `hit: false`.
 
 **Publish and expose.** Stage the dependency tree outside the workspace and publish it atomically only after validation. Exposing a different tree recreates the lease container with read-only binds at `/workspace/node_modules` and at `node_modules` directly under declared workspace member directories where the prepared tree contains them. Recreation terminates all lease processes and resets non-workspace writable state (the `/tmp` and `HOME` tmpfs mounts). Exposing the tree already mounted is a no-op. Clients of process-preserving kinds should prepare before starting background processes. Detach managed views before re-sync without modifying cache contents (§4.2).
 
-A nonzero fetch unit exit, a fetch timeout, an artifact integrity verification failure or a publish-time tree validation failure is a failed build. Return `unavailable` and quarantine the tuple for 600 s. Node-side start failures return `unavailable` without quarantine. A fill aborted because the lease terminated is not a failed build and is not quarantined.
+A nonzero fetch unit exit, a fetch timeout, an artifact integrity verification failure, Bun failing to apply a validated patch, or a publish-time tree validation failure is a failed fill. Return `unavailable` and quarantine the tuple for 600 s. Node-side start failures return `unavailable` without quarantine. A fill aborted because the lease terminated is not a failed fill and is not quarantined.
 
 ### Related boundaries
 
@@ -64,9 +74,11 @@ This decision closes the `linux-container` cache-key scope and Prepare network p
 
 ## Consequences
 
-The base layer is digest-pinned. The apt layer follows Debian, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when the seven cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
+The base layer is digest-pinned. The apt layer follows Debian, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when all eight cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
 
-The frozen install also fails if the root or any member `package.json` disagrees with `bun.lock`. The manifest files are not `cacheKey` inputs. This is a failed build and quarantines the tuple for 600 s. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
+The 2026-12-10 amendment makes a change to patch bytes affect the cache key even if the lockfile is unchanged. Valid patches do not grant lifecycle script execution or broaden fetch access. Even repositories without patches need a new fill before a warm hit is possible under the new encoding.
+
+Other disagreements between the root or member `package.json` and `bun.lock` that cause the frozen install to fail are failed fills and quarantine the tuple for 600 s. The manifest files themselves are not `cacheKey` inputs. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
 
 CI checks only that the image builds and runs Bun 1.4.3; the backend integration test uses its own pinned images. It never pushes the image. Since the Containerfile copies nothing from the repository, the CI image build context is `images/`.
 
