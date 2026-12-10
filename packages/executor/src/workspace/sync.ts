@@ -6,6 +6,8 @@ import {
 } from "@cell/contract";
 import { createHash } from "node:crypto";
 
+import type { InspectedEntry } from "./inspection.js";
+
 import { paxMilliseconds } from "./mtime.js";
 import { calculatePlan } from "./plan.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
@@ -59,6 +61,9 @@ export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<{
  * workspace-confined semantics. Both calls must stop mutating when the lease signal aborts.
  */
 export interface WorkspaceApplier {
+  /** Read-only, workspace-confined inspection under exclusive access; never follows symlinks and skips protected components, including the node_modules mount. */
+  inspect?(signal: AbortSignal): Promise<readonly InspectedEntry[]>;
+  /** Recursive removal of protected descendants in stale directories is not yet supported. */
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
   /**
@@ -292,6 +297,7 @@ export class WorkspaceSync {
   private current: Plan | undefined;
   private readonly ids = new Map<string, number>();
   private snapshot: ManifestEntry[] | undefined;
+  private stale: readonly string[] = [];
   private generation = 0;
   private ready: boolean;
   private busy = false;
@@ -361,7 +367,7 @@ export class WorkspaceSync {
   }
 
   requiresInspection(): boolean {
-    return this.needsInspection;
+    return this.needsInspection || this.snapshot === undefined;
   }
 
   plan(
@@ -369,6 +375,7 @@ export class WorkspaceSync {
     leaseState: () => LeaseState,
     desired: ManifestEntry[],
     inspected?: ManifestEntry[],
+    stale: readonly string[] = [],
   ): SyncPlanResponse {
     this.checkLease(leaseState);
     try {
@@ -382,6 +389,7 @@ export class WorkspaceSync {
         const actual = parseWorkspaceInspection(inspectedInput);
         if (actual === undefined) reject();
         this.snapshot = actual;
+        this.stale = [...stale];
         this.needsInspection = false;
       }
       const id = this.nextId();
@@ -391,7 +399,7 @@ export class WorkspaceSync {
       if (this.ids.has(id)) reject();
       let response: SyncPlanResponse;
       try {
-        response = calculatePlan(this.snapshot, parsed.data.manifest, id);
+        response = calculatePlan(this.snapshot, parsed.data.manifest, id, this.stale);
       } catch {
         return reject();
       }
@@ -621,6 +629,7 @@ export class WorkspaceSync {
       await this.applyAndPublish(plan, entries, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
+      this.stale = [];
       this.needsInspection = false;
       this.ready = true;
       return { applied: entries.length, bytes };
