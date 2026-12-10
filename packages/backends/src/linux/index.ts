@@ -71,7 +71,7 @@ type LaunchControls = Pick<
   "signal" | "afterExit" | "onHostDrainBound" | "onBackendDeadline" | "outputMaxBytes" | "timeoutMs"
 >;
 
-const TIMEOUT_MS = { management: 30_000, cleanup: 2_000 };
+const TIMEOUT_MS = { management: 30_000 };
 // Leave the executor time to fire its deadline before the backend backstop can fire.
 const BACKEND_BACKSTOP_GRACE_MS = 1_000;
 
