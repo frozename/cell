@@ -112,12 +112,14 @@ export function setup(
     ...(useDefaultScheduler ? {} : { scheduler }),
     ...overrides,
   };
+  const { tag, workspaceKey, limits, ...lease } = grant;
   const queue = new AdmissionQueue(config, () => {
     state.commits++;
     return {
       kind: "granted",
       lease: {
-        ...grant,
+        ...lease,
+        grant: { tag, workspaceKey, limits },
         createdAtS: 100,
         expiresAtS: 110,
         lastActivityS: 100,

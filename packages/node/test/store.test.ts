@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import * as entry from "../src/index.js";
 import { LeaseStore } from "../src/lease-store.js";
-import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
+import { clock, grant, grantSnapshot, limits, temporaryDatabase } from "./fixtures.js";
 
 // Kills: admitting over a pool's concurrent slots, memory or CPU, or treating zero CPU as unlimited.
 test("admission is bounded by each pool dimension", () => {
@@ -266,6 +266,7 @@ test("grants persist bounded integer seconds and resource fields", () => {
       state: "active",
       reason: null,
       cleanupPending: false,
+      grant: grantSnapshot,
     },
   ]);
   expect("touch" in store).toBe(false);

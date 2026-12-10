@@ -4,10 +4,17 @@ import {
   type AcquireRequest,
   type Flavour,
   FlavourSchema,
+  LeaseSchema,
+  type NodeSandboxRefusal,
+  NodeSandboxRefusalSchema,
+  OpaqueCursor,
+  type Resources,
+  ResourcesSchema,
   type SandboxKind,
   SandboxKindSchema,
 } from "@cell/contract";
 
+import { MIGRATE_OUTBOX_CURSORS } from "./lease-events-sql.js";
 import { immediate } from "./lease-transactions.js";
 
 const WORKSPACE_COLUMNS = `
@@ -74,6 +81,7 @@ const MIGRATIONS = [
   ) STRICT;
   CREATE INDEX workspace_gc_order ON leases (endedAtS, id)
     WHERE workspaceOwned = 1 AND state IN ('released', 'expired', 'preempted') AND cleanupPending = 0;`,
+  MIGRATE_OUTBOX_CURSORS,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
@@ -95,6 +103,12 @@ export type StoredAdmission = {
   preemptible: boolean;
 };
 
+export type StoredGrantSnapshot = {
+  tag: string;
+  workspaceKey: string;
+  limits: Resources;
+};
+
 export type StoredLease = {
   id: string;
   client: string;
@@ -113,9 +127,11 @@ export type StoredLease = {
   reason: ExpiryReason | null;
   cleanupPending: boolean;
   admission?: StoredAdmission;
+  /** A legacy row without a snapshot cannot be rendered as a contract Lease. */
+  grant: StoredGrantSnapshot | null;
 };
 
-type RawLease = Omit<StoredLease, "cleanupPending" | "admission"> & {
+type RawLease = Omit<StoredLease, "cleanupPending" | "admission" | "grant"> & {
   cleanupPending: 0 | 1;
   busy: number;
   flavour: unknown;
@@ -123,6 +139,9 @@ type RawLease = Omit<StoredLease, "cleanupPending" | "admission"> & {
   preemptible: unknown;
   endedAtS: unknown;
   workspaceOwned: unknown;
+  tag: unknown;
+  workspaceKey: unknown;
+  limits: unknown;
 };
 
 const EVENT_KINDS = [
@@ -134,16 +153,29 @@ const EVENT_KINDS = [
   "cleaned",
   "retire",
   "reap",
+  "oom",
+  "refuse",
 ] as const;
-export type LeaseEvent = {
+type LeaseEventKind = Exclude<(typeof EVENT_KINDS)[number], "refuse">;
+type EventPosition = {
   id: number;
-  leaseId: string;
+  cursor: string;
   client: string;
-  kind: (typeof EVENT_KINDS)[number];
-  reason: string | null;
   atS: number;
+};
+type LifecycleEvent = EventPosition & {
+  kind: LeaseEventKind;
+  leaseId: string;
+  reason: string | null;
   expiresAtS: number | null;
 };
+type RefusalEvent = EventPosition & {
+  kind: "refuse";
+  leaseId: null;
+  reason: NodeSandboxRefusal;
+  expiresAtS: null;
+};
+export type LeaseEvent = LifecycleEvent | RefusalEvent;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -210,6 +242,31 @@ function parseAdmission(
   };
 }
 
+function decodeLimits(json: string): unknown {
+  try {
+    return JSON.parse(json);
+  } catch {
+    throw new Error("Invalid stored lease grant snapshot");
+  }
+}
+
+function parseSnapshot(
+  tag: unknown,
+  workspaceKey: unknown,
+  limits: unknown,
+): StoredGrantSnapshot | null {
+  if (tag === null && workspaceKey === null && limits === null) return null;
+  const parsedTag = LeaseSchema.shape.tag.safeParse(tag);
+  const parsedKey = LeaseSchema.shape.workspaceKey.safeParse(workspaceKey);
+  const parsedLimits = ResourcesSchema.safeParse(
+    typeof limits === "string" ? decodeLimits(limits) : null,
+  );
+  if (!parsedTag.success || !parsedKey.success || !parsedLimits.success) {
+    throw new Error("Invalid stored lease grant snapshot");
+  }
+  return { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
+}
+
 export function parseLease(row: unknown): StoredLease {
   if (!isRecord(row) || !validGrant(row) || !validLifecycle(row)) {
     throw new Error("Invalid stored lease row");
@@ -222,6 +279,9 @@ export function parseLease(row: unknown): StoredLease {
     preemptible,
     endedAtS: _endedAtS,
     workspaceOwned: _workspaceOwned,
+    tag,
+    workspaceKey,
+    limits,
     ...lease
   } = row;
   const admission = parseAdmission(flavour, effectivePriority, preemptible);
@@ -229,27 +289,58 @@ export function parseLease(row: unknown): StoredLease {
     ...lease,
     cleanupPending: cleanupPending === 1,
     ...(admission === undefined ? {} : { admission }),
+    grant: parseSnapshot(tag, workspaceKey, limits),
   };
 }
 
-function validEvent(row: Record<string, unknown>): row is LeaseEvent {
-  const { id, leaseId, client, kind, reason, atS, expiresAtS } = row;
-  return (
-    isPositiveInteger(id) &&
-    isText(leaseId) &&
-    isText(client) &&
-    EVENT_KINDS.some((candidate) => candidate === kind) &&
-    (reason === null || isText(reason)) &&
-    isInteger(atS) &&
-    (expiresAtS === null || isInteger(expiresAtS))
-  );
+function parseEventPosition({ id, client, atS, cursor }: Record<string, unknown>): EventPosition {
+  const decoded = OpaqueCursor.safeParse(cursor);
+  if (!isPositiveInteger(id) || typeof client !== "string" || !isInteger(atS) || !decoded.success) {
+    throw new Error("Invalid lease event row");
+  }
+  return { id, client, atS, cursor: decoded.data };
+}
+
+function parseEventExpiry(kind: LeaseEventKind, expiresAtS: unknown): number | null {
+  if (kind === "acquire" || kind === "renew") {
+    if (isInteger(expiresAtS)) return expiresAtS;
+  } else if (expiresAtS === null) {
+    return null;
+  }
+  throw new Error("Invalid lease event row");
+}
+
+function parseRefusal(
+  position: EventPosition,
+  { leaseId, reason, expiresAtS }: Record<string, unknown>,
+): RefusalEvent {
+  const refusal = NodeSandboxRefusalSchema.safeParse(reason);
+  if (
+    leaseId !== null ||
+    expiresAtS !== null ||
+    !refusal.success ||
+    !LeaseSchema.shape.client.safeParse(position.client).success
+  ) {
+    throw new Error("Invalid lease event row");
+  }
+  return { ...position, kind: "refuse", leaseId, reason: refusal.data, expiresAtS };
 }
 
 export function parseEvent(row: unknown): LeaseEvent {
-  if (!isRecord(row) || !validEvent(row)) {
+  if (!isRecord(row)) throw new Error("Invalid lease event row");
+  const position = parseEventPosition(row);
+  const { leaseId, reason, expiresAtS } = row;
+  const kind = EVENT_KINDS.find((candidate) => candidate === row["kind"]);
+  if (kind === "refuse") return parseRefusal(position, row);
+  if (
+    kind === undefined ||
+    !isText(position.client) ||
+    !isText(leaseId) ||
+    (reason !== null && !isText(reason))
+  ) {
     throw new Error("Invalid lease event row");
   }
-  return row;
+  return { ...position, kind, leaseId, reason, expiresAtS: parseEventExpiry(kind, expiresAtS) };
 }
 
 function schemaVersion(db: Database): number {
