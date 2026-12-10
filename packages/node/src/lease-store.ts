@@ -1,8 +1,9 @@
-import type { ManifestEntry } from "@cell/contract";
+import type { ManifestEntry, NodeSandboxRefusal } from "@cell/contract";
 
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
+import { FIND_VISIBLE_EVENT, INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
   type ExpiryReason,
   isFiniteMemory,
@@ -13,6 +14,7 @@ import {
   migrate,
   parseEvent,
   parseLease,
+  type StoredGrantSnapshot,
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate, retryBusy } from "./lease-transactions.js";
@@ -32,7 +34,8 @@ export type AcquireLeaseInput = Pick<
   | "maxTtlS"
   | "idleTtlS"
   | "admission"
-> & { ttlS: number };
+> &
+  StoredGrantSnapshot & { ttlS: number };
 
 export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
 
@@ -67,11 +70,11 @@ const ACQUIRE = `${OCCUPANCY}
   INSERT INTO leases (
     id, client, kind, class, pool, slot, memGiB, cpuPct,
     createdAtS, expiresAtS, maxTtlS, idleTtlS, lastActivityS, state,
-    flavour, effectivePriority, preemptible, workspaceOwned
+    flavour, effectivePriority, preemptible, workspaceOwned, tag, workspaceKey, limits
   )
   SELECT $id, $client, $kind, $class, $pool, $slot, $memGiB, $cpuPct,
     $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active',
-    $flavour, $effectivePriority, $preemptible, 1
+    $flavour, $effectivePriority, $preemptible, 1, $tag, $workspaceKey, $limits
   WHERE ${MEMORY_FITS} AND ${CPU_FITS} AND ${SLOT_FITS}
   ON CONFLICT (id) DO NOTHING
   RETURNING *`;
@@ -204,18 +207,13 @@ export class LeaseStore {
 
   private emit(
     lease: StoredLease,
-    kind: LeaseEvent["kind"],
+    kind: Exclude<LeaseEvent["kind"], "refuse">,
     now: number,
     reason: string | null = null,
   ): LeaseEvent {
     return parseEvent(
       this.db
-        .query(
-          `
-      INSERT INTO events (leaseId, client, kind, reason, atS, expiresAtS)
-      VALUES (?, ?, ?, ?, ?, ?) RETURNING *
-    `,
-        )
+        .query(INSERT_LEASE_EVENT)
         .get(
           lease.id,
           lease.client,
@@ -224,6 +222,14 @@ export class LeaseStore {
           now,
           kind === "acquire" || kind === "renew" ? lease.expiresAtS : null,
         ),
+    );
+  }
+
+  recordRefusal(client: string, reason: NodeSandboxRefusal): LeaseEvent {
+    return immediate(this.db, () =>
+      parseEvent(
+        this.db.query(INSERT_LEASE_EVENT).get(null, client, "refuse", reason, this.now(), null),
+      ),
     );
   }
 
@@ -303,7 +309,16 @@ export class LeaseStore {
       if (!isInteger(now + input.maxTtlS)) {
         throw new Error("Invalid maximum expiry in epoch seconds");
       }
-      const { ttlS, admission, pool, slot, cpuPct, memGiB, ...grant } = input;
+      const {
+        ttlS,
+        admission,
+        pool,
+        slot,
+        cpuPct,
+        memGiB,
+        limits: grantedResources,
+        ...grant
+      } = input;
       const budget = {
         pool,
         slot,
@@ -319,6 +334,7 @@ export class LeaseStore {
         this.db.query(ACQUIRE).get({
           ...grant,
           ...budget,
+          limits: JSON.stringify(grantedResources),
           now,
           expiry: now + Math.min(ttlS, input.maxTtlS),
           flavour: admission?.flavour ?? null,
@@ -436,7 +452,12 @@ export class LeaseStore {
     }));
   }
 
-  /** Internal outbox positions are not the contract's opaque, per-client cursors. */
+  resolveCursor(client: string, cursor: string): number | undefined {
+    const event = this.db.query(FIND_VISIBLE_EVENT).get(cursor, client);
+    return event === null ? undefined : parseEvent(event).id;
+  }
+
+  /** Internal outbox paging includes bookkeeping events and must not be exposed as-is. */
   readEvents(client: string, afterId: number, limit: number): LeaseEvent[] {
     if (!isInteger(afterId) || afterId < 0) {
       throw new Error("Invalid lease event cursor");

@@ -2,6 +2,7 @@ import type { WorkspaceTreeUsage } from "@cell/executor";
 import type { Database } from "bun:sqlite";
 
 import { isCount } from "./admission-gates.js";
+import { INSERT_REAP_EVENT } from "./lease-events-sql.js";
 import {
   isInteger,
   type LeaseEvent,
@@ -153,17 +154,7 @@ export class WorkspaceGcStore {
         .get(now, id);
       if (row === null) return undefined;
       const usage = decodeUsage(row);
-      const event = parseEvent(
-        this.db
-          .query(
-            `
-            INSERT INTO events (leaseId, client, kind, atS)
-            SELECT id, client, 'reap', ? FROM leases WHERE id = ?
-            RETURNING *
-          `,
-          )
-          .get(now, id),
-      );
+      const event = parseEvent(this.db.query(INSERT_REAP_EVENT).get(now, id));
       return { usage, event };
     });
   }
