@@ -69,3 +69,12 @@ test("sorts changes by UTF-8 bytes", () => {
     ).need,
   ).toEqual(["z", "é"]);
 });
+
+// Kills: dropping stale paths or returning duplicate, protected, or incorrectly ordered removals.
+test("unions stale source paths into removals", () => {
+  expect(calculatePlan([file], [], "plan", ["é", "file", "z", ".git/config"]).remove).toEqual([
+    "file",
+    "z",
+    "é",
+  ]);
+});
