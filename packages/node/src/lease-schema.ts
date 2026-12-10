@@ -46,7 +46,17 @@ const MIGRATIONS = [
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
-const EXPIRY_REASONS = ["absolute", "idle", "unit_missing", "workspace_unrecoverable"] as const;
+const EXPIRY_REASONS = [
+  "absolute",
+  "idle",
+  "unit_missing",
+  "workspace_unrecoverable",
+  "workspace_publish_pending",
+  "workspace_marker_check_failed",
+  "workspace_row_missing",
+  "workspace_row_corrupt",
+  "workspace_unready",
+] as const;
 export type ExpiryReason = (typeof EXPIRY_REASONS)[number];
 export type StoredAdmission = {
   flavour: Flavour;

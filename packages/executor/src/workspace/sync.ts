@@ -271,8 +271,7 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
  * release, expiry or preemption and remains aborted thereafter. nextId must never
  * return an identifier it has returned before. remainingStorage returns bytes.
  * initial describes the actual workspace snapshot; ready indicates whether it is
- * usable. To restore a workspace, pass its manifest and readiness after recovery
- * has verified them. After invalidation, inspected must describe the actual workspace
+ * usable. After invalidation, inspected must describe the actual workspace
  * snapshot before a new plan can be issued. beforeMutation must durably invalidate
  * readiness for the authenticated lease and throw if it cannot do so.
  */
@@ -309,6 +308,30 @@ export class WorkspaceSync {
     this.snapshot = structuredClone([...initial]);
     this.ready = ready;
     this.beforeMutation = beforeMutation;
+  }
+
+  /** Construct from a snapshot whose lease and retained state have passed recovery. Plans are not restored. */
+  static restore(
+    snapshot: { readonly manifest: readonly ManifestEntry[]; readonly ready: boolean },
+    options: {
+      now: () => number;
+      nextId: () => string;
+      applier: WorkspaceApplier;
+      publish: WorkspacePublisher;
+      remainingStorage?: () => number;
+      beforeMutation?: (lease: string) => void;
+    },
+  ): WorkspaceSync {
+    return new WorkspaceSync(
+      options.now,
+      options.nextId,
+      options.applier,
+      options.publish,
+      snapshot.manifest,
+      snapshot.ready,
+      options.remainingStorage,
+      options.beforeMutation,
+    );
   }
 
   isReady(): boolean {
@@ -483,13 +506,31 @@ export class WorkspaceSync {
     }
   }
 
+  private prepareMutation(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    bytes: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): void {
+    // Once admitted, even an apply that fails validation must remain unready after restart.
+    this.beforeMutation?.(plan.lease);
+    validateArchive(plan, entries, bytes);
+    this.checkLease(leaseState, signal);
+    this.ready = false;
+    this.generation += 1;
+    this.needsInspection = true;
+  }
+
   private async applyAndPublish(
     plan: Plan,
     entries: readonly ArchiveEntry[],
+    bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<void> {
     if (this.applier.applyBatch !== undefined) {
+      this.prepareMutation(plan, entries, bytes, leaseState, signal);
       await this.applier.applyBatch(plan.response.remove, entries, signal, async (active) => {
         const manifest = await this.stageManifest(plan, leaseState, active);
         return {
@@ -503,6 +544,7 @@ export class WorkspaceSync {
       });
       return;
     }
+    this.prepareMutation(plan, entries, bytes, leaseState, signal);
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
     await this.untilTermination(this.applier.installEntries(entries, signal), signal);
@@ -548,13 +590,7 @@ export class WorkspaceSync {
     this.busy = true;
     this.ready = false;
     try {
-      this.beforeMutation?.(lease);
-      validateArchive(plan, entries, bytes);
-      this.checkLease(leaseState, signal);
-      this.ready = false;
-      this.generation += 1;
-      this.needsInspection = true;
-      await this.applyAndPublish(plan, entries, leaseState, signal);
+      await this.applyAndPublish(plan, entries, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.needsInspection = false;

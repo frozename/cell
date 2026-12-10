@@ -16,7 +16,7 @@ import {
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate, retryBusy } from "./lease-transactions.js";
-import { parseWorkspace, type WorkspaceState } from "./workspace-state.js";
+import { parseWorkspace, type WorkspaceRecord, type WorkspaceState } from "./workspace-state.js";
 
 export type AcquireLeaseInput = Pick<
   StoredLease,
@@ -119,20 +119,21 @@ function optionalLease(row: unknown): StoredLease | null {
 
 type RecoveryBackend = Pick<IsolationBackend, "hasUnfinishedWorkspacePublish">;
 type ResolveBackend = (lease: StoredLease) => RecoveryBackend | undefined;
+type PublishProbeFailure =
+  "workspace_unrecoverable" | "workspace_publish_pending" | "workspace_marker_check_failed";
 
-async function publishIsClear(
+async function probeWorkspacePublish(
   lease: StoredLease,
   resolveBackend: ResolveBackend,
-): Promise<boolean> {
+): Promise<PublishProbeFailure | null> {
   try {
     const backend = resolveBackend(lease);
-    return (
-      backend !== undefined &&
-      (backend.hasUnfinishedWorkspacePublish === undefined ||
-        !(await backend.hasUnfinishedWorkspacePublish(lease.id)))
-    );
+    if (backend === undefined) return "workspace_unrecoverable";
+    return (await backend.hasUnfinishedWorkspacePublish?.(lease.id)) === true
+      ? "workspace_publish_pending"
+      : null;
   } catch {
-    return false;
+    return "workspace_marker_check_failed";
   }
 }
 
@@ -453,6 +454,11 @@ export class LeaseStore {
 
   /** Readiness is meaningful only after checking the authenticated lease is live. */
   loadWorkspace(id: string): WorkspaceState {
+    const workspace = this.readWorkspace(id);
+    return workspace.ready ? workspace : { manifest: [], ready: false };
+  }
+
+  private readWorkspace(id: string): WorkspaceRecord {
     return parseWorkspace(
       this.db.query("SELECT manifest, ready, generation FROM workspaces WHERE leaseId = ?").get(id),
     );
@@ -489,7 +495,7 @@ export class LeaseStore {
     });
   }
 
-  /** After restart reconciliation and before admitting operations, restore only proven snapshots. */
+  /** Run after restart reconciliation, with workspace operations excluded until recovery completes. */
   async recoverWorkspaces(
     resolveBackend: ResolveBackend,
   ): Promise<ReadonlyMap<string, WorkspaceState>> {
@@ -497,20 +503,21 @@ export class LeaseStore {
       .query("SELECT * FROM leases WHERE state = 'active'")
       .all()
       .map(parseLease);
-    const checked = new Map<string, boolean>();
+    const checked = new Map<string, PublishProbeFailure | null>();
     for (const lease of candidates) {
-      checked.set(lease.id, await publishIsClear(lease, resolveBackend));
+      checked.set(lease.id, await probeWorkspacePublish(lease, resolveBackend));
     }
     return this.mutate(null, (now, events) => {
       const restored = new Map<string, WorkspaceState>();
       const active = this.db.query("SELECT id FROM leases WHERE id = ? AND state = 'active'");
-      for (const [id, clear] of checked) {
+      for (const [id, failure] of checked) {
         if (active.get(id) === null) continue;
-        const workspace = this.loadWorkspace(id);
-        if (clear && workspace.ready) {
+        const workspace =
+          failure === null ? this.readWorkspace(id) : { ready: false as const, reason: failure };
+        if (workspace.ready) {
           restored.set(id, workspace);
         } else {
-          const lease = this.end(id, null, "expired", "workspace_unrecoverable");
+          const lease = this.end(id, null, "expired", workspace.reason);
           if (lease !== null) {
             this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
             events.push(this.emit(lease, "expire", now, lease.reason));
