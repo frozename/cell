@@ -69,6 +69,105 @@ test("build may fetch and an unavailable fill restores the previous views withou
   expect(store.failures.size).toBe(0);
 });
 
+// Kills: leaving the lease suspended after a thrown fill or skipping exposure of a different warm view.
+test("a thrown fill restores mounted views and a subsequent warm prepare exposes its views", async () => {
+  const { calls, ctx, preparer, retired, store, tuple, views } = scenario();
+  const previous = { ...views, cacheKey: "d".repeat(64) };
+  await preparer.expose(previous);
+  calls.length = 0;
+  let mounted = preparer.currentViews();
+  preparer.onFill = (): Promise<FillOutcome> => {
+    mounted = preparer.currentViews();
+    return Promise.reject(new Error("unexpected fill failure"));
+  };
+  expect(await runPrepare(ctx)).toMatchObject(unavailable);
+  expect(mounted).toBeNull();
+  expect(calls).toEqual(["readInputs", "suspend", "fill", "expose"]);
+  expect(preparer.currentViews()).toEqual(previous);
+  expect(store.failures.size).toBe(0);
+  expect(retired).toEqual([]);
+
+  store.recordEntry(tuple, stored, 0);
+  calls.length = 0;
+  expect(await runPrepare(ctx)).toEqual({
+    ok: true,
+    reply: { cacheKey: tuple.cacheKey, hit: true },
+  });
+  expect(calls).toEqual(["readInputs", check, "expose", "touch", "setView"]);
+  expect(preparer.exposed).toEqual([previous, previous, views]);
+});
+
+// Kills: treating a generic restoration failure as safe or trusting cached views while suspended.
+test("an unproven restore retires the slot and never reports the suspended views as exposed", async () => {
+  const { calls, ctx, preparer, retired, store, views } = scenario();
+  await preparer.expose(views);
+  calls.length = 0;
+  preparer.onFill = (): Promise<FillOutcome> =>
+    Promise.reject(new Error("unexpected fill failure"));
+  preparer.onExpose = (): never => {
+    throw new Error("unexpected restore failure");
+  };
+  expect(await runPrepare(ctx)).toMatchObject(unavailable);
+  expect(calls).toEqual(["readInputs", "suspend", "fill", "expose"]);
+  expect(retired).toHaveLength(1);
+  expect(preparer.currentViews()).toBeNull();
+  expect(store.failures.size).toBe(0);
+});
+
+// Kills: treating the last mounted views as still exposed after suspension.
+test("a warm hit re-exposes identical views when suspension removed them", async () => {
+  const { calls, ctx, preparer, store, tuple, views } = scenario();
+  await preparer.expose(views);
+  await preparer.suspend();
+  store.recordEntry(tuple, stored, 0);
+  calls.length = 0;
+  expect(await runPrepare(ctx)).toEqual({
+    ok: true,
+    reply: { cacheKey: tuple.cacheKey, hit: true },
+  });
+  expect(calls).toEqual(["readInputs", check, "expose", "touch", "setView"]);
+  expect(preparer.exposed).toEqual([views, views]);
+});
+
+// Kills: restoring a lease container while cleanup of the fetch unit cannot be proven.
+test("a fill that reports an unproven fetch unit retires without exposing", async () => {
+  const { calls, ctx, preparer, retired, store } = scenario();
+  preparer.onFill = (): Promise<FillOutcome> =>
+    Promise.reject(new Error("slot must be retired: fetch not removed"));
+  expect(await runPrepare(ctx)).toMatchObject(unavailable);
+  expect(calls).toEqual(["readInputs", "suspend", "fill"]);
+  expect(retired).toHaveLength(1);
+  expect(store.failures.size).toBe(0);
+});
+
+// Kills: restoring views when fill throws after lease termination or discarding the abort reason.
+test("a thrown fill on an aborted lease does not restore views", async () => {
+  const { calls, ctx, controller, preparer, retired, store, views } = scenario();
+  preparer.views = views;
+  preparer.onFill = (): Promise<FillOutcome> => {
+    controller.abort("preempted");
+    return Promise.reject(new Error("fetch stopped"));
+  };
+  expect(await runPrepare(ctx)).toEqual({ ok: false, error: execErrors.preempted });
+  expect(calls).toEqual(["readInputs", "suspend", "fill"]);
+  expect(retired).toEqual([]);
+  expect(store.failures.size).toBe(0);
+});
+
+// Kills: requiring a live lease before recording a tree already published by fill.
+test("a successful fill is recorded even when the lease ends before exposure", async () => {
+  const { calls, ctx, controller, lease, preparer, store, tuple } = scenario();
+  preparer.onFill = (): Promise<FillOutcome> => {
+    lease.error = execErrors.lease_invalid;
+    controller.abort(lease.error.code);
+    return Promise.resolve(built);
+  };
+  expect(await runPrepare(ctx)).toEqual({ ok: false, error: execErrors.lease_invalid });
+  expect(calls).toEqual(["readInputs", "suspend", "fill", "recordEntry"]);
+  expect(store.entry(tuple)).toMatchObject({ manifestSha256: built.manifestSha256 });
+  expect(store.views.has(ctx.leaseId)).toBe(false);
+});
+
 // Kills: skipping restoration, wrong duration or boundary, and quarantining by key rather than tuple.
 test("failed builds restore previous views and quarantine only their tuple for 600 seconds", async () => {
   const { calls, clock, ctx, preparer, store, tuple, views } = scenario();
@@ -205,15 +304,17 @@ test("a lease preempted while waiting returns before the other lease releases it
   next();
 });
 
-// Kills: reusing the key's views for a different namespace or a different member set.
-test.each(["namespace", "members"])(
-  "matching cache keys do not hide a mismatch in view %s",
+// Kills: reusing views with a different namespace, member set, or cache key.
+test.each(["namespace", "members", "cacheKey"])(
+  "a warm hit does not hide a mismatch in view %s",
   async (field) => {
     const { ctx, preparer, store, tuple, views } = scenario();
     preparer.views =
       field === "namespace"
         ? { ...views, namespace: "e".repeat(64) }
-        : { ...views, members: views.members.slice(1) };
+        : field === "members"
+          ? { ...views, members: views.members.slice(1) }
+          : { ...views, cacheKey: "d".repeat(64) };
     store.recordEntry(tuple, stored, 0);
     expect(await runPrepare(ctx)).toEqual({
       ok: true,
@@ -222,6 +323,52 @@ test.each(["namespace", "members"])(
     expect(preparer.exposed).toEqual([views]);
   },
 );
+
+// Kills: entering the hit path after the lease ends during the shared cache check.
+test("termination during the shared check prevents any exposure or fill", async () => {
+  const { calls, ctx, controller, lease, preparer, store, tuple } = scenario();
+  store.recordEntry(tuple, stored, 0);
+  calls.length = 0;
+  preparer.onCheckEntry = (): void => {
+    lease.error = execErrors.preempted;
+    controller.abort(lease.error.code);
+  };
+  expect(await runPrepare(ctx)).toEqual({ ok: false, error: execErrors.preempted });
+  expect(calls).toEqual(["readInputs", check]);
+});
+
+// Kills: suspending the lease and attempting a refill after termination during discard.
+test("termination during discard permits bookkeeping but stops the refill", async () => {
+  const { calls, ctx, controller, lease, preparer, store, tuple } = scenario();
+  store.recordEntry(tuple, stored, 0);
+  calls.length = 0;
+  preparer.check = "corrupt";
+  preparer.onDiscard = (): void => {
+    lease.error = execErrors.lease_invalid;
+    controller.abort(lease.error.code);
+  };
+  expect(await runPrepare(ctx)).toEqual({ ok: false, error: execErrors.lease_invalid });
+  expect(calls).toEqual(["readInputs", check, check, "discard", "removeEntry"]);
+  expect(store.entry(tuple)).toBeUndefined();
+});
+
+// Kills: running input policy or any cache operation after termination during readInputs.
+test("termination during input collection prevents input validation and cache work", async () => {
+  const { calls, ctx, controller, lease, preparer } = scenario();
+  preparer.dependencyInputs = {
+    ...inputs,
+    get lockfile(): typeof lockfile {
+      calls.push("inspectLockfile");
+      return lockfile;
+    },
+  };
+  preparer.onReadInputs = (): void => {
+    lease.error = execErrors.preempted;
+    controller.abort(lease.error.code);
+  };
+  expect(await runPrepare(ctx)).toEqual({ ok: false, error: execErrors.preempted });
+  expect(calls).toEqual(["readInputs"]);
+});
 
 // Kills: losing a retirement-required error from suspend or exposure, or reporting success anyway.
 test.each(["suspend", "expose"])("an unproven %s retires the slot", async (stage) => {

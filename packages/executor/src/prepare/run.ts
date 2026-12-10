@@ -12,6 +12,7 @@ import {
   type DependencyPreparer,
   type DependencyViews,
   type EntryCheck,
+  type FillOutcome,
   PrepareInputError,
   type PrepareNetwork,
   type ValidatedInputs,
@@ -43,6 +44,7 @@ type PreparedRun = WithPreparer & {
 };
 const quarantineS = 600;
 const unavailable = { ...execErrors.unavailable, message: "Dependency prepare unavailable" };
+const unprovenSlot = "Dependency prepare could not prove slot state";
 
 function failed(error: DataPlaneError): PrepareResult {
   return { ok: false, error };
@@ -116,23 +118,39 @@ function permitsFetch({ preparer, kind, prepareNetwork }: PreparedRun): boolean 
 }
 
 async function fill(ctx: PreparedRun): Promise<PrepareResult> {
-  const { preparer, tuple, views, store, inputs, signal, nowS } = ctx;
+  const { preparer, tuple, views, store, nowS } = ctx;
   const previous = preparer.currentViews();
   await preparer.suspend();
-  requireLive(ctx);
-  const result = await preparer.fill(tuple, inputs, signal);
-  requireLive(ctx);
-  if (!result.ok) {
+  try {
+    requireLive(ctx);
+    const result = await attemptFill(ctx);
+    if (result.ok) {
+      const { manifestSha256, bytes, inodes } = result;
+      store.recordEntry(tuple, { manifestSha256, bytes, inodes }, nowS());
+      requireLive(ctx);
+      await preparer.expose(views);
+      requireLive(ctx);
+      return exposed(ctx, false);
+    }
+    requireLive(ctx);
     if (result.reason === "build_failed")
       store.quarantine(tuple, nowS() + quarantineS, result.reason);
     await preparer.expose(previous);
-    return failed(termination(ctx) ?? unavailable);
+    return failed(unavailable);
+  } catch (error) {
+    if (error instanceof PrepareStopped) throw error;
+    ctx.retire(unprovenSlot);
+    return failed(unavailable);
   }
-  const { manifestSha256, bytes, inodes } = result;
-  store.recordEntry(tuple, { manifestSha256, bytes, inodes }, nowS());
-  await preparer.expose(views);
-  requireLive(ctx);
-  return exposed(ctx, false);
+}
+
+async function attemptFill({ preparer, tuple, inputs, signal }: PreparedRun): Promise<FillOutcome> {
+  try {
+    return await preparer.fill(tuple, inputs, signal);
+  } catch (error) {
+    if (error instanceof PrepareStopped || needsRetirement(error)) throw error;
+    return { ok: false, reason: "unavailable", detail: unavailable.message };
+  }
 }
 
 async function sharedHit(ctx: PreparedRun): Promise<PrepareResult | undefined> {
@@ -209,7 +227,7 @@ export async function runPrepare(ctx: RunPrepareContext): Promise<PrepareResult>
     const ended = termination(ctx);
     return ended === undefined ? result : failed(ended);
   } catch (error) {
-    if (needsRetirement(error)) ctx.retire("Dependency prepare could not prove slot state");
+    if (needsRetirement(error)) ctx.retire(unprovenSlot);
     const ended = termination(ctx);
     if (ended !== undefined) return failed(ended);
     if (error instanceof PrepareStopped) return failed(error.error);

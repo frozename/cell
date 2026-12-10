@@ -25,6 +25,39 @@ test("readers share a tuple, but a writer waits for both", async () => {
   expect(active).toBe(true);
 });
 
+// Kills: counting a repeated release against another reader on the same tuple.
+test("releasing one reader twice cannot admit a writer while another reader holds", async () => {
+  const locks = new TupleLocks();
+  const releaseA = await locks.shared(tuple, signal);
+  const releaseB = await locks.shared(tuple, signal);
+  let active = false;
+  const writer = locks.exclusive(tuple, signal).then((release) => {
+    active = true;
+    return release;
+  });
+  releaseA();
+  releaseA();
+  await Promise.resolve();
+  expect(active).toBe(false);
+  releaseB();
+  const releaseWriter = await writer;
+  expect(active).toBe(true);
+  releaseWriter();
+});
+
+// Kills: keeping an idle tuple's lock state after the last holder releases.
+test("state is retained only while a tuple has a holder or a waiter", async () => {
+  const locks = new TupleLocks();
+  const releaseReader = await locks.shared(tuple, signal);
+  const writer = locks.exclusive(tuple, signal);
+  expect(locks.activeTupleCount).toBe(1);
+  releaseReader();
+  const releaseWriter = await writer;
+  expect(locks.activeTupleCount).toBe(1);
+  releaseWriter();
+  expect(locks.activeTupleCount).toBe(0);
+});
+
 // Kills: letting readers bypass a waiting writer, or admitting readers while a writer holds.
 test("a waiting writer blocks later readers until the writer releases", async () => {
   const locks = new TupleLocks();

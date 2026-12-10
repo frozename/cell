@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { parseLockfileJson } from "./lockfile-json.js";
 import { isDeclaredMember, parseMemberPatterns } from "./members.js";
 import {
   type DependencyInputs,
@@ -57,47 +58,15 @@ const allowedKeys = new Set([
   "trustedDependencies",
 ]);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const whitespace = /^[ \t\r\n]$/u;
-
-function afterString(source: string, start: number): number {
-  for (let i = start + 1; i < source.length; i += 1) {
-    if (source[i] === '"') return i + 1;
-    if (source[i] === "\\") i += 1;
-  }
-  return source.length;
-}
-
-function closesContainer(source: string, start: number): boolean {
-  let i = start;
-  while (whitespace.test(source.charAt(i))) i += 1;
-  return source[i] === "}" || source[i] === "]";
-}
-
-function stripTrailingCommas(source: string): string {
-  const pieces: string[] = [];
-  let start = 0;
-  let previous = "";
-  for (let i = 0; i < source.length; i += 1) {
-    const char = source.charAt(i);
-    if (whitespace.test(char)) continue;
-    if (char === '"') i = afterString(source, i) - 1;
-    if (char === "," && previous !== "{" && previous !== "[" && closesContainer(source, i + 1)) {
-      pieces.push(source.slice(start, i));
-      start = i + 1;
-    }
-    previous = char;
-  }
-  return pieces.join("") + source.slice(start);
-}
 
 function parseObject(
   bytes: Uint8Array,
   message: string,
-  transform: (text: string) => string,
+  parse: (text: string) => unknown,
 ): Record<string, unknown> {
   let value: unknown;
   try {
-    value = JSON.parse(transform(decoder.decode(bytes)));
+    value = parse(decoder.decode(bytes));
   } catch {
     throw new PrepareInputError(message);
   }
@@ -114,7 +83,7 @@ export function parseBunLock(
   maxBytes = DEFAULT_DEPENDENCY_INPUT_LIMITS.lockfileBytes,
 ): BunLock {
   checkLockfileSize(bytes, maxBytes);
-  const lock = parseObject(bytes, "Invalid Bun lockfile", stripTrailingCommas);
+  const lock = parseObject(bytes, "Invalid Bun lockfile", parseLockfileJson);
   if (lock["lockfileVersion"] !== 1)
     throw new PrepareInputError("Unsupported Bun lockfile version");
   if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
@@ -160,10 +129,14 @@ function isPrereleaseIdentifier(part: string): boolean {
   return isVersionIdentifier(part) && !leadingZero.test(part);
 }
 
+function isPackageComponent(part: string): boolean {
+  return part !== "." && part !== ".." && packageComponent.test(part);
+}
+
 function isPackageName(name: string): boolean {
-  if (!name.startsWith("@")) return packageComponent.test(name);
+  if (!name.startsWith("@")) return isPackageComponent(name);
   const parts = name.slice(1).split("/");
-  return parts.length === 2 && parts.every((part) => packageComponent.test(part));
+  return parts.length === 2 && parts.every(isPackageComponent);
 }
 
 function isAllowedRegistry(value: unknown, origins: ReadonlySet<string>): boolean {
@@ -233,7 +206,7 @@ export function validateLockfilePolicy(
 
 function parseManifest(bytes: Uint8Array, maxBytes: number): Record<string, unknown> {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Manifest exceeds size limit");
-  return parseObject(bytes, "Invalid package.json", (text) => text);
+  return parseObject(bytes, "Invalid package.json", JSON.parse);
 }
 
 function validateMembers(

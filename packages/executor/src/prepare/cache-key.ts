@@ -64,12 +64,13 @@ export function registryIdentity(config: RegistryConfig): string {
   const scopes = Object.entries(config.scopes)
     .map(([scope, url]): [string, string] => [scope, registryUrl(url).href])
     .sort(comparePairs);
-  const auth = Object.entries(config.auth)
-    .map(([url, token]): [string, "token" | "none"] => [
-      registryUrl(url).origin,
-      token === undefined ? "none" : "token",
-    ])
-    .sort(comparePairs);
+  const authModes = new Map<string, "token" | "none">();
+  for (const [url, token] of Object.entries(config.auth)) {
+    const origin = registryUrl(url).origin;
+    if (token !== undefined && token !== "") authModes.set(origin, "token");
+    else if (!authModes.has(origin)) authModes.set(origin, "none");
+  }
+  const auth = [...authModes].sort(comparePairs);
   return createHash("sha256")
     .update(JSON.stringify({ v: 1, default: registryUrl(config.default).href, scopes, auth }))
     .digest("hex");

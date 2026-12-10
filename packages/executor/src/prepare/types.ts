@@ -43,6 +43,7 @@ export interface DependencyPreparer {
   suspend(): Promise<void>;
   fill(t: CacheTuple, inputs: ValidatedInputs, signal: AbortSignal): Promise<FillOutcome>;
   expose(views: DependencyViews | null): Promise<void>;
+  /** Reports only mounted views. Returns null after suspend until expose succeeds. */
   currentViews(): DependencyViews | null;
 }
 

@@ -75,12 +75,16 @@ export class FakePreparer implements DependencyPreparer {
   check: EntryCheck = "valid";
   outcome: FillOutcome = built;
   onFill: (signal: AbortSignal) => Promise<FillOutcome> = () => Promise.resolve(this.outcome);
+  onReadInputs: () => void = () => undefined;
+  onCheckEntry: () => void = () => undefined;
+  onDiscard: () => void = () => undefined;
   onSuspend: () => void = () => undefined;
   onExpose: () => void = () => undefined;
   readonly exposed: (DependencyViews | null)[] = [];
   readonly validated: ValidatedInputs[] = [];
 
   private readonly calls: string[];
+  private suspended = false;
 
   constructor(calls: string[]) {
     this.calls = calls;
@@ -88,19 +92,23 @@ export class FakePreparer implements DependencyPreparer {
 
   readInputs(_signal: AbortSignal): Promise<DependencyInputs> {
     this.calls.push("readInputs");
+    this.onReadInputs();
     return Promise.resolve(this.dependencyInputs);
   }
   checkEntry(_t: CacheTuple, hash: string, depth: "fast" | "full"): Promise<EntryCheck> {
     this.calls.push(`checkEntry:${depth}:${hash}`);
+    this.onCheckEntry();
     return Promise.resolve(this.check);
   }
   discard(_t: CacheTuple): Promise<void> {
     this.calls.push("discard");
+    this.onDiscard();
     return Promise.resolve();
   }
   suspend(): Promise<void> {
     this.calls.push("suspend");
     this.onSuspend();
+    this.suspended = true;
     return Promise.resolve();
   }
   fill(_t: CacheTuple, validated: ValidatedInputs, signal: AbortSignal): Promise<FillOutcome> {
@@ -113,10 +121,11 @@ export class FakePreparer implements DependencyPreparer {
     this.onExpose();
     this.exposed.push(views);
     this.views = views;
+    this.suspended = false;
     return Promise.resolve();
   }
   currentViews(): DependencyViews | null {
-    return this.views;
+    return this.suspended ? null : this.views;
   }
 }
 

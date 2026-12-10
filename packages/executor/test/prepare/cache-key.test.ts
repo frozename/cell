@@ -90,3 +90,22 @@ test("registry identity changes when a registry URL or auth mode changes", () =>
     }),
   ).not.toBe(identity);
 });
+
+// Kills: hashing an empty token as token authentication rather than no authentication.
+test("an empty registry token has the same identity as an undefined token", () => {
+  expect(
+    registryIdentity({ ...registry, auth: { ...registry.auth, "https://alpha.example.org": "" } }),
+  ).toBe(registryIdentity(registry));
+});
+
+// Kills: hashing duplicate origins or letting an empty alias override a token.
+test("auth aliases collapse by origin and retain token mode independent of order", () => {
+  const auth = {
+    "https://ALPHA.example.org/alias": "",
+    "https://BETA.example.org:443/alias": "second",
+    "https://Beta.example.org/path": undefined,
+  };
+  const expected = registryIdentity(registry);
+  expect(registryIdentity({ ...registry, auth: { ...registry.auth, ...auth } })).toBe(expected);
+  expect(registryIdentity({ ...registry, auth: { ...auth, ...registry.auth } })).toBe(expected);
+});

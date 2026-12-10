@@ -19,6 +19,11 @@ function abortError(signal: AbortSignal): Error {
 export class TupleLocks {
   private readonly states = new Map<string, LockState>();
 
+  /** @internal */
+  get activeTupleCount(): number {
+    return this.states.size;
+  }
+
   shared(tuple: CacheTuple, signal: AbortSignal): Promise<Release> {
     return this.acquire(tuple, signal, false);
   }

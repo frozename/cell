@@ -66,6 +66,65 @@ test.each(malformed)("Bun parser rejects %s", (source) => {
   expect(() => parseBunLock(bytes(source))).toThrow();
 });
 
+const lockHeader = '"lockfileVersion":1,"workspaces":{},"packages":{}';
+
+const duplicateKeys = [
+  ["packages", `{${lockHeader},"packages":{}}`],
+  ["workspaces", `{${lockHeader},"workspaces":{}}`],
+  ["lockfileVersion", `{"lockfileVersion":2,${lockHeader}}`],
+  ["escaped packages", String.raw`{${lockHeader},"pack\u0061ges":{}}`],
+  ["nested gear", `{${lockHeader},"catalog":[{"gear":"1","gear":"2"}]}`],
+] as const;
+
+// Kills: accepting a duplicate decoded key at the root or inside a container.
+test.each(duplicateKeys)("Bun parser rejects the duplicate %s key", (_label, source) => {
+  expect(() => parseBunLock(bytes(source))).toThrow("Invalid Bun lockfile");
+});
+
+function nestedLock(depth: number): Uint8Array {
+  const arrays = depth - 1;
+  return bytes(`{${lockHeader},"catalog":${"[".repeat(arrays)}null${"]".repeat(arrays)}}`);
+}
+
+// Kills: allowing more than 64 nested containers or rejecting the permitted boundary.
+test("Bun parser caps container depth at 64 including the root", () => {
+  expect(parseBunLock(nestedLock(64)).lockfileVersion).toBe(1);
+  expect(() => parseBunLock(nestedLock(65))).toThrow("Invalid Bun lockfile");
+});
+
+// Kills: accepting prototype-related keys into ordinary objects.
+test.each(["__proto__", "constructor", "prototype"])(
+  "Bun parser rejects nested prototype key %s",
+  (key) => {
+    expect(() => parseBunLock(bytes(`{${lockHeader},"catalog":{"${key}":{}}}`))).toThrow(
+      "Invalid Bun lockfile",
+    );
+  },
+);
+
+// Kills: implementing an incomplete JSON value grammar or leaving escapes undecoded.
+test("Bun parser decodes JSON escapes and preserves all JSON value types", () => {
+  const source = String.raw`{${lockHeader},"catalog":{"g\u0065ar":["\uD83D\uDE80\t\n\r\b\f\"\\\/",-1.25e+2,true,false,null,],},}`;
+  expect(parseBunLock(bytes(source))).toMatchObject({
+    catalog: { gear: ['🚀\t\n\r\b\f"\\/', -125, true, false, null] },
+  });
+});
+
+// Kills: accepting partial tokens, invalid escapes or extra input after a valid object.
+test.each(["01", "-.1", "1.", "1e+", "truefalse", String.raw`"\x00"`, '"" ""'])(
+  "Bun parser rejects malformed JSON value %s",
+  (value) => {
+    expect(() => parseBunLock(bytes(`{${lockHeader},"catalog":${value}}`))).toThrow(
+      "Invalid Bun lockfile",
+    );
+  },
+);
+
+// Kills: parsing a valid initial object while ignoring a trailing token.
+test("Bun parser rejects a second root value", () => {
+  expect(() => parseBunLock(bytes(`{${lockHeader}}{}`))).toThrow("Invalid Bun lockfile");
+});
+
 // Kills: replacing malformed UTF-8 instead of rejecting it.
 test("the parser rejects malformed UTF-8 inside an otherwise valid string", () => {
   const invalid = Uint8Array.from(
@@ -120,6 +179,33 @@ test.each(invalidTuples.map((tuple) => ({ tuple })))(
   },
 );
 
+// Kills: accepting dot or dot-dot package path components.
+test.each([".", "..", "@../..", "@scope/..", "@../name", "@scope/."])(
+  "policy rejects the package name %s",
+  (name) => {
+    const lock = parseBunLock(lockfile.bytes);
+    expect(() => {
+      validateLockfilePolicy(
+        { ...lock, packages: { gear: [`${name}@1.2.3`, "", {}, integrity] } },
+        memberPaths,
+        [origin],
+      );
+    }).toThrow("Disallowed lockfile package");
+  },
+);
+
+// Kills: rejecting dots inside a valid package component.
+test("policy accepts dots inside a package name", () => {
+  const lock = parseBunLock(lockfile.bytes);
+  expect(() => {
+    validateLockfilePolicy(
+      { ...lock, packages: { gear: ["@demo/tiny..gear@1.2.3", "", {}, integrity] } },
+      memberPaths,
+      [origin],
+    );
+  }).not.toThrow();
+});
+
 // Kills: comparing only workspace-set sizes, or ignoring declaration drift.
 test("lockfile and manifest member sets must match independently", () => {
   const lock = parseBunLock(lockfile.bytes);
@@ -140,6 +226,22 @@ test("lockfile and manifest member sets must match independently", () => {
       [origin],
     ),
   ).toThrow("Undeclared workspace member");
+});
+
+// Kills: checking that every lockfile member is declared without rejecting additional members.
+test("the declared member set cannot be a strict superset of lockfile members", () => {
+  const path = "packages/tools/extra";
+  const lock = parseBunLock(lockfile.bytes);
+  expect(() => {
+    validateLockfilePolicy(lock, [...memberPaths, path], [origin]);
+  }).toThrow("Lockfile workspace members do not match");
+  expect(() =>
+    validateDependencyInputs(
+      { ...inputs, members: [...inputs.members, { path, manifest: bytes("{}") }] },
+      requestDigest,
+      [origin],
+    ),
+  ).toThrow("Lockfile workspace members do not match");
 });
 
 // Kills: allowing prepares without a root manifest or silently accepting patchedDependencies.
