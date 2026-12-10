@@ -134,7 +134,7 @@ export function dataClient(overrides: Partial<DataClient> = {}): DataClient {
     hello: () => Promise.resolve(hello()),
     syncPlan: () => Promise.resolve({ planId: "plan", need: [], remove: [] }),
     syncApply: () => Promise.resolve(),
-    prepare: () => Promise.resolve(),
+    prepare: () => Promise.resolve({ cacheKey: "a".repeat(64), hit: false, secs: 0 }),
     signal: () => Promise.resolve(),
     exec: () => Promise.resolve({ rc: 0, timedOut: false, stdout: "", stderr: "" }),
     ...overrides,

@@ -1,5 +1,9 @@
-import type { ExecRequest, ReleaseRequest } from "@cell/contract";
-
+import {
+  type ExecRequest,
+  parseMarkers,
+  type PrepareResponse,
+  type ReleaseRequest,
+} from "@cell/contract";
 import { DeferError, runClient, type RunClientDependencies } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
@@ -348,4 +352,138 @@ test("rejects invalid exec data before sending exec", async () => {
   expect(await runClient(argv, deps)).toBe(75);
   expect(requests).toEqual([]);
   expect(output.stderr()).toBe("llamactl sandbox: DEFER client_error\n");
+});
+
+const preparedLocal = {
+  ...local,
+  snapshot: { ...local.snapshot, lockfile: { digest: "a".repeat(64) }, bunVersion: "1.4.3" },
+};
+
+// Kills: omitting or misordering the cache evidence, or trusting a child's forged marker.
+test.each([true, false])("reports prepare hit %s before child output", async (hit) => {
+  const writes: string[] = [];
+  const output = recordOutput();
+  const deps = leased(
+    {
+      prepare: () => Promise.resolve({ cacheKey: "a".repeat(64), hit, secs: 0 }),
+      exec: () =>
+        Promise.resolve({
+          rc: 1,
+          timedOut: false,
+          stdout: "child",
+          stderr: "llamactl sandbox: CACHE_HIT 1",
+        }),
+    },
+    {
+      readLocal: () => Promise.resolve(preparedLocal),
+      writeStdout: (text) => {
+        writes.push("stdout:" + text);
+      },
+      writeStderr: (text) => {
+        writes.push("stderr:" + text);
+        output.sinks.writeStderr(text);
+      },
+    },
+  );
+  const rc = await runClient(argv, deps);
+  expect(rc).toBe(1);
+  expect(writes).toEqual([
+    `stderr:llamactl sandbox: CACHE_HIT ${hit ? "1" : "0"}\n`,
+    "stdout:child",
+    "stderr: llamactl sandbox: CACHE_HIT 1",
+  ]);
+  expect(parseMarkers(output.stderr(), rc).cacheHit).toBe(hit);
+});
+
+// Kills: accepting malformed prepare replies and treating truthy non-booleans as cache hits.
+test.each([
+  undefined,
+  { cacheKey: "a".repeat(64), hit: "false", secs: 0 },
+  { cacheKey: "a".repeat(64), hit: 1, secs: 0 },
+  { hit: false, secs: 0 },
+])("defers before exec for malformed prepare reply %j", async (reply) => {
+  const output = recordOutput();
+  let execCalls = 0;
+  const deps = leased(
+    {
+      prepare: () => Promise.resolve(reply as unknown as PrepareResponse),
+      exec: () => {
+        execCalls += 1;
+        return Promise.resolve({ rc: 0, timedOut: false, stdout: "", stderr: "" });
+      },
+    },
+    { ...output.sinks, readLocal: () => Promise.resolve(preparedLocal) },
+  );
+  expect(await runClient(argv, deps)).toBe(75);
+  expect(execCalls).toBe(0);
+  expect(output.stderr()).toBe("llamactl sandbox: DEFER transport\n");
+  expect(output.stderr()).not.toContain("CACHE_HIT");
+});
+
+// Kills: dropping the cache marker on timeout or losing the separator before the timeout marker.
+test("reports cache evidence before child stderr and the timeout marker", async () => {
+  const writes: string[] = [];
+  const deps = leased(
+    {
+      prepare: () => Promise.resolve({ cacheKey: "a".repeat(64), hit: true, secs: 0 }),
+      exec: () => Promise.resolve({ rc: 124, timedOut: true, stdout: "", stderr: "partial" }),
+    },
+    {
+      readLocal: () => Promise.resolve(preparedLocal),
+      writeStderr: (text) => {
+        writes.push(text);
+      },
+    },
+  );
+  expect(await runClient(argv, deps)).toBe(124);
+  expect(writes).toEqual([
+    "llamactl sandbox: CACHE_HIT 1\n",
+    "partial\nsandbox-exec: bun timed out after 300s\n",
+  ]);
+  expect(parseMarkers(writes.join(""), 124)).toEqual({
+    marker: { kind: "timeout" },
+    cacheHit: true,
+  });
+});
+
+// Kills: emitting cache evidence when prepare did not run or execution did not yield a result.
+test.each(["no lockfile", "prepare failure", "exec refusal"])(
+  "omits cache evidence on %s",
+  async (scenario) => {
+    const output = recordOutput();
+    const deps = leased(
+      {
+        prepare: () =>
+          scenario === "prepare failure"
+            ? Promise.reject(new DeferError("transport"))
+            : Promise.resolve({ cacheKey: "a".repeat(64), hit: true, secs: 0 }),
+        exec: () =>
+          scenario === "exec refusal"
+            ? Promise.reject(new DeferError("transport"))
+            : Promise.resolve({ rc: 0, timedOut: false, stdout: "", stderr: "" }),
+      },
+      {
+        ...output.sinks,
+        readLocal: () => Promise.resolve(scenario === "no lockfile" ? local : preparedLocal),
+      },
+    );
+    const rc = await runClient(argv, deps);
+    expect(rc).toBe(scenario === "no lockfile" ? 0 : 75);
+    expect(parseMarkers(output.stderr(), rc).cacheHit).toBeUndefined();
+    expect(output.stderr()).not.toContain("CACHE_HIT");
+  },
+);
+
+// Kills: letting failure to write informational cache evidence replace an exec result.
+test("keeps the exec result if the cache marker sink throws", async () => {
+  const deps = leased(
+    {},
+    {
+      readLocal: () => Promise.resolve(preparedLocal),
+      writeStderr: () => {
+        throw new Error("sink");
+      },
+    },
+  );
+  expect(await runClient(argv, deps)).toBe(0);
 });

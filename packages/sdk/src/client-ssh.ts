@@ -316,7 +316,7 @@ function dataTransport(send: ReturnType<typeof makeSession>): DataTransport {
       }
     },
     async prepare(input): ReturnType<DataTransport["prepare"]> {
-      structured(await send(checked(PrepareRequestSchema, input)), PrepareResponseSchema);
+      return structured(await send(checked(PrepareRequestSchema, input)), PrepareResponseSchema);
     },
     async signal(input): ReturnType<DataTransport["signal"]> {
       structured(await send(checked(SignalRequestSchema, input)), SignalResponseSchema);
