@@ -9,6 +9,7 @@ import {
   type LeaseOutcome,
   neutralizeChildLine,
   PrepareRequestSchema,
+  type PrepareResponse,
   ReleaseRequestSchema,
   SignalRequestSchema,
   SyncApplyRequestSchema,
@@ -142,9 +143,9 @@ async function prepareDependencies(
   data: DataClient,
   token: string,
   snapshot: LocalClient["snapshot"],
-): Promise<void> {
+): Promise<PrepareResponse | undefined> {
   if (snapshot.lockfile === undefined) return;
-  await data.prepare(
+  return await data.prepare(
     PrepareRequestSchema.parse({
       verb: "prepare",
       execToken: token,
@@ -259,10 +260,19 @@ async function runWithLease(
     const hello = await discover(data, active.token());
     requireVerbs(hello.verbs, claims.verbs, local.snapshot.lockfile !== undefined);
     await syncWorkspace(data, active.token, local.snapshot);
-    await prepareDependencies(data, active.token(), local.snapshot);
+    const prepared = await prepareDependencies(data, active.token(), local.snapshot);
     const result = await execCommand(data, active.token, options, local, grant, deps);
     outcome = { rc: result.rc, stage: "exec" };
 
+    if (prepared !== undefined) {
+      try {
+        deps.writeStderr(
+          markerSuffix("", `llamactl sandbox: CACHE_HIT ${prepared.hit ? "1" : "0"}`),
+        );
+      } catch {
+        // Informational evidence cannot replace the exec result.
+      }
+    }
     const suffix = result.timedOut
       ? markerSuffix(result.stderr, formatTimeoutMarker(options.argv, result.timeoutS))
       : "";
@@ -301,7 +311,7 @@ async function run(options: ClientOptions, deps: RunClientDependencies): Promise
   return await runWithLease(acquired, options, local, deps);
 }
 
-/** Execute the v1 client CLI through injected local and transport capabilities. */
+/** Execute one embedder-selected candidate; the embedder's candidate loop must not write cache markers. */
 export async function runClient(
   argv: readonly string[],
   deps: RunClientDependencies,
