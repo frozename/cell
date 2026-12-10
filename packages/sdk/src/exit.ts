@@ -120,7 +120,7 @@ function legacyFailure(stderr: string): string | undefined {
 /** Interpret CLI stderr and exit code; an omitted class uses the union of documented codes. */
 function interpretDefer(stderr: string): Verdict {
   const rc = 75;
-  const marker = parseMarkers(stderr, rc);
+  const { marker } = parseMarkers(stderr, rc);
   if (marker?.kind === "defer") return { ran: false, reason: `defer:${marker.reason}` };
   const legacy = /^testhost-run: DEFER (.+)$/m.exec(stderr);
   if (legacy?.[1] !== undefined) return { ran: false, reason: `defer:${legacy[1].trim()}` };
@@ -134,7 +134,7 @@ export function interpretExit(rc: number, stderr: string, checkClass?: CheckClas
   if (rc === 64) return { ran: false, reason: "usage" };
   if (
     rc === 124 &&
-    (parseMarkers(stderr, rc)?.kind === "timeout" ||
+    (parseMarkers(stderr, rc).marker?.kind === "timeout" ||
       /^testhost-exec: .+ timed out after [1-9][0-9]*s$/m.test(stderr))
   )
     return { ran: true, timedOut: true };
