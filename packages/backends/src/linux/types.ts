@@ -11,8 +11,12 @@ export interface LinuxBackendOptions {
   readonly dependencyCacheRoot?: string;
   /** Without node registry configuration, dependency preparation is unavailable. */
   readonly registry?: RegistryConfig;
-  /** Installs into staging. The default fetcher reports unavailable. */
+  /** Overrides the default rootless Podman fetch unit, which is used whenever `registry` is set. */
   readonly dependencyFetcher?: DependencyFetcher;
+  /** Parent of per-fill proxy control directories. Default `/run/user/<serviceUid>/cell-fetch`. Absolute, at most 64 bytes. */
+  readonly dependencyFetchControlRoot?: string;
+  /** Deadline for one fetch unit run (`podman start --attach`). Default 600_000 ms. */
+  readonly dependencyFetchTimeoutMs?: number;
   readonly imageAllowlist: readonly string[];
   readonly podmanPath: string;
   readonly home: string;

@@ -7,8 +7,8 @@ import type {
 } from "@cell/executor";
 
 import { createHash, randomBytes } from "node:crypto";
-import { constants, type Stats } from "node:fs";
-import { lstat, mkdir, open, writeFile } from "node:fs/promises";
+import { constants, type Dirent, type Stats } from "node:fs";
+import { lstat, mkdir, open, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 
 import type { LinuxBackendOptions } from "./types.js";
@@ -51,7 +51,7 @@ function fileMode(mode: number): number {
 
 // These paths are node-owned. Each parent is checked before a child is
 // accessed, and opening the manifest also refuses a symlink at the leaf.
-function confinedIO<T, Args extends unknown[]>(
+export function confinedIO<T, Args extends unknown[]>(
   root: string,
   path: string,
   operation: (path: string, ...args: Args) => T,
@@ -155,6 +155,20 @@ export class DependencyCache {
     return path;
   }
 
+  async sweepStaging(): Promise<void> {
+    const { root, staging } = await this.layout();
+    const children = await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(
+      root,
+      staging,
+      readdir,
+      { withFileTypes: true },
+    );
+    for (const child of children) {
+      if (child.isDirectory() && /^[0-9a-f]{32}$/u.test(child.name))
+        await this.removeStage(join(staging, child.name));
+    }
+  }
+
   async checkEntry(
     t: CacheTuple,
     manifestSha256: string,
@@ -238,16 +252,20 @@ export class DependencyCache {
 
   async cleanupStage(staging: string): Promise<void> {
     try {
-      const result = await this.commands.run(
-        this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", staging], {
-          outputMaxBytes: 4096,
-          timeoutMs: 60_000,
-        }),
-      );
-      if (result.code !== 0) console.error("Dependency staging removal failed");
+      await this.removeStage(staging);
     } catch {
       console.error("Dependency staging removal failed");
     }
+  }
+
+  private async removeStage(staging: string): Promise<void> {
+    const result = await this.commands.run(
+      this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", staging], {
+        outputMaxBytes: 4096,
+        timeoutMs: 60_000,
+      }),
+    );
+    if (result.code !== 0 || result.timedOut) throw new Error("Dependency staging removal failed");
   }
 
   async publish(

@@ -1,6 +1,6 @@
 import { runPrepare, TupleLocks } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
@@ -22,10 +22,13 @@ import {
 } from "./dependency-fixtures.js";
 import { cleanup, harness, limits, rejectionReason } from "./harness.js";
 
-// Kills: unconditional attachment or suspending the runtime unit when no fetcher is configured.
-test("registry opts in to prepare but a default cache miss leaves the container alone", async () => {
+// Kills: unconditional attachment, a missing default fetcher, or suspending the unit when no fetch can run.
+test("registry opts in to prepare with the podman fetch unit as default", async () => {
   const plain = await harness();
-  const configured = await dependencyHarness();
+  const control = await mkdtemp("/tmp/cfu-");
+  const configured = await dependencyHarness({
+    dependencyOptions: { dependencyFetchControlRoot: control },
+  });
   try {
     const workspaceRoot = await plain.backend.createWorkspace("without-registry");
     const unit = await plain.backend.createLease({
@@ -39,7 +42,7 @@ test("registry opts in to prepare but a default cache miss leaves the container 
     const lease = await openLease(configured);
     await writeFile(join(lease.workspace, "bun.lock"), inputs.lockfile.bytes);
     await writeFile(join(lease.workspace, "package.json"), inputs.rootManifest);
-    expect(lease.dependencies.fetchPermitted).toBe(false);
+    expect(lease.dependencies.fetchPermitted).toBe(true);
     expect(await Bun.file(join(configured.root, "dependency-cache", "staging")).exists()).toBe(
       false,
     );
@@ -52,7 +55,7 @@ test("registry opts in to prepare but a default cache miss leaves the container 
         client: tuple.client,
         namespace: tuple.namespace,
         kind: "check",
-        prepareNetwork: "registry",
+        prepareNetwork: "none",
         nowS: () => 0,
         leaseError: () => undefined,
         signal,
@@ -64,18 +67,20 @@ test("registry opts in to prepare but a default cache miss leaves the container 
       }),
     ).toMatchObject({ ok: false, error: { code: "unavailable" } });
     expect((await readFile(configured.argvLog, "utf8")).split("\n")).not.toContain("rm");
+    await writeFile(join(configured.root, "dependency-create-fail"), "");
     await lease.dependencies.suspend();
     expect(await lease.dependencies.fill(tuple, inputs, signal)).toEqual({
       ok: false,
       reason: "unavailable",
-      detail: "fetch unit not implemented",
+      detail: "Dependency fetch unit unavailable",
     });
-    expect(await Bun.file(join(configured.root, "dependency-cache", "staging")).exists()).toBe(
-      false,
-    );
+    expect(await readdir(join(configured.root, "dependency-cache", "staging"))).toEqual([]);
+    expect(await readdir(control)).toEqual([]);
+    expect(await readFile(configured.argvLog, "utf8")).toContain("cell.fetch-dependency-lease");
   } finally {
     await cleanup(plain.root);
     await cleanup(configured.root);
+    await cleanup(control);
   }
 });
 
@@ -254,5 +259,69 @@ test.each(["build_failed", "aborted"] as const)("cleans staging after %s", async
     expect(await readdir(join(state.root, "dependency-cache", "staging"))).toEqual([]);
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: plaintext non-loopback registries or malformed scope keys reaching the unit config.
+test("public scopes and loopback plaintext registry origins are validated", async () => {
+  expect(
+    await rejectionReason(
+      dependencyHarness({
+        dependencyOptions: { registry: { ...registry, default: "http://registry.example/" } },
+      }),
+    ),
+  ).toContain("plain-http registry origins must be loopback IP literals");
+  expect(
+    await rejectionReason(
+      dependencyHarness({
+        dependencyOptions: { registry: { ...registry, scopes: { "@fx": "http://127.1/" } } },
+      }),
+    ),
+  ).toContain("plain-http registry origins must be loopback IP literals");
+  expect(
+    await rejectionReason(
+      dependencyHarness({
+        dependencyOptions: { registry: { ...registry, scopes: { scope: registry.default } } },
+      }),
+    ),
+  ).toContain("Invalid registry scope");
+  const f = await dependencyHarness({
+    dependencyOptions: {
+      registry: {
+        default: "http://127.0.0.1:4873/",
+        scopes: { "@fx": "https://registry.example/" },
+        auth: {},
+      },
+    },
+  });
+  try {
+    const { dependencies, unit } = await openLease(f);
+    expect(dependencies.registryOrigins).toEqual([
+      "http://127.0.0.1:4873",
+      "https://registry.example",
+    ]);
+    await unit.cleanup();
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
+// Kills: invalid control paths or deadlines reaching the first fill.
+test("fetch control root and timeout options are checked at construction", async () => {
+  const f = await dependencyHarness();
+  try {
+    const options = fixtureOptions(f.root);
+    for (const path of ["relative", "/a/../b", "/a,b", "/" + "a".repeat(64)]) {
+      expect(
+        () => new LinuxContainerBackend({ ...options, dependencyFetchControlRoot: path }),
+      ).toThrow("dependency fetch control root is invalid");
+    }
+    for (const timeout of [0, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(
+        () => new LinuxContainerBackend({ ...options, dependencyFetchTimeoutMs: timeout }),
+      ).toThrow("dependency fetch deadline must be a positive integer");
+    }
+  } finally {
+    await cleanup(f.root);
   }
 });

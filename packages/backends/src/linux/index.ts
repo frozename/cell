@@ -55,6 +55,9 @@ export type {
   DependencyFetchOutcome,
   DependencyFetchRequest,
 } from "./dependency-preparer.js";
+export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";
+export { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
+export { type FetchLease, FetchUnit } from "./fetch-unit.js";
 export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";
 export type {
   CommandRequest,
@@ -62,12 +65,19 @@ export type {
   StreamCommandRequest,
   StreamingCommandResult,
 } from "./process.js";
+export {
+  type RegistryProxy,
+  type RegistryProxyOptions,
+  type RegistryProxyStats,
+  startRegistryProxy,
+} from "./registry-proxy.js";
 export type {
   CreateUnitArgs,
   InvocationStopResult,
   LinuxBackendOptions,
   SpawnInArgs,
 } from "./types.js";
+export { safeLeaseName } from "./validation.js";
 
 export type LinuxBackendConfiguration = Partial<
   Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">
