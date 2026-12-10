@@ -22,14 +22,74 @@ export type ClientDependencyOptions = Pick<
   RunClientDependencies,
   "writeStdout" | "writeStderr" | "onSigterm" | "deferPolicy"
 > & {
+  /** Absolute POSIX path using only ASCII letters, digits, underscores, dots, slashes and hyphens.
+   * No trailing slash except for the root path. */
   readonly stateDir: string;
   readonly fs: ClientFileSystem;
   readonly nodes: readonly [ClientNode];
   readonly sshBinary: string;
   readonly sshKeyscanBinary?: string;
+  /** OpenSSH connection and initial handshake timeout in seconds (default 10). */
+  readonly sshConnectTimeoutS?: number;
+  /** Seconds of inactivity before an SSH keepalive query (default 15). */
+  readonly sshServerAliveIntervalS?: number;
+  /** Unanswered SSH keepalive queries before disconnect (default 4). */
+  readonly sshServerAliveCountMax?: number;
+  /** Whole SSH exchange deadline for non-exec verbs in milliseconds (default 30000). */
+  readonly sshExchangeTimeoutMs?: number;
+  /** Backstop added to the node's exec timeout in milliseconds (default 60000). */
+  readonly sshExecSlackMs?: number;
+  /** Control exchange deadline for renew and release in milliseconds (default 30000). */
+  readonly controlTimeoutMs?: number;
+  /** Control exchange time added to an acquire's waitMs (default 5000). */
+  readonly acquireSlackMs?: number;
   readonly identityFile: string;
   readonly gitBinary?: string;
 };
+
+export type TransportTiming = Required<
+  Pick<
+    ClientDependencyOptions,
+    | "sshConnectTimeoutS"
+    | "sshServerAliveIntervalS"
+    | "sshServerAliveCountMax"
+    | "sshExchangeTimeoutMs"
+    | "sshExecSlackMs"
+    | "controlTimeoutMs"
+    | "acquireSlackMs"
+  >
+>;
+
+function transportTiming(options: ClientDependencyOptions): TransportTiming {
+  const timing = {
+    sshConnectTimeoutS: options.sshConnectTimeoutS ?? 10,
+    sshServerAliveIntervalS: options.sshServerAliveIntervalS ?? 15,
+    sshServerAliveCountMax: options.sshServerAliveCountMax ?? 4,
+    sshExchangeTimeoutMs: options.sshExchangeTimeoutMs ?? 30000,
+    sshExecSlackMs: options.sshExecSlackMs ?? 60000,
+    controlTimeoutMs: options.controlTimeoutMs ?? 30000,
+    acquireSlackMs: options.acquireSlackMs ?? 5000,
+  };
+  for (const [name, value] of Object.entries(timing)) {
+    if (!Number.isInteger(value) || value < 1 || value > 2147483647) {
+      throw new TypeError(`${name} must be a positive 32-bit integer`);
+    }
+  }
+  return timing;
+}
+
+function validateStateDir(path: string): string {
+  if (
+    !path.startsWith("/") ||
+    /[^A-Za-z0-9_./-]/.test(path) ||
+    (path !== "/" && path.endsWith("/"))
+  ) {
+    throw new TypeError(
+      "Invalid stateDir: expected an absolute SSH-safe path without a trailing slash",
+    );
+  }
+  return absolutePath(path);
+}
 
 /**
  * Wire runClient to one embedder-selected node. State lives in client.json:
@@ -40,11 +100,13 @@ export type ClientDependencyOptions = Pick<
  * A remote-heavy.disabled entry in stateDir disables the client before source reads.
  */
 export function createClientDependencies(options: ClientDependencyOptions): RunClientDependencies {
-  const stateDir = absolutePath(options.stateDir);
+  const stateDir = validateStateDir(options.stateDir);
+  const timing = transportTiming(options);
   return {
-    control: createControl({ ...options.nodes[0] }),
+    control: createControl({ ...options.nodes[0] }, timing),
     connect: createConnect({
       ...options,
+      ...timing,
       stateDir,
       sshBinary: absolutePath(options.sshBinary),
       identityFile: absolutePath(options.identityFile),

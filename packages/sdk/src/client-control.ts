@@ -2,9 +2,10 @@ import { ControlProceduresSchema, type DeferReason } from "@cell/contract";
 import { createHash, X509Certificate } from "node:crypto";
 import { checkServerIdentity } from "node:tls";
 
-import type { ClientNode } from "./client-dependencies.js";
+import type { ClientNode, TransportTiming } from "./client-dependencies.js";
 
 import { DeferError, type RunClientDependencies } from "./client-api.js";
+import { maxLineBytes, readCapped } from "./client-stream.js";
 import { decodeWireJson } from "./json.js";
 
 type Procedures = typeof ControlProceduresSchema.shape;
@@ -39,8 +40,9 @@ function errorReason(value: unknown): DeferReason {
 }
 
 async function responseData(response: Response): Promise<unknown> {
+  if (response.body === null) throw new DeferError("transport");
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-    await response.arrayBuffer(),
+    await readCapped(response.body, maxLineBytes),
   );
   const envelope = record(decodeWireJson(text));
   if (envelope === undefined) throw new DeferError("transport");
@@ -81,7 +83,12 @@ function pinnedTls(node: ClientNode, url: URL, approved: () => void): BunFetchRe
   };
 }
 
-async function post(node: ClientNode, procedure: Mutation, body: unknown): Promise<unknown> {
+async function post(
+  node: ClientNode,
+  procedure: Mutation,
+  body: unknown,
+  timeoutMs: number,
+): Promise<unknown> {
   if (!/^SHA256:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/.test(node.spkiPin)) {
     throw new DeferError("transport");
   }
@@ -95,6 +102,7 @@ async function post(node: ClientNode, procedure: Mutation, body: unknown): Promi
     proxy: false,
     keepalive: false,
     verbose: false,
+    signal: AbortSignal.timeout(timeoutMs),
     tls: pinnedTls(node, url, () => {
       identity.approved = true;
     }),
@@ -111,9 +119,10 @@ async function call<T>(
   procedure: Mutation,
   request: unknown,
   response: { parse(input: unknown): T },
+  timeoutMs: number,
 ): Promise<T> {
   try {
-    return response.parse(await post(node, procedure, request));
+    return response.parse(await post(node, procedure, request, timeoutMs));
   } catch (error: unknown) {
     if (error instanceof DeferError) throw error;
     throw new DeferError("transport");
@@ -127,23 +136,35 @@ function checked(
   if (!schema.safeParse(request).success) throw new DeferError("client_error");
 }
 
-export function createControl(node: ClientNode): RunClientDependencies["control"] {
+export function createControl(
+  node: ClientNode,
+  {
+    controlTimeoutMs,
+    acquireSlackMs,
+  }: Pick<TransportTiming, "controlTimeoutMs" | "acquireSlackMs">,
+): RunClientDependencies["control"] {
   const schemas: Procedures = ControlProceduresSchema.shape;
   return {
     async acquire(request): ReturnType<Control["acquire"]> {
       const { request: input, response } = schemas["sandbox.acquire"].shape;
       checked(input, request);
-      return await call(node, "sandbox.acquire", request, response);
+      return await call(
+        node,
+        "sandbox.acquire",
+        request,
+        response,
+        request.waitMs + acquireSlackMs,
+      );
     },
     async renew(request): ReturnType<Control["renew"]> {
       const { request: input, response } = schemas["sandbox.renew"].shape;
       checked(input, request);
-      return await call(node, "sandbox.renew", request, response);
+      return await call(node, "sandbox.renew", request, response, controlTimeoutMs);
     },
     async release(request): ReturnType<Control["release"]> {
       const { request: input, response } = schemas["sandbox.release"].shape;
       checked(input, request);
-      await call(node, "sandbox.release", request, response);
+      await call(node, "sandbox.release", request, response, controlTimeoutMs);
     },
   };
 }

@@ -15,37 +15,22 @@ import {
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
-import type { ClientDependencyOptions } from "./client-dependencies.js";
+import type { ClientDependencyOptions, TransportTiming } from "./client-dependencies.js";
 
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
-import {
-  execReply,
-  maxLineBytes,
-  type SshReply,
-  structured,
-  structuredLine,
-} from "./client-ssh-reply.js";
+import { execReply, type SshReply, structured, structuredLine } from "./client-ssh-reply.js";
 import { absolutePath } from "./client-state.js";
+import { maxLineBytes, readCapped } from "./client-stream.js";
 
 type Settings = Pick<
   ClientDependencyOptions,
   "fs" | "stateDir" | "sshBinary" | "sshKeyscanBinary" | "identityFile"
->;
+> &
+  Omit<TransportTiming, "controlTimeoutMs" | "acquireSlackMs">;
 type Target = { host: string; port: string; user: string };
 type Header = { verb: DataPlaneVerb; execToken: string; args: unknown };
 type Body = { archive: AsyncIterable<Uint8Array>; bytes: number };
 const encoder = new TextEncoder();
-
-async function readPipe(stream: ReadableStream<Uint8Array>, limit: number): Promise<Buffer> {
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  for await (const chunk of stream) {
-    length += chunk.length;
-    if (length > limit) throw new DeferError("transport");
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, length);
-}
 
 function matchesKey(line: string, fingerprint: string): string | undefined {
   const [, type, base64, ...rest] = line.split(/[ \t]+/);
@@ -86,7 +71,7 @@ async function pinnedHost(
       timeout: 10000,
       killSignal: "SIGKILL",
     });
-    const [exit, keys] = await Promise.all([child.exited, readPipe(child.stdout, 65536)]);
+    const [exit, keys] = await Promise.all([child.exited, readCapped(child.stdout, 65536)]);
     if (exit !== 0) throw new DeferError("ssh");
     for (const line of keys.toString("utf8").split("\n")) {
       const key = matchesKey(line, fingerprint);
@@ -129,6 +114,12 @@ function sshCommand(
     "PreferredAuthentications=publickey",
     "-o",
     "BatchMode=yes",
+    "-o",
+    `ConnectTimeout=${String(settings.sshConnectTimeoutS)}`,
+    "-o",
+    `ServerAliveInterval=${String(settings.sshServerAliveIntervalS)}`,
+    "-o",
+    `ServerAliveCountMax=${String(settings.sshServerAliveCountMax)}`,
     "-o",
     "StrictHostKeyChecking=yes",
     "-o",
@@ -187,29 +178,74 @@ async function writeStdin(
   }
 }
 
+function exchangeDeadline(
+  milliseconds: number,
+  controller: AbortController,
+): { expired: Promise<never>; clear(): void } {
+  const expires = performance.now() + milliseconds;
+  const expired = Promise.withResolvers<never>();
+  // A single timer cannot represent all contract-valid exec durations.
+  const arm = (): ReturnType<typeof setTimeout> =>
+    setTimeout(
+      () => {
+        if (performance.now() >= expires) {
+          const error = new DeferError("transport");
+          expired.reject(error);
+          controller.abort(error);
+        } else {
+          timer = arm();
+        }
+      },
+      Math.min(Math.ceil(expires - performance.now()), 2147483647),
+    );
+  let timer = arm();
+  return {
+    expired: expired.promise,
+    clear(): void {
+      clearTimeout(timer);
+    },
+  };
+}
+
 async function exchange(
   cmd: string[],
   first: Uint8Array,
   body: Body | undefined,
   cap: number,
+  timeoutMs: number,
 ): Promise<SshReply> {
+  const controller = new AbortController();
   let child;
   try {
-    child = Bun.spawn({ cmd, env: {}, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    child = Bun.spawn({
+      cmd,
+      env: {},
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: controller.signal,
+      killSignal: "SIGKILL",
+    });
   } catch {
     throw new DeferError("ssh");
   }
   const sent = writeStdin(child.stdin, first, body);
-  const stdout = readPipe(child.stdout, cap);
-  const stderr = readPipe(child.stderr, cap);
+  const stdout = readCapped(child.stdout, cap);
+  const stderr = readCapped(child.stderr, cap);
+  const deadline = exchangeDeadline(timeoutMs, controller);
   try {
-    const [rc, out, err, wrote] = await Promise.all([child.exited, stdout, stderr, sent]);
+    const [rc, out, err, wrote] = await Promise.race([
+      Promise.all([child.exited, stdout, stderr, sent]),
+      deadline.expired,
+    ]);
     return { rc, stdout: out, stderr: err, sent: wrote };
   } catch (error: unknown) {
-    child.kill();
+    controller.abort();
     await child.exited;
     if (error instanceof DeferError) throw error;
     throw new DeferError("transport");
+  } finally {
+    deadline.clear();
   }
 }
 
@@ -222,14 +258,28 @@ function checked<T>(schema: { parse(value: unknown): T }, request: unknown): T {
 }
 
 function makeSession(settings: Settings, target: Target, pin: Uint8Array) {
-  return async (request: Header, body?: Body, outputCap?: number): Promise<SshReply> => {
+  return async (
+    request: Header,
+    body?: Body,
+    exec?: { outputMaxBytes: number; timeoutS: number },
+  ): Promise<SshReply> => {
     const header = encoder.encode(JSON.stringify(request) + "\n");
     if (header.length > maxLineBytes + 1) throw new DeferError("client_error");
-    const cap = outputCap === undefined ? maxLineBytes + 1 : 2 * outputCap + 65536;
+    const cap = exec === undefined ? maxLineBytes + 1 : 2 * exec.outputMaxBytes + 65536;
+    const timeoutMs =
+      exec === undefined
+        ? settings.sshExchangeTimeoutMs
+        : exec.timeoutS * 1000 + settings.sshExecSlackMs;
     let result: Promise<SshReply> | undefined;
     try {
       return await settings.fs.withPrivateFile(settings.stateDir, pin.slice(), (path) => {
-        result = exchange(sshCommand(settings, path, target, request.verb), header, body, cap);
+        result = exchange(
+          sshCommand(settings, path, target, request.verb),
+          header,
+          body,
+          cap,
+          timeoutMs,
+        );
         return result;
       });
     } catch (error: unknown) {
@@ -273,7 +323,7 @@ function dataTransport(send: ReturnType<typeof makeSession>): DataTransport {
     },
     async exec(input): ReturnType<DataTransport["exec"]> {
       const request = checked(ExecRequestSchema, input);
-      return execReply(await send(request, undefined, request.args.outputMaxBytes), request);
+      return execReply(await send(request, undefined, request.args), request);
     },
   };
 }

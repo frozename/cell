@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { createClientDependencies } from "../src/index.js";
@@ -24,6 +24,48 @@ async function worktree(dir: string, untracked: string[] = [], allowed = true): 
   );
   return repo;
 }
+
+// Kills: accepting a state directory that cannot safely form an OpenSSH known_hosts operand.
+test.each(["relative", "/state with spaces", "/state/%d", "/state\n", "/state/"])(
+  "rejects invalid stateDir at construction (%j)",
+  (stateDir) => {
+    expect(() => createClientDependencies(options(stateDir))).toThrow(/stateDir/);
+  },
+);
+
+// Kills: accepting invalid timing that disables keepalives or shortens the exec backstop.
+test.each(["sshServerAliveCountMax", "sshExecSlackMs", "controlTimeoutMs"])(
+  "rejects a negative value for %s",
+  (setting) => {
+    expect(() => createClientDependencies({ ...options("/state"), [setting]: -1 })).toThrow(
+      setting,
+    );
+  },
+);
+
+// Kills: including an untracked symlink just because Git lists it and its name is allowlisted.
+test("only includes the regular file among allowlisted untracked entries", async () => {
+  await inTemp(async (dir) => {
+    const repo = await worktree(dir, ["file", "link"]);
+    await writeFile(join(repo, "file"), "snapshot");
+    await symlink("file", join(repo, "link"));
+    const { snapshot } = await createClientDependencies(options(dir)).readLocal(repo);
+    expect(snapshot.manifest.map(({ path }) => path)).toEqual(["file"]);
+  });
+});
+
+// Kills: preserving setuid or sticky bits in a tracked file's manifest mode.
+test.each([0o4755, 0o1755])("masks special bits from tracked file mode %i", async (mode) => {
+  await inTemp(async (dir) => {
+    const repo = await worktree(dir);
+    const path = join(repo, "file");
+    await writeFile(path, "snapshot");
+    await git(repo, "add", "--", "file");
+    await chmod(path, mode);
+    const { snapshot } = await createClientDependencies(options(dir)).readLocal(repo);
+    expect(snapshot.manifest).toMatchObject([{ path: "file", mode: 0o755 }]);
+  });
+});
 
 // Kills: reading indexed contents, including deleted or ignored entries, omitting parents, or treating a symlink name as a denied regular file.
 test("builds one worktree snapshot with exact parents, bytes and allowlisted paths", async () => {

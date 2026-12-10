@@ -3,9 +3,9 @@ import { createHash, X509Certificate } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { type ClientNode, createClientDependencies } from "../src/index.js";
+import { type ClientNode, createClientDependencies, DeferError } from "../src/index.js";
 import { execToken, grant } from "./client-fixtures.js";
-import { inTemp, options, runTool } from "./concrete-fixtures.js";
+import { failureOf, inTemp, options, runTool, withSilentTcp } from "./concrete-fixtures.js";
 
 type Seen = {
   url: string;
@@ -17,8 +17,9 @@ type Seen = {
 
 async function withHttps(
   run: (dir: string, node: ClientNode, seen: Seen[]) => Promise<void>,
-  responseBody: Readonly<Record<string, unknown>>,
+  responseBody: Readonly<Record<string, unknown>> | (() => Response | Promise<Response>),
   altName = "IP:127.0.0.1",
+  status = 200,
 ): Promise<void> {
   await inTemp(async (dir) => {
     const key = join(dir, "tls-key");
@@ -61,7 +62,8 @@ async function withHttps(
           method: req.method,
           body: await req.text(),
         });
-        return Response.json(responseBody[new URL(req.url).pathname] ?? responseBody);
+        if (typeof responseBody === "function") return await responseBody();
+        return Response.json(responseBody[new URL(req.url).pathname] ?? responseBody, { status });
       },
     });
     try {
@@ -129,6 +131,149 @@ test("validates lease grants and exact renewal token replies from their procedur
   );
 });
 
+const releaseSuccess = { result: { data: { released: true } } };
+
+// Kills: leaving fetch without a deadline or mapping an aborted fetch to a non-transport error.
+test("bounds a control call when the TCP peer never replies", async () => {
+  await withSilentTcp(async (port, accepted, watchdogFired) => {
+    const node: ClientNode = {
+      endpoint: `https://127.0.0.1:${String(port)}/trpc`,
+      spkiPin: "SHA256:" + "A".repeat(43),
+      bearer: "fixture",
+    };
+    await inTemp(async (dir) => {
+      const { control } = createClientDependencies({
+        ...options(dir),
+        nodes: [node],
+        controlTimeoutMs: 300,
+      });
+      const error: unknown = await control
+        .release({ leaseId: "lease" })
+        .catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(DeferError);
+      expect(error).toMatchObject({ reason: "transport" });
+      expect(accepted()).toBe(1);
+      expect(watchdogFired()).toBe(false);
+    });
+  });
+});
+
+// Kills: using the short generic timeout or acquire slack alone for a queued acquire.
+test("allows an acquire to wait for node admission", async () => {
+  const acquired = grant();
+  await withHttps(
+    async (dir, node) => {
+      const { control } = createClientDependencies({
+        ...options(dir),
+        nodes: [node],
+        controlTimeoutMs: 50,
+        acquireSlackMs: 100,
+      });
+      expect(
+        await control.acquire({
+          client: "client",
+          kind: "check",
+          class: "check-m",
+          tag: "tag",
+          ttlS: 900,
+          priority: 3,
+          preemptible: true,
+          requirements: {},
+          waitMs: 1500,
+        }),
+      ).toEqual(acquired);
+    },
+    async () => {
+      await Bun.sleep(250);
+      return Response.json({ result: { data: acquired } });
+    },
+  );
+});
+
+// Kills: dropping the deadline once the headers arrive instead of bounding the full body read.
+test("keeps the control deadline through body consumption", async () => {
+  await withHttps(
+    async (dir, node, seen) => {
+      const { control } = createClientDependencies({
+        ...options(dir),
+        nodes: [node],
+        controlTimeoutMs: 400,
+      });
+      expect(await failureOf(control.release({ leaseId: "lease" }))).toMatchObject({
+        reason: "transport",
+      });
+      expect(seen).toHaveLength(1);
+    },
+    () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          async start(stream): Promise<void> {
+            stream.enqueue(new TextEncoder().encode("{"));
+            await Bun.sleep(1000);
+            stream.enqueue(new TextEncoder().encode(JSON.stringify(releaseSuccess).slice(1)));
+            stream.close();
+          },
+        }),
+      ),
+  );
+});
+
+// Kills: trusting Content-Length or reading a streamed reply without applying the 16 MiB byte cap.
+test("rejects a valid streamed control envelope over the body cap", async () => {
+  await withHttps(
+    async (dir, node, seen) => {
+      const { control } = createClientDependencies({ ...options(dir), nodes: [node] });
+      expect(await failureOf(control.release({ leaseId: "lease" }))).toMatchObject({
+        reason: "transport",
+      });
+      expect(seen).toHaveLength(1);
+    },
+    () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(stream): void {
+            const encoder = new TextEncoder();
+            stream.enqueue(
+              encoder.encode(JSON.stringify(releaseSuccess).slice(0, -1) + ',"extra":"'),
+            );
+            const chunk = encoder.encode("é".repeat(512 * 1024));
+            for (let index = 0; index < 16; index++) stream.enqueue(chunk);
+            stream.enqueue(encoder.encode('"}'));
+            stream.close();
+          },
+        }),
+      ),
+  );
+});
+
+// Kills: accepting a successful result envelope on a failed HTTP status.
+test("rejects an HTTP 500 success envelope", async () => {
+  await withHttps(
+    async (dir, node) => {
+      const { control } = createClientDependencies({ ...options(dir), nodes: [node] });
+      expect(await failureOf(control.release({ leaseId: "lease" }))).toMatchObject({
+        reason: "transport",
+      });
+    },
+    releaseSuccess,
+    undefined,
+    500,
+  );
+});
+
+// Kills: interpreting the tRPC application code in an ambiguous or structurally incomplete envelope.
+test.each([
+  { ...releaseSuccess, error: { message: "denied", code: -32001, data: { code: "UNAUTHORIZED" } } },
+  { error: { data: { code: "UNAUTHORIZED" } } },
+])("rejects contradictory or incomplete errors (%j)", async (body) => {
+  await withHttps(async (dir, node) => {
+    const { control } = createClientDependencies({ ...options(dir), nodes: [node] });
+    expect(await failureOf(control.release({ leaseId: "lease" }))).toMatchObject({
+      reason: "transport",
+    });
+  }, body);
+});
+
 // Kills: bearer transmission on a trusted-chain connection with the wrong or absent leaf pin, including after a successful request.
 test("never transmits a bearer on a connection lacking the expected pin", async () => {
   await withHttps(
@@ -143,6 +288,7 @@ test("never transmits a bearer on a connection lacking the expected pin", async 
           (error: unknown) => error,
         ),
       ).toMatchObject({ reason: "transport" });
+      // The empty pin checks format validation rather than TLS identity.
       expect(
         await release({ ...node, spkiPin: "" }).catch((error: unknown) => error),
       ).toMatchObject({
@@ -152,6 +298,22 @@ test("never transmits a bearer on a connection lacking the expected pin", async 
     },
     { result: { data: { released: true } } },
   );
+});
+
+// Kills: reusing an idle connection whose TLS handshake never checked the requested pin.
+test("does not send a bearer over a warmed, unpinned HTTPS connection", async () => {
+  await withHttps(async (dir, node, seen) => {
+    const response = await fetch(node.endpoint, { tls: { ca: node.ca }, keepalive: true });
+    expect(await response.json()).toEqual(releaseSuccess);
+    const { control } = createClientDependencies({
+      ...options(dir),
+      nodes: [{ ...node, spkiPin: "SHA256:" + "A".repeat(43) }],
+    });
+    expect(await failureOf(control.release({ leaseId: "lease" }))).toMatchObject({
+      reason: "transport",
+    });
+    expect(seen.map(({ authorization }) => authorization)).toEqual([null]);
+  }, releaseSuccess);
 });
 
 // Kills: disabling CA verification or skipping server-name verification when the SPKI matches.

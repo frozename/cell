@@ -4,9 +4,15 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
-import { createClientDependencies, type RunClientDependencies } from "../src/index.js";
+import { structuredLine } from "../src/client-ssh-reply.js";
+import {
+  type ClientDependencyOptions,
+  createClientDependencies,
+  DeferError,
+  type RunClientDependencies,
+} from "../src/index.js";
 import { grant, hello } from "./client-fixtures.js";
-import { inTemp, options } from "./concrete-fixtures.js";
+import { failureOf, inTemp, options, withSilentTcp } from "./concrete-fixtures.js";
 
 const keyType = "ssh-ed25519";
 const keyBlob = Buffer.concat([
@@ -34,6 +40,12 @@ const request: ExecRequest = {
     outputMaxBytes: 512,
   },
 };
+const helloRequest = { verb: "hello", execToken: lease.execToken, args: {} } as const;
+const signalRequest = {
+  verb: "signal",
+  execToken: lease.execToken,
+  args: { execId: "id", sig: "SIGTERM" },
+} as const;
 
 type StandIn = {
   deps: RunClientDependencies;
@@ -41,7 +53,10 @@ type StandIn = {
   reply(status: number, stdout?: string, stderr?: string | Uint8Array): Promise<void>;
 };
 
-async function standIn(dir: string): Promise<StandIn> {
+async function standIn(
+  dir: string,
+  overrides: Partial<ClientDependencyOptions> = {},
+): Promise<StandIn> {
   const sshBinary = join(dir, "ssh");
   const sshKeyscanBinary = join(dir, "keyscan");
   const write = async (path: string, script: string): Promise<void> => {
@@ -84,6 +99,7 @@ async function standIn(dir: string): Promise<StandIn> {
         });
       },
     },
+    ...overrides,
   });
   return {
     deps,
@@ -139,6 +155,12 @@ test("pins a single matching host key and starts SSH with exact argv", async () 
       "-o",
       "BatchMode=yes",
       "-o",
+      "ConnectTimeout=10",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=4",
+      "-o",
       "StrictHostKeyChecking=yes",
       "-o",
       `UserKnownHostsFile=${known}`,
@@ -156,6 +178,106 @@ test("pins a single matching host key and starts SSH with exact argv", async () 
     ]);
     expect(await readFile(join(dir, "stdin"), "utf8")).toBe(JSON.stringify(header) + "\n");
     expect(await readdir(dir)).not.toContain(basename(dirname(known)));
+  });
+});
+
+// Kills: hard-coding the handshake or keepalive options instead of passing the configured values to SSH.
+test("honors configured SSH handshake and keepalive timing", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir, {
+      sshConnectTimeoutS: 2,
+      sshServerAliveIntervalS: 3,
+      sshServerAliveCountMax: 5,
+    });
+    await fake.reply(0, hello());
+    const data = await fake.deps.connect(lease);
+    expect(await data.hello(helloRequest)).toBe(hello());
+    const argv = (await readFile(join(dir, "ssh-args"), "utf8")).split("\n");
+    expect(argv).toContain("ConnectTimeout=2");
+    expect(argv).toContain("ServerAliveInterval=3");
+    expect(argv).toContain("ServerAliveCountMax=5");
+  });
+});
+
+// Kills: formatting the port-22 known_hosts key as a nondefault host and port.
+test.each([
+  ["node.example.invalid", "node.example.invalid"],
+  ["[::1]", "::1"],
+])("uses the bare host for a port-22 pin (%s)", async (host, knownHost) => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir);
+    await fake.reply(0, hello());
+    const data = await fake.deps.connect({ ...lease, ssh: { ...lease.ssh, host, port: 22 } });
+    expect(await data.hello(helloRequest)).toBe(hello());
+    expect(fake.pinFiles.map(({ text }) => text)).toEqual([
+      `${knownHost} ${keyType} ${keyBlob.toString("base64")}\n`,
+    ]);
+  });
+});
+
+// Kills: accepting a matching keyscan line with an extra field.
+test("refuses a pin from a keyscan line with trailing fields", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir);
+    await writeFile(
+      join(dir, "keyscan"),
+      `#!/bin/sh\nprintf '%s\\n' 'ignored ${keyType} ${keyBlob.toString("base64")} extra'\n`,
+    );
+    expect(await failureOf(fake.deps.connect(lease))).toMatchObject({ reason: "ssh" });
+    expect(fake.pinFiles).toEqual([]);
+    expect(await readdir(dir)).not.toContain("ssh-args");
+  });
+});
+
+// Kills: omitting the non-exec wall deadline or mapping its expiry to ssh.
+test("bounds a non-exec SSH exchange when the TCP peer never replies", async () => {
+  await withSilentTcp(async (port, accepted, watchdogFired) => {
+    await inTemp(async (dir) => {
+      const fake = await standIn(dir, { sshBinary: "/usr/bin/ssh", sshExchangeTimeoutMs: 300 });
+      const data = await fake.deps.connect({
+        ...lease,
+        ssh: { ...lease.ssh, host: "127.0.0.1", port },
+      });
+      const error: unknown = await data.hello(helloRequest).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(DeferError);
+      expect(error).toMatchObject({ reason: "transport" });
+      expect(accepted()).toBe(1);
+      expect(watchdogFired()).toBe(false);
+    });
+  });
+});
+
+// Kills: using the structured deadline for exec, ignoring the requested timeout or omitting exec slack.
+test("lets the node return a result beyond the structured deadline and requested timeout", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir, { sshExchangeTimeoutMs: 50, sshExecSlackMs: 1500 });
+    await writeFile(
+      join(dir, "ssh"),
+      "#!/bin/sh\n/bin/cat >/dev/null\n/bin/sleep 1.1\nprintf '%s\\n' '@@SANDBOX-RC 0 1.1 0 0@@' >&2\n",
+    );
+    const data = await fake.deps.connect(lease);
+    expect(await data.exec({ ...request, args: { ...request.args, timeoutS: 1 } })).toMatchObject({
+      rc: 0,
+      timedOut: false,
+    });
+  });
+});
+
+// Kills: disabling the exec backstop or treating a client deadline as an authoritative node timeout.
+test("uses the exec deadline only as a transport backstop", async () => {
+  await withSilentTcp(async (port, accepted, watchdogFired) => {
+    await inTemp(async (dir) => {
+      const fake = await standIn(dir, { sshBinary: "/usr/bin/ssh", sshExecSlackMs: 100 });
+      const data = await fake.deps.connect({
+        ...lease,
+        ssh: { ...lease.ssh, host: "127.0.0.1", port },
+      });
+      expect(
+        await failureOf(data.exec({ ...request, args: { ...request.args, timeoutS: 1 } })),
+      ).toMatchObject({ reason: "transport" });
+      expect(accepted()).toBe(1);
+      expect(watchdogFired()).toBe(false);
+    });
   });
 });
 
@@ -313,8 +435,8 @@ test.each([
   });
 });
 
-// Kills: treating establishment exit 255 as a remote child rc or authenticating after a host-key mismatch.
-test("classifies early 255 and fingerprint mismatch as SSH establishment failures", async () => {
+// Kills: treating establishment exit 255 as a reply, classifying ambiguous exec 255 as ssh, or authenticating after a host-key mismatch.
+test("distinguishes empty non-exec and exec exit 255 without authenticating on a pin mismatch", async () => {
   await inTemp(async (dir) => {
     const fake = await standIn(dir);
     expect(
@@ -327,12 +449,71 @@ test("classifies early 255 and fingerprint mismatch as SSH establishment failure
     ).toMatchObject({ reason: "ssh" });
     expect(await readdir(dir)).not.toContain("ssh-args");
     await fake.reply(255);
-    expect(
-      await (await fake.deps.connect(lease)).exec(request).catch((error: unknown) => error),
-    ).toMatchObject({
-      reason: "ssh",
-    });
+    const data = await fake.deps.connect(lease);
+    expect(await failureOf(data.hello(helloRequest))).toMatchObject({ reason: "ssh" });
+    expect(await failureOf(data.exec(request))).toMatchObject({ reason: "transport" });
   });
+});
+
+// Kills: rejecting all structured ERR replies as transport or accepting exec-only output metadata on one.
+test("maps standalone structured ERR replies but rejects an output-limit prefix", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir);
+    const data = await fake.deps.connect(lease);
+    const prepare = {
+      verb: "prepare",
+      execToken: lease.execToken,
+      args: { lockfileDigest: "b".repeat(64), bun: "1.4.3", gitContext: null },
+    } as const;
+    await fake.reply(69, "", "@@SANDBOX-ERR tool_missing Missing toolchain@@\n");
+    expect(await failureOf(data.prepare(prepare))).toMatchObject({ reason: "ToolchainMissing" });
+    await fake.reply(65, "", "@@SANDBOX-ERR reject Invalid manifest@@\n");
+    expect(
+      await failureOf(
+        data.syncPlan({ verb: "sync-plan", execToken: lease.execToken, args: { manifest: [] } }),
+      ),
+    ).toMatchObject({ reason: "client_error" });
+    const preempted = "@@SANDBOX-ERR preempted Lease preempted@@\n";
+    await fake.reply(69, "", preempted);
+    expect(await failureOf(data.signal(signalRequest))).toMatchObject({ reason: "preempted" });
+    expect(
+      await failureOf(
+        data.syncApply(
+          {
+            verb: "sync-apply",
+            execToken: lease.execToken,
+            args: { planId: "plan", bytes: 3 },
+          },
+          archive(),
+        ),
+      ),
+    ).toMatchObject({ reason: "preempted" });
+    await fake.reply(69, "", "@@SANDBOX-OUTPUT-LIMIT@@\n" + preempted);
+    expect(await failureOf(data.signal(signalRequest))).toMatchObject({ reason: "transport" });
+  });
+});
+
+// Kills: ignoring stderr on structured success or trimming a structured line before validation.
+test.each([
+  ['{"signalled":false}\n', "junk\n"],
+  [' {"signalled":false}\n', ""],
+  ['{"signalled":false} \n', ""],
+])("rejects noncanonical structured success (%j, %j)", async (stdout, stderr) => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir);
+    await fake.reply(0, stdout, stderr);
+    const data = await fake.deps.connect(lease);
+    expect(await failureOf(data.signal(signalRequest))).toMatchObject({ reason: "transport" });
+  });
+});
+
+// Kills: removing the structured parser's size check independently of the pipe read cap.
+test("rejects an otherwise valid structured line one byte over the cap", () => {
+  const reply = { rc: 0, stderr: new Uint8Array(), sent: true };
+  const legal = new TextEncoder().encode('"' + "a".repeat(16 * 1024 * 1024 - 2) + '"\n');
+  expect(structuredLine({ ...reply, stdout: legal })).toHaveLength(legal.length);
+  const oversized = new TextEncoder().encode('"' + "a".repeat(16 * 1024 * 1024 - 1) + '"\n');
+  expect(() => structuredLine({ ...reply, stdout: oversized })).toThrow(DeferError);
 });
 
 // Kills: accepting a structured reply with extra lines, duplicate fields or a success alongside ERR.

@@ -2,10 +2,10 @@ import { decodeDataPlaneError, type ExecRequest, formatTimeoutMarker } from "@ce
 
 import { DeferError, type RunClientDependencies } from "./client-api.js";
 import { wireText } from "./client-state.js";
+import { maxLineBytes } from "./client-stream.js";
 import { isNodeTimeout } from "./exit.js";
 import { decodeWireJson } from "./json.js";
 
-export const maxLineBytes = 16777216;
 const outputLimit = "@@SANDBOX-OUTPUT-LIMIT@@";
 const childText = new TextDecoder("utf-8", { ignoreBOM: true });
 
@@ -34,7 +34,7 @@ function childStderr(lines: string[]): string {
 
 function readError(reply: SshReply, stderr: string, executing: boolean): void {
   if (reply.rc === 255 && reply.stdout.length === 0 && reply.stderr.length === 0) {
-    throw new DeferError("ssh");
+    throw new DeferError(executing ? "transport" : "ssh");
   }
   const error = decodeDataPlaneError(stderr, reply.rc);
   if (error === undefined) return;
@@ -103,6 +103,7 @@ function exactTimeout(bytes: Uint8Array, request: ExecRequest): boolean {
   return Buffer.from(bytes.subarray(marker, trailer)).equals(Buffer.from(expected));
 }
 
+/** Child stdout and stderr use lossy UTF-8 decoding because the reply carries strings. */
 export type ExecReply = Awaited<
   ReturnType<Awaited<ReturnType<RunClientDependencies["connect"]>>["exec"]>
 >;
