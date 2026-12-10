@@ -86,7 +86,7 @@ test("sends contract requests and only the planned archive entries", async () =>
             },
             prepare: (request) => {
               requests.push(request);
-              return Promise.resolve();
+              return Promise.resolve({ cacheKey: "a".repeat(64), hit: false, secs: 0 });
             },
             exec: (request) => {
               requests.push(request);

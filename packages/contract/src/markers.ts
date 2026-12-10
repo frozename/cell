@@ -49,15 +49,30 @@ export function formatDeferMarker(reason: DeferReason): string {
 
 export type Marker = { kind: "defer"; reason: DeferReason } | { kind: "timeout" };
 
-export function parseMarkers(stderr: string, rc: number): Marker | null {
+export function parseMarkers(
+  stderr: string,
+  rc: number,
+): { marker: Marker | null; cacheHit: boolean | undefined } {
+  let marker: Marker | null = null;
+  let cacheHit: boolean | undefined;
   for (const line of stderr.split("\n")) {
-    if (rc === 75) {
-      const defer = /^llamactl sandbox: DEFER ([A-Za-z][A-Za-z0-9_]*)$/.exec(line);
-      const reason = DeferReasonSchema.safeParse(defer?.[1]);
-      if (reason.success) return { kind: "defer", reason: reason.data };
+    marker ??= parseResultMarker(line, rc);
+    if (cacheHit === undefined) {
+      const value = /^llamactl sandbox: CACHE_HIT ([01])\r?$/.exec(line)?.[1];
+      if (value !== undefined) cacheHit = value === "1";
     }
-    if (rc === 124 && isTimeoutLine(line)) return { kind: "timeout" };
+    if (marker !== null && cacheHit !== undefined) break;
   }
+  return { marker, cacheHit };
+}
+
+function parseResultMarker(line: string, rc: number): Marker | null {
+  if (rc === 75) {
+    const defer = /^llamactl sandbox: DEFER ([A-Za-z][A-Za-z0-9_]*)$/.exec(line);
+    const reason = DeferReasonSchema.safeParse(defer?.[1]);
+    if (reason.success) return { kind: "defer", reason: reason.data };
+  }
+  if (rc === 124 && isTimeoutLine(line)) return { kind: "timeout" };
   return null;
 }
 

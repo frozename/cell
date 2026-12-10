@@ -1,11 +1,13 @@
 # 0007. Pin the Linux sandbox image and dependency prepare boundary
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-09
+- Accepted: 2026-12-10
+- Amended: 2026-12-10
 
 ## Context
 
-The Linux container backend needs a pinned runtime image, and dependency installation needs registry access without granting that access to repository processes. The current prepare wire shapes already exist in the v1 contract, but §8 leaves non-Linux cache-key scope and the Prepare-network catalogue column open. D3/D4/D5 have established the streaming exec protocol, execution-ID-addressable cancellation, and cgroup CPU and peak-RSS accounting; this decision builds on those merged slices.
+The Linux container backend needs a pinned runtime image. Dependency installation needs registry access without granting it to lease processes. The v1 draft already defines the prepare wire shapes and the boundary between prepare and runtime networking. This decision fixes how the Linux backend enforces that boundary and how it identifies, publishes and exposes dependency trees.
 
 ## Decision
 
@@ -22,31 +24,61 @@ curl -fsSI -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.oci.ima
 
 Expected `Docker-Content-Digest`: `sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598`.
 
-### Dependency prepare (DEC-5)
+### Dependency prepare
 
-Offline prepare may run inside lease isolation as the sandbox identity. Only a class with `network.prepare: registry` permits a cold registry fetch. That fetch runs in a separate short-lived isolation unit with no lease processes or write access to the workspace. It runs `bun install --frozen-lockfile --ignore-scripts` against validated dependency inputs and node-configured registry settings. It ignores repository `bunfig.toml` and `.npmrc`, rejects git, `file:`, link and tarball dependencies, and executes no lifecycle scripts or repository code. Operators or clients must exclude repositories whose dependencies require install scripts, outside the node contract.
+[Sandbox v1 §4.3](../contracts/sandbox-v1.md#43-dependency-preparation) defines the normative prepare behavior. In v1, the `linux-container` node performs no offline build. A cache miss without `network.prepare: registry` returns `unavailable`. Other flavours may run offline prepare inside lease isolation as the sandbox identity. A tree built inside lease isolation is never published to the shared cache.
 
-The dependency tree is staged outside the workspace and published atomically under its cache key only after validation. Before publication, the node verifies every fetched artifact against the lockfile's integrity hashes and publishes nothing on mismatch. The node exposes the published tree read-only at the managed locations defined in §4.3 (the sandbox root from `hello` and directly under package-workspace members declared by the root manifest). Before a network-enabled prepare begins, all lease processes are killed and no new ones can start until the fetch unit exits. Lease termination stops the fetch unit. Exec units keep the class's runtime network policy (§6 item 8).
+**Fetch isolation.** Registry fetch runs only in a separate short-lived rootless Podman unit, never on the host, as an operator account or in the lease unit. The fetch unit uses the lease's allowlisted local image with `--pull=never`, the lease limits and the configured cgroup parent. It uses `--network=none` and reaches only node-configured registry origins through a node-side egress proxy on a bind-mounted Unix socket. It receives only validated dependency inputs and a separate staging area, with no lease workspace mount. In v1 the node configures public registries without credentials. Registry credential storage is deferred.
 
-For `linux-container`: mount `/workspace/node_modules` read-only and run any permitted registry fetch in a separate short-lived Podman unit. Its exec units use `--network=none` when the class runtime network policy is `none`.
+**Lease process ordering.** Before creating the fetch unit, kill all lease processes by removing the lease container and proving that it is gone. Block new lease processes until dependency views have been exposed. Lease termination stops the fetch unit. Lease execution retains the class's runtime network policy (§6 item 8), including `--network=none` when that policy is `none`.
 
-For `linux-container`, `CacheKey` is lowercase hex SHA-256 over the raw lockfile bytes, exact Bun version, local image digest, sandbox OS, sandbox architecture, kind and node registry configuration identity. The node defines the encoding; the contract fixes these inputs and the 64 lowercase hexadecimal output only. Cache-key inputs for other flavours remain open. The lockfile bytes are used directly, not the request's digest text. The node stores entries under the authenticated client and workspace namespace, with `CacheKey` identifying the content within that namespace. The exclusive fill lock and 600 s quarantine are scoped to the tuple (authenticated client, workspace namespace, `CacheKey`), never to `CacheKey` alone. A fill aborted because the lease terminated is not a failed build and is not quarantined.
+**Lockfile policy and integrity.** Accept only the root text `bun.lock`. Reject repositories with only `bun.lockb` in v1, even if its digest matches. Allow only registry tuples at exact versions from configured registries with `sha512` integrity and workspace tuples pointing to members declared in the root manifest. The lockfile's member set must match the manifest's declared member set. Reject all other dependency specifications or tuple shapes, including git, `file:`, link and tarball dependencies. Policy failures return `reject` without quarantine.
 
-`PrepareRequest` and `PrepareResponse` retain the existing §4.3 wire fields. The contract adds a `CacheKey` schema and validates response keys with it; this is a pre-publication draft change and does not bump the contract version.
+**Patched dependencies (2026-12-10 amendment).** The original decision rejected `patchedDependencies`. This amendment allows it in the root `package.json` and `bun.lock` because repositories use Bun patches to carry local fixes to registry packages. The two maps must contain the same keys and path values, treating an omitted map as empty. Before cache lookup, return `reject` without quarantine if any member manifest declares `patchedDependencies`. Each key is `<package name>@<exact version without build metadata>` and must name an existing registry package tuple in the lockfile. Each value is a workspace-root-relative UTF-8 POSIX path ending in `.patch`, with no leading slash, empty, `.` or `..` segment, backslash or NUL. No component may be `node_modules` or `.git`, matched ASCII case-insensitively as in sandbox v1 §4.2.
 
-### Other D2 boundaries
+Patch files are dependency inputs. As with the lockfile and manifests, the node must read them confined to the workspace root without following symlinks. Before cache lookup or fetch, enforce node-configured byte caps for each patch file and for their total size. Exceeding either cap is a policy `reject`, not `quota`, and does not trigger quarantine. An invalid map or path, or a missing or non-regular patch file, returns `reject` without quarantine.
 
-- Keep `tsc -b` on the local fallback at the first cutover (DEC-6). Remote `tsc -b` requires a later slice and its own shadow gate.
-- Preserve the D3/D4/D5 merged design: stream exec output with a final authoritative result, address cancellation by fresh per-lease execution ID, and report CPU time and peak RSS from the lease cgroup.
-- `@cell/node` may import `@cell/contract`, `@cell/executor` and `@cell/backends`. This row and direction already exist in `docs/architecture.md`; no architecture edit is needed.
-- llamactl consumes cell as a vendored snapshot with a recorded source SHA and a CI drift check (DEC-2).
-- Add `Prepare network` to the §3.1 catalogue. `check` and `build` may opt into `registry`; all kinds other than `check` and `build` require `none`. A node must reject an offered class whose prepare network policy is disallowed for its kind. Runtime network policy remains unchanged.
+Before cache lookup, the node must parse each patch file's unified diff headers (`---`, `+++` and `diff --git`) and interpret each target relative to the patched package's directory in the staged dependency tree. Return `reject` without quarantine if a file has no parseable header or if any target is absolute, contains an empty, `.` or `..` segment, a backslash, a NUL or a `node_modules` or `.git` component (matched ASCII case-insensitively), or would resolve outside that package directory.
 
-This ADR closes the Linux-container §8 `cacheKey` scope and Prepare-network column items. It leaves cache-key inputs for other flavours, the sandbox OS by flavour and `git-in` ref open. It also leaves the other listed open issues open, including the mechanism for rejecting repositories whose dependencies need install scripts, `darwin-native` root-path disclosure and runtime paths, port-0 loopback behavior, ADR status follow-ups, the section 6 editorial cleanup, and the later fixture source-path update.
+Give the fetch unit the patch files at their validated relative paths with the lockfile and manifests, using the same patch bytes that were validated and hashed. Run `bun install --frozen-lockfile --ignore-scripts` with node-configured settings, ignoring repository `bunfig.toml` and `.npmrc`. Bun applies the patches during the frozen install. Run no repository code or lifecycle scripts. Require `sha512` integrity for every registry package before fetching. The frozen install verifies each fetched artifact against its lockfile integrity. A mismatch fails the fill and nothing is published.
+
+**Cache identity.** Derive the workspace namespace from the authenticated client and lease kind, never from `repoKey`, `leaseId` or a caller-supplied namespace. The namespace is lowercase hex SHA-256 of the domain separator `cell.prepare.namespace.v1\0` followed by the client and kind in that order. Encode each field as its UTF-8 byte length in unsigned 64-bit big-endian form, then its UTF-8 bytes. Store entries and scope the exclusive fill lock and quarantine to `(client, namespace, cacheKey)`, never to `cacheKey` alone.
+
+For `linux-container`, the node-defined `cacheKey` is lowercase hex SHA-256. Start with the domain separator `cell.prepare.cacheKey.v2\0` (`\0` denotes a NUL byte in both separators). Append each of the eight contract fields prefixed with its unsigned 64-bit big-endian byte length, in this order:
+
+1. Raw lockfile bytes, not the request's digest text.
+2. Exact Bun version.
+3. Allowlisted local image digest, including the `sha256:` prefix.
+4. Sandbox OS (`linux`).
+5. Sandbox architecture from the lease image.
+6. Lease kind.
+7. Node registry configuration identity.
+8. SHA-256 digest of the patch set (32 raw bytes).
+
+Encode the six text fields as UTF-8. To compute the patch-set digest, encode the entry count as an unsigned 64-bit big-endian integer, then append the entries in ascending UTF-8 byte order of the key. Encode each entry as its key and path, each prefixed with its unsigned 64-bit big-endian UTF-8 byte length, followed by the 32 raw SHA-256 bytes of the patch file. The empty set encodes as eight zero bytes before hashing, giving the fixed digest `af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc` in hexadecimal. For repositories without patches, the eighth field is always that fixed empty-set digest and the original seven inputs are unchanged. The encoding version changes from `v1` to `v2`, and entries from the previous encoding are not reused. The contract fixes the inputs, the empty-set digest and the 64 lowercase hexadecimal output, not the node-defined encoding.
+
+A successful prepare reports `hit: true` if it exposed a published, verified tree for the tuple without running a fetch unit. The tree may already have existed or may have been published by a concurrent filler while this verb waited. Otherwise it reports `hit: false`.
+
+**Publish and expose.** Stage the dependency tree outside the workspace and publish it atomically only after validation. Exposing a different tree recreates the lease container with read-only binds at `/workspace/node_modules` and at `node_modules` directly under declared workspace member directories where the prepared tree contains them. Recreation terminates all lease processes and resets non-workspace writable state (the `/tmp` and `HOME` tmpfs mounts). Exposing the tree already mounted is a no-op. Clients of process-preserving kinds should prepare before starting background processes. Detach managed views before re-sync without modifying cache contents (§4.2).
+
+A nonzero fetch unit exit, a fetch timeout, an artifact integrity verification failure, Bun failing to apply a validated patch, or a publish-time tree validation failure is a failed fill. Return `unavailable` and quarantine the tuple for 600 s. Node-side start failures return `unavailable` without quarantine. A fill aborted because the lease terminated is not a failed fill and is not quarantined.
+
+### Related boundaries
+
+- Keep `tsc -b` on the local fallback at the first cutover. Remote `tsc -b` needs its own shadow gate.
+- Preserve streamed exec with a final authoritative result, cancellation by fresh per-lease execution ID, and lease-cgroup CPU and peak-RSS accounting.
+- Preserve the dependency directions in [the architecture](../architecture.md). llamactl consumes cell as a vendored snapshot with a recorded source SHA and a CI drift check.
+- The Prepare network column in §3.1 permits `registry` only for `check` and `build`. Reject an offered class whose prepare network policy is disallowed for its kind. Runtime network policy is unchanged.
+
+This decision closes the `linux-container` cache-key scope and Prepare network policy in the v1 draft. For other flavours, cache-key inputs and whether and how to support registry fetch remain open (sandbox v1 §8). The prepare wire fields are unchanged.
 
 ## Consequences
 
-The base layer is digest-pinned; the apt layer follows Debian and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and installed trees become immutable to sandbox commands. Linux-container cache identity changes with the lockfile bytes, Bun version, image, sandbox platform, kind and registry configuration identity. Cache entries are scoped per authenticated client and workspace namespace. Per-repository sharing via `repoKey` is intentionally given up for now so repository identity stays out of client-controlled key input. `repoKey` currently has no effect on prepare. Operators or clients must exclude repositories whose dependencies require install scripts. This is outside the node contract because the node runs with `--ignore-scripts` and has no repository handle to detect that requirement. The first remote cutover still uses local `tsc -b`.
+The base layer is digest-pinned. The apt layer follows Debian, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when all eight cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
+
+The 2026-12-10 amendment makes a change to patch bytes affect the cache key even if the lockfile is unchanged. Valid patches do not grant lifecycle script execution or broaden fetch access. Even repositories without patches need a new fill before a warm hit is possible under the new encoding.
+
+Other disagreements between the root or member `package.json` and `bun.lock` that cause the frozen install to fail are failed fills and quarantine the tuple for 600 s. The manifest files themselves are not `cacheKey` inputs. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
 
 CI checks only that the image builds and runs Bun 1.4.3; the backend integration test uses its own pinned images. It never pushes the image. Since the Containerfile copies nothing from the repository, the CI image build context is `images/`.
 
@@ -55,5 +87,6 @@ CI checks only that the image builds and runs Bun 1.4.3; the backend integration
 - **Build from the moving `oven/bun:1.4.3` tag.** Rejected because later tag movement could silently change the sandbox runtime.
 - **Give exec units registry access.** Rejected because arbitrary repository commands would inherit egress.
 - **Run prepare in the lease container.** Rejected because lease processes and workspace writes would cross the fetch boundary.
+- **Install on the host as an operator account.** Rejected because it reads the operator's HOME, package manager configuration and credentials, and bypasses fetch isolation.
 - **Run package lifecycle scripts during prepare.** Rejected because scripts execute repository-controlled code while registry access is available; such repositories remain ineligible.
 - **Key cache contents only by lockfile.** Rejected because Bun, image, sandbox platform and kind affect the resolved dependency tree and its isolation context.
