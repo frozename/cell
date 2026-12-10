@@ -18,6 +18,8 @@ export interface LinuxBackendOptions {
   readonly probeInfoTimeoutMs?: number;
   /** Deadline for workspace helper upload and staging, not publication. Default 30 s. */
   readonly workspaceStagingTimeoutMs?: number;
+  /** Deadline for read-only workspace inspection, including hashing and startup. Default 60 s. */
+  readonly workspaceInspectionTimeoutMs?: number;
   /** Deadline per workspace tree measurement or removal. Default 300 s. */
   readonly workspaceGcTimeoutMs?: number;
   /** systemd slice verified by the probe and passed as the cgroup parent. */

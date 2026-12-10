@@ -42,9 +42,11 @@ type BadInspection =
 interface HarnessSettings {
   readonly workspaceSync?: boolean;
   readonly workspaceHelperScript?: string;
+  readonly workspaceInspectScript?: string;
   readonly workspaceClearScript?: string;
   readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
+  readonly workspaceInspectionTimeoutMs?: number;
   readonly workspaceGcTimeoutMs?: number;
   readonly initName?: string;
   readonly output?: string;
@@ -216,6 +218,7 @@ function unshareResponse(settings: HarnessSettings): string {
           measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
         esac
         if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        if [ "$6" = inspect ]; then ${settings.workspaceInspectScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
         exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
@@ -234,7 +237,10 @@ function timeoutOptions(
   settings: HarnessSettings,
 ): Pick<
   HarnessSettings,
-  "probeInfoTimeoutMs" | "workspaceStagingTimeoutMs" | "workspaceGcTimeoutMs"
+  | "probeInfoTimeoutMs"
+  | "workspaceStagingTimeoutMs"
+  | "workspaceInspectionTimeoutMs"
+  | "workspaceGcTimeoutMs"
 > {
   return {
     ...(settings.probeInfoTimeoutMs === undefined
@@ -243,6 +249,9 @@ function timeoutOptions(
     ...(settings.workspaceStagingTimeoutMs === undefined
       ? {}
       : { workspaceStagingTimeoutMs: settings.workspaceStagingTimeoutMs }),
+    ...(settings.workspaceInspectionTimeoutMs === undefined
+      ? {}
+      : { workspaceInspectionTimeoutMs: settings.workspaceInspectionTimeoutMs }),
     ...(settings.workspaceGcTimeoutMs === undefined
       ? {}
       : { workspaceGcTimeoutMs: settings.workspaceGcTimeoutMs }),

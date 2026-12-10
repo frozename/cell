@@ -1,3 +1,5 @@
+import type { BigIntStats, Dirent } from "node:fs";
+
 import {
   SyncQuota,
   SyncReject,
@@ -5,7 +7,7 @@ import {
   type WorkspaceStorageBudget,
 } from "@cell/executor";
 import { dlopen, read } from "bun:ffi";
-import { constants, fchmod, fchown, fstat, fsync, write } from "node:fs";
+import { constants, fchmod, fchown, fstat, fsync, read as readFileBytes, write } from "node:fs";
 import { opendir, statfs } from "node:fs/promises";
 import { constants as os } from "node:os";
 import { getuid } from "node:process";
@@ -14,6 +16,7 @@ import { getSystemErrorName, promisify } from "node:util";
 import { maxBatchEntries } from "./workspace-protocol.js";
 
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
+const regularFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const freshFileFlags =
   constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY;
 
@@ -21,8 +24,14 @@ const stat = promisify(fstat);
 const chmod = promisify(fchmod);
 const chown = promisify(fchown);
 const sync = promisify(fsync);
+const readChunk = promisify(readFileBytes);
 
 export type Identity = { readonly uid: number; readonly gid: number };
+
+interface SourceDirectory {
+  read(): Promise<Dirent | Buffer | null>;
+  close(): Promise<void>;
+}
 
 interface WorkspaceAbi {
   readonly library: string;
@@ -30,6 +39,9 @@ interface WorkspaceAbi {
   readonly atCwd: number;
   readonly atRemoveDir: number;
   readonly atNoFollow: number;
+  readonly linkHandle: number;
+  readonly readLinkAtHandle?: boolean;
+  readonly mountId?: (libc: WorkspaceLibc, fd: number) => Promise<string>;
   readonly freeSpace: (
     parentFd: number,
     parentPath: string,
@@ -48,6 +60,7 @@ const calls = {
   unlinkat: { args: ["i32", "buffer", "i32"], returns: "i32" },
   renameat: { args: ["i32", "buffer", "i32", "buffer"], returns: "i32" },
   symlinkat: { args: ["buffer", "i32", "buffer"], returns: "i32" },
+  readlinkat: { args: ["i32", "buffer", "buffer", "u64"], returns: "i64" },
   fchownat: { args: ["i32", "buffer", "u32", "u32", "i32"], returns: "i32" },
   utimensat: { args: ["i32", "buffer", "buffer", "i32"], returns: "i32" },
   fchdir: { args: ["i32"], returns: "i32" },
@@ -79,16 +92,37 @@ export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
     atCwd: -100,
     atRemoveDir: 0x200,
     atNoFollow: 0x100,
+    linkHandle: 0x200000 | constants.O_NOFOLLOW, // O_PATH
+    readLinkAtHandle: true,
+    mountId: linuxMountId,
     // The procfd refers to the already-open, no-follow staging parent.
     freeSpace: async (parentFd) =>
       await statfs(`/proc/self/fd/${String(parentFd)}`, { bigint: true }),
   });
 }
 
-function component(name: string): Buffer {
-  if (name === "" || name === "." || name === ".." || name.includes("/") || name.includes("\0"))
+async function linuxMountId(libc: WorkspaceLibc, fd: number): Promise<string> {
+  // Device numbers cannot distinguish same-device bind mounts. Only a live
+  // descriptor number enters this kernel-owned path, never a workspace name.
+  const path = Buffer.from(`/proc/self/fdinfo/${String(fd)}\0`);
+  const info = libc.openat(-100, path, regularFlags, 0);
+  if (info < 0) filesystemFailure(libc.errno());
+  try {
+    const header = Buffer.alloc(256);
+    const { bytesRead } = await readChunk(info, header, 0, header.length, null);
+    const id = /^mnt_id:[ \t]*(\d+)\n/m.exec(header.toString("utf8", 0, bytesRead))?.[1];
+    if (id === undefined) throw new SyncUnavailable("workspace mount ID unavailable");
+    return id;
+  } finally {
+    libc.close(info);
+  }
+}
+
+function component(name: string | Buffer): Buffer {
+  const text = typeof name === "string" ? name : name.toString("latin1");
+  if (text === "" || text === "." || text === ".." || text.includes("/") || text.includes("\0"))
     throw new SyncReject();
-  return Buffer.from(name + "\0");
+  return typeof name === "string" ? Buffer.from(name + "\0") : Buffer.concat([name, Buffer.of(0)]);
 }
 
 export function filesystemFailure(code: number): never {
@@ -116,12 +150,50 @@ export class WorkspaceFilesystem {
     this.native.close(fd);
   }
 
-  childDirectory(parentFd: number, name: string): number | undefined {
+  childDirectory(parentFd: number, name: string | Buffer): number | undefined {
     const childFd = this.native.openat(parentFd, component(name), directoryFlags, 0);
     if (childFd >= 0) return childFd;
     const code = this.native.errno();
     if (code !== os.errno.ENOENT) filesystemFailure(code);
     return undefined;
+  }
+
+  private openLeaf(parentFd: number, name: string, flags: number): number {
+    const fd = this.native.openat(parentFd, component(name), flags, 0);
+    if (fd < 0) filesystemFailure(this.native.errno());
+    return fd;
+  }
+
+  openEntry(parentFd: number, name: string): number {
+    // O_NONBLOCK also keeps the portable Darwin test ABI from blocking on FIFOs.
+    return this.openLeaf(parentFd, name, constants.O_NONBLOCK | this.abi.linkHandle);
+  }
+
+  openRegular(parentFd: number, name: string): number {
+    return this.openLeaf(parentFd, name, regularFlags);
+  }
+
+  async entryStat(fd: number): Promise<BigIntStats> {
+    return await stat(fd, { bigint: true });
+  }
+
+  async mountId(fd: number): Promise<string | undefined> {
+    return await this.abi.mountId?.(this.native, fd);
+  }
+
+  readLink(fd: number, parentFd: number, name: string): Buffer | undefined {
+    const atHandle = this.abi.readLinkAtHandle === true;
+    const buffer = Buffer.alloc(4096);
+    const count = Number(
+      this.native.readlinkat(
+        atHandle ? fd : parentFd,
+        atHandle ? Buffer.from("\0") : component(name),
+        buffer,
+        BigInt(buffer.length),
+      ),
+    );
+    if (count < 0) filesystemFailure(this.native.errno());
+    return count === buffer.length ? undefined : buffer.subarray(0, count);
   }
 
   private requiredDirectory(parentFd: number, name: string): number {
@@ -323,6 +395,11 @@ export class WorkspaceFilesystem {
     if (this.native.fchdir(dirFd) !== 0) filesystemFailure(this.native.errno());
   }
 
+  async openSourceDirectory(dirFd: number): Promise<SourceDirectory> {
+    this.enterDirectory(dirFd);
+    return await opendir(".", { encoding: "buffer" as BufferEncoding, bufferSize: 1 });
+  }
+
   async sweepBatch(stageFd: number, key: string): Promise<void> {
     const batchFd = this.childDirectory(stageFd, key);
     if (batchFd === undefined) return;
@@ -357,16 +434,18 @@ export class WorkspaceFilesystem {
       filesystemFailure(this.native.errno());
   }
 
-  removeEntry(parentFd: number, name: string): void {
+  removeEntry(parentFd: number, name: string | Buffer, allowNonEmpty = false): boolean {
     const path = component(name);
-    if (this.native.unlinkat(parentFd, path, 0) === 0) return;
+    if (this.native.unlinkat(parentFd, path, 0) === 0) return true;
     const code = this.native.errno();
-    if (code === os.errno.ENOENT) return;
+    if (code === os.errno.ENOENT) return true;
     if (code !== os.errno.EISDIR && code !== os.errno.EPERM) filesystemFailure(code);
     if (this.native.unlinkat(parentFd, path, this.abi.atRemoveDir) !== 0) {
       const directoryError = this.native.errno();
+      if (allowNonEmpty && directoryError === os.errno.ENOTEMPTY) return false;
       filesystemFailure(directoryError === os.errno.ENOTDIR ? code : directoryError);
     }
+    return true;
   }
 
   setTimestamp(parentFd: number, name: string, ms: number): void {

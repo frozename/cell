@@ -9,9 +9,13 @@ import {
 } from "./workspace-protocol.js";
 
 export class WorkspaceInput {
-  private readonly reader = Bun.stdin.stream().getReader();
+  private readonly reader;
   private pending: Uint8Array = new Uint8Array(0);
   private cancelled = false;
+
+  constructor(stream: ReadableStream<Uint8Array> = Bun.stdin.stream()) {
+    this.reader = stream.getReader();
+  }
 
   check(): void {
     if (this.cancelled) throw new SyncLeaseInvalid();

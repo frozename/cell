@@ -25,6 +25,7 @@ import {
   SyncQuota,
   SyncReject,
   SyncUnavailable,
+  validateDesiredManifest,
   type WorkspaceApplier,
   type WorkspacePublisher,
   WorkspaceSync,
@@ -92,6 +93,7 @@ export class LeaseRuntime {
   private readonly lifetime = new AbortController();
   private unit: IsolationUnit | undefined;
   private sync: WorkspaceSync | undefined;
+  private inspectedWanted: ReadonlyMap<string, number> | undefined;
   private applier: WorkspaceApplier | undefined;
   private operation: Promise<unknown> | undefined;
   private closing: Promise<void> | undefined;
@@ -302,21 +304,41 @@ export class LeaseRuntime {
       return Promise.resolve(failed(refusal ?? execErrors.unavailable));
     return this.run(async () => {
       try {
-        if (sync.requiresInspection()) {
-          if (applier.inspect === undefined)
-            return failed(this.leaseError() ?? execErrors.unavailable);
-          const { entries, stale } = classifyInspection(
-            await applier.inspect(this.lifetime.signal),
-          );
-          const reply = sync.plan(this.options.leaseId, this.leaseState, manifest, entries, stale);
-          return { ok: true, reply };
-        }
-        const reply = sync.plan(this.options.leaseId, this.leaseState, manifest);
-        return { ok: true, reply };
+        const reply = await this.planWorkspace(sync, applier, manifest);
+        const ended = this.leaseError();
+        return ended === undefined ? { ok: true, reply } : failed(ended);
       } catch (error) {
         return failed(this.leaseError() ?? syncError(error));
       }
     });
+  }
+
+  private async planWorkspace(
+    sync: WorkspaceSync,
+    applier: WorkspaceApplier,
+    manifest: ManifestEntry[],
+  ): Promise<SyncPlanResponse> {
+    const required = sync.requiresInspection();
+    const previous = this.inspectedWanted;
+    if (!required && previous === undefined)
+      return sync.plan(this.options.leaseId, this.leaseState, manifest);
+    if (applier.inspect === undefined) throw new SyncUnavailable();
+    const desired = validateDesiredManifest(manifest);
+    const wanted = desired.flatMap(({ type, path, size }) =>
+      type === "file" ? [{ path, size }] : [],
+    );
+    if (
+      !required &&
+      previous?.size === wanted.length &&
+      wanted.every(({ path, size }) => previous.get(path) === size)
+    )
+      return sync.plan(this.options.leaseId, this.leaseState, desired);
+    const { entries, stale } = classifyInspection(
+      await applier.inspect(this.lifetime.signal, wanted),
+    );
+    // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
+    this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
+    return sync.plan(this.options.leaseId, this.leaseState, desired, entries, stale);
   }
 
   syncApply(input: {
@@ -342,6 +364,7 @@ export class LeaseRuntime {
             read: () => Promise.resolve({ bytes, entries }),
           },
         );
+        this.inspectedWanted = undefined;
         const ended = this.leaseError();
         return ended === undefined ? { ok: true, reply } : failed(ended);
       } catch (error) {

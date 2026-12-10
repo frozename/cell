@@ -31,7 +31,15 @@ const diagnosticCap = 4096;
 export class WorkspaceHelperUnproven extends SyncUnavailable {}
 
 export function helperArguments(
-  action: "apply" | "publish" | "sweep" | "pending" | "clear" | "measure-tree" | "remove-tree",
+  action:
+    | "apply"
+    | "publish"
+    | "sweep"
+    | "pending"
+    | "clear"
+    | "measure-tree"
+    | "remove-tree"
+    | "inspect",
   path: string,
   leaseId: string,
 ): string[] {
