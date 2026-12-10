@@ -6,6 +6,7 @@ import type {
   StreamResult,
 } from "@cell/contract";
 
+import type { DependencyPreparer } from "../prepare/types.js";
 import type { WorkspaceApplier } from "../workspace/sync.js";
 
 export interface WorkspaceStorageBudget {
@@ -50,6 +51,7 @@ export interface IsolationChild {
 }
 
 export interface IsolationUnit {
+  readonly dependencies?: DependencyPreparer;
   readonly workspaceApplier?: WorkspaceApplier;
   spawn(options: IsolationSpawnOptions): Promise<IsolationChild>;
   /**

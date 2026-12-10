@@ -33,4 +33,39 @@ export {
   type LeaseRuntimeOptions,
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";
+export {
+  type CacheKeyInputs,
+  deriveCacheKey,
+  type RegistryConfig,
+  registryIdentity,
+} from "./prepare/cache-key.js";
+export {
+  DEFAULT_DEPENDENCY_INPUT_LIMITS,
+  type DependencyInputLimits,
+  type LockfileCandidates,
+  parseBunLock,
+  selectLockfile,
+  validateDependencyInputs,
+  validateLockfilePolicy,
+} from "./prepare/lockfile.js";
+export { type Release, TupleLocks } from "./prepare/locks.js";
+export {
+  expandMembers,
+  type ListDirectories,
+  type MemberDirectory,
+  parseMemberPatterns,
+} from "./prepare/members.js";
+export { runPrepare, type RunPrepareContext } from "./prepare/run.js";
+export {
+  type CacheTuple,
+  type DependencyCacheStore,
+  type DependencyInputs,
+  type DependencyPreparer,
+  type DependencyViews,
+  type EntryCheck,
+  type FillOutcome,
+  PrepareInputError,
+  type PrepareNetwork,
+  type ValidatedInputs,
+} from "./prepare/types.js";
 export * from "./workspace/index.js";
