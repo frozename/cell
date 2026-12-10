@@ -1,0 +1,98 @@
+import { expect, test } from "bun:test";
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { LinuxContainerBackend } from "#linux-backend";
+
+import {
+  dependencyHarness,
+  entry,
+  fixtureOptions,
+  inputs,
+  openLease,
+  relax,
+  signal,
+  tuple,
+  writeModules,
+} from "./dependency-fixtures.js";
+import { cleanup } from "./harness.js";
+
+// Kills: trusting tampered trees or running full verification on every warm hit.
+test("first check is full, later fast checks verify the entry and manifest", async () => {
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        await writeModules(staging);
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    expect(await dependencies.checkEntry(tuple, "0".repeat(64), "fast")).toBe("absent");
+    await dependencies.suspend();
+    const result = await dependencies.fill(tuple, inputs, signal);
+    if (!result.ok) throw new Error(result.detail);
+    const options = fixtureOptions(state.root);
+    const wrongOwner = new LinuxContainerBackend({
+      ...options,
+      serviceUid: options.serviceUid + 1,
+    });
+    const other = await openLease({ ...state, backend: wrongOwner }, "other-owner");
+    expect(await other.dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe(
+      "corrupt",
+    );
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("valid");
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("valid");
+    expect(
+      (await readFile(state.argvLog, "utf8")).split("\n").filter((arg) => arg === "verify"),
+    ).toHaveLength(1);
+    const path = join(entry(state.root), "tree", "node_modules", "pkg", "index.js");
+    await chmod(path, 0o644);
+    await writeFile(path, "Content");
+    await chmod(path, 0o444);
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("valid");
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "full")).toBe("corrupt");
+    await chmod(entry(state.root), 0o755);
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("corrupt");
+    await chmod(entry(state.root), 0o555);
+    const manifest = join(entry(state.root), "manifest.json");
+    await chmod(manifest, 0o644);
+    await writeFile(manifest, "[]\n");
+    await chmod(manifest, 0o444);
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("corrupt");
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: discarding in place or deleting a sibling entry.
+test("discard moves only the addressed cache entry to trash", async () => {
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        await writeModules(staging);
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    const result = await dependencies.fill(tuple, inputs, signal);
+    if (!result.ok) throw new Error(result.detail);
+    const sibling = "c".repeat(64);
+    await mkdir(entry(state.root, sibling));
+    await dependencies.discard(tuple);
+    await dependencies.discard(tuple);
+    expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("absent");
+    expect(await readdir(join(entry(state.root), ".."))).toEqual([sibling]);
+    const trash = await readdir(join(state.root, "dependency-cache", "trash"));
+    expect(trash).toHaveLength(1);
+    expect(trash[0]).toMatch(/^[0-9a-f]{32}$/u);
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});

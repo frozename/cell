@@ -22,6 +22,7 @@ import type {
 } from "./types.js";
 
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
+import { LinuxDependencies } from "./dependency-preparer.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
 import { LinuxProbe } from "./probe.js";
@@ -48,6 +49,13 @@ import {
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
+export { dependencyHelperMain } from "./dependency-helper.js";
+export type {
+  DependencyFetcher,
+  DependencyFetchOutcome,
+  DependencyFetchRequest,
+} from "./dependency-preparer.js";
+export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";
 export type {
   CommandRequest,
   CommandResult,
@@ -94,6 +102,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceStagingTimeoutMs: number;
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
+  private readonly suspended = new Set<string>();
+  private readonly dependencies: LinuxDependencies;
   private readonly retiredLeases = new Set<string>();
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
   private readonly teardown = new LeaseTeardown();
@@ -181,6 +191,10 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       options.workspaceGcTimeoutMs,
     );
+    this.dependencies = new LinuxDependencies(this.root, options, {
+      base: this.base.bind(this),
+      run: this.run,
+    });
     this.lifecycle = new ContainerLifecycle({
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
@@ -190,6 +204,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       kinds: this.kinds,
       invocations: this.invocations,
       retiredLeases: this.retiredLeases,
+      suspended: this.suspended,
       teardown: this.teardown,
       workspaceGate: this.workspaceGate,
       cancelWorkspaceBatch: (leaseId: string): Promise<void> => this.cancelWorkspaceBatch(leaseId),
@@ -251,6 +266,9 @@ export class LinuxContainerBackend implements IsolationBackend {
       knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
       stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
       release: () => this.releaseUnit(leaseId),
+      ...this.dependencies.attach(this.lifecycle, args, workspace, () => {
+        this.assertWorkspaceAvailable(leaseId);
+      }),
       applier: (assertOpen) =>
         linuxWorkspaceApplier(
           {
@@ -276,7 +294,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   private assertWorkspaceAvailable(leaseId: string): void {
     this.assertNotRetired(leaseId);
-    if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId))
+    if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId) || this.suspended.has(leaseId))
       throw new SyncUnavailable("workspace lease is stopping or closed");
     for (const { state } of this.invocations.get(leaseId)?.values() ?? []) {
       if (state === "pending" || state === "launched")
@@ -434,6 +452,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.workspaceGate.assertIdle(args.leaseId);
     assertValidExecId(args.execId);
     this.assertNotRetired(args.leaseId);
+    if (this.suspended.has(args.leaseId))
+      throw new Error("isolation unit is suspended for dependency prepare");
     const command = execCommand(args, container, this.childEnvironment, this.envAllowlist);
     const entries = this.invocations.get(args.leaseId) ?? new Map<string, InvocationState>();
     if (entries.has(args.execId)) throw new Error("duplicate exec id");
@@ -517,6 +537,7 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async releaseUnit(leaseId: string): Promise<void> {
     await this.lifecycle.release(leaseId);
+    this.suspended.delete(leaseId);
   }
 
   async reap(leaseId: string): Promise<void> {
@@ -569,6 +590,7 @@ export function linuxBackends(options: LinuxBackendConfiguration): readonly Isol
       root,
       workspaceRoot: options.workspaceRoot ?? join(root, "workspaces"),
       dependencyRoot: options.dependencyRoot ?? join(root, "dependencies"),
+      dependencyCacheRoot: options.dependencyCacheRoot ?? join(root, "dependency-cache"),
       podmanPath: options.podmanPath ?? "/usr/bin/podman",
       home: options.home ?? join(root, "podman", "home"),
       configHome: options.configHome ?? join(root, "podman", "config"),

@@ -1,9 +1,18 @@
 import type { Resources, SandboxKind } from "@cell/contract";
+import type { RegistryConfig } from "@cell/executor";
+
+import type { DependencyFetcher } from "./dependency-preparer.js";
 
 export interface LinuxBackendOptions {
   readonly root?: string;
   readonly workspaceRoot: string;
   readonly dependencyRoot: string;
+  /** Absolute cache root under root. Defaults to the dependency-cache subdirectory. */
+  readonly dependencyCacheRoot?: string;
+  /** Without node registry configuration, dependency preparation is unavailable. */
+  readonly registry?: RegistryConfig;
+  /** Installs into staging. The default fetcher reports unavailable. */
+  readonly dependencyFetcher?: DependencyFetcher;
   readonly imageAllowlist: readonly string[];
   readonly podmanPath: string;
   readonly home: string;

@@ -8,7 +8,7 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { invocationMarker } from "./execution.js";
-import { podmanCreateArgv } from "./paths.js";
+import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
@@ -26,6 +26,7 @@ interface ContainerLifecycleDependencies {
   readonly cgroupParentSlice: string | undefined;
   readonly kinds: Map<string, SandboxKind>;
   readonly invocations: Map<string, Map<string, InvocationState>>;
+  readonly suspended: Set<string>;
   readonly retiredLeases: Set<string>;
   readonly teardown: LeaseTeardown;
   readonly workspaceGate: WorkspaceBatchGate;
@@ -41,13 +42,18 @@ export class ContainerLifecycle {
     this.dependencies = dependencies;
   }
 
-  async create(args: CreateUnitArgs, workspace: string): Promise<void> {
+  async create(
+    args: CreateUnitArgs,
+    workspace: string,
+    dependencyViews?: DependencyBindSources,
+  ): Promise<void> {
     const argv = podmanCreateArgv({
       container: safeLeaseName(args.leaseId),
       image: args.image,
       workspace,
       limits: args.limits,
       dependencies: this.dependencies.dependencyRoot,
+      ...(dependencyViews === undefined ? {} : { dependencyViews }),
       cgroupParent: this.dependencies.cgroupParentSlice,
     });
     const created = await this.dependencies.run(this.dependencies.base(argv));
@@ -104,12 +110,56 @@ export class ContainerLifecycle {
     });
   }
 
-  async reap(leaseId: string): Promise<void> {
-    const container = safeLeaseName(leaseId);
+  get dependencyExposureControls(): {
+    lifecycle: ContainerLifecycle;
+    teardown: LeaseTeardown;
+    suspended: Set<string>;
+  } {
+    return {
+      lifecycle: this,
+      teardown: this.dependencies.teardown,
+      suspended: this.dependencies.suspended,
+    };
+  }
+
+  hasDependencyLease(leaseId: string): boolean {
+    return this.dependencies.kinds.has(leaseId);
+  }
+
+  retireDependencyLease(leaseId: string): void {
+    this.dependencies.retiredLeases.add(leaseId);
+  }
+
+  assertDependencyLease(leaseId: string): void {
+    if (!this.dependencies.kinds.has(leaseId)) throw new Error("isolation lease is closed");
+    this.assertNotRetired(leaseId);
+  }
+
+  async detachDependencies(leaseId: string): Promise<void> {
+    this.cancelInvocations(leaseId);
+    this.dependencies.suspended.add(leaseId);
+    await this.provenCleanup(leaseId, async () => {
+      await this.dependencies.cancelWorkspaceBatch(leaseId);
+      const removed = await this.remove(safeLeaseName(leaseId));
+      if (!removed.removed) throw removed.error;
+      this.assertNotRetired(leaseId);
+    });
+  }
+
+  private cancelInvocations(leaseId: string): void {
     for (const invocation of this.dependencies.invocations.get(leaseId)?.values() ?? []) {
       if (invocation.state === "pending") invocation.state = "cancelled";
     }
+  }
+
+  async reap(leaseId: string): Promise<void> {
+    const container = safeLeaseName(leaseId);
+    this.cancelInvocations(leaseId);
     await this.dependencies.teardown.stop(leaseId, async () => {
+      if (this.dependencies.suspended.has(leaseId)) {
+        this.assertNotRetired(leaseId);
+        return;
+      }
       await this.dependencies.cancelWorkspaceBatch(leaseId);
       // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
       const restarted = await this.dependencies.run(
@@ -133,6 +183,10 @@ export class ContainerLifecycle {
     if (invocation.state === "pending") invocation.state = "cancelled";
     await this.provenCleanup(leaseId, () =>
       this.dependencies.teardown.stop(leaseId, async () => {
+        if (this.dependencies.suspended.has(leaseId)) {
+          this.assertNotRetired(leaseId);
+          return;
+        }
         await this.dependencies.cancelWorkspaceBatch(leaseId);
         if (invocation.state !== "cancelled")
           await this.scanInvocation(container, execId, invocation);

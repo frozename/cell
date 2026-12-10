@@ -1,4 +1,4 @@
-import type { IsolationUnit, WorkspaceApplier } from "@cell/executor";
+import type { DependencyPreparer, IsolationUnit, WorkspaceApplier } from "@cell/executor";
 
 interface LeaseControls {
   readonly spawn: (
@@ -8,6 +8,7 @@ interface LeaseControls {
   readonly knowsExec: (execId: string) => boolean;
   readonly stop: (execId: string | undefined, release: () => Promise<void>) => Promise<void>;
   readonly release: () => Promise<void>;
+  readonly dependencies?: (assertOpen: () => void) => DependencyPreparer;
   readonly applier: (assertOpen: () => void) => WorkspaceApplier;
 }
 
@@ -46,5 +47,8 @@ export function leaseHandle(controls: LeaseControls): IsolationUnit {
     },
     cleanup,
     workspaceApplier: controls.applier(assertOpen),
+    ...(controls.dependencies === undefined
+      ? {}
+      : { dependencies: controls.dependencies(assertOpen) }),
   };
 }
