@@ -59,7 +59,7 @@ test("the original grant snapshot round-trips across renew and restart", () => {
 });
 
 // Kills: returning a shared numeric ID, reusing a cursor, resolving an unowned/internal/pruned
-// event, or paging from the cursor inclusively or across clients.
+// event, encoding a global row ID in a cursor, or paging inclusively or across clients.
 test("opaque cursor lookup is client-visible and pages strictly after the resolved event", () => {
   using database = temporaryDatabase();
   const store = new LeaseStore(database.path, clock);
@@ -85,11 +85,16 @@ test("opaque cursor lookup is client-visible and pages strictly after the resolv
     "cleaned",
     "reap",
   ]);
+  for (const { id, cursor } of events) {
+    expect(cursor).not.toBe(`e_${String(id)}`);
+    expect(cursor).not.toBe(`e_${id.toString(16)}`);
+  }
   const cursors = events.map(({ cursor }) => cursor);
   expect(new Set(cursors).size).toBe(events.length);
   for (const cursor of cursors) {
     expect(OpaqueCursor.safeParse(cursor).success).toBe(true);
     expect(cursor).not.toMatch(/^\d+$/);
+    expect(cursor).toMatch(/^e_[0-9a-f]{32}$/);
   }
   const position = store.resolveCursor(grant.client, acquired.cursor);
   expect(position).toBe(acquired.id);
@@ -154,7 +159,7 @@ test("refusals are parsed and persisted without a lease", () => {
 });
 
 // Kills: dropping v5 rows, synthesizing a grant for a legacy lease, reusing positions of pruned
-// events, or backfilling a shared, constant or unstable cursor.
+// events, dropping the client index, or backfilling a shared, sequential, constant or unstable cursor.
 test("v5 outbox migration preserves leases, events and their positions", () => {
   using database = temporaryDatabase();
   const initial = new LeaseStore(database.path, clock);
@@ -169,24 +174,35 @@ test("v5 outbox migration preserves leases, events and their positions", () => {
   using db = new Database(database.path);
   stripFixtureV6(db);
   db.run("PRAGMA user_version = 5; DELETE FROM events WHERE id = 4");
-  const before = db.query<Record<string, unknown>, []>("SELECT * FROM events ORDER BY id").all();
+  const before = db
+    .query<Record<string, unknown> & { id: number }, []>("SELECT * FROM events ORDER BY id")
+    .all();
   expect(before).toHaveLength(3);
 
   const migrated = new LeaseStore(database.path, clock);
   expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(db.query("PRAGMA index_info(client_events)").all()).toEqual([
+    { seqno: 0, cid: 2, name: "client" },
+    { seqno: 1, cid: 0, name: "id" },
+  ]);
   expect(migrated.list(grant.client).leases).toEqual(leases);
   const rows = db
-    .query<Record<string, unknown> & { cursor: string }, []>(
+    .query<Record<string, unknown> & { id: number; cursor: string }, []>(
       "SELECT id, leaseId, client, kind, reason, atS, expiresAtS, cursor FROM events ORDER BY id",
     )
     .all();
   expect(rows.map(({ cursor: _cursor, ...event }) => event)).toEqual(before);
+  for (const { id, cursor } of rows) {
+    expect(cursor).not.toBe(`e_${String(id)}`);
+    expect(cursor).not.toBe(`e_${id.toString(16)}`);
+  }
   const cursors = rows.map(({ cursor }) => cursor);
   expect(new Set(cursors).size).toBe(3);
   for (const cursor of cursors) {
     expect(OpaqueCursor.safeParse(cursor).success).toBe(true);
     expect(cursor).not.toMatch(/^\d+$/);
+    expect(cursor).toMatch(/^e_[0-9a-f]{32}$/);
   }
   expect(migrated.recordRefusal(grant.client, "Draining").id).toBe(5);
   migrated.close();

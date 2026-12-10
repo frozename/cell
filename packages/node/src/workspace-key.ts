@@ -9,7 +9,12 @@ export function deriveWorkspaceKey(
   leaseId: string,
 ): string {
   const hash = createHash("sha256");
-  for (const field of [client, kind, repoKey ?? leaseId]) {
+  for (const field of [
+    client,
+    kind,
+    repoKey === undefined ? "lease" : "repo",
+    repoKey ?? leaseId,
+  ]) {
     // Byte lengths distinguish tuples that would otherwise have identical concatenations.
     const bytes = Buffer.from(field, "utf8");
     hash.update(`${String(bytes.length)}:`).update(bytes);

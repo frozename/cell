@@ -76,7 +76,7 @@ test("public admission persists repo-less grants under the generated lease ident
 test("workspace keys hash unambiguous client, kind and workspace-identity tuples", () => {
   const client = "client-one";
   const repo = "example/repo";
-  const expected = "1d58cdd21a6451f9d33638a7d5d6e5dfb9642920bb4efef193234d83336eb384";
+  const expected = "4bebf6eb3591f9ea4d615abc7b0b1a77f1b895b3fdf8f1da434f2e64c6e8135b";
   const key = deriveWorkspaceKey(client, "check", repo, "first");
   expect(key).toBe(expected);
   expect(key).toMatch(/^[0-9a-f]{64}$/);
@@ -91,5 +91,12 @@ test("workspace keys hash unambiguous client, kind and workspace-identity tuples
   );
   expect(deriveWorkspaceKey("a", "check", "buildb", "first")).not.toBe(
     deriveWorkspaceKey("acheck", "build", "b", "first"),
+  );
+});
+
+// Kills: hashing repo and lease identities without a domain discriminator.
+test("workspace keys distinguish repo identities from lease identities", () => {
+  expect(deriveWorkspaceKey("client", "check", "same", "other")).not.toBe(
+    deriveWorkspaceKey("client", "check", undefined, "same"),
   );
 });
