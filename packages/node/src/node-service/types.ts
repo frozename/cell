@@ -1,5 +1,5 @@
 import type { DataPlaneVerb, Flavour, Toolchains } from "@cell/contract";
-import type { IsolationBackend, IsolationLeaseOptions } from "@cell/executor";
+import type { IsolationBackend, IsolationLeaseOptions, PrepareNetwork } from "@cell/executor";
 
 import type {
   ControlPlane,
@@ -14,6 +14,7 @@ export type NodeServiceDataPlaneConfig = {
   readonly root: string;
   readonly toolchains: Toolchains;
   readonly implementedVerbs: readonly DataPlaneVerb[];
+  readonly prepareNetwork?: PrepareNetwork;
   readonly transferMaxBytes?: number;
 };
 

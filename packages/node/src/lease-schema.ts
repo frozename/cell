@@ -93,6 +93,32 @@ const MIGRATIONS = [
     execId TEXT NOT NULL,
     PRIMARY KEY (leaseId, execId)
   ) STRICT;`,
+  `CREATE TABLE IF NOT EXISTS dependency_entries (
+    client TEXT NOT NULL,
+    namespace TEXT NOT NULL CHECK (length(namespace) = 64),
+    cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
+    manifestSha256 TEXT NOT NULL CHECK (length(manifestSha256) = 64),
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    inodes INTEGER NOT NULL CHECK (inodes >= 0),
+    createdAtS INTEGER NOT NULL,
+    lastUsedAtS INTEGER NOT NULL,
+    PRIMARY KEY (client, namespace, cacheKey)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS dependency_quarantine (
+    client TEXT NOT NULL,
+    namespace TEXT NOT NULL CHECK (length(namespace) = 64),
+    cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
+    untilS INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (client, namespace, cacheKey)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS dependency_views (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id) ON DELETE CASCADE,
+    client TEXT NOT NULL,
+    namespace TEXT NOT NULL CHECK (length(namespace) = 64),
+    cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
+    members TEXT NOT NULL CHECK (json_valid(members))
+  ) STRICT;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";

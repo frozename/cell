@@ -89,7 +89,7 @@ test("exclusive exec blocks sync while discovery remains nonexclusive and idle n
     refused(await exchange(f.service, granted, "sync-plan", { manifest: [] }), "unavailable");
     const hello = await exchange(f.service, granted, "hello");
     expect(hello).toMatchObject({ sshExit: 0, stderr: "" });
-    expect(hello.stdout.toString()).not.toContain("prepare");
+    expect(hello.stdout.toString()).toContain("prepare");
     expect((await exchange(f.service, granted, "probe", { bun: "1.4.3" })).sshExit).toBe(0);
     using db = new Database(f.path);
     expect(status(db, granted.leaseId)).toMatchObject({ lastActivityS: 100, busy: 1 });

@@ -17,6 +17,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "probe",
   "sync-plan",
   "sync-apply",
+  "prepare",
   "exec",
   "run",
   "gc",

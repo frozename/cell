@@ -34,6 +34,12 @@ export function deriveCacheKey(input: CacheKeyInputs): CacheKey {
   return hash.digest("hex");
 }
 
+export function derivePrepareNamespace(client: string, kind: SandboxKind): string {
+  const hash = createHash("sha256").update("cell.prepare.namespace.v1\0");
+  appendFields(hash, [Buffer.from(client, "utf8"), Buffer.from(kind, "utf8")]);
+  return hash.digest("hex");
+}
+
 function appendFields(hash: ReturnType<typeof createHash>, fields: readonly Uint8Array[]): void {
   const length = Buffer.alloc(8);
   for (const field of fields) {

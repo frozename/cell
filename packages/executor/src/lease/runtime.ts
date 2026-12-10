@@ -1,6 +1,8 @@
 import type {
   DataPlaneError,
   ManifestEntry,
+  PrepareRequest,
+  PrepareResponse,
   SyncApplyResponse,
   SyncPlanResponse,
 } from "@cell/contract";
@@ -14,8 +16,14 @@ import type {
   IsolationUnit,
   StructuredExecResult,
 } from "../exec/types.js";
+import type { DependencyInputLimits } from "../prepare/lockfile.js";
+import type { TupleLocks } from "../prepare/locks.js";
+import type { DependencyCacheStore, PrepareNetwork } from "../prepare/types.js";
 
+import { systemClock } from "../exec/clock.js";
 import { execErrors, runStructuredExec } from "../exec/core.js";
+import { derivePrepareNamespace } from "../prepare/cache-key.js";
+import { runPrepare } from "../prepare/run.js";
 import { classifyInspection } from "../workspace/inspection.js";
 import {
   type ArchiveEntry,
@@ -53,6 +61,13 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
   readonly isCredentialValue: ExecOptions["isCredentialValue"];
   readonly clock?: ExecClock;
   readonly onRetire?: (reason: string) => void;
+  readonly dependencyCache?: {
+    readonly client: string;
+    readonly store: DependencyCacheStore;
+    readonly locks: TupleLocks;
+    readonly prepareNetwork: PrepareNetwork;
+    readonly limits?: Partial<DependencyInputLimits>;
+  };
 }
 
 export type LeaseRuntimeResult<T> =
@@ -285,6 +300,47 @@ export class LeaseRuntime {
     });
   }
 
+  prepare(
+    args: Pick<PrepareRequest["args"], "lockfileDigest" | "bun">,
+  ): Promise<LeaseRuntimeResult<PrepareResponse>> {
+    const { unit, sync } = this;
+    const refusal = this.conflict();
+    if (refusal !== undefined || unit === undefined || sync?.isReady() !== true) {
+      return Promise.resolve(failed(refusal ?? execErrors.unavailable));
+    }
+    const { dependencyCache, kind, leaseId } = this.options;
+    if (dependencyCache === undefined) {
+      return Promise.resolve(
+        failed({
+          ...execErrors.unavailable,
+          message: "Prepare not implemented for this node/class",
+        }),
+      );
+    }
+    return this.run(async () => {
+      const clock = this.options.clock ?? systemClock;
+      const started = clock.now();
+      const result = await runPrepare({
+        ...dependencyCache,
+        preparer: unit.dependencies,
+        leaseId,
+        namespace: derivePrepareNamespace(dependencyCache.client, kind),
+        kind,
+        lockfileDigest: args.lockfileDigest,
+        bun: args.bun,
+        nowS: () => Math.floor(this.options.now() / 1000),
+        leaseError: () => this.leaseError(),
+        signal: this.lifetime.signal,
+        retire: (reason) => {
+          this.retire(reason);
+        },
+      });
+      if (!result.ok) return result;
+      const secs = Math.max(0, (clock.now() - started) / 1000);
+      return { ok: true, reply: { ...result.reply, secs } };
+    });
+  }
+
   private execUnit(unit: IsolationUnit, sync: WorkspaceSync): IsolationUnit {
     return {
       spawn: async (options): Promise<IsolationChild> => {
@@ -354,6 +410,12 @@ export class LeaseRuntime {
     return this.run(async () => {
       try {
         const { planId, bytes, entries } = input;
+        const dependencies = this.unit?.dependencies;
+        const views = dependencies?.currentViews();
+        if (views !== null && views !== undefined && views.members.length > 0) {
+          await dependencies?.expose(null);
+          this.options.dependencyCache?.store.setView(this.options.leaseId, null);
+        }
         const reply = await sync.apply(
           this.options.leaseId,
           this.leaseState,
@@ -368,6 +430,7 @@ export class LeaseRuntime {
         const ended = this.leaseError();
         return ended === undefined ? { ok: true, reply } : failed(ended);
       } catch (error) {
+        if (needsRetirement(error)) this.retire("Dependency view detach could not be proven");
         return failed(this.leaseError() ?? syncError(error));
       }
     });
