@@ -6,6 +6,8 @@ import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
 
 const tuple = { client: "client-a", namespace: "a".repeat(64), cacheKey: "b".repeat(64) };
 const record = { manifestSha256: "c".repeat(64), bytes: 1024, inodes: 4 };
+const otherClient = { ...tuple, client: "client-b" };
+const otherNamespace = { ...tuple, namespace: "f".repeat(64) };
 
 // Kills: a non-STRICT table or a missing length check.
 test("v8 migrates to three strict, tuple-scoped dependency tables", () => {
@@ -54,7 +56,7 @@ test("v8 migrates to three strict, tuple-scoped dependency tables", () => {
   }
 });
 
-// Kills: keying quarantine by cacheKey alone, or never expiring it.
+// Kills: keying quarantine by cacheKey alone, never expiring it, or preserving the old reason on upsert.
 test("quarantine persists across reopen and purges only the expired tuple", () => {
   using database = temporaryDatabase();
   const initial = new LeaseStore(database.path, clock);
@@ -67,21 +69,95 @@ test("quarantine persists across reopen and purges only the expired tuple", () =
   const reopened = new LeaseStore(database.path, clock);
   try {
     const cache = reopened.dependencyCache;
-    const otherClient = { ...tuple, client: "client-b" };
-    const otherNamespace = { ...tuple, namespace: "f".repeat(64) };
     expect(cache.quarantinedUntil(tuple, 699)).toBe(700);
     expect(cache.quarantinedUntil(otherClient, 699)).toBeUndefined();
     expect(cache.quarantinedUntil(otherNamespace, 699)).toBeUndefined();
+    using db = new Database(database.path);
+    expect(db.query("SELECT reason FROM dependency_quarantine").get()).toEqual({
+      reason: "replacement failure",
+    });
     cache.quarantine(otherClient, 800, "unrelated failure");
     cache.quarantine(otherNamespace, 900, "unrelated failure");
     expect(cache.quarantinedUntil(tuple, 700)).toBeUndefined();
-    using db = new Database(database.path);
     expect(db.query("SELECT untilS FROM dependency_quarantine ORDER BY untilS").all()).toEqual([
       { untilS: 800 },
       { untilS: 900 },
     ]);
   } finally {
     reopened.close();
+  }
+});
+
+// Kills: entry-unscoped, touch-unscoped, remove-unscoped.
+test("entry lookup, touch, and removal use the full tuple even when cache keys match", () => {
+  using database = temporaryDatabase();
+  const store = new LeaseStore(database.path, clock);
+  try {
+    const cache = store.dependencyCache;
+    cache.recordEntry(tuple, record, 100);
+    expect(cache.entry(otherClient)).toBeUndefined();
+    expect(cache.entry(otherNamespace)).toBeUndefined();
+
+    cache.recordEntry(otherClient, record, 110);
+    cache.recordEntry(otherNamespace, record, 120);
+    using db = new Database(database.path);
+    const entries = db.query(
+      "SELECT client, namespace, lastUsedAtS FROM dependency_entries ORDER BY lastUsedAtS",
+    );
+    const untouched = [
+      { client: otherClient.client, namespace: otherClient.namespace, lastUsedAtS: 110 },
+      { client: otherNamespace.client, namespace: otherNamespace.namespace, lastUsedAtS: 120 },
+    ];
+    cache.touch(tuple, 140);
+    expect(entries.all()).toEqual([
+      ...untouched,
+      { client: tuple.client, namespace: tuple.namespace, lastUsedAtS: 140 },
+    ]);
+    cache.removeEntry(tuple);
+    expect(entries.all()).toEqual(untouched);
+  } finally {
+    store.close();
+  }
+});
+
+// Kills: views-delete-all.
+test("detaching one lease leaves another lease's dependency view intact", () => {
+  using database = temporaryDatabase();
+  const store = new LeaseStore(database.path, clock);
+  try {
+    const other = { ...grant, id: "other-lease", slot: "second" };
+    expect(store.acquire(grant, limits).granted).toBe(true);
+    expect(store.acquire(other, limits).granted).toBe(true);
+    const view = { ...tuple, client: grant.client, members: ["packages/a"] };
+    const cache = store.dependencyCache;
+    cache.setView(grant.id, view);
+    cache.setView(other.id, view);
+    using db = new Database(database.path);
+    const views = db.query("SELECT * FROM dependency_views");
+    expect(views.all()).toHaveLength(2);
+    cache.setView(grant.id, null);
+    expect(views.all()).toEqual([
+      { ...view, leaseId: other.id, members: JSON.stringify(view.members) },
+    ]);
+  } finally {
+    store.close();
+  }
+});
+
+// Kills: accepting non-array JSON or invalid JSON as dependency view members.
+test("dependency view members must be a JSON array", () => {
+  using database = temporaryDatabase();
+  const store = new LeaseStore(database.path, clock);
+  try {
+    expect(store.acquire(grant, limits).granted).toBe(true);
+    using db = new Database(database.path);
+    const insert = db.query("INSERT INTO dependency_views VALUES (?, ?, ?, ?, ?)");
+    const parameters = [grant.id, grant.client, tuple.namespace, tuple.cacheKey];
+    expect(() => insert.run(...parameters, "not JSON")).toThrow("CHECK");
+    expect(() => insert.run(...parameters, "{}")).toThrow("CHECK");
+    expect(() => insert.run(...parameters, "[]")).not.toThrow();
+  } finally {
+    store.close();
   }
 });
 

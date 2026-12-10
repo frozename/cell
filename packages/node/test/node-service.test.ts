@@ -1,4 +1,4 @@
-import { SyncPlanResponseSchema } from "@cell/contract";
+import { HelloResponseSchema, SyncPlanResponseSchema } from "@cell/contract";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -7,6 +7,7 @@ import { type AdmissionCatalogue, createNodeService, type NodeService } from "..
 import { LeaseStore } from "../src/lease-store.js";
 import { catalogue, selectedClass } from "./admission-fixtures.js";
 import { acquireInput, data, internal } from "./control-fixtures.js";
+import { FakeDependencyPreparer } from "./dependency-fakes.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, ready, refused, run, setup } from "./node-service-fixture.js";
 
@@ -78,6 +79,7 @@ test("an invocation ID survives completion, resync and database reopen", async (
 // Kills: blocking discovery on exclusive operations, updating idle time for hello/probe, or running concurrent exclusive work.
 test("exclusive exec blocks sync while discovery remains nonexclusive and idle neutral", async () => {
   await using f = await setup();
+  f.controls.dependencies = new FakeDependencyPreparer();
   const granted = await lease(f.service, f);
   await ready(f.service, granted);
   const hold = Promise.withResolvers<undefined>();
@@ -154,7 +156,7 @@ test("data plane garbage collection requires maintenance and stays within the ca
   expect(f.controls.workspaces).toEqual(new Set([other.leaseId, live.leaseId]));
 });
 
-// Kills: exposing frontends before marker recovery resolves or treating recovered readiness as a recovered runtime.
+// Kills: exposing frontends before marker recovery resolves, treating recovered readiness as a recovered runtime, or advertising prepare without one.
 test("service startup waits for recovery, then refuses workspace operations without a runtime", async () => {
   await using f = await setup();
   const granted = await lease(f.service, f);
@@ -180,7 +182,11 @@ test("service startup waits for recovery, then refuses workspace operations with
   }
   const reopened = await pending;
   try {
-    expect((await exchange(reopened, granted, "hello")).sshExit).toBe(0);
+    const hello = await exchange(reopened, granted, "hello");
+    expect(hello.sshExit).toBe(0);
+    expect(HelloResponseSchema.parse(JSON.parse(hello.stdout.toString())).verbs).not.toContain(
+      "prepare",
+    );
     refused(await exchange(reopened, granted, "probe"), "unavailable");
     refused(await exchange(reopened, granted, "sync-plan", { manifest: [] }), "unavailable");
     refused(await run(reopened, granted), "unavailable");

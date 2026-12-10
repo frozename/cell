@@ -7,7 +7,6 @@ import type {
   SyncPlanResponse,
 } from "@cell/contract";
 
-import type { IsolationBackend } from "../backend.js";
 import type {
   ExecClock,
   ExecOptions,
@@ -20,6 +19,7 @@ import type { DependencyInputLimits } from "../prepare/lockfile.js";
 import type { TupleLocks } from "../prepare/locks.js";
 import type { DependencyCacheStore, PrepareNetwork } from "../prepare/types.js";
 
+import { type IsolationBackend, needsRetirement } from "../backend.js";
 import { systemClock } from "../exec/clock.js";
 import { execErrors, runStructuredExec } from "../exec/core.js";
 import { derivePrepareNamespace } from "../prepare/cache-key.js";
@@ -98,10 +98,6 @@ function permitsSync(kind: IsolationLeaseOptions["kind"]): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
 }
 
-function needsRetirement(error: unknown): boolean {
-  return error instanceof Error && error.message.startsWith("slot must be retired:");
-}
-
 /** Owns one lease's local resources. The node supplies authoritative state and drives termination. */
 export class LeaseRuntime {
   private readonly options: LeaseRuntimeOptions;
@@ -122,6 +118,10 @@ export class LeaseRuntime {
 
   isReady(): boolean {
     return this.sync?.isReady() === true && this.inactive() === undefined;
+  }
+
+  canPrepare(): boolean {
+    return this.unit?.dependencies !== undefined && this.options.dependencyCache !== undefined;
   }
 
   isBusy(): boolean {

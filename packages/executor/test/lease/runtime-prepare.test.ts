@@ -21,6 +21,7 @@ const execInput = {
   stderr: (): void => undefined,
 };
 const nowMs = 123_456;
+const expiresAt = 500_000;
 const notImplemented = "Prepare not implemented for this node/class";
 const buildFailed = { ok: false, reason: "build_failed", detail: "Synthetic failure" } as const;
 
@@ -31,7 +32,7 @@ type Fixture = Omit<ReturnType<typeof scenario>, "clock"> & {
   args: Parameters<LeaseRuntime["prepare"]>[0];
 };
 
-function fixture({ cache = true, dependencies = true } = {}): Fixture {
+function fixture({ cache = true, dependencies = true, now = (): number => nowMs } = {}): Fixture {
   const f = scenario();
   const backend = new FakeBackend();
   const clock = new FakeClock();
@@ -63,8 +64,8 @@ function fixture({ cache = true, dependencies = true } = {}): Fixture {
     limits: { memGiB: 1, cpuPct: 100, pids: 16, timeoutS: 10, outputMaxBytes: 100 },
     workspaceRoot: "/workspace",
     workspace: { origin: "fresh" },
-    leaseState: () => ({ state: "active", expiresAt: 500_000 }),
-    now: () => nowMs,
+    leaseState: () => ({ state: "active", expiresAt }),
+    now,
     clock,
     nextId: () => "plan",
     publish: () => Promise.resolve({ commit: () => true }),
@@ -107,28 +108,32 @@ async function ready(runtime: LeaseRuntime): Promise<void> {
   expect(runtime.isReady()).toBe(true);
 }
 
-// Kills: running prepare without a store or lock set.
+// Kills: advertising or running prepare without a store or lock set.
 test("prepare without a dependency cache configuration cannot use the preparer", async () => {
   const { runtime, args, calls } = fixture({ cache: false });
   await ready(runtime);
+  expect(runtime.canPrepare()).toBe(false);
   calls.length = 0;
   unavailable(await runtime.prepare(args), notImplemented);
   expect(calls).toEqual([]);
 });
 
-// Kills: crashing on an absent preparer.
+// Kills: advertising or crashing on an absent preparer.
 test("prepare without a unit preparer is unavailable", async () => {
   const { runtime, args, calls } = fixture({ dependencies: false });
   await ready(runtime);
+  expect(runtime.canPrepare()).toBe(false);
   calls.length = 0;
   unavailable(await runtime.prepare(args), notImplemented);
   expect(calls).toEqual([]);
 });
 
-// Kills: dropping the exec-style guard for an unready lease or busy runtime.
+// Kills: conflating prepare capability with readiness or dropping the guard on execution.
 test("prepare cannot read inputs before sync or during a held exec", async () => {
   const { runtime, args, calls, unit } = fixture();
+  expect(runtime.canPrepare()).toBe(false);
   expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.canPrepare()).toBe(true);
   unavailable(await runtime.prepare(args));
   expect(calls).toEqual([]);
   await ready(runtime);
@@ -249,6 +254,46 @@ test.each(["preempted", "released"] as const)(
   },
 );
 
+// Kills: prepare-lease-error-noop.
+test("expiry during a held fill prevents prepare from publishing a view", async () => {
+  let now = expiresAt - 1;
+  const { runtime, args, preparer, calls, store } = fixture({ now: () => now });
+  await ready(runtime);
+  const filling = Promise.withResolvers<AbortSignal>();
+  const hold = Promise.withResolvers<FillOutcome>();
+  preparer.onFill = (signal): Promise<FillOutcome> => {
+    filling.resolve(signal);
+    return hold.promise;
+  };
+  const preparing = runtime.prepare(args);
+  try {
+    const signal = await Promise.race([filling.promise, preparing]);
+    if (!(signal instanceof AbortSignal)) throw new Error("Fill did not start");
+    now = expiresAt;
+    expect(signal.aborted).toBe(false);
+  } finally {
+    hold.resolve(built);
+    await preparing;
+  }
+  expect(await preparing).toMatchObject({ ok: false, error: { code: "lease_invalid" } });
+  expect(calls).not.toContain("setView");
+  expect(store.views.size).toBe(0);
+});
+
+// Kills: prepare-retire-noop or treating a retirement-required fill failure as an ordinary refusal.
+test("an unproven fill retires the runtime without exposing a view", async () => {
+  const { runtime, args, preparer, retired, calls } = fixture();
+  await ready(runtime);
+  preparer.onFill = (): never => {
+    throw new Error("slot must be retired: x");
+  };
+  unavailable(await runtime.prepare(args));
+  expect(runtime.isRetired()).toBe(true);
+  expect(retired).toEqual(["Dependency prepare could not prove slot state"]);
+  expect(calls).not.toContain("expose");
+  expect(calls).not.toContain("setView");
+});
+
 // Kills: skipping detach or detaching after apply begins.
 test("resync detaches member views and clears the receipt before applying", async () => {
   const { runtime, calls, preparer, views, store, ctx, tuple } = fixture();
@@ -295,5 +340,21 @@ test("an unproven detach retires the runtime without applying or clearing the vi
   expect(retired).toEqual(["Dependency view detach could not be proven"]);
   expect(store.views.has(ctx.leaseId)).toBe(true);
   unavailable(await runtime.prepare(args));
+  expect(calls).toEqual(["expose"]);
+});
+
+// Kills: requiring a colon suffix to recognize an unproven detach.
+test("a bare retirement error during detach retires the runtime before sync applies", async () => {
+  const { runtime, calls, preparer, views, retired } = fixture();
+  await ready(runtime);
+  const apply = await plan(runtime);
+  preparer.views = views;
+  preparer.onExpose = (): never => {
+    throw new Error("slot must be retired");
+  };
+  calls.length = 0;
+  unavailable(await runtime.syncApply(apply));
+  expect(runtime.isRetired()).toBe(true);
+  expect(retired).toEqual(["Dependency view detach could not be proven"]);
   expect(calls).toEqual(["expose"]);
 });

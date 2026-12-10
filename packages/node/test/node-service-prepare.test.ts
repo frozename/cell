@@ -1,6 +1,6 @@
 import type { PrepareNetwork } from "@cell/executor";
 
-import { decodeDataPlaneError, PrepareResponseSchema } from "@cell/contract";
+import { decodeDataPlaneError, HelloResponseSchema, PrepareResponseSchema } from "@cell/contract";
 import { derivePrepareNamespace } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -283,14 +283,36 @@ test.each(["preempted", "released"] as const)(
   },
 );
 
-// Kills: advertising without a preparer guard.
-test("prepare is unavailable when the unit has no dependency preparer", async () => {
+// Kills: checking arguments or the Bun toolchain before rejecting unimplemented prepare.
+test("prepare is unavailable before argument and toolchain checks when there is no preparer", async () => {
   await using f = await setup();
   const grant = await lease(f.service, f);
   await ready(f.service, grant);
   const reply = await exchange(f.service, grant, "prepare", prepareArgs);
   refused(reply, "unavailable");
   expect(decodeDataPlaneError(reply.stderr, reply.sshExit)).toMatchObject({
-    message: "Prepare not implemented for this node/class",
+    message: "Verb not implemented",
   });
+  refused(
+    await exchange(f.service, grant, "prepare", { ...prepareArgs, bun: "9.9.9" }),
+    "unavailable",
+  );
+  refused(
+    await exchange(f.service, grant, "prepare", { ...prepareArgs, extra: true }),
+    "unavailable",
+  );
 });
+
+// Kills: advertising prepare without a preparer or suppressing it even when one is present.
+test.each([false, true])(
+  "hello advertises prepare iff the unit has a preparer (%s)",
+  async (hasPreparer) => {
+    await using f = await setup();
+    if (hasPreparer) f.controls.dependencies = new FakeDependencyPreparer();
+    const grant = await lease(f.service, f);
+    const hello = await exchange(f.service, grant, "hello");
+    expect(hello).toMatchObject({ sshExit: 0, stderr: "" });
+    const { verbs } = HelloResponseSchema.parse(JSON.parse(hello.stdout.toString()));
+    expect(verbs.includes("prepare")).toBe(hasPreparer);
+  },
+);

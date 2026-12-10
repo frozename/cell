@@ -117,7 +117,7 @@ const MIGRATIONS = [
     client TEXT NOT NULL,
     namespace TEXT NOT NULL CHECK (length(namespace) = 64),
     cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
-    members TEXT NOT NULL CHECK (json_valid(members))
+    members TEXT NOT NULL CHECK (json_valid(members) AND json_type(members) = 'array')
   ) STRICT;`,
 ];
 

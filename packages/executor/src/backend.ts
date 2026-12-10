@@ -35,6 +35,13 @@ export interface IsolationBackend {
   removeWorkspaceTree?(leaseId: string): Promise<void>;
 }
 
+export function needsRetirement(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message === "slot must be retired" || error.message.startsWith("slot must be retired:"))
+  );
+}
+
 /** The first backend of the requested flavour whose probe reports it available. */
 export async function selectBackend(
   backends: readonly IsolationBackend[],
