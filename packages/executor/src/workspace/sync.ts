@@ -1,4 +1,9 @@
-import { type ManifestEntry, SyncPlanRequestSchema, type SyncPlanResponse } from "@cell/contract";
+import {
+  type ManifestEntry,
+  parseWorkspaceInspection,
+  SyncPlanRequestSchema,
+  type SyncPlanResponse,
+} from "@cell/contract";
 import { createHash } from "node:crypto";
 
 import { paxMilliseconds } from "./mtime.js";
@@ -325,11 +330,9 @@ export class WorkspaceSync {
       this.checkLease(leaseState);
       if (this.busy) throw new SyncUnavailable();
       if (this.needsInspection || inspected !== undefined) {
-        const actual = SyncPlanRequestSchema.shape.args.safeParse({
-          manifest: inspectedInput,
-        });
-        if (!actual.success) reject();
-        this.snapshot = actual.data.manifest;
+        const actual = parseWorkspaceInspection(inspectedInput);
+        if (actual === undefined) reject();
+        this.snapshot = actual;
         this.needsInspection = false;
       }
       const id = this.nextId();

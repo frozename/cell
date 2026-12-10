@@ -225,14 +225,20 @@ const regularFilePath = workspacePath.refine(
   (path) => !isDeniedFileBasename(path),
   "Denied regular filename",
 );
+const observedFile = EntryMetadataSchema.extend({ type: z.literal("file"), sha256 });
+const directoryEntry = EntryMetadataSchema.extend({
+  type: z.literal("directory"),
+  size: z.literal(0),
+});
+const symlinkEntry = EntryMetadataSchema.extend({
+  type: z.literal("symlink"),
+  size: z.literal(0),
+  link: z.string(),
+});
 const manifestEntry = z.discriminatedUnion("type", [
-  EntryMetadataSchema.extend({ type: z.literal("file"), path: regularFilePath, sha256 }),
-  EntryMetadataSchema.extend({ type: z.literal("directory"), size: z.literal(0) }),
-  EntryMetadataSchema.extend({
-    type: z.literal("symlink"),
-    size: z.literal(0),
-    link: z.string(),
-  }),
+  observedFile.extend({ path: regularFilePath }),
+  directoryEntry,
+  symlinkEntry,
 ]);
 
 const noSymlinks: ReadonlyMap<string, string> = new Map();
@@ -265,6 +271,16 @@ function confinedManifestLinks(entries: readonly z.infer<typeof manifestEntry>[]
     }
   }
   return true;
+}
+
+const workspaceInspection = z
+  .array(z.discriminatedUnion("type", [observedFile, directoryEntry, symlinkEntry]))
+  .refine(validManifest, "Expected unique source paths with directory parents")
+  .refine(confinedManifestLinks, "Unsafe symlink target");
+
+/** Inspections may include stale denied regular files so planning can remove them. */
+export function parseWorkspaceInspection(value: unknown): ManifestEntry[] | undefined {
+  return workspaceInspection.safeParse(value).data;
 }
 
 export const SyncPlanRequestSchema = request(
