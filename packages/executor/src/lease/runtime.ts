@@ -16,6 +16,7 @@ import type {
 } from "../exec/types.js";
 
 import { execErrors, runStructuredExec } from "../exec/core.js";
+import { classifyInspection } from "../workspace/inspection.js";
 import {
   type ArchiveEntry,
   type LeaseState,
@@ -91,6 +92,7 @@ export class LeaseRuntime {
   private readonly lifetime = new AbortController();
   private unit: IsolationUnit | undefined;
   private sync: WorkspaceSync | undefined;
+  private applier: WorkspaceApplier | undefined;
   private operation: Promise<unknown> | undefined;
   private closing: Promise<void> | undefined;
   private terminated: Termination | undefined;
@@ -198,6 +200,7 @@ export class LeaseRuntime {
         },
       );
     }
+    this.applier = workspaceApplier;
     this.sync = this.createSync(workspaceApplier);
     return { ok: true, reply: undefined };
   }
@@ -284,24 +287,28 @@ export class LeaseRuntime {
     };
   }
 
-  /** After a spawn attempt, planning without an inspected tree is unavailable. This runtime does not inspect it. */
-  syncPlan(
-    manifest: ManifestEntry[],
-    inspected?: ManifestEntry[],
-  ): LeaseRuntimeResult<SyncPlanResponse> {
-    const { sync } = this;
+  syncPlan(manifest: ManifestEntry[]): Promise<LeaseRuntimeResult<SyncPlanResponse>> {
+    const { sync, applier } = this;
     const refusal = this.conflict();
-    if (refusal !== undefined || sync === undefined)
-      return failed(refusal ?? execErrors.unavailable);
-    if (inspected === undefined && sync.requiresInspection()) return failed(execErrors.unavailable);
-    try {
-      return {
-        ok: true,
-        reply: sync.plan(this.options.leaseId, this.leaseState, manifest, inspected),
-      };
-    } catch (error) {
-      return failed(this.leaseError() ?? syncError(error));
-    }
+    if (refusal !== undefined || sync === undefined || applier === undefined)
+      return Promise.resolve(failed(refusal ?? execErrors.unavailable));
+    return this.run(async () => {
+      try {
+        if (sync.requiresInspection()) {
+          if (applier.inspect === undefined)
+            return failed(this.leaseError() ?? execErrors.unavailable);
+          const { entries, stale } = classifyInspection(
+            await applier.inspect(this.lifetime.signal),
+          );
+          const reply = sync.plan(this.options.leaseId, this.leaseState, manifest, entries, stale);
+          return { ok: true, reply };
+        }
+        const reply = sync.plan(this.options.leaseId, this.leaseState, manifest);
+        return { ok: true, reply };
+      } catch (error) {
+        return failed(this.leaseError() ?? syncError(error));
+      }
+    });
   }
 
   syncApply(input: {

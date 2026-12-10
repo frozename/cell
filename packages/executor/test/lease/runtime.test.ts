@@ -1,6 +1,7 @@
 import type { ManifestEntry } from "@cell/contract";
 import type {
   BackendProbe,
+  InspectedEntry,
   IsolationBackend,
   IsolationLeaseOptions,
   IsolationUnit,
@@ -48,6 +49,7 @@ interface Fixture {
     create(options: IsolationLeaseOptions): Promise<void>;
     cleanup(): Promise<void>;
     install(signal?: AbortSignal): Promise<void>;
+    inspect(): Promise<readonly InspectedEntry[]>;
   };
   events: { creates: number; cleanups: number; commits: number; retired: string[] };
   unit: FakeBackend["unit"];
@@ -67,8 +69,10 @@ function fixture(
     create: (_options: IsolationLeaseOptions): Promise<void> => Promise.resolve(),
     cleanup: (): Promise<void> => Promise.resolve(),
     install: (_signal?: AbortSignal): Promise<void> => Promise.resolve(),
+    inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve([]),
   };
   const workspaceApplier: WorkspaceApplier = {
+    inspect: () => controls.inspect(),
     removeEntries: () => Promise.resolve(),
     installEntries: (_entries, signal) => controls.install(signal),
   };
@@ -125,7 +129,7 @@ function unavailable(value: unknown): void {
 
 async function ready(runtime: LeaseRuntime): Promise<void> {
   expect(await runtime.start()).toMatchObject({ ok: true });
-  expect(runtime.syncPlan([], [])).toEqual({
+  expect(await runtime.syncPlan([])).toEqual({
     ok: true,
     reply: { planId: "plan", need: [], remove: [] },
   });
@@ -194,7 +198,7 @@ test("exec owns the workspace until its raw child result has settled", async () 
     },
   });
   expect(runtime.isBusy()).toBe(true);
-  unavailable(runtime.syncPlan([]));
+  unavailable(await runtime.syncPlan([]));
   unavailable(await runtime.syncApply({ planId: "plan", bytes: 1024, entries: [] }));
   unavailable(await runtime.exec(input));
   expect(unit.spawns).toHaveLength(1);
@@ -214,7 +218,7 @@ test("exec owns the workspace until its raw child result has settled", async () 
 test("apply reserves exclusivity, maps sync errors and aborts before publishing", async () => {
   const { runtime, controls, events, unit } = fixture();
   expect(await runtime.start()).toMatchObject({ ok: true });
-  expect(runtime.syncPlan([], [])).toMatchObject({ ok: true });
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: true });
   expect(await runtime.syncApply({ planId: "not-issued", bytes: 0, entries: [] })).toMatchObject({
     ok: false,
     error: { code: "reject" },
@@ -242,7 +246,7 @@ test("apply reserves exclusivity, maps sync errors and aborts before publishing"
   await installing.promise;
   unavailable(await runtime.exec(input));
   expect(unit.spawns).toHaveLength(0);
-  unavailable(runtime.syncPlan([]));
+  unavailable(await runtime.syncPlan([]));
   const cleanup = runtime.terminate("preempted");
   expect(await apply).toMatchObject({ ok: false, error: { code: "preempted", sshExit: 69 } });
   await cleanup;
@@ -316,7 +320,7 @@ test("kill failure retires once and later operations are unavailable", async () 
   expect(runtime.isRetired()).toBe(true);
   expect(runtime.isReady()).toBe(false);
   unavailable(await runtime.exec(input));
-  unavailable(runtime.syncPlan([]));
+  unavailable(await runtime.syncPlan([]));
   unavailable(await runtime.start());
   controls.cleanup = (): Promise<void> => Promise.reject(new Error("cleanup failed"));
   await runtime.terminate("released");
@@ -367,30 +371,31 @@ test("an externally expired lease refuses exec even before local termination is 
 
 // Kills: treating an uninspected retained workspace as empty and leaving stale denied files in it.
 test("first plan uses inspected workspace entries, including stale denied files", async () => {
-  const { runtime } = fixture(undefined, true, {
+  const { runtime, controls } = fixture(undefined, true, {
     workspace: { origin: "restored", manifest: [], ready: false },
   });
   expect(await runtime.start()).toMatchObject({ ok: true });
-  expect(runtime.syncPlan([])).toMatchObject({ ok: false, error: { code: "reject" } });
-  expect(runtime.syncPlan([], [file, file])).toMatchObject({
-    ok: false,
-    error: { code: "reject" },
-  });
-  expect(
-    runtime.syncPlan(
-      [],
+  let inspections = 0;
+  controls.inspect = (): Promise<readonly InspectedEntry[]> => {
+    inspections += 1;
+    return Promise.resolve(
       [
-        {
-          path: ".env",
-          type: "file",
-          size: 0,
-          mtime: 0,
-          mode: 0o600,
-          sha256: "0".repeat(64),
-        },
-      ],
-    ),
-  ).toEqual({ ok: true, reply: { planId: "plan", need: [], remove: [".env"] } });
+        { ...file, mtimeNs: 0n },
+        { ...file, mtimeNs: 0n },
+      ].map(({ mtime: _mtime, ...entry }) => entry),
+    );
+  };
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: false, error: { code: "reject" } });
+  expect(inspections).toBe(1);
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: false, error: { code: "reject" } });
+  controls.inspect = (): Promise<readonly InspectedEntry[]> =>
+    Promise.resolve([
+      { path: ".env", type: "file", size: 0, mtimeNs: 0n, mode: 0o600, sha256: "0".repeat(64) },
+    ]);
+  expect(await runtime.syncPlan([])).toEqual({
+    ok: true,
+    reply: { planId: "plan", need: [], remove: [".env"] },
+  });
   await runtime.terminate("released");
 });
 
@@ -402,7 +407,7 @@ test("fresh workspaces plan against an empty tree without inspection", async () 
   });
   expect(await runtime.start()).toMatchObject({ ok: true });
   expect(runtime.isReady()).toBe(false);
-  expect(runtime.syncPlan([file])).toEqual({
+  expect(await runtime.syncPlan([file])).toEqual({
     ok: true,
     reply: { planId: "plan", need: [file.path], remove: [] },
   });
@@ -436,7 +441,7 @@ test.each([true, false])("uses the recovered manifest and its ready=%s flag", as
   });
   expect(await runtime.start()).toMatchObject({ ok: true });
   expect(runtime.isReady()).toBe(ready);
-  expect(runtime.syncPlan([file])).toEqual({
+  expect(await runtime.syncPlan([file])).toEqual({
     ok: true,
     reply: { planId: "plan", need: [], remove: [] },
   });
@@ -478,7 +483,7 @@ test.each([
   expect(unit.spawns[0]?.signal.aborted).toBe(true);
   expect(runtime.isRetired()).toBe(false);
   expect(events.cleanups).toBe(0);
-  expect(runtime.syncPlan([], [])).toMatchObject({ ok: true, reply: { planId: "plan-2" } });
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: true, reply: { planId: "plan-2" } });
   expect(await runtime.syncApply({ planId: "plan-2", bytes: 1024, entries: [] })).toMatchObject({
     ok: true,
   });
@@ -521,7 +526,7 @@ test.each(["exit", "spawn failure"] as const)(
   "exec invalidates the workspace snapshot at spawn, including on %s",
   async (outcome) => {
     const marked: { lease: string; spawns: number }[] = [];
-    const { runtime, unit } = fixture(undefined, true, {
+    const { runtime, unit, controls } = fixture(undefined, true, {
       workspace: { origin: "restored", ready: true, manifest: [file] },
       beforeMutation: (lease) => marked.push({ lease, spawns: unit.spawns.length }),
     });
@@ -540,8 +545,14 @@ test.each(["exit", "spawn failure"] as const)(
     }
     expect(marked).toEqual([{ lease: "lease", spawns: 0 }]);
     expect(runtime.isReady()).toBe(false);
-    unavailable(runtime.syncPlan([file]));
-    expect(runtime.syncPlan([file], [{ ...file, path: "new" }])).toEqual({
+    controls.inspect = (): Promise<readonly InspectedEntry[]> =>
+      Promise.reject(new Error("inspection unavailable"));
+    unavailable(await runtime.syncPlan([file]));
+    controls.inspect = (): Promise<readonly InspectedEntry[]> =>
+      Promise.resolve([
+        { path: "new", type: "file", size: 0, mtimeNs: 0n, mode: file.mode, sha256: file.sha256 },
+      ]);
+    expect(await runtime.syncPlan([file])).toEqual({
       ok: true,
       reply: { planId: "plan", need: [file.path], remove: ["new"] },
     });
@@ -665,7 +676,7 @@ test("clock expiry after sync commit suppresses the successful apply reply", asy
       }),
   });
   expect(await runtime.start()).toMatchObject({ ok: true });
-  expect(runtime.syncPlan([], [])).toMatchObject({ ok: true });
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: true });
   const applied = await runtime.syncApply({ planId: "plan", bytes: 1024, entries: [] });
   expect(committed).toBe(true);
   expect(applied).toMatchObject({ ok: false, error: { code: "lease_invalid" } });

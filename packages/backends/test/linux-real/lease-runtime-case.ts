@@ -41,19 +41,16 @@ export async function verifyLeaseRuntime(
     mtime: "10.123",
   };
   expect(
-    runtime.syncPlan(
-      [
-        {
-          path: entry.path,
-          type: "file",
-          size: entry.size,
-          mode: entry.mode,
-          mtime: 10_123,
-          sha256: createHash("sha256").update(data).digest("hex"),
-        },
-      ],
-      [],
-    ),
+    await runtime.syncPlan([
+      {
+        path: entry.path,
+        type: "file",
+        size: entry.size,
+        mode: entry.mode,
+        mtime: 10_123,
+        sha256: createHash("sha256").update(data).digest("hex"),
+      },
+    ]),
   ).toEqual({ ok: true, reply: { planId: "sync", need: ["result"], remove: [] } });
   expect(await runtime.syncApply({ planId: "sync", bytes: 2048, entries: [entry] })).toEqual({
     ok: true,

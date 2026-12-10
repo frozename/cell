@@ -21,6 +21,7 @@ export function calculatePlan(
   current: readonly ManifestEntry[],
   desired: readonly ManifestEntry[],
   planId: string,
+  stale: readonly string[] = [],
 ): SyncPlanResponse {
   const old = new Map(current.map((entry) => [entry.path, entry]));
   const next = new Map(desired.map((entry) => [entry.path, entry]));
@@ -31,12 +32,21 @@ export function calculatePlan(
     })
     .map(({ path }) => path)
     .sort(byteOrder);
-  const remove = current
+  const removed = current
     .filter((entry) => {
       const replacement = next.get(entry.path);
       return replacement?.type !== entry.type;
     })
     .map(({ path }) => path)
     .sort(byteOrder);
+  const remove = [
+    ...new Set([
+      ...removed,
+      ...stale.filter(
+        (path) =>
+          !path.split("/").some((part) => [".git", "node_modules"].includes(part.toLowerCase())),
+      ),
+    ]),
+  ].sort(byteOrder);
   return SyncPlanResponseSchema.parse({ planId, need, remove });
 }

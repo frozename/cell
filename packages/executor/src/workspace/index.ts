@@ -1,3 +1,4 @@
+export { classifyInspection, type InspectedEntry } from "./inspection.js";
 export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
 export {
