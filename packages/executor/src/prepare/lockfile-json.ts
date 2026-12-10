@@ -11,6 +11,8 @@ interface ParsedLockfileJson {
   readonly configToken: string | undefined;
 }
 
+export type ObjectKeyOrder = (object: Readonly<Record<string, unknown>>) => readonly string[];
+
 class DependencyJsonParser {
   private at = 0;
   private versionToken: string | undefined;
@@ -18,10 +20,16 @@ class DependencyJsonParser {
   private readonly digits = /\d+/uy;
   private readonly source: string;
   private readonly lockfile: boolean;
+  private readonly keyOrder: WeakMap<object, readonly string[]> | undefined;
 
-  constructor(source: string, dialect: "lockfile" | "manifest") {
+  constructor(
+    source: string,
+    dialect: "lockfile" | "manifest",
+    keyOrder?: WeakMap<object, readonly string[]>,
+  ) {
     this.source = source;
     this.lockfile = dialect === "lockfile";
+    this.keyOrder = keyOrder;
   }
 
   parse(): ParsedLockfileJson {
@@ -101,7 +109,9 @@ class DependencyJsonParser {
       if (this.take("}")) break;
       this.expect(",");
     } while (!this.lockfile || !this.take("}"));
-    return Object.fromEntries(entries);
+    const object = Object.fromEntries(entries);
+    this.keyOrder?.set(object, [...entries.keys()]);
+    return object;
   }
 
   private propertyValue(depth: number, key: string): unknown {
@@ -157,6 +167,9 @@ export function parseLockfileJson(source: string): ParsedLockfileJson {
   return new DependencyJsonParser(source, "lockfile").parse();
 }
 
-export function parseManifestJson(source: string): unknown {
-  return new DependencyJsonParser(source, "manifest").parse().value;
+export function parseManifestJson(source: string): { value: unknown; keysOf: ObjectKeyOrder } {
+  const keyOrder = new WeakMap<object, readonly string[]>();
+  const { value } = new DependencyJsonParser(source, "manifest", keyOrder).parse();
+  // Bun resolves selector collisions in source order, even for integer-like package names.
+  return { value, keysOf: (object) => keyOrder.get(object) ?? [] };
 }

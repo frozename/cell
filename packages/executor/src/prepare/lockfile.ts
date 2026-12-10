@@ -1,13 +1,17 @@
 import { createHash } from "node:crypto";
 
-import { parseLockfileJson, parseManifestJson } from "./lockfile-json.js";
+import { type ObjectKeyOrder, parseLockfileJson, parseManifestJson } from "./lockfile-json.js";
 import {
-  hasAllowedDependencyMaps,
+  hasAllowedTupleMetadata,
   hasCaseCollision,
   isExactSemVer,
-  readPolicyFields,
+  isPackageComponent,
+  isPackageName,
+  readCatalogs,
+  readLockedOverrides,
+  validateLockedWorkspace,
   validateManifestCatalogs,
-  validateWorkspaceDependencies,
+  validateManifestOverrides,
   validateWorkspaceManifest,
 } from "./lockfile-specs.js";
 import { isDeclaredMember, parseMemberPatterns } from "./members.js";
@@ -63,7 +67,6 @@ const allowedKeys = new Set([
   "workspaces",
   "packages",
   "overrides",
-  "resolutions",
   "catalog",
   "catalogs",
   "trustedDependencies",
@@ -80,6 +83,14 @@ function parseBytes<T>(bytes: Uint8Array, message: string, parse: (text: string)
 
 function checkLockfileSize(bytes: Uint8Array, maxBytes: number): void {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Lockfile exceeds size limit");
+}
+
+function validateLockfileKeys(lock: Record<string, unknown>): void {
+  if (Object.hasOwn(lock, "resolutions"))
+    throw new PrepareInputError("Disallowed dependency policy");
+  if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
+    throw new PrepareInputError("Unsupported Bun lockfile key");
+  }
 }
 
 export function parseBunLock(
@@ -107,29 +118,14 @@ export function parseBunLock(
   ) {
     throw new PrepareInputError("Unsupported Bun config version");
   }
-  if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
-    throw new PrepareInputError("Unsupported Bun lockfile key");
-  }
+  validateLockfileKeys(lock);
   if (!isRecord(workspaces) || !isRecord(packages))
     throw new PrepareInputError("Invalid Bun lockfile");
   return { ...lock, lockfileVersion, configVersion, workspaces, packages };
 }
 
-const packageComponent = /^[\w.~-]+$/u;
 // Use SHA-512 for ADR 0007's artifact verification because SHA-1 is not collision resistant.
 const sha512 = /^sha512-[\dA-Za-z+/]{86}==$/u;
-
-function isPackageComponent(part: string): boolean {
-  return (
-    !part.startsWith(".") && part.toLowerCase() !== "node_modules" && packageComponent.test(part)
-  );
-}
-
-function isPackageName(name: string): boolean {
-  if (!name.startsWith("@")) return isPackageComponent(name);
-  const parts = name.slice(1).split("/");
-  return parts.length === 2 && parts.every(isPackageComponent);
-}
 
 function isPackageKeyPrefix(prefix: string): boolean {
   let waitingForName = false;
@@ -179,31 +175,47 @@ function isRegistryTuple(
     isExactSemVer(version) &&
     isAllowedRegistry(registry, name, version, origins) &&
     isRecord(metadata) &&
-    hasAllowedDependencyMaps(metadata) &&
+    hasAllowedTupleMetadata(metadata) &&
     typeof integrity === "string" &&
     sha512.test(integrity)
   );
 }
 
-function isAllowedTuple(
+function isWorkspaceTuple(
+  tuple: readonly unknown[],
+  path: string,
+  name: string,
+  workspaces: BunLock["workspaces"],
+): boolean {
+  const workspace = workspaces[path];
+  return (
+    tuple.length === 1 &&
+    path !== "" &&
+    Object.hasOwn(workspaces, path) &&
+    isRecord(workspace) &&
+    workspace["name"] === name
+  );
+}
+
+function readTupleName(
   key: string,
   value: unknown,
-  members: ReadonlySet<string>,
+  workspaces: BunLock["workspaces"],
   origins: ReadonlySet<string>,
-): boolean {
-  if (!Array.isArray(value)) return false;
+): string | undefined {
+  if (!Array.isArray(value)) return undefined;
   const tuple: readonly unknown[] = value;
   const [resolution] = tuple;
-  if (typeof resolution !== "string") return false;
+  if (typeof resolution !== "string") return undefined;
   const separator = resolution.indexOf("@", 1);
-  if (separator === -1) return false;
+  if (separator === -1) return undefined;
   const name = resolution.slice(0, separator);
-  if (!isPackageName(name) || !matchesPackageKey(key, name)) return false;
+  if (!isPackageName(name) || !matchesPackageKey(key, name)) return undefined;
   const version = resolution.slice(separator + 1);
-  if (version.startsWith("workspace:")) {
-    return tuple.length === 1 && members.has(version.slice("workspace:".length));
-  }
-  return isRegistryTuple(tuple, name, version, origins);
+  const allowed = version.startsWith("workspace:")
+    ? isWorkspaceTuple(tuple, version.slice("workspace:".length), name, workspaces)
+    : isRegistryTuple(tuple, name, version, origins);
+  return allowed ? name : undefined;
 }
 
 export function validateLockfilePolicy(
@@ -211,40 +223,50 @@ export function validateLockfilePolicy(
   members: readonly string[],
   registryOrigins: readonly string[],
 ): void {
-  validateLockedInputs(lock, members, registryOrigins);
+  validateLockedWorkspaces(lock, members);
+  validateLockedPackages(lock, registryOrigins);
 }
 
-function validateLockedInputs(
-  lock: BunLock,
-  members: readonly string[],
-  registryOrigins: readonly string[],
-): ReturnType<typeof readPolicyFields> {
+function validateLockedWorkspaces(lock: BunLock, members: readonly string[]): void {
   const memberSet = new Set(members);
   const lockMembers = Object.keys(lock.workspaces).filter((name) => name !== "");
   if (lockMembers.length !== memberSet.size || lockMembers.some((path) => !memberSet.has(path))) {
     throw new PrepareInputError("Lockfile workspace members do not match");
   }
-  for (const fields of Object.values(lock.workspaces)) validateWorkspaceDependencies(fields);
+  for (const fields of Object.values(lock.workspaces)) validateLockedWorkspace(fields);
+}
+
+function validateLockedPackages(
+  lock: BunLock,
+  registryOrigins: readonly string[],
+): {
+  catalogs: ReturnType<typeof readCatalogs>;
+  overrides: ReturnType<typeof readLockedOverrides>;
+} {
   if (hasCaseCollision(Object.keys(lock.packages))) {
     throw new PrepareInputError("Disallowed lockfile package");
   }
   const origins = new Set(registryOrigins);
+  const packageNames = new Set<string>();
   for (const [key, tuple] of Object.entries(lock.packages)) {
-    if (!isAllowedTuple(key, tuple, memberSet, origins)) {
-      throw new PrepareInputError("Disallowed lockfile package");
-    }
+    const name = readTupleName(key, tuple, lock.workspaces, origins);
+    if (name === undefined) throw new PrepareInputError("Disallowed lockfile package");
+    packageNames.add(name);
   }
-  return readPolicyFields(lock);
+  return { catalogs: readCatalogs(lock), overrides: readLockedOverrides(lock, packageNames) };
 }
 
 function checkManifestSize(bytes: Uint8Array, maxBytes: number): void {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Manifest exceeds size limit");
 }
 
-function parseManifest(bytes: Uint8Array): Record<string, unknown> {
-  const value = parseBytes(bytes, "Invalid package.json", parseManifestJson);
+function parseManifest(bytes: Uint8Array): {
+  fields: Record<string, unknown>;
+  keysOf: ObjectKeyOrder;
+} {
+  const { value, keysOf } = parseBytes(bytes, "Invalid package.json", parseManifestJson);
   if (!isRecord(value)) throw new PrepareInputError("Invalid package.json");
-  return value;
+  return { fields: value, keysOf };
 }
 
 function validateMembers(
@@ -281,21 +303,22 @@ export function validateDependencyInputs(
   const { rootManifest } = inputs;
   if (rootManifest === null) throw new PrepareInputError("Root package.json is missing");
   checkManifestSize(rootManifest, limits.manifestBytes);
-  const root = parseManifest(rootManifest);
+  const { fields: root, keysOf } = parseManifest(rootManifest);
   if (Object.hasOwn(root, "patchedDependencies")) {
     throw new PrepareInputError("Patched dependencies are unsupported");
   }
   const members = validateMembers(inputs.members, parseMemberPatterns(root["workspaces"]), limits);
   const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes);
-  const catalogs = validateLockedInputs(
+  validateLockedWorkspaces(
     lock,
     members.map(({ path }) => path),
-    origins,
   );
   validateWorkspaceManifest(root, lock.workspaces[""]);
   for (const { path, manifest } of members) {
-    validateWorkspaceManifest(parseManifest(manifest), lock.workspaces[path]);
+    validateWorkspaceManifest(parseManifest(manifest).fields, lock.workspaces[path]);
   }
-  validateManifestCatalogs(root, catalogs);
+  const policy = validateLockedPackages(lock, origins);
+  validateManifestCatalogs(root, policy.catalogs);
+  validateManifestOverrides(root, keysOf, policy.overrides);
   return { lockfile, rootManifest, members };
 }
