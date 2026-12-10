@@ -12,17 +12,17 @@ test("schema version is durable and newer databases are refused", () => {
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 4");
+  newer.run("PRAGMA user_version = 5");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 4",
+    "Unsupported lease database schema version 5",
   );
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -178,7 +178,7 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
     lease: { memGiB: 0.25 },
   });
   expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
   migrated.close();
 });
 
@@ -195,7 +195,7 @@ test("v2 leases survive migration to a strict, lease-bound workspace table", () 
   const migrated = new LeaseStore(database.path, clock);
   expect(migrated.list(grant.client).leases).toEqual(leases);
   expect(migrated.readEvents(grant.client, 0, 10)).toEqual(events);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
   expect(old.query("SELECT * FROM workspaces").all()).toEqual([]);
   old.run("PRAGMA foreign_keys = ON");
   const insert = old.query("INSERT INTO workspaces VALUES (?, '[]', ?, ?)");

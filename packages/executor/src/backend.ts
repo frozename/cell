@@ -14,8 +14,11 @@ export interface IsolationBackend {
   /** Required to admit leases. Pending probe-only backends leave this undefined. */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
   /**
-   * On recovery, a pending publication makes the workspace unready. The node
-   * may end the lease instead of requiring a full resync.
+   * Required when createLease provides an applier with applyBatch. Recovery cannot
+   * create or inspect a new lease to discover its applier, so a lease-creating backend
+   * must provide this check to recover retained workspaces. A backend without batch
+   * publication can report false. A pending or uncheckable publish leaves the
+   * workspace unready and the node may end the lease.
    */
   hasUnfinishedWorkspacePublish?(leaseId: string): Promise<boolean>;
 }

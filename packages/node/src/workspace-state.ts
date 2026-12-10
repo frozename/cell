@@ -49,9 +49,12 @@ export function parseWorkspace(row: unknown): WorkspaceRecord {
 }
 
 export function createWorkspacePublisher(store: LeaseStore): WorkspacePublisher {
-  return (entries, lease, _leaseState, signal) => {
+  const stage: WorkspacePublisher = (entries, lease, _leaseState, signal, fence) => {
     const { manifest } = SyncPlanRequestSchema.shape.args.parse({ manifest: entries });
     // The lease table is authoritative, even if an in-memory view is stale.
-    return Promise.resolve({ commit: () => store.commitWorkspace(lease, manifest, signal) });
+    return Promise.resolve({ commit: () => store.commitWorkspace(lease, manifest, signal, fence) });
   };
+  return Object.assign(stage, {
+    markUnready: (lease: string) => store.markWorkspaceUnready(lease),
+  });
 }

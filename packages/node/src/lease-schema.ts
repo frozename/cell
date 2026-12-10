@@ -10,6 +10,12 @@ import {
 
 import { immediate } from "./lease-transactions.js";
 
+const WORKSPACE_COLUMNS = `
+    manifest TEXT NOT NULL,
+    ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
+    generation INTEGER NOT NULL CHECK (generation >= ready)
+`;
+
 const MIGRATIONS = [
   `CREATE TABLE leases (
     id TEXT PRIMARY KEY, client TEXT NOT NULL, kind TEXT NOT NULL, class TEXT NOT NULL,
@@ -38,11 +44,15 @@ const MIGRATIONS = [
   ALTER TABLE leases ADD COLUMN effectivePriority INTEGER;
   ALTER TABLE leases ADD COLUMN preemptible INTEGER;`,
   `CREATE TABLE IF NOT EXISTS workspaces (
-    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
-    manifest TEXT NOT NULL,
-    ready INTEGER NOT NULL CHECK (ready IN (0, 1)),
-    generation INTEGER NOT NULL CHECK (generation >= ready)
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),${WORKSPACE_COLUMNS}
   ) STRICT;`,
+  `CREATE TABLE workspaces_with_cascade (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id) ON DELETE CASCADE,${WORKSPACE_COLUMNS}
+  ) STRICT;
+  INSERT INTO workspaces_with_cascade
+    SELECT w.* FROM workspaces AS w JOIN leases AS l ON w.leaseId = l.id WHERE l.state = 'active';
+  DROP TABLE workspaces;
+  ALTER TABLE workspaces_with_cascade RENAME TO workspaces;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
