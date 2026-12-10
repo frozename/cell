@@ -18,6 +18,7 @@ export async function verifyLeaseRuntime(
     backend,
     leaseId,
     workspaceRoot,
+    workspace: { origin: "fresh" },
     kind: "check",
     limits,
     now: Date.now,

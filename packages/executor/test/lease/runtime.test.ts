@@ -1,3 +1,4 @@
+import type { ManifestEntry } from "@cell/contract";
 import type {
   BackendProbe,
   IsolationBackend,
@@ -6,6 +7,7 @@ import type {
   LeaseRuntimeOptions,
   LeaseState,
   WorkspaceApplier,
+  WorkspacePublisher,
 } from "@cell/executor";
 
 import { LeaseRuntime } from "@cell/executor";
@@ -17,6 +19,14 @@ import { join } from "node:path";
 import { FakeBackend } from "../exec/fakes.js";
 
 const limits = { memGiB: 1, cpuPct: 100, pids: 16, timeoutS: 10, outputMaxBytes: 100 };
+const file: ManifestEntry = {
+  path: "retained",
+  type: "file",
+  size: 0,
+  mode: 0o600,
+  mtime: 0,
+  sha256: "0".repeat(64),
+};
 const input = {
   args: {
     execId: "sample",
@@ -44,7 +54,11 @@ interface Fixture {
   state: LeaseState;
 }
 
-function fixture(root = "/workspace", applier = true): Fixture {
+function fixture(
+  root = "/workspace",
+  applier = true,
+  overrides: Partial<LeaseRuntimeOptions> = {},
+): Fixture {
   const fake = new FakeBackend();
   const { unit } = fake;
   const state: LeaseState = { state: "active", expiresAt: 10_000 };
@@ -75,15 +89,17 @@ function fixture(root = "/workspace", applier = true): Fixture {
       };
     },
   } satisfies IsolationBackend;
+  let plans = 0;
   const options: LeaseRuntimeOptions = {
     backend,
     leaseId: "lease",
     kind: "check",
     limits,
     workspaceRoot: root,
+    workspace: { origin: "fresh" },
     now: () => 0,
     leaseState: () => state,
-    nextId: () => "plan",
+    nextId: () => (++plans === 1 ? "plan" : `plan-${String(plans)}`),
     publish: (_manifest, _lease, leaseState, signal) =>
       Promise.resolve({
         commit: (): boolean => {
@@ -98,6 +114,7 @@ function fixture(root = "/workspace", applier = true): Fixture {
     onRetire: (reason: string) => {
       events.retired.push(reason);
     },
+    ...overrides,
   };
   return { runtime: new LeaseRuntime(options), options, controls, events, unit, state };
 }
@@ -350,9 +367,15 @@ test("an externally expired lease refuses exec even before local termination is 
 
 // Kills: treating an uninspected retained workspace as empty and leaving stale denied files in it.
 test("first plan uses inspected workspace entries, including stale denied files", async () => {
-  const { runtime } = fixture();
+  const { runtime } = fixture(undefined, true, {
+    workspace: { origin: "restored", manifest: [], ready: false },
+  });
   expect(await runtime.start()).toMatchObject({ ok: true });
   expect(runtime.syncPlan([])).toMatchObject({ ok: false, error: { code: "reject" } });
+  expect(runtime.syncPlan([], [file, file])).toMatchObject({
+    ok: false,
+    error: { code: "reject" },
+  });
   expect(
     runtime.syncPlan(
       [],
@@ -369,4 +392,283 @@ test("first plan uses inspected workspace entries, including stale denied files"
     ),
   ).toEqual({ ok: true, reply: { planId: "plan", need: [], remove: [".env"] } });
   await runtime.terminate("released");
+});
+
+// Kills: invalidating a fresh snapshot before the first plan.
+test("fresh workspaces plan against an empty tree without inspection", async () => {
+  const marked: string[] = [];
+  const { runtime } = fixture(undefined, true, {
+    beforeMutation: (lease) => marked.push(lease),
+  });
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.isReady()).toBe(false);
+  expect(runtime.syncPlan([file])).toEqual({
+    ok: true,
+    reply: { planId: "plan", need: [file.path], remove: [] },
+  });
+  expect(marked).toEqual([]);
+  await runtime.terminate("released");
+});
+
+// Kills: using the publisher's default marker despite an explicit hook, or dropping the fence on apply.
+test("apply stages publication with the explicit workspace mutation fence", async () => {
+  const ordering: string[] = [];
+  const stage: WorkspacePublisher = (_manifest, lease, _state, _signal, fence) => {
+    ordering.push(`stage ${lease} ${String(fence)}`);
+    return Promise.resolve({ commit: () => true });
+  };
+  const { runtime } = fixture(undefined, true, {
+    publish: Object.assign(stage, { markUnready: () => 99 }),
+    beforeMutation: (lease) => {
+      ordering.push(`mark ${lease}`);
+      return 17;
+    },
+  });
+  await ready(runtime);
+  expect(ordering).toEqual(["mark lease", "stage lease 17"]);
+  await runtime.terminate("released");
+});
+
+// Kills: discarding the restored manifest or substituting a constant readiness flag.
+test.each([true, false])("uses the recovered manifest and its ready=%s flag", async (ready) => {
+  const { runtime } = fixture(undefined, true, {
+    workspace: { origin: "restored", manifest: [file], ready },
+  });
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.isReady()).toBe(ready);
+  expect(runtime.syncPlan([file])).toEqual({
+    ok: true,
+    reply: { planId: "plan", need: [], remove: [] },
+  });
+  await runtime.terminate("released");
+});
+
+// Kills: accepting unsupported kinds and only refusing once exec is attempted.
+test.each(["terminal", "scratch", "agent", "service"] as const)(
+  "start refuses %s without allocating a backend unit",
+  async (kind) => {
+    const { runtime, events } = fixture(undefined, true, { kind });
+    expect(await runtime.start()).toMatchObject({
+      ok: false,
+      error: { code: "unavailable", message: "Lease runtime requires a workspace sync kind" },
+    });
+    expect(events.creates).toBe(0);
+  },
+);
+
+// Kills: dropping the per-exec signal, choosing the wrong kill scope, or ending the lease on disconnect.
+test.each([
+  ["eval", ["sample"]],
+  ["check", [undefined]],
+  ["build", [undefined]],
+] as const)("disconnects a %s exec without ending the lease", async (kind, kills) => {
+  const { runtime, unit, events } = fixture(undefined, true, { kind });
+  await ready(runtime);
+  const disconnect = new AbortController();
+  const pending = runtime.exec({ ...input, signal: disconnect.signal });
+  await Bun.sleep(0);
+  expect(unit.spawns).toHaveLength(1);
+  disconnect.abort();
+  unit.closePipes();
+  unit.exit(0);
+  const completion = await pending;
+  unavailable(completion);
+  expect(completion).not.toHaveProperty("result");
+  expect(unit.kills).toEqual([...kills]);
+  expect(unit.spawns[0]?.signal.aborted).toBe(true);
+  expect(runtime.isRetired()).toBe(false);
+  expect(events.cleanups).toBe(0);
+  expect(runtime.syncPlan([], [])).toMatchObject({ ok: true, reply: { planId: "plan-2" } });
+  expect(await runtime.syncApply({ planId: "plan-2", bytes: 1024, entries: [] })).toMatchObject({
+    ok: true,
+  });
+  expect(runtime.isReady()).toBe(true);
+  await runtime.terminate("released");
+});
+
+// Kills: letting an earlier disconnect mask lease termination or waiting for group kill before escalating.
+test.each([
+  ["preempted", "preempted"],
+  ["released", "lease_invalid"],
+] as const)("%s supersedes an in-flight disconnect", async (reason, code) => {
+  const { runtime, unit } = fixture(undefined, true, { kind: "eval" });
+  await ready(runtime);
+  const disconnect = new AbortController();
+  unit.stallGroupKill = true;
+  const pending = runtime.exec({ ...input, signal: disconnect.signal });
+  await Bun.sleep(0);
+  disconnect.abort();
+  unit.closePipes();
+  unit.exit(0);
+  await Bun.sleep(0);
+  try {
+    expect(unit.kills).toStrictEqual(["sample"]);
+    const stop = runtime.terminate(reason);
+    await Bun.sleep(0);
+    expect(unit.kills).toStrictEqual(["sample", undefined]);
+    unit.killingGroup.resolve(undefined);
+    const completion = await pending;
+    expect(completion).toMatchObject({ ok: false, error: { code }, retireSlot: false });
+    expect(completion).not.toHaveProperty("result");
+    await stop;
+  } finally {
+    unit.killingGroup.resolve(undefined);
+  }
+});
+
+// Kills: keeping the old snapshot after exec, skipping durable invalidation, or marking after spawn.
+test.each(["exit", "spawn failure"] as const)(
+  "exec invalidates the workspace snapshot at spawn, including on %s",
+  async (outcome) => {
+    const marked: { lease: string; spawns: number }[] = [];
+    const { runtime, unit } = fixture(undefined, true, {
+      workspace: { origin: "restored", ready: true, manifest: [file] },
+      beforeMutation: (lease) => marked.push({ lease, spawns: unit.spawns.length }),
+    });
+    expect(await runtime.start()).toMatchObject({ ok: true });
+    unit.stallSpawn = outcome === "spawn failure";
+    const pending = runtime.exec(input);
+    await Bun.sleep(0);
+    expect(unit.spawns).toHaveLength(1);
+    if (outcome === "spawn failure") {
+      unit.spawning.reject(new Error("backend spawn failed"));
+      unavailable(await pending);
+    } else {
+      unit.closePipes();
+      unit.exit();
+      expect(await pending).toMatchObject({ ok: true });
+    }
+    expect(marked).toEqual([{ lease: "lease", spawns: 0 }]);
+    expect(runtime.isReady()).toBe(false);
+    unavailable(runtime.syncPlan([file]));
+    expect(runtime.syncPlan([file], [{ ...file, path: "new" }])).toEqual({
+      ok: true,
+      reply: { planId: "plan", need: [file.path], remove: ["new"] },
+    });
+    await runtime.terminate("released");
+  },
+);
+
+// Kills: invalidating even an invocation rejected before spawn, or spawning despite a failed durable mark.
+test("exec only invalidates at spawn and does not start a child if the mark fails", async () => {
+  const marked: string[] = [];
+  const { runtime, unit } = fixture(undefined, true, {
+    workspace: { origin: "restored", ready: true, manifest: [] },
+    beforeMutation: (lease) => {
+      marked.push(lease);
+      throw new Error("workspace mark failed");
+    },
+  });
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(await runtime.exec({ ...input, args: { ...input.args, timeoutS: 11 } })).toMatchObject({
+    ok: false,
+    error: { code: "quota" },
+  });
+  expect(marked).toEqual([]);
+  expect(runtime.isReady()).toBe(true);
+  unavailable(await runtime.exec(input));
+  expect(unit.spawns).toEqual([]);
+  expect(marked).toEqual(["lease"]);
+  expect(runtime.isReady()).toBe(false);
+  await runtime.terminate("released");
+});
+
+// Kills: returning retired-slot unavailable before the authoritative lease-state error.
+test("a retired runtime reports later lease preemption", async () => {
+  const { runtime, controls } = fixture();
+  controls.create = (): Promise<void> => Promise.reject(new Error("slot must be retired: fake"));
+  unavailable(await runtime.start());
+  expect(runtime.isRetired()).toBe(true);
+  await runtime.terminate("preempted");
+  expect(await runtime.exec(input)).toMatchObject({ ok: false, error: { code: "preempted" } });
+});
+
+// Kills: busy-ignores-closing, by querying busy when no operation remains but cleanup is pending.
+test("termination cleanup keeps a started runtime busy until cleanup settles", async () => {
+  const { runtime, controls, events } = fixture();
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.isBusy()).toBe(false);
+  const cleaning = Promise.withResolvers<undefined>();
+  controls.cleanup = (): Promise<void> => cleaning.promise;
+  const stop = runtime.terminate("released");
+  await Bun.sleep(0);
+  try {
+    expect(events.cleanups).toBe(1);
+    expect(runtime.isBusy()).toBe(true);
+  } finally {
+    cleaning.resolve(undefined);
+  }
+  await stop;
+  expect(runtime.isBusy()).toBe(false);
+});
+
+// Kills: post-exec-recheck-skipped, leaking a child result if only the lease clock expires.
+test("clock expiry during exec wins over a completed child result", async () => {
+  let now = 0;
+  const { runtime, state, unit } = fixture(undefined, true, { now: () => now });
+  await ready(runtime);
+  const pending = runtime.exec(input);
+  await Bun.sleep(0);
+  expect(unit.spawns).toHaveLength(1);
+  now = state.expiresAt;
+  unit.closePipes();
+  unit.exit(0);
+  const completion = await pending;
+  expect(completion).toMatchObject({ ok: false, error: { code: "lease_invalid" } });
+  expect(completion).not.toHaveProperty("result");
+  await runtime.terminate("expired");
+});
+
+// Kills: ended-drops-retireslot and ended-drops-outputlimited on the lease-error result.
+test("termination preserves retirement and capped output when whole-unit kill fails", async () => {
+  const { runtime, unit } = fixture();
+  await ready(runtime);
+  unit.stallKill = true;
+  const capped = Promise.withResolvers<undefined>();
+  const pending = runtime.exec({
+    ...input,
+    stdout: () => {
+      capped.resolve(undefined);
+    },
+  });
+  unit.stdout.controller.enqueue(new Uint8Array(input.args.outputMaxBytes));
+  await capped.promise;
+  const stop = runtime.terminate("preempted");
+  unit.closePipes();
+  unit.exit(0);
+  await Bun.sleep(0);
+  expect(unit.kills).toStrictEqual([undefined]);
+  unit.killing.reject(new Error("whole-unit kill failed"));
+  const completion = await pending;
+  expect(completion).toMatchObject({
+    ok: false,
+    error: { code: "preempted" },
+    retireSlot: true,
+    outputLimited: true,
+  });
+  expect(completion).not.toHaveProperty("result");
+  await stop;
+});
+
+// Kills: syncapply-ignores-end, returning apply success after expiry at the final runtime check.
+test("clock expiry after sync commit suppresses the successful apply reply", async () => {
+  let committed = false;
+  let postCommitReads = 0;
+  const { runtime, state } = fixture(undefined, true, {
+    now: () => (committed && ++postCommitReads > 1 ? state.expiresAt : 0),
+    publish: () =>
+      Promise.resolve({
+        commit: () => {
+          committed = true;
+          return true;
+        },
+      }),
+  });
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.syncPlan([], [])).toMatchObject({ ok: true });
+  const applied = await runtime.syncApply({ planId: "plan", bytes: 1024, entries: [] });
+  expect(committed).toBe(true);
+  expect(applied).toMatchObject({ ok: false, error: { code: "lease_invalid" } });
+  expect(applied).not.toHaveProperty("reply");
+  await runtime.terminate("expired");
 });

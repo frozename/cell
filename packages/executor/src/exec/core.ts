@@ -127,24 +127,56 @@ function killOnEnd(
   return end.kind === "exit" ? Promise.resolve(true) : kill(false);
 }
 
+function watchCancellation(
+  options: ExecOptions,
+  disconnect: AbortSignal | undefined,
+  controller: AbortController,
+  kill: (whole: boolean) => Promise<boolean>,
+): { aborted: Promise<undefined>; current(): Cancellation | undefined; dispose(): void } {
+  const aborted = Promise.withResolvers<undefined>();
+  let cancellation: Cancellation | undefined;
+  const cancel = (code: CancellationCode): void => {
+    const stopped = kill(stopsWholeUnitOnAbort(options.kind, code));
+    cancellation = {
+      code,
+      stopped:
+        cancellation === undefined
+          ? stopped
+          : Promise.all([cancellation.stopped, stopped]).then(([, success]) => success),
+    };
+    controller.abort();
+    aborted.resolve(undefined);
+  };
+  const onAbort = (): void => {
+    cancel(abortCode(options.signal));
+  };
+  const onDisconnect = (): void => {
+    if (!options.signal.aborted) cancel("unavailable");
+  };
+  // An abort-once composite would lose lease termination after a disconnect started a group stop.
+  options.signal.addEventListener("abort", onAbort, { once: true });
+  disconnect?.addEventListener("abort", onDisconnect, { once: true });
+  return {
+    aborted: aborted.promise,
+    current: () => cancellation,
+    dispose(): void {
+      options.signal.removeEventListener("abort", onAbort);
+      disconnect?.removeEventListener("abort", onDisconnect);
+    },
+  };
+}
+
 async function supervise(
   options: ExecOptions,
   output: ExecOutput,
   clock: ExecClock,
+  disconnect?: AbortSignal,
 ): Promise<StructuredExecResult> {
   const started = clock.now();
   const controller = new AbortController();
   const deadline = Promise.withResolvers<End>();
-  const cancelled = Promise.withResolvers<undefined>();
   const kill = unitKiller(options);
-  let cancellation: Cancellation | undefined;
-  const onAbort = (): void => {
-    const code = abortCode(options.signal);
-    cancellation = { code, stopped: kill(stopsWholeUnitOnAbort(options.kind, code)) };
-    controller.abort();
-    cancelled.resolve(undefined);
-  };
-  options.signal.addEventListener("abort", onAbort, { once: true });
+  const cancellation = watchCancellation(options, disconnect, controller, kill);
   const stopDeadline = scheduleDeadline(clock, started, options.args.timeoutS * 1000, () => {
     deadline.resolve({ kind: "timeout" });
   });
@@ -156,7 +188,7 @@ async function supervise(
       }),
       output.failure.then((): End => ({ kind: "failed" })),
       deadline.promise,
-      cancelled.promise,
+      cancellation.aborted,
     ]);
     stopDeadline();
     const secs = (clock.now() - started) / 1000;
@@ -164,15 +196,21 @@ async function supervise(
       controller.abort();
     }
     const stoppedOnEnd =
-      end !== undefined && cancellation === undefined ? killOnEnd(options, end, kill) : true;
+      end !== undefined && cancellation.current() === undefined
+        ? killOnEnd(options, end, kill)
+        : true;
     // A lease-wide cancellation can supersede an in-flight invocation stop.
     const [killed, drained] = await Promise.all([
-      Promise.race([stoppedOnEnd, cancelled.promise]),
+      Promise.race([stoppedOnEnd, cancellation.aborted]),
       output.drain(clock),
     ]);
-    if (cancellation !== undefined) {
-      const stopped = await cancellation.stopped;
-      return refused(output, cancellation.code, !stopped);
+    const requested = cancellation.current();
+    if (requested !== undefined) {
+      const stopped = await requested.stopped;
+      const later = cancellation.current();
+      return later === undefined || later === requested
+        ? refused(output, requested.code, !stopped)
+        : refused(output, later.code, !(await later.stopped));
     }
     const stopFailed = killed !== true;
     if (stopFailed || !drained || end === undefined || end.kind === "failed") {
@@ -187,7 +225,7 @@ async function supervise(
       retireSlot: false,
     };
   } finally {
-    options.signal.removeEventListener("abort", onAbort);
+    cancellation.dispose();
     stopDeadline();
   }
 }
@@ -199,18 +237,23 @@ function refused(output: ExecOutput, code: ErrorCode, retireSlot = false): Struc
 export async function execute(
   options: ExecOptions,
   output: ExecOutput,
+  disconnect?: AbortSignal,
 ): Promise<StructuredExecResult> {
-  const rejection = options.signal.aborted ? undefined : rejected(options);
-  if (options.signal.aborted) {
-    const code = abortCode(options.signal);
+  const rejection =
+    options.signal.aborted || disconnect?.aborted === true ? undefined : rejected(options);
+  if (options.signal.aborted || disconnect?.aborted === true) {
+    const code = options.signal.aborted ? abortCode(options.signal) : "unavailable";
     const stopped = !stopsWholeUnitOnAbort(options.kind, code) || (await unitKiller(options)(true));
-    return refused(output, code, !stopped);
+    return refused(output, options.signal.aborted ? abortCode(options.signal) : code, !stopped);
   }
   if (rejection !== undefined) return refused(output, rejection);
-  return await supervise(options, output, options.clock ?? systemClock);
+  return await supervise(options, output, options.clock ?? systemClock, disconnect);
 }
 
-/** Run one admitted exec, writing only capped raw child bytes to the synchronous sinks. */
-export async function runStructuredExec(options: ExecOptions): Promise<StructuredExecResult> {
-  return await execute(options, new ExecOutput(options));
+/** Stream capped raw bytes. An optional disconnect cannot override the lease signal. */
+export async function runStructuredExec(
+  options: ExecOptions,
+  disconnect?: AbortSignal,
+): Promise<StructuredExecResult> {
+  return await execute(options, new ExecOutput(options), disconnect);
 }

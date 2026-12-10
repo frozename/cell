@@ -9,6 +9,7 @@ import type { IsolationBackend } from "../backend.js";
 import type {
   ExecClock,
   ExecOptions,
+  IsolationChild,
   IsolationLeaseOptions,
   IsolationUnit,
   StructuredExecResult,
@@ -29,13 +30,23 @@ import {
 } from "../workspace/sync.js";
 
 type Termination = Exclude<LeaseState["state"], "active">;
+type WorkspaceOrigin =
+  | { readonly origin: "fresh" }
+  | {
+      readonly origin: "restored";
+      readonly manifest: readonly ManifestEntry[];
+      readonly ready: boolean;
+    };
 
 export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
   readonly backend: IsolationBackend;
   readonly leaseState: () => LeaseState;
   readonly now: () => number;
   readonly nextId: () => string;
+  /** Fresh attests an empty per-lease directory. Restored comes from workspace recovery. */
+  readonly workspace: WorkspaceOrigin;
   readonly publish: WorkspacePublisher;
+  readonly beforeMutation?: (lease: string) => number;
   readonly allowedEnv: ExecOptions["allowedEnv"];
   readonly isCredentialValue: ExecOptions["isCredentialValue"];
   readonly clock?: ExecClock;
@@ -114,7 +125,7 @@ export class LeaseRuntime {
   }
 
   private inactive(): DataPlaneError | undefined {
-    return this.retired ? execErrors.unavailable : this.leaseError();
+    return this.leaseError() ?? (this.retired ? execErrors.unavailable : undefined);
   }
 
   private conflict(): DataPlaneError | undefined {
@@ -150,6 +161,12 @@ export class LeaseRuntime {
       this.options;
     const refusal = this.inactive();
     if (refusal !== undefined) return failed(refusal);
+    if (!permitsSync(kind)) {
+      return failed({
+        ...execErrors.unavailable,
+        message: "Lease runtime requires a workspace sync kind",
+      });
+    }
     if (backend.createLease === undefined) {
       return failed({ ...execErrors.unavailable, message: "Backend does not support createLease" });
     }
@@ -171,44 +188,55 @@ export class LeaseRuntime {
       await this.cleanup();
       return failed(liveError);
     }
-    if (permitsSync(kind)) {
-      const { workspaceApplier } = this.unit;
-      if (workspaceApplier === undefined) {
-        await this.cleanup();
-        return failed(
-          this.leaseError() ?? {
-            ...execErrors.unavailable,
-            message: "Backend has no workspace applier for this kind",
-          },
-        );
-      }
-      this.sync = this.createSync(workspaceApplier);
+    const { workspaceApplier } = this.unit;
+    if (workspaceApplier === undefined) {
+      await this.cleanup();
+      return failed(
+        this.leaseError() ?? {
+          ...execErrors.unavailable,
+          message: "Backend has no workspace applier for this kind",
+        },
+      );
     }
+    this.sync = this.createSync(workspaceApplier);
     return { ok: true, reply: undefined };
   }
 
   private createSync(applier: WorkspaceApplier): WorkspaceSync {
-    const { now, nextId, publish, workspaceStorageRemaining } = this.options;
-    const sync = new WorkspaceSync(
+    const { now, nextId, publish, workspace, beforeMutation, workspaceStorageRemaining } =
+      this.options;
+    const remainingStorage =
+      workspaceStorageRemaining === undefined
+        ? undefined
+        : (): number => workspaceStorageRemaining().bytes;
+    if (workspace.origin === "restored") {
+      return WorkspaceSync.restore(workspace, {
+        now,
+        nextId,
+        applier,
+        publish,
+        ...(remainingStorage === undefined ? {} : { remainingStorage }),
+        ...(beforeMutation === undefined ? {} : { beforeMutation }),
+      });
+    }
+    return new WorkspaceSync(
       now,
       nextId,
       applier,
       publish,
       [],
       false,
-      workspaceStorageRemaining === undefined
-        ? undefined
-        : (): number => workspaceStorageRemaining().bytes,
+      remainingStorage,
+      beforeMutation,
     );
-    // The caller must attest to the actual tree, even when it is empty.
-    sync.invalidate();
-    return sync;
   }
 
-  exec(input: Pick<ExecOptions, "args" | "stdout" | "stderr">): Promise<StructuredExecResult> {
-    const { unit } = this;
+  exec(
+    input: Pick<ExecOptions, "args" | "stdout" | "stderr"> & { readonly signal?: AbortSignal },
+  ): Promise<StructuredExecResult> {
+    const { unit, sync } = this;
     const refusal = this.conflict();
-    if (refusal !== undefined || unit === undefined || this.sync?.isReady() !== true) {
+    if (refusal !== undefined || unit === undefined || sync?.isReady() !== true) {
       return Promise.resolve({
         ...failed(refusal ?? execErrors.unavailable),
         outputLimited: false,
@@ -220,16 +248,19 @@ export class LeaseRuntime {
       const before = this.leaseError();
       if (before !== undefined)
         return { ...failed(before), outputLimited: false, retireSlot: false };
-      const completion = await runStructuredExec({
-        ...input,
-        unit,
-        kind,
-        limits,
-        allowedEnv,
-        isCredentialValue,
-        signal: this.lifetime.signal,
-        ...(clock === undefined ? {} : { clock }),
-      });
+      const completion = await runStructuredExec(
+        {
+          ...input,
+          unit: this.execUnit(unit, sync),
+          kind,
+          limits,
+          allowedEnv,
+          isCredentialValue,
+          signal: this.lifetime.signal,
+          ...(clock === undefined ? {} : { clock }),
+        },
+        input.signal,
+      );
       if (completion.retireSlot) this.retire("Execution stop could not be proven");
       const ended = this.leaseError();
       if (ended === undefined) return completion;
@@ -241,7 +272,19 @@ export class LeaseRuntime {
     });
   }
 
-  /** Provide the inspected tree for the first plan and after an invalidated snapshot. */
+  private execUnit(unit: IsolationUnit, sync: WorkspaceSync): IsolationUnit {
+    return {
+      spawn: async (options): Promise<IsolationChild> => {
+        // Even a failed launch can mutate the tree. Fence off persisted readiness first.
+        sync.invalidate(this.options.leaseId);
+        return await unit.spawn(options);
+      },
+      kill: (execId) => unit.kill(execId),
+      cleanup: () => unit.cleanup(),
+    };
+  }
+
+  /** After a spawn attempt, planning without an inspected tree is unavailable. This runtime does not inspect it. */
   syncPlan(
     manifest: ManifestEntry[],
     inspected?: ManifestEntry[],
@@ -250,6 +293,7 @@ export class LeaseRuntime {
     const refusal = this.conflict();
     if (refusal !== undefined || sync === undefined)
       return failed(refusal ?? execErrors.unavailable);
+    if (inspected === undefined && sync.requiresInspection()) return failed(execErrors.unavailable);
     try {
       return {
         ok: true,
@@ -291,6 +335,7 @@ export class LeaseRuntime {
     });
   }
 
+  /** Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. */
   terminate(reason: Termination): Promise<void> {
     if (this.closing !== undefined) return this.closing;
     this.terminated = reason;
