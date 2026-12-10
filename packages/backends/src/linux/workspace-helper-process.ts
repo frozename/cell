@@ -219,18 +219,50 @@ async function stopHelper(
   if (await settledWithin(stopped, eofGraceMs)) return;
   // Podman waits on its unshare child, so exiting the CLI alone is not proof.
   terminate.abort();
-  signalGroup(pid, "SIGTERM");
+  await signalGroup(pid, "SIGTERM", stopped);
   if (await settledWithin(stopped, signalGraceMs)) return;
-  signalGroup(pid, "SIGKILL");
+  await signalGroup(pid, "SIGKILL", stopped);
   if (!(await settledWithin(stopped, signalGraceMs)))
     throw new WorkspaceHelperUnproven("Linux workspace helper exit could not be proven");
 }
 
-function signalGroup(pid: number, signal: "SIGTERM" | "SIGKILL"): void {
+type HelperSignal = "SIGTERM" | "SIGKILL";
+type SendSignal = (pid: number, signal: HelperSignal | 0) => void;
+
+function signalErrorCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+}
+
+function groupIsGone(pid: number, sendSignal: SendSignal): boolean {
   try {
-    kill(-pid, signal);
+    sendSignal(-pid, 0);
+    return false;
   } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH")
+    return signalErrorCode(error) === "ESRCH";
+  }
+}
+
+export async function signalGroup(
+  pid: number,
+  signal: HelperSignal,
+  stopped: Promise<unknown>,
+  {
+    sendSignal = kill,
+    platform = process.platform,
+  }: { readonly sendSignal?: SendSignal; readonly platform?: NodeJS.Platform } = {},
+): Promise<void> {
+  try {
+    sendSignal(-pid, signal);
+  } catch (error) {
+    const code = signalErrorCode(error);
+    if (code === "ESRCH") return;
+    // Darwin can report EPERM for a zombie-only group until the leader is reaped.
+    if (
+      code === "EPERM" &&
+      platform === "darwin" &&
+      (await settledWithin(stopped, signalGraceMs)) &&
+      groupIsGone(pid, sendSignal)
+    )
       return;
     throw new WorkspaceHelperUnproven("could not signal Linux workspace helper group");
   }
