@@ -138,7 +138,8 @@ async function fill(ctx: PreparedRun): Promise<PrepareResult> {
     await preparer.expose(previous);
     return failed(unavailable);
   } catch (error) {
-    if (error instanceof PrepareStopped) throw error;
+    // A sandbox-caused input rejection after proven recovery is reported, not retired.
+    if (error instanceof PrepareStopped || error instanceof PrepareInputError) throw error;
     ctx.retire(unprovenSlot);
     return failed(unavailable);
   }

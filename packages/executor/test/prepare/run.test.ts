@@ -1,6 +1,6 @@
 import type { FillOutcome } from "@cell/executor";
 
-import { runPrepare } from "@cell/executor";
+import { PrepareInputError, runPrepare } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import { inputs, lockfile, memberPaths } from "./fixture.js";
@@ -437,4 +437,19 @@ test("a unit without a dependency preparer cannot serve prepare", async () => {
   const { ctx, calls } = scenario();
   expect(await runPrepare({ ...ctx, preparer: undefined })).toMatchObject(unavailable);
   expect(calls).toEqual([]);
+});
+
+// Kills: retiring the slot when exposure after a cold fill rejects sandbox-changed inputs.
+test("an input rejection while exposing a fresh fill is a reject and does not retire the slot", async () => {
+  const { calls, ctx, preparer, retired, store, tuple } = scenario();
+  preparer.onExpose = (): never => {
+    throw new PrepareInputError("dependency view target changed");
+  };
+  expect(await runPrepare(ctx)).toMatchObject({
+    ok: false,
+    error: { code: "reject", message: "dependency view target changed" },
+  });
+  expect(calls).toEqual(["readInputs", "suspend", "fill", "recordEntry", "expose"]);
+  expect(retired).toEqual([]);
+  expect(store.entry(tuple)).toBeDefined();
 });
