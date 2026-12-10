@@ -88,6 +88,11 @@ const MIGRATIONS = [
   `ALTER TABLE leases ADD COLUMN execVerbs TEXT;
   UPDATE leases SET execVerbs = limits -> '$.execVerbs', limits = limits -> '$.limits'
   WHERE CASE WHEN json_valid(limits) THEN json_type(limits, '$.execVerbs') IS NOT NULL ELSE 0 END;`,
+  `CREATE TABLE IF NOT EXISTS exec_ids (
+    leaseId TEXT NOT NULL REFERENCES leases(id) ON DELETE CASCADE,
+    execId TEXT NOT NULL,
+    PRIMARY KEY (leaseId, execId)
+  ) STRICT;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";

@@ -261,7 +261,7 @@ test("v4 migration backfills only end events and excludes legacy workspaces and 
   f.acquire("new");
   f.trees.set("new", usage);
   f.release("new");
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
   expect(db.query("SELECT id, endedAtS, workspaceOwned FROM leases ORDER BY id").all()).toEqual([
     { id: "legacy-ended", endedAtS: 100, workspaceOwned: 0 },
     { id: "legacy-live", endedAtS: null, workspaceOwned: 0 },

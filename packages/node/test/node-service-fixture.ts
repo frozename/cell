@@ -1,0 +1,284 @@
+import type { AcquireRequest, AcquireResponse, DataPlaneVerb } from "@cell/contract";
+import type {
+  ArchiveEntry,
+  BackendProbe,
+  InspectedEntry,
+  IsolationBackend,
+  IsolationChild,
+  IsolationExit,
+  IsolationLeaseOptions,
+  IsolationSpawnOptions,
+  IsolationUnit,
+  WorkspaceTreeUsage,
+} from "@cell/executor";
+
+import { decodeDataPlaneError, SyncPlanResponseSchema } from "@cell/contract";
+import { expect } from "bun:test";
+
+import { createNodeService, type NodeService, type NodeServiceDependencies } from "../src/index.js";
+import { catalogue, selectedClass } from "./admission-fixtures.js";
+import { acquireInput, data, fixture } from "./control-fixtures.js";
+import { encode, execArgs } from "./data-plane-fixtures.js";
+import { temporaryDatabase } from "./fixtures.js";
+
+const verbs: readonly DataPlaneVerb[] = [
+  "hello",
+  "version",
+  "probe",
+  "sync-plan",
+  "sync-apply",
+  "exec",
+  "run",
+  "prepare",
+  "gc",
+];
+const stash = { bytes: 4096, inodes: 2 };
+
+type Latch = ReturnType<typeof Promise.withResolvers<undefined>>;
+type BackendState = {
+  workspaces: Set<string>;
+  roots: string[];
+  stops: string[];
+  cleanups: string[];
+  removals: string[];
+  installed: ArchiveEntry[];
+  onMeasure?: (id: string) => Promise<undefined>;
+  received: number[][];
+  spawnHold?: Latch;
+  spawned: Latch;
+  failMkdir: boolean;
+  failCreate: boolean;
+  failCleanup: boolean;
+  failStop: boolean;
+  marker(leaseId: string): Promise<boolean>;
+};
+
+function fakeBackend(state: BackendState): IsolationBackend {
+  return {
+    flavour: "linux-container",
+    probe: (): Promise<BackendProbe> => Promise.resolve({ available: true, detail: "ready" }),
+    async createWorkspace(id): Promise<string> {
+      if (state.failMkdir || state.workspaces.has(id)) {
+        state.workspaces.add(id);
+        throw new Error("workspace already exists");
+      }
+      state.workspaces.add(id);
+      return await Promise.resolve(`/workspace/${id}`);
+    },
+    createLease({ leaseId, workspaceRoot }: IsolationLeaseOptions): Promise<IsolationUnit> {
+      state.roots.push(workspaceRoot);
+      if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
+      const exited = Promise.withResolvers<IsolationExit>();
+      return Promise.resolve({
+        workspaceApplier: {
+          inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve([]),
+          removeEntries: (): Promise<void> => Promise.resolve(),
+          installEntries(entries): Promise<void> {
+            state.installed.push(...entries);
+            return Promise.resolve();
+          },
+        },
+        async spawn(options: IsolationSpawnOptions): Promise<IsolationChild> {
+          const bytes = new Uint8Array(await new Response(options.stdin).arrayBuffer());
+          state.received.push([...bytes]);
+          state.spawned.resolve(undefined);
+          return {
+            stdout: new Response(bytes).body ?? emptyStream(),
+            stderr: emptyStream(),
+            exited:
+              state.spawnHold === undefined
+                ? Promise.resolve({ rc: 7, cpuS: 0, peakRssKiB: 0 })
+                : Promise.race([
+                    exited.promise,
+                    state.spawnHold.promise.then(() => ({ rc: 7, cpuS: 0, peakRssKiB: 0 })),
+                  ]),
+          };
+        },
+        kill(id?: string): Promise<void> {
+          state.stops.push(id ?? leaseId);
+          exited.resolve({ rc: 137, cpuS: 0, peakRssKiB: 0 });
+          return state.failStop ? Promise.reject(new Error("unit stop failed")) : Promise.resolve();
+        },
+        cleanup(): Promise<void> {
+          state.cleanups.push(leaseId);
+          return state.failCleanup
+            ? Promise.reject(new Error("unit cleanup failed"))
+            : Promise.resolve();
+        },
+      });
+    },
+    hasUnfinishedWorkspacePublish: (id): Promise<boolean> => state.marker(id),
+    async measureWorkspaceTree(id): Promise<WorkspaceTreeUsage | undefined> {
+      await state.onMeasure?.(id);
+      return state.workspaces.has(id) ? stash : undefined;
+    },
+    removeWorkspaceTree(id): Promise<void> {
+      state.removals.push(id);
+      state.workspaces.delete(id);
+      return Promise.resolve();
+    },
+  };
+}
+
+function emptyStream(): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start: (controller): void => {
+      controller.close();
+    },
+  });
+}
+
+export type ServiceConfig = ReturnType<typeof configure>;
+
+export function configure(databasePath: string): {
+  deps: NodeServiceDependencies;
+  base: ReturnType<typeof fixture>;
+  controls: BackendState;
+  maintenance: Set<string>;
+} {
+  const base = fixture(databasePath);
+  const controls: BackendState = {
+    workspaces: new Set(),
+    roots: [],
+    stops: [],
+    cleanups: [],
+    removals: [],
+    installed: [],
+    received: [],
+    spawned: Promise.withResolvers<undefined>(),
+    failMkdir: false,
+    failCreate: false,
+    failCleanup: false,
+    failStop: false,
+    marker: () => Promise.resolve(false),
+  };
+  const backend = fakeBackend(controls);
+  const maintenance = new Set<string>();
+  const deps: NodeServiceDependencies = {
+    ...base.deps,
+    admission: {
+      ...base.deps.admission,
+      catalogue: () => ({
+        ...catalogue(),
+        classes: [{ ...selectedClass, limits: { ...selectedClass.limits, outputMaxBytes: 1024 } }],
+      }),
+    },
+    execVerbs: () => [...verbs],
+    resolveBackend: (flavour) => (flavour === backend.flavour ? backend : undefined),
+    describeDataPlane: () => ({
+      root: "/workspace",
+      toolchains: { bun: ["1.4.3"] },
+      implementedVerbs: verbs,
+    }),
+    hasMaintenanceGrant: (client) => maintenance.has(client),
+    allowedEnv: new Set(["CI"]),
+    workspaceRetention: { retainS: 0, minRetainS: 0 },
+  };
+  return { deps, base, controls, maintenance };
+}
+
+type Grant = Extract<AcquireResponse, { ok: true }>;
+export async function lease(
+  service: NodeService,
+  config: ServiceConfig,
+  input: AcquireRequest = acquireInput,
+): Promise<Grant> {
+  const result = data(
+    await service.control.acquire(config.base.auth(input, { client: input.client })),
+  );
+  if (!result.ok) throw new Error(result.reason);
+  return result;
+}
+
+export async function setup(): Promise<
+  ServiceConfig & {
+    service: NodeService;
+    path: string;
+    [Symbol.asyncDispose](): Promise<void>;
+  }
+> {
+  const db = temporaryDatabase();
+  try {
+    const config = configure(db.path);
+    const service = await createNodeService(config.deps);
+    return {
+      ...config,
+      service,
+      path: db.path,
+      async [Symbol.asyncDispose](): Promise<void> {
+        await service.close();
+        db[Symbol.dispose]();
+      },
+    };
+  } catch (error) {
+    db[Symbol.dispose]();
+    throw error;
+  }
+}
+
+type Reply = { sshExit: number; stdout: Buffer; stderr: string };
+export async function exchange(
+  service: NodeService,
+  { execToken }: Grant,
+  verb: DataPlaneVerb,
+  args: unknown = {},
+  body?: Uint8Array,
+  clientId = "client",
+): Promise<Reply> {
+  const stdout: Uint8Array[] = [];
+  const stderr: Uint8Array[] = [];
+  const sshExit = await service.handle({
+    originalCommand: verb,
+    clientId,
+    stdin: new ReadableStream({
+      start(controller): void {
+        controller.enqueue(encode(`${JSON.stringify({ verb, execToken, args })}\n`));
+        if (body !== undefined) controller.enqueue(body);
+        controller.close();
+      },
+    }),
+    stdout: (bytes) => {
+      stdout.push(bytes);
+    },
+    stderr: (bytes) => {
+      stderr.push(bytes);
+    },
+  });
+  return { sshExit, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString() };
+}
+
+export async function ready(service: NodeService, grant: Grant): Promise<void> {
+  const planned = await exchange(service, grant, "sync-plan", { manifest: [] });
+  expect(planned).toMatchObject({ sshExit: 0, stderr: "" });
+  const { planId, need, remove } = SyncPlanResponseSchema.parse(
+    JSON.parse(planned.stdout.toString()),
+  );
+  expect({ need, remove }).toEqual({ need: [], remove: [] });
+  const applied = await exchange(
+    service,
+    grant,
+    "sync-apply",
+    { planId, bytes: 1024 },
+    new Uint8Array(1024),
+  );
+  expect(applied).toMatchObject({ sshExit: 0, stderr: "" });
+  expect(applied.stdout.toString()).toBe('{"applied":0,"bytes":1024}\n');
+}
+
+export function run(
+  service: NodeService,
+  grant: Grant,
+  id = "once",
+  verb: "exec" | "run" = "exec",
+): Promise<Reply> {
+  return exchange(service, grant, verb, { ...execArgs, execId: id, stdin: "AAH+/w==" });
+}
+
+export function refused(
+  reply: Reply,
+  code: "lease_invalid" | "preempted" | "reject" | "unavailable",
+): void {
+  expect(reply.sshExit).toBe(code === "lease_invalid" || code === "reject" ? 65 : 69);
+  expect(decodeDataPlaneError(reply.stderr, reply.sshExit)).toMatchObject({ code });
+  expect(reply.stderr).not.toContain("@@SANDBOX-RC");
+}

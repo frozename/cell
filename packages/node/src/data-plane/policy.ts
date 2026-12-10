@@ -78,6 +78,14 @@ export const workspacePolicy = {
   gc: { exclusive: false, requiresReady: false },
 } as const satisfies Record<DataPlaneVerb, { exclusive: boolean; requiresReady: boolean }>;
 
+// The version alias uses hello's policy.
+export const idleNeutralVerbs = {
+  hello: true,
+  probe: true,
+  signal: true,
+  gc: true,
+} as const satisfies Partial<Record<DataPlaneVerb, true>>;
+
 type MaintenanceGrant = Pick<ExecLeaseBinding, "maintenanceGranted">;
 
 type Context = { readonly lease: DataPlaneLease; readonly signal: AbortSignal };

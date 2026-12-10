@@ -50,6 +50,10 @@ export class WorkspaceGcStore {
     this.clock = clock;
   }
 
+  setOwned(id: string, owned: boolean): void {
+    this.db.run("UPDATE leases SET workspaceOwned = ? WHERE id = ?", [owned ? 1 : 0, id]);
+  }
+
   claimRetained(scope: GcScope, after: Position | undefined): Claim {
     return immediate(this.db, () => {
       const now = this.clock();
