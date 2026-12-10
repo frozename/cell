@@ -19,7 +19,6 @@ import {
   isSafeId,
   makeWorkspaceDirectory,
   type PodmanInfo,
-  prepareDependencyMount,
   probeStaticInspectionReason,
   realPath,
   runtimeUnavailableReason,
@@ -98,12 +97,6 @@ export class LinuxProbe {
       outputMaxBytes: 4096,
     };
     await makeWorkspaceDirectory(workspace);
-    try {
-      await prepareDependencyMount(workspace);
-    } catch (error) {
-      await this.options.removeProbeWorkspace(workspace);
-      throw error;
-    }
     const created = await this.options.run(
       this.options.base(
         podmanCreateArgv({

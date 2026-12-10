@@ -40,25 +40,6 @@ export async function makeWorkspaceDirectory(path: string): Promise<void> {
   if (created !== 0) throw new Error("workspace directory could not be created");
 }
 
-export async function prepareDependencyMount(workspace: string): Promise<void> {
-  // The nested read-only bind needs a real, empty target rather than a path supplied by the workspace.
-  const script = `
-    [ ! -L "$1" ] || exit 1
-    if [ ! -e "$1" ]; then exec /bin/mkdir "$1"; fi
-    [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] || exit 1
-    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-      if [ -e "$entry" ] || [ -L "$entry" ]; then exit 1; fi
-    done
-  `;
-  const code = await Bun.spawn({
-    cmd: ["/bin/sh", "-c", script, "cell-dependency-mount", join(workspace, "node_modules")],
-    env: { PATH: "/usr/bin:/bin" },
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
-  if (code !== 0) throw new Error("workspace dependency mount point must be an empty directory");
-}
-
 // Lease and invocation ids share one rule: printable ASCII, safe for argv and /proc matching.
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 

@@ -111,7 +111,7 @@ test("keeps stage unmountable and binds an applier to its original lease instanc
       expect(
         await applier.installEntries([file("stale")]).catch((error: unknown) => error),
       ).toBeInstanceOf(SyncLeaseInvalid);
-      expect(await readdir(next)).toEqual(["node_modules"]);
+      expect(await readdir(next)).toEqual([]);
     } finally {
       await unit.cleanup();
     }
@@ -136,7 +136,7 @@ test("never follows symlinks during removal or installation", async () => {
     ).toBeInstanceOf(SyncReject);
     expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
     await applier.removeEntries(["redirect"]);
-    expect(await readdir(workspace)).toEqual(["node_modules"]);
+    expect(await readdir(workspace)).toEqual([]);
     expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
   } finally {
     await cleanup(root);
@@ -167,7 +167,7 @@ test("excludes pending invocations and stages a batch beside the mounted workspa
     ).toBeInstanceOf(SyncUnavailable);
     expect((await child.exited).rc).toBe(0);
     await state.applier.installEntries([file("new")]);
-    expect((await readdir(state.workspace)).sort()).toEqual(["new", "node_modules"]);
+    expect(await readdir(state.workspace)).toEqual(["new"]);
     expect(await readdir(state.parent)).toContain(".stage");
     expect(await readdir(join(state.parent, ".stage"))).toEqual([]);
     expect(await readFile(join(state.workspace, "new"), "utf8")).toBe("abc");
@@ -193,7 +193,7 @@ test("both quota counters are checked before starting the helper or writing any 
         .installEntries([file("first"), file("second")])
         .catch((error: unknown) => error),
     ).toBeInstanceOf(SyncQuota);
-    expect(await readdir(state.workspace)).toEqual(["node_modules"]);
+    expect(await readdir(state.workspace)).toEqual([]);
     expect(await Bun.file(state.argvLog).text()).not.toContain("\nunshare\n");
     expect(
       await lstat(join(state.parent, ".stage")).catch((error: unknown) => error),
@@ -226,7 +226,7 @@ test("stage is no-follow and metadata survives publication", async () => {
       await applier.installEntries([file("dir/link/escape")]).catch((error: unknown) => error),
     ).toBeInstanceOf(SyncReject);
     await applier.removeEntries(["dir", "dir/leaf", "dir/link"]);
-    expect(await readdir(workspace)).toEqual(["node_modules"]);
+    expect(await readdir(workspace)).toEqual([]);
   } finally {
     await cleanup(root);
   }
@@ -269,7 +269,7 @@ test("mid-staging abort leaves the live workspace unchanged and permits another 
     abort.abort();
     expect(await applied).toBeInstanceOf(SyncLeaseInvalid);
     expect(await readFile(join(state.workspace, "old"), "utf8")).toBe("before");
-    expect((await readdir(state.workspace)).sort()).toEqual(["node_modules", "old"]);
+    expect(await readdir(state.workspace)).toEqual(["old"]);
     expect(await readdir(stage)).toEqual([]);
     expect((await (await state.unit.spawn(command)).exited).rc).toBe(0);
   } finally {
@@ -305,11 +305,7 @@ test("WorkspaceSync holds one pause through removals, installations and manifest
             expect(log.match(/^pause$/gm)).toEqual(["pause"]);
             expect(log.match(/^unshare$/gm)).toEqual(["unshare"]);
             expect(log).not.toMatch(/^unpause$/m);
-            expect(readdirSync(state.workspace).sort()).toEqual([
-              "after",
-              "before",
-              "node_modules",
-            ]);
+            expect(readdirSync(state.workspace).sort()).toEqual(["after", "before"]);
             expect(readFileSync(join(state.workspace, "after"), "utf8")).toBe("abc");
             expect(readFileSync(join(state.workspace, "before"), "utf8")).toBe("abc");
             commits += 1;
@@ -405,7 +401,7 @@ test("an abort after helper completion prevents manifest commit", async () => {
     );
     expect(result).toBeInstanceOf(SyncLeaseInvalid);
     expect(admitted).toBe(true);
-    expect((await readdir(state.workspace)).sort()).toEqual(["new", "node_modules"]);
+    expect(await readdir(state.workspace)).toEqual(["new"]);
     expect(commits).toBe(0);
     expect(manifest).toBe("old");
   } finally {
@@ -432,7 +428,7 @@ test.each(["abort", "release"] as const)(
         abort.signal,
         async () => {
           expect(await readdir(join(stage, key))).toEqual(["0"]);
-          expect((await readdir(state.workspace)).sort()).toEqual(["node_modules", "old"]);
+          expect(await readdir(state.workspace)).toEqual(["old"]);
           if (action === "abort") abort.abort();
           else lease.state = "released";
           return {
@@ -445,7 +441,7 @@ test.each(["abort", "release"] as const)(
       );
       expect(await failure(applied)).toBeInstanceOf(SyncLeaseInvalid);
       expect(manifest).toBe("old");
-      expect((await readdir(state.workspace)).sort()).toEqual(["node_modules", "old"]);
+      expect(await readdir(state.workspace)).toEqual(["old"]);
       expect(await readFile(join(state.workspace, "old"), "utf8")).toBe("before");
       expect(await readdir(stage)).toEqual([]);
       expect(await readFile(state.argvLog, "utf8")).toMatch(/^unpause$/m);
@@ -470,10 +466,10 @@ test.each(["commit", "crash"] as const)(
       expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(false);
       const result = replacementSync(state.applier, lease, signal, async () => {
         expect(await failure(lstat(marker))).toHaveProperty("code", "ENOENT");
-        expect((await readdir(state.workspace)).sort()).toEqual(["node_modules", "old"]);
+        expect(await readdir(state.workspace)).toEqual(["old"]);
         return {
           commit: (): boolean => {
-            expect(readdirSync(state.workspace).sort()).toEqual(["new", "node_modules"]);
+            expect(readdirSync(state.workspace)).toEqual(["new"]);
             expect(readFileSync(marker, "utf8")).toBe("");
             if (outcome === "crash") throw interrupted;
             return true;
