@@ -8,6 +8,7 @@ import type { InstallEntry, WorkspaceBatch } from "./workspace-protocol.js";
 import { linuxWorkspaceFilesystem } from "./workspace-fs.js";
 import { WorkspaceInput } from "./workspace-input.js";
 import { batchExit, stagingReadyByte } from "./workspace-protocol.js";
+import { runTreeCommand, type TreeCommand, workspaceTreeAction } from "./workspace-tree.js";
 
 function target(path: string): { parts: string[]; name: string } {
   const parts = path.split("/");
@@ -231,8 +232,8 @@ class WorkspaceTransaction {
   }
 }
 
-async function run(fs: WorkspaceFilesystem): Promise<number> {
-  const [, , action, path, key] = Bun.argv;
+async function run(fs: WorkspaceFilesystem, command: TreeCommand): Promise<number> {
+  const [, , action, path, key, leaseId] = Bun.argv;
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {
@@ -241,6 +242,8 @@ async function run(fs: WorkspaceFilesystem): Promise<number> {
   }
   const parentFd = fs.openParent(path);
   try {
+    if (action === "measure-tree" || action === "remove-tree")
+      return await workspaceTreeAction(fs, parentFd, path, action, leaseId, command);
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();
@@ -264,9 +267,12 @@ function reportDiagnostic(error: unknown): void {
   else console.error("workspace helper operation failed");
 }
 
-export async function workspaceHelperMain(filesystem: () => WorkspaceFilesystem): Promise<void> {
+export async function workspaceHelperMain(
+  filesystem: () => WorkspaceFilesystem,
+  command: TreeCommand = runTreeCommand,
+): Promise<void> {
   try {
-    exit(await run(filesystem()));
+    exit(await run(filesystem(), command));
   } catch (error) {
     if (error instanceof MarkerlessFailure) exit(batchExit.unproven);
     if (error instanceof SyncReject) exit(batchExit.reject);

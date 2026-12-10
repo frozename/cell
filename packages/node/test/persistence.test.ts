@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 
 import { LeaseStore } from "../src/lease-store.js";
 import { immediate } from "../src/lease-transactions.js";
-import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
+import { clock, grant, limits, stripFixtureV5, temporaryDatabase } from "./fixtures.js";
 
 // Kills: opening a new database without recording the schema migration, rerunning it, or accepting a future schema.
 test("schema version is durable and newer databases are refused", () => {
@@ -12,17 +12,17 @@ test("schema version is durable and newer databases are refused", () => {
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 5");
+  newer.run("PRAGMA user_version = 6");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 5",
+    "Unsupported lease database schema version 6",
   );
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -155,6 +155,7 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
   const events = initial.readEvents(grant.client, 0, 10);
   initial.close();
   using old = new Database(database.path);
+  stripFixtureV5(old);
   old.run(`
     ALTER TABLE leases ADD COLUMN memoryGiB INTEGER NOT NULL DEFAULT 0;
     UPDATE leases SET memoryGiB = memGiB;
@@ -178,7 +179,7 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
     lease: { memGiB: 0.25 },
   });
   expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
   migrated.close();
 });
 
@@ -191,11 +192,12 @@ test("v2 leases survive migration to a strict, lease-bound workspace table", () 
   const events = initial.readEvents(grant.client, 0, 10);
   initial.close();
   using old = new Database(database.path);
+  stripFixtureV5(old);
   old.run("DROP TABLE IF EXISTS workspaces; PRAGMA user_version = 2");
   const migrated = new LeaseStore(database.path, clock);
   expect(migrated.list(grant.client).leases).toEqual(leases);
   expect(migrated.readEvents(grant.client, 0, 10)).toEqual(events);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
   expect(old.query("SELECT * FROM workspaces").all()).toEqual([]);
   old.run("PRAGMA foreign_keys = ON");
   const insert = old.query("INSERT INTO workspaces VALUES (?, '[]', ?, ?)");

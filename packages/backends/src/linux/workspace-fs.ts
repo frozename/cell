@@ -193,6 +193,11 @@ export class WorkspaceFilesystem {
     return { uid, gid };
   }
 
+  async assertSameDevice(parentFd: number, childFd: number): Promise<void> {
+    const [parent, child] = await Promise.all([stat(parentFd), stat(childFd)]);
+    if (parent.dev !== child.dev) throw new SyncReject();
+  }
+
   mkdirIn(parentFd: number, name: string, allowExisting = false): void {
     if (this.native.mkdirat(parentFd, component(name), 0o700) === 0) return;
     const code = this.native.errno();
@@ -308,12 +313,13 @@ export class WorkspaceFilesystem {
     if (stageFd === undefined) return;
     try {
       await this.sweepBatch(stageFd, key);
+      await this.syncDirectory(stageFd);
     } finally {
       this.closeFd(stageFd);
     }
   }
 
-  private enterDirectory(dirFd: number): void {
+  enterDirectory(dirFd: number): void {
     if (this.native.fchdir(dirFd) !== 0) filesystemFailure(this.native.errno());
   }
 

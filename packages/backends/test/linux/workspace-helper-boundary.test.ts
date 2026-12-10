@@ -13,6 +13,7 @@ import {
   maxHeaderBytes,
   publicationPermitByte,
 } from "#linux-workspace-protocol";
+import { type TreeCommand, workspaceTreeAction } from "#linux-workspace-tree";
 
 import { failure } from "./harness.js";
 import { portableWorkspaceFilesystem } from "./workspace-helper-fixture.js";
@@ -187,4 +188,57 @@ test("file and directory syncs precede successful worker exit", async () => {
     ]);
     expect(await readdir(workspace)).toEqual(["new"]);
   });
+});
+
+// Kills: removing the helper's safe-ID check before opening a child directory.
+test("the helper rejects reserved and escaping tree IDs before any filesystem access", async () => {
+  const fs = portableWorkspaceFilesystem();
+  const opened: string[] = [];
+  const commands: string[][] = [];
+  fs.childDirectory = (_fd, name): undefined => {
+    opened.push(name);
+    return undefined;
+  };
+  for (const id of [".stage", "../x"]) {
+    expect(
+      await failure(
+        workspaceTreeAction(fs, 1, "/", "measure-tree", id, (argv): ReturnType<TreeCommand> => {
+          commands.push(argv);
+          return Promise.resolve({ code: 0, stdout: "" });
+        }),
+      ),
+    ).toBeInstanceOf(SyncReject);
+  }
+  expect(opened).toEqual([]);
+  expect(commands).toEqual([]);
+});
+
+// Kills: dropping the helper's device check before entering or traversing the tree.
+test("the helper rejects a tree on a different device without invoking any tree command", async () => {
+  const fs = portableWorkspaceFilesystem();
+  const devices = new Map([
+    [1, 17],
+    [2, 29],
+  ]);
+  const commands: string[][] = [];
+  const closed: number[] = [];
+  fs.childDirectory = (): number => 2;
+  fs.assertSameDevice = (parent, workspace): Promise<void> =>
+    devices.get(parent) === devices.get(workspace)
+      ? Promise.resolve()
+      : Promise.reject(new SyncReject());
+  fs.closeFd = (fd): void => {
+    closed.push(fd);
+  };
+  fs.enterDirectory = (): void => undefined;
+  expect(
+    await failure(
+      workspaceTreeAction(fs, 1, "/", "measure-tree", "lease", (argv): ReturnType<TreeCommand> => {
+        commands.push(argv);
+        return Promise.resolve({ code: 0, stdout: "" });
+      }),
+    ),
+  ).toBeInstanceOf(SyncReject);
+  expect(commands).toEqual([]);
+  expect(closed).toEqual([2]);
 });

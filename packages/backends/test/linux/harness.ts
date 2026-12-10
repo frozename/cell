@@ -45,6 +45,7 @@ interface HarnessSettings {
   readonly workspaceClearScript?: string;
   readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
+  readonly workspaceGcTimeoutMs?: number;
   readonly initName?: string;
   readonly output?: string;
   readonly streamBytes?: number;
@@ -211,10 +212,13 @@ function unshareResponse(settings: HarnessSettings): string {
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
     case "$5" in
       */workspace-helper.ts)
+        case "$6" in
+          measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
+        esac
         if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
     esac
     shift 2; exec "$@"`;
 }
@@ -228,7 +232,10 @@ function removalResponse(settings: HarnessSettings, removed: string): string {
 
 function timeoutOptions(
   settings: HarnessSettings,
-): Pick<HarnessSettings, "probeInfoTimeoutMs" | "workspaceStagingTimeoutMs"> {
+): Pick<
+  HarnessSettings,
+  "probeInfoTimeoutMs" | "workspaceStagingTimeoutMs" | "workspaceGcTimeoutMs"
+> {
   return {
     ...(settings.probeInfoTimeoutMs === undefined
       ? {}
@@ -236,6 +243,9 @@ function timeoutOptions(
     ...(settings.workspaceStagingTimeoutMs === undefined
       ? {}
       : { workspaceStagingTimeoutMs: settings.workspaceStagingTimeoutMs }),
+    ...(settings.workspaceGcTimeoutMs === undefined
+      ? {}
+      : { workspaceGcTimeoutMs: settings.workspaceGcTimeoutMs }),
   };
 }
 

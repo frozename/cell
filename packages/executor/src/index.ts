@@ -1,4 +1,9 @@
-export { type BackendProbe, type IsolationBackend, selectBackend } from "./backend.js";
+export {
+  type BackendProbe,
+  type IsolationBackend,
+  selectBackend,
+  type WorkspaceTreeUsage,
+} from "./backend.js";
 export {
   ENV,
   type EnvEntry,

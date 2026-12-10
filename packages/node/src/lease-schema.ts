@@ -53,6 +53,27 @@ const MIGRATIONS = [
     SELECT w.* FROM workspaces AS w JOIN leases AS l ON w.leaseId = l.id WHERE l.state = 'active';
   DROP TABLE workspaces;
   ALTER TABLE workspaces_with_cascade RENAME TO workspaces;`,
+  // Pre-v5 rows cannot prove ownership and remain for deferred orphan handling.
+  `ALTER TABLE leases ADD COLUMN endedAtS INTEGER;
+  UPDATE leases SET endedAtS = ends.atS FROM (
+    SELECT leaseId, MAX(atS) AS atS FROM events
+    WHERE kind IN ('release', 'expire', 'preempt') GROUP BY leaseId
+  ) AS ends WHERE state <> 'active' AND id = ends.leaseId;
+  ALTER TABLE leases ADD COLUMN workspaceOwned INTEGER NOT NULL DEFAULT 0
+    CHECK (workspaceOwned IN (0, 1));
+  CREATE TRIGGER require_workspace_owner BEFORE INSERT ON leases WHEN NEW.workspaceOwned <> 1
+    BEGIN SELECT RAISE(ABORT, 'lease workspace ownership is required'); END;
+  CREATE TABLE workspace_gc (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    state TEXT NOT NULL CHECK (state IN ('claimed', 'removing', 'reaped', 'absent')),
+    bytes INTEGER CHECK (bytes >= 0),
+    inodes INTEGER CHECK (inodes >= 0),
+    atS INTEGER NOT NULL,
+    CHECK ((state IN ('removing', 'reaped')) = (bytes IS NOT NULL AND inodes IS NOT NULL)),
+    CHECK ((bytes IS NULL) = (inodes IS NULL))
+  ) STRICT;
+  CREATE INDEX workspace_gc_order ON leases (endedAtS, id)
+    WHERE workspaceOwned = 1 AND state IN ('released', 'expired', 'preempted') AND cleanupPending = 0;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
@@ -100,6 +121,8 @@ type RawLease = Omit<StoredLease, "cleanupPending" | "admission"> & {
   flavour: unknown;
   effectivePriority: unknown;
   preemptible: unknown;
+  endedAtS: unknown;
+  workspaceOwned: unknown;
 };
 
 const EVENT_KINDS = [
@@ -110,6 +133,7 @@ const EVENT_KINDS = [
   "preempt",
   "cleaned",
   "retire",
+  "reap",
 ] as const;
 export type LeaseEvent = {
   id: number;
@@ -190,7 +214,16 @@ export function parseLease(row: unknown): StoredLease {
   if (!isRecord(row) || !validGrant(row) || !validLifecycle(row)) {
     throw new Error("Invalid stored lease row");
   }
-  const { busy: _busy, cleanupPending, flavour, effectivePriority, preemptible, ...lease } = row;
+  const {
+    busy: _busy,
+    cleanupPending,
+    flavour,
+    effectivePriority,
+    preemptible,
+    endedAtS: _endedAtS,
+    workspaceOwned: _workspaceOwned,
+    ...lease
+  } = row;
   const admission = parseAdmission(flavour, effectivePriority, preemptible);
   return {
     ...lease,

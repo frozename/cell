@@ -6,6 +6,7 @@ import type {
   IsolationLeaseOptions,
   IsolationSpawnOptions,
   IsolationUnit,
+  WorkspaceTreeUsage,
 } from "@cell/executor";
 
 import { needsWholeUnit, readEnv, resolveRoot, SyncUnavailable } from "@cell/executor";
@@ -49,7 +50,8 @@ import {
   text,
 } from "./validation.js";
 import { isolatedBatch, workspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
-import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
+import { workspaceMarkerAction } from "./workspace-helper-process.js";
+import { WorkspaceRemoval } from "./workspace-removal.js";
 export type {
   CommandRequest,
   CommandResult,
@@ -106,6 +108,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
   private readonly teardown = new LeaseTeardown();
   private readonly workspaceGate = new WorkspaceBatchGate();
+  private readonly workspaceRemoval: WorkspaceRemoval;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
@@ -174,6 +177,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
     this.run = (request): Promise<CommandResult> => runPodmanProcess(request);
+    this.workspaceRemoval = new WorkspaceRemoval(
+      this.workspaceRoot,
+      (argv) => this.base(argv),
+      this.run,
+      options.workspaceGcTimeoutMs,
+    );
   }
 
   private base(argv: readonly string[], extras: Partial<CommandRequest> = {}): CommandRequest {
@@ -210,7 +219,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const image = options.image ?? this.defaultLeaseImage();
     const args = { leaseId, kind, limits, image };
     this.validateUnit(args);
-    const workspace = await confinedWorkspace(workspaceRoot, this.workspaceRoot);
+    const workspace = await confinedWorkspace(workspaceRoot, this.workspaceRoot, leaseId);
     await this.createContainer(args, workspace);
     try {
       await this.startContainer(leaseId);
@@ -621,27 +630,11 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.workspaceStagingTimeoutMs,
     );
   }
-  async removeWorkspaceTree(leaseId: string): Promise<void> {
-    const path = join(this.workspaceRoot, safeLeaseName(leaseId).slice("cell-".length));
-    const parent = await realPath(this.workspaceRoot);
-    const swept = await this.run(this.base(helperArguments("sweep", parent, leaseId)));
-    if (swept.code !== 0 || swept.timedOut)
-      throw podmanFailure("Podman workspace stage removal", swept);
-    await workspaceMarkerAction(
-      "clear",
-      parent,
-      leaseId,
-      (argv) => this.base(argv),
-      this.run,
-      this.workspaceStagingTimeoutMs,
-    );
-    const removed = await this.run(
-      this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
-        timeoutMs: 30_000,
-        outputMaxBytes: 4096,
-      }),
-    );
-    if (removed.code !== 0) throw podmanFailure("Podman workspace removal", removed);
+  measureWorkspaceTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
+    return this.workspaceRemoval.measure(leaseId);
+  }
+  removeWorkspaceTree(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
