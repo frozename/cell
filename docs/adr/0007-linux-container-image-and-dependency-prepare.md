@@ -25,7 +25,7 @@ Expected `Docker-Content-Digest`: `sha256:ec06c3b6cea04192ae6770c434f668ca41d343
 
 ### Dependency prepare
 
-[Sandbox v1 §4.3](../contracts/sandbox-v1.md#43-dependency-preparation) defines the normative prepare behavior. Offline prepare may run inside lease isolation as the sandbox identity. Only a class with `network.prepare: registry` permits a cold registry fetch.
+[Sandbox v1 §4.3](../contracts/sandbox-v1.md#43-dependency-preparation) defines the normative prepare behavior. In v1, the `linux-container` node performs no offline build. A cache miss without `network.prepare: registry` returns `unavailable`. Other flavours may run offline prepare inside lease isolation as the sandbox identity. A tree built inside lease isolation is never published to the shared cache.
 
 **Fetch isolation.** Registry fetch runs only in a separate short-lived rootless Podman unit, never on the host, as an operator account or in the lease unit. The fetch unit uses the lease's allowlisted local image with `--pull=never`, the lease limits and the configured cgroup parent. It uses `--network=none` and reaches only node-configured registry origins through a node-side egress proxy on a bind-mounted Unix socket. It receives only validated dependency inputs and a separate staging area, with no lease workspace mount. In v1 the node configures public registries without credentials. Registry credential storage is deferred.
 
@@ -47,11 +47,11 @@ For `linux-container`, the node-defined `cacheKey` is lowercase hex SHA-256. Sta
 6. Lease kind.
 7. Node registry configuration identity.
 
-Encode the six text fields as UTF-8. The contract fixes the inputs and digest shape, not this encoding. A successful prepare reports `hit: true` if it ran no fetch unit, including when another lease filled the cache while it waited.
+Encode the six text fields as UTF-8. The contract fixes the inputs and digest shape, not this encoding. A successful prepare reports `hit: true` if it exposed a published, verified tree for the tuple without running a fetch unit. The tree may already have existed or may have been published by a concurrent filler while this verb waited. Otherwise it reports `hit: false`.
 
-**Publish and expose.** Stage the dependency tree outside the workspace and publish it atomically only after validation. Expose it by recreating the lease container with read-only binds at `/workspace/node_modules` and at `node_modules` directly under declared workspace member directories where the prepared tree contains them. Detach managed views before re-sync without modifying cache contents (§4.2).
+**Publish and expose.** Stage the dependency tree outside the workspace and publish it atomically only after validation. Exposing a different tree recreates the lease container with read-only binds at `/workspace/node_modules` and at `node_modules` directly under declared workspace member directories where the prepared tree contains them. Recreation terminates all lease processes and resets non-workspace writable state (the `/tmp` and `HOME` tmpfs mounts). Exposing the tree already mounted is a no-op. Clients of process-preserving kinds should prepare before starting background processes. Detach managed views before re-sync without modifying cache contents (§4.2).
 
-A nonzero fetch unit exit, a fetch timeout or a publish-time tree validation failure is a failed build. Return `unavailable` and quarantine the tuple for 600 s. Node-side start failures return `unavailable` without quarantine. A fill aborted because the lease terminated is not a failed build and is not quarantined.
+A nonzero fetch unit exit, a fetch timeout, an artifact integrity verification failure or a publish-time tree validation failure is a failed build. Return `unavailable` and quarantine the tuple for 600 s. Node-side start failures return `unavailable` without quarantine. A fill aborted because the lease terminated is not a failed build and is not quarantined.
 
 ### Related boundaries
 
@@ -60,11 +60,13 @@ A nonzero fetch unit exit, a fetch timeout or a publish-time tree validation fai
 - Preserve the dependency directions in [the architecture](../architecture.md). llamactl consumes cell as a vendored snapshot with a recorded source SHA and a CI drift check.
 - The Prepare network column in §3.1 permits `registry` only for `check` and `build`. Reject an offered class whose prepare network policy is disallowed for its kind. Runtime network policy is unchanged.
 
-This decision closes the Linux-container cache-key scope and Prepare network policy in the v1 draft. It does not define cache-key inputs or a registry-fetch implementation for other flavours. The prepare wire fields are unchanged.
+This decision closes the `linux-container` cache-key scope and Prepare network policy in the v1 draft. For other flavours, cache-key inputs and whether and how to support registry fetch remain open (sandbox v1 §8). The prepare wire fields are unchanged.
 
 ## Consequences
 
 The base layer is digest-pinned. The apt layer follows Debian, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when the seven cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
+
+The frozen install also fails if the root or any member `package.json` disagrees with `bun.lock`. The manifest files are not `cacheKey` inputs. This is a failed build and quarantines the tuple for 600 s. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
 
 CI checks only that the image builds and runs Bun 1.4.3; the backend integration test uses its own pinned images. It never pushes the image. Since the Containerfile copies nothing from the repository, the CI image build context is `images/`.
 
