@@ -21,6 +21,7 @@ import { lstat, mkdir, readdir, readFile, readlink, symlink, writeFile } from "n
 import { join } from "node:path";
 
 import { cleanup, failure, harness, limits, rejectionReason } from "./harness.js";
+import "./workspace-clear-timeout-case.js";
 
 type Quota = { bytes: number; entries: number };
 

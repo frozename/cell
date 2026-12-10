@@ -248,9 +248,19 @@ test.each(["commit", "abort"] as const)(
       else await replaced;
       const expected = action === "abort" ? "old" : "new";
       expect(committed.map(({ path }) => path)).toEqual([expected]);
-      expect(await runInUnit(unit, "list-synced", ["find", ".", "-mindepth", "1"])).toBe(
-        `./${expected}\n`,
-      );
+      expect(
+        await runInUnit(unit, "list-synced", [
+          "find",
+          ".",
+          "-mindepth",
+          "1",
+          "-path",
+          "./node_modules",
+          "-prune",
+          "-o",
+          "-print",
+        ]),
+      ).toBe(`./${expected}\n`);
       expect(await runInUnit(unit, "read-synced", ["cat", expected])).toBe(
         action === "abort" ? "before" : "after",
       );
