@@ -24,6 +24,28 @@ const request = (
   args: unknown,
 ): { verb: string; execToken: string; args: unknown } => ({ verb, execToken, args });
 
+// Kills: bypassing workspace inspection's uniqueness or directory-parent validation.
+test.each([
+  ["duplicate path", [dir, dir]],
+  ["missing directory parent", [file]],
+] as const)("workspace inspection rejects %s", (_label, entries) => {
+  expect(contract.parseWorkspaceInspection(entries)).toBeUndefined();
+});
+
+// Kills: omitting the resolved-link confinement check from inspection.
+test("workspace inspection rejects a symlink escaping the root", () => {
+  expect(
+    contract.parseWorkspaceInspection([dir, { ...link, link: "../../outside" }]),
+  ).toBeUndefined();
+});
+
+// Kills: reusing the desired manifest's denied regular filename filter for inspections.
+test("workspace inspection accepts a stale denied regular file for removal", () => {
+  const stale: contract.ManifestEntry = { ...file, type: "file", path: ".env" };
+  expect(contract.parseWorkspaceInspection([stale])).toEqual([stale]);
+  expect(contract.ManifestEntrySchema.safeParse(stale).success).toBe(false);
+});
+
 // Kills: using a signed integer for manifest mtime in EntryMetadataSchema.
 test("manifest entries require nonnegative integer millisecond mtimes", () => {
   const schema = contract.ManifestEntrySchema;

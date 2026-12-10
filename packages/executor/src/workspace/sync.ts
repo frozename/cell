@@ -1,4 +1,9 @@
-import { type ManifestEntry, SyncPlanRequestSchema, type SyncPlanResponse } from "@cell/contract";
+import {
+  type ManifestEntry,
+  parseWorkspaceInspection,
+  SyncPlanRequestSchema,
+  type SyncPlanResponse,
+} from "@cell/contract";
 import { createHash } from "node:crypto";
 
 import { paxMilliseconds } from "./mtime.js";
@@ -286,7 +291,7 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
 export class WorkspaceSync {
   private current: Plan | undefined;
   private readonly ids = new Map<string, number>();
-  private snapshot: ManifestEntry[];
+  private snapshot: ManifestEntry[] | undefined;
   private generation = 0;
   private ready: boolean;
   private busy = false;
@@ -324,7 +329,7 @@ export class WorkspaceSync {
     }
   }
 
-  /** Construct from a snapshot whose lease and retained state have passed recovery. Plans are not restored. */
+  /** Restore a recovered snapshot, or require inspection for the empty unready recovery fallback. */
   static restore(
     snapshot: { readonly manifest: readonly ManifestEntry[]; readonly ready: boolean },
     options: {
@@ -336,7 +341,7 @@ export class WorkspaceSync {
       beforeMutation?: (lease: string) => number;
     },
   ): WorkspaceSync {
-    return new WorkspaceSync(
+    const sync = new WorkspaceSync(
       options.now,
       options.nextId,
       options.applier,
@@ -346,10 +351,17 @@ export class WorkspaceSync {
       options.remainingStorage,
       options.beforeMutation,
     );
+    // Recovery's fallback does not attest that the retained tree is empty.
+    if (!snapshot.ready && snapshot.manifest.length === 0) sync.snapshot = undefined;
+    return sync;
   }
 
   isReady(): boolean {
     return this.ready;
+  }
+
+  requiresInspection(): boolean {
+    return this.needsInspection;
   }
 
   plan(
@@ -366,12 +378,10 @@ export class WorkspaceSync {
       const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
       this.checkLease(leaseState);
       if (this.busy) throw new SyncUnavailable();
-      if (this.needsInspection || inspected !== undefined) {
-        const actual = SyncPlanRequestSchema.shape.args.safeParse({
-          manifest: inspectedInput,
-        });
-        if (!actual.success) reject();
-        this.snapshot = actual.data.manifest;
+      if (this.needsInspection || inspected !== undefined || this.snapshot === undefined) {
+        const actual = parseWorkspaceInspection(inspectedInput);
+        if (actual === undefined) reject();
+        this.snapshot = actual;
         this.needsInspection = false;
       }
       const id = this.nextId();

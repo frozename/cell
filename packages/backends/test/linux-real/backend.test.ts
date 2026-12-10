@@ -12,6 +12,8 @@ import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
+import { verifyLeaseRuntime } from "./lease-runtime-case.js";
+
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 2, outputMaxBytes: 128 };
@@ -675,3 +677,14 @@ exec /usr/bin/podman "$@"
     await unit.cleanup();
   }
 }, 60_000);
+
+// Kills: releasing a runtime without deleting its container or running without the synced tree.
+test("rootless Podman supports a full executor LeaseRuntime lifecycle", async () => {
+  const leaseId = "lease-runtime";
+  const workspace = join(workspaceRoot, leaseId);
+  await mkdir(workspace);
+  leases.add(leaseId);
+  await verifyLeaseRuntime(backend, leaseId, workspace, executorLimits);
+  const names = await podman(["ps", "-a", "--format", "{{.Names}}"]);
+  expect(names.split("\n")).not.toContain(`cell-${leaseId}`);
+}, 120_000);

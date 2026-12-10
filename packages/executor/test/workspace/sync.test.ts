@@ -6,6 +6,7 @@ import {
   type LeaseState,
   SyncLeaseInvalid,
   SyncReject,
+  type WorkspacePublisher,
   WorkspaceSync,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
@@ -350,6 +351,46 @@ test("invalidates old plans and uses the inspected workspace", async () => {
   expect(next.need).toEqual(["a"]);
   expect(next.remove).toEqual(["fresh"]);
   expect(planSync(sync, "lease", lease, [file], [file]).need).toEqual([]);
+});
+
+// Kills: ignoring inspected denied files, skipping removal-only apply, or setting readiness before publication.
+test("a stale denied regular file is removed before the workspace can become ready", async () => {
+  let nextId = 0;
+  let publish = false;
+  const removed: string[][] = [];
+  const sync = new WorkspaceSync(
+    () => 0,
+    () => `plan-${String(++nextId)}`,
+    {
+      removeEntries: (paths): Promise<void> => {
+        removed.push([...paths]);
+        return Promise.resolve();
+      },
+      installEntries: (): Promise<void> => Promise.resolve(),
+    },
+    (): ReturnType<WorkspacePublisher> => {
+      expect(sync.isReady()).toBe(false);
+      return Promise.resolve({ commit: () => publish });
+    },
+  );
+  const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const stale = { ...file, path: ".env" };
+  const plan = planSync(sync, "lease", lease, [], [stale]);
+  expect(plan).toMatchObject({ need: [], remove: [".env"] });
+  expect(sync.isReady()).toBe(false);
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([])))).toBeInstanceOf(
+    SyncReject,
+  );
+  expect(sync.isReady()).toBe(false);
+  expect(removed).toEqual([[".env"]]);
+  publish = true;
+  const retry = planSync(sync, "lease", lease, [], []);
+  expect(retry.remove).toEqual([]);
+  expect(await applySync(sync, "lease", retry.planId, 10, reader([]))).toEqual({
+    applied: 0,
+    bytes: 10,
+  });
+  expect(sync.isReady()).toBe(true);
 });
 
 // Kills: retaining the original expiry instead of querying the renewed lease.
