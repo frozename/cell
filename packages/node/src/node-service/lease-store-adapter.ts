@@ -17,6 +17,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "probe",
   "sync-plan",
   "sync-apply",
+  "prepare",
   "exec",
   "run",
   "gc",
@@ -70,7 +71,9 @@ function describe(
     workspaceKey: grant.workspaceKey,
     limits: grant.limits,
     liveVerbs: grant.execVerbs ?? [],
-    implementedVerbs: config.implementedVerbs.filter((verb) => implemented.has(verb)),
+    implementedVerbs: config.implementedVerbs.filter(
+      (verb) => implemented.has(verb) && (verb !== "prepare" || runtime?.canPrepare() === true),
+    ),
     canServe: runtime !== undefined && !runtime.isRetired(),
   };
 }

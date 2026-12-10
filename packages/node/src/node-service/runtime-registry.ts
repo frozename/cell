@@ -1,7 +1,7 @@
-import type { SandboxKind } from "@cell/contract";
-import type { IsolationBackend, LeaseState } from "@cell/executor";
+import type { Flavour, SandboxKind } from "@cell/contract";
+import type { IsolationBackend, LeaseState, PrepareNetwork } from "@cell/executor";
 
-import { LeaseRuntime } from "@cell/executor";
+import { LeaseRuntime, TupleLocks } from "@cell/executor";
 import { randomBytes } from "node:crypto";
 
 import type { ControlUnitLease, ControlUnits } from "../control-plane/types.js";
@@ -31,6 +31,7 @@ export function resolveLeaseBackend(
 
 export class RuntimeRegistry {
   private readonly entries = new Map<string, Entry>();
+  private readonly locks = new TupleLocks();
   private readonly publish: ReturnType<typeof createWorkspacePublisher>;
 
   private readonly deps: NodeServiceDependencies;
@@ -65,6 +66,14 @@ export class RuntimeRegistry {
         };
   }
 
+  private prepareNetwork(flavour: Flavour, classId: string): PrepareNetwork {
+    return this.deps.describeDataPlane(flavour, classId).prepareNetwork === "registry" &&
+      this.deps.admission.catalogue().classes.find((item) => item.id === classId)?.network
+        .prepare === "registry"
+      ? "registry"
+      : "none";
+  }
+
   private async start(lease: ControlUnitLease): ReturnType<ControlUnits["start"]> {
     const { leaseId, kind, limits, flavour, class: classId } = lease;
     const backend = this.deps.resolveBackend(flavour, classId);
@@ -94,6 +103,12 @@ export class RuntimeRegistry {
         kind,
         limits,
         workspace: { origin: "fresh" },
+        dependencyCache: {
+          client: lease.client,
+          store: this.store.dependencyCache,
+          locks: this.locks,
+          prepareNetwork: this.prepareNetwork(flavour, classId),
+        },
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
         leaseState: () => this.state(leaseId),

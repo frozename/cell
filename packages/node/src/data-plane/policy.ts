@@ -190,7 +190,9 @@ export async function applyPolicy(input: {
     case "run":
       return await execute(args, context, handlers, output);
     case "prepare":
-      return await structured(args, context, handlers);
+      return context.lease.toolchains.bun.includes(args.args.bun)
+        ? await structured(args, context, handlers)
+        : failure(errors.tool);
     case "gc":
       return await structured({ verb: args.verb, args: {} }, context, handlers);
   }
