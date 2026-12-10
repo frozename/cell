@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
 
 import type { AdmissionGrant } from "./admission-catalogue.js";
+import type { LeaseEvent } from "./lease-schema.js";
 
 import {
   type AdmissionCommit,
   type AdmissionOptions,
   AdmissionQueue,
   type AdmissionResult,
+  type AdmissionSuspension,
 } from "./admission.js";
 import { LeaseStore } from "./lease-store.js";
 import { deriveWorkspaceKey } from "./workspace-key.js";
@@ -26,7 +28,15 @@ export type AdmissionService = {
   close(): void;
 };
 
-function commitLease(store: LeaseStore, options: AdmissionServiceOptions): AdmissionCommit {
+type SharedAdmission = Omit<AdmissionService, "close"> & {
+  refuseQueued(reason: AdmissionSuspension): void;
+};
+
+function commitLease(
+  store: LeaseStore,
+  options: AdmissionServiceOptions,
+  onTransitions?: (events: LeaseEvent[]) => void,
+): AdmissionCommit {
   return (request, grant, withinDeadline, pool) => {
     const { selectedClass, ttlS, flavour, effectivePriority, preemptible } = grant;
     try {
@@ -58,6 +68,7 @@ function commitLease(store: LeaseStore, options: AdmissionServiceOptions): Admis
         { slots: pool.slots.total, memGiB: pool.memGiB, cpuQuotaPct: pool.cpuQuotaPct },
         withinDeadline,
       );
+      onTransitions?.(result.transitions);
       if (result.granted) return { kind: "granted", lease: result.lease };
       if (result.reason === "deadline") return { kind: "failed", failure: "deadline" };
       if (result.reason === null) return { kind: "failed", failure: "commit" };
@@ -72,12 +83,16 @@ function commitLease(store: LeaseStore, options: AdmissionServiceOptions): Admis
 export function createAdmissionWithStore(
   options: AdmissionServiceOptions,
   store: LeaseStore,
-): Omit<AdmissionService, "close"> {
-  const queue = new AdmissionQueue(options, commitLease(store, options));
+  onTransitions?: (events: LeaseEvent[]) => void,
+): SharedAdmission {
+  const queue = new AdmissionQueue(options, commitLease(store, options, onTransitions));
   return {
     acquire: (input) => queue.acquire(input),
     wake: (): void => {
       queue.wake();
+    },
+    refuseQueued: (reason): void => {
+      queue.refuseQueued(reason);
     },
   };
 }
@@ -88,8 +103,10 @@ export function createAdmission(options: AdmissionServiceOptions): AdmissionServ
     options.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000)),
   );
   try {
+    const { acquire, wake } = createAdmissionWithStore(options, store);
     return {
-      ...createAdmissionWithStore(options, store),
+      acquire,
+      wake,
       close: (): void => {
         store.close();
       },

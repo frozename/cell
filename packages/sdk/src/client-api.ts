@@ -7,6 +7,7 @@ import type {
   HelloRequest,
   ManifestEntry,
   PrepareRequest,
+  PrepareResponse,
   ReleaseRequest,
   RenewRequest,
   RenewResponse,
@@ -46,7 +47,7 @@ interface ClientDataTransport {
   hello(request: HelloRequest): Promise<string>;
   syncPlan(request: SyncPlanRequest): Promise<SyncPlanResponse>;
   syncApply(request: SyncApplyRequest, archive: AsyncIterable<Uint8Array>): Promise<void>;
-  prepare(request: PrepareRequest): Promise<void>;
+  prepare(request: PrepareRequest): Promise<PrepareResponse>;
   /** Return only after verifying the wire result and stripping framing from child output. */
   exec(request: ExecRequest): Promise<Pick<StreamResult, "rc" | "timedOut"> & ClientOutput>;
   signal(request: SignalRequest): Promise<void>;

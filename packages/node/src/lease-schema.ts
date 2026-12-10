@@ -10,6 +10,8 @@ import {
   OpaqueCursor,
   type Resources,
   ResourcesSchema,
+  type SandboxExecClaimsV1,
+  SandboxExecClaimsV1Schema,
   type SandboxKind,
   SandboxKindSchema,
 } from "@cell/contract";
@@ -82,6 +84,15 @@ const MIGRATIONS = [
   CREATE INDEX workspace_gc_order ON leases (endedAtS, id)
     WHERE workspaceOwned = 1 AND state IN ('released', 'expired', 'preempted') AND cleanupPending = 0;`,
   MIGRATE_OUTBOX_CURSORS,
+  // Interim v6 control-plane builds stored issued verbs alongside resources in an envelope.
+  `ALTER TABLE leases ADD COLUMN execVerbs TEXT;
+  UPDATE leases SET execVerbs = limits -> '$.execVerbs', limits = limits -> '$.limits'
+  WHERE CASE WHEN json_valid(limits) THEN json_type(limits, '$.execVerbs') IS NOT NULL ELSE 0 END;`,
+  `CREATE TABLE IF NOT EXISTS exec_ids (
+    leaseId TEXT NOT NULL REFERENCES leases(id) ON DELETE CASCADE,
+    execId TEXT NOT NULL,
+    PRIMARY KEY (leaseId, execId)
+  ) STRICT;`,
 ];
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
@@ -107,6 +118,7 @@ export type StoredGrantSnapshot = {
   tag: string;
   workspaceKey: string;
   limits: Resources;
+  execVerbs?: SandboxExecClaimsV1["verbs"];
 };
 
 export type StoredLease = {
@@ -142,6 +154,7 @@ type RawLease = Omit<StoredLease, "cleanupPending" | "admission" | "grant"> & {
   tag: unknown;
   workspaceKey: unknown;
   limits: unknown;
+  execVerbs: string | null;
 };
 
 const EVENT_KINDS = [
@@ -242,7 +255,7 @@ function parseAdmission(
   };
 }
 
-function decodeLimits(json: string): unknown {
+function decodeGrantJson(json: string): unknown {
   try {
     return JSON.parse(json);
   } catch {
@@ -254,17 +267,24 @@ function parseSnapshot(
   tag: unknown,
   workspaceKey: unknown,
   limits: unknown,
+  execVerbs: string | null,
 ): StoredGrantSnapshot | null {
-  if (tag === null && workspaceKey === null && limits === null) return null;
+  if (tag === null && workspaceKey === null && limits === null && execVerbs === null) return null;
   const parsedTag = LeaseSchema.shape.tag.safeParse(tag);
   const parsedKey = LeaseSchema.shape.workspaceKey.safeParse(workspaceKey);
   const parsedLimits = ResourcesSchema.safeParse(
-    typeof limits === "string" ? decodeLimits(limits) : null,
+    typeof limits === "string" ? decodeGrantJson(limits) : null,
   );
   if (!parsedTag.success || !parsedKey.success || !parsedLimits.success) {
     throw new Error("Invalid stored lease grant snapshot");
   }
-  return { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
+  const snapshot = { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
+  return execVerbs === null
+    ? snapshot
+    : {
+        ...snapshot,
+        execVerbs: SandboxExecClaimsV1Schema.shape.verbs.parse(decodeGrantJson(execVerbs)),
+      };
 }
 
 export function parseLease(row: unknown): StoredLease {
@@ -282,6 +302,7 @@ export function parseLease(row: unknown): StoredLease {
     tag,
     workspaceKey,
     limits,
+    execVerbs,
     ...lease
   } = row;
   const admission = parseAdmission(flavour, effectivePriority, preemptible);
@@ -289,7 +310,7 @@ export function parseLease(row: unknown): StoredLease {
     ...lease,
     cleanupPending: cleanupPending === 1,
     ...(admission === undefined ? {} : { admission }),
-    grant: parseSnapshot(tag, workspaceKey, limits),
+    grant: parseSnapshot(tag, workspaceKey, limits, execVerbs),
   };
 }
 

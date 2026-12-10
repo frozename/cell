@@ -1,8 +1,9 @@
-import type { ManifestEntry, NodeSandboxRefusal } from "@cell/contract";
+import type { ManifestEntry, NodeSandboxRefusal, SandboxExecClaimsV1 } from "@cell/contract";
 
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
+import { LeaseActivityStore } from "./lease-activity.js";
 import { FIND_VISIBLE_EVENT, INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
   type ExpiryReason,
@@ -35,12 +36,13 @@ export type AcquireLeaseInput = Pick<
   | "idleTtlS"
   | "admission"
 > &
-  StoredGrantSnapshot & { ttlS: number };
+  Omit<StoredGrantSnapshot, "execVerbs"> & { ttlS: number };
 
 export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
 
 type Transitions = { transitions: LeaseEvent[] };
 type Changed = { changed: boolean } & Transitions;
+type StoppedUnit = { id: string; cleaned: boolean; retire?: string };
 type LeaseResults = { leases: StoredLease[] } & Transitions;
 type Renewal =
   | { kind: "renewed"; expiresAtS: number }
@@ -86,9 +88,10 @@ const POOL_REFUSAL = `${OCCUPANCY}
     WHEN NOT ${SLOT_FITS} THEN 'ConcurrencyCap'
   END AS reason`;
 
-const LIVE_WORKSPACE_LEASE = `
-  FROM leases WHERE id = $id AND state = 'active' AND expiresAtS > $now
+const LIVE = `state = 'active' AND expiresAtS > $now
     AND (busy > 0 OR idleTtlS IS NULL OR lastActivityS > $now - idleTtlS)`;
+const LIVE_LEASE = `WHERE id = $id AND ${LIVE}`;
+const LIVE_WORKSPACE_LEASE = `FROM leases ${LIVE_LEASE}`;
 
 function positive(value: number, name: string): void {
   if (!isPositiveInteger(value)) {
@@ -147,6 +150,7 @@ async function probeWorkspacePublish(
 }
 
 export class LeaseStore {
+  readonly activity: LeaseActivityStore;
   readonly workspaceGc: WorkspaceGcStore;
   private readonly db: Database;
   private readonly clock: () => number;
@@ -157,6 +161,12 @@ export class LeaseStore {
     this.clock = clock;
     this.db = new Database(path, { create: true, strict: true });
     this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+    this.activity = new LeaseActivityStore(
+      this.db,
+      this.mutate.bind(this),
+      this.lookupLease.bind(this),
+      this.loadWorkspace.bind(this),
+    );
     try {
       this.db.run("PRAGMA busy_timeout = 100");
       this.db.run("PRAGMA foreign_keys = ON");
@@ -197,10 +207,7 @@ export class LeaseStore {
       }
       this.expire(now, null);
       for (const { id } of missing) {
-        const lease = this.end(id, null, "expired", now, "unit_missing");
-        if (lease !== null) {
-          this.emit(lease, "expire", now, lease.reason);
-        }
+        this.endMissingUnit(id, now);
       }
     });
   }
@@ -258,6 +265,11 @@ export class LeaseStore {
   private deleteWorkspace(id: string): void {
     // Only the snapshot record is removed. The retained tree belongs to workspace GC.
     this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
+  }
+
+  private endMissingUnit(id: string, now: number): void {
+    const lease = this.end(id, null, "expired", now, "unit_missing");
+    if (lease !== null) this.emit(lease, "expire", now, lease.reason);
   }
 
   private expire(now: number, client: string | null): LeaseResults {
@@ -353,7 +365,12 @@ export class LeaseStore {
     });
   }
 
-  renew(id: string, client: string, ttlS: number): Renewal & Transitions {
+  renew(
+    id: string,
+    client: string,
+    ttlS: number,
+    prepare?: (lease: StoredLease, now: number) => SandboxExecClaimsV1["verbs"],
+  ): Renewal & Transitions {
     positive(ttlS, "ttlS");
     return this.mutate<Renewal>(client, (now, events) => {
       const lease = optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
@@ -368,7 +385,12 @@ export class LeaseStore {
       }
       const cap = lease.createdAtS + lease.maxTtlS;
       const expiresAtS = Math.max(lease.expiresAtS, now + Math.min(ttlS, cap - now));
+      // A failed token preparation must not leave an extended lease or a renew event.
+      const verbs = prepare?.({ ...lease, expiresAtS }, now);
       this.db.run("UPDATE leases SET expiresAtS = ? WHERE id = ?", [expiresAtS, id]);
+      if (verbs !== undefined && lease.grant?.execVerbs === undefined) {
+        this.bindExecVerbs(id, verbs, now);
+      }
       events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
       return { kind: "renewed", expiresAtS };
     });
@@ -394,17 +416,42 @@ export class LeaseStore {
 
   /** Call only after the backend proves the unit is gone, not just that cleanup was requested. */
   markCleaned(id: string): Changed {
-    return immediate(this.db, () => {
-      const lease = optionalLease(
-        this.db
-          .query(
-            "UPDATE leases SET cleanupPending = 0 WHERE id = ? AND cleanupPending = 1 RETURNING *",
-          )
-          .get(id),
-      );
-      const transitions = lease === null ? [] : [this.emit(lease, "cleaned", this.now())];
-      return { changed: lease !== null, transitions };
+    return immediate(this.db, () => this.markUnitCleaned(id, this.now()));
+  }
+
+  private markUnitCleaned(id: string, now: number): Changed {
+    const lease = optionalLease(
+      this.db
+        .query(
+          "UPDATE leases SET cleanupPending = 0 WHERE id = ? AND cleanupPending = 1 RETURNING *",
+        )
+        .get(id),
+    );
+    const transitions = lease === null ? [] : [this.emit(lease, "cleaned", now)];
+    return { changed: lease !== null, transitions };
+  }
+
+  recordStoppedUnits(units: readonly StoppedUnit[]): void {
+    if (units.length === 0) return;
+    immediate(this.db, () => {
+      const now = this.now();
+      for (const unit of units) this.recordStoppedUnit(unit, now);
     });
+  }
+
+  private recordStoppedUnit({ id, cleaned, retire }: StoppedUnit, now: number): void {
+    if (cleaned) {
+      this.endMissingUnit(id, now);
+    } else {
+      // Active rows cannot carry cleanupPending, and an unproven stop is not a missing unit.
+      const lease = this.end(id, null, "released", now);
+      if (lease !== null) this.emit(lease, "release", now);
+    }
+    if (retire !== undefined) {
+      const lease = this.lookupLease(id);
+      if (lease !== null) this.recordRetirement(lease.pool, lease.slot, retire, now);
+    }
+    if (cleaned) this.markUnitCleaned(id, now);
   }
 
   retireSlot(pool: string, slot: string, reason: string): Changed {
@@ -413,34 +460,72 @@ export class LeaseStore {
         throw new Error(`Invalid retirement ${name}`);
       }
     }
-    return immediate(this.db, () => {
-      const now = this.now();
-      const { changes } = this.db
-        .query(
-          "INSERT INTO retired (pool, slot, reason, atS) VALUES (?, ?, ?, ?) ON CONFLICT (pool, slot) DO NOTHING",
-        )
-        .run(pool, slot, reason, now);
-      const transitions: LeaseEvent[] = [];
-      if (changes === 1) {
-        const lease = optionalLease(
-          this.db
-            .query(
-              `
+    return immediate(this.db, () => this.recordRetirement(pool, slot, reason, this.now()));
+  }
+
+  private recordRetirement(pool: string, slot: string, reason: string, now: number): Changed {
+    const { changes } = this.db
+      .query(
+        "INSERT INTO retired (pool, slot, reason, atS) VALUES (?, ?, ?, ?) ON CONFLICT (pool, slot) DO NOTHING",
+      )
+      .run(pool, slot, reason, now);
+    const transitions: LeaseEvent[] = [];
+    if (changes === 1) {
+      const lease = optionalLease(
+        this.db
+          .query(
+            `
           SELECT * FROM leases WHERE pool = ? AND slot = ? AND (state = 'active' OR cleanupPending = 1)
         `,
-            )
-            .get(pool, slot),
-        );
-        if (lease !== null) {
-          transitions.push(this.emit(lease, "retire", now, reason));
-        }
+          )
+          .get(pool, slot),
+      );
+      if (lease !== null) {
+        transitions.push(this.emit(lease, "retire", now, reason));
       }
-      return { changed: changes === 1, transitions };
-    });
+    }
+    return { changed: changes === 1, transitions };
   }
 
   expireDue(): LeaseResults {
     return immediate(this.db, () => this.expire(this.now(), null));
+  }
+
+  sweepDue(unconfirmedGraceS: number): Transitions {
+    return this.mutate(null, (now, events) => {
+      const candidates = this.db
+        .query<{ id: string }, [number]>(
+          `SELECT id FROM leases WHERE state = 'active' AND execVerbs IS NULL
+          AND limits IS NOT NULL AND createdAtS <= ?`,
+        )
+        .all(now - unconfirmedGraceS);
+      for (const { id } of candidates) {
+        const lease = this.end(id, null, "released", now);
+        if (lease !== null) events.push(this.emit(lease, "release", now));
+      }
+      return {};
+    });
+  }
+
+  activePoolUsage(pool: string): { slots: number; memGiB: number; cpuPct: number } {
+    return (
+      this.db
+        .query<{ slots: number; memGiB: number; cpuPct: number }, { pool: string; now: number }>(
+          `SELECT COUNT(*) AS slots, TOTAL(memGiB) AS memGiB, COALESCE(SUM(cpuPct), 0) AS cpuPct
+       FROM leases WHERE pool = $pool AND ${LIVE}`,
+        )
+        .all({ pool, now: this.now() })[0] ?? { slots: 0, memGiB: 0, cpuPct: 0 }
+    );
+  }
+
+  activeLeaseCount(client: string): number {
+    return (
+      this.db
+        .query<{ count: number }, { client: string; now: number }>(
+          `SELECT COUNT(*) AS count FROM leases WHERE client = $client AND ${LIVE}`,
+        )
+        .get({ client, now: this.now() })?.count ?? 0
+    );
   }
 
   list(client: string): LeaseResults {
@@ -450,6 +535,40 @@ export class LeaseStore {
         .all(client)
         .map(parseLease),
     }));
+  }
+
+  lookupLease(id: string): StoredLease | null {
+    return optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
+  }
+
+  unconfirmedUnitIds(): string[] {
+    return this.db
+      .query<{ id: string }, []>(
+        "SELECT id FROM leases WHERE state = 'active' OR cleanupPending = 1",
+      )
+      .all()
+      .map(({ id }) => id);
+  }
+
+  pendingCleanup(): StoredLease[] {
+    return this.db.query("SELECT * FROM leases WHERE cleanupPending = 1").all().map(parseLease);
+  }
+
+  bindExecVerbs(id: string, verbs: SandboxExecClaimsV1["verbs"], now = this.now()): void {
+    const bound = this.db
+      .query<never, { now: number; id: string; verbs: string }>(
+        `UPDATE leases SET execVerbs = $verbs ${LIVE_LEASE}
+         AND limits IS NOT NULL AND execVerbs IS NULL`,
+      )
+      .run({ now, id, verbs: JSON.stringify(verbs) });
+    if (bound.changes !== 1) throw new Error("Cannot bind an exec grant to this lease");
+  }
+
+  eventTail(): number {
+    const row = this.db
+      .query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+      .get();
+    return row?.seq ?? 0;
   }
 
   resolveCursor(client: string, cursor: string): number | undefined {
@@ -482,16 +601,8 @@ export class LeaseStore {
   }
 
   finishActivity(id: string, client: string, success: boolean): Changed {
-    return this.mutate(client, (now) => ({
-      changed:
-        this.db.run(
-          `
-        UPDATE leases SET busy = busy - 1, lastActivityS = CASE WHEN ? THEN ? ELSE lastActivityS END
-        WHERE id = ? AND client = ? AND state = 'active' AND busy > 0
-      `,
-          [success ? 1 : 0, now, id, client],
-        ).changes === 1,
-    }));
+    const { changed, transitions } = this.activity.release(id, client, success, false);
+    return { changed, transitions };
   }
 
   /**

@@ -6,7 +6,7 @@ export type AdmissionScheduler = {
   wake(): void;
 };
 
-export function createScheduler(): AdmissionScheduler {
+export function createScheduler(pollMs = 250): AdmissionScheduler {
   const waiting = new Set<() => void>();
   return {
     now: () => performance.now(),
@@ -17,7 +17,7 @@ export function createScheduler(): AdmissionScheduler {
           waiting.delete(finish);
           resolve();
         };
-        const timer = setTimeout(finish, Math.ceil(ms));
+        const timer = setTimeout(finish, Math.min(Math.ceil(ms), pollMs, 2_147_483_647));
         waiting.add(finish);
       }),
     wake: (): void => {

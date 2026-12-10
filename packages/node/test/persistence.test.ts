@@ -1,3 +1,5 @@
+import type { SandboxExecClaimsV1 } from "@cell/contract";
+
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
@@ -26,17 +28,17 @@ test("schema version is durable and newer databases are refused", () => {
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 7");
+  newer.run("PRAGMA user_version = 9");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 7",
+    "Unsupported lease database schema version 9",
   );
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -193,7 +195,7 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
     lease: { memGiB: 0.25 },
   });
   expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
   migrated.close();
 });
 
@@ -211,7 +213,7 @@ test("v2 leases survive migration to a strict, lease-bound workspace table", () 
   const migrated = new LeaseStore(database.path, clock);
   expect(migrated.list(grant.client).leases).toEqual(leases);
   expect(migrated.readEvents(grant.client, 0, 10)).toEqual(withBackfilledCursors(events, old));
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
   expect(old.query("SELECT * FROM workspaces").all()).toEqual([]);
   old.run("PRAGMA foreign_keys = ON");
   const insert = old.query("INSERT INTO workspaces VALUES (?, '[]', ?, ?)");
@@ -219,4 +221,83 @@ test("v2 leases survive migration to a strict, lease-bound workspace table", () 
   expect(() => insert.run(grant.id, 2, 1)).toThrow("CHECK");
   expect(() => insert.run(grant.id, 1, "not an integer")).toThrow("cannot store");
   migrated.close();
+});
+
+// Kills: omitting migration 7, discarding issued verbs, rewriting bare limits, or failing to validate bound verbs.
+test("v6 upgrades bare resources and interim exec grant envelopes to separate columns", () => {
+  using database = temporaryDatabase();
+  const initial = new LeaseStore(database.path, clock);
+  const envelope = { ...grant, id: "b", slot: "s2" };
+  expect(initial.acquire(grant, limits).granted).toBe(true);
+  expect(initial.acquire(envelope, limits).granted).toBe(true);
+  initial.close();
+  using db = new Database(database.path);
+  db.run("ALTER TABLE leases DROP COLUMN execVerbs; PRAGMA user_version = 6");
+  const verbs: SandboxExecClaimsV1["verbs"] = ["hello", "version"];
+  db.run("UPDATE leases SET limits = ? WHERE id = ?", [
+    JSON.stringify({ limits: envelope.limits, execVerbs: verbs }),
+    envelope.id,
+  ]);
+  const migrated = new LeaseStore(database.path, clock);
+  try {
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+    const columns = db.query("SELECT id, limits, execVerbs FROM leases ORDER BY id");
+    expect(columns.all()).toEqual([
+      { id: grant.id, limits: JSON.stringify(grant.limits), execVerbs: null },
+      {
+        id: envelope.id,
+        limits: JSON.stringify(envelope.limits),
+        execVerbs: JSON.stringify(verbs),
+      },
+    ]);
+    expect(migrated.lookupLease(envelope.id)?.grant).toEqual({
+      tag: envelope.tag,
+      workspaceKey: envelope.workspaceKey,
+      limits: envelope.limits,
+      execVerbs: verbs,
+    });
+    expect(() => {
+      migrated.bindExecVerbs(envelope.id, ["hello", "version", "exec", "run"]);
+    }).toThrow("Cannot bind an exec grant");
+    migrated.bindExecVerbs(grant.id, ["hello", "version"]);
+    expect(columns.get()).toEqual({
+      id: grant.id,
+      limits: JSON.stringify(grant.limits),
+      execVerbs: JSON.stringify(verbs),
+    });
+    db.run("UPDATE leases SET execVerbs = ? WHERE id = ?", ['["hello","hello"]', envelope.id]);
+    expect(() => migrated.lookupLease(envelope.id)).toThrow();
+  } finally {
+    migrated.close();
+  }
+});
+
+// Kills: skipping the v7 upgrade, dropping old leases, or omitting per-lease uniqueness and cascade.
+test("v7 upgrades leases to strict, lease-scoped execution IDs", () => {
+  using database = temporaryDatabase();
+  const initial = new LeaseStore(database.path, clock);
+  const second = { ...grant, id: "b", slot: "s2" };
+  expect(initial.acquire(grant, limits).granted).toBe(true);
+  expect(initial.acquire(second, limits).granted).toBe(true);
+  initial.close();
+  using db = new Database(database.path);
+  db.run("DROP TABLE IF EXISTS exec_ids; PRAGMA user_version = 7");
+  const upgraded = new LeaseStore(database.path, clock);
+  try {
+    expect(upgraded.lookupLease(grant.id)).toMatchObject({ id: grant.id });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+    db.run("PRAGMA foreign_keys = ON");
+    const claim = db.query("INSERT INTO exec_ids (leaseId, execId) VALUES (?, ?)");
+    claim.run(grant.id, "shared-id");
+    claim.run(second.id, "shared-id");
+    expect(() => claim.run(grant.id, "shared-id")).toThrow("UNIQUE constraint");
+    expect(() => claim.run("missing", "shared-id")).toThrow("FOREIGN KEY constraint");
+    db.run("DELETE FROM events WHERE leaseId = ?", [grant.id]);
+    db.run("DELETE FROM leases WHERE id = ?", [grant.id]);
+    expect(db.query("SELECT leaseId, execId FROM exec_ids").all()).toEqual([
+      { leaseId: second.id, execId: "shared-id" },
+    ]);
+  } finally {
+    upgraded.close();
+  }
 });

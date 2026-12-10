@@ -328,20 +328,24 @@ test("kill failure retires once and later operations are unavailable", async () 
   expect(events).toMatchObject({ creates: 1, cleanups: 1 });
 });
 
-// Kills: treating failed creation with uncertain isolation cleanup as retryable.
+// Kills: creation-cleanup-unproven, treating failed creation with uncertain isolation cleanup as retryable.
 test("a backend createLease retirement sentinel retires without exposing backend details", async () => {
   const { runtime, controls, events } = fixture();
   controls.create = (): Promise<void> =>
     Promise.reject(new Error("slot must be retired: backend diagnostic"));
+  expect(runtime.isCleanupUnproven()).toBe(false);
   unavailable(await runtime.start());
   expect(runtime.isRetired()).toBe(true);
+  expect(runtime.isCleanupUnproven()).toBe(true);
   unavailable(await runtime.start());
   unavailable(await runtime.exec(input));
   expect(events.retired).toHaveLength(1);
   expect(events).toMatchObject({ creates: 1 });
+  await runtime.terminate("released");
+  expect(runtime.isCleanupUnproven()).toBe(true);
 });
 
-// Kills: treating cleanup failure as successful reuse or skipping a late-acquired unit's cleanup.
+// Kills: dropping the cleanup-unproven flag on cleanup rejection, or skipping a late-acquired unit's cleanup.
 test("termination waits for in-flight creation and retires on cleanup failure", async () => {
   const { runtime, controls, events } = fixture();
   const creating = Promise.withResolvers<undefined>();
@@ -351,10 +355,12 @@ test("termination waits for in-flight creation and retires on cleanup failure", 
   await Bun.sleep(0);
   expect(events.creates).toBe(1);
   const stop = runtime.terminate("preempted");
+  expect(runtime.isCleanupUnproven()).toBe(false);
   creating.resolve(undefined);
   expect(await start).toMatchObject({ ok: false, error: { code: "preempted" } });
   await stop;
   expect(runtime.isRetired()).toBe(true);
+  expect(runtime.isCleanupUnproven()).toBe(true);
   expect(events.retired).toHaveLength(1);
   expect(events).toMatchObject({ cleanups: 1 });
 });

@@ -1,0 +1,212 @@
+import type { SandboxKind } from "@cell/contract";
+
+import { needsWholeUnit } from "@cell/executor";
+
+import type { LeaseTeardown } from "./teardown.js";
+import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
+import type { WorkspaceBatchGate } from "./workspace-applier.js";
+
+import { invocationCleanupScript } from "./cleanup.js";
+import { invocationMarker } from "./execution.js";
+import { podmanCreateArgv } from "./paths.js";
+import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
+
+export interface InvocationState {
+  state: "pending" | "launched" | "exited" | "cancelled";
+}
+
+export type RemovalResult =
+  { readonly removed: true } | { readonly removed: false; readonly error: Error };
+
+interface ContainerLifecycleDependencies {
+  readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
+  readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  readonly dependencyRoot: string;
+  readonly cgroupParentSlice: string | undefined;
+  readonly kinds: Map<string, SandboxKind>;
+  readonly invocations: Map<string, Map<string, InvocationState>>;
+  readonly retiredLeases: Set<string>;
+  readonly teardown: LeaseTeardown;
+  readonly workspaceGate: WorkspaceBatchGate;
+  readonly cancelWorkspaceBatch: (leaseId: string) => Promise<void>;
+}
+
+const CLEANUP_TIMEOUT_MS = 2_000;
+
+export class ContainerLifecycle {
+  private readonly dependencies: ContainerLifecycleDependencies;
+
+  constructor(dependencies: ContainerLifecycleDependencies) {
+    this.dependencies = dependencies;
+  }
+
+  async create(args: CreateUnitArgs, workspace: string): Promise<void> {
+    const argv = podmanCreateArgv({
+      container: safeLeaseName(args.leaseId),
+      image: args.image,
+      workspace,
+      limits: args.limits,
+      dependencies: this.dependencies.dependencyRoot,
+      cgroupParent: this.dependencies.cgroupParentSlice,
+    });
+    const created = await this.dependencies.run(this.dependencies.base(argv));
+    if (created.code !== 0) {
+      if (/already exists|name .* in use/i.test(text(created.stderr))) {
+        throw new Error(
+          `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}`,
+        );
+      }
+      throw podmanFailure("Podman create isolation unit", created);
+    }
+    this.dependencies.kinds.set(args.leaseId, args.kind);
+  }
+
+  async start(leaseId: string): Promise<void> {
+    const started = await this.dependencies.run(
+      this.dependencies.base(["start", safeLeaseName(leaseId)]),
+    );
+    if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
+  }
+
+  async removeProbeWorkspace(path: string): Promise<RemovalResult> {
+    try {
+      const removed = await this.dependencies.run(
+        this.dependencies.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
+          timeoutMs: 10_000,
+          outputMaxBytes: 4096,
+        }),
+      );
+      if (removed.code === 0) return { removed: true };
+      const error = podmanFailure("Podman probe workspace removal", removed);
+      console.error(error.message);
+      return { removed: false, error };
+    } catch (error) {
+      const failure =
+        error instanceof Error ? error : new Error("Podman probe workspace removal failed");
+      console.error(failure.message);
+      return { removed: false, error: failure };
+    }
+  }
+
+  async release(leaseId: string): Promise<void> {
+    const container = safeLeaseName(leaseId);
+    await this.dependencies.teardown.remove(leaseId, async () => {
+      await this.dependencies.cancelWorkspaceBatch(leaseId);
+      const removed = await this.remove(container);
+      if (!removed.removed) {
+        this.dependencies.retiredLeases.add(leaseId);
+        throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
+      }
+      this.dependencies.kinds.delete(leaseId);
+      this.dependencies.workspaceGate.forget(leaseId);
+      this.dependencies.invocations.delete(leaseId);
+    });
+  }
+
+  async reap(leaseId: string): Promise<void> {
+    const container = safeLeaseName(leaseId);
+    for (const invocation of this.dependencies.invocations.get(leaseId)?.values() ?? []) {
+      if (invocation.state === "pending") invocation.state = "cancelled";
+    }
+    await this.dependencies.teardown.stop(leaseId, async () => {
+      await this.dependencies.cancelWorkspaceBatch(leaseId);
+      // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
+      const restarted = await this.dependencies.run(
+        this.dependencies.base(["restart", "--time", "0", container], {
+          timeoutMs: CLEANUP_TIMEOUT_MS,
+          outputMaxBytes: 4096,
+        }),
+      );
+      if (restarted.code !== 0) throw podmanFailure("Podman restart for lease reaping", restarted);
+    });
+  }
+
+  async stopInvocation(leaseId: string, execId: string): Promise<InvocationStopResult> {
+    const container = safeLeaseName(leaseId);
+    assertValidExecId(execId);
+    this.assertNotRetired(leaseId);
+    if (needsWholeUnit(this.dependencies.kinds.get(leaseId)))
+      throw new Error("lease requires whole-unit stop");
+    const invocation = this.dependencies.invocations.get(leaseId)?.get(execId);
+    if (invocation === undefined) throw new Error("unknown exec id");
+    if (invocation.state === "pending") invocation.state = "cancelled";
+    await this.provenCleanup(leaseId, () =>
+      this.dependencies.teardown.stop(leaseId, async () => {
+        await this.dependencies.cancelWorkspaceBatch(leaseId);
+        if (invocation.state !== "cancelled")
+          await this.scanInvocation(container, execId, invocation);
+      }),
+    );
+    return "proven";
+  }
+
+  async provenCleanup(leaseId: string, operation: () => Promise<void>): Promise<void> {
+    try {
+      await operation();
+    } catch (error) {
+      this.dependencies.retiredLeases.add(leaseId);
+      const detail = error instanceof Error ? error.message : "unknown cleanup failure";
+      throw new Error(`slot must be retired: command cleanup could not be proven: ${detail}`, {
+        cause: error,
+      });
+    }
+  }
+
+  private assertNotRetired(leaseId: string): void {
+    if (this.dependencies.retiredLeases.has(leaseId))
+      throw new Error("slot must be retired: lease cleanup could not be proven");
+  }
+
+  private async scanInvocation(
+    container: string,
+    execId: string,
+    invocation: InvocationState,
+  ): Promise<void> {
+    const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
+    const marker = invocationMarker(execId);
+    while (Date.now() < deadline) {
+      const stopped = await this.dependencies.run(
+        this.dependencies.base(
+          [
+            "exec",
+            "--user=1000:1000",
+            container,
+            "/bin/sh",
+            "-c",
+            invocationCleanupScript(),
+            "cell-reap",
+            marker,
+            "/proc",
+            invocation.state === "launched" ? "require" : "",
+          ],
+          { timeoutMs: Math.max(deadline - Date.now(), 1), outputMaxBytes: 4096 },
+        ),
+      );
+      if (stopped.code === 0 && !stopped.timedOut) return;
+      if (stopped.code !== 2 || stopped.timedOut)
+        throw podmanFailure("Podman invocation cleanup", stopped);
+      await Bun.sleep(Math.min(50, Math.max(deadline - Date.now(), 0)));
+    }
+    throw new Error("invocation marker did not become visible before cleanup deadline");
+  }
+
+  async remove(container: string): Promise<RemovalResult> {
+    try {
+      const removed = await this.dependencies.run(
+        this.dependencies.base(["rm", "--force", "--volumes", "--time", "0", container], {
+          timeoutMs: 10_000,
+          outputMaxBytes: 4096,
+        }),
+      );
+      if (safeToRemove(removed.code, removed.stderr)) return { removed: true };
+      const error = podmanFailure("Podman unit removal", removed);
+      console.error(error.message);
+      return { removed: false, error };
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error("Podman unit removal failed");
+      console.error(failure.message);
+      return { removed: false, error: failure };
+    }
+  }
+}

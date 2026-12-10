@@ -596,3 +596,25 @@ test("runExec retires a slot when terminal whole-unit removal fails", async () =
     await cleanup(state.root);
   }
 });
+
+// Kills: adopting an existing directory, creating outside the per-lease root, or provisioning a nonempty workspace.
+test("creates an empty lease workspace exclusively", async () => {
+  const state = await harness();
+  try {
+    const backend: IsolationBackend = state.backend;
+    expect(typeof backend.createWorkspace).toBe("function");
+    if (backend.createWorkspace === undefined) throw new Error("missing Linux createWorkspace");
+    const path = await backend.createWorkspace(leaseId);
+    expect(path).toBe(join(state.root, "workspaces", leaseId));
+    expect(await readdir(path)).toEqual([]);
+    expect(await rejectionReason(backend.createWorkspace(leaseId))).toContain(
+      "could not be created",
+    );
+    expect(await rejectionReason(backend.createWorkspace("../outside"))).toContain(
+      "invalid lease id",
+    );
+    await (await createLease(state, "terminal", { workspaceRoot: path })).cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});

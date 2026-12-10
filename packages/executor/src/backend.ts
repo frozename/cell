@@ -16,6 +16,9 @@ export interface WorkspaceTreeUsage {
 export interface IsolationBackend {
   readonly flavour: Flavour;
   probe(): Promise<BackendProbe>;
+  /** Creates exactly one new empty directory <workspaceRoot>/<leaseId> exclusively.
+   * Fails if it already exists and returns the path accepted by createLease. */
+  createWorkspace?(leaseId: string): Promise<string>;
   /** Required to admit leases. Pending probe-only backends leave this undefined. */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
   /**
