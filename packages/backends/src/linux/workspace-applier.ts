@@ -16,6 +16,7 @@ import {
   WorkspaceHelperUnproven,
   workspaceMarkerAction,
 } from "./workspace-helper-process.js";
+import { runWorkspaceInspection } from "./workspace-inspect-process.js";
 import {
   type RemainingStorage,
   type WorkspaceUpload,
@@ -29,7 +30,7 @@ const pauseTimeoutMs = 2_000;
 
 interface ActiveBatch {
   readonly controller: AbortController;
-  readonly done: Promise<void>;
+  readonly done: Promise<unknown>;
 }
 
 export class WorkspaceBatchGate {
@@ -60,22 +61,22 @@ export class WorkspaceBatchGate {
     return await settledWithin(batch.done, cancellationBoundMs);
   }
 
-  async apply(
+  async apply<T>(
     leaseId: string,
     signal: AbortSignal | undefined,
-    run: (active: AbortSignal) => Promise<void>,
-  ): Promise<void> {
+    run: (active: AbortSignal) => Promise<T>,
+  ): Promise<T> {
     this.assertIdle(leaseId);
     const controller = new AbortController();
     const active =
       signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal]);
     const done = Promise.resolve().then(async () => {
       checkWorkspaceLease(active);
-      await run(active);
+      return await run(active);
     });
     this.batches.set(leaseId, { controller, done });
     try {
-      await done;
+      return await done;
     } finally {
       this.batches.delete(leaseId);
     }
@@ -126,6 +127,38 @@ export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
     await gate.apply(leaseId, signal, async (active) => {
       await pausedBatch(controls, batch, changes, active, prepare);
     });
+  };
+}
+
+function isolatedInspect(
+  controls: WorkspaceLeaseControls,
+): NonNullable<WorkspaceApplier["inspect"]> {
+  const { leaseId, workspace, gate, command, run, timeoutMs } = controls;
+  return async (signal) => {
+    controls.assertAvailable();
+    // D9 reserves the pause for apply. Check/build units are reaped after every
+    // exec, and the runtime fences plans against changes to the workspace generation.
+    return await gate.apply(
+      leaseId,
+      signal,
+      async (active) =>
+        await runWorkspaceInspection(
+          command(helperArguments("inspect", workspace, leaseId)),
+          run,
+          timeoutMs,
+          active,
+        ),
+    );
+  };
+}
+
+export function linuxWorkspaceApplier(
+  controls: WorkspaceLeaseControls,
+  remaining: RemainingStorage | undefined,
+): WorkspaceApplier {
+  return {
+    ...workspaceApplier(isolatedBatch(controls), remaining),
+    inspect: isolatedInspect(controls),
   };
 }
 

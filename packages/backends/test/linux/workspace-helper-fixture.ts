@@ -1,11 +1,13 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
+import { constants } from "node:fs";
 import { appendFile, statfs } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
+import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
@@ -16,6 +18,7 @@ function zeroSpaceFilesystem(): WorkspaceFilesystem {
     atCwd: darwin ? -2 : -100,
     atRemoveDir: darwin ? 0x80 : 0x200,
     atNoFollow: darwin ? 0x20 : 0x100,
+    linkHandle: darwin ? 0x200000 : 0x200000 | constants.O_NOFOLLOW,
     freeSpace: () => Promise.resolve({ bavail: 0n, bsize: 4096n, ffree: 0n }),
   });
 }
@@ -30,6 +33,7 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           atCwd: -2,
           atRemoveDir: 0x80,
           atNoFollow: 0x20,
+          linkHandle: 0x200000, // O_SYMLINK
           freeSpace: async (
             _parentFd,
             path,
@@ -86,4 +90,34 @@ const portableTreeCommand: TreeCommand = async (argv, onLine) => {
   return await runTreeCommand(["/bin/rm", "-rf", "--", leaf]);
 };
 
-if (import.meta.main) await workspaceHelperMain(portableWorkspaceFilesystem, portableTreeCommand);
+async function rootInode(fs: WorkspaceFilesystem, path: string): Promise<bigint> {
+  const { parentFd, workspaceFd } = fs.openWorkspace(path);
+  try {
+    return (await fs.entryStat(workspaceFd)).ino;
+  } finally {
+    fs.closeFd(parentFd);
+    fs.closeFd(workspaceFd);
+  }
+}
+
+const portableInspect: typeof inspectWorkspace = async (fs, path) => {
+  const scenario = Bun.argv[5];
+  if (scenario === "inspection-device" || scenario === "inspection-mount") {
+    const root = await rootInode(fs, path);
+    const entryStat = fs.entryStat.bind(fs);
+    if (scenario === "inspection-device")
+      fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+        const info = await entryStat(fd);
+        if (info.ino !== root) info.dev += 1n;
+        return info;
+      };
+    else
+      fs.mountId = async (fd): Promise<string> =>
+        (await entryStat(fd)).ino === root ? "root" : "foreign";
+  }
+  const limits = scenario === "inspection-budget" ? { entries: 2, bytes: 4 } : undefined;
+  await inspectWorkspace(fs, path, limits);
+};
+
+if (import.meta.main)
+  await workspaceHelperMain(portableWorkspaceFilesystem, portableTreeCommand, portableInspect);

@@ -49,7 +49,7 @@ import {
   safeVolumeSource,
   text,
 } from "./validation.js";
-import { isolatedBatch, workspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
+import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 export type {
@@ -234,8 +234,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
       release: () => this.releaseUnit(leaseId),
       applier: (assertOpen) =>
-        workspaceApplier(
-          isolatedBatch({
+        linuxWorkspaceApplier(
+          {
             leaseId,
             workspace,
             gate: this.workspaceGate,
@@ -250,7 +250,7 @@ export class LinuxContainerBackend implements IsolationBackend {
             command: (argv) => this.base(argv),
             run: this.run,
             timeoutMs: this.workspaceStagingTimeoutMs,
-          }),
+          },
           options.workspaceStorageRemaining,
         ),
     });

@@ -42,6 +42,7 @@ type BadInspection =
 interface HarnessSettings {
   readonly workspaceSync?: boolean;
   readonly workspaceHelperScript?: string;
+  readonly workspaceInspectScript?: string;
   readonly workspaceClearScript?: string;
   readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
@@ -216,6 +217,7 @@ function unshareResponse(settings: HarnessSettings): string {
           measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
         esac
         if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        if [ "$6" = inspect ]; then ${settings.workspaceInspectScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
         exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
