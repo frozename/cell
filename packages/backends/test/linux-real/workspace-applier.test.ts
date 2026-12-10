@@ -288,7 +288,8 @@ test("measures and reclaims a retained Linux workspace without following symlink
       ).toBe("");
       await unit.cleanup();
       const usage = await backend.measureWorkspaceTree(leaseId);
-      expect(usage?.inodes).toBe(3);
+      // The root, input, the outside symlink and the node_modules mount point Podman creates for the dependency mount.
+      expect(usage?.inodes).toBe(4);
       expect(usage?.bytes).toBeGreaterThan(0);
       expect(usage?.bytes).toBeLessThan(64 * 1024);
       await backend.removeWorkspaceTree(leaseId);
