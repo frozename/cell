@@ -7,6 +7,10 @@ interface PendingTeardown {
 export class LeaseTeardown {
   private readonly pending = new Map<string, PendingTeardown>();
 
+  busy(leaseId: string): boolean {
+    return this.pending.has(leaseId);
+  }
+
   stop(leaseId: string, operation: () => Promise<void>): Promise<void> {
     const queue = this.queueFor(leaseId);
     if (queue.removal !== undefined) return queue.removal;

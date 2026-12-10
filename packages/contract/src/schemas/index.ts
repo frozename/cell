@@ -1,14 +1,17 @@
 export {
   decodeExecToken,
   ExecTokenSchema,
+  matchesCappedExecExpiry,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
   type SandboxClientProcedure,
   SandboxClientProcedureSchema,
   type SandboxExecClaimsV1,
   SandboxExecClaimsV1Schema,
+  uniqueClaimKeys,
 } from "./claims.js";
 export * from "./control-plane.js";
+export { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
 export {

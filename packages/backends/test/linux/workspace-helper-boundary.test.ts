@@ -1,0 +1,140 @@
+import { SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { constants, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { filesystemFailure } from "#linux-workspace-fs";
+import {
+  batchExit,
+  frameLength,
+  maxBatchEntries,
+  maxHeaderBytes,
+  publicationPermitByte,
+} from "#linux-workspace-protocol";
+
+import { failure } from "./harness.js";
+import { portableWorkspaceFilesystem } from "./workspace-helper-fixture.js";
+
+function batchFrame(header: unknown, ...rest: Uint8Array[]): Uint8Array {
+  const text = Buffer.from(JSON.stringify(header));
+  return Buffer.concat([frameLength(text.length), text, ...rest]);
+}
+
+async function rawWorker(workspace: string, frame: Uint8Array): Promise<number> {
+  const bun = Bun.argv[0];
+  if (bun === undefined) throw new Error("missing Bun executable");
+  const script = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
+  return await Bun.spawn({
+    cmd: [bun, "--no-env-file", script, "apply", workspace, "a".repeat(64)],
+    stdin: frame,
+    env: {},
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exited;
+}
+
+async function tempWorkspace(
+  work: (parent: string, workspace: string) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "cell-workspace-helper-"));
+  const parent = await realpath(root);
+  const workspace = join(parent, "lease");
+  try {
+    await mkdir(workspace);
+    await work(parent, workspace);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+}
+
+const metadata = { path: "new", type: "file", size: 3, mode: 0o600, mtime: 1000 };
+
+// Kills: trusting the parent's validation, the aggregate byte count, or array ordering at the helper boundary.
+test("the worker rejects invalid schema, duplicate paths and mismatched entry frames before mutation", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await writeFile(join(workspace, "old"), "untouched");
+    for (const frame of [
+      batchFrame({ remove: ["old"], install: [{ ...metadata, mode: 0o1000 }], bytes: 3 }),
+      batchFrame({ remove: ["old", "old"], install: [], bytes: 0 }),
+      batchFrame({ remove: [], install: [metadata], bytes: 4 }),
+      batchFrame(
+        { remove: ["old"], install: [metadata], bytes: 3 },
+        frameLength(3),
+        Buffer.from("new"),
+        frameLength(2),
+        Uint8Array.of(10, 11, 12, publicationPermitByte),
+      ),
+      batchFrame(
+        { remove: ["old"], install: [metadata], bytes: 3 },
+        frameLength(3),
+        Buffer.from("bad"),
+        Uint8Array.of(publicationPermitByte),
+      ),
+    ]) {
+      expect(await rawWorker(workspace, frame)).toBe(batchExit.reject);
+      expect(await readdir(workspace)).toEqual(["old"]);
+      expect(await readdir(join(parent, ".stage")).catch(() => [])).toEqual([]);
+    }
+  });
+});
+
+// Kills: accepting a header size or entry count above the worker's caps.
+test("the worker caps header length before reading and refuses an excessive entry count", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    expect(await rawWorker(workspace, frameLength(maxHeaderBytes + 1))).toBe(batchExit.reject);
+    const remove = Array.from({ length: maxBatchEntries + 1 }, (_, i) => `file-${String(i)}`);
+    expect(await rawWorker(workspace, batchFrame({ remove, install: [], bytes: 0 }))).toBe(
+      batchExit.reject,
+    );
+  });
+});
+
+// Kills: accepting a wrong publication byte or proceeding on staging EOF.
+test("removal requires an explicit publication permit before touching the workspace", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    await writeFile(join(workspace, "old"), "");
+    const header = { remove: ["old"], install: [], bytes: 0 };
+    expect(await rawWorker(workspace, batchFrame(header, Uint8Array.of(255)))).toBe(
+      batchExit.reject,
+    );
+    expect(await rawWorker(workspace, batchFrame(header))).toBe(batchExit.cancelled);
+    expect(await readdir(workspace)).toEqual(["old"]);
+  });
+});
+
+// Kills: treating operational filesystem failures as bad sync input or an agreed quota refusal.
+test("operational errnos map to unavailable and carry an errno diagnostic", () => {
+  for (const name of ["EIO", "EMFILE", "ENFILE", "EACCES", "EROFS", "EXDEV", "ENOSPC"] as const) {
+    expect(() => {
+      filesystemFailure(constants.errno[name]);
+    }).toThrow(SyncUnavailable);
+    expect(() => {
+      filesystemFailure(constants.errno[name]);
+    }).toThrow(name);
+  }
+  expect(() => {
+    filesystemFailure(constants.errno.ENOTDIR);
+  }).toThrow(SyncReject);
+});
+
+// Kills: changing the worker's cwd or creating staging during the storage preflight.
+test("filesystem storage preflight checks quota without changing cwd or staging", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const fs = portableWorkspaceFilesystem();
+    const original = await realpath(".");
+    const opened = fs.openWorkspace(workspace);
+    try {
+      await fs.preflight(opened, { bytes: 0, entries: 0 });
+      expect(
+        await failure(fs.preflight(opened, { bytes: Number.MAX_SAFE_INTEGER, entries: 0 })),
+      ).toBeInstanceOf(SyncQuota);
+      expect(await realpath(".")).toBe(original);
+      expect(await readdir(parent)).toEqual(["lease"]);
+    } finally {
+      fs.closeFd(opened.workspaceFd);
+      fs.closeFd(opened.parentFd);
+    }
+  });
+});

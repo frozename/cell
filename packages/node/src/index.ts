@@ -11,3 +11,21 @@ export {
   createAdmission,
 } from "./admission-service.js";
 export type { AdmissionOptions, AdmissionResult } from "./admission.js";
+export type {
+  ControlCredentialKey,
+  ControlCredentialVerifier,
+  ControlSignatureAlgorithm,
+  ExecLeaseBinding,
+  ExecTokenVerification,
+} from "./credentials.js";
+export {
+  type DataPlaneDependencies,
+  type DataPlaneExecRequest,
+  type DataPlaneLease,
+  type DataPlaneLeaseStore,
+  type DataPlaneOperation,
+  type DataPlaneStructuredRequest,
+  type DataPlaneVerbHandlers,
+  handleDataPlane,
+  type HandleDataPlaneInput,
+} from "./data-plane/index.js";

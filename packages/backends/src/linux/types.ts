@@ -16,6 +16,8 @@ export interface LinuxBackendOptions {
   readonly envAllowlist: readonly string[];
   /** Bound on the probe's `podman info`; a cold rootless start can take several seconds. Default 30 s. */
   readonly probeInfoTimeoutMs?: number;
+  /** Deadline for workspace helper upload and staging, not publication. Default 30 s. */
+  readonly workspaceStagingTimeoutMs?: number;
   /** systemd slice verified by the probe and passed as the cgroup parent. */
   readonly cgroupParentSlice?: string;
 }

@@ -75,7 +75,7 @@ test("check:ci applies the real Podman workflow condition", async () => {
   expect(linuxStep?.condition).toBe("runner.os == 'Linux'");
   expect(linuxStep?.run.trim().split("\n").slice(-2)).toEqual([
     "cd packages/backends",
-    "bun test ./test/linux-real/backend.test.ts",
+    "bun test ./test/linux-real/*.test.ts",
   ]);
   // Provisioning steps are never replayed locally, so read this one from the workflow itself.
   const provisionStepName = "provision rootless Podman cgroup delegation on Linux";
