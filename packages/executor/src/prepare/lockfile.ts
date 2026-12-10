@@ -15,6 +15,7 @@ import {
   validateWorkspaceManifest,
 } from "./lockfile-specs.js";
 import { isDeclaredMember, parseMemberPatterns } from "./members.js";
+import { isPatchMap, type PatchLimits, readPatchMap, validatePatches } from "./patches.js";
 import {
   type DependencyInputs,
   isRecord,
@@ -27,7 +28,7 @@ export interface LockfileCandidates {
   readonly binary?: Uint8Array;
 }
 
-export interface DependencyInputLimits {
+export interface DependencyInputLimits extends PatchLimits {
   readonly lockfileBytes: number;
   readonly manifestBytes: number;
   readonly memberCount: number;
@@ -37,6 +38,8 @@ export const DEFAULT_DEPENDENCY_INPUT_LIMITS: Readonly<DependencyInputLimits> = 
   lockfileBytes: 32 * 1024 * 1024,
   manifestBytes: 1024 * 1024,
   memberCount: 512,
+  patchFileBytes: 1024 * 1024,
+  patchTotalBytes: 8 * 1024 * 1024,
 });
 
 export function selectLockfile(
@@ -69,6 +72,7 @@ const allowedKeys = new Set([
   "overrides",
   "catalog",
   "catalogs",
+  "patchedDependencies",
   "trustedDependencies",
 ]);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -91,6 +95,8 @@ function validateLockfileKeys(lock: Record<string, unknown>): void {
   if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
     throw new PrepareInputError("Unsupported Bun lockfile key");
   }
+  if (!isPatchMap(lock["patchedDependencies"]))
+    throw new PrepareInputError("Invalid patched dependencies map");
 }
 
 export function parseBunLock(
@@ -197,12 +203,12 @@ function isWorkspaceTuple(
   );
 }
 
-function readTupleName(
+function readPackageTuple(
   key: string,
   value: unknown,
   workspaces: BunLock["workspaces"],
   origins: ReadonlySet<string>,
-): string | undefined {
+): { name: string; registryKey?: string } | undefined {
   if (!Array.isArray(value)) return undefined;
   const tuple: readonly unknown[] = value;
   const [resolution] = tuple;
@@ -212,10 +218,14 @@ function readTupleName(
   const name = resolution.slice(0, separator);
   if (!isPackageName(name) || !matchesPackageKey(key, name)) return undefined;
   const version = resolution.slice(separator + 1);
-  const allowed = version.startsWith("workspace:")
-    ? isWorkspaceTuple(tuple, version.slice("workspace:".length), name, workspaces)
-    : isRegistryTuple(tuple, name, version, origins);
-  return allowed ? name : undefined;
+  if (version.startsWith("workspace:")) {
+    return isWorkspaceTuple(tuple, version.slice("workspace:".length), name, workspaces)
+      ? { name }
+      : undefined;
+  }
+  return isRegistryTuple(tuple, name, version, origins)
+    ? { name, registryKey: resolution }
+    : undefined;
 }
 
 export function validateLockfilePolicy(
@@ -242,18 +252,27 @@ function validateLockedPackages(
 ): {
   catalogs: ReturnType<typeof readCatalogs>;
   overrides: ReturnType<typeof readLockedOverrides>;
+  registryKeys: ReadonlySet<string>;
+  patches: ReadonlyMap<string, string>;
 } {
   if (hasCaseCollision(Object.keys(lock.packages))) {
     throw new PrepareInputError("Disallowed lockfile package");
   }
   const origins = new Set(registryOrigins);
   const packageNames = new Set<string>();
+  const registryKeys = new Set<string>();
   for (const [key, tuple] of Object.entries(lock.packages)) {
-    const name = readTupleName(key, tuple, lock.workspaces, origins);
-    if (name === undefined) throw new PrepareInputError("Disallowed lockfile package");
-    packageNames.add(name);
+    const pkg = readPackageTuple(key, tuple, lock.workspaces, origins);
+    if (pkg === undefined) throw new PrepareInputError("Disallowed lockfile package");
+    packageNames.add(pkg.name);
+    if (pkg.registryKey !== undefined) registryKeys.add(pkg.registryKey);
   }
-  return { catalogs: readCatalogs(lock), overrides: readLockedOverrides(lock, packageNames) };
+  return {
+    catalogs: readCatalogs(lock),
+    overrides: readLockedOverrides(lock, packageNames),
+    registryKeys,
+    patches: readPatchMap(lock["patchedDependencies"], registryKeys),
+  };
 }
 
 function checkManifestSize(bytes: Uint8Array, maxBytes: number): void {
@@ -304,9 +323,6 @@ export function validateDependencyInputs(
   if (rootManifest === null) throw new PrepareInputError("Root package.json is missing");
   checkManifestSize(rootManifest, limits.manifestBytes);
   const { fields: root, keysOf } = parseManifest(rootManifest);
-  if (Object.hasOwn(root, "patchedDependencies")) {
-    throw new PrepareInputError("Patched dependencies are unsupported");
-  }
   const members = validateMembers(inputs.members, parseMemberPatterns(root["workspaces"]), limits);
   const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes);
   validateLockedWorkspaces(
@@ -315,10 +331,17 @@ export function validateDependencyInputs(
   );
   validateWorkspaceManifest(root, lock.workspaces[""]);
   for (const { path, manifest } of members) {
-    validateWorkspaceManifest(parseManifest(manifest).fields, lock.workspaces[path]);
+    const { fields } = parseManifest(manifest);
+    if (Object.hasOwn(fields, "patchedDependencies"))
+      throw new PrepareInputError("Workspace members cannot declare patched dependencies");
+    validateWorkspaceManifest(fields, lock.workspaces[path]);
   }
   const policy = validateLockedPackages(lock, origins);
   validateManifestCatalogs(root, policy.catalogs);
   validateManifestOverrides(root, keysOf, policy.overrides);
-  return { lockfile, rootManifest, members };
+  const rootPatches = readPatchMap(root["patchedDependencies"], policy.registryKeys);
+  // The typed API requires patches, but older in-process providers omit it.
+  const supplied = Object.hasOwn(inputs, "patches") ? inputs.patches : [];
+  const patches = validatePatches(rootPatches, policy.patches, supplied, limits);
+  return { lockfile, rootManifest, members, patches };
 }

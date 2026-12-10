@@ -1,8 +1,16 @@
 import { CacheKeySchema } from "@cell/contract";
-import { type CacheKeyInputs, deriveCacheKey, registryIdentity } from "@cell/executor";
+import {
+  type CacheKeyInputs,
+  computePatchSetDigest,
+  deriveCacheKey,
+  registryIdentity,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
+import { Buffer } from "node:buffer";
 
 import { bytes, digest } from "./fixture.js";
+
+const emptyPatchDigest = "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc";
 
 const keyInputs: CacheKeyInputs = {
   lockfileBytes: Uint8Array.of(0, 255, 10),
@@ -12,13 +20,14 @@ const keyInputs: CacheKeyInputs = {
   arch: "amd64",
   kind: "check",
   registryIdentity: "registry",
+  patchSetDigest: Buffer.from(emptyPatchDigest, "hex"),
 };
 
 // Kills: wrong domain, field order, width, endian, or text encoding of raw lockfile bytes.
 test("the cache key matches the raw-byte golden vector", () => {
   const key = deriveCacheKey(keyInputs);
   expect(CacheKeySchema.safeParse(key).success).toBe(true);
-  expect(key).toBe("cbbd533a8bc0ec89caf3f13228eeb43ca52acf4b66d3cadf38b685cfb43db3db");
+  expect(key).toBe("047ea3f0604184831e32dc8d3624e6075d7a61e0ea5419d924399888b8af778c");
   expect(
     deriveCacheKey({ ...keyInputs, lockfileBytes: bytes(digest(keyInputs.lockfileBytes)) }),
   ).not.toBe(key);
@@ -32,11 +41,46 @@ const flips: CacheKeyInputs[] = [
   { ...keyInputs, arch: "arm64" },
   { ...keyInputs, kind: "build" },
   { ...keyInputs, registryIdentity: "replacement" },
+  { ...keyInputs, patchSetDigest: new Uint8Array(32) },
 ];
 
-// Kills: dropping any of the seven key inputs, including sandbox OS and lease kind.
+// Kills: dropping any of the eight key inputs, including sandbox OS, lease kind or patches.
 test.each(flips)("changing any key input changes the cache key", (input) => {
   expect(deriveCacheKey(input)).not.toBe(deriveCacheKey(keyInputs));
+});
+
+// Kills: hashing no bytes, a text count, or a hex encoding instead of eight zero bytes.
+test("the empty patch set has the fixed 32-byte digest", () => {
+  const digest = computePatchSetDigest([]);
+  expect(digest).toHaveLength(32);
+  expect(Buffer.from(digest).toString("hex")).toBe(emptyPatchDigest);
+});
+
+// Kills: sorting UTF-16 code units, counting characters, or encoding file hashes as text.
+test("the patch-set digest matches a UTF-8 byte-order golden vector", () => {
+  const first = { key: "\uE000", path: "patches/café.patch", bytes: Uint8Array.of(0, 255) };
+  const second = { key: "\u{10000}", path: "other.patch", bytes: Uint8Array.of(10) };
+  for (const entries of [
+    [first, second],
+    [second, first],
+  ]) {
+    expect(Buffer.from(computePatchSetDigest(entries)).toString("hex")).toBe(
+      "b8669fd607e442e1ee2422bd6151b1a26f8ee89b25b73fe47f2f464c5ff1c4db",
+    );
+  }
+});
+
+// Kills: leaving the key, path, or raw file content out of the patch-set digest.
+test("every patch entry field contributes to its digest", () => {
+  const entry = { key: "gear@1.2.3", path: "gear.patch", bytes: bytes("old") };
+  const baseline = computePatchSetDigest([entry]);
+  for (const changed of [
+    { ...entry, key: "gear@1.2.4" },
+    { ...entry, path: "other.patch" },
+    { ...entry, bytes: bytes("new") },
+  ]) {
+    expect(computePatchSetDigest([changed])).not.toEqual(baseline);
+  }
 });
 
 // Kills: replacing length prefixes with concatenation.

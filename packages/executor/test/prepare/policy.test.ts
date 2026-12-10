@@ -37,6 +37,7 @@ function check({
       lockfile: { name: "bun.lock", bytes: lock },
       rootManifest: manifest instanceof Uint8Array ? manifest : encode(manifest),
       members: [{ path, manifest: member instanceof Uint8Array ? member : encode(member) }],
+      patches: [],
     },
     digest(lock),
     [origin],

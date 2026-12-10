@@ -35,6 +35,7 @@ export {
 } from "./lease/runtime.js";
 export {
   type CacheKeyInputs,
+  computePatchSetDigest,
   deriveCacheKey,
   type RegistryConfig,
   registryIdentity,

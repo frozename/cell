@@ -11,7 +11,7 @@ import type {
   ValidatedInputs,
 } from "@cell/executor";
 
-import { deriveCacheKey, TupleLocks } from "@cell/executor";
+import { computePatchSetDigest, deriveCacheKey, TupleLocks } from "@cell/executor";
 
 import { digest, inputs, lockfile, memberPaths, origin } from "./fixture.js";
 
@@ -177,6 +177,7 @@ export function scenario(): Scenario {
       bun: ctx.bun,
       kind: ctx.kind,
       registryIdentity: preparer.registryIdentity,
+      patchSetDigest: computePatchSetDigest([]),
     }),
   };
   const views = { namespace: tuple.namespace, cacheKey: tuple.cacheKey, members: memberPaths };

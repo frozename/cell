@@ -4,7 +4,7 @@ import type { LeaseRuntimeResult } from "../lease/runtime.js";
 import type { TupleLocks } from "./locks.js";
 
 import { execErrors } from "../exec/core.js";
-import { deriveCacheKey } from "./cache-key.js";
+import { computePatchSetDigest, deriveCacheKey } from "./cache-key.js";
 import { type DependencyInputLimits, validateDependencyInputs } from "./lockfile.js";
 import {
   type CacheTuple,
@@ -201,6 +201,7 @@ async function prepare(ctx: WithPreparer): Promise<PrepareResult> {
     bun,
     kind,
     registryIdentity: preparer.registryIdentity,
+    patchSetDigest: computePatchSetDigest(inputs.patches),
   });
   const tuple = { client, namespace, cacheKey };
   const views = { namespace, cacheKey, members: inputs.members.map(({ path }) => path) };

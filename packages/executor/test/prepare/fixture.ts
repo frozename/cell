@@ -50,6 +50,7 @@ export const inputs = {
       manifest: bytes('{"name":"@demo/beta","dependencies":{"tiny-gear":"1.2.3"}}'),
     },
   ],
+  patches: [],
 } satisfies DependencyInputs;
 
 // Generated with Bun 1.4.3 using install --ignore-scripts --lockfile-only --linker isolated.
@@ -62,4 +63,5 @@ export const workspaceInputsV2 = {
     path,
     manifest: readFileSync(new URL(`${path}/manifest.json`, workspaceFixture)),
   })),
+  patches: [],
 } satisfies DependencyInputs;

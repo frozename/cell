@@ -62,7 +62,7 @@ const malformed = [
   '{"lockfileVersion":"1","workspaces":{},"packages":{}}',
   '{"lockfileVersion":1,/* comment */"workspaces":{},"packages":{}}',
   '{"lockfileVersion":1,\n// comment\n"workspaces":{},"packages":{}}',
-  '{"lockfileVersion":1,"workspaces":{},"packages":{},"patchedDependencies":{}}',
+  '{"lockfileVersion":1,"workspaces":{},"packages":{},"patchedDependencies":null}',
   '{"lockfileVersion":1,"workspaces":{},"packages":{},"unknown":0}',
   '{"lockfileVersion":1,"workspaces":{,},"packages":{}}',
   '{"lockfileVersion":1,"workspaces":{},"packages":{"bad":[,]}}',
@@ -443,18 +443,25 @@ test("the declared member set cannot be a strict superset of lockfile members", 
   ).toThrow("Lockfile workspace members do not match");
 });
 
-// Kills: allowing prepares without a root manifest or silently accepting patchedDependencies.
-test("the root manifest must be present and must not declare patches", () => {
+// Kills: allowing prepares without a root manifest or accepting an unmatched patch map.
+test("the root manifest must be present and its patch map must match the lockfile", () => {
   expect(() =>
     validateDependencyInputs({ ...inputs, rootManifest: null }, requestDigest, [origin]),
   ).toThrow("Root package.json is missing");
   expect(() =>
     validateDependencyInputs(
-      { ...inputs, rootManifest: bytes('{"patchedDependencies":{}}') },
+      {
+        ...inputs,
+        rootManifest: bytes(
+          new TextDecoder()
+            .decode(inputs.rootManifest)
+            .replace("{", '{"patchedDependencies":{"tiny-gear@1.2.3":"gear.patch"},'),
+        ),
+      },
       requestDigest,
       [origin],
     ),
-  ).toThrow("Patched dependencies are unsupported");
+  ).toThrow("Manifest and lockfile patch maps do not match");
 });
 
 const caps = [
@@ -464,11 +471,13 @@ const caps = [
 ];
 
 // Kills: changing the default input limits.
-test("default lockfile, manifest and member caps match the prepare policy", () => {
+test("default lockfile, manifest, member and patch caps match the prepare policy", () => {
   expect(DEFAULT_DEPENDENCY_INPUT_LIMITS).toEqual({
     lockfileBytes: 32 * 1024 * 1024,
     manifestBytes: 1024 * 1024,
     memberCount: 512,
+    patchFileBytes: 1024 * 1024,
+    patchTotalBytes: 8 * 1024 * 1024,
   });
 });
 

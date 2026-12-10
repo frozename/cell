@@ -12,12 +12,18 @@ export interface DependencyInputs {
   readonly lockfile: { readonly name: "bun.lock" | "bun.lockb"; readonly bytes: Uint8Array } | null;
   readonly rootManifest: Uint8Array | null;
   readonly members: readonly { readonly path: string; readonly manifest: Uint8Array }[];
+  readonly patches: readonly { readonly path: string; readonly bytes: Uint8Array }[];
 }
 
 export interface ValidatedInputs {
   readonly lockfile: { readonly name: "bun.lock"; readonly bytes: Uint8Array };
   readonly rootManifest: Uint8Array;
   readonly members: DependencyInputs["members"];
+  readonly patches: readonly {
+    readonly key: string;
+    readonly path: string;
+    readonly bytes: Uint8Array;
+  }[];
 }
 
 export interface DependencyViews {

@@ -11,6 +11,7 @@ export interface CacheKeyInputs {
   readonly arch: string;
   readonly kind: SandboxKind;
   readonly registryIdentity: string;
+  readonly patchSetDigest: Uint8Array;
 }
 
 export interface RegistryConfig {
@@ -20,19 +21,41 @@ export interface RegistryConfig {
 }
 
 export function deriveCacheKey(input: CacheKeyInputs): CacheKey {
-  const { lockfileBytes, bun, imageDigest, os, arch, kind, registryIdentity } = input;
+  const { lockfileBytes, bun, imageDigest, os, arch, kind, registryIdentity, patchSetDigest } =
+    input;
   const encoder = new TextEncoder();
   const fields = [
     lockfileBytes,
     ...[bun, imageDigest, os, arch, kind, registryIdentity].map((value) => encoder.encode(value)),
+    patchSetDigest,
   ];
-  const hash = createHash("sha256").update("cell.prepare.cacheKey.v1\0");
+  const hash = createHash("sha256").update("cell.prepare.cacheKey.v2\0");
+  appendFields(hash, fields);
+  return hash.digest("hex");
+}
+
+function appendFields(hash: ReturnType<typeof createHash>, fields: readonly Uint8Array[]): void {
   const length = Buffer.alloc(8);
   for (const field of fields) {
     length.writeBigUInt64BE(BigInt(field.byteLength));
     hash.update(length).update(field);
   }
-  return hash.digest("hex");
+}
+
+export function computePatchSetDigest(
+  entries: readonly { key: string; path: string; bytes: Uint8Array }[],
+): Uint8Array {
+  const ordered = entries
+    .map(({ key, path, bytes }) => ({ key: Buffer.from(key, "utf8"), path, bytes }))
+    .sort((left, right) => Buffer.compare(left.key, right.key));
+  const count = Buffer.alloc(8);
+  count.writeBigUInt64BE(BigInt(ordered.length));
+  const hash = createHash("sha256").update(count);
+  for (const { key, path, bytes } of ordered) {
+    appendFields(hash, [key, Buffer.from(path, "utf8")]);
+    hash.update(createHash("sha256").update(bytes).digest());
+  }
+  return hash.digest();
 }
 
 function registryUrl(value: string): URL {
