@@ -37,6 +37,7 @@ export {
   type CacheKeyInputs,
   computePatchSetDigest,
   deriveCacheKey,
+  derivePrepareNamespace,
   type RegistryConfig,
   registryIdentity,
 } from "./prepare/cache-key.js";

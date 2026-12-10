@@ -3,6 +3,7 @@ import type { ManifestEntry, NodeSandboxRefusal, SandboxExecClaimsV1 } from "@ce
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
+import { SqliteDependencyCacheStore } from "./dependency-cache-store.js";
 import { LeaseActivityStore } from "./lease-activity.js";
 import { FIND_VISIBLE_EVENT, INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
@@ -152,6 +153,7 @@ async function probeWorkspacePublish(
 export class LeaseStore {
   readonly activity: LeaseActivityStore;
   readonly workspaceGc: WorkspaceGcStore;
+  readonly dependencyCache: SqliteDependencyCacheStore;
   private readonly db: Database;
   private readonly clock: () => number;
   private workspaceRecovery: "pending" | "running" | "complete" = "pending";
@@ -161,6 +163,7 @@ export class LeaseStore {
     this.clock = clock;
     this.db = new Database(path, { create: true, strict: true });
     this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+    this.dependencyCache = new SqliteDependencyCacheStore(this.db);
     this.activity = new LeaseActivityStore(
       this.db,
       this.mutate.bind(this),
@@ -263,8 +266,9 @@ export class LeaseStore {
   }
 
   private deleteWorkspace(id: string): void {
-    // Only the snapshot record is removed. The retained tree belongs to workspace GC.
+    // The retained tree belongs to workspace GC.
     this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
+    this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [id]);
   }
 
   private endMissingUnit(id: string, now: number): void {

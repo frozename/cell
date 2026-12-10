@@ -3,6 +3,7 @@ import type { DataPlaneError, PrepareRequest, PrepareResponse, SandboxKind } fro
 import type { LeaseRuntimeResult } from "../lease/runtime.js";
 import type { TupleLocks } from "./locks.js";
 
+import { needsRetirement } from "../backend.js";
 import { execErrors } from "../exec/core.js";
 import { computePatchSetDigest, deriveCacheKey } from "./cache-key.js";
 import { type DependencyInputLimits, validateDependencyInputs } from "./lockfile.js";
@@ -208,13 +209,6 @@ async function prepare(ctx: WithPreparer): Promise<PrepareResult> {
   const run = { ...ctx, inputs, tuple, views };
   if (quarantined(run)) return failed(unavailable);
   return (await sharedHit(run)) ?? (await exclusivePrepare(run));
-}
-
-function needsRetirement(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.message === "slot must be retired" || error.message.startsWith("slot must be retired:"))
-  );
 }
 
 export async function runPrepare(ctx: RunPrepareContext): Promise<PrepareResult> {

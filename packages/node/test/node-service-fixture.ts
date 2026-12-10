@@ -2,6 +2,7 @@ import type { AcquireRequest, AcquireResponse, DataPlaneVerb } from "@cell/contr
 import type {
   ArchiveEntry,
   BackendProbe,
+  DependencyPreparer,
   InspectedEntry,
   IsolationBackend,
   IsolationChild,
@@ -9,6 +10,7 @@ import type {
   IsolationLeaseOptions,
   IsolationSpawnOptions,
   IsolationUnit,
+  PrepareNetwork,
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
@@ -43,6 +45,9 @@ type BackendState = {
   removals: string[];
   installed: ArchiveEntry[];
   onMeasure?: (id: string) => Promise<undefined>;
+  dependencies?: DependencyPreparer;
+  classPrepareNetwork?: PrepareNetwork;
+  dataPlanePrepareNetwork?: PrepareNetwork;
   received: number[][];
   spawnHold?: Latch;
   spawned: Latch;
@@ -70,6 +75,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
       if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
       const exited = Promise.withResolvers<IsolationExit>();
       return Promise.resolve({
+        ...(state.dependencies === undefined ? {} : { dependencies: state.dependencies }),
         workspaceApplier: {
           inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve([]),
           removeEntries: (): Promise<void> => Promise.resolve(),
@@ -160,7 +166,16 @@ export function configure(databasePath: string): {
       ...base.deps.admission,
       catalogue: () => ({
         ...catalogue(),
-        classes: [{ ...selectedClass, limits: { ...selectedClass.limits, outputMaxBytes: 1024 } }],
+        classes: [
+          {
+            ...selectedClass,
+            network: {
+              ...selectedClass.network,
+              prepare: controls.classPrepareNetwork ?? selectedClass.network.prepare,
+            },
+            limits: { ...selectedClass.limits, outputMaxBytes: 1024 },
+          },
+        ],
       }),
     },
     execVerbs: () => [...verbs],
@@ -169,6 +184,9 @@ export function configure(databasePath: string): {
       root: "/workspace",
       toolchains: { bun: ["1.4.3"] },
       implementedVerbs: verbs,
+      ...(controls.dataPlanePrepareNetwork === undefined
+        ? {}
+        : { prepareNetwork: controls.dataPlanePrepareNetwork }),
     }),
     hasMaintenanceGrant: (client) => maintenance.has(client),
     allowedEnv: new Set(["CI"]),

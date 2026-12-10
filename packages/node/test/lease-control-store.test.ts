@@ -13,7 +13,7 @@ test("a fresh v6 outbox enforces event shape and foreign-key constraints", () =>
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using db = new Database(database.path);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
   db.run("PRAGMA foreign_keys = ON");
   const insert = db.query(
     "INSERT INTO events (leaseId, client, kind, reason, atS, cursor) VALUES (?, 'c', ?, ?, 100, ?)",
@@ -180,7 +180,7 @@ test("v5 outbox migration preserves leases, events and their positions", () => {
   expect(before).toHaveLength(3);
 
   const migrated = new LeaseStore(database.path, clock);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(db.query("PRAGMA index_info(client_events)").all()).toEqual([
     { seqno: 0, cid: 2, name: "client" },

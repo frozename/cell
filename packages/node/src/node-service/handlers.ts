@@ -28,6 +28,7 @@ export function createHandlers(
         if (request.verb === "sync-apply") {
           return await runtime.syncApply({ ...request.args, entries: request.entries });
         }
+        if (request.verb === "prepare") return await runtime.prepare(request.args);
         return { ok: false, error: errors.implementation };
       },
     ),
