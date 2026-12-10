@@ -38,7 +38,10 @@ export type WorkspacePublisher = (
 ) => Promise<{ commit(): boolean }>;
 
 /** Stage the manifest and return the synchronous admission check for tree publication. */
-export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<() => boolean>;
+export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<{
+  admit(): boolean;
+  commit(signal: AbortSignal): Promise<void>;
+}>;
 
 /**
  * Remove old entries before installing replacements. Extraction must use no-follow,
@@ -51,6 +54,7 @@ export interface WorkspaceApplier {
    * Stage entries without changing the workspace, then run the optional prepare hook.
    * Immediately before authorizing publication, call its admission check. False
    * discards the stage without changing the tree or committing the manifest.
+   * The operation must stop mutating and settle promptly when signal aborts.
    * Keep exclusive writer access from the first mutation through the manifest commit.
    * For Linux, atomicity means no in-unit process can observe a partially published
    * tree during the pause, not that failures roll back published entries.
@@ -59,8 +63,7 @@ export interface WorkspaceApplier {
     remove: readonly string[],
     entries: readonly ArchiveEntry[],
     signal: AbortSignal,
-    commit: (signal: AbortSignal) => Promise<void>,
-    prepare?: PrepareWorkspacePublication,
+    prepare: PrepareWorkspacePublication,
   ): Promise<void>;
 }
 
@@ -482,21 +485,17 @@ export class WorkspaceSync {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.applier.applyBatch !== undefined) {
-      let manifest: { commit(): boolean } | undefined;
-      await this.applier.applyBatch(
-        plan.response.remove,
-        entries,
-        signal,
-        (active) => {
-          this.checkLease(leaseState, active);
-          if (manifest?.commit() !== true) reject();
-          return Promise.resolve();
-        },
-        async (active) => {
-          manifest = await this.stageManifest(plan, leaseState, active);
-          return (): boolean => this.canPublish(leaseState, active);
-        },
-      );
+      await this.applier.applyBatch(plan.response.remove, entries, signal, async (active) => {
+        const manifest = await this.stageManifest(plan, leaseState, active);
+        return {
+          admit: (): boolean => this.canPublish(leaseState, active),
+          commit: (commitSignal): Promise<void> => {
+            this.checkLease(leaseState, commitSignal);
+            if (!manifest.commit()) reject();
+            return Promise.resolve();
+          },
+        };
+      });
       return;
     }
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);

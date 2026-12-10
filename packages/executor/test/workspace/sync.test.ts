@@ -587,3 +587,43 @@ test("commits a prepared snapshot on success", async () => {
   await applySync(sync, "lease", plan.planId, 10, reader([entry]));
   expect(published).toBe(true);
 });
+
+// Kills: omitting the lease check immediately before the staged manifest commit.
+test("an inactive lease cannot commit after admission", async () => {
+  let active = true;
+  let committed = false;
+  const sync = new WorkspaceSync(
+    () => 0,
+    () => "plan",
+    {
+      removeEntries: (): Promise<void> => Promise.resolve(),
+      installEntries: (): Promise<void> => Promise.resolve(),
+      applyBatch: async (_remove, _entries, signal, prepare): Promise<void> => {
+        const transaction = await prepare(signal);
+        expect(transaction.admit()).toBe(true);
+        active = false;
+        await transaction.commit(signal);
+      },
+    },
+    () =>
+      Promise.resolve({
+        commit: () => {
+          committed = true;
+          return true;
+        },
+      }),
+    [],
+    true,
+  );
+  const plan = planSync(
+    sync,
+    "lease",
+    () => ({ state: active ? "active" : "released", expiresAt: 100 }),
+    [file],
+  );
+  expect(await failure(applySync(sync, "lease", plan.planId, 10, reader([entry])))).toBeInstanceOf(
+    SyncLeaseInvalid,
+  );
+  expect(committed).toBe(false);
+  expect(sync.isReady()).toBe(false);
+});

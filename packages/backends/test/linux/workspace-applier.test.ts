@@ -405,7 +405,7 @@ test.each(["abort", "release"] as const)(
   },
 );
 
-// Kills: late markers, early clearance, or resuming a unit when publication fails.
+// Kills: late markers, early clearance, or changing `if (unfinished || error instanceof WorkspaceHelperUnproven) controls.retire();` to `if (error instanceof WorkspaceHelperUnproven) controls.retire();`.
 test.each(["commit", "crash"] as const)(
   "a durable lease marker survives publication until manifest %s",
   async (outcome) => {
@@ -419,7 +419,7 @@ test.each(["commit", "crash"] as const)(
       await writeFile(join(state.workspace, "old"), "before");
       expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(false);
       const result = replacementSync(state.applier, lease, signal, async () => {
-        expect((await lstat(marker)).isFile()).toBe(true);
+        expect(await failure(lstat(marker))).toHaveProperty("code", "ENOENT");
         expect(await readdir(state.workspace)).toEqual(["old"]);
         return {
           commit: (): boolean => {
@@ -430,8 +430,13 @@ test.each(["commit", "crash"] as const)(
           },
         };
       });
-      if (outcome === "crash") expect(await failure(result)).toBe(interrupted);
-      else expect(await result).toEqual({ applied: 1, bytes: 3 });
+      if (outcome === "crash") {
+        expect(await failure(result)).toBe(interrupted);
+        expect(await rejectionReason(state.applier.removeEntries(["new"]))).toContain(
+          "slot must be retired",
+        );
+        expect((await readFile(state.argvLog, "utf8")).match(/^pause$/gm)).toEqual(["pause"]);
+      } else expect(await result).toEqual({ applied: 1, bytes: 3 });
       const unpaused = /^unpause$/m.test(await readFile(state.argvLog, "utf8"));
       expect(unpaused).toBe(outcome === "commit");
       await state.unit.cleanup();
@@ -564,14 +569,80 @@ test("installation and workspace removal sweep only the same lease's staging res
     expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("kept");
     await mkdir(ours, { mode: 0o700 });
     await writeFile(join(ours, "0"), "stale");
+    await writeFile(`${ours}.publish`, "", { mode: 0o600 });
     await state.unit.cleanup();
     const derived = join(state.parent, "sync");
     await mkdir(derived);
     await state.backend.removeWorkspaceTree("sync");
     expect(await failure(lstat(derived))).toHaveProperty("code", "ENOENT");
     expect(await failure(lstat(ours))).toHaveProperty("code", "ENOENT");
+    expect(await failure(lstat(`${ours}.publish`))).toHaveProperty("code", "ENOENT");
     expect(await readdir(stage)).toEqual([otherKey]);
     expect(await readFile(join(state.workspace, "result"), "utf8")).toBe("abc");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: starting a helper or creating a marker for an empty transaction.
+test("an empty sync commits without a helper", async () => {
+  const state = await fixture();
+  try {
+    const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
+    const sync = new WorkspaceSync(
+      () => 1,
+      () => "empty",
+      state.applier,
+      () => Promise.resolve({ commit: () => true }),
+    );
+    const plan = sync.plan("sync", lease, []);
+    expect(
+      await sync.apply("sync", lease, new AbortController().signal, plan.planId, 0, {
+        read: () => Promise.resolve({ bytes: 0, entries: [] }),
+      }),
+    ).toEqual({ applied: 0, bytes: 0 });
+    expect(await readFile(state.argvLog, "utf8")).not.toMatch(/^unshare$/m);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: retiring a lease after a clean post-permit removal failure instead of allowing a resync.
+test("a partial removal can be replanned on the same lease", async () => {
+  const state = await fixture();
+  const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
+  const dir = { path: "dir", type: "directory", mode: 0o700, size: 0, mtime: 0 } as const;
+  let id = 0;
+  try {
+    await mkdir(join(state.workspace, "dir"));
+    await writeFile(join(state.workspace, "dir", "untracked"), "x");
+    const sync = new WorkspaceSync(
+      () => 1,
+      () => String(id++),
+      state.applier,
+      () => Promise.resolve({ commit: () => true }),
+      [dir],
+      true,
+    );
+    const first = sync.plan("sync", lease, []);
+    const reader = {
+      read: (): Promise<{ bytes: number; entries: ArchiveEntry[] }> =>
+        Promise.resolve({ bytes: 0, entries: [] }),
+    };
+    expect(
+      await failure(
+        sync.apply("sync", lease, new AbortController().signal, first.planId, 0, reader),
+      ),
+    ).toBeInstanceOf(SyncReject);
+    expect(sync.isReady()).toBe(false);
+    expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(true);
+    await state.applier.removeEntries(["dir/untracked"]);
+    const retry = sync.plan("sync", lease, [], [dir]);
+    expect(
+      await sync.apply("sync", lease, new AbortController().signal, retry.planId, 0, reader),
+    ).toEqual({ applied: 0, bytes: 0 });
+    expect(sync.isReady()).toBe(true);
+    expect(await state.backend.hasUnfinishedWorkspacePublish("sync")).toBe(false);
   } finally {
     await cleanup(state.root);
   }

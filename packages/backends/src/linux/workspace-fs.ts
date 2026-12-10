@@ -213,6 +213,13 @@ export class WorkspaceFilesystem {
     }
   }
 
+  async markerStage(parentFd: number): Promise<number> {
+    this.mkdirIn(parentFd, ".stage", true);
+    const stageFd = await this.checkedStage(parentFd);
+    if (stageFd === undefined) throw new SyncUnavailable("workspace stage disappeared");
+    return stageFd;
+  }
+
   async openStage(parentFd: number, key: string): Promise<number> {
     this.mkdirIn(parentFd, ".stage", true);
     const stageFd = await this.checkedStage(parentFd);
@@ -241,7 +248,7 @@ export class WorkspaceFilesystem {
     if (!entry.isFile() || entry.nlink !== 1 || entry.uid !== getuid?.()) throw new SyncReject();
   }
 
-  async markPublish(stageFd: number, parentFd: number, key: string): Promise<boolean> {
+  async markPublish(stageFd: number, parentFd: number, key: string): Promise<void> {
     const created = this.native.openat(stageFd, component(`${key}.publish`), freshFileFlags, 0o600);
     if (created < 0 && this.native.errno() !== os.errno.EEXIST)
       filesystemFailure(this.native.errno());
@@ -254,7 +261,6 @@ export class WorkspaceFilesystem {
       await sync(stageFd);
       // A newly created .stage must survive a crash too.
       await sync(parentFd);
-      return created >= 0;
     } finally {
       this.closeFd(fd);
     }
@@ -332,6 +338,14 @@ export class WorkspaceFilesystem {
     this.removeEntry(stageFd, key);
   }
 
+  async syncFile(fd: number): Promise<void> {
+    await sync(fd);
+  }
+
+  async syncDirectory(fd: number): Promise<void> {
+    await sync(fd);
+  }
+
   moveEntry(fromFd: number, key: string, toFd: number, name: string): void {
     if (this.native.renameat(fromFd, component(key), toFd, component(name)) !== 0)
       filesystemFailure(this.native.errno());
@@ -398,6 +412,7 @@ export class WorkspaceFilesystem {
       }
       await chown(fileFd, owner.uid, owner.gid);
       await chmod(fileFd, mode);
+      await this.syncFile(fileFd);
     } finally {
       this.closeFd(fileFd);
     }

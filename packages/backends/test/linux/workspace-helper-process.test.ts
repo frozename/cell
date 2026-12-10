@@ -141,11 +141,16 @@ test("publication and manifest commit may run beyond the staging deadline", asyn
     if (state.applier.applyBatch === undefined) throw new Error("missing transaction support");
     let committed = false;
     const result = await failure(
-      state.applier.applyBatch(["old"], [], signal, async (active) => {
-        expect(active.aborted).toBe(false);
-        expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toBeNull();
-        committed = true;
-      }),
+      state.applier.applyBatch(["old"], [], signal, () =>
+        Promise.resolve({
+          admit: () => true,
+          commit: async (active) => {
+            expect(active.aborted).toBe(false);
+            expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toBeNull();
+            committed = true;
+          },
+        }),
+      ),
     );
     expect(result).toBeUndefined();
     expect(committed).toBe(true);
@@ -254,6 +259,42 @@ test("an unproven workspace transaction stays paused until teardown", async () =
     expect(await readFile(state.argvLog, "utf8")).toMatch(/^rm$/m);
   } finally {
     await state.unit.cleanup();
+    await cleanup(state.root);
+  }
+});
+
+// Kills: treating a post-commit marker-clear timeout as a failed publication or retiring its lease.
+test("a clear timeout after commit leaves the lease usable", async () => {
+  const state = await harness({
+    workspaceSync: true,
+    workspaceStagingTimeoutMs: 100,
+    workspaceClearScript: "/bin/sleep 1",
+  });
+  try {
+    const workspace = join(state.root, "workspaces", "lease");
+    await mkdir(workspace);
+    const unit = await state.backend.createLease({
+      kind: "terminal",
+      leaseId: "lease",
+      limits,
+      workspaceRoot: workspace,
+    });
+    const applier = unit.workspaceApplier;
+    if (applier?.applyBatch === undefined) throw new Error("missing transaction support");
+    let committed = false;
+    await applier.applyBatch(["old"], [], new AbortController().signal, () =>
+      Promise.resolve({
+        admit: () => true,
+        commit: () => {
+          committed = true;
+          return Promise.resolve();
+        },
+      }),
+    );
+    expect(committed).toBe(true);
+    expect((await (await spawnNormal(unit)).exited).rc).toBe(0);
+    expect(await state.backend.hasUnfinishedWorkspacePublish("lease")).toBe(true);
+  } finally {
     await cleanup(state.root);
   }
 });

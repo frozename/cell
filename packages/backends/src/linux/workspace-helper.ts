@@ -16,6 +16,8 @@ function target(path: string): { parts: string[]; name: string } {
   return { parts, name };
 }
 
+class MarkerlessFailure extends Error {}
+
 class WorkspaceTransaction {
   private readonly input = new WorkspaceInput();
   private readonly fs: WorkspaceFilesystem;
@@ -30,14 +32,8 @@ class WorkspaceTransaction {
   }
 
   private async permitPublish(stageFd: number, parentFd: number, key: string): Promise<void> {
-    const fresh = await this.fs.markPublish(stageFd, parentFd, key);
-    try {
-      await this.permit();
-    } catch (error) {
-      // EOF before authorization proves this batch never touched the live tree.
-      if (fresh) await this.fs.clearPublishMarker(stageFd, key);
-      throw error;
-    }
+    await this.permit();
+    await this.fs.markPublish(stageFd, parentFd, key);
   }
 
   private async removePaths(workspaceFd: number, paths: readonly string[]): Promise<void> {
@@ -49,6 +45,7 @@ class WorkspaceTransaction {
       if (parentFd < 0) continue;
       try {
         this.fs.removeEntry(parentFd, name);
+        await this.fs.syncDirectory(parentFd);
       } finally {
         this.fs.closeFd(parentFd);
       }
@@ -69,12 +66,12 @@ class WorkspaceTransaction {
     this.fs.setTimestamp(batchFd, key, entry.mtime);
   }
 
-  private publishEntry(
+  private async publishEntry(
     batchFd: number,
     workspaceFd: number,
     entry: InstallEntry,
     key: string,
-  ): void {
+  ): Promise<void> {
     const { parts, name } = target(entry.path);
     const parentFd = this.fs.pathParent(workspaceFd, parts);
     if (parentFd < 0) throw new SyncReject();
@@ -87,6 +84,7 @@ class WorkspaceTransaction {
         }
       }
       this.fs.moveEntry(batchFd, key, parentFd, name);
+      await this.fs.syncDirectory(parentFd);
     } finally {
       this.fs.closeFd(parentFd);
     }
@@ -103,6 +101,8 @@ class WorkspaceTransaction {
         await this.fs.directoryMode(dirFd, entry.mode);
         this.input.check();
         this.fs.setTimestamp(parentFd, name, entry.mtime);
+        await this.fs.syncDirectory(dirFd);
+        await this.fs.syncDirectory(parentFd);
       } finally {
         this.fs.closeFd(dirFd);
       }
@@ -130,7 +130,7 @@ class WorkspaceTransaction {
     ]) {
       await setImmediate();
       this.input.check();
-      this.publishEntry(batchFd, workspaceFd, entry, key);
+      await this.publishEntry(batchFd, workspaceFd, entry, key);
     }
     for (const { entry } of directories.reverse()) {
       this.input.check();
@@ -154,13 +154,49 @@ class WorkspaceTransaction {
     }
   }
 
+  private async removeOnly(
+    parentFd: number,
+    workspaceFd: number,
+    key: string,
+    paths: readonly string[],
+    track: boolean,
+  ): Promise<void> {
+    await this.permit();
+    let stageFd: number | undefined;
+    let markerless = false;
+    try {
+      if (track) {
+        try {
+          stageFd = await this.fs.markerStage(parentFd);
+          await this.fs.markPublish(stageFd, parentFd, key);
+        } catch (error) {
+          if (!(error instanceof SyncUnavailable) || !error.message.endsWith("ENOSPC")) throw error;
+          markerless = true;
+        }
+      }
+      try {
+        await this.removePaths(workspaceFd, paths);
+      } catch (error) {
+        if (markerless) throw new MarkerlessFailure();
+        throw error;
+      }
+    } finally {
+      if (stageFd !== undefined) this.fs.closeFd(stageFd);
+    }
+  }
+
   async apply(path: string, key: string, trackPublish: boolean): Promise<void> {
     const batch = await this.input.readBatch();
     const workspace = this.fs.openWorkspace(path);
     try {
-      if (batch.install.length === 0 && !trackPublish) {
-        await this.permit();
-        await this.removePaths(workspace.workspaceFd, batch.remove);
+      if (batch.install.length === 0) {
+        await this.removeOnly(
+          workspace.parentFd,
+          workspace.workspaceFd,
+          key,
+          batch.remove,
+          trackPublish,
+        );
         return;
       }
       await this.fs.preflight(workspace, {
@@ -206,7 +242,7 @@ async function run(fs: WorkspaceFilesystem): Promise<number> {
   const parentFd = fs.openParent(path);
   try {
     if (action === "pending" || action === "clear")
-      return (await fs.publishMarker(parentFd, key, action === "clear")) ? batchExit.unfinished : 0;
+      return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();
     await fs.sweepStage(parentFd, key);
     return 0;
@@ -215,23 +251,28 @@ async function run(fs: WorkspaceFilesystem): Promise<number> {
   }
 }
 
+function reportDiagnostic(error: unknown): void {
+  if (error instanceof SyncUnavailable) console.error(error.message);
+  else if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^[A-Z0-9_]{1,32}$/.test(error.code)
+  )
+    console.error(`workspace filesystem: ${error.code}`);
+  else console.error("workspace helper operation failed");
+}
+
 export async function workspaceHelperMain(filesystem: () => WorkspaceFilesystem): Promise<void> {
   try {
     exit(await run(filesystem()));
   } catch (error) {
+    if (error instanceof MarkerlessFailure) exit(batchExit.unproven);
     if (error instanceof SyncReject) exit(batchExit.reject);
     if (error instanceof SyncLeaseInvalid) exit(batchExit.cancelled);
     if (error instanceof SyncQuota) exit(batchExit.quota);
-    if (error instanceof SyncUnavailable) console.error(error.message);
-    else if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      typeof error.code === "string" &&
-      /^[A-Z0-9_]{1,32}$/.test(error.code)
-    )
-      console.error(`workspace filesystem: ${error.code}`);
-    else console.error("workspace helper operation failed");
+    reportDiagnostic(error);
     exit(batchExit.unavailable);
   }
 }

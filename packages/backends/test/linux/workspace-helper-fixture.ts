@@ -1,22 +1,57 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { statfs } from "node:fs/promises";
+import { appendFile, statfs } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
 
+function zeroSpaceFilesystem(): WorkspaceFilesystem {
+  const darwin = suffix === "dylib";
+  return new WorkspaceFilesystem({
+    library: darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6",
+    errnoSymbol: darwin ? "__error" : "__errno_location",
+    atCwd: darwin ? -2 : -100,
+    atRemoveDir: darwin ? 0x80 : 0x200,
+    atNoFollow: darwin ? 0x20 : 0x100,
+    freeSpace: () => Promise.resolve({ bavail: 0n, bsize: 4096n, ffree: 0n }),
+  });
+}
+
 export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
-  return suffix === "dylib"
-    ? new WorkspaceFilesystem({
-        library: "/usr/lib/libSystem.B.dylib",
-        errnoSymbol: "__error",
-        atCwd: -2,
-        atRemoveDir: 0x80,
-        atNoFollow: 0x20,
-        freeSpace: async (_parentFd, path) => await statfs(path, { bigint: true }),
-      })
-    : linuxWorkspaceFilesystem();
+  if (Bun.argv[5] === "zero-space") return zeroSpaceFilesystem();
+  const fs =
+    suffix === "dylib"
+      ? new WorkspaceFilesystem({
+          library: "/usr/lib/libSystem.B.dylib",
+          errnoSymbol: "__error",
+          atCwd: -2,
+          atRemoveDir: 0x80,
+          atNoFollow: 0x20,
+          freeSpace: async (
+            _parentFd,
+            path,
+          ): Promise<{ bavail: bigint; bsize: bigint; ffree: bigint }> =>
+            await statfs(path, { bigint: true }),
+        })
+      : linuxWorkspaceFilesystem();
+  if (Bun.argv[5] === "trace") {
+    const path = Bun.argv[3];
+    if (path === undefined) throw new Error("missing workspace");
+    const trace = join(dirname(path), "trace");
+    const syncFile = fs.syncFile.bind(fs);
+    const syncDirectory = fs.syncDirectory.bind(fs);
+    fs.syncFile = async (fd): Promise<void> => {
+      await syncFile(fd);
+      await appendFile(trace, "file\n");
+    };
+    fs.syncDirectory = async (fd): Promise<void> => {
+      await syncDirectory(fd);
+      await appendFile(trace, "directory\n");
+    };
+  }
+  return fs;
 }
 
 if (import.meta.main) await workspaceHelperMain(portableWorkspaceFilesystem);

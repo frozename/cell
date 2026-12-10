@@ -85,7 +85,6 @@ export class WorkspaceBatchGate {
 type IsolatedBatch = (
   batch: WorkspaceUpload,
   signal: AbortSignal | undefined,
-  commit?: (signal: AbortSignal) => Promise<void>,
   prepare?: PrepareWorkspacePublication,
 ) => Promise<void>;
 
@@ -120,12 +119,12 @@ async function changePause(
 
 export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
   const { leaseId, gate } = controls;
-  return async (batch, signal, commit, prepare): Promise<void> => {
+  return async (batch, signal, prepare): Promise<void> => {
     controls.assertAvailable();
     const changes = batch.remove.length !== 0 || batch.install.length !== 0;
-    if (!changes && commit === undefined) return;
+    if (!changes && prepare === undefined) return;
     await gate.apply(leaseId, signal, async (active) => {
-      await pausedBatch(controls, batch, changes, active, commit, prepare);
+      await pausedBatch(controls, batch, changes, active, prepare);
     });
   };
 }
@@ -135,39 +134,57 @@ async function pausedBatch(
   batch: WorkspaceUpload,
   changes: boolean,
   signal: AbortSignal,
-  commit: ((signal: AbortSignal) => Promise<void>) | undefined,
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<void> {
   const { leaseId, workspace, command, timeoutMs } = controls;
   let unfinished = false;
+  let helperFinished = false;
   const guarded: PrepareWorkspacePublication | undefined =
     prepare === undefined
       ? undefined
-      : async (active) => {
-          const admit = await prepare(active);
-          return (): boolean => {
-            unfinished = admit();
-            return unfinished;
+      : async (active): ReturnType<PrepareWorkspacePublication> => {
+          const transaction = await prepare(active);
+          return {
+            ...transaction,
+            admit: (): boolean => {
+              unfinished = transaction.admit();
+              return unfinished;
+            },
           };
         };
   await whilePaused(
     (action) => changePause(controls, action),
     async () => {
-      if (changes || guarded !== undefined) {
+      let transaction: Awaited<ReturnType<PrepareWorkspacePublication>> | undefined;
+      if (changes) {
         const action = guarded === undefined ? "apply" : "publish";
         const request = command(helperArguments(action, workspace, leaseId));
-        await runWorkspaceHelper({ ...request, timeoutMs }, batch, signal, guarded);
+        transaction = await runWorkspaceHelper({ ...request, timeoutMs }, batch, signal, guarded);
+        helperFinished = true;
+      } else if (guarded !== undefined) {
+        transaction = await guarded(signal);
+        if (!transaction.admit()) throw new SyncLeaseInvalid();
       }
       checkWorkspaceLease(signal);
-      if (commit !== undefined) await untilWorkspaceAbort(signal, commit(signal));
-      if (guarded !== undefined)
-        await workspaceMarkerAction("clear", dirname(workspace), leaseId, command, controls.run);
+      if (transaction !== undefined) await untilWorkspaceAbort(signal, transaction.commit(signal));
       unfinished = false;
-      checkWorkspaceLease(signal);
+      if (changes && guarded !== undefined) {
+        await workspaceMarkerAction(
+          "clear",
+          dirname(workspace),
+          leaseId,
+          command,
+          controls.run,
+          timeoutMs,
+        ).catch((error: unknown) => {
+          console.error("workspace marker cleanup failed", error);
+        });
+      }
     },
-    () => !unfinished,
+    () => !unfinished || !helperFinished,
   ).catch((error: unknown) => {
-    if (unfinished || error instanceof WorkspaceHelperUnproven) controls.retire();
+    if ((unfinished && helperFinished) || error instanceof WorkspaceHelperUnproven)
+      controls.retire();
     throw error;
   });
 }
@@ -183,8 +200,8 @@ export function workspaceApplier(
     installEntries: async (entries, signal): Promise<void> => {
       await apply(workspaceUpload([], entries, remaining), signal);
     },
-    applyBatch: async (paths, entries, signal, commit, prepare): Promise<void> => {
-      await apply(workspaceUpload(paths, entries, remaining), signal, commit, prepare);
+    applyBatch: async (paths, entries, signal, prepare): Promise<void> => {
+      await apply(workspaceUpload(paths, entries, remaining), signal, prepare);
     },
   };
 }

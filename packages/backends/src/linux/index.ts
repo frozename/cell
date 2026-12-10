@@ -612,7 +612,14 @@ export class LinuxContainerBackend implements IsolationBackend {
   async hasUnfinishedWorkspacePublish(leaseId: string): Promise<boolean> {
     const parent = await realPath(this.workspaceRoot);
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
-    return await workspaceMarkerAction("pending", parent, leaseId, command, this.run);
+    return await workspaceMarkerAction(
+      "pending",
+      parent,
+      leaseId,
+      command,
+      this.run,
+      this.workspaceStagingTimeoutMs,
+    );
   }
   async removeWorkspaceTree(leaseId: string): Promise<void> {
     const path = join(this.workspaceRoot, safeLeaseName(leaseId).slice("cell-".length));
@@ -620,6 +627,14 @@ export class LinuxContainerBackend implements IsolationBackend {
     const swept = await this.run(this.base(helperArguments("sweep", parent, leaseId)));
     if (swept.code !== 0 || swept.timedOut)
       throw podmanFailure("Podman workspace stage removal", swept);
+    await workspaceMarkerAction(
+      "clear",
+      parent,
+      leaseId,
+      (argv) => this.base(argv),
+      this.run,
+      this.workspaceStagingTimeoutMs,
+    );
     const removed = await this.run(
       this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
         timeoutMs: 30_000,
