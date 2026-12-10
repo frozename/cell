@@ -63,6 +63,7 @@ export const wireSchemas = {
   "exec.claims": contract.SandboxExecClaimsV1Schema,
   "exec.token": contract.ExecTokenSchema,
   "git.oid": contract.GitOidSchema,
+  "cache.key": contract.CacheKeySchema,
   "lease.id": contract.LeaseIdSchema,
   "lease.info": contract.LeaseSchema,
   "lease.outcome": contract.LeaseOutcomeSchema,

@@ -400,6 +400,20 @@ function* classCases(): Generator<SemanticCase> {
     }
   }
 
+  for (const [kind, valid] of [
+    ["check", true],
+    ["build", true],
+    ["terminal", false],
+    ["agent", false],
+  ] as const) {
+    const runtime = kind === "agent" ? "brokered" : "none";
+    const value = {
+      ...classDescriptor(kind, "linux-container", runtime),
+      network: { runtime, prepare: "registry" },
+    };
+    yield { kind: "sandbox.class", name: `prepare-registry/${kind}`, value, valid };
+  }
+
   for (const runtime of runtimePolicies)
     yield {
       kind: "network.policy",
