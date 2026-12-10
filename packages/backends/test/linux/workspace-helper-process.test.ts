@@ -263,6 +263,54 @@ test("an unproven workspace transaction stays paused until teardown", async () =
   }
 });
 
+// Kills: sweeping a batch while its helper exit is unproven.
+test("an unproven helper failure does not sweep staging", async () => {
+  const state = await setup("printf '\\002'; /bin/cat >/dev/null");
+  try {
+    if (state.applier.applyBatch === undefined) throw new Error("missing transaction support");
+    const unproven = new WorkspaceHelperUnproven("unproven exit");
+    expect(
+      await failure(
+        state.applier.applyBatch(["old"], [], new AbortController().signal, () =>
+          Promise.reject(unproven),
+        ),
+      ),
+    ).toBe(unproven);
+    expect(await readFile(state.argvLog, "utf8")).not.toMatch(/^sweep$/m);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: skipping the sweep after abort or replacing the abort error with sweep failure.
+test("a failed sweep preserves the abort error", async () => {
+  const state = await harness({
+    workspaceSync: true,
+    workspaceHelperScript: "/bin/sleep 0.3; exit 23",
+    workspaceSweepScript: "exit 23",
+    workspaceStagingTimeoutMs: 500,
+  });
+  try {
+    const workspace = join(state.root, "workspaces", "lease");
+    await mkdir(workspace);
+    const unit = await state.backend.createLease({
+      kind: "terminal",
+      leaseId: "lease",
+      limits,
+      workspaceRoot: workspace,
+    });
+    if (unit.workspaceApplier === undefined) throw new Error("missing workspace applier");
+    const abort = new AbortController();
+    const applied = failure(unit.workspaceApplier.removeEntries(["old"], abort.signal));
+    await Bun.sleep(100);
+    abort.abort();
+    expect(await applied).toBeInstanceOf(SyncLeaseInvalid);
+    expect((await readFile(state.argvLog, "utf8")).match(/^sweep$/gm)).toEqual(["sweep"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: treating a post-commit marker-clear timeout as a failed publication or retiring its lease.
 test("a clear timeout after commit leaves the lease usable", async () => {
   const state = await harness({

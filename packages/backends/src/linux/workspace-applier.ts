@@ -159,7 +159,7 @@ async function pausedBatch(
       if (changes) {
         const action = guarded === undefined ? "apply" : "publish";
         const request = command(helperArguments(action, workspace, leaseId));
-        transaction = await runWorkspaceHelper({ ...request, timeoutMs }, batch, signal, guarded);
+        transaction = await applyWithSweep(controls, request, batch, signal, guarded);
         helperFinished = true;
       } else if (guarded !== undefined) {
         transaction = await guarded(signal);
@@ -187,6 +187,41 @@ async function pausedBatch(
       controls.retire();
     throw error;
   });
+}
+
+async function applyWithSweep(
+  controls: WorkspaceLeaseControls,
+  request: CommandRequest,
+  batch: WorkspaceUpload,
+  signal: AbortSignal,
+  prepare: PrepareWorkspacePublication | undefined,
+): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
+  try {
+    return await runWorkspaceHelper(
+      { ...request, timeoutMs: controls.timeoutMs },
+      batch,
+      signal,
+      prepare,
+    );
+  } catch (error) {
+    if (!(error instanceof WorkspaceHelperUnproven)) {
+      await sweepFailedBatch(controls).catch((sweepError: unknown) => {
+        console.error("workspace stage cleanup failed", sweepError);
+      });
+    }
+    throw error;
+  }
+}
+
+async function sweepFailedBatch(controls: WorkspaceLeaseControls): Promise<void> {
+  const { command, leaseId, run, timeoutMs, workspace } = controls;
+  const result = await run({
+    ...command(helperArguments("sweep", dirname(workspace), leaseId)),
+    timeoutMs,
+    outputMaxBytes: 4096,
+  });
+  if (result.code !== 0 || result.timedOut)
+    throw podmanFailure("Podman workspace stage removal", result);
 }
 
 export function workspaceApplier(
