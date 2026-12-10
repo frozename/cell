@@ -58,7 +58,7 @@ function readPatchFiles(
     total += bytes.byteLength;
     if (total > limits.patchTotalBytes)
       throw new PrepareInputError("Patch files exceed total size limit");
-    files.set(path, bytes);
+    files.set(path, new Uint8Array(bytes));
   }
   for (const bytes of files.values()) validatePatchFile(bytes);
   return files;

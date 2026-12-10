@@ -7,7 +7,7 @@ const gitHeader = "diff --git ";
 const extendedHeaders = ["rename from ", "rename to ", "copy from ", "copy to "];
 const nullPath = "/dev/null";
 const digits = /^\d+$/u;
-const timestamp = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[.\d]{0,10} [+-]\d{4}$/u;
+const printableTarget = /^[\x21-\x7e]+$/u;
 
 function invalidHeader(): PrepareInputError {
   return new PrepareInputError("Invalid patch header or target");
@@ -15,7 +15,7 @@ function invalidHeader(): PrepareInputError {
 
 function validateTarget(target: string): void {
   // Targets are relative to the patched package directory, not the workspace root.
-  if (!isConfinedPatchPath(target) || target.includes('"') || target.includes("\t"))
+  if (!printableTarget.test(target) || !isConfinedPatchPath(target) || target.includes('"'))
     throw invalidHeader();
 }
 
@@ -32,19 +32,10 @@ function validateGitHeader(line: string): void {
   prefixedTarget(paths.slice(divider + 1), "b/");
 }
 
-function unifiedPath(line: string, header: string): string {
-  const field = line.slice(header.length);
-  const tab = field.indexOf("\t");
-  if (tab < 0) return field;
-  const suffix = field.slice(tab + 1);
-  if (suffix !== "" && !timestamp.test(suffix)) throw invalidHeader();
-  return field.slice(0, tab);
-}
-
 function validateUnifiedPair(oldLine: string, newLine: string | undefined): void {
   if (newLine?.startsWith(newHeader) !== true) throw invalidHeader();
-  const oldPath = unifiedPath(oldLine, oldHeader);
-  const newPath = unifiedPath(newLine, newHeader);
+  const oldPath = oldLine.slice(oldHeader.length);
+  const newPath = newLine.slice(newHeader.length);
   if (oldPath === nullPath && newPath === nullPath) throw invalidHeader();
   if (oldPath !== nullPath) prefixedTarget(oldPath, "a/");
   if (newPath !== nullPath) prefixedTarget(newPath, "b/");
@@ -76,6 +67,16 @@ function hunkBodyEnd(
       at += 1;
       continue;
     }
+    const following = lines[at + 1];
+    if (
+      line.startsWith(oldHeader) &&
+      following?.startsWith(newHeader) === true &&
+      (line.startsWith("--- a/") ||
+        line.startsWith("--- /dev/null") ||
+        following.startsWith("+++ b/") ||
+        following.startsWith("+++ /dev/null"))
+    )
+      validateUnifiedPair(line, following);
     switch (line.charAt(0)) {
       case " ":
         old -= 1;
@@ -111,7 +112,9 @@ function validateExtendedHeader(line: string): void {
 }
 
 export function validatePatchHeaders(text: string): void {
-  const lines = text.split(/\r?\n/u);
+  // Patch format v1 permits LF only, including in hunk content.
+  if (text.includes("\r")) throw invalidHeader();
+  const lines = text.split("\n");
   let found = false;
   for (let at = 0; at < lines.length; at += 1) {
     const line = lines[at] ?? "";

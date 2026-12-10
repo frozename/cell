@@ -12,6 +12,7 @@ export interface DependencyInputs {
   readonly lockfile: { readonly name: "bun.lock" | "bun.lockb"; readonly bytes: Uint8Array } | null;
   readonly rootManifest: Uint8Array | null;
   readonly members: readonly { readonly path: string; readonly manifest: Uint8Array }[];
+  /** UTF-8 patch files use LF only; CR and CRLF are rejected in v1. */
   readonly patches: readonly { readonly path: string; readonly bytes: Uint8Array }[];
 }
 

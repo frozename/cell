@@ -341,7 +341,9 @@ export function validateDependencyInputs(
   validateManifestOverrides(root, keysOf, policy.overrides);
   const rootPatches = readPatchMap(root["patchedDependencies"], policy.registryKeys);
   // The typed API requires patches, but older in-process providers omit it.
-  const supplied = Object.hasOwn(inputs, "patches") ? inputs.patches : [];
+  const candidate: unknown = inputs.patches;
+  const supplied = candidate === undefined ? [] : candidate;
+  if (!Array.isArray(supplied)) throw new PrepareInputError("Invalid patch files");
   const patches = validatePatches(rootPatches, policy.patches, supplied, limits);
   return { lockfile, rootManifest, members, patches };
 }
