@@ -37,12 +37,13 @@ export type DataPlaneOperation = {
   readonly clientId: string;
   readonly requiresReadyWorkspace: boolean;
   readonly exclusive: boolean;
+  readonly execId?: string;
 };
 
 type Terminated = "lease_invalid" | "preempted";
 type RecheckFailure = Terminated | "grant" | "implementation" | "quota";
 type Admission =
-  | { readonly ok: false; readonly code: RecheckFailure | "unavailable" }
+  | { readonly ok: false; readonly code: RecheckFailure | "unavailable" | "replay" }
   | {
       readonly ok: true;
       readonly signal: AbortSignal;
@@ -53,7 +54,9 @@ type Admission =
 export interface DataPlaneLeaseStore {
   lookup(leaseId: string): DataPlaneLease | undefined;
   // Under the same exclusion as lease transitions, pass the current record to check before
-  // testing readiness/conflicts and acquiring activity. Abort the signal on lease termination.
+  // testing readiness/conflicts. Then reject a reused execId as "replay" and atomically record
+  // a fresh ID with activity acquisition, retaining it through finish for the life of the lease.
+  // Abort the signal on lease termination.
   begin(
     operation: DataPlaneOperation,
     check: (current: DataPlaneLease | undefined) => RecheckFailure | undefined,
@@ -94,6 +97,10 @@ export type DataPlaneDependencies = {
   readonly leaseStore: DataPlaneLeaseStore;
   readonly hasMaintenanceGrant: (clientId: string) => boolean;
   readonly handlers: DataPlaneVerbHandlers;
+  /** Node-wide limit on reserved sync-apply wire bytes, held through dispatch. Defaults to 1 GiB. */
+  readonly bodyBudgetBytes?: number;
+  /** Elapsed time allowed separately for the header and for body framing through EOF. Defaults to 60 s. */
+  readonly readDeadlineMs?: number;
 };
 
 export type HandleDataPlaneInput = {

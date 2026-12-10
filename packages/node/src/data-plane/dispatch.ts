@@ -2,38 +2,53 @@ import type { RequestHeader, SandboxExecClaimsV1 } from "@cell/contract";
 
 import type { DataPlaneLease, HandleDataPlaneInput } from "./types.js";
 
-import { verifyExecToken } from "../credentials.js";
-import { exceedsCurrentLimits, type ParsedArgs, validateArguments } from "./arguments.js";
-import { applyPolicy, hasWorkspaceExclusion, isImplemented } from "./policy.js";
+import { type ExecLeaseBinding, verifyExecToken } from "../credentials.js";
+import {
+  exceedsCurrentLimits,
+  type ParsedArgs,
+  validateArguments,
+  validateBody,
+} from "./arguments.js";
+import { reserveSyncBody } from "./body-budget.js";
+import { applyPolicy, isImplemented, workspacePolicy } from "./policy.js";
 import { errors, failure, type Outcome, ReplyPipe } from "./result.js";
 import { readHeader, RequestPipe } from "./wire.js";
 
-type Authorized = { lease: DataPlaneLease; claims: SandboxExecClaimsV1 };
+type Authorized = {
+  lease: DataPlaneLease;
+  binding: ExecLeaseBinding;
+  claims: SandboxExecClaimsV1;
+};
 
 function authorize(
   { clientId, deps }: HandleDataPlaneInput,
   header: RequestHeader,
   lookup = (id: string): DataPlaneLease | undefined => deps.leaseStore.lookup(id),
 ): Authorized | "lease_invalid" | "preempted" | "grant" {
-  const bound: { lease?: DataPlaneLease } = {};
+  const bound: { value?: Omit<Authorized, "claims"> } = {};
   const verified = verifyExecToken({
     token: header.execToken,
     key: deps.execTokenKey,
     now: deps.now(),
     verb: header.verb,
-    lease(claims) {
+    resolveLeaseBinding(claims) {
       if (claims.node !== deps.node || claims.client !== clientId) return undefined;
       const lease = lookup(claims.leaseId);
       if (lease === undefined) return undefined;
-      bound.lease = lease;
-      return { ...lease, authenticatedClient: clientId, maintenanceGranted: false };
+      const binding = {
+        ...lease,
+        authenticatedClient: clientId,
+        // The grant is consulted after binding, lease state and verb grants.
+        get maintenanceGranted(): boolean {
+          return deps.hasMaintenanceGrant(clientId);
+        },
+      };
+      bound.value = { lease, binding };
+      return binding;
     },
-    hasMaintenanceGrant: () => deps.hasMaintenanceGrant(clientId),
   });
   if (!verified.ok) return verified.code === "reject" ? "grant" : verified.code;
-  return bound.lease === undefined
-    ? "lease_invalid"
-    : { lease: bound.lease, claims: verified.claims };
+  return bound.value === undefined ? "lease_invalid" : { ...bound.value, claims: verified.claims };
 }
 
 async function operate(
@@ -44,14 +59,17 @@ async function operate(
   output: ReplyPipe,
 ): Promise<Outcome> {
   const { deps, clientId } = input;
-  const exclusive = hasWorkspaceExclusion(args.verb);
+  const { exclusive, requiresReady } = workspacePolicy[args.verb];
+  const invocation =
+    args.verb === "exec" || args.verb === "run" ? { execId: args.args.execId } : {};
   const refreshed: { auth?: Authorized } = {};
   const activity = deps.leaseStore.begin(
     {
       leaseId: auth.lease.id,
       clientId,
       exclusive,
-      requiresReadyWorkspace: exclusive && args.verb !== "sync-plan" && args.verb !== "sync-apply",
+      requiresReadyWorkspace: requiresReady,
+      ...invocation,
     },
     (current) => {
       const checked = authorize(input, header, () => current);
@@ -71,7 +89,7 @@ async function operate(
         args,
         context: { lease: refreshed.auth.lease, signal: activity.signal },
         signedVerbs: refreshed.auth.claims.verbs,
-        hasMaintenanceGrant: () => deps.hasMaintenanceGrant(clientId),
+        binding: refreshed.auth.binding,
         handlers: deps.handlers,
         output,
       });
@@ -94,14 +112,25 @@ async function dispatch(
   const auth = authorize(input, parsed.header);
   if (typeof auth === "string") return failure(errors[auth]);
   if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
-  const args = await validateArguments(pipe, parsed.json, parsed.header, auth.lease);
+  const args = validateArguments(parsed.json, parsed.header, auth.lease);
   if (typeof args === "string") return failure(errors[args]);
-  return await operate(input, parsed.header, args, auth, output);
+  const release =
+    args.verb === "sync-apply"
+      ? reserveSyncBody(auth.lease.id, args.args.bytes, input.deps.bodyBudgetBytes)
+      : undefined;
+  if (args.verb === "sync-apply" && release === undefined) return failure(errors.bodyBudget);
+  try {
+    const validated = await validateBody(pipe, args, auth.lease);
+    if (typeof validated === "string") return failure(errors[validated]);
+    return await operate(input, parsed.header, validated, auth, output);
+  } finally {
+    release?.();
+  }
 }
 
 export async function handleDataPlane(input: HandleDataPlaneInput): Promise<number> {
   const output = new ReplyPipe(input);
-  const pipe = new RequestPipe(input.stdin);
+  const pipe = new RequestPipe(input.stdin, input.deps.readDeadlineMs);
   let outcome: Outcome;
   try {
     outcome = await dispatch(input, pipe, output);

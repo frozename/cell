@@ -2,6 +2,7 @@ import {
   type DataPlaneError,
   encodeDataPlaneError,
   formatTimeoutMarker,
+  type StreamResult,
   StreamResultSchema,
 } from "@cell/contract";
 
@@ -19,6 +20,9 @@ export const errors = {
   reject: { code: "reject", sshExit: 65, message: "Invalid request arguments or body" },
   quota: { code: "quota", sshExit: 65, message: "Request exceeds lease limits" },
   unavailable: { code: "unavailable", sshExit: 69, message: "Workspace unavailable" },
+  bodyBudget: { code: "unavailable", sshExit: 69, message: "Sync body capacity unavailable" },
+  bodyTimeout: { code: "unavailable", sshExit: 69, message: "Request body deadline exceeded" },
+  replay: { code: "reject", sshExit: 65, message: "Exec ID already used" },
   backend: { code: "unavailable", sshExit: 69, message: "Backend unavailable" },
   tool: { code: "tool_missing", sshExit: 69, message: "Requested toolchain not verified" },
   policy: { code: "reject", sshExit: 65, message: "Policy refused" },
@@ -37,8 +41,18 @@ export function failure(error: DataPlaneError): Outcome {
 const encoder = new TextEncoder();
 const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
 
-export function executionResult(request: DataPlaneExecRequest, value: unknown): Outcome {
-  const parsed = StreamResultSchema.safeParse(value);
+function unsignedZero(value: number): number {
+  return value === 0 || (typeof value === "number" && value < 0 && seconds.format(value) === "-0")
+    ? 0
+    : value;
+}
+
+export function executionResult(request: DataPlaneExecRequest, value: StreamResult): Outcome {
+  const parsed = StreamResultSchema.safeParse({
+    ...value,
+    secs: unsignedZero(value.secs),
+    cpuS: unsignedZero(value.cpuS),
+  });
   if (!parsed.success) return failure(errors.operation);
   const { rc, secs, cpuS, peakRssKiB, timedOut } = parsed.data;
   const timeout = timedOut

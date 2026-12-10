@@ -85,6 +85,12 @@ type Options = {
   maintenance?: boolean;
   ready?: boolean;
   busy?: boolean;
+  execIds?: Map<string, Set<string>>;
+  bodyBudgetBytes?: number;
+  readDeadlineMs?: number;
+  onPull?: (count: number) => void;
+  onCancel?: () => void;
+  eofAfterMs?: number;
   begin?: DataPlaneDependencies["leaseStore"]["begin"];
   handlers?: Partial<DataPlaneVerbHandlers>;
 };
@@ -104,18 +110,31 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
   const chunks = options.chunks.values();
   let pulls = 0;
   let admitting = false;
+  let eofTimer: ReturnType<typeof setTimeout> | undefined;
   const stdin = new ReadableStream<Uint8Array>(
     {
       pull(controller): void {
         pulls++;
+        options.onPull?.(pulls);
         const item = chunks.next();
-        if (item.done === true) controller.close();
-        else controller.enqueue(item.value);
+        if (item.done !== true) controller.enqueue(item.value);
+        else if (options.eofAfterMs === undefined) controller.close();
+        else
+          eofTimer = setTimeout(() => {
+            controller.close();
+          }, options.eofAfterMs);
+      },
+      cancel(): void {
+        clearTimeout(eofTimer);
+        options.onCancel?.();
       },
     },
     { highWaterMark: 0 },
   );
+  const execIds = options.execIds ?? new Map<string, Set<string>>();
   const deps: DataPlaneDependencies = {
+    ...(options.readDeadlineMs === undefined ? {} : { readDeadlineMs: options.readDeadlineMs }),
+    ...(options.bodyBudgetBytes === undefined ? {} : { bodyBudgetBytes: options.bodyBudgetBytes }),
     node: options.node ?? claims.node,
     execTokenKey: key,
     now(): number {
@@ -146,6 +165,12 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
           (operation.exclusive && options.busy === true)
         ) {
           return { ok: false, code: "unavailable" };
+        }
+        if (operation.execId !== undefined) {
+          const used = execIds.get(operation.leaseId) ?? new Set<string>();
+          if (used.has(operation.execId)) return { ok: false, code: "replay" };
+          used.add(operation.execId);
+          execIds.set(operation.leaseId, used);
         }
         return { ok: true, signal: new AbortController().signal, finish: () => undefined };
       },

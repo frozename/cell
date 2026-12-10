@@ -14,7 +14,7 @@ import { type ArchiveEntry, SyncQuota, SyncReject, TarArchiveReader } from "@cel
 
 import type { DataPlaneExecRequest, DataPlaneLease, DataPlaneStructuredRequest } from "./types.js";
 
-import { type RequestPipe, uniqueJsonKeys } from "./wire.js";
+import { ReadDeadlineExceeded, type RequestPipe, uniqueJsonKeys } from "./wire.js";
 
 type SyncApply = Extract<DataPlaneStructuredRequest, { verb: "sync-apply" }>;
 export type ParsedArgs =
@@ -177,18 +177,26 @@ async function inspectArchive(
   }
 }
 
-export async function validateArguments(
-  pipe: RequestPipe,
+export function validateArguments(
   json: string,
   header: RequestHeader,
   lease: DataPlaneLease,
-): Promise<ParsedArgs | Failure> {
+): ParsedArgs | Failure {
   if (!uniqueJsonKeys(json, false)) return "reject";
-  const args = parse(header, lease);
-  if (typeof args === "string") return args;
-  const body = await pipe
-    .body(args.verb === "sync-apply" ? args.args.bytes : 0)
-    .catch(() => undefined);
+  return parse(header, lease);
+}
+
+export async function validateBody(
+  pipe: RequestPipe,
+  args: ParsedArgs,
+  lease: DataPlaneLease,
+): Promise<ParsedArgs | Failure | "bodyTimeout"> {
+  let body: Uint8Array | undefined;
+  try {
+    body = await pipe.body(args.verb === "sync-apply" ? args.args.bytes : 0);
+  } catch (error) {
+    return error instanceof ReadDeadlineExceeded ? "bodyTimeout" : "reject";
+  }
   if (body === undefined) return "reject";
   return args.verb === "sync-apply" ? await inspectArchive(args, body, lease) : args;
 }

@@ -75,15 +75,16 @@ test("exec verification authenticates canonical bytes before claims", () => {
   const valid = issue();
   const [payload, tag] = valid.split(".");
   if (payload === undefined || tag === undefined) throw new Error("Invalid issued token");
-  expect(verifyExecToken({ token: valid, key: secret, lease, verb: "probe", now: 1000 }).ok).toBe(
-    true,
-  );
+  expect(
+    verifyExecToken({ token: valid, key: secret, leaseBinding: lease, verb: "probe", now: 1000 })
+      .ok,
+  ).toBe(true);
   const wrongTag = (tag.startsWith("A") ? "B" : "A") + tag.slice(1);
   expect(
     verifyExecToken({
       token: `${payload}.${wrongTag}`,
       key: secret,
-      lease,
+      leaseBinding: lease,
       verb: "probe",
       now: 1000,
     }),
@@ -93,59 +94,89 @@ test("exec verification authenticates canonical bytes before claims", () => {
     .replaceAll("/", "_")
     .replace(/=+$/, "");
   expect(
-    verifyExecToken({ token: `${altered}.${tag}`, key: secret, lease, verb: "probe", now: 1000 }),
+    verifyExecToken({
+      token: `${altered}.${tag}`,
+      key: secret,
+      leaseBinding: lease,
+      verb: "probe",
+      now: 1000,
+    }),
   ).toEqual(invalidLease);
 });
 
 // Kills: accepting an expired token, ignoring a shortened lease's deadline, allowing future issuance, or dropping lease/grant binding.
 test("exec verification enforces exclusive deadlines, issuance time, lease and grant binding", () => {
-  expect(verifyExecToken({ token: issue(), key: secret, lease, verb: "probe", now: 1200 }).ok).toBe(
-    false,
-  );
-  const oldToken = issue({ exp: 1201 }, 1201);
   expect(
-    verifyExecToken({ token: oldToken, key: secret, lease, verb: "probe", now: 1199 }).ok,
-  ).toBe(true);
-  expect(
-    verifyExecToken({ token: oldToken, key: secret, lease, verb: "probe", now: 1200 }),
-  ).toEqual(invalidLease);
-  expect(verifyExecToken({ token: issue(), key: secret, lease, verb: "exec", now: 1000 })).toEqual(
-    reject,
-  );
-  expect(
-    verifyExecToken({ token: issue(), key: secret, lease: undefined, verb: "probe", now: 1000 }),
-  ).toEqual(invalidLease);
-  expect(
-    verifyExecToken({
-      token: issue(),
-      key: secret,
-      lease: { ...lease, kind: "build" },
-      verb: "probe",
-      now: 1000,
-    }),
-  ).toEqual(invalidLease);
-  expect(
-    verifyExecToken({
-      token: issue(),
-      key: secret,
-      lease: { ...lease, id: "lease-b" },
-      verb: "probe",
-      now: 1000,
-    }),
-  ).toEqual(invalidLease);
-  expect(
-    verifyExecToken({ token: issue({ iat: 1001 }), key: secret, lease, verb: "probe", now: 1000 })
+    verifyExecToken({ token: issue(), key: secret, leaseBinding: lease, verb: "probe", now: 1200 })
       .ok,
   ).toBe(false);
+  const oldToken = issue({ exp: 1201 }, 1201);
   expect(
-    verifyExecToken({ token: issue({ iat: 1030 }), key: secret, lease, verb: "probe", now: 1000 })
+    verifyExecToken({ token: oldToken, key: secret, leaseBinding: lease, verb: "probe", now: 1199 })
       .ok,
+  ).toBe(true);
+  expect(
+    verifyExecToken({
+      token: oldToken,
+      key: secret,
+      leaseBinding: lease,
+      verb: "probe",
+      now: 1200,
+    }),
+  ).toEqual(invalidLease);
+  expect(
+    verifyExecToken({ token: issue(), key: secret, leaseBinding: lease, verb: "exec", now: 1000 }),
+  ).toEqual(reject);
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      leaseBinding: undefined,
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual(invalidLease);
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      leaseBinding: { ...lease, kind: "build" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual(invalidLease);
+  expect(
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      leaseBinding: { ...lease, id: "lease-b" },
+      verb: "probe",
+      now: 1000,
+    }),
+  ).toEqual(invalidLease);
+  expect(
+    verifyExecToken({
+      token: issue({ iat: 1001 }),
+      key: secret,
+      leaseBinding: lease,
+      verb: "probe",
+      now: 1000,
+    }).ok,
+  ).toBe(false);
+  expect(
+    verifyExecToken({
+      token: issue({ iat: 1030 }),
+      key: secret,
+      leaseBinding: lease,
+      verb: "probe",
+      now: 1000,
+    }).ok,
   ).toBe(false);
   expect(
     verifyExecToken({
       token: issue({ iat: 1031, exp: 1200 }),
       key: secret,
-      lease,
+      leaseBinding: lease,
       verb: "probe",
       now: 1000,
     }).ok,
@@ -158,7 +189,7 @@ test("exec verification rejects a different lease node", () => {
     verifyExecToken({
       token: issue(),
       key: secret,
-      lease: { ...lease, node: "node-b" },
+      leaseBinding: { ...lease, node: "node-b" },
       verb: "probe",
       now: 1000,
     }),
@@ -171,7 +202,7 @@ test("exec verification rejects a different lease client", () => {
     verifyExecToken({
       token: issue(),
       key: secret,
-      lease: { ...lease, client: "client-b" },
+      leaseBinding: { ...lease, client: "client-b" },
       verb: "probe",
       now: 1000,
     }),
@@ -184,7 +215,7 @@ test("exec verification rejects a different lease class", () => {
     verifyExecToken({
       token: issue(),
       key: secret,
-      lease: { ...lease, classId: "class-b" },
+      leaseBinding: { ...lease, classId: "class-b" },
       verb: "probe",
       now: 1000,
     }),
@@ -197,7 +228,7 @@ test("exec verification rejects a different lease workspace key", () => {
     verifyExecToken({
       token: issue(),
       key: secret,
-      lease: { ...lease, workspaceKey: "workspace-b" },
+      leaseBinding: { ...lease, workspaceKey: "workspace-b" },
       verb: "probe",
       now: 1000,
     }),
@@ -209,12 +240,12 @@ test("exec verification enforces the token expiry before the lease expires", () 
   const longLease = { ...lease, expiresAt: 2000 };
   const token = issue({ exp: 1900 }, longLease.expiresAt);
   expect(
-    verifyExecToken({ token, key: secret, lease: longLease, verb: "probe", now: 1899 }).ok,
+    verifyExecToken({ token, key: secret, leaseBinding: longLease, verb: "probe", now: 1899 }).ok,
   ).toBe(true);
   for (const now of [1900, 1901]) {
-    expect(verifyExecToken({ token, key: secret, lease: longLease, verb: "probe", now })).toEqual(
-      invalidLease,
-    );
+    expect(
+      verifyExecToken({ token, key: secret, leaseBinding: longLease, verb: "probe", now }),
+    ).toEqual(invalidLease);
   }
 });
 
@@ -451,7 +482,7 @@ test("renewal preserves the old token until its own exclusive expiry", () => {
       expiresAt: renewed.expiresAtS,
       state: renewed.state,
     };
-    const request = { token, key: secret, lease: binding, verb: "probe" } as const;
+    const request = { token, key: secret, leaseBinding: binding, verb: "probe" } as const;
     for (const observedAt of [350, 599]) {
       expect(verifyExecToken({ ...request, now: observedAt }).ok).toBe(true);
     }
@@ -465,7 +496,13 @@ test("renewal preserves the old token until its own exclusive expiry", () => {
 test("a valid token and matching lease owner do not replace the authenticated transport client", () => {
   const binding = { ...lease, authenticatedClient: "client-b" };
   expect(
-    verifyExecToken({ token: issue(), key: secret, lease: binding, verb: "probe", now: 1000 }),
+    verifyExecToken({
+      token: issue(),
+      key: secret,
+      leaseBinding: binding,
+      verb: "probe",
+      now: 1000,
+    }),
   ).toEqual(invalidLease);
 });
 
@@ -475,7 +512,7 @@ test("successful exec verification requires the live verb and maintenance grants
     verifyExecToken({
       token: issue(),
       key: secret,
-      lease: { ...lease, liveVerbs: ["hello", "version"] },
+      leaseBinding: { ...lease, liveVerbs: ["hello", "version"] },
       verb: "probe",
       now: 1000,
     }),
@@ -483,10 +520,10 @@ test("successful exec verification requires the live verb and maintenance grants
   const token = issue({ verbs: [...grants, "gc"] });
   const request = { token, key: secret, verb: "gc", now: 1000 } as const;
   const live = { ...lease, liveVerbs: [...grants, "gc"] } as const;
-  expect(verifyExecToken({ ...request, lease: live })).toEqual(reject);
-  expect(verifyExecToken({ ...request, lease: { ...live, maintenanceGranted: true } }).ok).toBe(
-    true,
-  );
+  expect(verifyExecToken({ ...request, leaseBinding: live })).toEqual(reject);
+  expect(
+    verifyExecToken({ ...request, leaseBinding: { ...live, maintenanceGranted: true } }).ok,
+  ).toBe(true);
 });
 
 // Kills: treating released or expired leases as live before their recorded expiry.
@@ -495,7 +532,13 @@ test.each(["released", "expired"] as const)(
   (state) => {
     const binding = { ...lease, state };
     expect(
-      verifyExecToken({ token: issue(), key: secret, lease: binding, verb: "probe", now: 1000 }),
+      verifyExecToken({
+        token: issue(),
+        key: secret,
+        leaseBinding: binding,
+        verb: "probe",
+        now: 1000,
+      }),
     ).toEqual(invalidLease);
   },
 );
@@ -504,7 +547,7 @@ test.each(["released", "expired"] as const)(
 test("preemption is distinct and ordered between token binding and verb grants", () => {
   const request = { token: issue(), key: secret, verb: "exec", now: 1000 } as const;
   const preempted = { ...lease, state: "preempted" } as const;
-  expect(verifyExecToken({ ...request, lease: preempted })).toEqual({
+  expect(verifyExecToken({ ...request, leaseBinding: preempted })).toEqual({
     ok: false,
     code: "preempted",
     message: "Lease preempted",
@@ -512,10 +555,10 @@ test("preemption is distinct and ordered between token binding and verb grants",
   expect(
     verifyExecToken({
       ...request,
-      lease: { ...preempted, authenticatedClient: "client-b" },
+      leaseBinding: { ...preempted, authenticatedClient: "client-b" },
     }),
   ).toEqual(invalidLease);
-  expect(verifyExecToken({ ...request, lease: preempted, now: 1200 })).toEqual(invalidLease);
+  expect(verifyExecToken({ ...request, leaseBinding: preempted, now: 1200 })).toEqual(invalidLease);
 });
 
 // Kills: reading oversized key material instead of bounding the provisioned file.
@@ -573,7 +616,13 @@ test("minting alone requires the exact lease cap and a 256-bit minimum key", () 
     mintExecToken({ claims: { ...claims, verbs: [...grants] }, key, leaseExpiresAt: 1200 }),
   ).toThrow("32 bytes");
   expect(
-    verifyExecToken({ token: signJson(json, key), key, lease, verb: "probe", now: 1000 }),
+    verifyExecToken({
+      token: signJson(json, key),
+      key,
+      leaseBinding: lease,
+      verb: "probe",
+      now: 1000,
+    }),
   ).toEqual(invalidLease);
 });
 
@@ -596,7 +645,7 @@ test("MAC-authenticated exec claims follow the shared strict wire decoder", () =
     null,
     2,
   );
-  const input = { key: secret, lease, verb: "probe", now: 1000 } as const;
+  const input = { key: secret, leaseBinding: lease, verb: "probe", now: 1000 } as const;
   expect(verifyExecToken({ ...input, token: signJson(json) }).ok).toBe(true);
   for (const invalid of [
     json.replace('"v": 1', '"v": 1, "\\u0076": 1'),

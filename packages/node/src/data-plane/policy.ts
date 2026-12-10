@@ -11,6 +11,7 @@ import {
   SyncPlanResponseSchema,
 } from "@cell/contract";
 
+import type { ExecLeaseBinding } from "../credentials.js";
 import type { ParsedArgs } from "./arguments.js";
 import type {
   DataPlaneExecRequest,
@@ -60,9 +61,24 @@ function advertised(lease: DataPlaneLease, signedVerbs: readonly DataPlaneVerb[]
   return [...granted];
 }
 
-export function hasWorkspaceExclusion(verb: DataPlaneVerb): boolean {
-  return verb !== "hello" && verb !== "version" && verb !== "probe" && verb !== "gc";
-}
+export const workspacePolicy = {
+  hello: { exclusive: false, requiresReady: false },
+  version: { exclusive: false, requiresReady: false },
+  probe: { exclusive: false, requiresReady: false },
+  "sync-plan": { exclusive: true, requiresReady: false },
+  "sync-apply": { exclusive: true, requiresReady: false },
+  prepare: { exclusive: true, requiresReady: true },
+  exec: { exclusive: true, requiresReady: true },
+  run: { exclusive: true, requiresReady: true },
+  signal: { exclusive: false, requiresReady: false },
+  "git-in": { exclusive: true, requiresReady: false },
+  "sync-out": { exclusive: true, requiresReady: true },
+  fs: { exclusive: true, requiresReady: true },
+  attach: { exclusive: true, requiresReady: true },
+  gc: { exclusive: false, requiresReady: false },
+} as const satisfies Record<DataPlaneVerb, { exclusive: boolean; requiresReady: boolean }>;
+
+type MaintenanceGrant = Pick<ExecLeaseBinding, "maintenanceGranted">;
 
 type Context = { readonly lease: DataPlaneLease; readonly signal: AbortSignal };
 
@@ -74,10 +90,10 @@ function checked(reply: CheckedReply): Outcome {
 function hello(
   lease: DataPlaneLease,
   signedVerbs: readonly DataPlaneVerb[],
-  hasMaintenanceGrant: () => boolean,
+  binding: MaintenanceGrant,
 ): Outcome {
   const verbs = advertised(lease, signedVerbs).filter(
-    (verb) => verb !== "gc" || hasMaintenanceGrant(),
+    (verb) => verb !== "gc" || binding.maintenanceGranted,
   );
   return checked(
     HelloResponseSchema.safeParse({
@@ -141,15 +157,15 @@ export async function applyPolicy(input: {
   args: ParsedArgs;
   context: Context;
   signedVerbs: readonly DataPlaneVerb[];
-  hasMaintenanceGrant: () => boolean;
+  binding: MaintenanceGrant;
   handlers: DataPlaneVerbHandlers;
   output: ReplyPipe;
 }): Promise<Outcome> {
-  const { args, context, signedVerbs, hasMaintenanceGrant, handlers, output } = input;
+  const { args, context, signedVerbs, binding, handlers, output } = input;
   switch (args.verb) {
     case "hello":
     case "version":
-      return hello(context.lease, signedVerbs, hasMaintenanceGrant);
+      return hello(context.lease, signedVerbs, binding);
     case "probe":
       return probe(context.lease, args.args.bun);
     case "sync-plan": {

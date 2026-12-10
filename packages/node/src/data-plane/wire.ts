@@ -5,6 +5,9 @@ import { type RequestHeader, RequestHeaderSchema } from "@cell/contract";
 export const maxLineBytes = 16 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lf = 10;
+const defaultReadDeadlineMs = 60_000;
+
+export class ReadDeadlineExceeded extends Error {}
 
 class Bytes {
   private data = new Uint8Array(0);
@@ -37,16 +40,22 @@ class Bytes {
 
 export class RequestPipe {
   private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
-  private pending: Uint8Array = new Uint8Array(0);
+  private readonly readDeadlineMs: number;
+  private pending: Uint8Array | undefined;
 
-  constructor(stdin: ReadableStream<Uint8Array>) {
+  constructor(stdin: ReadableStream<Uint8Array>, readDeadlineMs = defaultReadDeadlineMs) {
     this.reader = stdin.getReader();
+    this.readDeadlineMs = readDeadlineMs;
   }
 
-  async header(): Promise<string | undefined> {
+  header(): Promise<string | undefined> {
+    return this.withDeadline((end) => this.readHeader(end));
+  }
+
+  private async readHeader(end: number): Promise<string | undefined> {
     const line = new Bytes(maxLineBytes);
     for (;;) {
-      const chunk = await this.reader.read();
+      const chunk = await this.readBefore(end);
       if (chunk.done) return undefined;
       // Inspect only the allowed header and one delimiter byte, never scan into the body.
       const lfIndex = chunk.value.subarray(0, maxLineBytes - line.value().length + 1).indexOf(lf);
@@ -60,17 +69,50 @@ export class RequestPipe {
     }
   }
 
-  async body(length: number): Promise<Uint8Array | undefined> {
-    const body = new Bytes(length);
-    if (!body.append(this.pending)) return undefined;
-    this.pending = new Uint8Array(0);
+  body(length: number): Promise<Uint8Array | undefined> {
+    return this.withDeadline((end) => this.readBody(length, end));
+  }
+
+  private async readBody(length: number, end: number): Promise<Uint8Array | undefined> {
+    let offset = this.pending?.length ?? 0;
+    if (offset > length) return undefined;
+    const body = new Uint8Array(length);
+    if (this.pending !== undefined) body.set(this.pending);
+    this.pending = undefined;
     for (;;) {
-      const chunk = await this.reader.read();
-      if (chunk.done) {
-        const bytes = body.value();
-        return bytes.length === length ? bytes : undefined;
+      const chunk = await this.readBefore(end);
+      if (chunk.done) return offset === length ? body : undefined;
+      if (chunk.value.length > length - offset) return undefined;
+      body.set(chunk.value, offset);
+      offset += chunk.value.length;
+    }
+  }
+
+  private async readBefore(
+    end: number,
+  ): ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> {
+    const chunk = await this.reader.read();
+    // A continuously readable stream can keep the timer from running.
+    if (performance.now() >= end) throw new ReadDeadlineExceeded();
+    return chunk;
+  }
+
+  private async withDeadline<T>(read: (end: number) => Promise<T>): Promise<T> {
+    const end = performance.now() + this.readDeadlineMs;
+    const timeout = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      timeout.reject(new ReadDeadlineExceeded());
+    }, this.readDeadlineMs);
+    try {
+      return await Promise.race([read(end), timeout.promise]);
+    } catch (error) {
+      if (error instanceof ReadDeadlineExceeded) {
+        // Transport cancellation must not extend the deadline.
+        void this.reader.cancel().catch(() => undefined);
       }
-      if (!body.append(chunk.value)) return undefined;
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
