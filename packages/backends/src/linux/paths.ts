@@ -1,5 +1,7 @@
 import type { Resources } from "@cell/contract";
 
+import { isAbsolute } from "node:path";
+
 interface ProbeMount {
   readonly Type?: string;
   readonly Source?: string;
@@ -57,34 +59,32 @@ export function probeMountsReason(
   workspaceRealpath: string,
   dependenciesRealpath: string,
 ): string | undefined {
+  return leaseMountsReason(value, [
+    { source: workspaceRealpath, destination: "/workspace", rw: true },
+    { source: dependenciesRealpath, destination: "/workspace/node_modules", rw: false },
+  ]);
+}
+
+export function leaseMountsReason(
+  value: ProbeMountInspection | undefined,
+  binds: readonly { source: string; destination: string; rw: boolean }[],
+): string | undefined {
   const config = value?.HostConfig;
   const mounts = value?.Mounts;
   if (config?.Binds === undefined) return "probe mount check: HostConfig.Binds is missing";
   if (config.Tmpfs === undefined) return "probe mount check: HostConfig.Tmpfs is missing";
   if (mounts === undefined) return "probe mount check: Mounts is missing";
-  const expectedTmpfs = {
-    "/tmp": "1777",
-    "/home/sandbox": "0700",
-  };
-  const expectedMounts: readonly Required<ProbeMount>[] = [
-    {
+  const expectedTmpfs = { "/tmp": "1777", "/home/sandbox": "0700" };
+  const expectedMounts: readonly Required<ProbeMount>[] = binds.map(
+    ({ source, destination, rw }) => ({
       Type: "bind",
-      Source: workspaceRealpath,
-      Destination: "/workspace",
-      RW: true,
+      Source: source,
+      Destination: destination,
+      RW: rw,
       Options: ["nosuid", "nodev"],
-    },
-    {
-      Type: "bind",
-      Source: dependenciesRealpath,
-      Destination: "/workspace/node_modules",
-      // Podman reports read-only binds as RW:false; it does not list "ro" in Options.
-      RW: false,
-      Options: ["nosuid", "nodev"],
-    },
-    // tmpfs mounts are not listed in Mounts; they are checked through HostConfig.Tmpfs below.
-  ];
-  if (config.Binds.length !== 2)
+    }),
+  );
+  if (config.Binds.length !== binds.length)
     return `probe mount check: observed ${String(config.Binds.length)} binds; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;
   for (const [destination, mode] of Object.entries(expectedTmpfs)) {
     const observed = config.Tmpfs[destination];
@@ -110,12 +110,45 @@ export function containerCwd(cwd: string): string {
   return `/workspace/${cwd}`;
 }
 
+export interface DependencyBindSources {
+  readonly root: string;
+  readonly members: readonly { path: string; source: string }[];
+}
+
+export function dependencyPath(path: string): boolean {
+  return (
+    !path.includes("\\") &&
+    !path.includes("\0") &&
+    path.split("/").every((part) => part !== "" && part !== "." && part !== "..")
+  );
+}
+
+export function dependencyMemberPath(path: string): boolean {
+  return dependencyPath(path) && !path.includes(":") && !path.includes(",");
+}
+
+function dependencyVolume(source: string, destination: string): string[] {
+  if (!isAbsolute(source) || !dependencyMemberPath(source.slice(1)))
+    throw new Error("unsafe dependency bind source");
+  return ["--volume", `${source}:${destination}:ro,nosuid,nodev`];
+}
+
+function dependencyBindArgs(views: DependencyBindSources): string[] {
+  const volumes = dependencyVolume(views.root, "/workspace/node_modules");
+  for (const { path, source } of views.members) {
+    if (!dependencyMemberPath(path)) throw new Error("unsafe dependency member path");
+    volumes.push(...dependencyVolume(source, `/workspace/${path}/node_modules`));
+  }
+  return volumes;
+}
+
 export function podmanCreateArgv(args: {
   readonly container: string;
   readonly image: string;
   readonly workspace: string;
   readonly limits: Resources;
   readonly dependencies?: string;
+  readonly dependencyViews?: DependencyBindSources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
   const argv = [
@@ -150,7 +183,8 @@ export function podmanCreateArgv(args: {
     // The confined workspace is node-owned; cleanup must remove U-chowned files through podman unshare.
     `${args.workspace}:/workspace:U,nosuid,nodev`,
   ];
-  if (args.dependencies !== undefined)
+  if (args.dependencyViews !== undefined) argv.push(...dependencyBindArgs(args.dependencyViews));
+  else if (args.dependencies !== undefined)
     argv.push("--volume", `${args.dependencies}:/workspace/node_modules:ro,nosuid,nodev`);
   argv.push("--workdir", "/workspace", "--", args.image);
   return argv;

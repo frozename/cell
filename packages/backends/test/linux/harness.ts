@@ -1,3 +1,5 @@
+import type { LinuxBackendOptions } from "@cell/backends";
+
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -40,6 +42,14 @@ type BadInspection =
   | "pids";
 
 interface HarnessSettings {
+  readonly dependencyOptions?: Partial<
+    Pick<
+      LinuxBackendOptions,
+      "registry" | "dependencyFetcher" | "dependencyCacheRoot" | "serviceUid"
+    >
+  >;
+  readonly dependencyArchitecture?: string;
+  readonly malformedDependencyFrame?: boolean;
   readonly workspaceSync?: boolean;
   readonly workspaceHelperScript?: string;
   readonly workspaceInspectScript?: string;
@@ -210,9 +220,18 @@ function cleanupResponse(
 function unshareResponse(settings: HarnessSettings): string {
   if (settings.workspaceSync !== true) return `exit ${String(settings.exitCode ?? 0)}`;
   const fixture = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
+  const dependencyFixture = fileURLToPath(
+    new URL("./dependency-helper-fixture.ts", import.meta.url),
+  );
   return `
+    if [ "$2" = /bin/rm ]; then
+      case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
+    fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
     case "$5" in
+      */dependency-helper.ts)
+        ${settings.malformedDependencyFrame === true ? 'if [ "$6" = inputs ]; then /usr/bin/printf x; exit 0; fi' : ":"}
+        exec "$3" "$4" '${dependencyFixture}' "$6" "$7" \${8:+"$8"} \${9:+"$9"} \${10:+"\${10}"} ;;
       */workspace-helper.ts)
         case "$6" in
           measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
@@ -288,8 +307,9 @@ if [ "$1" = restart ] && [ "$2" = --time ]; then ${settings.slowReap === true ? 
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${managementOutput(settings, "inspect", inspection)} ;;
-  create) ${createResponse(settings)} ;;
-  start) exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
+  image) /usr/bin/printf '%s\\n' '${settings.dependencyArchitecture ?? "amd64"}' ;;
+  create) if [ -f '${root}/dependency-create-fail' ]; then exit 125; fi; ${createResponse(settings)} ;;
+  start) if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removalResponse(settings, join(root, "removed"))} ;;
   restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
@@ -359,6 +379,7 @@ esac
       idSource: (): string => "fake-probe",
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
+      ...settings.dependencyOptions,
       ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
     });
   } catch (error) {
