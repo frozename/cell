@@ -41,3 +41,9 @@ export {
   handleDataPlane,
   type HandleDataPlaneInput,
 } from "./data-plane/index.js";
+export { createNodeService } from "./node-service/index.js";
+export type {
+  NodeService,
+  NodeServiceDataPlaneConfig,
+  NodeServiceDependencies,
+} from "./node-service/types.js";

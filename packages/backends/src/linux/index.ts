@@ -214,6 +214,13 @@ export class LinuxContainerBackend implements IsolationBackend {
     }).probe();
   }
 
+  async createWorkspace(leaseId: string): Promise<string> {
+    safeLeaseName(leaseId);
+    const workspace = join(this.workspaceRoot, leaseId);
+    await makeWorkspaceDirectory(workspace);
+    return workspace;
+  }
+
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
     const { leaseId, kind, limits, workspaceRoot } = options;
     const image = options.image ?? this.defaultLeaseImage();

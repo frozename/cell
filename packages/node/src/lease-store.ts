@@ -3,6 +3,7 @@ import type { ManifestEntry, NodeSandboxRefusal, SandboxExecClaimsV1 } from "@ce
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
 
+import { LeaseActivityStore } from "./lease-activity.js";
 import { FIND_VISIBLE_EVENT, INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
   type ExpiryReason,
@@ -148,6 +149,7 @@ async function probeWorkspacePublish(
 }
 
 export class LeaseStore {
+  readonly activity: LeaseActivityStore;
   readonly workspaceGc: WorkspaceGcStore;
   private readonly db: Database;
   private readonly clock: () => number;
@@ -158,6 +160,12 @@ export class LeaseStore {
     this.clock = clock;
     this.db = new Database(path, { create: true, strict: true });
     this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+    this.activity = new LeaseActivityStore(
+      this.db,
+      this.mutate.bind(this),
+      this.lookupLease.bind(this),
+      this.loadWorkspace.bind(this),
+    );
     try {
       this.db.run("PRAGMA busy_timeout = 100");
       this.db.run("PRAGMA foreign_keys = ON");
@@ -504,6 +512,15 @@ export class LeaseStore {
     return optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
   }
 
+  unconfirmedUnitIds(): string[] {
+    return this.db
+      .query<{ id: string }, []>(
+        "SELECT id FROM leases WHERE state = 'active' OR cleanupPending = 1",
+      )
+      .all()
+      .map(({ id }) => id);
+  }
+
   pendingCleanup(): StoredLease[] {
     return this.db.query("SELECT * FROM leases WHERE cleanupPending = 1").all().map(parseLease);
   }
@@ -555,16 +572,8 @@ export class LeaseStore {
   }
 
   finishActivity(id: string, client: string, success: boolean): Changed {
-    return this.mutate(client, (now) => ({
-      changed:
-        this.db.run(
-          `
-        UPDATE leases SET busy = busy - 1, lastActivityS = CASE WHEN ? THEN ? ELSE lastActivityS END
-        WHERE id = ? AND client = ? AND state = 'active' AND busy > 0
-      `,
-          [success ? 1 : 0, now, id, client],
-        ).changes === 1,
-    }));
+    const { changed, transitions } = this.activity.release(id, client, success, false);
+    return { changed, transitions };
   }
 
   /**

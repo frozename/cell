@@ -59,7 +59,8 @@ async function operate(
   output: ReplyPipe,
 ): Promise<Outcome> {
   const { deps, clientId } = input;
-  const gc = args.verb === "gc";
+  const idleNeutral =
+    args.verb === "gc" || args.verb === "hello" || args.verb === "version" || args.verb === "probe";
   const { exclusive, requiresReady } = workspacePolicy[args.verb];
   const invocation =
     args.verb === "exec" || args.verb === "run" ? { execId: args.args.execId } : {};
@@ -70,7 +71,7 @@ async function operate(
       clientId,
       exclusive,
       requiresReadyWorkspace: requiresReady,
-      ...(gc ? { idleNeutral: true } : {}),
+      ...(idleNeutral ? { idleNeutral: true } : {}),
       ...invocation,
     },
     (current) => {
@@ -99,7 +100,7 @@ async function operate(
   } catch {
     result = failure(errors.operation);
   }
-  const terminated = activity.finish(!gc && result.ok && !activity.signal.aborted);
+  const terminated = activity.finish(!idleNeutral && result.ok && !activity.signal.aborted);
   if (terminated !== undefined) return failure(errors[terminated]);
   return activity.signal.aborted ? failure(errors.lease_invalid) : result;
 }

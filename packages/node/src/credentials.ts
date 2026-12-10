@@ -1,5 +1,3 @@
-import type { FileHandle } from "node:fs/promises";
-
 import {
   type DataPlaneVerb,
   decodeExecToken,
@@ -11,9 +9,8 @@ import {
   SandboxExecClaimsV1Schema,
   uniqueClaimKeys,
 } from "@cell/contract";
+import { readPrivateFile } from "@cell/executor";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { constants } from "node:fs";
-import { getuid } from "node:process";
 
 import type { StoredLease } from "./lease-schema.js";
 
@@ -213,40 +210,15 @@ export async function verifyControlCredential(input: {
   return { ok: true, claims };
 }
 
-async function openKeyFile(
-  openConfiguredFile: (flags: number) => Promise<FileHandle>,
-): Promise<FileHandle> {
-  try {
-    return await openConfiguredFile(
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-  } catch {
-    throw new Error("Could not open exec token key file");
-  }
-}
-
 /** The embedder binds the opener to the provisioned host path, never a request path. */
 export async function loadExecTokenKey(
-  openConfiguredFile: (flags: number) => Promise<FileHandle>,
+  openConfiguredFile: Parameters<typeof readPrivateFile>[0],
 ): Promise<Uint8Array> {
-  await using file = await openKeyFile(openConfiguredFile);
-  const details = await file.stat();
-  if (!details.isFile() || (details.mode & 0o077) !== 0 || details.uid !== getuid?.()) {
-    throw new Error("Exec token key file must be a private regular file owned by the node user");
-  }
-
-  // Bound the read even if the file grows after the descriptor was checked.
-  const buffer = new Uint8Array(maxExecTokenKeyBytes + 1);
-  let length = 0;
-  while (length < buffer.length) {
-    const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
-    if (bytesRead === 0) break;
-    length += bytesRead;
-  }
-  if (length < minExecTokenKeyBytes || length > maxExecTokenKeyBytes) {
+  const key = await readPrivateFile(openConfiguredFile, maxExecTokenKeyBytes + 1);
+  if (key.length < minExecTokenKeyBytes || key.length > maxExecTokenKeyBytes) {
     throw new Error("Exec token key must contain 32 to 4096 bytes");
   }
-  return buffer.subarray(0, length);
+  return key;
 }
 
 const labeledValue =

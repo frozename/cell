@@ -97,6 +97,7 @@ export class LeaseRuntime {
   private closing: Promise<void> | undefined;
   private terminated: Termination | undefined;
   private retired = false;
+  private cleanupUnproven = false;
 
   constructor(options: LeaseRuntimeOptions) {
     this.options = options;
@@ -112,6 +113,10 @@ export class LeaseRuntime {
 
   isRetired(): boolean {
     return this.retired;
+  }
+
+  isCleanupUnproven(): boolean {
+    return this.cleanupUnproven;
   }
 
   private readonly leaseState = (): LeaseState =>
@@ -182,7 +187,10 @@ export class LeaseRuntime {
         ...(workspaceStorageRemaining === undefined ? {} : { workspaceStorageRemaining }),
       });
     } catch (error) {
-      if (needsRetirement(error)) this.retire("Lease creation cleanup could not be proven");
+      if (needsRetirement(error)) {
+        this.cleanupUnproven = true;
+        this.retire("Lease creation cleanup could not be proven");
+      }
       return failed(this.leaseError() ?? execErrors.unavailable);
     }
     const liveError = this.leaseError();
@@ -364,6 +372,7 @@ export class LeaseRuntime {
     try {
       await this.unit.cleanup();
     } catch {
+      this.cleanupUnproven = true;
       this.retire("Lease cleanup could not be proven");
     } finally {
       this.unit = undefined;

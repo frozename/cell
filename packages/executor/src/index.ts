@@ -33,4 +33,5 @@ export {
   type LeaseRuntimeOptions,
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";
+export { readPrivateFile } from "./private-file.js";
 export * from "./workspace/index.js";
