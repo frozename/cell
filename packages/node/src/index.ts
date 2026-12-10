@@ -11,6 +11,18 @@ export {
   createAdmission,
 } from "./admission-service.js";
 export type { AdmissionOptions, AdmissionResult } from "./admission.js";
+export { createControlPlane } from "./control-plane/index.js";
+export type {
+  ControlError,
+  ControlEvent,
+  ControlEventsRequest,
+  ControlPlane,
+  ControlPlaneDependencies,
+  ControlRequest,
+  ControlResult,
+  ControlUnitLease,
+  ControlUnits,
+} from "./control-plane/types.js";
 export type {
   ControlCredentialKey,
   ControlCredentialVerifier,

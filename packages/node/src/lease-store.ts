@@ -1,4 +1,4 @@
-import type { ManifestEntry, NodeSandboxRefusal } from "@cell/contract";
+import type { ManifestEntry, NodeSandboxRefusal, SandboxExecClaimsV1 } from "@cell/contract";
 
 import { type IsolationBackend, SyncLeaseInvalid } from "@cell/executor";
 import { Database } from "bun:sqlite";
@@ -35,7 +35,7 @@ export type AcquireLeaseInput = Pick<
   | "idleTtlS"
   | "admission"
 > &
-  StoredGrantSnapshot & { ttlS: number };
+  Omit<StoredGrantSnapshot, "execVerbs"> & { ttlS: number };
 
 export type PoolLimits = { slots: number; memGiB: number; cpuQuotaPct: number };
 
@@ -86,9 +86,9 @@ const POOL_REFUSAL = `${OCCUPANCY}
     WHEN NOT ${SLOT_FITS} THEN 'ConcurrencyCap'
   END AS reason`;
 
-const LIVE_WORKSPACE_LEASE = `
-  FROM leases WHERE id = $id AND state = 'active' AND expiresAtS > $now
+const LIVE_LEASE = `WHERE id = $id AND state = 'active' AND expiresAtS > $now
     AND (busy > 0 OR idleTtlS IS NULL OR lastActivityS > $now - idleTtlS)`;
+const LIVE_WORKSPACE_LEASE = `FROM leases ${LIVE_LEASE}`;
 
 function positive(value: number, name: string): void {
   if (!isPositiveInteger(value)) {
@@ -353,7 +353,12 @@ export class LeaseStore {
     });
   }
 
-  renew(id: string, client: string, ttlS: number): Renewal & Transitions {
+  renew(
+    id: string,
+    client: string,
+    ttlS: number,
+    prepare?: (lease: StoredLease, now: number) => SandboxExecClaimsV1["verbs"],
+  ): Renewal & Transitions {
     positive(ttlS, "ttlS");
     return this.mutate<Renewal>(client, (now, events) => {
       const lease = optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
@@ -368,7 +373,12 @@ export class LeaseStore {
       }
       const cap = lease.createdAtS + lease.maxTtlS;
       const expiresAtS = Math.max(lease.expiresAtS, now + Math.min(ttlS, cap - now));
+      // A failed token preparation must not leave an extended lease or a renew event.
+      const verbs = prepare?.({ ...lease, expiresAtS }, now);
       this.db.run("UPDATE leases SET expiresAtS = ? WHERE id = ?", [expiresAtS, id]);
+      if (verbs !== undefined && lease.grant?.execVerbs === undefined) {
+        this.bindExecVerbs(id, verbs, now);
+      }
       events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
       return { kind: "renewed", expiresAtS };
     });
@@ -450,6 +460,32 @@ export class LeaseStore {
         .all(client)
         .map(parseLease),
     }));
+  }
+
+  lookupLease(id: string): StoredLease | null {
+    return optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
+  }
+
+  pendingCleanup(): StoredLease[] {
+    return this.db.query("SELECT * FROM leases WHERE cleanupPending = 1").all().map(parseLease);
+  }
+
+  bindExecVerbs(id: string, verbs: SandboxExecClaimsV1["verbs"], now = this.now()): void {
+    const bound = this.db
+      .query<never, { now: number; id: string; verbs: string }>(
+        `UPDATE leases SET limits = json_object('limits', json(limits), 'execVerbs', json($verbs))
+         ${LIVE_LEASE}
+         AND limits IS NOT NULL AND json_type(limits, '$.execVerbs') IS NULL`,
+      )
+      .run({ now, id, verbs: JSON.stringify(verbs) });
+    if (bound.changes !== 1) throw new Error("Cannot bind an exec grant to this lease");
+  }
+
+  eventTail(): number {
+    const row = this.db
+      .query<{ seq: number }, []>("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+      .get();
+    return row?.seq ?? 0;
   }
 
   resolveCursor(client: string, cursor: string): number | undefined {

@@ -10,6 +10,8 @@ import {
   OpaqueCursor,
   type Resources,
   ResourcesSchema,
+  type SandboxExecClaimsV1,
+  SandboxExecClaimsV1Schema,
   type SandboxKind,
   SandboxKindSchema,
 } from "@cell/contract";
@@ -107,6 +109,7 @@ export type StoredGrantSnapshot = {
   tag: string;
   workspaceKey: string;
   limits: Resources;
+  execVerbs?: SandboxExecClaimsV1["verbs"];
 };
 
 export type StoredLease = {
@@ -258,13 +261,18 @@ function parseSnapshot(
   if (tag === null && workspaceKey === null && limits === null) return null;
   const parsedTag = LeaseSchema.shape.tag.safeParse(tag);
   const parsedKey = LeaseSchema.shape.workspaceKey.safeParse(workspaceKey);
+  const raw = typeof limits === "string" ? decodeLimits(limits) : null;
   const parsedLimits = ResourcesSchema.safeParse(
-    typeof limits === "string" ? decodeLimits(limits) : null,
+    isRecord(raw) && "execVerbs" in raw ? raw["limits"] : raw,
   );
   if (!parsedTag.success || !parsedKey.success || !parsedLimits.success) {
     throw new Error("Invalid stored lease grant snapshot");
   }
-  return { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
+  const snapshot = { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
+  // v6 admission-only rows contain bare resources. Keep issued grants in the same snapshot.
+  return isRecord(raw) && "execVerbs" in raw
+    ? { ...snapshot, execVerbs: SandboxExecClaimsV1Schema.shape.verbs.parse(raw["execVerbs"]) }
+    : snapshot;
 }
 
 export function parseLease(row: unknown): StoredLease {

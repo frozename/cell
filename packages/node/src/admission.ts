@@ -69,7 +69,8 @@ export type AdmissionCommit = (
 
 type Decision = AdmissionResult | { wait: NodeSandboxRefusal } | "retry";
 
-type Pending = { priority: AdmissionPriority };
+export type AdmissionSuspension = "Draining" | "SandboxDisabled";
+type Pending = { priority: AdmissionPriority; refusal?: AdmissionSuspension };
 
 export class AdmissionQueue {
   private readonly pending = new Set<Pending>();
@@ -96,6 +97,11 @@ export class AdmissionQueue {
 
   wake(): void {
     this.scheduler.wake();
+  }
+
+  refuseQueued(reason: AdmissionSuspension): void {
+    for (const entry of this.pending) entry.refusal ??= reason;
+    this.wake();
   }
 
   private measurements(): AdmissionGateInputs | null {
@@ -145,8 +151,13 @@ export class AdmissionQueue {
     });
   }
 
-  private readEligibility(request: AcquireRequest): ReturnType<typeof eligibility> {
-    return eligibility(request, this.options.catalogue());
+  private readEligibility(
+    request: AcquireRequest,
+    entry?: Pending,
+  ): ReturnType<typeof eligibility> {
+    return entry?.refusal === undefined
+      ? eligibility(request, this.options.catalogue())
+      : { reason: entry.refusal };
   }
 
   private decide(
@@ -202,7 +213,7 @@ export class AdmissionQueue {
           if (request.waitMs === 0 || remaining <= 0) return { reason: decision.wait };
           await this.scheduler.wait(remaining);
         }
-        const next = this.readEligibility(request);
+        const next = this.readEligibility(request, entry);
         if ("reason" in next) return next;
         selection = next;
       }
