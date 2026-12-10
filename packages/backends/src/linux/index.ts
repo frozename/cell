@@ -181,6 +181,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.workspaceRoot,
       (argv) => this.base(argv),
       this.run,
+      options.workspaceGcTimeoutMs,
     );
   }
 

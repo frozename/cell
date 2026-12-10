@@ -1,115 +1,25 @@
-import type { IsolationBackend, WorkspaceTreeUsage } from "@cell/executor";
+import type { WorkspaceTreeUsage } from "@cell/executor";
 
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import type { LeaseEvent } from "../src/lease-schema.js";
-import type { CollectWorkspacesOptions } from "../src/workspace-gc.js";
 
 import { LeaseStore } from "../src/lease-store.js";
 import { collectUnderPressure, collectWorkspaces, createGcHandler } from "../src/workspace-gc.js";
-import { claims, encode, exchange, lease, line, token } from "./data-plane-fixtures.js";
-import { grant, limits, stripFixtureV5, temporaryDatabase } from "./fixtures.js";
-
-const zero = { removed: 0, bytes: 0, inodes: 0 };
-const usage = { bytes: 2048, inodes: 3 };
-const one = { removed: 1, ...usage };
-const policy = { retainS: 10, minRetainS: 3 };
-const client = claims.client;
-
-type Backend = Required<Pick<IsolationBackend, "measureWorkspaceTree" | "removeWorkspaceTree">>;
-type GcFixture = Disposable & {
-  readonly path: string;
-  readonly store: LeaseStore;
-  readonly options: CollectWorkspacesOptions;
-  readonly trees: Map<string, WorkspaceTreeUsage>;
-  readonly measurements: string[];
-  readonly removals: string[];
-  readonly backend: Backend;
-  readonly now: number;
-  advance(seconds: number): void;
-  restart(): void;
-  acquire(id: string, owner?: string, ttlS?: number): void;
-  release(id: string, owner?: string): void;
-  reap(owner?: string): LeaseEvent[];
-};
-
-function fixture(): GcFixture {
-  const database = temporaryDatabase();
-  let now = 100;
-  let store = new LeaseStore(database.path, () => now);
-  const trees = new Map<string, WorkspaceTreeUsage>();
-  const measurements: string[] = [];
-  const removals: string[] = [];
-  const backend = {
-    measureWorkspaceTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
-      measurements.push(id);
-      return Promise.resolve(trees.get(id));
-    },
-    removeWorkspaceTree(id: string): Promise<void> {
-      removals.push(id);
-      trees.delete(id);
-      return Promise.resolve();
-    },
-  };
-  return {
-    path: database.path,
-    get store(): LeaseStore {
-      return store;
-    },
-    get options(): CollectWorkspacesOptions {
-      return {
-        store,
-        resolveBackend: () => backend,
-        policy,
-        client,
-        signal: new AbortController().signal,
-      };
-    },
-    trees,
-    measurements,
-    removals,
-    backend,
-    advance(seconds: number): void {
-      now += seconds;
-    },
-    get now(): number {
-      return now;
-    },
-    restart(): void {
-      store.close();
-      store = new LeaseStore(database.path, () => now);
-    },
-    acquire(id: string, owner = client, ttlS = 20): void {
-      expect(
-        store.acquire(
-          { ...grant, ttlS, id, client: owner, slot: id },
-          {
-            ...limits,
-            slots: 500,
-            cpuQuotaPct: 50_000,
-            memGiB: 1_500,
-          },
-        ).granted,
-      ).toBe(true);
-    },
-    release(id: string, owner = client): void {
-      expect(store.release(id, owner).changed).toBe(true);
-      expect(store.markCleaned(id).changed).toBe(true);
-    },
-    reap(owner = client): LeaseEvent[] {
-      return store.readEvents(owner, 0, 5000).filter(({ kind }) => kind === "reap");
-    },
-    [Symbol.dispose](): void {
-      store.close();
-      database[Symbol.dispose]();
-    },
-  };
-}
-
-function receipt(db: Database, id: string): unknown {
-  return db.query("SELECT state, bytes, inodes FROM workspace_gc WHERE leaseId = ?").get(id);
-}
+import { encode, exchange, lease, line, token } from "./data-plane-fixtures.js";
+import { stripFixtureV5 } from "./fixtures.js";
+import {
+  type Backend,
+  client,
+  fixture,
+  type GcFixture,
+  one,
+  policy,
+  receipt,
+  usage,
+  zero,
+} from "./workspace-gc-fixture.js";
 
 // Kills: collecting before the retention deadline or cleanup proof, or reaping an absent or active tree.
 test("retention is inclusive at the deadline and an absent tree never reaps", async () => {
@@ -151,11 +61,19 @@ test("retries removing with recorded counts across failure before and after the 
   f.restart();
   db.run(`CREATE TRIGGER cut_power BEFORE INSERT ON events WHEN NEW.kind = 'reap'
     BEGIN SELECT RAISE(FAIL, 'event write interrupted'); END`);
-  const failure = await collectWorkspaces(f.options).catch((error: unknown) => error);
+  const emitted: LeaseEvent[] = [];
+  const options = {
+    ...f.options,
+    onEvent: (event: LeaseEvent): void => {
+      emitted.push(event);
+    },
+  };
+  const failure = await collectWorkspaces(options).catch((error: unknown) => error);
   expect(failure instanceof Error ? failure.message : failure).toContain("event write interrupted");
   expect(f.trees.has("retained")).toBe(false);
   expect(receipt(db, "retained")).toEqual({ state: "removing", ...usage });
   expect(f.reap()).toEqual([]);
+  expect(emitted).toEqual([]);
   db.run("DROP TRIGGER cut_power");
   f.restart();
   expect(await collectWorkspaces(f.options)).toEqual(one);
@@ -258,7 +176,15 @@ test("the gc verb returns contract counts for the authenticated lease's client o
     f.trees.set(id, usage);
   }
   f.advance(10);
-  const handlers = { structured: createGcHandler(f.options) };
+  const events: LeaseEvent[] = [];
+  const handlers = {
+    structured: createGcHandler({
+      ...f.options,
+      onEvent: (event): void => {
+        events.push(event);
+      },
+    }),
+  };
   const request = { command: "gc", chunks: [encode(line("gc"))], handlers, ready: false };
   expect(await exchange(request)).toMatchObject({ sshExit: 65, stdout: "" });
   expect(
@@ -290,6 +216,7 @@ test("the gc verb returns contract counts for the authenticated lease's client o
   expect(JSON.parse(reply.stdout)).toEqual(one);
   expect(f.removals).toEqual(["ours"]);
   expect(f.reap("other")).toEqual([]);
+  expect(events).toEqual(f.reap());
 });
 
 // Kills: accepting a malformed retention policy or using half of the backend GC port.
@@ -501,15 +428,26 @@ class LifecycleModel {
     const controller = new AbortController();
     const before = f.reap(owner).length;
     const visits: string[] = [];
+    const failedMeasurements: string[] = [];
+    const partialRemovals: string[] = [];
     const backend: Backend = {
       measureWorkspaceTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
         visits.push(id);
         if (fault === 2) controller.abort();
+        if (fault === 4) {
+          failedMeasurements.push(id);
+          return Promise.reject(new Error("measurement interrupted"));
+        }
         return f.backend.measureWorkspaceTree(id);
       },
       removeWorkspaceTree(id: string): Promise<void> {
         visits.push(id);
         if (fault === 1) return Promise.reject(new Error("before unlink"));
+        if (fault === 5) {
+          partialRemovals.push(id);
+          f.trees.set(id, { bytes: 1024, inodes: 2 });
+          return Promise.reject(new Error("partial unlink"));
+        }
         return f.backend.removeWorkspaceTree(id);
       },
     };
@@ -527,6 +465,10 @@ class LifecycleModel {
     });
     if (fault === 3) db.run("DROP TRIGGER interrupt_gc");
     for (const id of visits) this.assertSafe(id, owner);
+    for (const id of failedMeasurements)
+      expect(receipt(db, id)).toEqual({ state: "claimed", bytes: null, inodes: null });
+    for (const id of partialRemovals)
+      expect(receipt(db, id)).toEqual({ state: "removing", ...usage });
     const removed = f.reap(owner).length - before;
     if (result.sshExit === 0)
       expect(result.stdout).toBe(
@@ -571,7 +513,7 @@ test("seeded lease and GC interleavings satisfy the lifecycle and receipt invari
         model.tick(random(10));
         break;
       default:
-        await model.collect(owner, random(4), db);
+        await model.collect(owner, random(6), db);
         break;
     }
   }

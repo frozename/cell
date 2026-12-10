@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { cleanup, harness, rejectionReason } from "./harness.js";
 
-// Kills: using apparent size or following links in du, dropping filesystem confinement in rm, or skipping residue cleanup.
+// Kills: using apparent size or following links in measurement, dropping filesystem confinement in rm, or skipping residue cleanup.
 test("workspace GC uses canonical rooted helper arguments and confined GNU tool options", async () => {
   const state = await harness({ workspaceSync: true });
   try {
@@ -28,8 +28,7 @@ test("workspace GC uses canonical rooted helper arguments and confined GNU tool 
     expect(cleared).toBeGreaterThan(swept);
     expect(log.indexOf("\nremove-tree\n")).toBeGreaterThan(cleared);
     expect(await readFile(join(root, "tree-tools.log"), "utf8")).toBe(
-      "/usr/bin/du -P -sx -B1 -- owned\n" +
-        "/usr/bin/du -P -sx --inodes --count-links -- owned\n" +
+      "/usr/bin/find -P ./owned -xdev -printf %y %D:%i %n %b\\n\n" +
         "/bin/rm -rf --one-file-system --preserve-root=all -- owned\n",
     );
   } finally {
@@ -83,6 +82,63 @@ test("workspace GC leaves mounted trees alone without excluding similarly named 
     expect(await backend.measureWorkspaceTree("mounted-other")).toEqual({ bytes: 4096, inodes: 1 });
     await backend.removeWorkspaceTree("mounted-other");
     expect(await backend.measureWorkspaceTree("mounted-other")).toBeUndefined();
+  } finally {
+    await cleanup(root);
+  }
+});
+
+// Kills: ignoring rm's nonzero exit after an entry was already unlinked.
+test("partial rm failure rejects instead of reporting a successful removal", async () => {
+  const { root, backend } = await harness({ workspaceSync: true });
+  try {
+    const workspace = join(root, "workspaces", "owned");
+    const first = join(workspace, "first");
+    const last = join(workspace, "last");
+    const fault = join(root, "tree-rm-fail");
+    await mkdir(workspace);
+    await writeFile(first, "");
+    await writeFile(last, "");
+    await writeFile(fault, "");
+    expect(await rejectionReason(backend.removeWorkspaceTree("owned"))).toContain("removal");
+    expect(await Bun.file(first).exists()).toBe(false);
+    expect(await Bun.file(last).exists()).toBe(true);
+    await rm(fault);
+    await backend.removeWorkspaceTree("owned");
+    expect(await backend.measureWorkspaceTree("owned")).toBeUndefined();
+  } finally {
+    await cleanup(root);
+  }
+});
+
+// Kills: ignoring the configured Linux deadline for either tree measurement or removal.
+test("GC applies the configured deadline to both tree operations", async () => {
+  const { root, backend } = await harness({ workspaceSync: true, workspaceGcTimeoutMs: 150 });
+  try {
+    await mkdir(join(root, "workspaces", "owned"));
+    await writeFile(join(root, "tree-delay"), "");
+    expect(await rejectionReason(backend.measureWorkspaceTree("owned"))).toContain(
+      "measurement timed out",
+    );
+    expect(await rejectionReason(backend.removeWorkspaceTree("owned"))).toContain(
+      "removal timed out",
+    );
+  } finally {
+    await cleanup(root);
+  }
+});
+
+// Kills: double-counting hardlinked blocks, undercounting linked directory entries, or ignoring find failures.
+test("one walk counts allocated blocks per inode and counts every directory entry", async () => {
+  const { root, backend } = await harness({ workspaceSync: true });
+  try {
+    await mkdir(join(root, "workspaces", "owned"));
+    const stats = join(root, "tree-stats");
+    await writeFile(stats, "d 8:1 2 8\nf 8:2 2 16\nf 8:2 2 16\nl 8:3 1 0\n");
+    expect(await backend.measureWorkspaceTree("owned")).toEqual({ bytes: 12_288, inodes: 4 });
+    await writeFile(join(root, "tree-find-fail"), "");
+    expect(await rejectionReason(backend.measureWorkspaceTree("owned"))).toContain(
+      "measurement failed",
+    );
   } finally {
     await cleanup(root);
   }

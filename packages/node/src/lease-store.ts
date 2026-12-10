@@ -376,7 +376,7 @@ export class LeaseStore {
     return this.finishLease(id, null, "preempted");
   }
 
-  /** Only after the backend proves the unit is gone and cannot still access its workspace. */
+  /** Call only after the backend proves the unit is gone, not just that cleanup was requested. */
   markCleaned(id: string): Changed {
     return immediate(this.db, () => {
       const lease = optionalLease(

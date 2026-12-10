@@ -2,7 +2,13 @@ import type { WorkspaceTreeUsage } from "@cell/executor";
 import type { Database } from "bun:sqlite";
 
 import { isCount } from "./admission-gates.js";
-import { isInteger, parseLease, type StoredLease } from "./lease-schema.js";
+import {
+  isInteger,
+  type LeaseEvent,
+  parseEvent,
+  parseLease,
+  type StoredLease,
+} from "./lease-schema.js";
 import { immediate } from "./lease-transactions.js";
 
 export type GcScope = { readonly client: string | null; readonly retainS: number };
@@ -11,18 +17,20 @@ type Receipt =
   | { readonly state: "claimed" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
 export type GcCandidate = Position & { readonly lease: StoredLease; readonly receipt: Receipt };
+type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
+const LEGACY_BLOCKER = `EXISTS (
+  SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
+    AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
+)`;
 const ELIGIBLE = `
   l.workspaceOwned = 1 AND l.state IN ('released', 'expired', 'preempted')
   AND l.cleanupPending = 0 AND l.endedAtS <= $now - $retainS
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
-  AND NOT EXISTS (
-    SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
-      AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
-  )`;
+  AND NOT ${LEGACY_BLOCKER}`;
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
 
@@ -41,7 +49,7 @@ export class WorkspaceGcStore {
     this.clock = clock;
   }
 
-  claimRetained(scope: GcScope, after: Position | undefined): GcCandidate | undefined {
+  claimRetained(scope: GcScope, after: Position | undefined): Claim {
     return immediate(this.db, () => {
       const now = this.clock();
       const row = this.db
@@ -59,7 +67,11 @@ export class WorkspaceGcStore {
           end: after?.endedAtS ?? Number.MIN_SAFE_INTEGER,
           after: after?.id ?? "",
         });
-      if (row === null) return undefined;
+      if (row === null) {
+        return this.db.query(`SELECT 1 WHERE ${LEGACY_BLOCKER}`).get() === null
+          ? undefined
+          : "legacy-units-unproven";
+      }
       const lease = parseLease(row);
       const endedAtS = row["endedAtS"];
       if (!isInteger(endedAtS)) throw new Error("Invalid workspace GC retention timestamp");
@@ -127,7 +139,7 @@ export class WorkspaceGcStore {
     });
   }
 
-  finishRemoval(id: string): WorkspaceTreeUsage | undefined {
+  finishRemoval(id: string): { usage: WorkspaceTreeUsage; event: LeaseEvent } | undefined {
     return immediate(this.db, () => {
       const now = this.clock();
       const row = this.db
@@ -141,14 +153,18 @@ export class WorkspaceGcStore {
         .get(now, id);
       if (row === null) return undefined;
       const usage = decodeUsage(row);
-      this.db.run(
-        `
-        INSERT INTO events (leaseId, client, kind, atS)
-        SELECT id, client, 'reap', ? FROM leases WHERE id = ?
-      `,
-        [now, id],
+      const event = parseEvent(
+        this.db
+          .query(
+            `
+            INSERT INTO events (leaseId, client, kind, atS)
+            SELECT id, client, 'reap', ? FROM leases WHERE id = ?
+            RETURNING *
+          `,
+          )
+          .get(now, id),
       );
-      return usage;
+      return { usage, event };
     });
   }
 }

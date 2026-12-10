@@ -60,6 +60,9 @@ export interface DataPlaneLeaseStore {
   // that exclusion. WorkspaceSync's cache may only be stricter. Then reject a reused execId as
   // "replay" and atomically record a fresh ID with activity acquisition, retaining it through
   // finish for the life of the lease.
+  // Idle-neutral operations don't hold off scratch idle expiry and always finish(false).
+  // For other operations, finish(refreshIdle) refreshes the idle clock only when true,
+  // after successful completion on a still-live lease. A false value still releases activity.
   // Abort the signal on lease termination.
   begin(
     operation: DataPlaneOperation,

@@ -2,7 +2,7 @@ import type { GcResponse } from "@cell/contract";
 import type { IsolationBackend, WorkspaceTreeUsage } from "@cell/executor";
 
 import type { DataPlaneVerbHandlers } from "./data-plane/types.js";
-import type { StoredLease } from "./lease-schema.js";
+import type { LeaseEvent, StoredLease } from "./lease-schema.js";
 import type { LeaseStore } from "./lease-store.js";
 import type { GcCandidate, GcScope, WorkspaceGcStore } from "./workspace-gc-store.js";
 
@@ -12,24 +12,33 @@ import { isText } from "./lease-schema.js";
 
 export type WorkspaceRetentionPolicy = { readonly retainS: number; readonly minRetainS: number };
 type GcBackend = Pick<IsolationBackend, "measureWorkspaceTree" | "removeWorkspaceTree">;
+export type WorkspaceGcDiagnostic =
+  | { readonly kind: "legacy-units-unproven" }
+  | { readonly kind: "measurement-failed" | "removal-failed"; readonly leaseId: string };
+type Observers = {
+  /** Report retryable failures and migration fences without changing the GC reply. */
+  readonly onDiagnostic?: (diagnostic: WorkspaceGcDiagnostic) => void;
+  /** Observe the committed reap event. Replay missed events from the durable outbox. */
+  readonly onEvent?: (event: LeaseEvent) => void;
+};
 type SharedOptions = {
   readonly store: LeaseStore;
   /** Resolve only the backend that owns this lease's original storage, not a fallback root. */
   readonly resolveBackend: (lease: StoredLease) => GcBackend | undefined;
   readonly policy: WorkspaceRetentionPolicy;
-};
+} & Observers;
 export type CollectWorkspacesOptions = SharedOptions & {
   readonly client: string;
   readonly signal: AbortSignal;
 };
 type PressureSample = { readonly freeDiskGiB: number; readonly freeInodesPct: number };
-type PressureOptions = SharedOptions & {
+export type CollectUnderPressureOptions = SharedOptions & {
   readonly thresholds: Pick<AdmissionThresholds, "minDiskGiB" | "minInodesPct">;
   readonly measure: () => Promise<PressureSample>;
   readonly signal: AbortSignal;
 };
 
-type Collection = {
+type Collection = Observers & {
   readonly store: WorkspaceGcStore;
   readonly scope: GcScope;
   readonly signal: AbortSignal;
@@ -47,17 +56,22 @@ function canAdd(total: GcResponse, usage: WorkspaceTreeUsage): boolean {
 
 async function measureClaim(
   measure: () => Promise<WorkspaceTreeUsage | undefined>,
+  failed: () => void,
 ): Promise<{ usage: WorkspaceTreeUsage | undefined } | undefined> {
   try {
-    return { usage: await measure() };
+    const usage = await measure();
+    if (usage !== undefined && (!isCount(usage.bytes) || !isCount(usage.inodes)))
+      throw new Error("Invalid workspace GC measurement");
+    return { usage };
   } catch {
+    failed();
     // An unreachable or unmeasurable tree is not evidence of absence.
     return undefined;
   }
 }
 
 async function attempt(
-  { store, scope, signal, resolveBackend }: Collection,
+  { store, scope, signal, resolveBackend, onDiagnostic, onEvent }: Collection,
   { id, receipt, lease }: GcCandidate,
   total: GcResponse,
 ): Promise<{ attempted: boolean; usage?: WorkspaceTreeUsage }> {
@@ -66,7 +80,12 @@ async function attempt(
     return { attempted: false };
   const measure = backend.measureWorkspaceTree.bind(backend);
   const measurement =
-    receipt.state === "claimed" ? await measureClaim(() => measure(id)) : undefined;
+    receipt.state === "claimed"
+      ? await measureClaim(
+          () => measure(id),
+          () => onDiagnostic?.({ kind: "measurement-failed", leaseId: id }),
+        )
+      : undefined;
   if (signal.aborted) return { attempted: false };
   const usage = store.prepareRemoval(id, scope, measurement);
   if (usage === undefined || !canAdd(total, usage)) return { attempted: false };
@@ -74,10 +93,13 @@ async function attempt(
     await backend.removeWorkspaceTree(id);
   } catch {
     // Keep the pre-removal receipt: the backend may already have unlinked part of the tree.
+    onDiagnostic?.({ kind: "removal-failed", leaseId: id });
     return { attempted: true };
   }
   const credited = store.finishRemoval(id);
-  return credited === undefined ? { attempted: true } : { attempted: true, usage: credited };
+  if (credited === undefined) return { attempted: true };
+  onEvent?.(credited.event);
+  return { attempted: true, usage: credited.usage };
 }
 
 async function collect(input: Collection, pressure?: () => Promise<boolean>): Promise<GcResponse> {
@@ -88,6 +110,10 @@ async function collect(input: Collection, pressure?: () => Promise<boolean>): Pr
   while (!aborted()) {
     if (pressure !== undefined && sample && (!(await pressure()) || aborted())) break;
     const candidate = input.store.claimRetained(input.scope, after);
+    if (candidate === "legacy-units-unproven") {
+      input.onDiagnostic?.({ kind: candidate });
+      break;
+    }
     if (candidate === undefined) break;
     after = candidate;
     const { attempted, usage } = await attempt(input, candidate, total);
@@ -135,7 +161,10 @@ export function createGcHandler(
   };
 }
 
-function pressureCheck({ thresholds, measure }: PressureOptions): () => Promise<boolean> {
+function pressureCheck({
+  thresholds,
+  measure,
+}: CollectUnderPressureOptions): () => Promise<boolean> {
   const { minDiskGiB, minInodesPct } = thresholds;
   if (
     (minDiskGiB !== undefined && !isNonnegative(minDiskGiB)) ||
@@ -155,7 +184,9 @@ function pressureCheck({ thresholds, measure }: PressureOptions): () => Promise<
 }
 
 /** Node-internal only. Cache, orphan and lease-row collection are separate policies. */
-export async function collectUnderPressure(options: PressureOptions): Promise<GcResponse> {
+export async function collectUnderPressure(
+  options: CollectUnderPressureOptions,
+): Promise<GcResponse> {
   validateRetention(options.policy);
   return await collect(
     {

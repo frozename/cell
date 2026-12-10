@@ -55,9 +55,10 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
-const portableTreeCommand: TreeCommand = async (argv) => {
+const portableTreeCommand: TreeCommand = async (argv, onLine) => {
   const parent = Bun.argv[3];
-  const leaf = argv.at(-1);
+  const measuring = argv[0] === "/usr/bin/find";
+  const leaf = measuring ? argv[2]?.slice(2) : argv.at(-1);
   if (parent === undefined || leaf === undefined) throw new Error("missing workspace tree");
   if (argv[0] === "/bin/cat" && leaf === "/proc/self/mountinfo") {
     const mountinfo = Bun.file(join(dirname(parent), "tree-mountinfo"));
@@ -69,8 +70,18 @@ const portableTreeCommand: TreeCommand = async (argv) => {
     };
   }
   await appendFile(join(dirname(parent), "tree-tools.log"), `${argv.join(" ")}\n`);
-  if (argv[0] === "/usr/bin/du") {
-    return { code: 0, stdout: `${argv.includes("--inodes") ? "1" : "4096"}\t${leaf}\n` };
+  if (measuring) {
+    const stats = join(dirname(parent), "tree-stats");
+    const result = await runTreeCommand(
+      (await Bun.file(stats).exists()) ? ["/bin/cat", stats] : ["/usr/bin/printf", "d 8:1 2 8\n"],
+      onLine,
+    );
+    const failed = await Bun.file(join(dirname(parent), "tree-find-fail")).exists();
+    return { ...result, code: failed ? 1 : result.code };
+  }
+  if (await Bun.file(join(dirname(parent), "tree-rm-fail")).exists()) {
+    await runTreeCommand(["/bin/rm", "-f", "--", join(leaf, "first")]);
+    return { code: 1, stdout: "" };
   }
   return await runTreeCommand(["/bin/rm", "-rf", "--", leaf]);
 };

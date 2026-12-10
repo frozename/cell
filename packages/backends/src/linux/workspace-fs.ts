@@ -195,7 +195,7 @@ export class WorkspaceFilesystem {
 
   async assertSameDevice(parentFd: number, childFd: number): Promise<void> {
     const [parent, child] = await Promise.all([stat(parentFd), stat(childFd)]);
-    if (parent.dev !== child.dev) filesystemFailure(os.errno.EXDEV);
+    if (parent.dev !== child.dev) throw new SyncReject();
   }
 
   mkdirIn(parentFd: number, name: string, allowExisting = false): void {
