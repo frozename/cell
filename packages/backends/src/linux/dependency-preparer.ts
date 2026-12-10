@@ -102,16 +102,10 @@ export class LinuxDependencies {
   ): DependencyPreparer {
     let arch: string | undefined;
     const digest = args.image.slice(args.image.lastIndexOf("@") + 1);
+    const exposure = lifecycle.dependencyExposureControls;
     return {
       ...registry,
-      ...dependencyExposure(
-        lifecycle.dependencyExposureControls,
-        this.commands,
-        this.cache,
-        args,
-        workspace,
-        assertOpen,
-      ),
+      ...dependencyExposure(exposure, this.commands, this.cache, args, workspace, assertOpen),
       fetchPermitted: this.fetcher !== undefined,
       get platform(): DependencyPreparer["platform"] {
         if (arch === undefined) throw new Error("Dependency image architecture is unknown");
@@ -139,6 +133,9 @@ export class LinuxDependencies {
       },
       fill: async (tuple, inputs, signal): Promise<FillOutcome> => {
         assertOpen();
+        if (!exposure.suspended.has(args.leaseId) || exposure.teardown.busy(args.leaseId))
+          return { ok: false, reason: "unavailable", detail: "lease not suspended" };
+        lifecycle.assertDependencyLease(args.leaseId);
         return await this.fill(args, tuple, inputs, signal);
       },
     };

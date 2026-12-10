@@ -67,6 +67,45 @@ test("first check is full, later fast checks verify the entry and manifest", asy
   }
 });
 
+// Kills: verify-mode-unchecked and verify-extra-entry.
+test.each(["directory mode", "file mode", "extra entry"])(
+  "full verification rejects %s",
+  async (change) => {
+    const state = await dependencyHarness({
+      dependencyOptions: {
+        dependencyFetcher: async ({ staging }) => {
+          await writeModules(staging);
+          return { ok: true };
+        },
+      },
+    });
+    try {
+      const { dependencies } = await openLease(state);
+      await dependencies.suspend();
+      const result = await dependencies.fill(tuple, inputs, signal);
+      if (!result.ok) throw new Error(result.detail);
+      const root = entry(state.root);
+      const dir = join(root, "tree/node_modules/pkg");
+      expect(await dependencies.checkEntry(tuple, result.manifestSha256, "full")).toBe("valid");
+      if (change === "directory mode") await chmod(dir, 0o755);
+      else if (change === "file mode") {
+        const file = join(dir, "index.js");
+        await chmod(file, 0o644);
+        expect(await readFile(file, "utf8")).toBe("content");
+      } else {
+        await chmod(root, 0o755);
+        await writeFile(join(root, "stray"), "unexpected");
+        await chmod(root, 0o555);
+      }
+      expect(await dependencies.checkEntry(tuple, result.manifestSha256, "fast")).toBe("valid");
+      expect(await dependencies.checkEntry(tuple, result.manifestSha256, "full")).toBe("corrupt");
+    } finally {
+      await relax(join(state.root, "dependency-cache"));
+      await cleanup(state.root);
+    }
+  },
+);
+
 // Kills: discarding in place or deleting a sibling entry.
 test("discard moves only the addressed cache entry to trash", async () => {
   const state = await dependencyHarness({

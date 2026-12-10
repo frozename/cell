@@ -275,17 +275,25 @@ export class DependencyCache {
     return publishResult(result.stdout);
   }
 
-  async viewSources(views: DependencyViews): Promise<{
-    root: string;
-    members: { path: string; source: string }[];
-  }> {
+  async viewSources(views: DependencyViews): Promise<
+    | {
+        root: string;
+        members: { path: string; source: string }[];
+      }
+    | undefined
+  > {
     const entry = await this.entry(views);
     const layout = await this.layout();
     const tree = join(entry, "tree");
     const root = join(tree, "node_modules");
-    for (const path of [dirname(entry), entry, tree, root]) {
-      if (!(await inspect(layout.root, path)).isDirectory())
-        throw new Error("Dependency view source is not a real directory");
+    try {
+      for (const path of [dirname(entry), entry, tree, root]) {
+        if (!(await inspect(layout.root, path)).isDirectory())
+          throw new Error("Dependency view source is not a real directory");
+      }
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw error;
     }
     const members: { path: string; source: string }[] = [];
     for (const path of views.members) {

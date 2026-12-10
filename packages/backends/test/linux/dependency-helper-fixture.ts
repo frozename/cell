@@ -1,5 +1,6 @@
 import { SyncUnavailable } from "@cell/executor";
-import { fchmodSync, fstatSync } from "node:fs";
+import { existsSync, fchmodSync, fstatSync } from "node:fs";
+import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { dependencyHelperMain } from "#linux-backend";
@@ -7,22 +8,46 @@ import type { WorkspaceFilesystem } from "#linux-workspace-fs";
 
 import { portableWorkspaceFilesystem } from "./workspace-helper-fixture.js";
 
-function portableDependencyFilesystem(): WorkspaceFilesystem {
-  const fs = portableWorkspaceFilesystem();
+function emulateSpecialModes(fs: WorkspaceFilesystem, setgidTree: boolean): void {
   const open = fs.openEntry.bind(fs);
+  const childDirectory = fs.childDirectory.bind(fs);
+  const close = fs.closeFd.bind(fs);
   const stat = fs.entryStat.bind(fs);
-  let setuid: number | undefined;
+  const modes = new Map<number, bigint>();
   fs.openEntry = (parent, name): number => {
     const fd = open(parent, name);
-    setuid = name === "fixture-setuid" ? fd : undefined;
+    if (name === "fixture-setuid") modes.set(fd, 0o4000n);
+    if (name === "fixture-setgid") modes.set(fd, 0o2000n);
     return fd;
+  };
+  fs.childDirectory = (parent, name): number | undefined => {
+    const fd = childDirectory(parent, name);
+    if (setgidTree && name === "tree" && fd !== undefined) modes.set(fd, 0o2000n);
+    return fd;
+  };
+  fs.closeFd = (fd): void => {
+    modes.delete(fd);
+    close(fd);
   };
   fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
     const result = await stat(fd);
-    // The portable host may strip the setuid bit from a regular file.
-    if (fd === setuid) result.mode |= 0o4000n;
+    // The portable host may strip set-id bits even when chmod succeeds.
+    result.mode |= modes.get(fd) ?? 0n;
+    // Linux reports symlink permissions as 0777 regardless of umask.
+    if (result.isSymbolicLink()) result.mode |= 0o777n;
     return result;
   };
+}
+
+function portableDependencyFilesystem(): WorkspaceFilesystem {
+  const fs = portableWorkspaceFilesystem();
+  const [, , action, staging] = Bun.argv;
+  emulateSpecialModes(
+    fs,
+    action === "publish" &&
+      staging !== undefined &&
+      existsSync(join(staging, "cache", "fixture-setgid-tree")),
+  );
   const move = fs.moveEntry.bind(fs);
   fs.moveEntry = (parent, name, destination, leaf): void => {
     try {
@@ -46,7 +71,27 @@ function portableDependencyFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
+function dependencyFilesystem(): WorkspaceFilesystem {
+  const fs = portableDependencyFilesystem();
+  const [, , action, workspace] = Bun.argv;
+  if (
+    action !== "mountpoints" ||
+    workspace === undefined ||
+    !existsSync(join(workspace, "packages", ".fixture-other-mount"))
+  )
+    return fs;
+  const open = fs.childDirectory.bind(fs);
+  let foreign: number | undefined;
+  fs.childDirectory = (fd, name): number | undefined => {
+    const child = open(fd, name);
+    if (name === "packages") foreign = child;
+    return child;
+  };
+  fs.mountId = (fd): Promise<string> => Promise.resolve(fd === foreign ? "foreign" : "workspace");
+  return fs;
+}
+
 const uid = getuid?.();
 const gid = getgid?.();
 if (uid === undefined || gid === undefined) throw new Error("test service identity unavailable");
-await dependencyHelperMain(portableDependencyFilesystem, { owner: { uid, gid }, syncfs: false });
+await dependencyHelperMain(dependencyFilesystem, { owner: { uid, gid }, syncfs: false });

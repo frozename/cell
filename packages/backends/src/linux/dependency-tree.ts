@@ -75,10 +75,13 @@ function linkTarget(raw: Buffer | undefined, path: string): string {
   const target = decodeName(raw);
   if (target.startsWith("/")) invalid();
   let depth = path.split("/").length - 1;
+  let leadingParents = true;
   for (const segment of target.split("/")) {
-    if (segment === "..") depth -= 1;
-    else if (segment !== "" && segment !== ".") depth += 1;
-    if (depth < 0) invalid();
+    if (segment === "..") {
+      // A preceding name could resolve through another symlink, so lexical depth is no longer reliable.
+      depth -= 1;
+      if (!leadingParents || depth < 0) invalid();
+    } else leadingParents = false;
   }
   return target;
 }

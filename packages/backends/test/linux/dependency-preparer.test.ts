@@ -40,11 +40,6 @@ test("registry opts in to prepare but a default cache miss leaves the container 
     await writeFile(join(lease.workspace, "bun.lock"), inputs.lockfile.bytes);
     await writeFile(join(lease.workspace, "package.json"), inputs.rootManifest);
     expect(lease.dependencies.fetchPermitted).toBe(false);
-    expect(await lease.dependencies.fill(tuple, inputs, signal)).toEqual({
-      ok: false,
-      reason: "unavailable",
-      detail: "fetch unit not implemented",
-    });
     expect(await Bun.file(join(configured.root, "dependency-cache", "staging")).exists()).toBe(
       false,
     );
@@ -69,9 +64,39 @@ test("registry opts in to prepare but a default cache miss leaves the container 
       }),
     ).toMatchObject({ ok: false, error: { code: "unavailable" } });
     expect((await readFile(configured.argvLog, "utf8")).split("\n")).not.toContain("rm");
+    await lease.dependencies.suspend();
+    expect(await lease.dependencies.fill(tuple, inputs, signal)).toEqual({
+      ok: false,
+      reason: "unavailable",
+      detail: "fetch unit not implemented",
+    });
+    expect(await Bun.file(join(configured.root, "dependency-cache", "staging")).exists()).toBe(
+      false,
+    );
   } finally {
     await cleanup(plain.root);
     await cleanup(configured.root);
+  }
+});
+
+// Kills: invoking the fetcher without first suspending the lease.
+test("fill without suspension refuses before invoking the fetcher", async () => {
+  let fetches = 0;
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: () => {
+        fetches += 1;
+        return Promise.resolve({ ok: false, reason: "build_failed", detail: "unexpected fetch" });
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    const result = await dependencies.fill(tuple, inputs, signal);
+    expect(fetches).toBe(0);
+    expect(result).toEqual({ ok: false, reason: "unavailable", detail: "lease not suspended" });
+  } finally {
+    await cleanup(state.root);
   }
 });
 

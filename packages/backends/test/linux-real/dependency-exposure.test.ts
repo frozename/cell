@@ -124,6 +124,7 @@ interface PrepareLease {
 async function start(leaseId: string, namespaceDigit: string): Promise<PrepareLease> {
   const workspace = await backend.createWorkspace(leaseId);
   leases.add(leaseId);
+  await mkdir(join(workspace, "node_modules"));
   await mkdir(join(workspace, "packages/a"), { recursive: true });
   await writeFile(join(workspace, "bun.lock"), lockfile);
   await writeFile(join(workspace, "package.json"), '{"name":"root","workspaces":["packages/*"]}');
@@ -274,15 +275,10 @@ test("prepare terminates previous lease processes and resets tmpfs", async () =>
   const leaseId = "dependency-processes";
   const { context } = await start(leaseId, "c");
   const name = `cell-${leaseId}`;
-  expect(
-    (
-      await run(
-        leaseId,
-        "start-bg",
-        "sleep 127 </dev/null >/dev/null 2>&1 & echo ready >/tmp/dependency-state",
-      )
-    ).code,
-  ).toBe(0);
+  // Backend check executions reap their processes before returning.
+  await podman(["exec", name, "touch", "/tmp/dependency-state"]);
+  await podman(["exec", "-d", name, "sleep", "127"]);
+  await podman(["exec", name, "test", "-f", "/tmp/dependency-state"]);
   expect(await podman(["top", name, "args"])).toContain("sleep 127");
   await prepare(context);
   expect(await podman(["top", name, "args"])).not.toContain("sleep 127");

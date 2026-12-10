@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import {
   dependencyHarness,
+  digest,
   encoder,
   entry,
   inputs,
@@ -66,6 +67,114 @@ test.each(["fifo", "setuid", "absolute", "escaping", "unexpected"])(
     }
   },
 );
+
+// Kills: allowing chained links to bypass lexical containment.
+test("rejects a parent hop after a symlink component", async () => {
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        await writeModules(staging);
+        const modules = join(staging, "tree", "node_modules");
+        await symlink("..", join(modules, "up"));
+        await symlink("up/../../x", join(modules, "esc"));
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject({
+      ok: false,
+      reason: "build_failed",
+    });
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: setgid-file-allowed and special-dir-allowed (including the tree root, which has no parent entry guard).
+test.each([
+  ["tree/node_modules/fixture-setgid", 0o2755, false],
+  ["tree/node_modules/fixture-setgid", 0o2755, true],
+  ["tree/node_modules/fixture-setuid", 0o4755, true],
+  ["tree", 0o2755, true],
+] as const)("rejects special mode on %s (%i)", async (path, mode, directory) => {
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        await writeModules(staging);
+        const target = join(staging, path);
+        if (directory) await mkdir(target, { recursive: true });
+        else await writeFile(target, "content");
+        await chmod(target, mode);
+        if (path === "tree") await writeFile(join(staging, "cache", "fixture-setgid-tree"), "");
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject({
+      ok: false,
+      reason: "build_failed",
+    });
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: manifest-unsorted or sorting paths by UTF-16 code units instead of UTF-8 bytes.
+test("manifest bytes use UTF-8 byte order across names and directory boundaries", async () => {
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        const modules = join(staging, "tree", "node_modules");
+        await mkdir(join(modules, "a"), { recursive: true });
+        for (const path of ["\u{10000}", "é", "a/z", "\uE000", "a-", "B"])
+          await writeFile(join(modules, path), "x", { mode: 0o644 });
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    const hash = digest(encoder.encode("x"));
+    const file = (name: string): readonly unknown[] => [
+      `node_modules/${name}`,
+      "f",
+      0o444,
+      1,
+      hash,
+    ];
+    // '-' sorts before '/', so walking the a subtree first cannot produce the sorted bytes.
+    const manifest =
+      JSON.stringify([
+        ["node_modules", "d", 0o555, 0, ""],
+        file("B"),
+        ["node_modules/a", "d", 0o555, 0, ""],
+        file("a-"),
+        file("a/z"),
+        file("é"),
+        file("\uE000"),
+        file("\u{10000}"),
+      ]) + "\n";
+    expect(await dependencies.fill(tuple, inputs, signal)).toEqual({
+      ok: true,
+      manifestSha256: digest(encoder.encode(manifest)),
+      bytes: 6,
+      inodes: 8,
+    });
+    expect(await readFile(join(entry(state.root), "manifest.json"))).toEqual(Buffer.from(manifest));
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
 
 // Kills: nondeterministic manifests, publishing staged inputs or wedging on an orphaned entry.
 test("publication normalizes modes and replaces an orphan without changing manifest bytes", async () => {
