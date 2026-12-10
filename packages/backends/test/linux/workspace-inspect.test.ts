@@ -15,12 +15,13 @@ import {
   link,
   lstat,
   mkdir,
+  readdir,
   readFile,
   symlink,
   truncate,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { cleanup, failure, harness, limits } from "./harness.js";
 
@@ -413,4 +414,220 @@ test("recursive removal rejects a nested mount without touching its content", as
     },
     { workspaceHelperScript: 'set -- "$@" removal-mount' },
   );
+});
+
+// Kills: removal-depth-unbounded.
+test("rejects a sticky subtree requiring more than 256 recursive directory opens", async () => {
+  await withInspector(async ({ applier, inspect, root, workspace }) => {
+    const stale = join(workspace, "stale");
+    const leaf = join(stale, ...Array<string>(256).fill("d"), "leaf");
+    const outside = join(root, "outside");
+    const sibling = join(workspace, "sibling");
+    const mountPoint = join(workspace, "node_modules");
+    await mkdir(dirname(leaf), { recursive: true });
+    await mkdir(mountPoint);
+    await chmod(stale, 0o1755);
+    await writeFile(leaf, "retained");
+    await writeFile(outside, "outside");
+    await writeFile(sibling, "sibling");
+    const entries = await inspect(active(), []);
+    expect(entries.find(({ path }) => path === "stale")).toMatchObject({
+      type: "directory",
+      mode: 0o1755,
+    });
+    expect(entries.some(({ path }) => path.startsWith("stale/"))).toBe(false);
+    expect(await failure(applier.removeEntries(["stale"]))).toBeInstanceOf(SyncReject);
+    expect(await readFile(leaf, "utf8")).toBe("retained");
+    expect(await readFile(sibling, "utf8")).toBe("sibling");
+    expect(await readFile(outside, "utf8")).toBe("outside");
+    expect(await readdir(mountPoint)).toEqual([]);
+  });
+});
+
+// Kills: threshold-flush-dropped.
+test("flushes full NDJSON chunks before emitting the final partial chunk", async () => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      const names = Array.from({ length: 400 }, (_, i) => `${String(i)}-${"x".repeat(200)}`);
+      for (const name of names) await writeFile(join(workspace, name), "");
+      expect(await inspect(active(), [])).toHaveLength(names.length);
+      const trace = await readFile(join(dirname(workspace), "inspection-writes"), "utf8");
+      const sizes = trace.trim().split("\n").map(Number);
+      const chunkBytes = 64 * 1024;
+      expect(sizes.length).toBeGreaterThanOrEqual(2);
+      for (const size of sizes.slice(0, -1)) {
+        expect(size).toBeGreaterThanOrEqual(chunkBytes);
+        expect(size).toBeLessThan(chunkBytes + 300);
+      }
+      expect(sizes.at(-1)).toBeLessThan(chunkBytes);
+    },
+    { workspaceInspectScript: 'set -- "$@" inspection-output-trace' },
+  );
+});
+
+// Kills: setuid-descends.
+test("emits a setuid-only directory without emitting its child", async () => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      const stale = join(workspace, "stale");
+      await mkdir(stale);
+      await chmod(stale, 0o755);
+      await writeFile(join(stale, "child"), "content");
+      expect(await inspect(active(), [])).toEqual([
+        expect.objectContaining({ path: "stale", type: "directory", mode: 0o4755 }),
+      ]);
+    },
+    { workspaceInspectScript: 'set -- "$@" inspection-setuid' },
+  );
+});
+
+// Kills: post-open-wanted-recheck.
+test("reports other when the opened size stops matching the wanted hint", async () => {
+  await withInspector(
+    async ({ inspect, workspace }) => {
+      await writeFile(join(workspace, "target"), "data");
+      expect(await inspect(active(), [{ path: "target", size: 4 }])).toEqual([
+        { path: "target", type: "other" },
+      ]);
+    },
+    { workspaceInspectScript: 'set -- "$@" inspection-size-precheck' },
+  );
+});
+
+// Kills: removal-dev-check.
+test("rejects recursive removal on a different device with the same mount ID", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const foreign = join(workspace, "foreign");
+      const file = join(foreign, "file");
+      await mkdir(foreign);
+      await writeFile(file, "retained");
+      expect(await failure(applier.removeEntries(["foreign"]))).toBeInstanceOf(SyncReject);
+      expect(await readFile(file, "utf8")).toBe("retained");
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-device' },
+  );
+});
+
+// Kills: parent-mount-unchecked.
+test("rejects removal with a parent on a same-device foreign mount", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const foreign = join(workspace, "foreign");
+      const file = join(foreign, "file");
+      await mkdir(foreign);
+      await writeFile(file, "retained");
+      expect(await failure(applier.removeEntries(["foreign/file"]))).toBeInstanceOf(SyncReject);
+      expect(await readFile(file, "utf8")).toBe("retained");
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-mount' },
+  );
+});
+
+// Kills: removal-cap-dropped.
+test("leaves entries intact when a directory exceeds the remaining removal budget", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      for (const [dir, names] of [
+        ["z-first", ["a"]],
+        ["stale", ["a", "b"]],
+      ] as const) {
+        await mkdir(join(workspace, dir));
+        for (const name of names) await writeFile(join(workspace, dir, name), name);
+      }
+      expect(await failure(applier.removeEntries(["z-first", "stale"]))).toBeInstanceOf(SyncQuota);
+      expect(await failure(lstat(join(workspace, "z-first")))).toMatchObject({ code: "ENOENT" });
+      expect((await readdir(join(workspace, "stale"))).sort()).toEqual(["a", "b"]);
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-cap' },
+  );
+});
+
+// Kills: opendir-not-closed.
+test("closes every directory stream before recursing", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const nested = join(workspace, "stale", "nested");
+      await mkdir(nested, { recursive: true });
+      await writeFile(join(nested, "file"), "stale");
+      await applier.removeEntries(["stale"]);
+      expect(await failure(lstat(nested))).toMatchObject({ code: "ENOENT" });
+      const trace = await readFile(join(dirname(workspace), "removal-streams"), "utf8");
+      expect(
+        trace
+          .trim()
+          .split("\n")
+          .filter((event) => !event.startsWith("read ")),
+      ).toEqual(["open 1", "close 1", "open 2", "close 2"]);
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-trace' },
+  );
+});
+
+// Kills: removal-entry-check-dropped.
+test("stops before unlinking the next child when removal input closes", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const stale = join(workspace, "stale");
+      await mkdir(stale);
+      for (const name of ["a", "b", "c"]) await writeFile(join(stale, name), name);
+      expect(await failure(applier.removeEntries(["stale"]))).toBeInstanceOf(SyncLeaseInvalid);
+      const remaining = await readdir(stale);
+      expect(remaining).toHaveLength(2);
+      for (const name of remaining) expect(await readFile(join(stale, name), "utf8")).toBe(name);
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-cancel-now' },
+  );
+});
+
+// Kills: removal-dirent-check-dropped.
+test("stops reading siblings when removal input closes during a directory scan", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const first = join(workspace, "z-first");
+      const stale = join(workspace, "stale");
+      await writeFile(first, "removed");
+      await mkdir(stale);
+      for (const name of ["a", "b"]) await writeFile(join(stale, name), name);
+      expect(await failure(applier.removeEntries(["z-first", "stale"]))).toBeInstanceOf(
+        SyncLeaseInvalid,
+      );
+      expect(await failure(lstat(first))).toMatchObject({ code: "ENOENT" });
+      expect((await readdir(stale)).sort()).toEqual(["a", "b"]);
+      expect(await readFile(join(dirname(workspace), "removal-streams"), "utf8")).toBe(
+        "open 1\nread 1\nclose 1\n",
+      );
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-cancel-dirent' },
+  );
+});
+
+// Kills: removal-final-check-dropped.
+test("leaves the emptied directory in place when its last unlink closes removal input", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const stale = join(workspace, "stale");
+      const later = join(workspace, "later");
+      await mkdir(stale);
+      await writeFile(join(stale, "child"), "removed");
+      await writeFile(later, "retained");
+      expect(await failure(applier.removeEntries(["stale", "later"]))).toBeInstanceOf(
+        SyncLeaseInvalid,
+      );
+      expect(await readdir(stale)).toEqual([]);
+      expect(await readFile(later, "utf8")).toBe("retained");
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-cancel-now' },
+  );
+});
+
+// Kills: inspection-timeout-unvalidated.
+test.each([0, -1, 1.5])("rejects an inspection timeout of %s at construction", async (timeout) => {
+  expect(
+    await failure(
+      harness({ workspaceInspectionTimeoutMs: timeout }).then(async ({ root }) => {
+        await cleanup(root);
+      }),
+    ),
+  ).toMatchObject({ message: "workspace inspection deadline must be a positive integer" });
 });

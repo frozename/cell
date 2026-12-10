@@ -23,6 +23,7 @@ interface InspectionLimits {
 }
 
 type Identity = Pick<BigIntStats, "dev" | "ino">;
+type InspectionWrite = (chunk: string) => Promise<unknown>;
 
 const chunkBytes = 64 * 1024;
 const limits: InspectionLimits = { entries: maxBatchEntries, bytes: 512 * 1024 * 1024 };
@@ -37,6 +38,7 @@ class WorkspaceInspection {
   private readonly root: WorkspaceMount;
   private readonly budget: InspectionLimits;
   private readonly wanted: ReadonlyMap<string, number> | undefined;
+  private readonly write: InspectionWrite;
   private readonly hashes = new Map<string, string>();
   private readonly buffer = Buffer.alloc(chunkBytes);
   private readonly lines: string[] = [];
@@ -49,11 +51,13 @@ class WorkspaceInspection {
     root: WorkspaceMount,
     budget: InspectionLimits,
     wanted: ReadonlyMap<string, number> | undefined,
+    write: InspectionWrite,
   ) {
     this.fs = fs;
     this.root = root;
     this.budget = budget;
     this.wanted = wanted;
+    this.write = write;
   }
 
   async walk(fd: number, prefix: string): Promise<void> {
@@ -198,7 +202,7 @@ class WorkspaceInspection {
 
   async flush(): Promise<void> {
     if (this.pendingBytes === 0) return;
-    await Bun.write(Bun.stdout, this.lines.join(""));
+    await this.write(this.lines.join(""));
     this.lines.length = 0;
     this.pendingBytes = 0;
   }
@@ -208,13 +212,14 @@ export async function inspectWorkspace(
   fs: WorkspaceFilesystem,
   path: string,
   budget: InspectionLimits = limits,
+  write: InspectionWrite = (chunk) => Bun.write(Bun.stdout, chunk),
 ): Promise<void> {
   const wanted = await readWantedFiles();
   const { parentFd, workspaceFd } = fs.openWorkspace(path);
   try {
     const { dev } = await fs.entryStat(workspaceFd);
     const id = await fs.mountId(workspaceFd);
-    const inspection = new WorkspaceInspection(fs, { dev, id }, budget, wanted);
+    const inspection = new WorkspaceInspection(fs, { dev, id }, budget, wanted, write);
     await inspection.walk(workspaceFd, "");
     await inspection.flush();
   } finally {

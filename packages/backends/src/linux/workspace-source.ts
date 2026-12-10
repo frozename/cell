@@ -1,11 +1,11 @@
 import { SyncQuota, SyncReject } from "@cell/executor";
-import { opendir } from "node:fs/promises";
 
 import type { WorkspaceFilesystem } from "./workspace-fs.js";
 
-import { maxBatchEntries } from "./workspace-protocol.js";
+import { maxBatchEntries as defaultRemovalEntries } from "./workspace-protocol.js";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const maxRemovalDepth = 256;
 
 export type WorkspaceMount = { readonly dev: bigint; readonly id: string | undefined };
 
@@ -27,8 +27,7 @@ export async function readSourceNames<T>(
   fd: number,
   accept: (name: Buffer) => T | undefined,
 ): Promise<T[]> {
-  fs.enterDirectory(fd);
-  const dir = await opendir(".", { encoding: "buffer" as BufferEncoding, bufferSize: 1 });
+  const dir = await fs.openSourceDirectory(fd);
   try {
     const names: T[] = [];
     for (let entry = await dir.read(); entry !== null; entry = await dir.read()) {
@@ -49,12 +48,20 @@ export class WorkspaceRemovalTree {
   private readonly fs: WorkspaceFilesystem;
   private readonly root: WorkspaceMount;
   private readonly check: () => void;
+  private readonly maxBatchEntries: number;
   private entries = 0;
+  private depth = 0;
 
-  constructor(fs: WorkspaceFilesystem, root: WorkspaceMount, check: () => void) {
+  constructor(
+    fs: WorkspaceFilesystem,
+    root: WorkspaceMount,
+    check: () => void,
+    maxBatchEntries = defaultRemovalEntries,
+  ) {
     this.fs = fs;
     this.root = root;
     this.check = check;
+    this.maxBatchEntries = maxBatchEntries;
   }
 
   async checkMount(fd: number): Promise<void> {
@@ -68,10 +75,14 @@ export class WorkspaceRemovalTree {
   async remove(parentFd: number, name: string | Buffer): Promise<void> {
     this.check();
     if (this.fs.removeEntry(parentFd, name, true)) return;
+    // Uninspected subtrees can be deeper than the helper's directory FD budget.
+    if (this.depth >= maxRemovalDepth) throw new SyncReject();
     const fd = this.fs.childDirectory(parentFd, name);
     if (fd === undefined) throw new SyncReject();
+    this.depth++;
     try {
       await this.checkMount(fd);
+      const { maxBatchEntries } = this;
       const names = await readSourceNames(this.fs, fd, (child) => {
         // §4.2 requires detaching managed views. Until supported, reject rather than remove protected content.
         if (protectedComponent(child.toString("latin1"))) throw new SyncReject();
@@ -84,6 +95,7 @@ export class WorkspaceRemovalTree {
       this.check();
       this.fs.removeEntry(parentFd, name);
     } finally {
+      this.depth--;
       this.fs.closeFd(fd);
     }
   }

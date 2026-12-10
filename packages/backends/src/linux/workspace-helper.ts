@@ -21,12 +21,20 @@ function target(path: string): { parts: string[]; name: string } {
 
 class MarkerlessFailure extends Error {}
 
-class WorkspaceTransaction {
-  private readonly input = new WorkspaceInput();
-  private readonly fs: WorkspaceFilesystem;
+interface HelperOptions {
+  readonly readInput?: () => ReadableStream<Uint8Array>;
+  readonly removalEntryLimit?: number;
+}
 
-  constructor(fs: WorkspaceFilesystem) {
+class WorkspaceTransaction {
+  private readonly input: WorkspaceInput;
+  private readonly fs: WorkspaceFilesystem;
+  private readonly removalEntryLimit: number | undefined;
+
+  constructor(fs: WorkspaceFilesystem, options: HelperOptions) {
     this.fs = fs;
+    this.input = new WorkspaceInput(options.readInput?.());
+    this.removalEntryLimit = options.removalEntryLimit;
   }
 
   private async permit(): Promise<void> {
@@ -43,9 +51,14 @@ class WorkspaceTransaction {
     if (paths.length === 0) return;
     const { dev } = await this.fs.entryStat(workspaceFd);
     const id = await this.fs.mountId(workspaceFd);
-    const tree = new WorkspaceRemovalTree(this.fs, { dev, id }, () => {
-      this.input.check();
-    });
+    const tree = new WorkspaceRemovalTree(
+      this.fs,
+      { dev, id },
+      () => {
+        this.input.check();
+      },
+      this.removalEntryLimit,
+    );
     for (const path of paths) {
       await setImmediate();
       this.input.check();
@@ -245,12 +258,13 @@ async function run(
   fs: WorkspaceFilesystem,
   command: TreeCommand,
   inspect: typeof inspectWorkspace,
+  options: HelperOptions,
 ): Promise<number> {
   const [, , action, path, key, leaseId] = Bun.argv;
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {
-    await new WorkspaceTransaction(fs).apply(path, key, action === "publish");
+    await new WorkspaceTransaction(fs, options).apply(path, key, action === "publish");
     return 0;
   }
   if (action === "inspect") {
@@ -288,9 +302,10 @@ export async function workspaceHelperMain(
   filesystem: () => WorkspaceFilesystem,
   command: TreeCommand = runTreeCommand,
   inspect: typeof inspectWorkspace = inspectWorkspace,
+  options: HelperOptions = {},
 ): Promise<void> {
   try {
-    exit(await run(filesystem(), command, inspect));
+    exit(await run(filesystem(), command, inspect, options));
   } catch (error) {
     if (error instanceof MarkerlessFailure) exit(batchExit.unproven);
     if (error instanceof SyncReject) exit(batchExit.reject);

@@ -1,4 +1,4 @@
-import type { BigIntStats } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 
 import {
   SyncQuota,
@@ -27,6 +27,11 @@ const sync = promisify(fsync);
 const readChunk = promisify(readFileBytes);
 
 export type Identity = { readonly uid: number; readonly gid: number };
+
+interface SourceDirectory {
+  read(): Promise<Dirent | Buffer | null>;
+  close(): Promise<void>;
+}
 
 interface WorkspaceAbi {
   readonly library: string;
@@ -388,6 +393,11 @@ export class WorkspaceFilesystem {
 
   enterDirectory(dirFd: number): void {
     if (this.native.fchdir(dirFd) !== 0) filesystemFailure(this.native.errno());
+  }
+
+  async openSourceDirectory(dirFd: number): Promise<SourceDirectory> {
+    this.enterDirectory(dirFd);
+    return await opendir(".", { encoding: "buffer" as BufferEncoding, bufferSize: 1 });
   }
 
   async sweepBatch(stageFd: number, key: string): Promise<void> {

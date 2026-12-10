@@ -224,3 +224,24 @@ test("reports termination before a missing inspector", async () => {
     await stop;
   }
 });
+
+// Kills: plan-ignores-lease-end.
+test("does not return a completed inspection plan after the lease ends", async () => {
+  const pending = Promise.withResolvers<readonly InspectedEntry[]>();
+  let stop: Promise<unknown> | undefined;
+  const { runtime } = fixture(() => {
+    // End the lease after the synchronous plan checks but before syncPlan can return the reply.
+    void pending.promise.then(() => {
+      queueMicrotask(() => {
+        stop = runtime.terminate("preempted");
+      });
+    });
+    return pending.promise;
+  });
+  await runtime.start();
+  const plan = runtime.syncPlan([]);
+  await Promise.resolve();
+  pending.resolve([]);
+  expect(await plan).toMatchObject({ ok: false, error: { code: "preempted" } });
+  await stop;
+});

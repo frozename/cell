@@ -41,7 +41,8 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
             await statfs(path, { bigint: true }),
         })
       : linuxWorkspaceFilesystem();
-  if (Bun.argv[5] === "removal-mount") {
+  const scenario = Bun.argv[5];
+  if (scenario === "removal-mount" || scenario === "removal-device") {
     const open = fs.childDirectory.bind(fs);
     let foreign: number | undefined;
     fs.childDirectory = (parent, name): number | undefined => {
@@ -49,7 +50,16 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       if (name.toString() === "foreign") foreign = fd;
       return fd;
     };
-    fs.mountId = (fd): Promise<string> => Promise.resolve(fd === foreign ? "foreign" : "root");
+    fs.mountId = (fd): Promise<string> =>
+      Promise.resolve(scenario === "removal-mount" && fd === foreign ? "foreign" : "root");
+    if (scenario === "removal-device") {
+      const stat = fs.entryStat.bind(fs);
+      fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+        const info = await stat(fd);
+        if (fd === foreign) info.dev += 1n;
+        return info;
+      };
+    }
   }
   if (Bun.argv[5] === "trace") {
     const path = Bun.argv[3];
@@ -160,6 +170,15 @@ function inspectionFault(fs: WorkspaceFilesystem, scenario: string | undefined):
       };
       return;
     }
+    case "inspection-setuid": {
+      const stat = fs.entryStat.bind(fs);
+      fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+        const info = await stat(fd);
+        if (info.isDirectory()) info.mode |= 0o4000n;
+        return info;
+      };
+      return;
+    }
     case undefined:
     default:
       return;
@@ -186,8 +205,109 @@ const portableInspect: typeof inspectWorkspace = async (fs, path) => {
     scenario === "inspection-budget" || scenario === "inspection-size-precheck"
       ? { entries: 2, bytes: 4 }
       : undefined;
-  await inspectWorkspace(fs, path, limits);
+  await inspectWorkspace(
+    fs,
+    path,
+    limits,
+    scenario === "inspection-output-trace"
+      ? async (chunk): Promise<void> => {
+          await appendFile(
+            join(dirname(path), "inspection-writes"),
+            `${String(Buffer.byteLength(chunk))}\n`,
+          );
+          await Bun.write(Bun.stdout, chunk);
+        }
+      : undefined,
+  );
 };
 
-if (import.meta.main)
-  await workspaceHelperMain(portableWorkspaceFilesystem, portableTreeCommand, portableInspect);
+function traceDirectories(fs: WorkspaceFilesystem, trace: string, onEntry: () => void): void {
+  const open = fs.openSourceDirectory.bind(fs);
+  let sequence = 0;
+  fs.openSourceDirectory = async (fd): ReturnType<WorkspaceFilesystem["openSourceDirectory"]> => {
+    const dir = await open(fd);
+    const id = String(++sequence);
+    await appendFile(trace, `open ${id}\n`);
+    return {
+      read: async (): ReturnType<typeof dir.read> => {
+        const entry = await dir.read();
+        await appendFile(trace, `read ${id}\n`);
+        if (entry !== null) onEntry();
+        return entry;
+      },
+      close: async (): Promise<void> => {
+        await dir.close();
+        await appendFile(trace, `close ${id}\n`);
+      },
+    };
+  };
+}
+
+function fixtureInput(): { read: () => ReadableStream<Uint8Array>; close: () => void } {
+  let close = (): void => undefined;
+  return {
+    read: (): ReadableStream<Uint8Array> => {
+      const upstream = Bun.stdin.stream().getReader();
+      let closed = false;
+      return new ReadableStream<Uint8Array>({
+        start(controller): void {
+          close = (): void => {
+            if (closed) return;
+            closed = true;
+            controller.close();
+          };
+        },
+        async pull(controller): Promise<void> {
+          const item = await upstream.read();
+          if (closed) return;
+          if (item.done) controller.close();
+          else controller.enqueue(item.value);
+        },
+      });
+    },
+    close: (): void => {
+      close();
+    },
+  };
+}
+
+function tracedRemoval(
+  fs: WorkspaceFilesystem,
+  scenario: string | undefined,
+  close: () => void,
+): void {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const remove = fs.removeEntry.bind(fs);
+  let removed = false;
+  fs.removeEntry = (fd, name, allowNonEmpty): boolean => {
+    const result = remove(fd, name, allowNonEmpty);
+    if (result) {
+      removed = true;
+      if (scenario === "removal-cancel-now") close();
+    }
+    return result;
+  };
+  traceDirectories(fs, join(dirname(path), "removal-streams"), () => {
+    if (removed && scenario === "removal-cancel-dirent") close();
+  });
+}
+
+if (import.meta.main) {
+  const scenario = Bun.argv[5];
+  const input = scenario?.startsWith("removal-cancel-") === true ? fixtureInput() : undefined;
+  await workspaceHelperMain(
+    () => {
+      const fs = portableWorkspaceFilesystem();
+      if (input !== undefined || scenario === "removal-trace")
+        tracedRemoval(fs, scenario, () => input?.close());
+      return fs;
+    },
+    portableTreeCommand,
+    portableInspect,
+    {
+      ...(input === undefined ? {} : { readInput: input.read }),
+      ...(scenario === "removal-cap" ? { removalEntryLimit: 2 } : {}),
+    },
+  );
+}
