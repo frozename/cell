@@ -10,7 +10,16 @@ import {
 } from "@cell/executor";
 import { expect, test } from "bun:test";
 
-import { bytes, digest, inputs, integrity, lockfile, memberPaths, origin } from "./fixture.js";
+import {
+  bytes,
+  digest,
+  inputs,
+  integrity,
+  lockfile,
+  memberPaths,
+  origin,
+  workspaceLockfileV2,
+} from "./fixture.js";
 
 const binary = bytes("synthetic binary");
 const both = { text: lockfile.bytes, binary };
@@ -48,7 +57,7 @@ test("Bun trailing commas are allowed only in arrays and objects, not modified i
 });
 
 const malformed = [
-  '{"lockfileVersion":2,"workspaces":{},"packages":{}}',
+  '{"lockfileVersion":3,"workspaces":{},"packages":{}}',
   '{"lockfileVersion":"1","workspaces":{},"packages":{}}',
   '{"lockfileVersion":1,/* comment */"workspaces":{},"packages":{}}',
   '{"lockfileVersion":1,\n// comment\n"workspaces":{},"packages":{}}',
@@ -67,6 +76,41 @@ test.each(malformed)("Bun parser rejects %s", (source) => {
 });
 
 const lockHeader = '"lockfileVersion":1,"workspaces":{},"packages":{}';
+
+// Kills: restricting the accepted text format to v1 or rewriting the reported version to v1.
+test("policy accepts the workspace lockfile format emitted by Bun 1.4.3", () => {
+  const lock = parseBunLock(workspaceLockfileV2);
+  expect(lock).toMatchObject({ lockfileVersion: 2, configVersion: 1 });
+  expect(() => {
+    validateLockfilePolicy(lock, ["packages/app", "packages/lib"], []);
+  }).not.toThrow();
+});
+
+// Kills: treating a mathematically equivalent or rounded JSON number as an exact version token.
+test.each(["1.0", "2.0", "1e0", "2E+0", "1.0000000000000001"])(
+  "Bun parser rejects the non-integer lockfile version token %s",
+  (token) => {
+    expect(() =>
+      parseBunLock(bytes(`{"lockfileVersion":${token},"workspaces":{},"packages":{}}`)),
+    ).toThrow("Unsupported Bun lockfile version");
+  },
+);
+
+// Kills: tracking a nested version token instead of the decoded root version property.
+test("only the root lockfileVersion has a token constraint", () => {
+  const source = String.raw`{"lockfileVersi\u006fn": 1 ,"workspaces":{},"packages":{},"catalog":{"lockfileVersion":2.0}}`;
+  expect(parseBunLock(bytes(source))).toMatchObject({
+    lockfileVersion: 1,
+    catalog: { lockfileVersion: 2 },
+  });
+});
+
+// Kills: ignoring configVersion or allowing a linker layout other than version 1.
+test.each(["0", "2", "null", "true", '"1"'])("Bun parser rejects configVersion %s", (token) => {
+  expect(() => parseBunLock(bytes(`{${lockHeader},"configVersion":${token}}`))).toThrow(
+    "Unsupported Bun config version",
+  );
+});
 
 const duplicateKeys = [
   ["packages", `{${lockHeader},"packages":{}}`],
@@ -108,6 +152,26 @@ test("Bun parser decodes JSON escapes and preserves all JSON value types", () =>
   expect(parseBunLock(bytes(source))).toMatchObject({
     catalog: { gear: ['🚀\t\n\r\b\f"\\/', -125, true, false, null] },
   });
+});
+
+// Kills: admitting unpaired UTF-16 surrogates or Unicode-escaped C0 controls in keys or values.
+test.each(["d800", "Dfff", "D83D\\u0041", "0000", "000A", "001f"])(
+  "Bun parser rejects disallowed Unicode escape %s in both keys and values",
+  (escape) => {
+    const token = String.raw`"a\u${escape}z"`;
+    expect(() => parseBunLock(bytes(`{${lockHeader},"catalog":{${token}:true}}`))).toThrow(
+      "Invalid Bun lockfile",
+    );
+    expect(() => parseBunLock(bytes(`{${lockHeader},"catalog":[${token}]}`))).toThrow(
+      "Invalid Bun lockfile",
+    );
+  },
+);
+
+// Kills: mistaking an escaped backslash for a Unicode escape, or rejecting characters above C0.
+test("Bun parser distinguishes literal Unicode escape text from decoded escapes", () => {
+  const source = String.raw`{${lockHeader},"catalog":{"\uD83D\uDE80":"\\u0000\u0020"}}`;
+  expect(parseBunLock(bytes(source))).toMatchObject({ catalog: { "🚀": "\\u0000 " } });
 });
 
 // Kills: accepting partial tokens, invalid escapes or extra input after a valid object.
@@ -152,9 +216,14 @@ const invalidTuples: unknown[] = [
   ["gear@1.2.3", "", {}],
   ["gear@1.2.3", "", {}, "sha256-AAAA"],
   ["gear@1.2.3", "", {}, integrity + "\n"],
-  ["gear@1.2.3", "https://other.example.org", {}, integrity],
-  ["gear@1.2.3", "https://registry.example.org:8443", {}, integrity],
-  ["gear@1.2.3", "https://registry.example.org.evil.example.org", {}, integrity],
+  ["gear@1.2.3", "https://other.example.org/gear/-/gear-1.2.3.tgz", {}, integrity],
+  ["gear@1.2.3", "https://registry.example.org:8443/gear/-/gear-1.2.3.tgz", {}, integrity],
+  [
+    "gear@1.2.3",
+    "https://registry.example.org.evil.example.org/gear/-/gear-1.2.3.tgz",
+    {},
+    integrity,
+  ],
   ["gear@workspace:packages/not-declared"],
   ["gear@workspace:packages/alpha", "", {}, integrity],
   ["gear@^1.2.3", "", {}, integrity],
@@ -186,7 +255,7 @@ test.each([".", "..", "@../..", "@scope/..", "@../name", "@scope/."])(
     const lock = parseBunLock(lockfile.bytes);
     expect(() => {
       validateLockfilePolicy(
-        { ...lock, packages: { gear: [`${name}@1.2.3`, "", {}, integrity] } },
+        { ...lock, packages: { [name]: [`${name}@1.2.3`, "", {}, integrity] } },
         memberPaths,
         [origin],
       );
@@ -199,12 +268,129 @@ test("policy accepts dots inside a package name", () => {
   const lock = parseBunLock(lockfile.bytes);
   expect(() => {
     validateLockfilePolicy(
-      { ...lock, packages: { gear: ["@demo/tiny..gear@1.2.3", "", {}, integrity] } },
+      { ...lock, packages: { "@demo/tiny..gear": ["@demo/tiny..gear@1.2.3", "", {}, integrity] } },
       memberPaths,
       [origin],
     );
   }).not.toThrow();
 });
+
+const canonicalGear = `${origin}/gear/-/gear-1.2.3.tgz`;
+const canonicalScopedGear = `${origin}/@demo/gear/-/gear-1.2.3.tgz`;
+
+function validatePackages(packages: Record<string, unknown>): void {
+  const lock = parseBunLock(
+    bytes(JSON.stringify({ lockfileVersion: 1, workspaces: {}, packages })),
+  );
+  validateLockfilePolicy(lock, [], [origin]);
+}
+
+// Kills: accepting an origin match or a normalized URL instead of a literal name/version binding.
+test.each([
+  `${origin}/other/-/other-1.2.3.tgz`,
+  `${origin}/gear/-/gear-9.0.0.tgz`,
+  `${canonicalGear}?x=1`,
+  `${canonicalGear}#tag`,
+  canonicalGear.replace("://", "://reader@"),
+  canonicalGear.replace("://", "://@"),
+  canonicalGear.replace("/gear/", "/%67ear/"),
+  canonicalGear.replace("/-/", "/extra/../-/"),
+  canonicalGear.replace("registry", "REGISTRY"),
+  canonicalGear.replace("https:", "http:"),
+  `${canonicalGear}/`,
+])("policy rejects noncanonical tarball URL %s", (url) => {
+  expect(() => {
+    validatePackages({ gear: ["gear@1.2.3", url, {}, integrity] });
+  }).toThrow("Disallowed lockfile package");
+});
+
+// Kills: dropping the scope from a registry path or retaining it in the tarball basename.
+test("policy binds scoped registry tarballs to the full name and unscoped basename", () => {
+  expect(() => {
+    validatePackages({ "@demo/gear": ["@demo/gear@1.2.3", canonicalScopedGear, {}, integrity] });
+  }).not.toThrow();
+  expect(() => {
+    validatePackages({ "@demo/gear": ["@demo/gear@1.2.3", canonicalGear, {}, integrity] });
+  }).toThrow("Disallowed lockfile package");
+  expect(() => {
+    validatePackages({
+      "@demo/gear": [
+        "@demo/gear@1.2.3",
+        `${origin}/@demo/gear/-/@demo/gear-1.2.3.tgz`,
+        {},
+        integrity,
+      ],
+    });
+  }).toThrow("Disallowed lockfile package");
+});
+
+// Kills: rejecting all nested keys or splitting scoped package names into separate packages.
+test("policy accepts canonical top-level and nested package keys, including scoped parents", () => {
+  expect(() => {
+    validatePackages({
+      gear: ["gear@1.2.3", canonicalGear, {}, integrity],
+      "parent/gear": ["gear@1.2.3", "", {}, integrity],
+      "@demo/parent/gear": ["gear@1.2.3", "", {}, integrity],
+      "parent/@demo/gear": ["@demo/gear@1.2.3", canonicalScopedGear, {}, integrity],
+      "@demo/parent/child/@demo/gear": ["@demo/gear@1.2.3", "", {}, integrity],
+    });
+  }).not.toThrow();
+});
+
+// Kills: validating tuples without binding their names to the complete leaf package key.
+test.each([
+  ["alias", "gear"],
+  ["parent/alias", "gear"],
+  ["parentgear", "gear"],
+  ["parent/aliasgear", "gear"],
+  ["@demo/gear", "gear"],
+  ["parent/@demo/gear", "gear"],
+  ["parent/@other/gear", "@demo/gear"],
+])("policy rejects package key %s for tuple name %s", (key, name) => {
+  expect(() => {
+    validatePackages({ [key]: [`${name}@1.2.3`, "", {}, integrity] });
+  }).toThrow("Disallowed lockfile package");
+});
+
+// Kills: binding registry keys but allowing aliases for workspace tuples.
+test("policy rejects a workspace tuple under an alias", () => {
+  const lock = parseBunLock(workspaceLockfileV2);
+  expect(() => {
+    validateLockfilePolicy(
+      { ...lock, packages: { alias: ["app@workspace:packages/app"] } },
+      ["packages/app", "packages/lib"],
+      [],
+    );
+  }).toThrow("Disallowed lockfile package");
+});
+
+// Kills: accepting a dot-prefixed, reserved, malformed scope, or empty parent component.
+test.each([
+  ".",
+  "..",
+  ".hidden",
+  ".BIN",
+  ".BuN",
+  "NoDe_MoDuLeS",
+  "@scope",
+  "@.demo/parent",
+  "a/",
+  "",
+])("policy rejects nested keys with parent %s", (parent) => {
+  expect(() => {
+    validatePackages({ [`${parent}/gear`]: ["gear@1.2.3", "", {}, integrity] });
+  }).toThrow("Disallowed lockfile package");
+});
+
+// Kills: checking reserved names only on parents or only on unscoped packages.
+test.each([".hidden", ".bin", ".bun", "NoDe_MoDuLeS", "@demo/node_modules", "@demo/.hidden"])(
+  "policy rejects reserved or hidden leaf name %s even when it matches its key",
+  (name) => {
+    expect(() => {
+      validatePackages({ [name]: [`${name}@1.2.3`, "", {}, integrity] });
+    }).toThrow("Disallowed lockfile package");
+  },
+);
 
 // Kills: comparing only workspace-set sizes, or ignoring declaration drift.
 test("lockfile and manifest member sets must match independently", () => {

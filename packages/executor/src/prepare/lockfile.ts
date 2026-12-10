@@ -42,7 +42,7 @@ export function selectLockfile(
 }
 
 interface BunLock {
-  readonly lockfileVersion: 1;
+  readonly lockfileVersion: 1 | 2;
   readonly workspaces: Readonly<Record<string, unknown>>;
   readonly packages: Readonly<Record<string, unknown>>;
 }
@@ -59,19 +59,12 @@ const allowedKeys = new Set([
 ]);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function parseObject(
-  bytes: Uint8Array,
-  message: string,
-  parse: (text: string) => unknown,
-): Record<string, unknown> {
-  let value: unknown;
+function parseBytes<T>(bytes: Uint8Array, message: string, parse: (text: string) => T): T {
   try {
-    value = parse(decoder.decode(bytes));
+    return parse(decoder.decode(bytes));
   } catch {
     throw new PrepareInputError(message);
   }
-  if (!isRecord(value)) throw new PrepareInputError(message);
-  return value;
 }
 
 function checkLockfileSize(bytes: Uint8Array, maxBytes: number): void {
@@ -83,16 +76,29 @@ export function parseBunLock(
   maxBytes = DEFAULT_DEPENDENCY_INPUT_LIMITS.lockfileBytes,
 ): BunLock {
   checkLockfileSize(bytes, maxBytes);
-  const lock = parseObject(bytes, "Invalid Bun lockfile", parseLockfileJson);
-  if (lock["lockfileVersion"] !== 1)
+  const { value: lock, versionToken } = parseBytes(
+    bytes,
+    "Invalid Bun lockfile",
+    parseLockfileJson,
+  );
+  if (!isRecord(lock)) throw new PrepareInputError("Invalid Bun lockfile");
+  const { lockfileVersion, configVersion, workspaces, packages } = lock;
+  // Bun 1.4.3 writes v2 with the same workspace, package and config shapes checked here as v1.
+  if (
+    (lockfileVersion !== 1 && lockfileVersion !== 2) ||
+    versionToken !== String(lockfileVersion)
+  ) {
     throw new PrepareInputError("Unsupported Bun lockfile version");
+  }
+  if (configVersion !== undefined && configVersion !== 1) {
+    throw new PrepareInputError("Unsupported Bun config version");
+  }
   if (Object.keys(lock).some((key) => !allowedKeys.has(key))) {
     throw new PrepareInputError("Unsupported Bun lockfile key");
   }
-  const { workspaces, packages } = lock;
   if (!isRecord(workspaces) || !isRecord(packages))
     throw new PrepareInputError("Invalid Bun lockfile");
-  return { ...lock, lockfileVersion: 1, workspaces, packages };
+  return { ...lock, lockfileVersion, workspaces, packages };
 }
 
 const versionNumber = /^(?:0|[1-9]\d*)$/u;
@@ -130,7 +136,9 @@ function isPrereleaseIdentifier(part: string): boolean {
 }
 
 function isPackageComponent(part: string): boolean {
-  return part !== "." && part !== ".." && packageComponent.test(part);
+  return (
+    !part.startsWith(".") && part.toLowerCase() !== "node_modules" && packageComponent.test(part)
+  );
 }
 
 function isPackageName(name: string): boolean {
@@ -139,21 +147,45 @@ function isPackageName(name: string): boolean {
   return parts.length === 2 && parts.every(isPackageComponent);
 }
 
-function isAllowedRegistry(value: unknown, origins: ReadonlySet<string>): boolean {
+function isPackageKeyPrefix(prefix: string): boolean {
+  let waitingForName = false;
+  for (const segment of prefix.split("/")) {
+    const scoped = segment.startsWith("@");
+    if (scoped && waitingForName) return false;
+    if (!isPackageComponent(scoped ? segment.slice(1) : segment)) return false;
+    waitingForName = scoped;
+  }
+  return !waitingForName;
+}
+
+function matchesPackageKey(key: string, name: string): boolean {
+  // npm: aliases are unsupported in sandbox v1, even when the tuple otherwise passes policy.
+  if (key === name) return true;
+  const suffix = `/${name}`;
+  return key.endsWith(suffix) && isPackageKeyPrefix(key.slice(0, -suffix.length));
+}
+
+function isAllowedRegistry(
+  value: unknown,
+  name: string,
+  version: string,
+  origins: ReadonlySet<string>,
+): boolean {
   if (typeof value !== "string") return false;
   if (value === "") return true;
   const url = URL.parse(value);
+  const unscopedName = name.slice(name.lastIndexOf("/") + 1);
   return (
     url !== null &&
     (url.protocol === "http:" || url.protocol === "https:") &&
-    url.username === "" &&
-    url.password === "" &&
-    origins.has(url.origin)
+    origins.has(url.origin) &&
+    value === `${url.origin}/${name}/-/${unscopedName}-${version}.tgz`
   );
 }
 
 function isRegistryTuple(
   tuple: readonly unknown[],
+  name: string,
   version: string,
   origins: ReadonlySet<string>,
 ): boolean {
@@ -161,7 +193,7 @@ function isRegistryTuple(
   return (
     tuple.length === 4 &&
     isExactSemVer(version) &&
-    isAllowedRegistry(registry, origins) &&
+    isAllowedRegistry(registry, name, version, origins) &&
     isRecord(metadata) &&
     typeof integrity === "string" &&
     sha512.test(integrity)
@@ -169,6 +201,7 @@ function isRegistryTuple(
 }
 
 function isAllowedTuple(
+  key: string,
   value: unknown,
   members: ReadonlySet<string>,
   origins: ReadonlySet<string>,
@@ -178,12 +211,14 @@ function isAllowedTuple(
   const [resolution] = tuple;
   if (typeof resolution !== "string") return false;
   const separator = resolution.indexOf("@", 1);
-  if (separator === -1 || !isPackageName(resolution.slice(0, separator))) return false;
+  if (separator === -1) return false;
+  const name = resolution.slice(0, separator);
+  if (!isPackageName(name) || !matchesPackageKey(key, name)) return false;
   const version = resolution.slice(separator + 1);
   if (version.startsWith("workspace:")) {
     return tuple.length === 1 && members.has(version.slice("workspace:".length));
   }
-  return isRegistryTuple(tuple, version, origins);
+  return isRegistryTuple(tuple, name, version, origins);
 }
 
 export function validateLockfilePolicy(
@@ -197,8 +232,8 @@ export function validateLockfilePolicy(
     throw new PrepareInputError("Lockfile workspace members do not match");
   }
   const origins = new Set(registryOrigins);
-  for (const tuple of Object.values(lock.packages)) {
-    if (!isAllowedTuple(tuple, memberSet, origins)) {
+  for (const [key, tuple] of Object.entries(lock.packages)) {
+    if (!isAllowedTuple(key, tuple, memberSet, origins)) {
       throw new PrepareInputError("Disallowed lockfile package");
     }
   }
@@ -206,7 +241,9 @@ export function validateLockfilePolicy(
 
 function parseManifest(bytes: Uint8Array, maxBytes: number): Record<string, unknown> {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Manifest exceeds size limit");
-  return parseObject(bytes, "Invalid package.json", JSON.parse);
+  const value = parseBytes<unknown>(bytes, "Invalid package.json", JSON.parse);
+  if (!isRecord(value)) throw new PrepareInputError("Invalid package.json");
+  return value;
 }
 
 function validateMembers(

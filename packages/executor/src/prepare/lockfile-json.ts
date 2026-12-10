@@ -1,9 +1,18 @@
 const maxDepth = 64;
 const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
 const whitespace = /^[ \t\r\n]$/u;
+const controlEscape = /^u00[01][\da-f]$/iu;
+// Unicode mode treats a valid surrogate pair as one code point outside this range.
+const loneSurrogate = /[\uD800-\uDFFF]/u;
+
+interface ParsedLockfileJson {
+  readonly value: unknown;
+  readonly versionToken: string | undefined;
+}
 
 class LockfileParser {
   private at = 0;
+  private versionToken: string | undefined;
   private readonly digits = /\d+/uy;
   private readonly source: string;
 
@@ -11,11 +20,11 @@ class LockfileParser {
     this.source = source;
   }
 
-  parse(): unknown {
+  parse(): ParsedLockfileJson {
     const value = this.value(0);
     this.skipWhitespace();
     if (this.at !== this.source.length) throw this.invalid();
-    return value;
+    return { value, versionToken: this.versionToken };
   }
 
   private invalid(): SyntaxError {
@@ -83,13 +92,23 @@ class LockfileParser {
       const key = this.string();
       if (forbiddenKeys.has(key) || Object.hasOwn(object, key)) throw this.invalid();
       this.expect(":");
-      object[key] = this.value(depth);
+      object[key] = this.propertyValue(depth, key);
       if (!this.take(",")) {
         this.expect("}");
         break;
       }
     }
     return object;
+  }
+
+  private propertyValue(depth: number, key: string): unknown {
+    this.skipWhitespace();
+    const start = this.at;
+    const value = this.value(depth);
+    if (depth === 1 && key === "lockfileVersion") {
+      this.versionToken = this.source.slice(start, this.at);
+    }
+    return value;
   }
 
   private array(depth: number): unknown[] {
@@ -113,15 +132,18 @@ class LockfileParser {
       if (char === '"') {
         // Decode only this token so duplicate detection sees the same key after JSON escapes.
         const token: unknown = JSON.parse(this.source.slice(start, this.at));
-        if (typeof token !== "string") throw this.invalid();
+        if (typeof token !== "string" || loneSurrogate.test(token)) throw this.invalid();
         return token;
       }
-      if (char === "\\") this.at += 1;
+      if (char === "\\") {
+        if (controlEscape.test(this.source.slice(this.at, this.at + 5))) throw this.invalid();
+        this.at += 1;
+      }
     }
     throw this.invalid();
   }
 }
 
-export function parseLockfileJson(source: string): unknown {
+export function parseLockfileJson(source: string): ParsedLockfileJson {
   return new LockfileParser(source).parse();
 }

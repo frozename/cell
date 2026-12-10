@@ -25,7 +25,7 @@ export const lockfileText = `{
     "@demo/beta": ["@demo/beta@workspace:packages/beta"],
     "@demo/gamma": ["@demo/gamma@workspace:packages/tools/gamma"],
     "tiny-gear": ["tiny-gear@1.2.3", "", {}, "${integrity}",],
-    "@demo/paint": ["@demo/paint@1.2.3-rc.1+test", "${origin}/", {}, "${integrity}"],
+    "@demo/paint": ["@demo/paint@1.2.3-rc.1+test", "${origin}/@demo/paint/-/paint-1.2.3-rc.1+test.tgz", {}, "${integrity}"],
   },
 }`;
 
@@ -41,3 +41,29 @@ export const inputs = {
     { path: "packages/beta", manifest: bytes('{"name":"@demo/beta"}') },
   ],
 } satisfies DependencyInputs;
+
+export const workspaceLockfileV2 = bytes(`{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "probe-root",
+    },
+    "packages/app": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "@sample/lib": "workspace:*",
+      },
+    },
+    "packages/lib": {
+      "name": "@sample/lib",
+      "version": "1.0.0",
+    },
+  },
+  "packages": {
+    "@sample/lib": ["@sample/lib@workspace:packages/lib"],
+
+    "app": ["app@workspace:packages/app"],
+  }
+}`);
