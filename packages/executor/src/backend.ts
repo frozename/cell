@@ -13,6 +13,8 @@ export interface IsolationBackend {
   probe(): Promise<BackendProbe>;
   /** Required to admit leases. Pending probe-only backends leave this undefined. */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
+  /** On recovery, true means the workspace must be made unready and fully resynced. */
+  hasUnfinishedWorkspacePublish?(leaseId: string): Promise<boolean>;
 }
 
 /** The first backend of the requested flavour whose probe reports it available. */

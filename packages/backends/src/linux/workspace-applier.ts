@@ -1,6 +1,7 @@
-import type { WorkspaceApplier } from "@cell/executor";
+import type { PrepareWorkspacePublication, WorkspaceApplier } from "@cell/executor";
 
 import { SyncLeaseInvalid, SyncUnavailable } from "@cell/executor";
+import { dirname } from "node:path";
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
@@ -13,6 +14,7 @@ import {
   settledWithin,
   untilWorkspaceAbort,
   WorkspaceHelperUnproven,
+  workspaceMarkerAction,
 } from "./workspace-helper-process.js";
 import {
   type RemainingStorage,
@@ -83,7 +85,7 @@ export class WorkspaceBatchGate {
 type IsolatedBatch = (
   batch: WorkspaceUpload,
   signal: AbortSignal | undefined,
-  commit?: (signal: AbortSignal) => Promise<void>,
+  prepare?: PrepareWorkspacePublication,
 ) => Promise<void>;
 
 interface WorkspaceLeaseControls {
@@ -116,29 +118,110 @@ async function changePause(
 }
 
 export function isolatedBatch(controls: WorkspaceLeaseControls): IsolatedBatch {
-  const { leaseId, workspace, gate, command, timeoutMs } = controls;
-  return async (batch, signal, commit): Promise<void> => {
+  const { leaseId, gate } = controls;
+  return async (batch, signal, prepare): Promise<void> => {
     controls.assertAvailable();
     const changes = batch.remove.length !== 0 || batch.install.length !== 0;
-    if (!changes && commit === undefined) return;
+    if (!changes && prepare === undefined) return;
     await gate.apply(leaseId, signal, async (active) => {
-      await whilePaused(
-        (action) => changePause(controls, action),
-        async () => {
-          if (changes) {
-            const request = command(helperArguments("apply", workspace, leaseId));
-            await runWorkspaceHelper({ ...request, timeoutMs }, batch, active);
-          }
-          checkWorkspaceLease(active);
-          if (commit !== undefined) await untilWorkspaceAbort(active, commit(active));
-          checkWorkspaceLease(active);
-        },
-      ).catch((error: unknown) => {
-        if (error instanceof WorkspaceHelperUnproven) controls.retire();
-        throw error;
-      });
+      await pausedBatch(controls, batch, changes, active, prepare);
     });
   };
+}
+
+async function pausedBatch(
+  controls: WorkspaceLeaseControls,
+  batch: WorkspaceUpload,
+  changes: boolean,
+  signal: AbortSignal,
+  prepare: PrepareWorkspacePublication | undefined,
+): Promise<void> {
+  const { leaseId, workspace, command, timeoutMs } = controls;
+  let unfinished = false;
+  let helperFinished = false;
+  const guarded: PrepareWorkspacePublication | undefined =
+    prepare === undefined
+      ? undefined
+      : async (active): ReturnType<PrepareWorkspacePublication> => {
+          const transaction = await prepare(active);
+          return {
+            ...transaction,
+            admit: (): boolean => {
+              unfinished = transaction.admit();
+              return unfinished;
+            },
+          };
+        };
+  await whilePaused(
+    (action) => changePause(controls, action),
+    async () => {
+      let transaction: Awaited<ReturnType<PrepareWorkspacePublication>> | undefined;
+      if (changes) {
+        const action = guarded === undefined ? "apply" : "publish";
+        const request = command(helperArguments(action, workspace, leaseId));
+        transaction = await applyWithSweep(controls, request, batch, signal, guarded);
+        helperFinished = true;
+      } else if (guarded !== undefined) {
+        transaction = await guarded(signal);
+        if (!transaction.admit()) throw new SyncLeaseInvalid();
+      }
+      checkWorkspaceLease(signal);
+      if (transaction !== undefined) await untilWorkspaceAbort(signal, transaction.commit(signal));
+      unfinished = false;
+      if (changes && guarded !== undefined) {
+        await workspaceMarkerAction(
+          "clear",
+          dirname(workspace),
+          leaseId,
+          command,
+          controls.run,
+          timeoutMs,
+        ).catch((error: unknown) => {
+          console.error("workspace marker cleanup failed", error);
+        });
+      }
+    },
+    () => !unfinished || !helperFinished,
+  ).catch((error: unknown) => {
+    if ((unfinished && helperFinished) || error instanceof WorkspaceHelperUnproven)
+      controls.retire();
+    throw error;
+  });
+}
+
+async function applyWithSweep(
+  controls: WorkspaceLeaseControls,
+  request: CommandRequest,
+  batch: WorkspaceUpload,
+  signal: AbortSignal,
+  prepare: PrepareWorkspacePublication | undefined,
+): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
+  try {
+    return await runWorkspaceHelper(
+      { ...request, timeoutMs: controls.timeoutMs },
+      batch,
+      signal,
+      prepare,
+    );
+  } catch (error) {
+    if (!(error instanceof WorkspaceHelperUnproven)) {
+      await sweepFailedBatch(controls).catch((sweepError: unknown) => {
+        console.error("workspace stage cleanup failed", sweepError);
+      });
+    }
+    throw error;
+  }
+}
+
+async function sweepFailedBatch(controls: WorkspaceLeaseControls): Promise<void> {
+  const { command, leaseId, run, timeoutMs, workspace } = controls;
+  const result = await run({
+    ...command(helperArguments("sweep", dirname(workspace), leaseId)),
+    timeoutMs,
+    outputMaxBytes: 4096,
+  });
+  if (result.code !== 0 || result.timedOut)
+    throw podmanFailure("Podman workspace stage removal", result);
 }
 
 export function workspaceApplier(
@@ -152,8 +235,8 @@ export function workspaceApplier(
     installEntries: async (entries, signal): Promise<void> => {
       await apply(workspaceUpload([], entries, remaining), signal);
     },
-    applyBatch: async (paths, entries, signal, commit): Promise<void> => {
-      await apply(workspaceUpload(paths, entries, remaining), signal, commit);
+    applyBatch: async (paths, entries, signal, prepare): Promise<void> => {
+      await apply(workspaceUpload(paths, entries, remaining), signal, prepare);
     },
   };
 }
@@ -161,13 +244,15 @@ export function workspaceApplier(
 async function whilePaused(
   toggle: (action: "pause" | "unpause") => Promise<void>,
   apply: () => Promise<void>,
+  canResume: () => boolean,
 ): Promise<void> {
   await toggle("pause");
   try {
     await apply();
   } catch (error) {
-    // A worker that could still be publishing must not race a resumed writer.
-    if (!(error instanceof WorkspaceHelperUnproven)) await toggle("unpause").catch(() => undefined);
+    // Never let a sandbox writer see incomplete publication or race an unproven worker.
+    if (canResume() && !(error instanceof WorkspaceHelperUnproven))
+      await toggle("unpause").catch(() => undefined);
     throw error;
   }
   await toggle("unpause");

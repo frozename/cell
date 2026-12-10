@@ -1,6 +1,6 @@
 import { SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,13 +22,28 @@ function batchFrame(header: unknown, ...rest: Uint8Array[]): Uint8Array {
   return Buffer.concat([frameLength(text.length), text, ...rest]);
 }
 
-async function rawWorker(workspace: string, frame: Uint8Array): Promise<number> {
+async function rawWorker(workspace: string, frame: Uint8Array, mode = ""): Promise<number> {
   const bun = Bun.argv[0];
   if (bun === undefined) throw new Error("missing Bun executable");
   const script = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
   return await Bun.spawn({
-    cmd: [bun, "--no-env-file", script, "apply", workspace, "a".repeat(64)],
-    stdin: frame,
+    cmd: [
+      bun,
+      "--no-env-file",
+      script,
+      mode === "" ? "apply" : "publish",
+      workspace,
+      "a".repeat(64),
+      mode,
+    ],
+    stdin:
+      mode === ""
+        ? frame
+        : new ReadableStream<Uint8Array>({
+            start(controller): void {
+              controller.enqueue(frame);
+            },
+          }),
     env: {},
     stdout: "ignore",
     stderr: "ignore",
@@ -136,5 +151,40 @@ test("filesystem storage preflight checks quota without changing cwd or staging"
       fs.closeFd(opened.workspaceFd);
       fs.closeFd(opened.parentFd);
     }
+  });
+});
+
+// Kills: running byte or inode preflight before a removal-only publication.
+test("removal succeeds when the free inode and block counts are zero", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    await writeFile(join(workspace, "old"), "old");
+    const frame = batchFrame(
+      { remove: ["old"], install: [], bytes: 0 },
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "zero-space")).toBe(0);
+    expect(await readdir(workspace)).toEqual([]);
+  });
+});
+
+// Kills: reporting publication success without syncing staged files and mutated directories.
+test("file and directory syncs precede successful worker exit", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await writeFile(join(workspace, "old"), "old");
+    const frame = batchFrame(
+      { remove: ["old"], install: [metadata], bytes: 3 },
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("abc"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "trace")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "directory",
+      "directory",
+    ]);
+    expect(await readdir(workspace)).toEqual(["new"]);
   });
 });

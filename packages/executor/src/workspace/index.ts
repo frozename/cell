@@ -4,6 +4,7 @@ export {
   type ArchiveEntry,
   type ArchiveReader,
   type LeaseState,
+  type PrepareWorkspacePublication,
   SyncLeaseInvalid,
   SyncPreempted,
   SyncQuota,

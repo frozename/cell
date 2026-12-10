@@ -42,6 +42,8 @@ type BadInspection =
 interface HarnessSettings {
   readonly workspaceSync?: boolean;
   readonly workspaceHelperScript?: string;
+  readonly workspaceClearScript?: string;
+  readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
   readonly initName?: string;
   readonly output?: string;
@@ -210,6 +212,8 @@ function unshareResponse(settings: HarnessSettings): string {
     case "$5" in
       */workspace-helper.ts)
         if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
+        if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
         exec "$3" "$4" '${fixture}' "$6" "$7" "$8" ;;
     esac
     shift 2; exec "$@"`;

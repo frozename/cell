@@ -49,8 +49,7 @@ import {
   text,
 } from "./validation.js";
 import { isolatedBatch, workspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
-import { helperArguments } from "./workspace-helper-process.js";
-
+import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
 export type {
   CommandRequest,
   CommandResult,
@@ -484,7 +483,6 @@ export class LinuxContainerBackend implements IsolationBackend {
   async execUnit(args: SpawnInArgs): Promise<CommandResult> {
     return await this.spawnIn(args);
   }
-
   private async stopExecution(
     leaseId: string,
     kind: SandboxKind | undefined,
@@ -611,13 +609,32 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
     throw new Error("invocation marker did not become visible before cleanup deadline");
   }
-
+  async hasUnfinishedWorkspacePublish(leaseId: string): Promise<boolean> {
+    const parent = await realPath(this.workspaceRoot);
+    const command = (argv: readonly string[]): CommandRequest => this.base(argv);
+    return await workspaceMarkerAction(
+      "pending",
+      parent,
+      leaseId,
+      command,
+      this.run,
+      this.workspaceStagingTimeoutMs,
+    );
+  }
   async removeWorkspaceTree(leaseId: string): Promise<void> {
     const path = join(this.workspaceRoot, safeLeaseName(leaseId).slice("cell-".length));
     const parent = await realPath(this.workspaceRoot);
     const swept = await this.run(this.base(helperArguments("sweep", parent, leaseId)));
     if (swept.code !== 0 || swept.timedOut)
       throw podmanFailure("Podman workspace stage removal", swept);
+    await workspaceMarkerAction(
+      "clear",
+      parent,
+      leaseId,
+      (argv) => this.base(argv),
+      this.run,
+      this.workspaceStagingTimeoutMs,
+    );
     const removed = await this.run(
       this.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
         timeoutMs: 30_000,
@@ -629,7 +646,6 @@ export class LinuxContainerBackend implements IsolationBackend {
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
   }
-
   private async remove(container: string): Promise<RemovalResult> {
     try {
       const removed = await this.run(
@@ -669,7 +685,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
   }
 }
-
 /** Backend exposed by the Linux platform dispatch. */
 export function linuxBackends(options: LinuxBackendConfiguration): readonly IsolationBackend[] {
   const root = options.root ?? readEnv("CELL_ROOT") ?? resolveRoot();
