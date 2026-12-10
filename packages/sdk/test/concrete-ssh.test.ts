@@ -341,7 +341,7 @@ test("validates plan and prepare replies and checks the plan's apply count", asy
       execToken: lease.execToken,
       args: { lockfileDigest: "b".repeat(64), bun: "1.4.3", gitContext: null },
     } as const;
-    await data.prepare(prepare);
+    expect(await data.prepare(prepare)).toEqual({ cacheKey: "a".repeat(64), hit: true, secs: 0 });
     expect(await readFile(join(dir, "stdin"), "utf8")).toBe(JSON.stringify(prepare) + "\n");
     expect((await readFile(join(dir, "ssh-args"), "utf8")).trimEnd().split("\n").at(-1)).toBe(
       "prepare",
