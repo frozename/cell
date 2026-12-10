@@ -1,4 +1,10 @@
-import type { ExecRequest, Resources, SandboxKind, StreamResult } from "@cell/contract";
+import type {
+  DataPlaneError,
+  ExecRequest,
+  Resources,
+  SandboxKind,
+  StreamResult,
+} from "@cell/contract";
 
 import type { WorkspaceApplier } from "../workspace/sync.js";
 
@@ -81,3 +87,10 @@ export interface ExecResult {
   /** A required stop failed. The lease owner must retire the slot rather than re-use it. */
   readonly retireSlot: boolean;
 }
+
+export type StructuredExecResult = Readonly<
+  ({ ok: true; result: StreamResult } | { ok: false; error: DataPlaneError }) & {
+    outputLimited: boolean;
+    retireSlot: boolean;
+  }
+>;

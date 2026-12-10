@@ -54,8 +54,10 @@ type Admission =
 export interface DataPlaneLeaseStore {
   lookup(leaseId: string): DataPlaneLease | undefined;
   // Under the same exclusion as lease transitions, pass the current record to check before
-  // testing readiness/conflicts. Then reject a reused execId as "replay" and atomically record
-  // a fresh ID with activity acquisition, retaining it through finish for the life of the lease.
+  // testing readiness/conflicts. Read live workspace readiness from the persisted row under
+  // that exclusion. WorkspaceSync's cache may only be stricter. Then reject a reused execId as
+  // "replay" and atomically record a fresh ID with activity acquisition, retaining it through
+  // finish for the life of the lease.
   // Abort the signal on lease termination.
   begin(
     operation: DataPlaneOperation,

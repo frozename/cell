@@ -9,7 +9,8 @@ export {
   resolveRoot,
 } from "./env.js";
 export { scheduleDeadline, systemClock } from "./exec/clock.js";
-export { needsWholeUnit, runExec } from "./exec/run.js";
+export { needsWholeUnit, runStructuredExec } from "./exec/core.js";
+export { runExec } from "./exec/run.js";
 export type {
   ExecClock,
   ExecOptions,
@@ -19,6 +20,12 @@ export type {
   IsolationLeaseOptions,
   IsolationSpawnOptions,
   IsolationUnit,
+  StructuredExecResult,
   WorkspaceStorageBudget,
 } from "./exec/types.js";
+export {
+  LeaseRuntime,
+  type LeaseRuntimeOptions,
+  type LeaseRuntimeResult,
+} from "./lease/runtime.js";
 export * from "./workspace/index.js";
