@@ -136,7 +136,7 @@ test("refuses all conflicting operations while mutation is live", async () => {
   try {
     expect(() => sync.plan("lease", query, [file])).toThrow(SyncUnavailable);
     expect(() => {
-      sync.invalidate();
+      sync.invalidate("lease");
     }).toThrow(SyncUnavailable);
     expect(
       await failure(sync.apply("lease", query, signal, plan.planId, 10, reader([entry]))),

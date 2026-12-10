@@ -34,13 +34,19 @@ export interface LeaseState {
  * without publishing if the lease is inactive, expired or the signal is aborted.
  * The lease lifecycle and commit must share the synchronization that makes that
  * check and publication indivisible. Staging must never publish on its own.
+ * A durable publisher must also consume the current unready generation passed as
+ * the fence, rejecting missing or stale fences under that same synchronization.
  */
-export type WorkspacePublisher = (
-  manifest: readonly ManifestEntry[],
-  lease: string,
-  leaseState: () => LeaseState,
-  signal: AbortSignal,
-) => Promise<{ commit(): boolean }>;
+export interface WorkspacePublisher {
+  (
+    manifest: readonly ManifestEntry[],
+    lease: string,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+    fence?: number,
+  ): Promise<{ commit(): boolean }>;
+  readonly markUnready?: (lease: string) => number;
+}
 
 /** Stage the manifest and return the synchronous admission check for tree publication. */
 export type PrepareWorkspacePublication = (signal: AbortSignal) => Promise<{
@@ -276,8 +282,11 @@ function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntr
  * release, expiry or preemption and remains aborted thereafter. nextId must never
  * return an identifier it has returned before. remainingStorage returns bytes.
  * initial describes the actual workspace snapshot; ready indicates whether it is
- * usable. After invalidation, inspected must describe the actual workspace snapshot
- * before a new plan can be issued.
+ * usable. After invalidation, inspected must describe the actual workspace
+ * snapshot before a new plan can be issued. A durable publisher couples staging with
+ * its markUnready hook unless an explicit beforeMutation hook is supplied. The hook
+ * must durably invalidate readiness, return its fence, or throw. The in-memory
+ * readiness flag is a cache, not authority for live admission.
  */
 export class WorkspaceSync {
   private current: Plan | undefined;
@@ -292,6 +301,8 @@ export class WorkspaceSync {
   private readonly applier: WorkspaceApplier;
   private readonly publish: WorkspacePublisher;
   private readonly remainingStorage: () => number;
+  private readonly beforeMutation: ((lease: string) => void) | undefined;
+  private mutationFence: number | undefined;
 
   constructor(
     now: () => number,
@@ -301,6 +312,7 @@ export class WorkspaceSync {
     initial: readonly ManifestEntry[] = [],
     ready = false,
     remainingStorage: () => number = () => Number.MAX_SAFE_INTEGER,
+    beforeMutation?: (lease: string) => number,
   ) {
     this.remainingStorage = remainingStorage;
     this.now = now;
@@ -309,6 +321,36 @@ export class WorkspaceSync {
     this.publish = publish;
     this.snapshot = structuredClone([...initial]);
     this.ready = ready;
+    const markUnready = beforeMutation ?? publish.markUnready;
+    if (markUnready !== undefined) {
+      this.beforeMutation = (lease): void => {
+        this.mutationFence = markUnready(lease);
+      };
+    }
+  }
+
+  /** Construct from a snapshot whose lease and retained state have passed recovery. Plans are not restored. */
+  static restore(
+    snapshot: { readonly manifest: readonly ManifestEntry[]; readonly ready: boolean },
+    options: {
+      now: () => number;
+      nextId: () => string;
+      applier: WorkspaceApplier;
+      publish: WorkspacePublisher;
+      remainingStorage?: () => number;
+      beforeMutation?: (lease: string) => number;
+    },
+  ): WorkspaceSync {
+    return new WorkspaceSync(
+      options.now,
+      options.nextId,
+      options.applier,
+      options.publish,
+      snapshot.manifest,
+      snapshot.ready,
+      options.remainingStorage,
+      options.beforeMutation,
+    );
   }
 
   isReady(): boolean {
@@ -361,10 +403,12 @@ export class WorkspaceSync {
     }
   }
 
-  invalidate(): void {
+  invalidate(lease: string): void {
     if (this.busy) throw new SyncUnavailable();
+    this.ready = false;
     this.generation += 1;
     this.needsInspection = true;
+    this.beforeMutation?.(lease);
   }
 
   private checkLease(query: () => LeaseState, signal?: AbortSignal): number {
@@ -454,10 +498,11 @@ export class WorkspaceSync {
     plan: Plan,
     leaseState: () => LeaseState,
     signal: AbortSignal,
+    fence: number | undefined,
   ): Promise<{ commit(): boolean }> {
     this.checkLease(leaseState, signal);
     const commit = await this.untilTermination(
-      this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal),
+      this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal, fence),
       signal,
     );
     const candidate: unknown = commit;
@@ -481,15 +526,35 @@ export class WorkspaceSync {
     }
   }
 
+  private prepareMutation(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    bytes: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): void {
+    this.mutationFence = undefined;
+    // Once admitted, even an apply that fails validation must remain unready after restart.
+    this.beforeMutation?.(plan.lease);
+    validateArchive(plan, entries, bytes);
+    this.checkLease(leaseState, signal);
+    this.ready = false;
+    this.generation += 1;
+    this.needsInspection = true;
+  }
+
   private async applyAndPublish(
     plan: Plan,
     entries: readonly ArchiveEntry[],
+    bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<void> {
+    this.prepareMutation(plan, entries, bytes, leaseState, signal);
+    const fence = this.mutationFence;
     if (this.applier.applyBatch !== undefined) {
       await this.applier.applyBatch(plan.response.remove, entries, signal, async (active) => {
-        const manifest = await this.stageManifest(plan, leaseState, active);
+        const manifest = await this.stageManifest(plan, leaseState, active, fence);
         return {
           admit: (): boolean => this.canPublish(leaseState, active),
           commit: (commitSignal): Promise<void> => {
@@ -504,7 +569,7 @@ export class WorkspaceSync {
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
     await this.untilTermination(this.applier.installEntries(entries, signal), signal);
-    const manifest = await this.stageManifest(plan, leaseState, signal);
+    const manifest = await this.stageManifest(plan, leaseState, signal, fence);
     this.checkLease(leaseState, signal);
     if (!manifest.commit()) reject();
   }
@@ -546,12 +611,7 @@ export class WorkspaceSync {
     this.busy = true;
     this.ready = false;
     try {
-      validateArchive(plan, entries, bytes);
-      this.checkLease(leaseState, signal);
-      this.ready = false;
-      this.generation += 1;
-      this.needsInspection = true;
-      await this.applyAndPublish(plan, entries, leaseState, signal);
+      await this.applyAndPublish(plan, entries, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.needsInspection = false;
