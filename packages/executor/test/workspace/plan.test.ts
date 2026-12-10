@@ -78,3 +78,8 @@ test("unions stale source paths into removals", () => {
     "é",
   ]);
 });
+
+// Kills: comparing protected stale components without case folding.
+test("excludes mixed-case protected stale descendants", () => {
+  expect(calculatePlan([], [], "plan", ["NODE_MODULES/x"]).remove).toEqual([]);
+});

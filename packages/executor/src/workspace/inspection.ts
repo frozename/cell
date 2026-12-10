@@ -42,6 +42,9 @@ function validShape(value: unknown): value is InspectedEntry {
 
 function convert(entry: InspectedEntry): ManifestEntry | undefined {
   if (entry.type === "other") return undefined;
+  // Section 4.2 compares retained metadata; inherited directory setgid is tolerated.
+  if (entry.type === "file" && (entry.mode & 0o7000) !== 0) return undefined;
+  if (entry.type === "directory" && (entry.mode & 0o5000) !== 0) return undefined;
   const ms = entry.mtimeNs / 1_000_000n;
   const safe = entry.mtimeNs >= 0n && ms <= BigInt(Number.MAX_SAFE_INTEGER);
   if (entry.type === "file" && !safe) return undefined;
@@ -68,6 +71,16 @@ function convert(entry: InspectedEntry): ManifestEntry | undefined {
   return ManifestEntrySchema.safeParse(link).success ? link : undefined;
 }
 
+function validateStaleParents(entries: readonly ManifestEntry[], stale: readonly string[]): void {
+  const directories = new Set(
+    entries.filter((entry) => entry.type === "directory").map((entry) => entry.path),
+  );
+  for (const path of stale) {
+    const slash = path.lastIndexOf("/");
+    if (slash !== -1 && !directories.has(path.slice(0, slash))) throw new SyncReject();
+  }
+}
+
 export function classifyInspection(raw: readonly InspectedEntry[]): {
   entries: ManifestEntry[];
   stale: string[];
@@ -88,6 +101,7 @@ export function classifyInspection(raw: readonly InspectedEntry[]): {
     entries = entries.filter((entry) => entry.type !== "symlink");
   }
   if (parseWorkspaceInspection(entries) === undefined) throw new SyncReject();
+  validateStaleParents(entries, stale);
   stale.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   if (!SyncPlanResponseSchema.safeParse({ planId: "inspection", need: [], remove: stale }).success)
     throw new SyncReject();

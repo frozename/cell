@@ -21,7 +21,7 @@ test("normalizes metadata and makes a canonical copy", () => {
   expect(
     classifyInspection([
       file,
-      { path: "dir", type: "directory", mtimeNs: -1n, mode: 0o41755 },
+      { path: "dir", type: "directory", mtimeNs: -1n, mode: 0o40755 },
       link("ref", "file"),
     ]),
   ).toEqual({
@@ -73,4 +73,62 @@ test("rejects invalid lister output", () => {
   ]) {
     expect(() => classifyInspection(entries as InspectedEntry[])).toThrow(SyncReject);
   }
+});
+
+// Kills: accepting stale descendants of missing or symlink parents.
+test("rejects stale paths without retained directory parents", () => {
+  for (const parents of [[], [link("parent", "file"), file]]) {
+    expect(() => classifyInspection([...parents, { path: "parent/child", type: "other" }])).toThrow(
+      SyncReject,
+    );
+  }
+});
+
+// Kills: masking special file bits and directory setuid or sticky bits into retained metadata.
+test("marks special modes stale while retaining inherited directory setgid", () => {
+  for (const mode of [0o1000, 0o2000, 0o4000]) {
+    expect(classifyInspection([{ ...file, mode: mode | 0o644 }]).stale).toEqual(["file"]);
+  }
+  for (const mode of [0o1000, 0o4000]) {
+    expect(
+      classifyInspection([{ path: "dir", type: "directory", mtimeNs: 0n, mode }]).stale,
+    ).toEqual(["dir"]);
+  }
+  expect(
+    classifyInspection([{ path: "dir", type: "directory", mtimeNs: 0n, mode: 0o2755 }]),
+  ).toEqual({
+    entries: [{ path: "dir", type: "directory", size: 0, mtime: 0, mode: 0o755 }],
+    stale: [],
+  });
+});
+
+// Kills: excluding zero and the maximum safe millisecond from file timestamps.
+test("retains file timestamp boundaries", () => {
+  const result = classifyInspection([
+    { ...file, path: "zero", mtimeNs: 0n },
+    { ...file, path: "max", mtimeNs: BigInt(Number.MAX_SAFE_INTEGER) * 1_000_000n },
+  ]);
+  expect(result.entries.map((entry) => entry.mtime)).toEqual([0, Number.MAX_SAFE_INTEGER]);
+  expect(result.stale).toEqual([]);
+});
+
+// Kills: bypassing individual symlink validation and discarding an unrelated valid link.
+test("retains a valid link beside an unsafe link", () => {
+  expect(classifyInspection([file, link("good", "file"), link("bad", "../escape")])).toEqual({
+    entries: [
+      { path: "file", type: "file", size: 2, mtime: 1, mode: 0o644, sha256: "a".repeat(64) },
+      { path: "good", type: "symlink", size: 0, mtime: 0, mode: 0, link: "file" },
+    ],
+    stale: ["bad"],
+  });
+});
+
+// Kills: sorting stale paths by UTF-16 instead of UTF-8 bytes.
+test("orders astral stale paths after high BMP paths", () => {
+  expect(
+    classifyInspection([
+      { path: "😀", type: "other" },
+      { path: "\uFFFF", type: "other" },
+    ]).stale,
+  ).toEqual(["\uFFFF", "😀"]);
 });
