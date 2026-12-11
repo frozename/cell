@@ -297,8 +297,17 @@ must be searchable, owned by root or the service user, and neither sticky nor gr
 world-writable. Upgrade by atomic rename, then restart the service. After replacement, helper
 launches fail closed as unavailable until the service restarts on the new image.
 
-Compiled and bundled Linux use is unproven until end-to-end coverage runs a compiled and bundled
-consumer and verifies self-dispatch under real `podman unshare`.
+[`helper-entry-compile.test.ts`](../packages/backends/test/linux/helper-entry-compile.test.ts)
+builds compiled and bundled hosts on macOS and Linux and runs both helpers through the launcher’s
+argv outside `podman unshare`. It checks that the working directory’s `.env` and `bunfig.toml`
+preload have no effect, that replacing the installed entry fails closed, and that construction
+refuses a missing `helperEntry`, an unwired entry, and a bundled entry without `script`.
+
+[`helper-entry-compiled.test.ts`](../packages/backends/test/linux-real/helper-entry-compiled.test.ts)
+runs a compiled host through a full lease lifecycle and dependency fetch with rootless Podman on
+Ubuntu CI. It checks self-dispatch under `podman unshare` and verifies that replacing the executable
+blocks further helper launches. This coverage leaves bundled execution under Podman and root-owned
+installs untested.
 
 Build the Linux container image from `images/Containerfile` and configure it by digest as
 `name@sha256:<digest>`.
