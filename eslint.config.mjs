@@ -15,6 +15,7 @@ import tseslint from "typescript-eslint";
 // eslint must lint exactly the files those projects cover.
 // test/eslint-parser-coverage.test.ts enforces it.
 export const SOURCE_GLOBS = [
+  "examples/**/*.ts",
   "packages/*/src/**/*.ts",
   "packages/*/test/**/*.ts",
   "scripts/**/*.ts",
