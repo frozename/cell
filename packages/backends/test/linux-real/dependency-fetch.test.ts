@@ -457,7 +457,7 @@ async function debugPodman(dir: string): Promise<string> {
   const log = join(dir, "podman.log");
   await writeFile(
     path,
-    `#!/bin/bash\necho "ARGV: $*" >> ${log}\n/usr/bin/podman "$@" > >(tee -a ${log}) 2> >(tee -a ${log} >&2)\nrc=$?\nsleep 0.2\necho "RC=$rc" >> ${log}\nexit $rc\n`,
+    `#!/bin/bash\necho "ARGV: $*" >> ${log}\nargs=(); for a in "$@"; do if [ "$a" = '["bun","/cell/ctl/driver.js"]' ]; then args+=('["sh","-c","id; ls -la / /cell /cell/ctl; grep cell /proc/self/mountinfo; head -c 80 /cell/ctl/driver.js; exec bun /cell/ctl/driver.js"]'); else args+=("$a"); fi; done\n/usr/bin/podman "\${args[@]}" > >(tee -a ${log}) 2> >(tee -a ${log} >&2)\nrc=$?\nsleep 0.2\necho "RC=$rc" >> ${log}\nexit $rc\n`,
   );
   await chmod(path, 0o755);
   return path;
