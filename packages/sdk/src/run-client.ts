@@ -99,15 +99,17 @@ async function discover(data: DataClient, token: string): Promise<ReturnType<typ
   }
 }
 
+/** Signal is optional. Forward SIGTERM only when advertised and granted. Release terminates the lease either way. */
 function requireVerbs(
   advertised: readonly DataPlaneVerb[],
   granted: readonly DataPlaneVerb[],
   lockfile: boolean,
-): void {
-  const required: DataPlaneVerb[] = ["sync-plan", "sync-apply", "exec", "signal"];
+): boolean {
+  const required: DataPlaneVerb[] = ["sync-plan", "sync-apply", "exec"];
   if (lockfile) required.push("prepare");
   if (required.some((verb) => !advertised.includes(verb) || !granted.includes(verb)))
     throw new DeferError("client_error");
+  return advertised.includes("signal") && granted.includes("signal");
 }
 
 async function syncWorkspace(
@@ -163,6 +165,7 @@ async function prepareDependencies(
 function signalForwarder(
   data: DataClient,
   token: () => string,
+  enabled: boolean,
 ): { forward(execId: string): void; settle(): Promise<void> } {
   const pending = new Set<Promise<void>>();
   let active = true;
@@ -177,7 +180,7 @@ function signalForwarder(
   };
   return {
     forward(execId: string): void {
-      if (!active) return;
+      if (!enabled || !active) return;
       const task = send(execId).catch(() => undefined);
       pending.add(task);
       void task.then(() => pending.delete(task));
@@ -196,6 +199,7 @@ async function execCommand(
   local: LocalClient,
   grant: ClientGrant,
   deps: RunClientDependencies,
+  canSignal: boolean,
 ): Promise<Awaited<ReturnType<DataClient["exec"]>> & { timeoutS: number }> {
   const execId = deps.randomExecId();
   const exec = buildCliExec(
@@ -217,7 +221,7 @@ async function execCommand(
     options.timeoutS,
   );
 
-  const signals = signalForwarder(data, token);
+  const signals = signalForwarder(data, token, canSignal);
   try {
     const unregister = deps.onSigterm(() => {
       signals.forward(execId);
@@ -260,10 +264,14 @@ async function runWithLease(
     renewal = active;
     const data = await establish(grant, deps);
     const hello = await discover(data, active.token());
-    requireVerbs(hello.verbs, claims.verbs, local.snapshot.lockfile !== undefined);
+    const canSignal = requireVerbs(
+      hello.verbs,
+      claims.verbs,
+      local.snapshot.lockfile !== undefined,
+    );
     await syncWorkspace(data, active.token, local.snapshot);
     const prepared = await prepareDependencies(data, active.token(), local.snapshot);
-    const result = await execCommand(data, active.token, options, local, grant, deps);
+    const result = await execCommand(data, active.token, options, local, grant, deps, canSignal);
     outcome = { rc: result.rc, stage: "exec" };
 
     if (prepared !== undefined) {

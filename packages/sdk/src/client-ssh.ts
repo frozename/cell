@@ -1,26 +1,20 @@
-import {
-  AcquireResponseSchema,
-  type DataPlaneVerb,
-  ExecRequestSchema,
-  HelloRequestSchema,
-  PrepareRequestSchema,
-  PrepareResponseSchema,
-  SignalRequestSchema,
-  SignalResponseSchema,
-  SyncApplyRequestSchema,
-  SyncApplyResponseSchema,
-  SyncPlanRequestSchema,
-  SyncPlanResponseSchema,
-} from "@cell/contract";
+import { AcquireResponseSchema, type DataPlaneVerb } from "@cell/contract";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
 import type { ClientDependencyOptions, TransportTiming } from "./client-dependencies.js";
+import type { SshReply } from "./client-ssh-reply.js";
 
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
-import { execReply, type SshReply, structured, structuredLine } from "./client-ssh-reply.js";
+import {
+  type DataBody,
+  type DataSend,
+  dataTransport,
+  encodeHeader,
+  replyCap,
+} from "./client-data.js";
 import { absolutePath } from "./client-state.js";
-import { maxLineBytes, readCapped } from "./client-stream.js";
+import { readCapped } from "./client-stream.js";
 
 type Settings = Pick<
   ClientDependencyOptions,
@@ -28,8 +22,6 @@ type Settings = Pick<
 > &
   Omit<TransportTiming, "controlTimeoutMs" | "acquireSlackMs">;
 type Target = { host: string; port: string; user: string };
-type Header = { verb: DataPlaneVerb; execToken: string; args: unknown };
-type Body = { archive: AsyncIterable<Uint8Array>; bytes: number };
 const encoder = new TextEncoder();
 
 function matchesKey(line: string, fingerprint: string): string | undefined {
@@ -148,7 +140,7 @@ async function writeChunk(sink: Bun.FileSink, chunk: Uint8Array): Promise<boolea
   }
 }
 
-async function writeBody(sink: Bun.FileSink, body: Body): Promise<boolean> {
+async function writeBody(sink: Bun.FileSink, body: DataBody): Promise<boolean> {
   try {
     let length = 0;
     for await (const chunk of body.archive) {
@@ -166,7 +158,7 @@ async function writeBody(sink: Bun.FileSink, body: Body): Promise<boolean> {
 async function writeStdin(
   sink: Bun.FileSink,
   first: Uint8Array,
-  body: Body | undefined,
+  body: DataBody | undefined,
 ): Promise<boolean> {
   const began = await writeChunk(sink, first);
   const complete = began && (body === undefined || (await writeBody(sink, body)));
@@ -210,7 +202,7 @@ function exchangeDeadline(
 async function exchange(
   cmd: string[],
   first: Uint8Array,
-  body: Body | undefined,
+  body: DataBody | undefined,
   cap: number,
   timeoutMs: number,
 ): Promise<SshReply> {
@@ -249,23 +241,10 @@ async function exchange(
   }
 }
 
-function checked<T>(schema: { parse(value: unknown): T }, request: unknown): T {
-  try {
-    return schema.parse(request);
-  } catch {
-    throw new DeferError("client_error");
-  }
-}
-
-function makeSession(settings: Settings, target: Target, pin: Uint8Array) {
-  return async (
-    request: Header,
-    body?: Body,
-    exec?: { outputMaxBytes: number; timeoutS: number },
-  ): Promise<SshReply> => {
-    const header = encoder.encode(JSON.stringify(request) + "\n");
-    if (header.length > maxLineBytes + 1) throw new DeferError("client_error");
-    const cap = exec === undefined ? maxLineBytes + 1 : 2 * exec.outputMaxBytes + 65536;
+function makeSession(settings: Settings, target: Target, pin: Uint8Array): DataSend {
+  return async (request, body, exec): Promise<SshReply> => {
+    const header = encodeHeader(request);
+    const cap = replyCap(exec);
     const timeoutMs =
       exec === undefined
         ? settings.sshExchangeTimeoutMs
@@ -288,43 +267,6 @@ function makeSession(settings: Settings, target: Target, pin: Uint8Array) {
       if (error instanceof DeferError) throw error;
       throw new DeferError("ssh");
     }
-  };
-}
-
-type DataTransport = Awaited<ReturnType<RunClientDependencies["connect"]>>;
-
-function dataTransport(send: ReturnType<typeof makeSession>): DataTransport {
-  let plan: { id: string; count: number } | undefined;
-  return {
-    async hello(input): ReturnType<DataTransport["hello"]> {
-      return structuredLine(await send(checked(HelloRequestSchema, input)));
-    },
-    async syncPlan(input): ReturnType<DataTransport["syncPlan"]> {
-      const result = structured(
-        await send(checked(SyncPlanRequestSchema, input)),
-        SyncPlanResponseSchema,
-      );
-      plan = { id: result.planId, count: result.need.length };
-      return result;
-    },
-    async syncApply(input, archive): ReturnType<DataTransport["syncApply"]> {
-      const request = checked(SyncApplyRequestSchema, input);
-      const { bytes, planId } = request.args;
-      const result = structured(await send(request, { archive, bytes }), SyncApplyResponseSchema);
-      if (result.bytes !== bytes || (plan?.id === planId && result.applied !== plan.count)) {
-        throw new DeferError("transport");
-      }
-    },
-    async prepare(input): ReturnType<DataTransport["prepare"]> {
-      return structured(await send(checked(PrepareRequestSchema, input)), PrepareResponseSchema);
-    },
-    async signal(input): ReturnType<DataTransport["signal"]> {
-      structured(await send(checked(SignalRequestSchema, input)), SignalResponseSchema);
-    },
-    async exec(input): ReturnType<DataTransport["exec"]> {
-      const request = checked(ExecRequestSchema, input);
-      return execReply(await send(request, undefined, request.args), request);
-    },
   };
 }
 

@@ -298,15 +298,16 @@ test.each([
   expect(output.stderr()).toBe(`llamactl sandbox: DEFER ${reason}\n`);
 });
 
-// Kills: allowing execution without advertised signal or treating a missing verb as contract drift.
-test.each(["sync-plan", "signal"] as const)(
+// Kills: allowing execution without a required section 5.1 verb or treating its absence as contract drift.
+test.each([[["sync-plan"]], [["sync-apply"]], [["exec", "run"]]] as const)(
   "defers when hello does not advertise %s",
   async (verb) => {
     let syncCalls = 0;
     const output = recordOutput();
     const deps = leased(
       {
-        hello: () => Promise.resolve(hello(verbs.filter((name) => name !== verb))),
+        hello: () =>
+          Promise.resolve(hello(verbs.filter((name) => !verb.some((omitted) => name === omitted)))),
         syncPlan: () => {
           syncCalls += 1;
           return Promise.resolve({ planId: "plan", need: [], remove: [] });

@@ -1,7 +1,16 @@
+import { decodeExecToken } from "@cell/contract";
 import { DeferError, runClient } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
-import { argv, leased, recordOutput } from "./client-fixtures.js";
+import {
+  argv,
+  dependencies,
+  grant,
+  hello,
+  leased,
+  recordOutput,
+  verbs,
+} from "./client-fixtures.js";
 
 // Kills: skipping lease release or SIGTERM forwarding, or appending DEFER to unterminated stderr.
 test("forwards SIGTERM and releases the lease when exec has no authoritative result", async () => {
@@ -136,3 +145,49 @@ test("settles every pending signal send before releasing on an exec failure", as
   expect(released).toBe(true);
   expect(output.stderr()).toBe("llamactl sandbox: DEFER client_error\n");
 });
+
+// Kills: requiring signal or forwarding SIGTERM when either the advertisement or the token grant is absent.
+test.each(["not advertised", "not granted"] as const)(
+  "keeps rc 0 and releases without sending SIGTERM when signal is %s",
+  async (missing) => {
+    const withoutSignal = verbs.filter((verb) => verb !== "signal");
+    const acquired = grant();
+    if (missing === "not granted") {
+      const claims = decodeExecToken(acquired.execToken);
+      if (claims === undefined) throw new Error("invalid fixture token");
+      const payload = Buffer.from(JSON.stringify({ ...claims, verbs: withoutSignal }));
+      acquired.execToken = payload.toString("base64url") + "." + "A".repeat(43);
+    }
+    let releases = 0;
+    let signals = 0;
+    const output = recordOutput();
+    const deps = leased(
+      {
+        hello: () => Promise.resolve(hello(missing === "not advertised" ? withoutSignal : verbs)),
+        signal: () => {
+          signals += 1;
+          return Promise.resolve();
+        },
+      },
+      {
+        ...output.sinks,
+        control: {
+          ...dependencies().control,
+          acquire: () => Promise.resolve(acquired),
+          release: () => {
+            releases += 1;
+            return Promise.resolve();
+          },
+        },
+        onSigterm: (handler) => {
+          handler();
+          return (): void => undefined;
+        },
+      },
+    );
+    expect(await runClient(argv, deps)).toBe(0);
+    expect(signals).toBe(0);
+    expect(releases).toBe(1);
+    expect(output.stderr()).toBe("");
+  },
+);
