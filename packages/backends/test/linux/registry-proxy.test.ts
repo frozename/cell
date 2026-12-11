@@ -29,32 +29,39 @@ interface Fixture {
   clean(): Promise<void>;
 }
 
-async function fixture(knobs: Partial<ProxyOptions> = {}): Promise<Fixture> {
+async function fixture(
+  knobs: Partial<ProxyOptions> = {},
+  respond: () => Response | Promise<Response> = () => new Response("registry body"),
+): Promise<Fixture> {
   const directory = await mkdtemp("/tmp/cfu-");
   const requests: RegistryObservation[] = [];
   let tunnels = 0;
-  const echo = Bun.listen({
+  const echo = Bun.listen<string>({
     hostname: host,
     port: 0,
     socket: {
-      open() {
+      open(socket) {
+        socket.data = "";
         tunnels += 1;
       },
       data(socket, bytes) {
-        socket.write(bytes);
+        socket.data = (socket.data + bytes.toString("latin1")).slice(-endHead.length);
+        if (socket.data === endHead) socket.end(bytes);
+        else socket.write(bytes);
       },
     },
   });
   const http = Bun.serve({
     hostname: host,
     port: 0,
+    idleTimeout: 0,
     fetch(request) {
       requests.push({
         method: request.method,
         url: request.url,
         headers: request.headers.toJSON(),
       });
-      return new Response("registry body");
+      return respond();
     },
   });
   const connectRequest = "CONNECT " + host + ":" + String(echo.port) + " HTTP/1.1" + endHead;
@@ -200,6 +207,22 @@ test("HTTP GET reaches the registry in origin form without credential or hop hea
     await f.clean();
   }
 });
+
+// Kills: half-closing the upstream write side before the registry sends its HTTP response.
+test("an HTTP registry can hold its response for more than five seconds", async () => {
+  const f = await fixture({}, async () => {
+    await Bun.sleep(5_500);
+    return new Response("held registry body");
+  });
+  try {
+    const response = await f.exchange("GET " + f.http.url.href + "slow HTTP/1.1" + endHead);
+    expect(response).toStartWith("HTTP/1.1 200 ");
+    expect(response).toEndWith("held registry body");
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    await f.clean();
+  }
+}, 15_000);
 
 // Kills: keep-alive request smuggling past the origin check.
 test("only one HTTP request per client socket is forwarded", async () => {

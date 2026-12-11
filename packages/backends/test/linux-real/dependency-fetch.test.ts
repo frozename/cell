@@ -1,7 +1,7 @@
 import type { DependencyCacheStore, RunPrepareContext } from "@cell/executor";
 
 import { runPrepare, TupleLocks } from "@cell/executor";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -435,21 +435,38 @@ test(
   leaseTimeout,
 );
 
-// Kills: an unbounded fetch or an unquarantined timeout.
+// Kills: an unbounded fetch, misclassifying an early failure as a timeout, or an unquarantined timeout.
 test(
   "a slow registry triggers the fetch deadline and quarantine",
   async () => {
+    const timeoutMs = 5_000;
     const short = new LinuxContainerBackend({
       ...options,
       dependencyCacheRoot: timeoutCacheRoot,
-      dependencyFetchTimeoutMs: 5_000,
+      dependencyFetchTimeoutMs: timeoutMs,
     });
     const lease = await start("6", "slow", short);
-    fixture.holdSlow();
+    const preparer = lease.context.preparer;
+    if (preparer === undefined) throw new Error("Missing dependency preparer");
+    const fill = spyOn(preparer, "fill");
+    const letSlowFinish = fixture.holdSlow();
     const before = fixture.count(slowTarPath);
-    await failsAndQuarantines(lease, timeoutCacheRoot);
-    expect(fixture.count(slowTarPath)).toBeGreaterThan(before);
-    await noResidue([timeoutCacheRoot]);
+    try {
+      const started = performance.now();
+      await failsAndQuarantines(lease, timeoutCacheRoot);
+      expect(performance.now() - started).toBeGreaterThanOrEqual(timeoutMs);
+      expect(fill).toHaveBeenCalledTimes(1);
+      expect(await fill.mock.results[0]?.value).toEqual({
+        ok: false,
+        reason: "build_failed",
+        detail: "Dependency fetch timed out",
+      });
+      expect(fixture.count(slowTarPath)).toBeGreaterThan(before);
+      await noResidue([timeoutCacheRoot]);
+    } finally {
+      letSlowFinish();
+      fill.mockRestore();
+    }
   },
   leaseTimeout,
 );

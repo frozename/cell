@@ -209,7 +209,9 @@ class ProxyConnections {
       });
       upstream.pipe(client);
       if (plan.request !== undefined) {
-        upstream.end(plan.request, "latin1");
+        // A TCP FIN can make an HTTP server abandon a pending response. The
+        // request's Connection: close header asks the server to close after it.
+        upstream.write(plan.request, "latin1");
       } else {
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         upstream.write(firstBytes);
