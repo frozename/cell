@@ -202,8 +202,8 @@ transport failure.
 
 All six workspace packages are private (`private: true`), version `0.0.0`, and export raw
 TypeScript. The `@cell/*` packages are not published to any registry. Embedders consume a vendored
-snapshot pinned to a recorded cell source commit, with a manifest and a CI drift check (slice D25).
-See [ADR 0007](adr/0007-linux-container-image-and-dependency-prepare.md#consequences). ADR 0006 is
+snapshot pinned to a recorded cell source commit. See [Consuming cell](#consuming-cell) and
+[ADR 0007](adr/0007-linux-container-image-and-dependency-prepare.md#consequences). ADR 0006 is
 proposed, and sandbox v1 is a draft pending conformance.
 
 The node does not export `loadExecTokenKey`; supply authorized key material as
@@ -211,3 +211,75 @@ The node does not export `loadExecTokenKey`; supply authorized key material as
 kill switch and candidate policy to the embedder. The example uses ephemeral credentials and
 in-process adapters. It does not provision production transports or demonstrate elevated
 maintenance access.
+
+## Consuming cell
+
+Nothing is published. The consumer vendors a snapshot of an exact cell commit. From a cell
+checkout with the exporter, run:
+
+```sh
+bun scripts/export-snapshot.ts export --out <snapshot-dir> --commit <cell-sha>
+```
+
+The output directory must be empty or absent and outside the cell checkout. Export reads Git
+objects at the selected commit, not local edits. The snapshot contains:
+
+```text
+cell-snapshot.json
+verify-snapshot.ts
+LICENSE
+images/Containerfile
+packages/<package>/package.json
+packages/<package>/README.md (where tracked)
+packages/<package>/src/
+packages/contract/fixtures/sandbox-v1/exit-table.json
+```
+
+The five packages are `@cell/backends`, `@cell/contract`, `@cell/executor`, `@cell/node`, and
+`@cell/sdk`. The optional test suite `@cell/conformance` is not part of the runtime snapshot.
+Register the vendored packages as members of the consumer's Bun workspace. The exporter copies
+package manifests and source byte for byte. Internal `workspace:*` dependencies bind to those
+members without `file:` or `link:` specs. An exact `0.0.0` would not guarantee the workspace
+copy. The packages stay private and export raw `.ts` entry points. The backends `imports` map
+needs no rewrite because its targets ship under `src/`. Relative `.js` specifiers in the source
+work with both NodeNext and Bundler resolution.
+
+The manifest records `schema` (`cell-snapshot/v1`), the full source `commit`, and the
+`packages` with their names, versions, and paths. Its `files` array includes each file's path,
+size, and raw-byte `sha256`, including the verifier but not the manifest itself. The
+`treeDigest` hashes the sorted list of file hashes and paths.
+
+Pin the cell commit and `treeDigest` outside the snapshot. Pass both to the copied verifier
+in the consumer's CI from the snapshot directory:
+
+```sh
+bun verify-snapshot.ts . --commit <cell-sha> --tree-digest <tree-digest>
+```
+
+Exit 0 means the snapshot matches and prints `treeDigest <hex>` so you can record it. Exit 1
+reports drift, including a pinned digest mismatch or added, removed, or modified paths. Exit 2
+means invalid usage, an absent or malformed manifest, or a commit mismatch. The commit SHA and
+tree digest use 40 and 64 lowercase hex characters, respectively.
+
+This check detects only accidental drift in the vendored files. It is not a tamper-proof
+attestation because both the manifest and the verifier live inside the snapshot. The verifier
+ignores `node_modules` directories and links at every depth and does not vouch for dependency
+resolution.
+
+Use Bun 1.4.3, `@types/bun` 1.4.3 or newer, and a TypeScript configuration with Bun types that
+covers the vendored files. Older Bun types do not accept the SDK's `proxy: false` fetch option.
+Pin zod to exactly 4.6.6 to share one copy and preserve schema identity and `ZodError`
+`instanceof` checks across packages.
+
+The Linux backend currently works only when the host program runs from source (`bun <entry>.ts`,
+with `bun` on `PATH`) against the vendored tree. It resolves helper scripts relative to
+`import.meta.url` and launches them as separate Bun processes. `bun build` makes those paths
+resolve next to the bundle, or inside `/$bunfs` with `--compile`, where the scripts do not exist.
+Keeping the vendored tree on disk does not fix this. Bundled or compiled hosts need explicit
+helper-location and Bun-executable options, planned for D25b.
+
+Build the Linux container image from `images/Containerfile` and configure it by digest as
+`name@sha256:<digest>`.
+
+To update the snapshot, export the new commit, replace the vendored directory, and commit the
+new manifest with the updated files in the same change.
