@@ -237,6 +237,55 @@ test("only one HTTP request per client socket is forwarded", async () => {
   }
 });
 
+// Kills: smuggle-forward (buffered or later client bytes reaching the HTTP upstream).
+test("HTTP GET sends only the rewritten head to a raw registry", async () => {
+  const directory = await mkdtemp("/tmp/cfu-");
+  const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close" + endHead + "ok";
+  const received: Buffer[] = [];
+  const ready = Promise.withResolvers<() => void>();
+  const registry = Bun.listen({
+    hostname: host,
+    port: 0,
+    socket: {
+      data(socket, bytes) {
+        received.push(Buffer.from(bytes));
+        if (Buffer.concat(received).includes(endHead)) {
+          ready.resolve(() => {
+            socket.end(response);
+          });
+        }
+      },
+    },
+  });
+  const authority = host + ":" + String(registry.port);
+  const origin = "http://" + authority;
+  let proxy: RegistryProxy | undefined;
+  let client: Socket | undefined;
+  try {
+    proxy = await startRegistryProxy({
+      socketPath: join(directory, "proxy.sock"),
+      origins: [origin],
+    });
+    client = connect(proxy.socketPath);
+    await once(client, "connect");
+    client.write("GET " + origin + "/a HTTP/1.1" + endHead + "buffered fixture bytes");
+    const sendResponse = await ready.promise;
+    await Bun.sleep(50);
+    client.write("later fixture bytes");
+    await Bun.sleep(50);
+    sendResponse();
+    expect(await new Response(client).text()).toBe(response);
+    expect(Buffer.concat(received).toString("latin1")).toBe(
+      "GET /a HTTP/1.1\r\nHost: " + authority + "\r\nConnection: close" + endHead,
+    );
+  } finally {
+    client?.destroy();
+    await proxy?.stop();
+    registry.stop(true);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 // Kills: permissive parsing of non-registry egress.
 test("unsupported targets, request bodies and invalid heads never connect upstream", async () => {
   const f = await fixture();

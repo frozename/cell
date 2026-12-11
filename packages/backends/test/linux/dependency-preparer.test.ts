@@ -84,6 +84,54 @@ test("registry opts in to prepare with the podman fetch unit as default", async 
   }
 });
 
+// Kills: surfacing FillOutcome.detail in the client-visible prepare error.
+test("prepare returns a fixed unavailable error for a failed fill", async () => {
+  let fetches = 0;
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: () => {
+        fetches += 1;
+        return Promise.resolve({
+          ok: false,
+          reason: "build_failed",
+          detail: "operator-only fixture diagnostic",
+        });
+      },
+    },
+  });
+  try {
+    const { dependencies, workspace } = await openLease(state);
+    await writeFile(join(workspace, "bun.lock"), inputs.lockfile.bytes);
+    await writeFile(join(workspace, "package.json"), inputs.rootManifest);
+    expect(
+      await runPrepare({
+        bun: "1.4.3",
+        lockfileDigest: digest(inputs.lockfile.bytes),
+        preparer: dependencies,
+        leaseId: "dependency-lease",
+        client: tuple.client,
+        namespace: tuple.namespace,
+        kind: "check",
+        prepareNetwork: "registry",
+        nowS: () => 0,
+        leaseError: () => undefined,
+        signal,
+        retire: () => {
+          throw new Error("unexpected retirement");
+        },
+        locks: new TupleLocks(),
+        store: store(),
+      }),
+    ).toEqual({
+      ok: false,
+      error: { code: "unavailable", sshExit: 69, message: "Dependency prepare unavailable" },
+    });
+    expect(fetches).toBe(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: invoking the fetcher without first suspending the lease.
 test("fill without suspension refuses before invoking the fetcher", async () => {
   let fetches = 0;

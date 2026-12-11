@@ -280,6 +280,31 @@ test("failed installs retain the bounded stderr tail from start --attach", async
   }
 });
 
+// Kills: unsanitized stderr, a broken tail boundary, or a multiline diagnostic.
+test("install failure retains at most 4096 printable ASCII diagnostic bytes", async () => {
+  const suffix = "left\r\n\tright\u007f";
+  const body = "x".repeat(4096 - 1 - suffix.length);
+  const f = await fake({
+    state: { ExitCode: 1 },
+    onStart: () =>
+      Promise.resolve({
+        code: 1,
+        stderr: encoder.encode("discard é" + body + suffix + "\r\n"),
+      }),
+  });
+  try {
+    const failed = await f.unit.fetch(request, f.lease);
+    if (failed.ok) throw new Error("expected a failed install");
+    expect(failed.reason).toBe("build_failed");
+    expect(failed.detail.split("\n")).toEqual([
+      "Dependency fetch exited with code 1 (proxy denied 0, upstream failures 0, internal errors 0)",
+      "?" + body + "left???right?",
+    ]);
+  } finally {
+    await f.clean();
+  }
+});
+
 // Kills: quarantining a nonzero exit caused by an internal proxy defect.
 test("proxy internal errors make a nonzero exit unavailable without quarantine", async () => {
   let socketPath = "";

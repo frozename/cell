@@ -99,7 +99,16 @@ function termination(
 }
 
 function failure(detail: string, stderr?: Uint8Array): DependencyFetchOutcome {
-  const tail = stderr === undefined ? "" : text(stderr.subarray(-4096)).trim();
+  // Drop one terminal line ending and map each byte to ASCII so truncation
+  // cannot split a character or introduce another line in the operator detail.
+  const tail =
+    stderr === undefined
+      ? ""
+      : Buffer.from(stderr.subarray(-4098))
+          .toString("latin1")
+          .replace(/\r?\n$/u, "")
+          .replaceAll(/[^ -~]/gu, "?")
+          .slice(-4096);
   return { ok: false, reason: "build_failed", detail: tail === "" ? detail : detail + "\n" + tail };
 }
 
