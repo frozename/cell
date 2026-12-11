@@ -147,3 +147,25 @@ test("check:ci checks the pinned Bun version before any step", async () => {
   expect(main.indexOf("await assertPinnedBun(")).toBeGreaterThan(-1);
   expect(main.indexOf("await assertPinnedBun(")).toBeLessThan(main.indexOf("loadSteps("));
 });
+
+// Kills: the end-to-end step dropped from Linux CI, replayed on macOS, run before the Podman backend step, or pointed at another suite.
+test("check:ci runs the end-to-end suite after the Linux Podman backend suite", async () => {
+  const name = "test end-to-end node and client on Linux";
+  const macSteps = await loadSteps(ROOT, "macOS");
+  const linuxSteps = await loadSteps(ROOT, "Linux");
+  const e2e = linuxSteps.find((step) => step.name === name);
+  expect(macSteps.some((step) => step.name === name)).toBe(false);
+  expect(e2e?.condition).toBe("runner.os == 'Linux'");
+  expect(e2e?.run.trim().split("\n").slice(-2)).toEqual([
+    "cd test/linux-real",
+    "bun test ./node-e2e.test.ts",
+  ]);
+  expect(e2e?.run).toContain("trap cleanup_e2e EXIT");
+  expect(e2e?.run).toContain("system reset --force");
+  expect(e2e?.run).toContain("$GITHUB_STEP_SUMMARY");
+
+  const workflow = await Bun.file(join(ROOT, ".github/workflows/check.yml")).text();
+  const backendIndex = workflow.indexOf("name: test rootless Podman backend on Linux");
+  expect(backendIndex).toBeGreaterThanOrEqual(0);
+  expect(workflow.indexOf("name: " + name)).toBeGreaterThan(backendIndex);
+});

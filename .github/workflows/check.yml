@@ -100,3 +100,28 @@ jobs:
           test "$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" run --rm --network=none --pull=never "$sandbox_ref" bun --version)" = "1.4.3"
           cd packages/backends
           bun test ./test/linux-real/*.test.ts
+      - name: test end-to-end node and client on Linux
+        if: runner.os == 'Linux'
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          export PODMAN_TEST_ROOT="$RUNNER_TEMP/cell-podman-integration"
+          export HOME="$PODMAN_TEST_ROOT/podman/home"
+          export XDG_CONFIG_HOME="$PODMAN_TEST_ROOT/podman/config"
+          export CONTAINERS_CONF="$PODMAN_TEST_ROOT/podman/containers.conf"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME"
+          mkdir -p "$XDG_RUNTIME_DIR/cell-podman"
+          printf '[engine]\ncgroup_manager = "systemd"\n' > "$CONTAINERS_CONF"
+          cleanup_e2e() {
+            if test -n "${GITHUB_STEP_SUMMARY:-}" && test -f "$RUNNER_TEMP/e2e-overhead.json"; then
+              { printf '### End-to-end overhead\n\n```json\n'; cat "$RUNNER_TEMP/e2e-overhead.json"; printf '\n```\n'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" system reset --force || true
+            rm -rf -- "$PODMAN_TEST_ROOT"
+          }
+          trap cleanup_e2e EXIT
+          podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" build -f images/Containerfile -t localhost/cell-linux-sandbox:ci images/
+          test "$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" run --rm --network=none --pull=never localhost/cell-linux-sandbox:ci bun --version)" = "1.4.3"
+          cd test/linux-real
+          bun test ./node-e2e.test.ts
