@@ -2,7 +2,7 @@ import type { DependencyCacheStore, RunPrepareContext } from "@cell/executor";
 
 import { runPrepare, TupleLocks } from "@cell/executor";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
@@ -109,7 +109,7 @@ beforeAll(async () => {
     configHome,
     containersConfig,
     imageAllowlist: [image],
-    podmanPath: "/usr/bin/podman",
+    podmanPath: await debugPodman(root),
     envAllowlist: [],
     serviceUid,
     serviceGid,
@@ -121,6 +121,11 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
+    console.error(
+      "PODMAN DEBUG LOG BEGIN\n" +
+        (await readFile(join(root, "podman.log"), "utf8").catch(() => "none")) +
+        "\nPODMAN DEBUG LOG END",
+    );
     for (const [id, owner] of leases) {
       await owner.releaseUnit(id);
       await owner.removeWorkspaceTree(id);
@@ -446,3 +451,14 @@ test(
   },
   leaseTimeout,
 );
+
+async function debugPodman(dir: string): Promise<string> {
+  const path = join(dir, "podman-debug.sh");
+  const log = join(dir, "podman.log");
+  await writeFile(
+    path,
+    `#!/bin/bash\necho "ARGV: $*" >> ${log}\n/usr/bin/podman "$@" > >(tee -a ${log}) 2> >(tee -a ${log} >&2)\nrc=$?\nsleep 0.2\necho "RC=$rc" >> ${log}\nexit $rc\n`,
+  );
+  await chmod(path, 0o755);
+  return path;
+}
