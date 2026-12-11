@@ -2,7 +2,7 @@ import { type DependencyPreparer, type DependencyViews, PrepareInputError } from
 
 import type { ContainerLifecycle } from "./container.js";
 import type { DependencyCache } from "./dependency-cache.js";
-import type { DependencyCommands } from "./dependency-helper-process.js";
+import type { DependencyHelperCommands } from "./dependency-helper-process.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs } from "./types.js";
 
@@ -29,7 +29,7 @@ function sameView(current: DependencyViews | null, next: DependencyViews | null)
 
 export function dependencyExposure(
   ctx: ExposureContext,
-  commands: DependencyCommands,
+  commands: DependencyHelperCommands,
   cache: DependencyCache,
   args: CreateUnitArgs,
   workspace: string,

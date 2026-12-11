@@ -1,10 +1,12 @@
 import { PrepareInputError } from "@cell/executor";
 import { fileURLToPath } from "node:url";
 
+import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { type DependencyAction, dependencyExit } from "./dependency-helper.js";
 import { inputOutputCap, inputRejections } from "./dependency-inputs.js";
+import { HelperIdentityChanged } from "./helper-entry-validation.js";
 import { text } from "./validation.js";
 
 export interface DependencyCommands {
@@ -12,22 +14,29 @@ export interface DependencyCommands {
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 }
 
-const helper = fileURLToPath(new URL("./dependency-helper.ts", import.meta.url));
-
-export function dependencyHelperArguments(action: DependencyAction, ...args: string[]): string[] {
-  const bun = Bun.argv[0];
-  if (bun === undefined) throw new Error("Dependency helper runtime unavailable");
-  return ["unshare", "--", bun, "--no-env-file", helper, action, ...args];
+export interface DependencyHelperCommands extends DependencyCommands {
+  readonly launcher: HelperLauncher;
 }
 
+export const dependencyHelperSource = fileURLToPath(
+  new URL("./dependency-helper.ts", import.meta.url),
+);
+
 export async function runDependencyHelper(
-  commands: DependencyCommands,
+  commands: DependencyHelperCommands,
   action: DependencyAction,
   args: string[],
   options: { readonly body?: unknown; readonly signal?: AbortSignal } = {},
 ): Promise<{ code: number; stdout: Uint8Array }> {
+  let argv: string[];
+  try {
+    argv = commands.launcher.argv("dependency", action, args);
+  } catch (error) {
+    if (!(error instanceof HelperIdentityChanged)) throw error;
+    return { code: dependencyExit.unavailable, stdout: new Uint8Array() };
+  }
   const result = await commands.run(
-    commands.base(dependencyHelperArguments(action, ...args), {
+    commands.base(argv, {
       timeoutMs: action === "publish" || action === "verify" ? 300_000 : 60_000,
       outputMaxBytes: action === "inputs" ? inputOutputCap + 1024 : 4096,
       ...(options.signal === undefined ? {} : { signal: options.signal }),

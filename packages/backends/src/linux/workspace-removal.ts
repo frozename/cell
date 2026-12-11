@@ -1,5 +1,6 @@
 import type { WorkspaceTreeUsage } from "@cell/executor";
 
+import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { podmanFailure } from "./process.js";
@@ -9,12 +10,14 @@ import { absentTreeExit } from "./workspace-tree.js";
 
 export class WorkspaceRemoval {
   private readonly workspaceRoot: string;
+  private readonly launcher: HelperLauncher;
   private readonly command: (argv: readonly string[]) => CommandRequest;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly treeTimeoutMs: number;
 
   constructor(
     workspaceRoot: string,
+    launcher: HelperLauncher,
     command: (argv: readonly string[]) => CommandRequest,
     run: (request: CommandRequest) => Promise<CommandResult>,
     treeTimeoutMs = 300_000,
@@ -22,6 +25,7 @@ export class WorkspaceRemoval {
     if (!Number.isSafeInteger(treeTimeoutMs) || treeTimeoutMs <= 0)
       throw new Error("workspace GC deadline must be a positive integer");
     this.workspaceRoot = workspaceRoot;
+    this.launcher = launcher;
     this.command = command;
     this.run = run;
     this.treeTimeoutMs = treeTimeoutMs;
@@ -39,7 +43,7 @@ export class WorkspaceRemoval {
     timeoutMs: number,
   ): Promise<CommandResult> {
     return await this.run({
-      ...this.command(helperArguments(action, parent, leaseId)),
+      ...this.command(helperArguments(this.launcher, action, parent, leaseId)),
       timeoutMs,
       outputMaxBytes: 4096,
     });
@@ -65,7 +69,15 @@ export class WorkspaceRemoval {
     const swept = await this.treeCommand("sweep", parent, leaseId, stageTimeoutMs);
     if (swept.code !== 0 || swept.timedOut || swept.outputLimitReached)
       throw podmanFailure("Podman workspace stage removal", swept);
-    await workspaceMarkerAction("clear", parent, leaseId, this.command, this.run, stageTimeoutMs);
+    await workspaceMarkerAction(
+      this.launcher,
+      "clear",
+      parent,
+      leaseId,
+      this.command,
+      this.run,
+      stageTimeoutMs,
+    );
     const result = await this.treeCommand("remove-tree", parent, leaseId, this.treeTimeoutMs);
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace removal", result);

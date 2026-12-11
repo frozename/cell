@@ -14,6 +14,7 @@ export {
   type DependencyFetchRequest,
   type LinuxBackendConfiguration,
   type LinuxBackendOptions,
+  type LinuxHelperEntry,
   type SpawnInArgs,
   type StreamCommandRequest,
   type StreamingCommandResult,

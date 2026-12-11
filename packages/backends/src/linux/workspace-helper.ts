@@ -22,6 +22,7 @@ function target(path: string): { parts: string[]; name: string } {
 class MarkerlessFailure extends Error {}
 
 interface HelperOptions {
+  readonly argv?: readonly string[];
   readonly readInput?: () => ReadableStream<Uint8Array>;
   readonly removalEntryLimit?: number;
 }
@@ -260,7 +261,7 @@ async function run(
   inspect: typeof inspectWorkspace,
   options: HelperOptions,
 ): Promise<number> {
-  const [, , action, path, key, leaseId] = Bun.argv;
+  const [action, path, key, leaseId] = options.argv ?? Bun.argv.slice(2);
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {

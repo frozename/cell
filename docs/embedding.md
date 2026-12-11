@@ -271,12 +271,34 @@ covers the vendored files. Older Bun types do not accept the SDK's `proxy: false
 Pin zod to exactly 4.6.6 to share one copy and preserve schema identity and `ZodError`
 `instanceof` checks across packages.
 
-The Linux backend currently works only when the host program runs from source (`bun <entry>.ts`,
-with `bun` on `PATH`) against the vendored tree. It resolves helper scripts relative to
-`import.meta.url` and launches them as separate Bun processes. `bun build` makes those paths
-resolve next to the bundle, or inside `/$bunfs` with `--compile`, where the scripts do not exist.
-Keeping the vendored tree on disk does not fix this. Bundled or compiled hosts need explicit
-helper-location and Bun-executable options, planned for D25b.
+For source checkouts and vendored source, no helper configuration is needed. The Linux backend runs
+`bun --no-env-file <helper>.ts` as before. Run the service from a directory without a `bunfig.toml`
+preload. Source-mode argv does not include `--config=/dev/null`, so a preload in the service's
+working directory can run inside the namespace for non-streaming helper launches.
+
+Compiled and bundled hosts must set `helperEntry` or Linux backend construction fails with
+`configure helperEntry`. The host entry file must statically import only
+`@cell/backends/helper-entry`. Its first statement after the import must await
+`runCellHelperIfRequested()`, and only then may it dynamically import the real main. Otherwise,
+host module side effects can run inside the helper namespace.
+
+- **Compiled.** Build with
+  `bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig <entry.ts> --outfile <bin>`.
+  Both autoload flags are required. Set `helperEntry: { executable: process.execPath }`.
+- **Bundled.** Build with `bun build --target=bun`. Run
+  `<abs bun> --no-env-file --config=/dev/null <host.js>`. Set
+  `helperEntry: { executable: process.execPath, script: Bun.main }`. The backend requires the paths
+  to match the running executable and entry script exactly.
+
+Install the executable as 0755, preferably owned by root, or by the service user. A root-owned
+0700 executable is not reachable inside the namespace and is rejected. For a bundle, the script must
+also be readable inside the namespace. Neither path may have symlink components. All ancestors
+must be searchable, owned by root or the service user, and neither sticky nor group- or
+world-writable. Upgrade by atomic rename, then restart the service. After replacement, helper
+launches fail closed as unavailable until the service restarts on the new image.
+
+Compiled and bundled Linux use is unproven until end-to-end coverage runs a compiled and bundled
+consumer and verifies self-dispatch under real `podman unshare`.
 
 Build the Linux container image from `images/Containerfile` and configure it by digest as
 `name@sha256:<digest>`.

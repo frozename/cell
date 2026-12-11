@@ -3,6 +3,20 @@ import type { RegistryConfig } from "@cell/executor";
 
 import type { DependencyFetcher } from "./dependency-preparer.js";
 
+/**
+ * How the Linux backend launches its two helper processes inside `podman unshare`.
+ * Omit to run the helper sources next to this module with the current Bun (source checkouts only).
+ */
+export interface LinuxHelperEntry {
+  /** Absolute host path of the executable to run. For a compiled host, pass `process.execPath`. */
+  readonly executable: string;
+  /**
+   * Absolute host path of the host's bundled entry script, when the host runs as
+   * `bun <script>` rather than as a compiled binary. Omit for a compiled binary.
+   */
+  readonly script?: string;
+}
+
 export interface LinuxBackendOptions {
   readonly root?: string;
   readonly workspaceRoot: string;
@@ -19,6 +33,8 @@ export interface LinuxBackendOptions {
   readonly dependencyFetchTimeoutMs?: number;
   readonly imageAllowlist: readonly string[];
   readonly podmanPath: string;
+  /** Launch helpers through the host entry point instead of from source. */
+  readonly helperEntry?: LinuxHelperEntry;
   readonly home: string;
   readonly configHome: string;
   readonly containersConfig: string;

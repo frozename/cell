@@ -3,6 +3,7 @@ import type { PrepareWorkspacePublication, WorkspaceApplier } from "@cell/execut
 import { SyncLeaseInvalid, SyncUnavailable } from "@cell/executor";
 import { dirname } from "node:path";
 
+import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { podmanFailure } from "./process.js";
@@ -91,6 +92,7 @@ type IsolatedBatch = (
 ) => Promise<void>;
 
 interface WorkspaceLeaseControls {
+  readonly launcher: HelperLauncher;
   readonly leaseId: string;
   readonly workspace: string;
   readonly gate: WorkspaceBatchGate;
@@ -141,7 +143,7 @@ function isolatedInspect(
     // D9 reserves the pause for apply. Check/build units are reaped after every
     // exec, and the runtime fences plans against changes to the workspace generation.
     return await gate.apply(leaseId, signal, async (active) => {
-      const request = command(helperArguments("inspect", workspace, leaseId));
+      const request = command(helperArguments(controls.launcher, "inspect", workspace, leaseId));
       const input =
         wanted === undefined ? request : { ...request, stdin: encodeWantedFiles(wanted) };
       return await runWorkspaceInspection(input, run, inspectionTimeoutMs, active);
@@ -188,7 +190,7 @@ async function pausedBatch(
       let transaction: Awaited<ReturnType<PrepareWorkspacePublication>> | undefined;
       if (changes) {
         const action = guarded === undefined ? "apply" : "publish";
-        const request = command(helperArguments(action, workspace, leaseId));
+        const request = command(helperArguments(controls.launcher, action, workspace, leaseId));
         transaction = await applyWithSweep(controls, request, batch, signal, guarded);
         helperFinished = true;
       } else if (guarded !== undefined) {
@@ -200,6 +202,7 @@ async function pausedBatch(
       unfinished = false;
       if (changes && guarded !== undefined) {
         await workspaceMarkerAction(
+          controls.launcher,
           "clear",
           dirname(workspace),
           leaseId,
@@ -246,7 +249,7 @@ async function applyWithSweep(
 async function sweepFailedBatch(controls: WorkspaceLeaseControls): Promise<void> {
   const { command, leaseId, run, timeoutMs, workspace } = controls;
   const result = await run({
-    ...command(helperArguments("sweep", dirname(workspace), leaseId)),
+    ...command(helperArguments(controls.launcher, "sweep", dirname(workspace), leaseId)),
     timeoutMs,
     outputMaxBytes: 4096,
   });

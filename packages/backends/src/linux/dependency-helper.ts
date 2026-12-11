@@ -31,6 +31,7 @@ export type DependencyAction = "inputs" | "publish" | "verify" | "discard" | "mo
 interface HelperOptions {
   readonly owner?: Identity;
   readonly syncfs?: boolean;
+  readonly argv?: readonly string[];
 }
 
 function volumePath(value: string | undefined): string {
@@ -221,7 +222,7 @@ export async function dependencyHelperMain(
   filesystem: () => WorkspaceFilesystem,
   options: HelperOptions = {},
 ): Promise<void> {
-  const [, , action, ...args] = Bun.argv;
+  const [action, ...args] = options.argv ?? Bun.argv.slice(2);
   try {
     exit(await dispatch(filesystem(), action, args, options));
   } catch (error) {
