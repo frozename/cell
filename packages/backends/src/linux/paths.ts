@@ -142,19 +142,12 @@ function dependencyBindArgs(views: DependencyBindSources): string[] {
   return volumes;
 }
 
-export function podmanCreateArgv(args: {
-  readonly container: string;
-  readonly image: string;
-  readonly workspace: string;
+export function sandboxHardeningArgs(args: {
+  readonly entrypoint: string;
   readonly limits: Resources;
-  readonly dependencies?: string;
-  readonly dependencyViews?: DependencyBindSources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
-  const argv = [
-    "create",
-    "--name",
-    args.container,
+  return [
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
@@ -162,7 +155,7 @@ export function podmanCreateArgv(args: {
     "--security-opt=no-new-privileges",
     "--read-only",
     "--entrypoint",
-    '["sleep","infinity"]',
+    args.entrypoint,
     "--init",
     "--mount",
     "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev",
@@ -179,6 +172,23 @@ export function podmanCreateArgv(args: {
     "--userns=auto",
     "--user=1000:1000",
     ...(args.cgroupParent === undefined ? [] : ["--cgroup-parent", args.cgroupParent]),
+  ];
+}
+
+export function podmanCreateArgv(args: {
+  readonly container: string;
+  readonly image: string;
+  readonly workspace: string;
+  readonly limits: Resources;
+  readonly dependencies?: string;
+  readonly dependencyViews?: DependencyBindSources;
+  readonly cgroupParent?: string | undefined;
+}): string[] {
+  const argv = [
+    "create",
+    "--name",
+    args.container,
+    ...sandboxHardeningArgs({ ...args, entrypoint: '["sleep","infinity"]' }),
     "--volume",
     // The confined workspace is node-owned; cleanup must remove U-chowned files through podman unshare.
     `${args.workspace}:/workspace:U,nosuid,nodev`,

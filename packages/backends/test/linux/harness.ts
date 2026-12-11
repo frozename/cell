@@ -45,7 +45,12 @@ interface HarnessSettings {
   readonly dependencyOptions?: Partial<
     Pick<
       LinuxBackendOptions,
-      "registry" | "dependencyFetcher" | "dependencyCacheRoot" | "serviceUid"
+      | "registry"
+      | "dependencyFetcher"
+      | "dependencyCacheRoot"
+      | "serviceUid"
+      | "dependencyFetchControlRoot"
+      | "dependencyFetchTimeoutMs"
     >
   >;
   readonly dependencyArchitecture?: string;
@@ -252,6 +257,24 @@ function removalResponse(settings: HarnessSettings, removed: string): string {
   return `exit ${String(settings.exitCode ?? 0)}`;
 }
 
+function dependencyBarrier(root: string, name: string): string {
+  return `if [ -f '${root}/${name}-block' ]; then
+    : > '${root}/${name}-entered'
+    while [ ! -f '${root}/${name}-release' ]; do /bin/sleep 0.01; done
+  fi`;
+}
+
+function createCommand(settings: HarnessSettings, root: string): string {
+  return `case "$*" in *cell.fetch-*) ${dependencyBarrier(root, "fetch-create")} ;; esac
+    if [ -f '${root}/dependency-create-fail' ]; then exit 125; fi; ${createResponse(settings)}`;
+}
+
+function removeCommand(settings: HarnessSettings, root: string): string {
+  return `case "$*" in *cell.fetch-*) if [ -f '${root}/fetch-rm-fail' ]; then exit 125; fi ;; esac
+    case "$6" in cell-dependency-lease) ${dependencyBarrier(root, "lease-rm")} ;; esac
+    ${removalResponse(settings, join(root, "removed"))}`;
+}
+
 function timeoutOptions(
   settings: HarnessSettings,
 ): Pick<
@@ -308,9 +331,16 @@ case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${managementOutput(settings, "inspect", inspection)} ;;
   image) /usr/bin/printf '%s\\n' '${settings.dependencyArchitecture ?? "amd64"}' ;;
-  create) if [ -f '${root}/dependency-create-fail' ]; then exit 125; fi; ${createResponse(settings)} ;;
-  start) if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
-  rm) ${removalResponse(settings, join(root, "removed"))} ;;
+  create) ${createCommand(settings, root)} ;;
+  start)
+    case "$*" in
+      *cell.fetch-*) if [ -f '${root}/fetch-start-block' ]; then
+        /usr/bin/touch '${root}/fetch-started'
+        while [ ! -f '${root}/fetch-start-release' ]; do /bin/sleep 0.05; done
+      fi ;;
+    esac
+    if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
+  rm) ${removeCommand(settings, root)} ;;
   restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;

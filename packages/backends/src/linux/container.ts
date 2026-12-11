@@ -8,6 +8,8 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { invocationMarker } from "./execution.js";
+import { fetchUnitName } from "./fetch-argv.js";
+import { type FetchLease, removeDependencyFetchContainer } from "./fetch-unit.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
@@ -35,8 +37,15 @@ interface ContainerLifecycleDependencies {
 
 const CLEANUP_TIMEOUT_MS = 2_000;
 
-export class ContainerLifecycle {
+interface FetchRegistration {
+  creating?: Promise<void>;
+  removing?: Promise<void>;
+}
+
+export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
+  private readonly fetchUnits = new Map<string, FetchRegistration>();
+  private readonly closing = new Set<string>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
@@ -98,16 +107,77 @@ export class ContainerLifecycle {
   async release(leaseId: string): Promise<void> {
     const container = safeLeaseName(leaseId);
     await this.dependencies.teardown.remove(leaseId, async () => {
+      this.closing.add(leaseId);
       await this.dependencies.cancelWorkspaceBatch(leaseId);
+      if (this.fetchUnits.has(leaseId)) await this.endFetch(leaseId);
       const removed = await this.remove(container);
       if (!removed.removed) {
         this.dependencies.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
       this.dependencies.kinds.delete(leaseId);
+      this.closing.delete(leaseId);
       this.dependencies.workspaceGate.forget(leaseId);
       this.dependencies.invocations.delete(leaseId);
     });
+  }
+
+  fetchOpen(leaseId: string): boolean {
+    return this.fetchEligible(leaseId) && !this.dependencies.teardown.busy(leaseId);
+  }
+
+  private fetchEligible(leaseId: string): boolean {
+    const { kinds, suspended, retiredLeases } = this.dependencies;
+    return (
+      kinds.has(leaseId) &&
+      suspended.has(leaseId) &&
+      !this.closing.has(leaseId) &&
+      !retiredLeases.has(leaseId)
+    );
+  }
+
+  beginFetch(leaseId: string): string {
+    if (!this.fetchEligible(leaseId) || this.dependencies.teardown.busy(leaseId))
+      throw new Error("isolation lease is closed");
+    const name = fetchUnitName(leaseId);
+    if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
+    this.fetchUnits.set(leaseId, {});
+    return name;
+  }
+
+  async removeFetchUnit(leaseId: string): Promise<void> {
+    const removed = await removeDependencyFetchContainer(this.dependencies, fetchUnitName(leaseId));
+    if (removed) return;
+    this.retireDependencyLease(leaseId);
+    throw new Error("slot must be retired: fetch unit removal could not be proven");
+  }
+
+  createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult> {
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) throw new Error("dependency fetch is not registered");
+    const created = create();
+    unit.creating = created.then(
+      () => undefined,
+      () => undefined,
+    );
+    return created;
+  }
+
+  async endFetch(leaseId: string): Promise<void> {
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) return;
+    unit.removing ??= this.finishFetchRemoval(leaseId, unit).catch((error: unknown) => {
+      delete unit.removing;
+      throw error;
+    });
+    await unit.removing;
+  }
+
+  private async finishFetchRemoval(leaseId: string, unit: FetchRegistration): Promise<void> {
+    // A missing-container response cannot prove removal until the create has settled.
+    await unit.creating;
+    await this.removeFetchUnit(leaseId);
+    this.fetchUnits.delete(leaseId);
   }
 
   get dependencyExposureControls(): {
@@ -133,6 +203,7 @@ export class ContainerLifecycle {
   assertDependencyLease(leaseId: string): void {
     if (!this.dependencies.kinds.has(leaseId)) throw new Error("isolation lease is closed");
     this.assertNotRetired(leaseId);
+    if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
   }
 
   async detachDependencies(leaseId: string): Promise<void> {
@@ -253,7 +324,12 @@ export class ContainerLifecycle {
           outputMaxBytes: 4096,
         }),
       );
-      if (safeToRemove(removed.code, removed.stderr)) return { removed: true };
+      if (
+        !removed.timedOut &&
+        (removed.code === 0 ||
+          (!removed.outputLimitReached && safeToRemove(removed.code, removed.stderr)))
+      )
+        return { removed: true };
       const error = podmanFailure("Podman unit removal", removed);
       console.error(error.message);
       return { removed: false, error };

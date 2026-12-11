@@ -18,6 +18,7 @@ import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
+import { fetchSettings, FetchUnit } from "./fetch-unit.js";
 import { text } from "./validation.js";
 
 export interface DependencyFetchRequest {
@@ -37,11 +38,24 @@ export type DependencyFetcher = (
   request: DependencyFetchRequest,
 ) => Promise<DependencyFetchOutcome>;
 
-const notImplemented: FillOutcome = {
+const fetchUnavailable: FillOutcome = {
   ok: false,
   reason: "unavailable",
-  detail: "fetch unit not implemented",
+  detail: "Dependency fetch unit unavailable",
 };
+
+function publicRegistryOrigin(value: string): string {
+  const url = URL.parse(value);
+  if (url?.username !== "" || url.password !== "") throw new Error("Invalid registry URL");
+  if (
+    url.protocol === "http:" &&
+    ((url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") ||
+      // URL normalizes alternate IPv4/IPv6 spellings. The policy requires literals as written.
+      !/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?:[:/]|$)/iu.test(value))
+  )
+    throw new Error("plain-http registry origins must be loopback IP literals");
+  return url.origin;
+}
 
 function configuredRegistry(
   config: LinuxBackendOptions["registry"],
@@ -49,13 +63,12 @@ function configuredRegistry(
   if (config === undefined) return undefined;
   if (Object.values(config.auth).some((token) => token !== undefined && token !== ""))
     throw new Error("registry credentials are not supported in v1");
+  if (Object.keys(config.scopes).some((scope) => !/^@[a-z0-9][a-z0-9._-]*$/u.test(scope)))
+    throw new Error("Invalid registry scope");
+  const origins = [config.default, ...Object.values(config.scopes)].map(publicRegistryOrigin);
   return {
     registryIdentity: registryIdentity(config),
-    registryOrigins: [
-      ...new Set(
-        [config.default, ...Object.values(config.scopes)].map((url) => new URL(url).origin),
-      ),
-    ].sort(),
+    registryOrigins: Object.freeze([...new Set(origins)].sort()),
   };
 }
 
@@ -67,6 +80,7 @@ export class LinuxDependencies {
   private readonly cache: DependencyCache;
   private readonly registry: ReturnType<typeof configuredRegistry>;
   private readonly fetcher: DependencyFetcher | undefined;
+  private readonly fetchUnit: FetchUnit | undefined;
   private readonly commands: DependencyCommands;
   private readonly architectures = new Map<string, Promise<string>>();
 
@@ -75,6 +89,17 @@ export class LinuxDependencies {
     this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
     this.registry = configuredRegistry(options.registry);
     this.fetcher = options.dependencyFetcher;
+    const settings = fetchSettings(options);
+    if (this.fetcher === undefined && this.registry !== undefined && options.registry !== undefined)
+      this.fetchUnit = new FetchUnit({
+        ...settings,
+        commands,
+        registry: options.registry,
+        origins: this.registry.registryOrigins,
+        cgroupParent: options.cgroupParentSlice,
+        serviceUid: options.serviceUid,
+        sweepStaging: (): Promise<void> => this.cache.sweepStaging(),
+      });
     this.commands = commands;
   }
 
@@ -106,7 +131,7 @@ export class LinuxDependencies {
     return {
       ...registry,
       ...dependencyExposure(exposure, this.commands, this.cache, args, workspace, assertOpen),
-      fetchPermitted: this.fetcher !== undefined,
+      fetchPermitted: this.fetcher !== undefined || this.fetchUnit !== undefined,
       get platform(): DependencyPreparer["platform"] {
         if (arch === undefined) throw new Error("Dependency image architecture is unknown");
         return { imageDigest: digest, os: "linux", arch };
@@ -136,7 +161,7 @@ export class LinuxDependencies {
         if (!exposure.suspended.has(args.leaseId) || exposure.teardown.busy(args.leaseId))
           return { ok: false, reason: "unavailable", detail: "lease not suspended" };
         lifecycle.assertDependencyLease(args.leaseId);
-        return await this.fill(args, tuple, inputs, signal);
+        return await this.fill(lifecycle, args, tuple, inputs, signal);
       },
     };
   }
@@ -171,17 +196,24 @@ export class LinuxDependencies {
   }
 
   private async fill(
+    lifecycle: ContainerLifecycle,
     args: CreateUnitArgs,
     tuple: CacheTuple,
     inputs: ValidatedInputs,
     signal: AbortSignal,
   ): Promise<FillOutcome> {
-    const fetcher = this.fetcher;
-    if (fetcher === undefined) return notImplemented;
+    const fetcher = this.fetcher ?? this.defaultFetcher(lifecycle);
+    if (fetcher === undefined) return fetchUnavailable;
     let staging: string | undefined;
     let published = false;
     try {
       signal.throwIfAborted();
+      const ready = await this.fetchUnit?.ready().then(
+        () => true,
+        () => false,
+      );
+      signal.throwIfAborted();
+      if (ready === false) return fetchUnavailable;
       staging = await this.cache.stage();
       const paths = await stageInputs(staging, inputs);
       signal.throwIfAborted();
@@ -204,5 +236,12 @@ export class LinuxDependencies {
     } finally {
       if (!published && staging !== undefined) await this.cache.cleanupStage(staging);
     }
+  }
+
+  private defaultFetcher(lifecycle: ContainerLifecycle): DependencyFetcher | undefined {
+    const unit = this.fetchUnit;
+    return unit === undefined
+      ? undefined
+      : (request): Promise<DependencyFetchOutcome> => unit.fetch(request, lifecycle);
   }
 }
