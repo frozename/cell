@@ -126,6 +126,7 @@ export function createExchangeConnect(exchange: DataExchange): RunClientDependen
     try {
       reply = await exchange(request.verb, stdin);
     } catch (error: unknown) {
+      if (!state.sent && state.bodyError === undefined) await discard().catch(() => undefined);
       if (state.bodyError !== undefined) throw state.bodyError;
       if (error instanceof DeferError) throw error;
       throw new DeferError("transport");

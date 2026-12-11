@@ -194,6 +194,23 @@ test("closes the archive when the exchange cancels stdin after reading the heade
   expect(closed).toBe(1);
 });
 
+// Kills: leaving the archive open when the exchange rejects before reading the body.
+test.each([0, 1])("closes the archive when the exchange rejects after %i reads", async (reads) => {
+  let closed = 0;
+  const data = await createExchangeConnect(async (_verb, stdin) => {
+    await readChunks(stdin, reads);
+    throw new Error("exchange failed");
+  })(grant());
+  const failure = await data
+    .syncApply(
+      applyRequest,
+      trackedArchive(() => closed++),
+    )
+    .catch(captureError);
+  expect(failure).toMatchObject({ reason: "transport" });
+  expect(closed).toBe(1);
+});
+
 // Kills: losing an archive read error when the exchange hides it or rejects independently.
 test.each(["resolves", "rejects"])(
   "reports an archive read failure when the exchange %s",
