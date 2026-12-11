@@ -41,13 +41,17 @@ test("portable test runners exclude the root linux-real suite", async () => {
   });
 });
 
-// Kills: reading the child rc or CPU time as wall time, or accepting a nonterminal or malformed trailer.
+// Kills: reading the child rc or CPU time as wall time, accepting a nonterminal or short trailer, or skipping rc, secs, cpuS, or RSS validation.
 test("child wall time comes from the terminal exec trailer", () => {
   expect(childSeconds("child stderr\n@@SANDBOX-RC 1 0.321 0.2 4096@@\n")).toBe(0.321);
   const marker = formatTimeoutMarker(["sleep", "30"], 2);
   expect(childSeconds(marker + "\n@@SANDBOX-RC 124 2 0 0@@\n")).toBe(2);
   expect(childSeconds("@@SANDBOX-RC 0 3 0 0@@\nnot terminal\n")).toBeUndefined();
   expect(childSeconds("@@SANDBOX-RC junk@@\n")).toBeUndefined();
+  expect(childSeconds("@@SANDBOX-RC bad 0.321 0.2 4096@@\n")).toBeUndefined();
+  expect(childSeconds("@@SANDBOX-RC 1 3e-1 0.2 4096@@\n")).toBeUndefined();
+  expect(childSeconds("@@SANDBOX-RC 1 0.321 2e-1 4096@@\n")).toBeUndefined();
+  expect(childSeconds("@@SANDBOX-RC 1 0.321 0.2 bad@@\n")).toBeUndefined();
 });
 
 // Kills: interpolated, off-by-one, or unsorted percentiles.

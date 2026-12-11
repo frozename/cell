@@ -306,7 +306,9 @@ test(
 
     const containers: unknown = JSON.parse(await podmanCommand(["ps", "-a", "--format", "json"]));
     expect(containers).toEqual([]);
-    expect(await readdir(workspaceRoot)).toEqual([]);
+    // The backend keeps .stage as its permanent shared workspace staging directory.
+    expect(await readdir(workspaceRoot)).toEqual([".stage"]);
+    expect(await readdir(join(workspaceRoot, ".stage"))).toEqual([]);
     expect(await readdir(join(cacheRoot, "staging"))).toEqual([]);
     const namespaces = await readdir(join(cacheRoot, "entries"));
     expect(namespaces).toHaveLength(1);
