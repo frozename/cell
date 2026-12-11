@@ -368,34 +368,45 @@ test("capacity denies a third client and stop closes clients and the listener", 
 
 // Kills: resetting the request-head deadline on every partial read.
 test("an incomplete request receives 408 without an upstream connection", async () => {
-  const f = await fixture({ headTimeoutMs: 150 });
+  const f = await fixture({ headTimeoutMs: 300 });
   try {
     const client = await f.socket();
+    const chunks: Buffer[] = [];
+    client.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const closed = new Promise<void>((resolve) =>
+      client.once("close", () => {
+        resolve();
+      }),
+    );
+    const started = performance.now();
     client.write("GET ");
+    // Trickle partial head bytes, stopping before the deadline so no write races the 408 close.
     let writes = 0;
-    const trickle = setInterval(() => {
-      if (!client.destroyed) {
-        client.write("a");
-        writes += 1;
-      }
-    }, 15);
+    while (performance.now() - started < 270) {
+      await Bun.sleep(30);
+      if (performance.now() - started >= 270) break;
+      client.write("a");
+      writes += 1;
+    }
     let guard: ReturnType<typeof setTimeout> | undefined;
     try {
-      const response = await Promise.race([
-        new Response(client).text(),
+      await Promise.race([
+        closed,
         new Promise<never>((_resolve, reject) => {
           guard = setTimeout(() => {
             reject(new Error("trickling extended the head deadline"));
-          }, 800);
+          }, 1_000);
         }),
       ]);
-      expect(response).toStartWith("HTTP/1.1 408 ");
-      expect(writes).toBeGreaterThan(1);
     } finally {
-      clearInterval(trickle);
       clearTimeout(guard);
       client.destroy();
     }
+    const elapsed = performance.now() - started;
+    expect(Buffer.concat(chunks).toString("latin1")).toStartWith("HTTP/1.1 408 ");
+    expect(writes).toBeGreaterThan(5);
+    // A deadline refreshed by each partial read would close at about 270 + 300 ms.
+    expect(elapsed).toBeLessThan(450);
     expect(f.proxy.stats().denied).toBe(1);
     expect(f.requests).toEqual([]);
   } finally {

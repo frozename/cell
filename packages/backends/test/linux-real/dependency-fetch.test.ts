@@ -346,9 +346,18 @@ test(
   leaseTimeout,
 );
 
-async function waitForRunning(name: string, previousRequests: number): Promise<void> {
+async function waitForRunning(
+  name: string,
+  previousRequests: number,
+  filling: Promise<unknown>,
+): Promise<void> {
+  let settled: { value: unknown } | undefined;
+  void filling.then(
+    (value) => (settled = { value }),
+    (error: unknown) => (settled = { value: String(error) }),
+  );
   const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && settled === undefined) {
     if (
       (await containerNames(false)).includes(name) &&
       fixture.count(slowTarPath) > previousRequests
@@ -356,7 +365,14 @@ async function waitForRunning(name: string, previousRequests: number): Promise<v
       return;
     await Bun.sleep(100);
   }
-  throw new Error("Dependency fetch did not reach the held registry response");
+  throw new Error(
+    "Dependency fetch did not reach the held registry response: " +
+      JSON.stringify({
+        settled,
+        slowRequests: fixture.count(slowTarPath) - previousRequests,
+        containers: await containerNames(),
+      }),
+  );
 }
 
 interface Inspect {
@@ -402,7 +418,7 @@ test(
     const filling = runPrepare(lease.context);
     try {
       const name = FETCH_UNIT_PREFIX + lease.id;
-      await waitForRunning(name, previousRequests);
+      await waitForRunning(name, previousRequests, filling);
       expect(await containerNames()).not.toContain("cell-" + lease.id);
       await assertFetchIsolation(name);
       abort.abort("lease_invalid");
