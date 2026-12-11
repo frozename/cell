@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { WorkspaceFilesystem } from "#linux-workspace-fs";
 
 // Kills: regular-flags-follow. The fake libc returns exactly the flags passed to openat.
+// The first compiler run on a fresh macOS runner can take several seconds.
 test("opens regular files with no-follow and non-blocking flags", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cell-inspect-flags-"));
   try {
@@ -40,4 +41,4 @@ int openat(int fd, const char *path, int flags, ...) { return getpid() > 0 ? fla
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 30_000);
