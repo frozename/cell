@@ -268,7 +268,14 @@ test("HTTP GET sends only the rewritten head to a raw registry", async () => {
     });
     client = connect(proxy.socketPath);
     await once(client, "connect");
-    client.write("GET " + origin + "/a HTTP/1.1" + endHead + "buffered fixture bytes");
+    client.write(
+      "GET " +
+        origin +
+        "/a HTTP/1.1" +
+        endHead +
+        "POST /x HTTP/1.1\r\nHost: other.example" +
+        endHead,
+    );
     const sendResponse = await ready.promise;
     await Bun.sleep(50);
     client.write("later fixture bytes");
