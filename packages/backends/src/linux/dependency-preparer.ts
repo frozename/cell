@@ -15,7 +15,7 @@ import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
 import { configuredCacheRoot, DependencyCache, stageInputs } from "./dependency-cache.js";
 import { dependencyExposure } from "./dependency-exposure.js";
-import { type DependencyCommands, runDependencyHelper } from "./dependency-helper-process.js";
+import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
 import { fetchSettings, FetchUnit } from "./fetch-unit.js";
@@ -81,10 +81,10 @@ export class LinuxDependencies {
   private readonly registry: ReturnType<typeof configuredRegistry>;
   private readonly fetcher: DependencyFetcher | undefined;
   private readonly fetchUnit: FetchUnit | undefined;
-  private readonly commands: DependencyCommands;
+  private readonly commands: DependencyHelperCommands;
   private readonly architectures = new Map<string, Promise<string>>();
 
-  constructor(root: string, options: LinuxBackendOptions, commands: DependencyCommands) {
+  constructor(root: string, options: LinuxBackendOptions, commands: DependencyHelperCommands) {
     const cache = configuredCacheRoot(root, options);
     this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
     this.registry = configuredRegistry(options.registry);

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 
+import { createHelperLauncher } from "#linux-backend";
 import { isolatedBatch, workspaceApplier, WorkspaceBatchGate } from "#linux-workspace-applier";
 
 import { cleanup, harness, limits } from "./harness.js";
@@ -26,6 +27,7 @@ test("a clear timeout after commit leaves the lease usable", async () => {
       isolatedBatch({
         leaseId: "lease",
         workspace: await realpath(workspace),
+        launcher: createHelperLauncher(undefined, 2000),
         gate: new WorkspaceBatchGate(),
         assertAvailable: () => {
           if (retired) throw new Error("slot must be retired");

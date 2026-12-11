@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { kill } from "node:process";
 import { fileURLToPath } from "node:url";
 
+import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { podmanFailure } from "./process.js";
@@ -23,7 +24,9 @@ import {
   type WorkspaceUpload,
 } from "./workspace-protocol.js";
 
-const helper = fileURLToPath(new URL("./workspace-helper.ts", import.meta.url));
+export const workspaceHelperSource = fileURLToPath(
+  new URL("./workspace-helper.ts", import.meta.url),
+);
 const eofGraceMs = 1_000;
 const signalGraceMs = 200;
 const diagnosticCap = 4096;
@@ -31,6 +34,7 @@ const diagnosticCap = 4096;
 export class WorkspaceHelperUnproven extends SyncUnavailable {}
 
 export function helperArguments(
+  launcher: HelperLauncher,
   action:
     | "apply"
     | "publish"
@@ -43,23 +47,16 @@ export function helperArguments(
   path: string,
   leaseId: string,
 ): string[] {
-  const bun = Bun.argv[0];
-  if (bun === undefined) throw new SyncUnavailable("workspace helper runtime unavailable");
   const key = createHash("sha256").update(leaseId).digest("hex");
-  return [
-    "unshare",
-    "--",
-    bun,
-    "--no-env-file",
-    helper,
-    action,
+  return launcher.argv("workspace", action, [
     path,
     key,
     ...(action === "measure-tree" || action === "remove-tree" ? [leaseId] : []),
-  ];
+  ]);
 }
 
 export async function workspaceMarkerAction(
+  launcher: HelperLauncher,
   action: "pending" | "clear",
   parent: string,
   leaseId: string,
@@ -68,7 +65,7 @@ export async function workspaceMarkerAction(
   timeoutMs: number,
 ): Promise<boolean> {
   const result = await run({
-    ...command(helperArguments(action, parent, leaseId)),
+    ...command(helperArguments(launcher, action, parent, leaseId)),
     timeoutMs,
     outputMaxBytes: 4096,
   });

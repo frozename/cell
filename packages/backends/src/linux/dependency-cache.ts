@@ -13,7 +13,7 @@ import { dirname, join, relative, resolve } from "node:path";
 
 import type { LinuxBackendOptions } from "./types.js";
 
-import { type DependencyCommands, runDependencyHelper } from "./dependency-helper-process.js";
+import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { missing, patchPath, readChunks, record } from "./dependency-inputs.js";
 import { dependencyMemberPath } from "./paths.js";
@@ -102,9 +102,14 @@ export class DependencyCache {
   private readonly root: string;
   private readonly cacheRoot: string;
   private readonly serviceUid: number;
-  private readonly commands: DependencyCommands;
+  private readonly commands: DependencyHelperCommands;
 
-  constructor(root: string, cacheRoot: string, serviceUid: number, commands: DependencyCommands) {
+  constructor(
+    root: string,
+    cacheRoot: string,
+    serviceUid: number,
+    commands: DependencyHelperCommands,
+  ) {
     this.root = root;
     this.cacheRoot = cacheRoot;
     this.serviceUid = serviceUid;

@@ -1,11 +1,11 @@
-import type { LinuxBackendOptions } from "@cell/backends";
+import type { LinuxBackendOptions, LinuxHelperEntry } from "@cell/backends";
 
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { LinuxContainerBackend } from "#linux-backend";
+import { type LinuxBackendInternals, LinuxContainerBackend } from "#linux-backend";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
 export const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
@@ -42,6 +42,8 @@ type BadInspection =
   | "pids";
 
 interface HarnessSettings {
+  readonly helperEntry?: LinuxHelperEntry;
+  readonly internals?: LinuxBackendInternals;
   readonly dependencyOptions?: Partial<
     Pick<
       LinuxBackendOptions,
@@ -233,6 +235,14 @@ function unshareResponse(settings: HarnessSettings): string {
       case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
+    if [ "$4" = __cell-helper ]; then
+      [ "$5" = 1 ] || exit 2
+      helper_runtime="$3"
+      helper_kind="$6"
+      case "$helper_kind" in dependency|workspace) ;; *) exit 2 ;; esac
+      shift 6
+      set -- unshare -- "$helper_runtime" --no-env-file "/$helper_kind-helper.ts" "$@"
+    fi
     case "$5" in
       */dependency-helper.ts)
         ${settings.malformedDependencyFrame === true ? 'if [ "$6" = inputs ]; then /usr/bin/printf x; exit 0; fi' : ":"}
@@ -298,6 +308,19 @@ function timeoutOptions(
       ? {}
       : { workspaceGcTimeoutMs: settings.workspaceGcTimeoutMs }),
   };
+}
+
+function createHarnessBackend(
+  settings: HarnessSettings,
+  options: LinuxBackendOptions,
+): LinuxContainerBackend {
+  const configured =
+    settings.helperEntry === undefined
+      ? options
+      : { ...options, helperEntry: settings.helperEntry };
+  return settings.internals === undefined
+    ? new LinuxContainerBackend(configured)
+    : new LinuxContainerBackend(configured, settings.internals);
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -391,7 +414,7 @@ esac
   await chmod(fakePath, 0o755);
   let backend: LinuxContainerBackend;
   try {
-    backend = new LinuxContainerBackend({
+    backend = createHarnessBackend(settings, {
       root,
       workspaceRoot: join(root, "workspaces"),
       dependencyRoot: join(root, "dependencies"),

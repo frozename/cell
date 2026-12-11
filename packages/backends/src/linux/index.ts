@@ -24,6 +24,11 @@ import type {
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
+import {
+  createHelperLauncher,
+  type HelperLauncher,
+  type HelperRuntime,
+} from "./helper-launcher.js";
 import { leaseHandle } from "./lease.js";
 import { LinuxProbe } from "./probe.js";
 import {
@@ -49,7 +54,10 @@ import {
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
+import "./helper-entry.js";
+
 export { ContainerLifecycle } from "./container.js";
+export { runDependencyHelper } from "./dependency-helper-process.js";
 export { dependencyHelperMain } from "./dependency-helper.js";
 export type {
   DependencyFetcher,
@@ -59,7 +67,10 @@ export type {
 export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";
 export { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
 export { type FetchLease, FetchUnit } from "./fetch-unit.js";
+export { createHelperLauncher, type HelperRuntime } from "./helper-launcher.js";
+export { dispatchCellHelper } from "./helper-wiring.js";
 export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";
+export { runPodmanProcess } from "./process.js";
 export type {
   CommandRequest,
   CommandResult,
@@ -78,6 +89,7 @@ export type {
   CreateUnitArgs,
   InvocationStopResult,
   LinuxBackendOptions,
+  LinuxHelperEntry,
   SpawnInArgs,
 } from "./types.js";
 export { safeLeaseName } from "./validation.js";
@@ -86,6 +98,11 @@ export type LinuxBackendConfiguration = Partial<
   Omit<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">
 > &
   Pick<LinuxBackendOptions, "imageAllowlist" | "envAllowlist">;
+
+export interface LinuxBackendInternals {
+  readonly helperRuntime?: HelperRuntime;
+  readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+}
 
 type LaunchControls = Pick<
   StreamCommandRequest,
@@ -122,12 +139,13 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly teardown = new LeaseTeardown();
   private readonly workspaceGate = new WorkspaceBatchGate();
   private readonly workspaceRemoval: WorkspaceRemoval;
+  private readonly helperLauncher: HelperLauncher;
   private readonly lifecycle: ContainerLifecycle;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
 
-  constructor(options: LinuxBackendOptions) {
+  constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     this.root = options.root ?? resolveRoot();
     if (!isAbsolute(this.root)) throw new Error("state root must be absolute");
     if (
@@ -153,6 +171,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     )
       throw new Error("Podman configuration paths must be beneath the state root");
     if (!isAbsolute(options.podmanPath)) throw new Error("Podman path must be absolute");
+    this.helperLauncher = createHelperLauncher(
+      options.helperEntry,
+      options.serviceUid,
+      internals.helperRuntime,
+    );
     if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
       throw new Error("cgroup parent must be a systemd slice name");
     const serviceIdentity = options.identityProvider();
@@ -197,9 +220,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
-    this.run = (request): Promise<CommandResult> => runPodmanProcess(request);
+    this.run = internals.run ?? runPodmanProcess;
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
+      this.helperLauncher,
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
@@ -207,6 +231,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.dependencies = new LinuxDependencies(this.root, options, {
       base: this.base.bind(this),
       run: this.run,
+      launcher: this.helperLauncher,
     });
     this.lifecycle = new ContainerLifecycle({
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
@@ -287,6 +312,7 @@ export class LinuxContainerBackend implements IsolationBackend {
           {
             leaseId,
             workspace,
+            launcher: this.helperLauncher,
             gate: this.workspaceGate,
             assertAvailable: () => {
               assertCurrentLease();
@@ -565,6 +591,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const parent = await realPath(this.workspaceRoot);
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
     return await workspaceMarkerAction(
+      this.helperLauncher,
       "pending",
       parent,
       leaseId,
