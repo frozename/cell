@@ -123,7 +123,150 @@ test.each([3, 5])("rejects an archive of four bytes declared as %i", async (byte
   expect(inputErrors).toEqual([expect.objectContaining({ reason: "client_error" })]);
 });
 
+// Kills: forwarding the overrun chunk before rejecting the archive length.
+test("does not forward an archive chunk that exceeds the declared length", async () => {
+  const request = { ...applyRequest, args: { ...applyRequest.args, bytes: 3 } };
+  const { exchange, calls } = scripted(
+    () => reply('{"applied":0,"bytes":3}\n'),
+    () => undefined,
+  );
+  const data = await createExchangeConnect(exchange)(grant());
+  expect(await data.syncApply(request, archive()).catch(captureError)).toMatchObject({
+    reason: "client_error",
+  });
+  expect(calls).toEqual([
+    {
+      verb: "sync-apply",
+      stdin: Buffer.concat([Buffer.from(JSON.stringify(request) + "\n"), Uint8Array.of(0, 255)]),
+    },
+  ]);
+});
+
+// Kills: checking the reply size before propagating the archive length error.
+test("reports an invalid archive length even when the exchange reply exceeds the cap", async () => {
+  const request = { ...applyRequest, args: { ...applyRequest.args, bytes: 5 } };
+  const { exchange } = scripted(
+    () => ({ ...reply(), stdout: new Uint8Array(16 * 1024 * 1024 + 2) }),
+    () => undefined,
+  );
+  const data = await createExchangeConnect(exchange)(grant());
+  expect(await data.syncApply(request, archive()).catch(captureError)).toMatchObject({
+    reason: "client_error",
+  });
+});
+
+async function readChunks(stdin: ReadableStream<Uint8Array>, count: number): Promise<void> {
+  const reader = stdin.getReader();
+  try {
+    for (let index = 0; index < count; index++) expect((await reader.read()).done).toBe(false);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function* trackedArchive(onClose: () => void): AsyncIterable<Uint8Array> {
+  try {
+    yield await Promise.resolve(Uint8Array.of(0, 255));
+    yield Uint8Array.of(10, 42);
+  } finally {
+    onClose();
+  }
+}
+
+// Kills: cancelling stdin without returning the archive generator after the header.
+test("closes the archive when the exchange cancels stdin after reading the header", async () => {
+  let closed = 0;
+  let closedAtCancel = 0;
+  const data = await createExchangeConnect(async (_verb, stdin) => {
+    await readChunks(stdin, 1);
+    await stdin.cancel();
+    closedAtCancel = closed;
+    return reply('{"applied":0,"bytes":4}\n');
+  })(grant());
+  const failure = await data
+    .syncApply(
+      applyRequest,
+      trackedArchive(() => closed++),
+    )
+    .catch(captureError);
+  expect(failure).toMatchObject({ reason: "transport" });
+  expect(closedAtCancel).toBe(1);
+  expect(closed).toBe(1);
+});
+
+// Kills: losing an archive read error when the exchange hides it or rejects independently.
+test.each(["resolves", "rejects"])(
+  "reports an archive read failure when the exchange %s",
+  async (outcome) => {
+    async function* brokenArchive(): AsyncIterable<Uint8Array> {
+      yield await Promise.resolve(Uint8Array.of(0));
+      throw new Error("archive read failed");
+    }
+    const inputErrors: unknown[] = [];
+    const { exchange } = scripted(
+      () => reply('{"applied":0,"bytes":4}\n'),
+      (error) => {
+        inputErrors.push(error);
+        if (outcome === "rejects") throw new Error("exchange failed");
+      },
+    );
+    const data = await createExchangeConnect(exchange)(grant());
+    const failure = await data.syncApply(applyRequest, brokenArchive()).catch(captureError);
+    expect(failure).toBeInstanceOf(DeferError);
+    expect(failure).toMatchObject({ reason: "client_error" });
+    expect(inputErrors).toEqual([failure]);
+  },
+);
+
+// Kills: trusting a success receipt without stdin EOF or leaving an incomplete archive open.
+test.each([0, 1, 2, 3])(
+  "closes incomplete stdin and rejects success after %i reads",
+  async (reads) => {
+    let closed = 0;
+    const data = await createExchangeConnect(async (_verb, stdin) => {
+      await readChunks(stdin, reads);
+      return reply('{"applied":0,"bytes":4}\n');
+    })(grant());
+    const failure = await data
+      .syncApply(
+        applyRequest,
+        trackedArchive(() => closed++),
+      )
+      .catch(captureError);
+    expect(closed).toBe(1);
+    expect(failure).toMatchObject({ reason: "transport" });
+  },
+);
+
 const successTrailer = "@@SANDBOX-RC 0 0.010 0.000 128@@\n";
+
+// Kills: skipping archive teardown when the exchange retains a stdin reader.
+test("closes an incomplete archive even when the exchange still holds its reader", async () => {
+  let closed = 0;
+  const data = await createExchangeConnect(async (_verb, stdin) => {
+    const reader = stdin.getReader();
+    await reader.read();
+    await reader.read();
+    return reply('{"applied":0,"bytes":4}\n');
+  })(grant());
+  const failure = await data
+    .syncApply(
+      applyRequest,
+      trackedArchive(() => closed++),
+    )
+    .catch(captureError);
+  expect(failure).toMatchObject({ reason: "transport" });
+  expect(closed).toBe(1);
+});
+
+// Kills: rejecting stdout when its length equals the inclusive exec reply cap.
+test("accepts exec stdout at the reply cap", async () => {
+  const cap = 2 * execRequest.args.outputMaxBytes + 65536;
+  const stdout = "x".repeat(cap);
+  const { exchange } = scripted(() => reply(stdout, successTrailer));
+  const data = await createExchangeConnect(exchange)(grant());
+  expect(await data.exec(execRequest)).toEqual({ rc: 0, timedOut: false, stdout, stderr: "" });
+});
 
 // Kills: leaving the RC trailer in child stderr or dropping child output when decoding exec.
 test("returns child stdout and stderr without the exec trailer", async () => {
