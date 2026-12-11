@@ -1,9 +1,9 @@
 import type { Stats } from "node:fs";
 import type { Socket } from "node:net";
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { getuid } from "node:process";
@@ -37,6 +37,7 @@ interface Script {
   readonly state?: Partial<typeof state>;
   readonly createCode?: number;
   readonly inspectCode?: number;
+  readonly onRemove?: () => Partial<CommandResult>;
   readonly onStart?: (request: CommandRequest) => Promise<Partial<CommandResult>>;
   readonly onCreate?: (control: string) => Promise<void>;
   readonly endError?: Error;
@@ -61,7 +62,12 @@ interface FakeFetch {
   readonly controlRoot: string;
   readonly lease: FetchLease;
   readonly lifecycle: string[];
-  readonly scenarios: { open: boolean; psFails: boolean; stagingSweeps: number };
+  readonly scenarios: {
+    open: boolean;
+    psFails: boolean;
+    psTruncated: boolean;
+    stagingSweeps: number;
+  };
   readonly unit: FetchUnit;
   clean(): Promise<void>;
 }
@@ -70,7 +76,7 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
   const controlRoot = await mkdtemp("/tmp/cfu-");
   const uid = getuid?.();
   if (uid === undefined) throw new Error("missing uid");
-  const scenarios = { open: true, psFails: false, stagingSweeps: 0 };
+  const scenarios = { open: true, psFails: false, psTruncated: false, stagingSweeps: 0 };
   const calls: CommandRequest[] = [];
   const lifecycle: string[] = [];
   const run = async (command: CommandRequest): Promise<CommandResult> => {
@@ -81,10 +87,11 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
       case "ps":
         return result({
           code: scenarios.psFails ? 125 : 0,
+          outputLimitReached: scenarios.psTruncated,
           stdout: encoder.encode(script.names ?? ""),
         });
       case "rm":
-        return result();
+        return result(script.onRemove?.());
       case "create": {
         const [control] = await readdir(controlRoot);
         if (control === undefined) throw new Error("control directory missing");
@@ -113,6 +120,7 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
     },
     fetchOpen: () => scenarios.open,
     removeFetchUnit,
+    createFetchUnit: (_id, create) => create(),
     async endFetch() {
       lifecycle.push("end");
       await removeFetchUnit();
@@ -149,7 +157,7 @@ const mode = ({ mode: bits }: Stats): number => bits & 0o7777;
 test("fetch creates one isolated unit with live per-fill proxy files", async () => {
   const f = await fake({
     async onCreate(control) {
-      expect(mode(await lstat(control))).toBe(0o711);
+      expect(mode(await lstat(control))).toBe(0o755);
       expect((await readdir(control)).sort()).toEqual(["bunfig.toml", "driver.js", "proxy.sock"]);
       for (const [name, expected] of [
         ["driver.js", fetchDriverSource()],
@@ -166,6 +174,7 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
   });
   try {
     await f.unit.ready();
+    expect(mode(await lstat(f.controlRoot))).toBe(0o700);
     expect(await f.unit.fetch(request, f.lease)).toEqual({ ok: true });
     expect(f.lifecycle).toEqual(["ps", "begin", "rm", "create", "start", "inspect", "end", "rm"]);
     const create = f.calls[2];
@@ -228,6 +237,85 @@ test.each([
     }
   },
 );
+
+// Kills: running-unit-accepted and negative-exit-accepted.
+test.each([{ Status: "running" }, { Status: "paused" }, { ExitCode: -1 }] as const)(
+  "rejects nonterminal fetch state %j",
+  async (state) => {
+    const f = await fake({ state });
+    try {
+      expect(await f.unit.fetch(request, f.lease)).toMatchObject({
+        ok: false,
+        reason: "unavailable",
+      });
+      expect(f.lifecycle.slice(-2)).toEqual(["end", "rm"]);
+    } finally {
+      await f.clean();
+    }
+  },
+);
+
+// Kills: discarding attached stderr or including its prefix instead of a bounded tail.
+test("failed installs retain the bounded stderr tail from start --attach", async () => {
+  const diagnostic = "Module not found '/cell/ctl/driver.js'";
+  const f = await fake({
+    state: { ExitCode: 1 },
+    onStart: () =>
+      Promise.resolve({
+        code: 1,
+        stderr: encoder.encode(
+          "discard this prefix\n" + "x".repeat(8192) + "\n" + diagnostic + "\n",
+        ),
+      }),
+  });
+  try {
+    const failed = await f.unit.fetch(request, f.lease);
+    expect(failed).toMatchObject({ ok: false, reason: "build_failed" });
+    if (failed.ok) throw new Error("expected a failed install");
+    expect(failed.detail).toEndWith(diagnostic);
+    expect(failed.detail).not.toContain("discard this prefix");
+    expect(failed.detail.length).toBeLessThan(4300);
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: quarantining a nonzero exit caused by an internal proxy defect.
+test("proxy internal errors make a nonzero exit unavailable without quarantine", async () => {
+  let socketPath = "";
+  const f = await fake({
+    state: { ExitCode: 1 },
+    onCreate: (control) => {
+      socketPath = join(control, "proxy.sock");
+      return Promise.resolve();
+    },
+    async onStart() {
+      const client = connect(socketPath);
+      await once(client, "connect");
+      const parse = spyOn(URL, "parse").mockImplementationOnce(() => {
+        throw new Error("fixture proxy defect");
+      });
+      try {
+        client.write("CONNECT registry.example:443 HTTP/1.1\r\n\r\n");
+        expect(await new Response(client).text()).toStartWith("HTTP/1.1 500 ");
+      } finally {
+        parse.mockRestore();
+        client.destroy();
+      }
+      return { code: 1 };
+    },
+  });
+  try {
+    expect(await f.unit.fetch(request, f.lease)).toEqual({
+      ok: false,
+      reason: "unavailable",
+      detail: "Dependency fetch unit unavailable",
+    });
+    expect(f.lifecycle).toContain("inspect");
+  } finally {
+    await f.clean();
+  }
+});
 
 // Kills: returning before the fetch unit is proven gone after lease termination.
 test("abort while attached takes precedence over a killed exit", async () => {
@@ -336,6 +424,47 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect(await readdir(f.controlRoot)).toEqual(["not-ours"]);
     expect(await readFile(foreign, "utf8")).toBe("foreign");
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: sweeping directories before orphan removal is proven, trusting truncated Podman output,
+// or following a control entry that merely has a fetch-shaped name.
+test("startup sweep requires trustworthy removal before touching the control or staging roots", async () => {
+  let removal: Partial<CommandResult> = { code: 1, stderr: encoder.encode("permission denied") };
+  const f = await fake({ names: "cell.fetch-stale\n", onRemove: () => removal });
+  try {
+    const stale = join(f.controlRoot, "a".repeat(16));
+    const foreign = join(f.controlRoot, "foreign");
+    const link = join(f.controlRoot, "b".repeat(16));
+    const file = join(f.controlRoot, "c".repeat(16));
+    await mkdir(stale);
+    await mkdir(foreign);
+    await symlink(foreign, link);
+    await writeFile(file, "keep");
+    f.scenarios.psTruncated = true;
+    expect(await rejectionReason(f.unit.ready())).toContain("Dependency fetch sweep unavailable");
+    expect(f.calls.map(({ argv }) => argv[0])).toEqual(["ps"]);
+    f.scenarios.psTruncated = false;
+    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    removal = { timedOut: true };
+    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    removal = { code: 1, stderr: encoder.encode("no such container"), outputLimitReached: true };
+    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    expect(f.scenarios.stagingSweeps).toBe(0);
+    expect((await lstat(stale)).isDirectory()).toBe(true);
+
+    removal = { code: 1, stderr: encoder.encode("no such container") };
+    await f.unit.ready();
+    expect(f.scenarios.stagingSweeps).toBe(1);
+    expect((await readdir(f.controlRoot)).sort()).toEqual([
+      "b".repeat(16),
+      "c".repeat(16),
+      "foreign",
+    ]);
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect(await readFile(file, "utf8")).toBe("keep");
   } finally {
     await f.clean();
   }

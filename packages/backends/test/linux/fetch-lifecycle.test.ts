@@ -1,9 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+
+import { ContainerLifecycle, LeaseTeardown } from "#linux-backend";
+import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
 import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
 import { cleanup, rejectionReason } from "./harness.js";
+
+const raceLease = "dependency-lease";
 
 async function waitFor(path: string): Promise<void> {
   const end = Date.now() + 5000;
@@ -63,6 +68,125 @@ test("unproven fetch removal retires the lease and is retried by release", async
     const release = (await readFile(f.argvLog, "utf8")).slice(before);
     expect(release).toContain("rm\n--force\n--volumes\n--time\n0\ncell.fetch-dependency-lease");
     expect(release).not.toContain("\ncell-dependency-lease\n");
+  } finally {
+    await cleanup(control);
+    await cleanup(f.root);
+  }
+});
+
+// Kills: proving release removal before an in-flight create settles, or starting the
+// fetch while release is removing the lease container.
+test("release waits for fetch create and proves removal before removing the lease", async () => {
+  const control = await mkdtemp("/tmp/cfu-");
+  const f = await dependencyHarness({ dependencyOptions: { dependencyFetchControlRoot: control } });
+  const flag = (name: string): Promise<void> => writeFile(join(f.root, name), "");
+  try {
+    const { unit, dependencies } = await openLease(f);
+    await dependencies.suspend();
+    await flag("fetch-create-block");
+    await flag("lease-rm-block");
+    const filling = dependencies.fill(tuple, inputs, signal);
+    let releasing: Promise<void> | undefined;
+    try {
+      await waitFor(join(f.root, "fetch-create-entered"));
+      const beforeRelease = (await readFile(f.argvLog, "utf8")).length;
+      releasing = unit.cleanup();
+      await Bun.sleep(100);
+      expect((await readFile(f.argvLog, "utf8")).slice(beforeRelease)).not.toContain(
+        "rm\n--force\n--volumes\n--time\n0\n",
+      );
+      await flag("fetch-create-release");
+      await waitFor(join(f.root, "lease-rm-entered"));
+      expect(await filling).toMatchObject({ ok: false, reason: "aborted" });
+      const release = (await readFile(f.argvLog, "utf8")).slice(beforeRelease);
+      expect(release).not.toContain("start\n--attach\ncell.fetch-" + raceLease);
+      expect(release.match(/rm\n--force\n--volumes\n--time\n0\n[^\n]+/gu)).toEqual([
+        "rm\n--force\n--volumes\n--time\n0\ncell.fetch-" + raceLease,
+        "rm\n--force\n--volumes\n--time\n0\ncell-" + raceLease,
+      ]);
+    } finally {
+      await flag("fetch-create-release");
+      await flag("lease-rm-release");
+      await Promise.all([filling, releasing]);
+    }
+  } finally {
+    await cleanup(control);
+    await cleanup(f.root);
+  }
+});
+
+function suspendedLifecycle(
+  teardown: LeaseTeardown,
+  cancelWorkspaceBatch: () => Promise<void>,
+): ContainerLifecycle {
+  return new ContainerLifecycle({
+    base: (argv) => ({ argv, env: {} }),
+    run: () => Promise.reject(new Error("unexpected Podman command")),
+    dependencyRoot: "/state/dependencies",
+    cgroupParentSlice: undefined,
+    kinds: new Map([[raceLease, "check"]]),
+    invocations: new Map(),
+    suspended: new Set([raceLease]),
+    retiredLeases: new Set(),
+    teardown,
+    workspaceGate: new WorkspaceBatchGate(),
+    cancelWorkspaceBatch,
+  });
+}
+
+// Kills: closing-not-marked even when the failed teardown has left the queue.
+test("a failed release keeps fetch closed until release can be retried", async () => {
+  const teardown = new LeaseTeardown();
+  const lifecycle = suspendedLifecycle(teardown, () => Promise.reject(new Error("cancel failed")));
+  expect(lifecycle.fetchOpen(raceLease)).toBe(true);
+  expect(await rejectionReason(lifecycle.release(raceLease))).toContain("cancel failed");
+  expect(teardown.busy(raceLease)).toBe(false);
+  expect(lifecycle.hasDependencyLease(raceLease)).toBe(true);
+  expect(lifecycle.fetchOpen(raceLease)).toBe(false);
+  expect(() => lifecycle.beginFetch(raceLease)).toThrow("isolation lease is closed");
+});
+
+// Kills: fetch-ignores-teardown-busy, or fetchOpen ignoring a non-release teardown.
+test("queued lease teardown prevents fetch registration", async () => {
+  const teardown = new LeaseTeardown();
+  const lifecycle = suspendedLifecycle(teardown, () => Promise.resolve());
+  const resume = Promise.withResolvers<undefined>();
+  const stopping = teardown.stop(raceLease, () => resume.promise);
+  try {
+    expect(lifecycle.fetchOpen(raceLease)).toBe(false);
+    expect(() => lifecycle.beginFetch(raceLease)).toThrow("isolation lease is closed");
+  } finally {
+    resume.resolve(undefined);
+    await stopping;
+  }
+  expect(lifecycle.fetchOpen(raceLease)).toBe(true);
+  expect(lifecycle.beginFetch(raceLease)).toBe("cell.fetch-" + raceLease);
+});
+
+// Kills: startup staging sweep reaping foreign names, non-direct children, or symlinks.
+test("startup sweep removes only direct staging directories named for fills", async () => {
+  const control = await mkdtemp("/tmp/cfu-");
+  const f = await dependencyHarness({ dependencyOptions: { dependencyFetchControlRoot: control } });
+  try {
+    const { dependencies } = await openLease(f);
+    await dependencies.suspend();
+    const cache = join(f.root, "dependency-cache");
+    const staging = join(cache, "staging");
+    const foreign = join(staging, "foreign");
+    await mkdir(cache, { mode: 0o700 });
+    await mkdir(staging, { mode: 0o700 });
+    await mkdir(join(foreign, "b".repeat(32)), { recursive: true });
+    await mkdir(join(staging, "a".repeat(32)));
+    await symlink(foreign, join(staging, "c".repeat(32)));
+    await writeFile(join(staging, "d".repeat(32)), "keep");
+    await writeFile(join(f.root, "dependency-create-fail"), "");
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect((await readdir(staging)).sort()).toEqual(["c".repeat(32), "d".repeat(32), "foreign"]);
+    expect(await readdir(foreign)).toEqual(["b".repeat(32)]);
+    expect(await readFile(join(staging, "d".repeat(32)), "utf8")).toBe("keep");
   } finally {
     await cleanup(control);
     await cleanup(f.root);

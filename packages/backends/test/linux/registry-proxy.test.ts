@@ -1,13 +1,11 @@
-import type { Socket } from "node:net";
-
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { connect } from "node:net";
+import { connect, Socket } from "node:net";
 import { join } from "node:path";
 
-import { type RegistryProxy, startRegistryProxy } from "#linux-backend";
+import { type RegistryProxy, registryProxyPlan, startRegistryProxy } from "#linux-backend";
 
 type ProxyOptions = Parameters<typeof startRegistryProxy>[0];
 const endHead = "\r\n\r\n";
@@ -21,7 +19,7 @@ interface RegistryObservation {
 
 interface Fixture {
   readonly requests: RegistryObservation[];
-  readonly echo: { readonly port: number };
+  readonly echo: { readonly port: number; stop(closeActiveConnections?: boolean): void };
   readonly http: { readonly url: URL };
   readonly proxy: RegistryProxy;
   readonly connectRequest: string;
@@ -162,6 +160,18 @@ test("CONNECT permits exactly the configured HTTPS origin with an explicit port"
   }
 });
 
+// Kills: connect-default-port-broken (matching the raw authority against the allow set).
+test("CONNECT matches an implicit HTTPS origin port without losing the destination port", () => {
+  const origins = new Set(["https://registry.example"]);
+  expect(registryProxyPlan("CONNECT registry.example:443 HTTP/1.1", origins)).toEqual({
+    status: 200,
+    destination: { host: "registry.example", port: 443 },
+  });
+  expect(registryProxyPlan("CONNECT registry.example:8443 HTTP/1.1", origins)).toEqual({
+    status: 403,
+  });
+});
+
 // Kills: forwarding absolute URIs, proxy or credential headers.
 test("HTTP GET reaches the registry in origin form without credential or hop headers", async () => {
   const f = await fixture();
@@ -232,6 +242,104 @@ test("unsupported targets, request bodies and invalid heads never connect upstre
   }
 });
 
+// Kills: absolute-form-any-protocol, any-method-forwarded, and header-control-allowed.
+test("an allowlisted origin does not authorize HTTPS absolute-form, writes or invalid headers", async () => {
+  const f = await fixture();
+  try {
+    const authority = host + ":" + String(f.echo.port);
+    for (const [head, code] of [
+      ["GET https://" + authority + "/ HTTP/1.1", 403],
+      ["PUT http://" + authority + "/ HTTP/1.1", 405],
+      ["DELETE http://" + authority + "/ HTTP/1.1", 405],
+      ["GET http://" + authority + "/ HTTP/1.1\r\nInvalid: a\x01b", 400],
+      ["GET http://" + authority + "/ HTTP/1.1\r\nInvalid: a\x7fb", 400],
+    ] as const) {
+      expect(await f.exchange(head + endHead)).toStartWith("HTTP/1.1 " + String(code) + " ");
+    }
+    expect(f.tunnelCount()).toBe(0);
+    expect(f.proxy.stats().denied).toBe(5);
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: upstream-failure-silent and upstream-failure-uncounted.
+test("a refused upstream connection returns 502 and counts one failure", async () => {
+  const f = await fixture();
+  try {
+    f.echo.stop(true);
+    expect(await f.exchange(f.connectRequest)).toStartWith("HTTP/1.1 502 ");
+    expect(f.proxy.stats()).toEqual({
+      allowed: 0,
+      denied: 1,
+      upstreamFailures: 1,
+      internalErrors: 0,
+    });
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: no connect timeout, or a timeout reported as an internal proxy error.
+test("a stalled upstream lookup hits the connect deadline", async () => {
+  const f = await fixture({ origins: ["https://registry.example"], connectTimeoutMs: 50 });
+  try {
+    const client = await f.socket();
+    let lookups = 0;
+    const stall = spyOn(Socket.prototype, "connect").mockImplementationOnce(function (
+      this: Socket,
+    ) {
+      stall.mockRestore();
+      return this.connect({
+        host: "registry.example",
+        port: 443,
+        lookup() {
+          // Keep the real socket connecting without relying on an external resolver.
+          lookups += 1;
+        },
+      });
+    });
+    try {
+      client.write("CONNECT registry.example:443 HTTP/1.1" + endHead);
+      expect(await new Response(client).text()).toStartWith("HTTP/1.1 502 ");
+      expect(lookups).toBe(1);
+      expect(f.proxy.stats()).toEqual({
+        allowed: 0,
+        denied: 1,
+        upstreamFailures: 1,
+        internalErrors: 0,
+      });
+    } finally {
+      stall.mockRestore();
+      client.destroy();
+    }
+  } finally {
+    await f.clean();
+  }
+}, 2000);
+
+// Kills: leaving idle tunnels open beyond the configured deadline.
+test("the idle deadline closes an established tunnel", async () => {
+  const f = await fixture({ idleTimeoutMs: 75 });
+  try {
+    const client = await f.socket();
+    const closed = once(client, "close");
+    client.write(f.connectRequest + "before idle");
+    const first = await readThrough(client[Symbol.asyncIterator](), "before idle");
+    expect(first).toBe("HTTP/1.1 200 Connection Established" + endHead + "before idle");
+    await closed;
+    expect(client.destroyed).toBe(true);
+    expect(f.proxy.stats()).toEqual({
+      allowed: 1,
+      denied: 0,
+      upstreamFailures: 0,
+      internalErrors: 0,
+    });
+  } finally {
+    await f.clean();
+  }
+}, 2000);
+
 // Kills: unbounded or surviving egress after the fill.
 test("capacity denies a third client and stop closes clients and the listener", async () => {
   const f = await fixture({ maxConnections: 2 });
@@ -260,9 +368,34 @@ test("capacity denies a third client and stop closes clients and the listener", 
 
 // Kills: resetting the request-head deadline on every partial read.
 test("an incomplete request receives 408 without an upstream connection", async () => {
-  const f = await fixture({ headTimeoutMs: 50 });
+  const f = await fixture({ headTimeoutMs: 150 });
   try {
-    expect(await f.exchange("GET ")).toStartWith("HTTP/1.1 408 ");
+    const client = await f.socket();
+    client.write("GET ");
+    let writes = 0;
+    const trickle = setInterval(() => {
+      if (!client.destroyed) {
+        client.write("a");
+        writes += 1;
+      }
+    }, 15);
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        new Response(client).text(),
+        new Promise<never>((_resolve, reject) => {
+          guard = setTimeout(() => {
+            reject(new Error("trickling extended the head deadline"));
+          }, 800);
+        }),
+      ]);
+      expect(response).toStartWith("HTTP/1.1 408 ");
+      expect(writes).toBeGreaterThan(1);
+    } finally {
+      clearInterval(trickle);
+      clearTimeout(guard);
+      client.destroy();
+    }
     expect(f.proxy.stats().denied).toBe(1);
     expect(f.requests).toEqual([]);
   } finally {

@@ -40,7 +40,7 @@ async function withWorkspace(
   });
   const workspace = join(parent, leaseId);
   await mkdir(dependencyRoot, { recursive: true });
-  await mkdir(workspace, { recursive: true });
+  await mkdir(join(workspace, "node_modules"), { recursive: true });
   try {
     await run(backend, workspace);
   } finally {

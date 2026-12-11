@@ -22,6 +22,7 @@ export interface FetchLease {
   beginFetch(leaseId: string): string;
   fetchOpen(leaseId: string): boolean;
   removeFetchUnit(leaseId: string): Promise<void>;
+  createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult>;
   endFetch(leaseId: string): Promise<void>;
 }
 
@@ -97,15 +98,20 @@ function termination(
   return undefined;
 }
 
-function failure(detail: string): DependencyFetchOutcome {
-  return { ok: false, reason: "build_failed", detail };
+function failure(detail: string, stderr?: Uint8Array): DependencyFetchOutcome {
+  const tail = stderr === undefined ? "" : text(stderr.subarray(-4096)).trim();
+  return { ok: false, reason: "build_failed", detail: tail === "" ? detail : detail + "\n" + tail };
 }
 
 function commandFailed(result: CommandResult): boolean {
   return result.code !== 0 || result.timedOut || result.outputLimitReached;
 }
 
-function classify(result: CommandResult, proxy: RegistryProxy): DependencyFetchOutcome {
+function classify(
+  result: CommandResult,
+  proxy: RegistryProxy,
+  stderr: Uint8Array,
+): DependencyFetchOutcome {
   if (commandFailed(result)) return unavailable;
   const state: unknown = JSON.parse(text(result.stdout));
   if (!record(state)) return unavailable;
@@ -123,12 +129,13 @@ function classify(result: CommandResult, proxy: RegistryProxy): DependencyFetchO
     ExitCode === FETCH_DRIVER_START_FAILED
   )
     return unavailable;
-  if (OOMKilled) return failure("Dependency fetch ran out of memory");
-  if (ExitCode === 0) return { ok: true };
-  // A proxy error during an install does not turn a proven exit into a start failure.
   const { denied, upstreamFailures, internalErrors } = proxy.stats();
+  if (ExitCode !== 0 && internalErrors > 0) return unavailable;
+  if (OOMKilled) return failure("Dependency fetch ran out of memory", stderr);
+  if (ExitCode === 0) return { ok: true };
   return failure(
     `Dependency fetch exited with code ${String(ExitCode)} (proxy denied ${String(denied)}, upstream failures ${String(upstreamFailures)}, internal errors ${String(internalErrors)})`,
+    stderr,
   );
 }
 
@@ -180,7 +187,7 @@ export class FetchUnit {
       const socketPath = join(path, "proxy.sock");
       if (Buffer.byteLength(socketPath) > 100) return unavailable;
       await this.ensureControlRoot();
-      await confinedIO(controlRoot, path, mkdir, { mode: 0o711, recursive: false });
+      await confinedIO(controlRoot, path, mkdir, { mode: 0o755, recursive: false });
       control = path;
       await this.writeControlFiles(control);
       proxy = await startRegistryProxy({ socketPath, origins });
@@ -218,10 +225,12 @@ export class FetchUnit {
     const { signal } = request;
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
-    const created = await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
-      outputMaxBytes: 4096,
-      signal,
-    });
+    const created = await lease.createFetchUnit(request.leaseId, () =>
+      this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
+        outputMaxBytes: 4096,
+        signal,
+      }),
+    );
     const afterCreate = termination(request, lease);
     if (afterCreate !== undefined) return afterCreate;
     if (created.code !== 0 || created.timedOut) return unavailable;
@@ -238,6 +247,7 @@ export class FetchUnit {
         outputMaxBytes: 65_536,
       }),
       proxy,
+      started.stderr,
     );
   }
 
@@ -263,7 +273,8 @@ export class FetchUnit {
 
   private async writeControlFiles(control: string): Promise<void> {
     const { controlRoot } = this.options;
-    await confinedIO(controlRoot, control, chmod, 0o711);
+    // Bun's resolver must be able to list the read-only bind as an unmapped user.
+    await confinedIO(controlRoot, control, chmod, 0o755);
     for (const [name, source] of [
       ["driver.js", fetchDriverSource()],
       ["bunfig.toml", this.bunfig],

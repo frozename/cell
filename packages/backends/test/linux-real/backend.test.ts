@@ -484,7 +484,7 @@ async function executorLease(
   const selected = await selectBackend(candidates, "linux-container");
   if (selected?.createLease === undefined) throw new Error("Linux executor backend unavailable");
   const workspace = join(workspaceRoot, leaseId);
-  await mkdir(workspace);
+  await mkdir(join(workspace, "node_modules"), { recursive: true });
   leases.add(leaseId);
   return await selected.createLease({
     leaseId,
@@ -682,7 +682,7 @@ exec /usr/bin/podman "$@"
 test("rootless Podman supports a full executor LeaseRuntime lifecycle", async () => {
   const leaseId = "lease-runtime";
   const workspace = join(workspaceRoot, leaseId);
-  await mkdir(workspace);
+  await mkdir(join(workspace, "node_modules"), { recursive: true });
   leases.add(leaseId);
   await verifyLeaseRuntime(backend, leaseId, workspace, executorLimits);
   const names = await podman(["ps", "-a", "--format", "{{.Names}}"]);

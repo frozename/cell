@@ -52,7 +52,7 @@ async function withWorkspace(
   await mkdir(workspaceRoot, { recursive: true });
   await mkdir(dependencyRoot, { recursive: true });
   const workspace = join(workspaceRoot, leaseId);
-  await mkdir(workspace);
+  await mkdir(join(workspace, "node_modules"), { recursive: true });
   try {
     const unit = await backend.createLease({
       leaseId,
@@ -288,7 +288,7 @@ test("measures and reclaims a retained Linux workspace without following symlink
       ).toBe("");
       await unit.cleanup();
       const usage = await backend.measureWorkspaceTree(leaseId);
-      // The root, input, the outside symlink and the node_modules mount point Podman creates for the dependency mount.
+      // The root, input, the outside symlink and the node_modules mount point.
       expect(usage?.inodes).toBe(4);
       expect(usage?.bytes).toBeGreaterThan(0);
       expect(usage?.bytes).toBeLessThan(64 * 1024);

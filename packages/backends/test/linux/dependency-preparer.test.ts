@@ -262,6 +262,18 @@ test.each(["build_failed", "aborted"] as const)("cleans staging after %s", async
   }
 });
 
+// Kills: accepting HTTP registry userinfo as part of a loopback authority.
+test.each(["http://127.0.0.1@evil.example/", "http://[::1]:4873@evil.example/"] as const)(
+  "rejects registry userinfo in %s",
+  async (url) => {
+    expect(
+      await rejectionReason(
+        dependencyHarness({ dependencyOptions: { registry: { ...registry, default: url } } }),
+      ),
+    ).toContain("Invalid registry URL");
+  },
+);
+
 // Kills: plaintext non-loopback registries or malformed scope keys reaching the unit config.
 test("public scopes and loopback plaintext registry origins are validated", async () => {
   expect(

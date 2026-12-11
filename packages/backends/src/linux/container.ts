@@ -37,9 +37,14 @@ interface ContainerLifecycleDependencies {
 
 const CLEANUP_TIMEOUT_MS = 2_000;
 
+interface FetchRegistration {
+  creating?: Promise<void>;
+  removing?: Promise<void>;
+}
+
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
-  private readonly fetchUnits = new Set<string>();
+  private readonly fetchUnits = new Map<string, FetchRegistration>();
   private readonly closing = new Set<string>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
@@ -118,6 +123,10 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   fetchOpen(leaseId: string): boolean {
+    return this.fetchEligible(leaseId) && !this.dependencies.teardown.busy(leaseId);
+  }
+
+  private fetchEligible(leaseId: string): boolean {
     const { kinds, suspended, retiredLeases } = this.dependencies;
     return (
       kinds.has(leaseId) &&
@@ -128,11 +137,11 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   beginFetch(leaseId: string): string {
-    if (!this.fetchOpen(leaseId) || this.dependencies.teardown.busy(leaseId))
+    if (!this.fetchEligible(leaseId) || this.dependencies.teardown.busy(leaseId))
       throw new Error("isolation lease is closed");
     const name = fetchUnitName(leaseId);
     if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
-    this.fetchUnits.add(leaseId);
+    this.fetchUnits.set(leaseId, {});
     return name;
   }
 
@@ -143,7 +152,30 @@ export class ContainerLifecycle implements FetchLease {
     throw new Error("slot must be retired: fetch unit removal could not be proven");
   }
 
+  createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult> {
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) throw new Error("dependency fetch is not registered");
+    const created = create();
+    unit.creating = created.then(
+      () => undefined,
+      () => undefined,
+    );
+    return created;
+  }
+
   async endFetch(leaseId: string): Promise<void> {
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) return;
+    unit.removing ??= this.finishFetchRemoval(leaseId, unit).catch((error: unknown) => {
+      delete unit.removing;
+      throw error;
+    });
+    await unit.removing;
+  }
+
+  private async finishFetchRemoval(leaseId: string, unit: FetchRegistration): Promise<void> {
+    // A missing-container response cannot prove removal until the create has settled.
+    await unit.creating;
     await this.removeFetchUnit(leaseId);
     this.fetchUnits.delete(leaseId);
   }

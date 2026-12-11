@@ -49,6 +49,7 @@ import {
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
+export { ContainerLifecycle } from "./container.js";
 export { dependencyHelperMain } from "./dependency-helper.js";
 export type {
   DependencyFetcher,
@@ -65,12 +66,14 @@ export type {
   StreamCommandRequest,
   StreamingCommandResult,
 } from "./process.js";
+export { registryProxyPlan } from "./registry-proxy-request.js";
 export {
   type RegistryProxy,
   type RegistryProxyOptions,
   type RegistryProxyStats,
   startRegistryProxy,
 } from "./registry-proxy.js";
+export { LeaseTeardown } from "./teardown.js";
 export type {
   CreateUnitArgs,
   InvocationStopResult,
