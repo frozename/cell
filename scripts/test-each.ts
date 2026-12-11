@@ -9,6 +9,7 @@ async function main(): Promise<void> {
   )
     // The dedicated Linux workflow step owns this real-host suite; the ordinary matrix test pass must stay portable.
     .filter((file) => !file.startsWith("packages/backends/test/linux-real/"))
+    .filter((file) => !file.startsWith("test/linux-real/"))
     .sort();
   if (files.length === 0) {
     console.error("test-each: no test files found");

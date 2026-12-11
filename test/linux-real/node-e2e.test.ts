@@ -1,0 +1,320 @@
+import type { IsolationBackend } from "@cell/executor";
+import type { NodeService } from "@cell/node";
+
+import { backendsForPlatform } from "@cell/backends";
+import { formatDeferMarker, formatTimeoutMarker, parseMarkers } from "@cell/contract";
+import { createNodeService } from "@cell/node";
+import { interpretExit } from "@cell/sdk";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  type FixtureRegistry,
+  openFixtureRegistry,
+  tarballPaths,
+  tempDirectory,
+  writeClientState,
+  writeFixtureRepo,
+} from "../e2e/fixture.js";
+import {
+  ciCellOverheadP50MaxS,
+  ciTotalP50MaxS,
+  cli,
+  clientId,
+  overheadReport,
+  percentile,
+  recordRun,
+  type RunSample,
+} from "../e2e/harness.js";
+import {
+  createIssuer,
+  directControl,
+  fetchResidue,
+  gc,
+  nodeDependencies,
+  podman,
+  resolveImage,
+} from "../e2e/node.js";
+
+const root = join(tmpdir(), "cell-podman-integration");
+const workspaceRoot = join(root, "workspaces");
+const dependencyRoot = join(root, "dependencies");
+const cacheRoot = join(root, "dependency-cache");
+const home = join(root, "podman/home");
+const configHome = join(root, "podman/config");
+const containersConfig = join(root, "podman/containers.conf");
+const podmanCommand = podman({ root, home, configHome, containersConfig });
+const granted = new Set<string>();
+const passCommand = ["bun", "test", "./checks/pass.test.ts"] as const;
+const timeoutCommand = ["sleep", "30"] as const;
+const leaseTimeout = 120_000;
+
+let worktree: string;
+let stateDir: string;
+let service: NodeService;
+let backend: IsolationBackend;
+let registry: FixtureRegistry;
+let bearer: string;
+let image: string;
+let initialFetchResidue: string[];
+let coldDownloads: number[];
+let closeRegistry: (() => Promise<void>) | undefined;
+let closeService: (() => Promise<void>) | undefined;
+const temporaryPaths: string[] = [];
+
+beforeAll(async () => {
+  for (const path of [workspaceRoot, dependencyRoot, home, configHome])
+    await mkdir(path, { recursive: true });
+  await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
+  image = await resolveImage(podmanCommand);
+  registry = await openFixtureRegistry();
+  closeRegistry = (): Promise<void> => registry.close();
+  worktree = await tempDirectory("worktree");
+  temporaryPaths.push(worktree);
+  stateDir = await tempDirectory("state");
+  temporaryPaths.push(stateDir);
+  await writeFixtureRepo(worktree, registry, { lockfile: true });
+  await writeClientState(stateDir, worktree, clientId);
+  initialFetchResidue = await fetchResidue();
+
+  const [linux] = backendsForPlatform("linux", {
+    root,
+    workspaceRoot,
+    dependencyRoot,
+    dependencyCacheRoot: cacheRoot,
+    home,
+    configHome,
+    containersConfig,
+    imageAllowlist: [image],
+    envAllowlist: [],
+    registry: { default: registry.home + "/", scopes: {}, auth: {} },
+  });
+  if (linux === undefined) throw new Error("Missing Linux backend");
+  backend = linux;
+  const issuer = createIssuer();
+  service = await createNodeService(
+    nodeDependencies(
+      { backend, databasePath: join(stateDir, "node.db"), prepare: "registry" },
+      issuer,
+    ),
+  );
+  closeService = (): Promise<void> => service.close();
+  bearer = issuer.issue(clientId);
+}, 180_000);
+
+async function closeResources(): Promise<void> {
+  try {
+    await closeService?.();
+  } finally {
+    await closeRegistry?.();
+  }
+}
+
+afterAll(async () => {
+  try {
+    await closeResources();
+  } finally {
+    try {
+      await podmanCommand(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", cacheRoot]);
+    } finally {
+      await Promise.all(temporaryPaths.map((path) => rm(path, { force: true, recursive: true })));
+    }
+  }
+}, leaseTimeout);
+
+function run(
+  command: readonly [string, ...string[]],
+  checkClass: "test" | "lint" = "test",
+  timeoutS?: number,
+): Promise<RunSample> {
+  return recordRun(
+    cli(worktree, checkClass, command, timeoutS),
+    { service, stateDir, bearer },
+    granted,
+  );
+}
+
+function downloadCounts(): number[] {
+  return tarballPaths.map((path) => registry.count(path));
+}
+
+// Kills: skipping cold prepare, reporting the miss as a hit, or exposing an incomplete dependency graph.
+test(
+  "cold prepare fetches the transitive graph and Bun tests pass",
+  async () => {
+    const before = downloadCounts();
+    const result = await run(passCommand);
+    expect(result).toMatchObject({
+      rc: 0,
+      cacheHit: false,
+      exchanges: ["hello", "sync-plan", "sync-apply", "prepare", "exec"],
+    });
+    expect(interpretExit(result.rc, result.stderr, "test")).toEqual({ ran: true, timedOut: false });
+    expect(result.stdout + result.stderr).toContain("1 pass");
+    coldDownloads = downloadCounts();
+    for (const [index, count] of before.entries())
+      expect(coldDownloads[index]).toBeGreaterThan(count);
+  },
+  leaseTimeout,
+);
+
+// Kills: filling again on a warm hit or reporting a verified cache entry as a miss.
+test(
+  "warm prepare is a hit and does not fetch either tarball again",
+  async () => {
+    expect(await run(passCommand)).toMatchObject({ rc: 0, cacheHit: true });
+    expect(downloadCounts()).toEqual(coldDownloads);
+  },
+  leaseTimeout,
+);
+
+// Kills: treating a nonzero child exit as infrastructure refusal or dropping child output.
+test(
+  "a failing Bun test returns rc 1 as a completed run",
+  async () => {
+    const result = await run(["bun", "test", "./checks/fail.test.ts"]);
+    expect(result).toMatchObject({ rc: 1, cacheHit: true });
+    expect(interpretExit(result.rc, result.stderr, "test")).toEqual({ ran: true, timedOut: false });
+    expect(result.stdout + result.stderr).toContain("1 fail");
+  },
+  leaseTimeout,
+);
+
+// Kills: ignoring the CLI timeout, losing its marker, or returning a refusal instead of a timed-out execution.
+test(
+  "sleep is stopped at the requested two-second timeout",
+  async () => {
+    const result = await run(timeoutCommand, "test", 2);
+    expect(result.rc).toBe(124);
+    expect(result.stderr.endsWith(formatTimeoutMarker(timeoutCommand, 2) + "\n")).toBe(true);
+    expect(parseMarkers(result.stderr, result.rc).marker).toEqual({ kind: "timeout" });
+    expect(interpretExit(result.rc, result.stderr, "test")).toEqual({ ran: true, timedOut: true });
+    expect(result.totalS).toBeLessThan(20);
+  },
+  leaseTimeout,
+);
+
+// Kills: treating lint rc 2 as a refusal or remapping it to rc 1.
+test(
+  "lint rc 2 is a completed run",
+  async () => {
+    const result = await run(["/bin/sh", "-c", "exit 2"], "lint");
+    expect(result.rc).toBe(2);
+    expect(interpretExit(result.rc, result.stderr, "lint")).toEqual({ ran: true, timedOut: false });
+  },
+  leaseTimeout,
+);
+
+// Kills: dispatching work against a full pool, omitting the admission wait, or emitting the wrong refusal.
+test("a held slot yields ConcurrencyCap after the SDK admission wait", async () => {
+  const control = directControl(service, bearer, granted);
+  const hold = await control.acquire("e2e-hold");
+  try {
+    const result = await run(["/bin/true"]);
+    expect(result).toMatchObject({
+      rc: 75,
+      stderr: formatDeferMarker("ConcurrencyCap") + "\n",
+      exchanges: [],
+    });
+    expect(parseMarkers(result.stderr, result.rc).marker).toEqual({
+      kind: "defer",
+      reason: "ConcurrencyCap",
+    });
+    expect(interpretExit(result.rc, result.stderr, "test").ran).toBe(false);
+    expect(result.totalS).toBeGreaterThanOrEqual(4.5);
+    expect(result.totalS).toBeLessThan(15);
+    expect(result.verbs.release).toBeUndefined();
+  } finally {
+    await control.release(hold);
+  }
+}, 30_000);
+
+async function timePodman(args: string[]): Promise<number> {
+  const start = performance.now();
+  await podmanCommand(args);
+  return (performance.now() - start) / 1000;
+}
+
+async function measureBaseline(): Promise<{ cycleS: number; execS: number }> {
+  const cycles: number[] = [];
+  const execs: number[] = [];
+  for (let index = 0; index < 5; index++) {
+    const name = "e2e-baseline-" + String(index);
+    const createS = await timePodman([
+      "create",
+      "--name",
+      name,
+      "--network=none",
+      "--pull=never",
+      image,
+      "sleep",
+      "60",
+    ]);
+    let startS: number;
+    let removeS: number;
+    try {
+      startS = await timePodman(["start", name]);
+      execs.push(await timePodman(["exec", name, "/bin/true"]));
+    } finally {
+      removeS = await timePodman(["rm", "-f", "-t", "0", name]);
+    }
+    cycles.push(createS + startS + removeS);
+  }
+  return { cycleS: percentile(cycles, 0.5), execS: percentile(execs, 0.5) };
+}
+
+// Kills: warming by re-fetching, adding renewals, or regressing warm latency beyond either CI bound.
+test("warm runs publish overhead before checking the CI bounds", async () => {
+  const baseline = await measureBaseline();
+  const samples: RunSample[] = [];
+  for (let index = 0; index < 12; index++) {
+    const result = await run(["/bin/true"]);
+    expect(result).toMatchObject({ rc: 0, cacheHit: true });
+    expect(result.verbs.renew).toBeUndefined();
+    samples.push(result);
+  }
+  const report = overheadReport(samples, baseline, {
+    parallelism: availableParallelism(),
+    podman: (await podmanCommand(["--version"])).trim(),
+  });
+  const json = JSON.stringify(report);
+  await writeFile(join(tmpdir(), "e2e-overhead.json"), json + "\n");
+  console.error("E2E_OVERHEAD_JSON " + json);
+  expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
+  expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
+}, 240_000);
+
+// Kills: leaving live leases, retained workspaces, containers, staged fills, or fetch controls after release and GC.
+test(
+  "GC removes every released lease workspace and leaves only the published dependency entry",
+  async () => {
+    const priorLeases = granted.size;
+    expect(priorLeases).toBe(18);
+    const control = directControl(service, bearer, granted);
+    const lease = await control.acquire("e2e-gc");
+    try {
+      expect((await gc(service, lease)).removed).toBe(priorLeases);
+    } finally {
+      await control.release(lease);
+    }
+    // GC cannot collect its own live workspace, so remove that tree after releasing its lease.
+    if (backend.removeWorkspaceTree === undefined) throw new Error("Missing workspace removal");
+    await backend.removeWorkspaceTree(lease.leaseId);
+    await service.close();
+
+    const containers: unknown = JSON.parse(await podmanCommand(["ps", "-a", "--format", "json"]));
+    expect(containers).toEqual([]);
+    // The backend keeps .stage as its permanent shared workspace staging directory.
+    expect(await readdir(workspaceRoot)).toEqual([".stage"]);
+    expect(await readdir(join(workspaceRoot, ".stage"))).toEqual([]);
+    expect(await readdir(join(cacheRoot, "staging"))).toEqual([]);
+    const namespaces = await readdir(join(cacheRoot, "entries"));
+    expect(namespaces).toHaveLength(1);
+    for (const namespace of namespaces)
+      expect(await readdir(join(cacheRoot, "entries", namespace))).toHaveLength(1);
+    expect(await fetchResidue()).toEqual(initialFetchResidue);
+  },
+  leaseTimeout,
+);
