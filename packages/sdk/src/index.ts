@@ -5,6 +5,11 @@ export {
   type ClientNode,
   createClientDependencies,
 } from "./client-dependencies.js";
+export {
+  createExchangeConnect,
+  type DataExchange,
+  type DataExchangeReply,
+} from "./client-exchange.js";
 export type { ClientFileStat, ClientFileSystem } from "./client-filesystem.js";
 export * from "./exit.js";
 
