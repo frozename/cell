@@ -1,0 +1,213 @@
+# Embedding cell
+
+## What an embedder is
+
+The embedder is the process that exposes a node over tRPC and SSE on pinned HTTPS and over an
+authenticated SSH forced command. It provisions the node's credential verification keys and exec key,
+measures host gate inputs, and owns placement if it manages a fleet. The node library owns contract
+enforcement, admission and lease state. The SDK implements the client-side protocol and CLI outcomes.
+Use package entry points, not internal modules. See [ADR 0006, Consequences](adr/0006-close-node-service-contract.md#consequences)
+and the [sandbox v1 contract](contracts/sandbox-v1.md).
+
+## Node-side wiring
+
+Select an isolation backend with `backendsForPlatform(platform, linuxOptions)` or
+`hostBackends(linuxOptions)` from `@cell/backends`. Linux configuration requires a digest-pinned
+`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. Probe the backend and only
+advertise classes it can isolate according to contract policy. An unavailable backend is not a reason
+to fall back to weaker isolation.
+
+Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
+`Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it
+closes the lease store before rejecting. The service owns one shared lease store, admission queue
+and runtime registry. Do not construct a separate `createControlPlane` or `createAdmission` for
+the same node. The returned surface is:
+
+```ts
+type NodeService = {
+  readonly control: ControlPlane;
+  handle(input: Omit<HandleDataPlaneInput, "deps">): Promise<number>;
+  close(): Promise<void>;
+};
+```
+
+Supply these groups of `NodeServiceDependencies`:
+
+| Purpose                     | Fields                                                                                                                                                       |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                          |
+| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                     |
+| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                              |
+| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes` and `readDeadlineMs` |
+
+`resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
+well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible
+`root`, verified `toolchains`, `implementedVerbs` and, if applicable, `prepareNetwork` and
+`transferMaxBytes`. Configure retention with `retainS` and `minRetainS`.
+
+Production embedders must supply `liveLeaseIds()` from an authoritative backend inventory at
+startup. Without it, crash-orphaned units that cannot be confirmed stopped keep their slots
+reserved. Do not use an empty set to hide an inventory failure. Call `service.control.wake()`
+whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
+leases and retry unconfirmed cleanup.
+Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
+the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
+
+Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain` and
+`events`. Each takes `{ bearer, input }`; `events` also takes an abort signal. Enforce the
+[§3 transport and SSE framing](contracts/sandbox-v1.md#3-control-plane), rate-limit `acquire` and
+cap concurrent SSE streams per authenticated client. Keep operator authorization for `drain`
+separate from client credentials.
+
+## Client-side wiring
+
+For one selected node, `createClientDependencies` wires the SDK's pinned HTTPS control mutations
+and SSH data-plane adapter. Provision the TLS SPKI pin out of band. The SDK takes the SSH endpoint
+and host-key fingerprint from the authenticated acquire reply. For an in-process adapter, override
+both `control` and `connect`, using `createExchangeConnect(exchange)` for the latter. A
+`DataExchange` receives a verb and its stdin byte stream and returns `{ rc, stdout, stderr }`.
+Pass the stream through to `service.handle` with trusted identity and collect its output bytes.
+The [example](../examples/embedder/README.md) shows the overrides.
+
+```ts
+const deps = createClientDependencies({
+  stateDir,
+  fs,
+  nodes: [{ endpoint, bearer, spkiPin }],
+  sshBinary,
+  identityFile,
+  writeStdout,
+  writeStderr,
+  onSigterm,
+});
+const rc = await runClient(argv, deps);
+```
+
+Supply a root-confined `ClientFileSystem` that does not follow symlinks, including in the root
+path. The SDK exports the interface, not an implementation. For roots that can change during an
+operation, use filesystem primitives that confine each operation relative to a trusted root handle.
+Write temporary transfer files with mode `0600` in a private directory and remove them after use.
+
+The state directory holds `client.json` with `{ client, repositories: [{ worktree, repoKey,
+untracked? }], execEnv? }`. List each allowed absolute worktree with its opaque repository key.
+`untracked` is an optional list of exact paths, empty by default. `execEnv` supplies explicit
+name/value pairs, not a copy of the host environment. The node enforces its own allowlist.
+
+The factory's `readLocal` honors a `remote-heavy.disabled` entry in the state directory before
+reading source. The factory sets `disabled: false` and the SDK never reads environment variables.
+Wire the `PENUMBRA_REMOTE_HEAVY=0` kill switch from [§5, rule 9](contracts/sandbox-v1.md#5-client-cli-exit-and-stderr-contract)
+at the embedder boundary through a `disabled` override or a `deferPolicy` returning `"disabled"`.
+
+```text
+run --worktree <abs> --cwd <rel> --class test|typecheck|lint|build
+    --local defer --shadow never [--timeout <s>] --tag <tag> -- <argv...>
+```
+
+One `runClient` invocation handles one candidate. `test`, `typecheck` and `lint` request
+`check-m`; `build` requests `build-m`. It returns the child's exit code for a completed command,
+64 for usage, 75 with `llamactl sandbox: DEFER <reason>` on stderr when no authoritative result is
+available, or 124 with the verified timeout marker for a remote timeout. A child's own 64, 75 or 124
+does not acquire a synthetic marker. See [§5 and §5.1](contracts/sandbox-v1.md#5-client-cli-exit-and-stderr-contract)
+for marker bytes and interpretation.
+
+## Credentials and the forced command
+
+- **Control credentials.** Use asymmetric signatures and provision only public verification keys on
+  the node. Each control key binds `issuer`, `keyId`, `algorithm`, `clients` and `nodes`.
+  `decodeCredential` extracts the claims bytes and key ID. `verifier.verify` uses the configured
+  issuer, key and algorithm and returns only the exact bytes covered by a valid signature. The node
+  validates the strict claims and grants. The lifetime must satisfy `0 < exp - iat <= 900` seconds.
+  At verification, `iat <= now + 30` and `now < exp`. The issuing authority keeps its signing
+  keys separate from node and transport identities. See [§3.2](contracts/sandbox-v1.md#32-client-credential).
+- **Exec tokens.** Provision a separate, per-node HMAC-SHA256 exec key of at least 256 bits. Never
+  reuse a lease ID under the same key, even after restart or GC. If non-reuse cannot be preserved,
+  rotate the key and stop accepting the previous one before issuing leases. See
+  [§3.5](contracts/sandbox-v1.md#35-lease-bound-exectoken).
+- **SSH boundary.** Use one SSH exec per verb. The `authorized_keys` entry sets `restrict`,
+  `from=` for approved addresses and a forced command under a dedicated data-plane account. That
+  entry fixes one client ID in trusted server configuration. Use that ID for
+  `HandleDataPlaneInput.clientId`, never a value from the caller, environment or
+  `SSH_ORIGINAL_COMMAND`. Pass only the requested verb as the command and reach the node service
+  over a local channel restricted to the data-plane account. Send the `execToken` only in the
+  first SSH stdin line. See [§4](contracts/sandbox-v1.md#4-data-plane-protocol-v3).
+- **Credential handling.** Carry the control bearer in the HTTPS Authorization header, never a URL.
+  Keep credentials out of logs, argv, child stdin and environment, and the workspace. Do not trace
+  credential-bearing control headers, grant or renew replies, or the SSH header line. See
+  [§6](contracts/sandbox-v1.md#6-security-invariants).
+
+## Error mapping
+
+Control handlers return `ControlResult<T>`: `{ ok: true, data }` or
+`{ ok: false, error: { code, message } }`. An admission refusal is a successful procedure reply
+with `{ ok: true, data: { ok: false, reason, detail } }` (and optional `retryAfterMs`). Preserve
+that distinction in the transport.
+
+| Control failure                                                                              | SDK outcome                      |
+| -------------------------------------------------------------------------------------------- | -------------------------------- |
+| `UNAUTHORIZED`, `FORBIDDEN`, `BAD_REQUEST`                                                   | `DeferError("client_error")`     |
+| `INTERNAL_SERVER_ERROR`, other tRPC errors, connection, TLS, pin or malformed reply failures | `DeferError("transport")`        |
+| tRPC `NOT_FOUND` for an unsupported `sandbox.*` procedure                                    | `DeferError("ContractMismatch")` |
+
+`NOT_FOUND` is a transport-level case handled by the SDK's HTTPS adapter, not a member of the
+in-process `ControlResult` error union. Version mismatch also maps to `ContractMismatch`.
+Classify tRPC errors by `error.data.code` on HTTP and the equivalent code on an SSE
+`serialized-error` frame, not by status or message alone.
+
+Data-plane SSH exits are 0 for a successful non-execution verb or the child's rc for a verified
+execution result. A final protocol error line carries a code and matching status. Status 65 covers
+`reject`, `lease_invalid` and `quota`. Status 69 covers `unavailable`, `tool_missing` and
+`preempted`. Do not forward those protocol statuses or lines as check results. See
+[§4.7](contracts/sandbox-v1.md#47-errors-refusal-and-result-precedence) for precedence and terminal
+mappings, including SSH establishment failure as `ssh`.
+
+`DeferReason` includes all node refusal reasons plus these client outcomes:
+
+- Node refusals are `SandboxDisabled`, `KindNotOffered`, `ClassUnknown`, `FlavourUnavailable`,
+  `ToolchainMissing`, `PoolMemoryExhausted`, `CpuQuotaExhausted`, `ConcurrencyCap`,
+  `HostMemoryHeadroomLow`, `LoadHigh`, `SwapHigh`, `DiskLow`, `InodesLow`, `OnBattery`,
+  `ThermalHigh`, `InferenceGuardClosed`, `ClientQuotaExceeded` and `Draining`.
+- Client outcomes are `ContractMismatch`, `transport`, `preempted`, `client_error`, `ssh`,
+  `disabled`, `repo_not_allowed` and `toolchain_unsupported`.
+
+## GC and close
+
+Send GC via `service.handle` as the `gc` verb, with a first stdin line containing
+`{ "verb": "gc", "execToken": "<lease token>", "args": {} }` followed by LF and EOF. The verb
+must be implemented and granted, and `hasMaintenanceGrant(clientId)` must authorize the trusted
+client. It collects only that client's retained, eligible unleased workspaces, never those held
+by an active lease. The reply is `{ removed, bytes, inodes }`. See
+[§4.6](contracts/sandbox-v1.md#46-garbage-collection).
+
+After a successful acquire, attempt release in `finally`, even when a later step fails.
+Renew when less than `ttlS / 3` remains before the earlier of lease expiry and the token's signed
+`exp`. Replace the tracked expiry and token together on success. Keep only one renewal in flight
+and stop renewing when that earlier expiry does not advance. `runClient` handles renewal and
+release for its candidate. A release or cleanup failure does not replace a final result.
+
+At shutdown, stop accepting transport work and stop scheduling sweeps, then await
+`service.close()`. It memoizes the close promise. The service first aborts new data-plane work
+and closes the control plane, waking and settling pending operations. It then shuts down the
+runtime registry and waits for tracked data-plane activity, records the units confirmed stopped,
+and closes the lease store in `finally`.
+
+## Retry and placement
+
+The candidate loop belongs outside `runClient`. The independently versioned
+[llamactl placement profile](embedders/llamactl-placement-v1.md) defines candidate order, down
+marks and retry eligibility around the first execution header byte. Placement is not part of the
+node contract. Never retry a final check result or infer that the child did not run from a
+transport failure.
+
+## Not stable yet
+
+All six workspace packages are private (`private: true`), version `0.0.0`, and export raw
+TypeScript. The `@cell/*` packages are not published to any registry. Embedders consume a vendored
+snapshot pinned to a recorded cell source commit, with a manifest and a CI drift check (slice D25).
+See [ADR 0007](adr/0007-linux-container-image-and-dependency-prepare.md#consequences). ADR 0006 is
+proposed, and sandbox v1 is a draft pending conformance.
+
+The node does not export `loadExecTokenKey`; supply authorized key material as
+`NodeServiceDependencies.execTokenKey`. The SDK leaves filesystem confinement, the environment
+kill switch and candidate policy to the embedder. The example uses ephemeral credentials and
+in-process adapters. It does not provision production transports or demonstrate elevated
+maintenance access.

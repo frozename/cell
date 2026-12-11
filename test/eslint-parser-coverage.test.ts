@@ -83,7 +83,13 @@ test("the foreign-source filter flags every non-.ts source type", () => {
 
 // The source trees, scanned on disk including ignored files: an emitted .js or
 // .d.ts next to a source is gitignored but would shadow the .ts it came from.
-const SOURCE_TREES = ["packages/*/src/**/*", "packages/*/test/**/*", "scripts/**/*", "test/**/*"];
+const SOURCE_TREES = [
+  "examples/**/*",
+  "packages/*/src/**/*",
+  "packages/*/test/**/*",
+  "scripts/**/*",
+  "test/**/*",
+];
 
 async function sourceTreeFiles(): Promise<string[]> {
   const found: string[] = [];
