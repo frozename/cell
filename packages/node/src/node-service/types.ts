@@ -7,6 +7,10 @@ import type {
   ControlUnitLease,
 } from "../control-plane/types.js";
 import type { DataPlaneDependencies, HandleDataPlaneInput } from "../data-plane/types.js";
+import type {
+  DependencyCollectionResult,
+  DependencyRetentionOwner,
+} from "../dependency-collection.js";
 import type { WorkspaceRetentionPolicy } from "../workspace-gc.js";
 
 export type NodeServiceDataPlaneConfig = {
@@ -27,6 +31,8 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   hasMaintenanceGrant(clientId: string): boolean;
   readonly allowedEnv: ReadonlySet<string>;
   readonly workspaceRetention: WorkspaceRetentionPolicy;
+  /** Opt in only for an isolated dependency storage owner using this database. */
+  readonly dependencyRetention?: DependencyRetentionOwner;
   runtimeOptions?(
     lease: ControlUnitLease,
   ): Pick<IsolationLeaseOptions, "image" | "workspaceStorageRemaining">;
@@ -36,5 +42,6 @@ export type NodeService = {
   readonly control: ControlPlane;
   /** Until runtime rehydration lands, a restored workspace alone cannot serve probe or workspace operations. */
   handle(input: Omit<HandleDataPlaneInput, "deps">): Promise<number>;
+  readonly collectDependencies?: (minimumAgeS: number) => Promise<DependencyCollectionResult>;
   close(): Promise<void>;
 };
