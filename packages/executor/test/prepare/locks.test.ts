@@ -81,6 +81,39 @@ test("a waiting writer blocks later readers until the writer releases", async ()
   expect(order).toEqual(["writer", "reader"]);
 });
 
+// Kills: removing the first waiter on abort or reordering the surviving writer and reader.
+test("aborting a middle writer preserves the order of both neighbors", async () => {
+  const locks = new TupleLocks();
+  const abort = new AbortController();
+  const releaseShared = await locks.shared(tuple, signal);
+  const order: string[] = [];
+  const first = locks.exclusive(tuple, signal).then((release) => {
+    order.push("writer");
+    return release;
+  });
+  const middle = locks.exclusive(tuple, abort.signal);
+  const last = locks.shared(tuple, signal).then((release) => {
+    order.push("reader");
+    release();
+  });
+
+  const reason = new Error("preempted");
+  abort.abort(reason);
+  const cancellation: unknown = await middle.catch((error: unknown) => error);
+  expect(cancellation).toBe(reason);
+  expect(order).toEqual([]);
+
+  releaseShared();
+  await Bun.sleep(0);
+  expect(order).toEqual(["writer"]);
+  const releaseWriter = await first;
+  releaseWriter();
+  await Bun.sleep(0);
+  expect(order).toEqual(["writer", "reader"]);
+  await last;
+  expect(locks.activeTupleCount).toBe(0);
+});
+
 // Kills: granting an aborted writer later, retaining its queue position, or dropping the active reader.
 test("aborting the last waiting writer admits readers without losing the active reader", async () => {
   const locks = new TupleLocks();
