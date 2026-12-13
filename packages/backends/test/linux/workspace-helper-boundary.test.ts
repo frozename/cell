@@ -242,3 +242,58 @@ test("the helper rejects a tree on a different device without invoking any tree 
   expect(commands).toEqual([]);
   expect(closed).toEqual([2]);
 });
+
+// Kills: one shared parent sync being skipped or duplicated for adjacent root installs.
+test("adjacent root installs stage and fsync each file, then sync the shared parent once", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const second = { ...metadata, path: "two" };
+    const frame = batchFrame(
+      { remove: [], install: [metadata, second], bytes: 6 },
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("two"),
+      frameLength(3),
+      Buffer.from("two"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "trace")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "file",
+      "directory",
+    ]);
+    expect((await readdir(workspace)).sort()).toEqual(["new", "two"]);
+    expect(await readFile(join(workspace, "new"), "utf8")).toBe("new");
+    expect(await readFile(join(workspace, "two"), "utf8")).toBe("two");
+  });
+});
+
+// Kills: skipping the parent flush when the second rename fails after the first install.
+test("a failed second rename rejects the install but still syncs the first parent", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "two"));
+    const second = { ...metadata, path: "two" };
+    const frame = batchFrame(
+      { remove: [], install: [metadata, second], bytes: 6 },
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("two"),
+      frameLength(3),
+      Buffer.from("two"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "trace")).not.toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "file",
+      "directory",
+    ]);
+    expect(await readFile(join(workspace, "new"), "utf8")).toBe("new");
+  });
+});
