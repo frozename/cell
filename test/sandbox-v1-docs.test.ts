@@ -21,7 +21,7 @@ test("ADR 0006 separates node enforcement from embedder transport", async () => 
   expect(decision).toContain("`@cell/node` provides transport-agnostic node-service handlers");
   expect(decision).toContain("public entry points of `@cell/executor`");
   expect(decision).toContain("The embedder owns the tRPC and SSH transports");
-  expect(layers).toMatch(/`@cell\/node` \(planned\)\s+\| contract, executor, backends/);
+  expect(layers).toMatch(/`@cell\/node`\s+\| contract, executor, backends/);
   expect(layers).toContain(
     "`@cell/contract` and the public entry points of `@cell/executor` and `@cell/backends`",
   );

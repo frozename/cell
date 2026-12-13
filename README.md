@@ -1,29 +1,27 @@
 # cell
 
-`cell` is a remote execution sandbox runtime. It runs commands, checks, builds and agent tools inside isolated sandboxes on a host, behind a small versioned contract.
+Cell runs commands in isolated workspaces on a single host. A client acquires a lease, syncs files, runs a command with streamed output and releases the lease.
 
-> Status: pre-alpha. The repository holds the contract skeleton, the package layout and the tooling. No isolation backend is implemented yet: do not use cell to run untrusted code.
+> **Pre-alpha.** Use trusted workloads only. The Linux backend uses rootless Podman. The macOS backends are planned and currently report themselves unavailable.
 
-## What it is
+## Try a check
 
-- **Contract** (`packages/contract`, `docs/contracts/`): the versioned API, data-plane verbs and exit codes. It is the only coupling between cell and its users.
-- **Client SDK** (`packages/sdk`) and **conformance suite** (`packages/conformance`): how users talk to cell, and how any implementation proves it honours the contract.
-- **Node executor** (`packages/executor`): lease-scoped exec and streaming, workspace sync, toolchain and dependency caches, per-kind policy, garbage collection, metrics.
-- **Isolation backends** (`packages/backends`): rootless podman on Linux; a dedicated user plus Seatbelt on macOS for checks and builds only; a Linux guest VM (Apple `container` or Lima) for terminals and agents on macOS; a macOS VM (Tart) later.
-- **Standalone mode**: one host, static configuration, simple local admission. No fleet manager required.
+Follow the [in-process Linux example](examples/embedder/README.md) to run one check against a real container. It uses a dedicated test account and private backend storage. The example calls the node library directly, so you can try the lease lifecycle before setting up network listeners.
 
-## Who uses it
+## How it works
 
-- **Clients** depend only on `@cell/contract` and `@cell/sdk`, plus `@cell/conformance` as a test dependency. **[penumbra](https://github.com/frozename/penumbra)** is a client: it decides what runs remotely and keeps worktrees, push and land on its own host.
-- **Embedders** run a node and depend only on `@cell/contract` and the public entry points of `@cell/executor` and `@cell/backends`. **[llamactl](https://github.com/frozename/llamactl)** embeds cell on its nodes and adds the fleet layer: inventory, inference-aware admission, leases and node credentials.
-- Anything else can use cell standalone.
+- **Clients** use `@cell/sdk` and `@cell/contract` to speak the [sandbox v1 protocol](docs/contracts/sandbox-v1.md). Use `@cell/conformance` to test an implementation against the contract.
+- **Embedders** call `createNodeService` from `@cell/node` to manage admission, lease state and recovery. The [embedding guide](docs/embedding.md) covers pinned HTTPS, SSH and the responsibilities of the host application.
+- **Execution** runs through `@cell/executor` and `@cell/backends`. The Linux backend requires an allowlist of images pinned by digest and an environment variable allowlist. The host probes the backend before advertising capacity.
+
+Workspace sync compares manifests so an unchanged workspace needs no file transfers. A one-file edit can send just the changed file. Reusing prepared dependencies also avoids repeating installation on a cache hit.
 
 ## Development
 
-Requires [Bun](https://bun.sh) 1.4.3.
+Use [Bun](https://bun.sh) 1.4.3 and Git. The full CI check also requires Gitleaks on your PATH.
 
 ```bash
-bun install
+bun install --frozen-lockfile
 bun run check:ci
 ```
 
