@@ -1,7 +1,7 @@
 import type { DependencyCacheStore, RunPrepareContext } from "@cell/executor";
 
 import { runPrepare, TupleLocks } from "@cell/executor";
-import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn } from "bun:test";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { getgid, getuid } from "node:process";
 import { FETCH_UNIT_PREFIX, type LinuxBackendOptions, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, store } from "../linux/dependency-fixtures.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
 import {
   alphaTarPath,
   type FixtureRegistry,
@@ -18,6 +19,9 @@ import {
   slowTarPath,
   writeWorkspace,
 } from "./registry-fixture.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const root = join(tmpdir(), "cell-podman-integration");
 const workspaceRoot = join(root, "workspaces");
@@ -93,6 +97,7 @@ let backend: LinuxContainerBackend;
 const leases = new Map<string, LinuxContainerBackend>();
 
 beforeAll(async () => {
+  if (!ready) return;
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
@@ -120,6 +125,7 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  if (!ready) return;
   try {
     for (const [id, owner] of leases) {
       await owner.releaseUnit(id);

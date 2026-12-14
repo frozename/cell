@@ -3,7 +3,7 @@ import type { ExecOptions, ExecResult, IsolationUnit } from "@cell/executor";
 
 import { backendsForPlatform } from "@cell/backends";
 import { runExec, selectBackend } from "@cell/executor";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { Buffer } from "node:buffer";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +13,10 @@ import { getgid, getuid } from "node:process";
 import { LinuxContainerBackend } from "#linux-backend";
 
 import { verifyLeaseRuntime } from "./lease-runtime-case.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -141,6 +145,7 @@ function reportCleanupFailure(operation: string, error: unknown): void {
 }
 
 beforeAll(async () => {
+  if (!ready) return;
   await mkdir(workspaceRoot, { recursive: true });
   await mkdir(dependencyRoot, { recursive: true });
   await mkdir(join(root, "podman", "home"), { recursive: true });
@@ -152,6 +157,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (!ready) return;
   for (const leaseId of leases) {
     try {
       await backend.releaseUnit(leaseId);

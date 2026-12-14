@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,12 +18,16 @@ import {
   writeReplacement,
 } from "../linux/compiled-host.js";
 import { digest } from "../linux/dependency-fixtures.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
 import {
   alphaTarPath,
   type FixtureRegistry,
   openRegistry,
   writeWorkspace,
 } from "./registry-fixture.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const root = join(tmpdir(), "cell-podman-integration");
 const workspaceRoot = join(root, "workspaces");
@@ -127,6 +131,7 @@ function writePodmanWrapper(path: string): Promise<void> {
 }
 
 beforeAll(async () => {
+  if (!ready) return;
   dir = privateInstallDir("cell-helper-entry-real-", { requireTmpdir: true });
   const installPath = join(dir, "host");
   const wrapper = join(dir, "podman");
@@ -176,6 +181,7 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
+  if (!ready) return;
   const failures: unknown[] = [];
   const backend = source;
   if (backend !== undefined) {
