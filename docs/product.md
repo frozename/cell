@@ -11,19 +11,19 @@ It ships as:
 3. a **node executor** that owns the local lifecycle of lease resources, processes, workspaces, caches and garbage collection;
 4. **isolation backends**, one per host flavour.
 
-Planned layers are a **node service** (`@cell/node`) with transport-agnostic sandbox contract handlers, and a **standalone mode** (`@cell/standalone`) that embeds it on one host with static configuration and local host measurements.
+The **node service** (`@cell/node`) provides transport-agnostic sandbox contract handlers. A **standalone mode** (`@cell/standalone`) that embeds it on one host with static configuration and local host measurements is planned.
 
 ## Users
 
 cell has two kinds of user, with different dependency rules.
 
 - **Clients** ask a node for sandboxes over the contract. A client depends only on `@cell/contract` and `@cell/sdk`, plus `@cell/conformance` as a test dependency to run the conformance fixtures. **penumbra** is a client: it decides what runs remotely, owns the worktree of record, Git, push and land, and applies write-back itself.
-- **Embedders** run a node. **llamactl** is the fleet embedder. It composes `@cell/node` once available and owns the tRPC and SSH forced-command transports, fleet inventory and placement, and the gate-input provider. The fleet's control-credential issuing authority holds the signing keys separately from the node-local embedder role. `@cell/node` owns the contract's credential verification, pure admission decision, replay protection, workspace and filesystem policy, and lease state machine. It mints exec tokens using its provisioned per-node key and drives the executor and isolation backends through their public APIs.
+- **Embedders** run a node. **llamactl** is the fleet embedder. It composes `@cell/node` and owns the tRPC and SSH forced-command transports, fleet inventory and placement, and the gate-input provider. The fleet's control-credential issuing authority holds the signing keys separately from the node-local embedder role. `@cell/node` owns the contract's credential verification, pure admission decision, replay protection, workspace and filesystem policy, and lease state machine. It mints exec tokens using its provisioned per-node key and drives the executor and isolation backends through their public APIs.
 - Anyone else can run cell standalone on a single host.
 
 ## Product rules
 
-1. **The contract is the only coupling between a client and a node.** Clients depend on `@cell/contract` and `@cell/sdk` only, plus `@cell/conformance` as a test dependency. Embedders use `@cell/contract` and the public entry points of the node-side packages, never their internals. The planned service surface is `@cell/node`, layered above `@cell/executor` and `@cell/backends`. Every published contract change is versioned (see [contracts/README.md](contracts/README.md)).
+1. **The contract is the only coupling between a client and a node.** Clients depend on `@cell/contract` and `@cell/sdk` only, plus `@cell/conformance` as a test dependency. Embedders use `@cell/contract` and the public entry points of the node-side packages, never their internals. The service surface is `@cell/node`, layered above `@cell/executor` and `@cell/backends`. Every published contract change is versioned (see [contracts/README.md](contracts/README.md)).
 2. **Fail closed.** A missing backend, an unknown kind, a contract mismatch or an invalid credential refuses the work. It never falls back to running with weaker isolation.
 3. **Did not run is distinct from ran and failed.** The contract reports "refused or could not start" separately from the command's own exit code, so a client can fall back without misreading a real failure.
 4. **No credential enters a sandbox.** The environment is an allowlist, re-checked on the node. Workspace sync refuses credential files and scans content for token shapes.
