@@ -101,6 +101,17 @@ reading source. The factory sets `disabled: false` and the SDK never reads envir
 Wire the `PENUMBRA_REMOTE_HEAVY=0` kill switch from [§5, rule 9](contracts/sandbox-v1.md#5-client-cli-exit-and-stderr-contract)
 at the embedder boundary through a `disabled` override or a `deferPolicy` returning `"disabled"`.
 
+A runner that freezes the worktree before executing can pass `capturedSource` to the factory:
+`{ root, tracked, untracked }` names an immutable directory of captured bytes plus the
+worktree-relative paths Git tracked and the non-ignored untracked paths at capture time.
+Enrollment still matches the `run` `--worktree` argument — the captured root never becomes the
+identity — and source bytes come only from `capturedSource.root`; Git is never consulted and
+the enrolled worktree is never read. The captured untracked inventory is intersected with the
+enrollment's exact allowlist, so a capture cannot widen authorization. `readLocal` fails closed
+on a malformed, duplicated or tracked-and-untracked inventory entry, on an entry that escapes
+or hides a protected path segment, and on a captured root that equals, sits inside or contains
+the enrolled worktree.
+
 ```text
 run --worktree <abs> --cwd <rel> --class test|typecheck|lint|build
     --local defer --shadow never [--timeout <s>] --tag <tag> -- <argv...>
