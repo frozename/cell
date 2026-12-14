@@ -1,6 +1,5 @@
 import type { SandboxKind } from "@cell/contract";
 import type {
-  BackendProbe,
   IsolationBackend,
   IsolationChild,
   IsolationLeaseOptions,
@@ -19,11 +18,13 @@ import type {
   CreateUnitArgs,
   InvocationStopResult,
   LinuxBackendOptions,
+  LinuxBackendProbe,
   SpawnInArgs,
+  StorageIsolation,
 } from "./types.js";
 
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
-import { confinedIO } from "./dependency-cache.js";
+import { configuredCacheRoot, confinedIO } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
 import { isHostAffectingEnvironmentKey } from "./environment.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
@@ -42,6 +43,7 @@ import {
   type StreamingCommandResult,
   streamPodmanProcess,
 } from "./process.js";
+import { defaultStorageProber, type StorageProber } from "./storage-limit.js";
 import { LeaseTeardown } from "./teardown.js";
 import {
   assertValidExecId,
@@ -88,13 +90,23 @@ export {
   type RegistryProxyStats,
   startRegistryProxy,
 } from "./registry-proxy.js";
+export {
+  defaultStorageProber,
+  mountHasProjectQuota,
+  STORAGE_ISOLATION_REQUIRED_DETAIL,
+  storageLimitStatus,
+  type StorageProber,
+} from "./storage-limit.js";
 export { LeaseTeardown } from "./teardown.js";
 export type {
   CreateUnitArgs,
   InvocationStopResult,
   LinuxBackendOptions,
+  LinuxBackendProbe,
   LinuxHelperEntry,
   SpawnInArgs,
+  StorageIsolation,
+  StorageLimitStatus,
 } from "./types.js";
 export { safeLeaseName } from "./validation.js";
 
@@ -106,6 +118,7 @@ export type LinuxBackendConfiguration = Partial<
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+  readonly storageProber?: StorageProber;
 }
 
 type LaunchControls = Pick<
@@ -116,6 +129,15 @@ type LaunchControls = Pick<
 const TIMEOUT_MS = { management: 30_000, workspaceInspection: 60_000 };
 // Leave the executor time to fire its deadline before the backend backstop can fire.
 const BACKEND_BACKSTOP_GRACE_MS = 1_000;
+
+const STORAGE_ISOLATION_VALUES: ReadonlySet<string> = new Set(["report", "required"]);
+
+function storageIsolationOption(option: StorageIsolation | undefined): StorageIsolation {
+  const requested = option ?? "report";
+  if (!STORAGE_ISOLATION_VALUES.has(requested))
+    throw new Error("storage isolation must be report or required");
+  return requested;
+}
 
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
@@ -149,6 +171,9 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly storageRoot: string;
   private readonly runRoot: string;
   private readonly execEnvDir: string;
+  private readonly dependencyCacheRoot: string;
+  private readonly storageIsolation: StorageIsolation;
+  private readonly storageProber: StorageProber;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     this.root = options.root ?? resolveRoot();
@@ -183,6 +208,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
       throw new Error("cgroup parent must be a systemd slice name");
+    this.storageIsolation = storageIsolationOption(options.storageIsolation);
+    this.storageProber = internals.storageProber ?? defaultStorageProber;
     const serviceIdentity = options.identityProvider();
     const serviceUid = new Intl.NumberFormat("en-US", {
       useGrouping: false,
@@ -238,6 +265,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       options.workspaceGcTimeoutMs,
     );
+    this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     this.dependencies = new LinuxDependencies(this.root, options, {
       base: this.base.bind(this),
       run: this.run,
@@ -268,7 +296,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     };
   }
 
-  async probe(): Promise<BackendProbe> {
+  async probe(): Promise<LinuxBackendProbe> {
     return await new LinuxProbe({
       images: this.images,
       run: this.run,
@@ -278,6 +306,9 @@ export class LinuxContainerBackend implements IsolationBackend {
       idSource: this.idSource,
       workspaceRoot: this.workspaceRoot,
       dependencyRoot: this.dependencyRoot,
+      dependencyCacheRoot: this.dependencyCacheRoot,
+      storageIsolation: this.storageIsolation,
+      storageProber: this.storageProber,
       cgroupParentSlice: this.cgroupParentSlice,
       identityProvider: this.identityProvider,
       serviceUid: this.serviceUid,

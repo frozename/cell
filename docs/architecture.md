@@ -46,7 +46,7 @@ The `@cell/node` layer is defined by [ADR 0006](adr/0006-close-node-service-cont
 | `linux-guest`     | macOS | `backends/src/darwin` | terminal and agent in v1 (ADR 0003, ADR 0004)                                 |
 | `darwin-vm`       | macOS | `backends/src/darwin` | macOS UI work (Xcode, simulator), later                                       |
 
-A backend that has not landed probes unavailable, so it is never selected.
+A backend that has not landed probes unavailable, so it is never selected. The Linux backend's probe also reports whether workspace and cache storage is isolated from the Podman storage root, and can refuse a shared-filesystem layout; see [storage-isolation.md](storage-isolation.md).
 
 ## How the users fit
 
