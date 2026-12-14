@@ -16,6 +16,7 @@ import {
   tempDirectory,
   writeClientState,
   writeFixtureRepo,
+  writeManyFiles,
 } from "./e2e/fixture.js";
 import {
   childSeconds,
@@ -24,9 +25,12 @@ import {
   controlAdapter,
   overheadReport,
   percentile,
+  podmanSpawnLog,
+  podmanSubcommand,
   recorder,
   recordRun,
   type RunSample,
+  twoLeaseScenario,
 } from "./e2e/harness.js";
 import { createIssuer, directControl, directRequest, gc, nodeDependencies } from "./e2e/node.js";
 import { ROOT } from "./repo.js";
@@ -87,7 +91,7 @@ function sample(totalS: number): RunSample {
   };
 }
 
-// Kills: retaining either warm-up, subtracting only one lifecycle or using the CI threshold as the production gate.
+// Kills: retaining either warm-up, subtracting only one lifecycle, using the CI threshold as either production gate, or gating p90 on the p50 sample.
 test("overhead report uses ten steady-state samples and two Podman lifecycles", () => {
   const baseline = { cycleS: 0.2, execS: 0.1 };
   const host = { parallelism: 4, podman: "podman version fixture" };
@@ -95,7 +99,7 @@ test("overhead report uses ten steady-state samples and two Podman lifecycles", 
   const prefix = [sample(10), sample(12)];
   const report = overheadReport([...prefix, ...warm], baseline, host);
   expect(report).toMatchObject({
-    schema: "cell-e2e-overhead/v1",
+    schema: "cell-e2e-overhead/v2",
     samples: 10,
     discarded: 2,
     totalS: { p50S: 0.875, p90S: 0.875, maxS: 0.875 },
@@ -105,20 +109,29 @@ test("overhead report uses ten steady-state samples and two Podman lifecycles", 
     baseline: { ...baseline, lifecyclesPerRun: 2 },
     syncApplyBytes: 1024,
     cellOverheadP50S: 0.375,
+    cellOverheadP90S: 0.375,
     gates: {
       ciTotalP50MaxS: 5,
       ciCellOverheadP50MaxS: 1,
+      ciTotalP90MaxS: 10,
       productionP50MaxS: 1,
+      productionP90MaxS: 1.5,
       productionGateMet: true,
+      productionP90GateMet: true,
     },
     host,
   });
+  expect(report.podmanSpawns).toBeUndefined();
   for (const total of [1, 1.1]) {
     const runs = Array.from({ length: 10 }, () => sample(total));
     expect(overheadReport([...prefix, ...runs], baseline, host).gates.productionGateMet).toBe(
       false,
     );
   }
+  const tail = [...Array.from({ length: 8 }, () => sample(0.9)), sample(2), sample(2)];
+  const tailGates = overheadReport([...prefix, ...tail], baseline, host).gates;
+  expect(tailGates.productionGateMet).toBe(true);
+  expect(tailGates.productionP90GateMet).toBe(false);
 });
 
 const controlErrors = [
@@ -325,3 +338,138 @@ test("SDK and node round-trip pass, fail, lint, timeout, pool refusal and GC", a
     );
   }
 }, 30_000);
+
+// Kills: treating a global flag or its value as the subcommand, or reading past the first positional.
+test("podman subcommand skips global flags", () => {
+  expect(
+    podmanSubcommand([
+      "/usr/bin/podman",
+      "--root",
+      "/r",
+      "--runroot",
+      "/rr",
+      "create",
+      "--name",
+      "x",
+    ]),
+  ).toBe("create");
+  expect(podmanSubcommand(["/p", "--log-level=debug", "exec", "c", "/bin/true"])).toBe("exec");
+  expect(podmanSubcommand(["/p", "--root", "/r"])).toBeUndefined();
+});
+
+// Kills: a wrapper that drops arguments, logs nothing, or never execs the real binary.
+test("spawn wrapper logs subcommands and forwards argv", async () => {
+  const dir = await tempDirectory("podman-log");
+  try {
+    const { path, source } = await podmanSpawnLog(dir, "/bin/echo");
+    const child = Bun.spawn([path, "--root", "/r", "--runroot", "/rr", "create", "x"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, rc] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ rc, stderr }).toEqual({ rc: 0, stderr: "" });
+    expect(stdout).toContain("--root /r --runroot /rr create x");
+    expect(source.read()).toEqual(["create"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: attributing a spawn to the wrong verb, dropping the per-verb count, or emitting spawn data without a source.
+test("spawns are attributed per verb with the fake backend", async () => {
+  const worktree = await tempDirectory("spawn-worktree");
+  const stateDir = await tempDirectory("spawn-state");
+  try {
+    await writeFixtureRepo(worktree, undefined, { lockfile: false });
+    await writeClientState(stateDir, worktree, clientId);
+    const { backend, spawns } = fakeBackend();
+    const issuer = createIssuer();
+    const service = await createNodeService(
+      nodeDependencies(
+        { backend, databasePath: join(stateDir, "node.db"), prepare: "none" },
+        issuer,
+      ),
+    );
+    try {
+      const granted = new Set<string>();
+      const config = { service, stateDir, bearer: issuer.issue(clientId) };
+      const run = await recordRun(cli(worktree, "test", ["/bin/true"]), config, granted, spawns);
+      expect(run.rc).toBe(0);
+      expect(run.spawns?.acquire?.["create"]).toBe(1);
+      expect(run.spawns?.acquire?.["start"]).toBe(1);
+      expect(run.spawns?.exec?.["exec"]).toBe(1);
+
+      const plain = await recordRun(cli(worktree, "test", ["/bin/true"]), config, granted);
+      expect(plain.rc).toBe(0);
+      expect(plain.spawns).toBeUndefined();
+    } finally {
+      await service.close();
+    }
+  } finally {
+    await Promise.all(
+      [worktree, stateDir].map((path) => rm(path, { recursive: true, force: true })),
+    );
+  }
+}, 30_000);
+
+// Kills: omitting podmanSpawns when samples carry spawn data, or p50-ing over only the samples that saw a subcommand.
+test("overhead report publishes per-verb podman spawn counts", () => {
+  const baseline = { cycleS: 0.2, execS: 0.1 };
+  const host = { parallelism: 4, podman: "podman version fixture" };
+  const run = (creates: number): RunSample => ({
+    ...sample(0.875),
+    spawns: { acquire: { create: creates, start: 1 }, exec: { exec: 1 } },
+  });
+  const warm = [...Array.from({ length: 9 }, () => run(1)), run(3)];
+  const report = overheadReport([sample(10), sample(12), ...warm], baseline, host);
+  expect(report.podmanSpawns?.acquire).toEqual({ create: 1, start: 1 });
+  expect(report.podmanSpawns?.exec).toEqual({ exec: 1 });
+});
+
+// Kills: transferring nothing across a lease, merging the two leases into one sample, or skipping the mid-run commit.
+test("2000-file two-lease scenario records transferred bytes", async () => {
+  const worktree = await tempDirectory("two-lease-worktree");
+  const stateDir = await tempDirectory("two-lease-state");
+  try {
+    await writeFixtureRepo(worktree, undefined, { lockfile: false });
+    await writeManyFiles(worktree, 2000);
+    await writeClientState(stateDir, worktree, clientId);
+    const { backend, spawns } = fakeBackend();
+    const issuer = createIssuer();
+    const service = await createNodeService(
+      nodeDependencies(
+        { backend, databasePath: join(stateDir, "node.db"), prepare: "none" },
+        issuer,
+      ),
+    );
+    try {
+      const report = await twoLeaseScenario(
+        worktree,
+        { service, stateDir, bearer: issuer.issue(clientId) },
+        new Set<string>(),
+        spawns,
+      );
+      expect(report.schema).toBe("cell-e2e-two-lease/v1");
+      expect(report.files).toBe(2000);
+      expect(report.leases).toHaveLength(2);
+      const [first, second] = report.leases;
+      expect(first.rc).toBe(0);
+      expect(second.rc).toBe(0);
+      expect(first.syncApplyBytes).toBeGreaterThan(0);
+      expect(second.syncApplyBytes).toBeGreaterThan(0);
+      expect(first.syncApplyBytes).toBeGreaterThan(2000 * 8);
+      expect(first.spawns?.acquire?.["create"]).toBe(1);
+    } finally {
+      await service.close();
+    }
+  } finally {
+    await Promise.all(
+      [worktree, stateDir].map((path) => rm(path, { recursive: true, force: true })),
+    );
+  }
+}, 120_000);

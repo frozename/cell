@@ -21,12 +21,15 @@ import {
 import {
   ciCellOverheadP50MaxS,
   ciTotalP50MaxS,
+  ciTotalP90MaxS,
   cli,
   clientId,
   overheadReport,
   percentile,
+  podmanSpawnLog,
   recordRun,
   type RunSample,
+  type SpawnSource,
 } from "../e2e/harness.js";
 import {
   createIssuer,
@@ -57,6 +60,7 @@ let service: NodeService;
 let backend: IsolationBackend;
 let registry: FixtureRegistry;
 let bearer: string;
+let spawnSource: SpawnSource;
 let image: string;
 let initialFetchResidue: string[];
 let coldDownloads: number[];
@@ -79,6 +83,8 @@ beforeAll(async () => {
   await writeClientState(stateDir, worktree, clientId);
   initialFetchResidue = await fetchResidue();
 
+  const spawnLog = await podmanSpawnLog(join(root, "podman-log"), "/usr/bin/podman");
+  spawnSource = spawnLog.source;
   const [linux] = backendsForPlatform("linux", {
     root,
     workspaceRoot,
@@ -89,6 +95,7 @@ beforeAll(async () => {
     containersConfig,
     imageAllowlist: [image],
     envAllowlist: [],
+    podmanPath: spawnLog.path,
     registry: { default: registry.home + "/", scopes: {}, auth: {} },
   });
   if (linux === undefined) throw new Error("Missing Linux backend");
@@ -133,6 +140,7 @@ function run(
     cli(worktree, checkClass, command, timeoutS),
     { service, stateDir, bearer },
     granted,
+    spawnSource,
   );
 }
 
@@ -283,7 +291,13 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
   await writeFile(join(tmpdir(), "e2e-overhead.json"), json + "\n");
   console.error("E2E_OVERHEAD_JSON " + json);
   expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
+  expect(report.totalS.p90S).toBeLessThanOrEqual(ciTotalP90MaxS);
   expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
+  for (const sample of samples) {
+    const created =
+      (sample.spawns?.acquire?.["create"] ?? 0) + (sample.spawns?.prepare?.["create"] ?? 0);
+    expect(created).toBeGreaterThanOrEqual(1);
+  }
 }, 240_000);
 
 // Kills: leaving live leases, retained workspaces, containers, staged fills, or fetch controls after release and GC.
