@@ -13,9 +13,11 @@ and the [sandbox v1 contract](contracts/sandbox-v1.md).
 
 Select an isolation backend with `backendsForPlatform(platform, linuxOptions)` or
 `hostBackends(linuxOptions)` from `@cell/backends`. Linux configuration requires a digest-pinned
-`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. Probe the backend and only
-advertise classes it can isolate according to contract policy. An unavailable backend is not a reason
-to fall back to weaker isolation.
+`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. `envAllowlist` names the host
+Podman process could read (such as `STORAGE_OPTS`, proxy variables, or `LD_*`/`PODMAN_*` prefixes)
+are refused at backend construction; client values reach the container by env file. Probe the
+backend and only advertise classes it can isolate according to contract policy. An unavailable
+backend is not a reason to fall back to weaker isolation.
 
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it

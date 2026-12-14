@@ -184,6 +184,18 @@ test("rootless Podman creates, starts, and executes a unit", async () => {
   );
 }, 60_000);
 
+// Kills: allowlisted client environment reaches the container only through Podman's environment.
+test("rootless Podman delivers allowlisted environment to the exec", async () => {
+  await startLease("env", "check");
+  const result = await backend.execUnit({
+    ...request("env", "env-inv"),
+    argv: ["/usr/bin/printenv", "CI"],
+    env: { CI: "env-file-value" },
+  });
+  expect(result.code).toBe(0);
+  expect(result.stdout).toEqual(new TextEncoder().encode("env-file-value\n"));
+}, 60_000);
+
 // Kills: the production exec wrapper redirects Podman inline stdin away from the user command.
 test("rootless Podman forwards inline stdin through the production wrapper", async () => {
   await startLease("stdin", "terminal");
