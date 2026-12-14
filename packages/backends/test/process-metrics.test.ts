@@ -183,6 +183,62 @@ test("runs the primary under dash when memory.peak cannot be opened", async () =
   }
 });
 
+// Kills: a fixed post-exit sleep pays the full relay grace even when the relays already exited.
+test("returns promptly after a clean exit without waiting out the relay grace", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-grace-"));
+  try {
+    const wrapper = EXEC_WRAPPER.replaceAll(
+      "/sys/fs/cgroup/cpu.stat",
+      join(root, "cpu.stat"),
+    ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+    for (const shell of ["/bin/sh", "/bin/dash"]) {
+      const startedAt = performance.now();
+      const result = await runPodmanProcess({
+        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo hi"],
+        env: { PATH: "/usr/bin:/bin" },
+        metricsMarker: "nonce",
+        streamsClosedMarker: "nonce:streams-closed",
+        timeoutMs: 3000,
+      });
+      const elapsed = performance.now() - startedAt;
+      expect(result.code).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+      expect(new TextDecoder().decode(result.stderr)).not.toContain("streams-closed");
+      expect(elapsed).toBeLessThan(120);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a descendant holding a relay FIFO open ends the drain before the relay bound.
+test("still bounds and marks streams held open by a descendant", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-grace-bound-"));
+  try {
+    const wrapper = EXEC_WRAPPER.replaceAll(
+      "/sys/fs/cgroup/cpu.stat",
+      join(root, "cpu.stat"),
+    ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+    for (const shell of ["/bin/sh", "/bin/dash"]) {
+      const startedAt = performance.now();
+      const result = await runPodmanProcess({
+        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "(sleep 3) & echo hi"],
+        env: { PATH: "/usr/bin:/bin" },
+        metricsMarker: "nonce",
+        streamsClosedMarker: "nonce:streams-closed",
+        timeoutMs: 5000,
+      });
+      const elapsed = performance.now() - startedAt;
+      expect(elapsed).toBeLessThan(1500);
+      expect(result.streamsClosedByBound).toBe(true);
+      expect(result.code).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // Kills: memory peak is read without resetting and retaining the cgroup file descriptor.
 test("resets memory peak on the descriptor used to read the invocation peak", () => {
   const open = EXEC_WRAPPER.indexOf("exec 4<>");

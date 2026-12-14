@@ -11,6 +11,7 @@ import type {
 
 import { needsWholeUnit, readEnv, resolveRoot, SyncUnavailable } from "@cell/executor";
 import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { getgid, getuid } from "node:process";
 
@@ -22,7 +23,9 @@ import type {
 } from "./types.js";
 
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
+import { confinedIO } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
+import { isHostAffectingEnvironmentKey } from "./environment.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import {
   createHelperLauncher,
@@ -64,6 +67,7 @@ export type {
   DependencyFetchOutcome,
   DependencyFetchRequest,
 } from "./dependency-preparer.js";
+export { isAllowedCommandEnvironment, isHostAffectingEnvironmentKey } from "./environment.js";
 export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";
 export { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
 export { type FetchLease, FetchUnit } from "./fetch-unit.js";
@@ -144,6 +148,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
+  private readonly execEnvDir: string;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     this.root = options.root ?? resolveRoot();
@@ -199,7 +204,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.serviceGid = options.serviceGid;
     this.identityProvider = options.identityProvider;
     this.envAllowlist = new Set(options.envAllowlist);
-    if (options.envAllowlist.some((key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)))
+    if (
+      options.envAllowlist.some(
+        (key) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || isHostAffectingEnvironmentKey(key),
+      )
+    )
       throw new Error("invalid command environment allowlist");
     this.cgroupParentSlice = options.cgroupParentSlice;
     this.idSource = options.idSource ?? randomUUID;
@@ -219,6 +228,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw new Error("workspace inspection deadline must be a positive integer");
     this.storageRoot = join(this.root, "podman", "root");
     this.runRoot = `/run/user/${serviceUid}/cell-podman`;
+    this.execEnvDir = join(this.root, "exec-env");
     if (this.runRoot.length > 50) throw new Error("Podman runroot exceeds the 50 character limit");
     this.run = internals.run ?? runPodmanProcess;
     this.workspaceRemoval = new WorkspaceRemoval(
@@ -398,19 +408,22 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
     const execution = await this.prepareExecution(args, this.directProcessControls(args));
-    this.markLaunched(execution.invocation);
     try {
+      this.markLaunched(execution.invocation);
       return await this.run(execution.request);
     } catch (error) {
+      if (execution.invocation.state === "cancelled") throw error;
       this.markFailed(execution.invocation);
       return await this.handleExecFailure(error, args, execution.kind);
+    } finally {
+      await this.removeExecEnvFile(execution.envFile);
     }
   }
 
   async spawnInStream(args: ExecutionArgs): Promise<StreamingCommandResult> {
     const execution = await this.prepareExecution(args, this.directProcessControls(args));
-    this.markLaunched(execution.invocation);
     try {
+      this.markLaunched(execution.invocation);
       const result = streamPodmanProcess(execution.request);
       return {
         ...result,
@@ -419,6 +432,8 @@ export class LinuxContainerBackend implements IsolationBackend {
         }),
       };
     } catch (error) {
+      await this.removeExecEnvFile(execution.envFile);
+      if (execution.invocation.state === "cancelled") throw error;
       this.markFailed(execution.invocation);
       return await this.handleExecFailure(error, args, execution.kind);
     }
@@ -431,7 +446,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   ): Promise<IsolationChild> {
     assertOpen();
     const args = { ...options, leaseId };
-    const { request, invocation } = await this.prepareExecution(args, {
+    const { request, invocation, envFile } = await this.prepareExecution(args, {
       // The quota belongs to runExec, which also classifies bytes beyond the cap.
       outputMaxBytes: Number.POSITIVE_INFINITY,
       timeoutMs: args.limits.timeoutS * 1000 + BACKEND_BACKSTOP_GRACE_MS,
@@ -454,6 +469,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       };
     } catch (error) {
       this.markFailed(invocation);
+      await this.removeExecEnvFile(envFile);
       throw error;
     }
   }
@@ -486,6 +502,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     readonly request: Omit<StreamCommandRequest, "stdin"> & { readonly stdin?: Input };
     readonly kind: SandboxKind | undefined;
     readonly invocation: InvocationState;
+    readonly envFile: string | undefined;
   }> {
     const container = safeLeaseName(args.leaseId);
     this.workspaceGate.assertIdle(args.leaseId);
@@ -493,7 +510,14 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.assertNotRetired(args.leaseId);
     if (this.suspended.has(args.leaseId))
       throw new Error("isolation unit is suspended for dependency prepare");
-    const command = execCommand(args, container, this.childEnvironment, this.envAllowlist);
+    const envFilePath = join(this.execEnvDir, randomUUID());
+    const command = execCommand(
+      args,
+      container,
+      this.childEnvironment,
+      this.envAllowlist,
+      envFilePath,
+    );
     const entries = this.invocations.get(args.leaseId) ?? new Map<string, InvocationState>();
     if (entries.has(args.execId)) throw new Error("duplicate exec id");
     const invocation: InvocationState = { state: "pending" };
@@ -501,9 +525,20 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.invocations.set(args.leaseId, entries);
     // Let a competing stop cancel a registered invocation before it can launch.
     await Promise.resolve();
+    let envFile: string | undefined;
+    if (Object.keys(args.env).length > 0) {
+      try {
+        await this.writeExecEnvFile(envFilePath, args.env);
+        envFile = envFilePath;
+      } catch (error) {
+        if (invocation.state === "pending") entries.delete(args.execId);
+        throw error;
+      }
+    }
     return {
       kind: this.kinds.get(args.leaseId),
       invocation,
+      envFile,
       request: {
         ...command,
         argv: this.base(command.argv).argv,
@@ -511,9 +546,41 @@ export class LinuxContainerBackend implements IsolationBackend {
         ...(args.stdin === null ? {} : { stdin: args.stdin }),
         onExit: (): void => {
           invocation.state = "exited";
+          void this.removeExecEnvFile(envFile);
         },
       },
     };
+  }
+
+  private async writeExecEnvFile(
+    path: string,
+    environment: Readonly<Record<string, string>>,
+  ): Promise<void> {
+    try {
+      await confinedIO(this.root, this.execEnvDir, mkdir, { recursive: true, mode: 0o700 });
+      await confinedIO(
+        this.root,
+        path,
+        writeFile,
+        Object.entries(environment)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, value]) => `${key}=${value}\n`)
+          .join(""),
+        { flag: "wx", mode: 0o600 },
+      );
+    } catch (error) {
+      await this.removeExecEnvFile(path);
+      throw error;
+    }
+  }
+
+  private async removeExecEnvFile(path: string | undefined): Promise<void> {
+    if (path === undefined) return;
+    try {
+      await confinedIO(this.root, path, rm, { force: true });
+    } catch {
+      // Removal is best-effort; it must never mask the launch or its failure.
+    }
   }
 
   private markLaunched(invocation: InvocationState): void {

@@ -15,6 +15,7 @@ interface Harness {
   readonly root: string;
   readonly argvLog: string;
   readonly envLog: string;
+  readonly envFileLog: string;
   readonly stdinLog: string;
   readonly writerPidLog: string;
   readonly streamProgressLog: string;
@@ -310,6 +311,14 @@ function timeoutOptions(
   };
 }
 
+function copyExecEnvFile(envFileLog: string): string {
+  return `env_prev=""
+    for env_arg in "$@"; do
+      if [ "$env_prev" = --env-file ]; then /bin/cat "$env_arg" > '${envFileLog}'; fi
+      env_prev=$env_arg
+    done`;
+}
+
 function createHarnessBackend(
   settings: HarnessSettings,
   options: LinuxBackendOptions,
@@ -328,6 +337,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const canonicalRoot = await realpath(root);
   const argvLog = join(root, "argv.log");
   const envLog = join(root, "env.log");
+  const envFileLog = join(root, "env-file.log");
   const stdinLog = join(root, "stdin.log");
   const procRoot = join(root, "proc");
   const writerPidLog = join(root, "writer.pid");
@@ -368,6 +378,7 @@ case "$1" in
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;
   exec)
+    ${copyExecEnvFile(envFileLog)}
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
@@ -440,7 +451,7 @@ esac
     await cleanup(root);
     throw error;
   }
-  return { backend, root, argvLog, envLog, stdinLog, writerPidLog, streamProgressLog };
+  return { backend, root, argvLog, envLog, envFileLog, stdinLog, writerPidLog, streamProgressLog };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
