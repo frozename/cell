@@ -180,6 +180,7 @@ test("rootless Podman probe reports availability and its failure reason", async 
   const probe = await backend.probe();
   expect(probe.available, probe.detail).toBe(true);
   expect(probe.detail).toBe("rootless Podman with cgroup v2");
+  expect(probe.storageLimit).toBeOneOf(["enforced", "separated", "unenforced"]);
 }, 60_000);
 
 // Kills: the Linux backend fails to create, start, or execute in a fresh rootless unit.
