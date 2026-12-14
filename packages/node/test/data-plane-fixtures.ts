@@ -87,6 +87,9 @@ type Options = {
   busy?: boolean;
   execIds?: Map<string, Set<string>>;
   bodyBudgetBytes?: number;
+  bodyBudgetPerClientBytes?: number;
+  bodyMinBytesPerSecond?: number;
+  bodyRateGraceMs?: number;
   readDeadlineMs?: number;
   onPull?: (count: number) => void;
   onCancel?: () => void;
@@ -135,6 +138,13 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
   const deps: DataPlaneDependencies = {
     ...(options.readDeadlineMs === undefined ? {} : { readDeadlineMs: options.readDeadlineMs }),
     ...(options.bodyBudgetBytes === undefined ? {} : { bodyBudgetBytes: options.bodyBudgetBytes }),
+    ...(options.bodyBudgetPerClientBytes === undefined
+      ? {}
+      : { bodyBudgetPerClientBytes: options.bodyBudgetPerClientBytes }),
+    ...(options.bodyMinBytesPerSecond === undefined
+      ? {}
+      : { bodyMinBytesPerSecond: options.bodyMinBytesPerSecond }),
+    ...(options.bodyRateGraceMs === undefined ? {} : { bodyRateGraceMs: options.bodyRateGraceMs }),
     node: options.node ?? claims.node,
     execTokenKey: key,
     now(): number {
