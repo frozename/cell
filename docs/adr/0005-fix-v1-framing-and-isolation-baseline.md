@@ -1,7 +1,8 @@
 # 0005. Fix v1 framing and the sandbox isolation baseline
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-08
+- Accepted: 2026-12-14
 
 ## Context
 

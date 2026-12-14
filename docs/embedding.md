@@ -33,12 +33,15 @@ type NodeService = {
 
 Supply these groups of `NodeServiceDependencies`:
 
-| Purpose                     | Fields                                                                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                          |
-| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                     |
-| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                              |
-| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes` and `readDeadlineMs` |
+| Purpose                     | Fields                                                                                                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                  |
+| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                             |
+| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
+| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
+
+Concurrent sync bodies from one client are limited to a share of the node budget, and stalled
+bodies are cut off below a minimum transfer rate.
 
 `resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
 well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible

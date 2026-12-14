@@ -130,6 +130,116 @@ test("body deadline includes EOF, cancels the reader and returns unavailable", a
   expect((await exchange(request)).calls).toContain("handle sync-apply");
 });
 
+// Kills: letting a client holding a reservation reserve past its per-client share and leave no budget for another client.
+test("one client's stalled bodies leave budget for another client", async () => {
+  const reading = Promise.withResolvers<undefined>();
+  const secondReading = Promise.withResolvers<undefined>();
+  const secondId = "b".repeat(32);
+  const thirdId = "c".repeat(32);
+  const stalled = {
+    command: "sync-apply",
+    chunks: [encode(line("sync-apply", { planId: "plan", bytes: tar.length }))],
+    bodyBudgetBytes: 2 * tar.length,
+    readDeadlineMs: 5_000,
+    eofAfterMs: 300,
+  };
+  const held = exchange({
+    ...stalled,
+    onPull(count) {
+      if (count === 2) reading.resolve(undefined);
+    },
+  });
+  await Promise.race([reading.promise, held]);
+  const second = exchange({
+    ...stalled,
+    chunks: [
+      encode(
+        line("sync-apply", { planId: "plan", bytes: tar.length }, token({ leaseId: secondId })),
+      ),
+    ],
+    record: { ...lease, id: secondId },
+    onPull(count) {
+      if (count === 2) secondReading.resolve(undefined);
+    },
+  });
+  await Promise.race([secondReading.promise, second]);
+  const [served, refused, stalledResult] = await Promise.all([
+    exchange({
+      ...apply(tar, token({ leaseId: thirdId, client: "client-b" })),
+      clientId: "client-b",
+      record: { ...lease, id: thirdId, client: "client-b" },
+      bodyBudgetBytes: 2 * tar.length,
+      handlers: {
+        structured: () => Promise.resolve({ ok: true, reply: { applied: 0, bytes: tar.length } }),
+      },
+    }),
+    second,
+    held,
+  ]);
+  expect(served.sshExit).toBe(0);
+  expect(served.calls).toContain("handle sync-apply");
+  expectStage6Refusal(refused, "unavailable");
+  expect(refused.pulls).toBe(1);
+  expectStage6Refusal(stalledResult, "reject");
+});
+
+// Kills: applying the per-client share to a client's first reservation instead of the remaining budget.
+test("a client's single body may still use the whole remaining budget", async () => {
+  const result = await exchange({
+    ...apply(tar),
+    bodyBudgetBytes: tar.length,
+    handlers: {
+      structured: () => Promise.resolve({ ok: true, reply: { applied: 0, bytes: tar.length } }),
+    },
+  });
+  expect(result.sshExit).toBe(0);
+  expect(result.calls).toContain("handle sync-apply");
+});
+
+// Kills: a body that sends nothing below the rate floor waiting for EOF or the read deadline, or keeping its reservation.
+test("a stalled body below the minimum rate is cut off and releases its reservation", async () => {
+  let cancelled = false;
+  const started = performance.now();
+  const request = {
+    command: "sync-apply",
+    chunks: [encode(line("sync-apply", { planId: "plan", bytes: tar.length }))],
+    bodyBudgetBytes: tar.length,
+    readDeadlineMs: 5_000,
+    bodyRateGraceMs: 50,
+    bodyMinBytesPerSecond: 1024 * 1024,
+  };
+  const result = await exchange({
+    ...request,
+    eofAfterMs: 2_000,
+    onCancel() {
+      cancelled = true;
+    },
+  });
+  expectStage6Refusal(result, "unavailable");
+  expect(performance.now() - started).toBeLessThan(1_500);
+  expect(cancelled).toBe(true);
+  const probe = await exchange({ ...apply(tar), bodyBudgetBytes: tar.length });
+  expect(probe.calls).toContain("handle sync-apply");
+});
+
+// Kills: not counting header-pending bytes as received, or enforcing the rate floor during the grace period.
+test("a prompt body under a zero rate grace still succeeds", async () => {
+  const header = encode(line("sync-apply", { planId: "plan", bytes: tar.length }));
+  const chunk = new Uint8Array(header.length + tar.length);
+  chunk.set(header);
+  chunk.set(tar, header.length);
+  const result = await exchange({
+    command: "sync-apply",
+    chunks: [chunk],
+    bodyRateGraceMs: 0,
+    handlers: {
+      structured: () => Promise.resolve({ ok: true, reply: { applied: 0, bytes: tar.length } }),
+    },
+  });
+  expect(result.sshExit).toBe(0);
+  expect(result.calls).toContain("handle sync-apply");
+});
+
 // Kills: omitting execId at admission, forgetting it on finish, or checking reuse before readiness.
 test("exec IDs cannot be reused within a lease after completion", async () => {
   const execIds = new Map<string, Set<string>>();
