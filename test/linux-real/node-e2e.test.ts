@@ -5,11 +5,15 @@ import { backendsForPlatform } from "@cell/backends";
 import { formatDeferMarker, formatTimeoutMarker, parseMarkers } from "@cell/contract";
 import { createNodeService } from "@cell/node";
 import { interpretExit } from "@cell/sdk";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  realPodmanGate,
+  realPodmanTest,
+} from "../../packages/backends/test/linux-real/preflight.js";
 import {
   type FixtureRegistry,
   openFixtureRegistry,
@@ -38,6 +42,9 @@ import {
   resolveImage,
 } from "../e2e/node.js";
 
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
+
 const root = join(tmpdir(), "cell-podman-integration");
 const workspaceRoot = join(root, "workspaces");
 const dependencyRoot = join(root, "dependencies");
@@ -65,6 +72,7 @@ let closeService: (() => Promise<void>) | undefined;
 const temporaryPaths: string[] = [];
 
 beforeAll(async () => {
+  if (!ready) return;
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
@@ -113,6 +121,7 @@ async function closeResources(): Promise<void> {
 }
 
 afterAll(async () => {
+  if (!ready) return;
   try {
     await closeResources();
   } finally {
