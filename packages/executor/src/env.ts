@@ -7,13 +7,24 @@ export interface EnvEntry {
 }
 
 /**
- * Every CELL_* variable the runtime reads. test/env-inventory.test.ts fails when
- * a CELL_* name appears anywhere in the repository without an entry here.
+ * Every CELL_* variable read anywhere in the repository: the runtime and the
+ * repository gates. test/env-inventory.test.ts fails when a CELL_* name appears
+ * anywhere in the repository without an entry here.
  */
 export const ENV = {
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",
+    sensitive: false,
+  },
+  CELL_PRIVATE_DENY: {
+    description:
+      "Repository-gate secret: extra private-identifier deny literals, one per line. Read only by scripts/private-identifier-scan.ts.",
+    sensitive: true,
+  },
+  CELL_DENY_REQUIRED: {
+    description:
+      'Repository-gate flag: when "true", the private-identifier scan fails closed if no deny literals are configured.',
     sensitive: false,
   },
 } as const satisfies Record<`CELL_${string}`, EnvEntry>;

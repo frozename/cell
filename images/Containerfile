@@ -1,7 +1,14 @@
 FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+# The apt layer is pinned to a fixed snapshot.debian.org timestamp (the one the
+# base image references) with exact package versions: deb.debian.org drops
+# superseded versions, so a bare `apt-get install` is not reproducible.
+# Check-Valid-Until: no keeps the frozen trixie-security Release usable past its
+# expiry. Plain HTTP is required: ca-certificates is not installed yet; the
+# signed Release files still authenticate the archive.
+RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/20261005T000000Z\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\nCheck-Valid-Until: no\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/20261005T000000Z\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\nCheck-Valid-Until: no\n' > /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates=20250419 git=1:2.47.3-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 USER 1000:1000

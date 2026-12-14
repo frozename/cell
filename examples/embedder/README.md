@@ -51,4 +51,4 @@ no concurrent writer can replace their paths and is not an adapter for arbitrary
 worktrees. The catalogue and host inputs are static demo inputs. No operator or maintenance grant
 is issued and no live-unit inventory is provided. A production node must measure admission inputs,
 provision keys, report a real SSH peer and reconcile live units at startup. CI type-checks and
-lints this example on both host platforms, but running it requires the Linux setup above.
+lints this example on both host platforms, and Linux CI runs it end to end with the setup above.
