@@ -1,4 +1,5 @@
 import {
+  hasNoCredentialContent,
   type ManifestEntry,
   parseWorkspaceInspection,
   SyncPlanRequestSchema,
@@ -153,8 +154,7 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
     const content = bytes.toString("latin1");
     if (
       createHash("sha256").update(bytes).digest("hex") !== planned.sha256 ||
-      /(?<![A-Za-z0-9_-])(?:ll_agt_|ghp_|gho_)[A-Za-z0-9_]{20,}/u.test(content) ||
-      /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/u.test(content)
+      !hasNoCredentialContent(content)
     )
       reject();
   }
