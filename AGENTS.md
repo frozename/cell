@@ -18,9 +18,12 @@ packages/
 ├── sdk/          client SDK over the contract.                     depends on: contract
 ├── conformance/  conformance suite every implementation must pass. depends on: contract, sdk
 ├── executor/     node executor: leases, exec, workspaces, backend selection. depends on: contract
-└── backends/     isolation backends, src/<os>/ per host OS.        depends on: contract, executor
+├── backends/     isolation backends, src/<os>/ per host OS.        depends on: contract, executor
+└── node/         transport-agnostic node-service handlers.        depends on: contract, executor, backends
 scripts/          repository tooling (typecheck, test runner, secret scan, check:ci)
 test/             repository meta-tests and the test preload (setup.ts)
+examples/         runnable embedder examples
+images/           the pinned Linux sandbox image Containerfile
 docs/             product, architecture, ADRs, contracts
 ```
 
@@ -81,7 +84,7 @@ The rules above are static: they see names, not values. Each of these reaches th
 - Every test makes at least one assertion: the preload calls `expect.hasAssertions()` before each test.
 - Do not mock `Bun.spawn`. Put a fake binary on `PATH` and spawn it for real. Servers bind `127.0.0.1` on a random port.
 - `test/setup.ts` is preloaded by every `bunfig.toml` (`test/preload.test.ts` checks it). It refuses to run under a Bun other than the `packageManager` pin, points `CELL_ROOT` at a throwaway directory and deletes it afterwards. No test may touch the real state root; `test/storage-isolation.test.ts` checks it. `check:ci` refuses an unpinned Bun as well.
-- Isolation backends are tested against the real mechanism on the matching CI runner (Linux for podman, macOS for Seatbelt), not against a mock of it.
+- Isolation backends are tested against the real mechanism on the matching CI runner (rootless podman on Linux), not against a mock of it. The macOS backends probe unavailable until they land; each must ship with tests against its real mechanism on the macOS runner.
 
 ## Credentials
 
@@ -143,4 +146,4 @@ For anything larger than a single change, write the plan before the code:
 - Host-specific behaviour outside `packages/backends`.
 - Creating Markdown files nobody asked for.
 - Fleet concerns (placement across nodes, inference-aware admission, node inventory). They belong to llamactl; see [docs/product.md](docs/product.md).
-- Widening what users import. Clients use only `@cell/contract` and `@cell/sdk`; embedders use only the public entry points of `@cell/executor` and `@cell/backends` (see [docs/product.md](docs/product.md)).
+- Widening what users import. Clients use only `@cell/contract` and `@cell/sdk`; embedders use only the public entry points of `@cell/node`, `@cell/executor` and `@cell/backends` (see [docs/product.md](docs/product.md)).

@@ -6,6 +6,8 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
+import type { SpawnSource } from "./harness.js";
+
 function exit(rc: number): IsolationExit {
   return { rc, cpuS: 0, peakRssKiB: 0 };
 }
@@ -18,7 +20,7 @@ function emptyStream(): ReadableStream<Uint8Array> {
   });
 }
 
-function fakeUnit(): IsolationUnit {
+function fakeUnit(calls: string[]): IsolationUnit {
   const killed = Promise.withResolvers<IsolationExit>();
   const statuses = new Map([
     ["/bin/true", 0],
@@ -32,6 +34,7 @@ function fakeUnit(): IsolationUnit {
       installEntries: () => Promise.resolve(),
     },
     async spawn({ argv, stdin }): Promise<IsolationChild> {
+      calls.push("exec");
       await new Response(stdin).arrayBuffer();
       const command = argv.join("\0");
       const exited =
@@ -44,14 +47,23 @@ function fakeUnit(): IsolationUnit {
       killed.resolve(exit(137));
       return Promise.resolve();
     },
-    cleanup: () => Promise.resolve(),
+    cleanup: (): Promise<void> => {
+      calls.push("rm");
+      return Promise.resolve();
+    },
   };
 }
 
-export function fakeBackend(): { backend: IsolationBackend; workspaces: Set<string> } {
+export function fakeBackend(): {
+  backend: IsolationBackend;
+  workspaces: Set<string>;
+  spawns: SpawnSource;
+} {
   const workspaces = new Set<string>();
+  const calls: string[] = [];
   return {
     workspaces,
+    spawns: { read: (): readonly string[] => calls },
     backend: {
       flavour: "linux-container",
       probe: () => Promise.resolve({ available: true, detail: "ready" }),
@@ -60,7 +72,10 @@ export function fakeBackend(): { backend: IsolationBackend; workspaces: Set<stri
         workspaces.add(id);
         return Promise.resolve("/workspace/" + id);
       },
-      createLease: () => Promise.resolve(fakeUnit()),
+      createLease: (): Promise<IsolationUnit> => {
+        calls.push("create", "start");
+        return Promise.resolve(fakeUnit(calls));
+      },
       hasUnfinishedWorkspacePublish: () => Promise.resolve(false),
       measureWorkspaceTree: (id): Promise<WorkspaceTreeUsage | undefined> =>
         Promise.resolve(workspaces.has(id) ? { bytes: 4096, inodes: 2 } : undefined),
