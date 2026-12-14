@@ -36,7 +36,14 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   runtimeOptions?(
     lease: ControlUnitLease,
   ): Pick<IsolationLeaseOptions, "image" | "workspaceStorageRemaining">;
-} & Pick<DataPlaneDependencies, "bodyBudgetBytes" | "readDeadlineMs">;
+} & Pick<
+    DataPlaneDependencies,
+    | "bodyBudgetBytes"
+    | "bodyBudgetPerClientBytes"
+    | "bodyMinBytesPerSecond"
+    | "bodyRateGraceMs"
+    | "readDeadlineMs"
+  >;
 
 export type NodeService = {
   readonly control: ControlPlane;
