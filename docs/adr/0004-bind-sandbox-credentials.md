@@ -1,7 +1,8 @@
 # 0004. Bind sandbox credentials to their node and audience
 
-- Status: proposed
+- Status: accepted; supersedes 0003 in part
 - Date: 2026-12-08
+- Accepted: 2026-12-14
 
 ## Context
 
