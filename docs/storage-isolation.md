@@ -1,0 +1,38 @@
+# Storage isolation for the Linux backend
+
+On Linux, lease workspaces (`<state-root>/workspaces/<leaseId>`), the dependency cache (`<state-root>/dependency-cache`) and the Podman storage root (`<state-root>/podman/root`) sit under one state root by default. A workload that fills the filesystem they share can exhaust the space the cache and the storage root need.
+
+The backend's probe reports a `storageLimit` value:
+
+| `storageLimit` | meaning                                                                                          |
+| -------------- | ------------------------------------------------------------------------------------------------ |
+| `"enforced"`   | the workspace root and the dependency cache root both sit on a mount with enforced project quota |
+| `"separated"`  | both roots sit on a different filesystem (device) than the Podman storage root                   |
+| `"unenforced"` | at least one root shares the storage root's filesystem and no enforced project quota covers it   |
+
+The `storageIsolation` option controls what the probe does with this:
+
+- `"report"` (default): the probe only reports `storageLimit`.
+- `"required"`: when `storageLimit` is `"unenforced"` the probe returns unavailable — `storage isolation required: workspace and dependency cache roots share a filesystem with the Podman storage root and no project quota is active` — and never creates a probe unit.
+
+## Recommended layout
+
+Mount a separate partition or volume at `<state-root>/workspaces` and `<state-root>/dependency-cache`, or set `workspaceRoot`/`dependencyCacheRoot` to paths on another filesystem that are still confined under the state root, as the backend requires. That layout reports `"separated"`.
+
+## Project quota
+
+Alternatively keep one filesystem and turn on enforced project quota for the two roots:
+
+- XFS: mount with `-o prjquota`, assign one project ID each to the workspace root and the cache root, then set hard block and inode limits:
+
+  ```sh
+  xfs_quota -x -c 'project -s workspaces' -c 'project -s dependency-cache' <mount>
+  xfs_quota -x -c 'limit -p bhard=<bytes> ihard=<inodes> workspaces' \
+    -c 'limit -p bhard=<bytes> ihard=<inodes> dependency-cache' <mount>
+  ```
+
+- ext4: mount with project quota enabled, mark both roots with `chattr +P -p <project-id>`, then `setquota -P <project-id> <block-soft> <block-hard> <inode-soft> <inode-hard> <mount>`.
+
+The probe reports `"enforced"` only when the covering mount's options show enforced project quota (`prjquota` or `pquota`, not `pqnoenforce`). The mount option alone bounds nothing: operators must actually assign the roots to a project with a limit.
+
+The limit applies to the whole workspace root and the whole cache root, not to one lease. A per-lease quota is a tracked follow-up.
