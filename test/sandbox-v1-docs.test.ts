@@ -1,12 +1,17 @@
 import { EXIT_TABLE } from "@cell/contract";
 import { expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import { ROOT } from "./repo.js";
 
 const contract = Bun.file(join(ROOT, "docs/contracts/sandbox-v1.md"));
 const adr = Bun.file(join(ROOT, "docs/adr/0006-close-node-service-contract.md"));
+const adr3 = Bun.file(join(ROOT, "docs/adr/0003-darwin-native-runs-check-and-build-only.md"));
+const adr4 = Bun.file(join(ROOT, "docs/adr/0004-bind-sandbox-credentials.md"));
+const adr5 = Bun.file(join(ROOT, "docs/adr/0005-fix-v1-framing-and-isolation-baseline.md"));
 const architecture = Bun.file(join(ROOT, "docs/architecture.md"));
+const agents = Bun.file(join(ROOT, "AGENTS.md"));
 const product = Bun.file(join(ROOT, "docs/product.md"));
 const profileName = "llamactl-placement-v1.md";
 const profile = Bun.file(join(ROOT, "docs/embedders", profileName));
@@ -264,4 +269,69 @@ test("the node emits OOM events while the CLI preserves the result", async () =>
   expect(leases).toContain("Emit `oom` for a node-confirmed out-of-memory kill");
   expect(verdict).not.toContain("`oom` event");
   expect(verdict).toContain("Preserve an authoritative OOM child result of 137");
+});
+
+// Kills: describing the shipped @cell/node package as planned or not yet available.
+test("docs describe the shipped @cell/node as current, not planned", async () => {
+  for (const file of ["README.md", "AGENTS.md", "docs/product.md", "docs/architecture.md"]) {
+    const text = await Bun.file(join(ROOT, file)).text();
+    const offenders = text
+      .split(/(?<=[.!?])\s+|\n/)
+      .map((sentence) => sentence.trim())
+      .filter((sentence) => sentence.includes("@cell/node") && /\bplanned\b/i.test(sentence));
+    expect({ file, offenders }).toEqual({ file, offenders: [] });
+  }
+  expect(await product.text()).not.toContain("`@cell/node` once available");
+});
+
+// Kills: adding a package or top-level directory without listing it in the contributor layout.
+test("AGENTS.md layout lists every package and top-level tool directory", async () => {
+  const text = await agents.text();
+  const section = text.split("## Layout")[1]?.split("## Commands")[0] ?? "";
+  const layout = section.split("```")[1] ?? "";
+  const entries = await readdir(join(ROOT, "packages"), { withFileTypes: true });
+  const names = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const name of names) {
+    expect(layout).toContain(`${name}/`);
+  }
+  expect(layout).toContain("examples/");
+  expect(layout).toContain("images/");
+  const nodeLine = layout.split("\n").find((line) => line.includes("node/")) ?? "";
+  expect(nodeLine).toMatch(/node\/.*depends on: contract, executor, backends/);
+});
+
+// Kills: claiming CI tests a macOS Seatbelt backend that only probes unavailable.
+test("AGENTS.md does not claim an unimplemented Seatbelt test", async () => {
+  expect(await agents.text()).not.toContain("macOS for Seatbelt");
+});
+
+// Kills: listing reserved v1 kinds as offered by linux-container.
+test("architecture marks reserved v1 kinds in the linux-container row", async () => {
+  const text = await architecture.text();
+  const row = text.split("\n").find((line) => line.startsWith("| `linux-container`")) ?? "";
+  expect(row).toContain("reserved");
+  for (const kind of ["eval", "service", "agent"]) {
+    expect(row).toContain(kind);
+  }
+});
+
+// Kills: leaving an accepted decision marked proposed, dropping the supersession link ADR 0001 requires, or implying the standalone custody exception is implemented.
+test("ADRs 0004-0006 are accepted and record 0003's partial supersession", async () => {
+  const [adr3Text, adr4Text, adr5Text, adr6Text] = await Promise.all([
+    adr3.text(),
+    adr4.text(),
+    adr5.text(),
+    adr.text(),
+  ]);
+  for (const text of [adr4Text, adr5Text, adr6Text]) {
+    expect(text).toMatch(/^- Status: accepted/m);
+    expect(text).not.toMatch(/^- Status: proposed/m);
+  }
+  expect(adr4Text).toContain("- Status: accepted; supersedes 0003 in part");
+  expect(adr3Text).toContain("- Status: accepted; superseded in part by 0004");
+  const header = adr6Text.split("\n## ")[0] ?? "";
+  expect(header).toMatch(/standalone[^\n]*custody exception[^\n]*not implemented/i);
 });

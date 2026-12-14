@@ -1,7 +1,7 @@
 import type { IsolationUnit, LeaseState, WorkspacePublisher } from "@cell/executor";
 
 import { LeaseRuntime, SyncReject } from "@cell/executor";
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +9,11 @@ import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
+
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";

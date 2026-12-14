@@ -102,7 +102,7 @@ const PLATFORM_FILES = [
 // (sdk, conformance) and the contract take configuration as arguments.
 const ENV_REGISTRY = "packages/executor/src/env.ts";
 
-function layerRule(pkg, allowed, { platform = false, tests = false } = {}) {
+function layerRule(pkg, allowed, { env = false, platform = false, tests = false } = {}) {
   const forbidden = Object.keys(LAYERS)
     .filter((other) => other !== pkg && !allowed.includes(other))
     .map((other) => `@cell/${other}`);
@@ -119,7 +119,7 @@ function layerRule(pkg, allowed, { platform = false, tests = false } = {}) {
       message: "@cell/contract is pure: no runtime or host imports (its tests may use bun:test).",
     });
   }
-  const paths = [...BASE_PATHS, ...ENV_IMPORTS, ...(platform ? [] : PLATFORM_IMPORTS)];
+  const paths = [...BASE_PATHS, ...(env ? [] : ENV_IMPORTS), ...(platform ? [] : PLATFORM_IMPORTS)];
   return ["error", { paths, patterns }];
 }
 
@@ -475,6 +475,30 @@ export default tseslint.config(
       "no-restricted-globals": BASE_GLOBALS,
       "no-restricted-properties": layerProperties({ env: true }),
       "no-restricted-syntax": layerSyntax({ env: true }),
+    },
+  },
+  {
+    // The real-Podman preflight is a host probe: the platform, the ambient
+    // environment (the CELL_REAL_PODMAN opt-out and CI) and the process umask
+    // are its declared inputs, so the env and platform import bans lift for
+    // this one file. Every other guard, including the conditional test
+    // variants, still applies.
+    files: ["packages/backends/test/linux-real/preflight.ts"],
+    rules: {
+      "no-restricted-imports": layerRule("backends", LAYERS.backends, {
+        env: true,
+        platform: true,
+      }),
+    },
+  },
+  {
+    // The root Linux-real e2e shares the backends' preflight module, which has
+    // no @cell specifier: only this file may reach a package's test file by
+    // relative path.
+    files: ["test/linux-real/node-e2e.test.ts"],
+    rules: {
+      "no-restricted-imports": ["error", { paths: BASE_PATHS }],
+      "import-x/no-relative-packages": "off",
     },
   },
   {

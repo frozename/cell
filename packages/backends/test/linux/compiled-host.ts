@@ -120,6 +120,22 @@ export async function buildCompiled(entry: string, outfile: string): Promise<voi
   );
 }
 
+// The entry uses top-level await, which is why bytecode mode requires the ESM format.
+export async function buildCompiledBytecode(entry: string, outfile: string): Promise<void> {
+  await build(
+    entry,
+    outfile,
+    [
+      "--compile",
+      "--bytecode",
+      "--format=esm",
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
+    ],
+    0o755,
+  );
+}
+
 export async function buildBundle(entry: string, outfile: string): Promise<void> {
   await build(entry, outfile, ["--target=bun"], 0o644);
 }
