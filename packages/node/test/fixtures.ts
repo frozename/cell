@@ -64,6 +64,15 @@ export function stripFixtureV5(db: Database): void {
   `);
 }
 
+export function thrownBy(run: () => void): unknown {
+  try {
+    run();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
 export function temporaryDatabase(): { path: string; [Symbol.dispose]: () => void } {
   const directory = mkdtempSync(join(tmpdir(), "cell-node-"));
   return {

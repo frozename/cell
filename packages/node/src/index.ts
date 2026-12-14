@@ -46,6 +46,8 @@ export type {
   DependencyRetentionOwner,
 } from "./dependency-collection.js";
 export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
+export { LEASE_SCHEMA_VERSION } from "./lease-schema.js";
+export { LeaseStoreError, type LeaseStoreErrorCode } from "./lease-store-error.js";
 export { createNodeService } from "./node-service/index.js";
 export type {
   NodeService,
