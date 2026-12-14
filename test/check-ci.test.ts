@@ -359,6 +359,8 @@ test("unversionedAptPackages flags only unversioned packages", () => {
       "RUN apt-get install -y --no-install-recommends ca-certificates=1 git=2 \\\n && rm -rf /var/lib/apt/lists/*\n",
     ),
   ).toEqual([]);
+  expect(unversionedAptPackages("# a bare `apt-get install` is not reproducible\n")).toEqual([]);
+  expect(unversionedAptPackages("RUN apt-get install -y git=1 # comment\n")).toEqual([]);
 });
 
 // Kills: a bare apt-get install package in the real image definition.

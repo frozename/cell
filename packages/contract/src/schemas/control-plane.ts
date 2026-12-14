@@ -165,7 +165,7 @@ export const AcquireResponseSchema = z.discriminatedUnion("ok", [
           claims.workspaceKey === workspaceKey
         );
       },
-      { path: ["execToken"], message: "Expected a v1 exec token matching the lease grant" },
+      { path: ["execToken"], error: "Expected a v1 exec token matching the lease grant" },
     ),
   z.strictObject({
     ok: z.literal(false),
@@ -215,7 +215,7 @@ export const RenewResponseSchema = z.discriminatedUnion("ok", [
       const claims = decodeExecToken(execToken);
       return claims !== undefined && matchesCappedExecExpiry(claims, expiresAt);
     },
-    { path: ["execToken"], message: "Expected a v1 exec token matching the renewed expiry" },
+    { path: ["execToken"], error: "Expected a v1 exec token matching the renewed expiry" },
   ),
   z.strictObject({ ok: z.literal(false), reason: z.enum(["Expired", "Unknown"]) }),
 ]);

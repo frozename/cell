@@ -103,12 +103,7 @@ function* sourcePathCases(
       unmanaged,
     ],
     ["source-path", "fs.request", { ...fsWrite, args: { ...fsWrite.args, path } }, writable],
-    [
-      "source-path",
-      "manifest.entry",
-      { ...directory, type: "symlink", path: "sample-link", link: path },
-      unmanaged,
-    ],
+    ["source-path", "manifest.entry", linkEntry("sample-link", path), unmanaged],
     ["source-path", "fs.response", { op: "list", paths: [path] }, true],
   ] as const satisfies readonly [string, SchemaKind, Json, boolean][];
   for (const [prefix, kind, value, valid] of cases) {
@@ -140,9 +135,20 @@ function* removeOrderCases(): Generator<SemanticCase> {
 }
 
 // §4.2 allows parent traversal within the tree and rejects cycles in the manifest graph.
+// `link` is a manifest field but also the deprecated String.prototype.link: in a
+// Json-union context the property resolves to the String member, so the entries
+// are built through a helper whose literals take no union contextual type.
+function linkEntry(
+  path: string,
+  link: string,
+  base: Record<string, Json> = directory,
+): Record<string, Json> {
+  return { ...base, type: "symlink", path, link };
+}
+
 function* workspaceLinkCases(): Generator<SemanticCase> {
   const entry = { ...directory, type: "symlink", mode: 511 };
-  const confined = { ...entry, path: "src/sample-link", link: "nested/../sample.txt" };
+  const confined = linkEntry("src/sample-link", "nested/../sample.txt", entry);
   yield {
     kind: "manifest.entry",
     name: "workspace-link/confined-parent",
@@ -155,13 +161,10 @@ function* workspaceLinkCases(): Generator<SemanticCase> {
       [...syncPlan.args.manifest, { ...directory, path: "src/nested" }, confined],
       true,
     ],
-    ["cycle-self", [{ ...entry, path: "first", link: "first" }], false],
+    ["cycle-self", [linkEntry("first", "first", entry)], false],
     [
       "cycle-pair",
-      [
-        { ...entry, path: "first", link: "second" },
-        { ...entry, path: "second", link: "first" },
-      ],
+      [linkEntry("first", "second", entry), linkEntry("second", "first", entry)],
       false,
     ],
   ] as const satisfies readonly [string, Json[], boolean][];

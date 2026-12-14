@@ -59,12 +59,20 @@ const APT_INSTALL = /apt-get[ \t]+install([^&\\\n]*)/g;
 /** Every `apt-get install` package token without an `=version`, ignoring flags. */
 export function unversionedAptPackages(containerfileText: string): string[] {
   const unversioned: string[] = [];
-  for (const match of containerfileText.matchAll(APT_INSTALL)) {
-    for (const token of (match[1] ?? "").split(/[ \t]+/)) {
-      if (token !== "" && !token.startsWith("-") && !token.includes("=")) {
-        unversioned.push(token);
-      }
+  for (const line of containerfileText.split("\n")) {
+    // A `#` opens a comment in a Containerfile RUN line too, so scanning per
+    // line and dropping the comment keeps prose from flagging as packages.
+    const code = line.split("#", 1)[0] ?? "";
+    for (const match of code.matchAll(APT_INSTALL)) {
+      unversioned.push(...unversionedTokens(match[1] ?? ""));
     }
   }
   return unversioned;
+}
+
+/** Tokens that name a package: not empty, not a `-flag`, not already `pkg=version`. */
+function unversionedTokens(installArgs: string): string[] {
+  return installArgs
+    .split(/[ \t]+/)
+    .filter((token) => token !== "" && !token.startsWith("-") && !token.includes("="));
 }
