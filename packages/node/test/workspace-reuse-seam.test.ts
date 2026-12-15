@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
 
+import { createNodeService } from "../src/index.js";
 import {
+  parseWorkspaceReuse,
   provisionWorkspace,
   type WorkspaceReuse,
 } from "../src/node-service/workspace-provision.js";
+import { temporaryDatabase } from "./fixtures.js";
+import { configure, lease } from "./node-service-fixture.js";
 
 const LEASE = { leaseId: "lease-1" } as const;
 
@@ -59,4 +63,50 @@ test("revalidate-only and on provision exactly like off", async () => {
   const off = await run("off");
   expect(await run("revalidate-only")).toEqual(off);
   expect(await run("on")).toEqual(off);
+});
+
+// Kills: defaulting an unset reuse mode to anything but off, or rewriting a valid mode.
+test("parseWorkspaceReuse defaults to off and returns valid modes", () => {
+  expect(parseWorkspaceReuse(undefined)).toBe("off");
+  expect(parseWorkspaceReuse("off")).toBe("off");
+  expect(parseWorkspaceReuse("revalidate-only")).toBe("revalidate-only");
+  expect(parseWorkspaceReuse("on")).toBe("on");
+});
+
+// Kills: accepting a misspelled, non-string, empty or differently-cased reuse mode.
+test("parseWorkspaceReuse rejects invalid modes", () => {
+  for (const value of ["bogus", true, 1, null, "", "ON"]) {
+    expect(() => parseWorkspaceReuse(value)).toThrow(TypeError);
+  }
+});
+
+// Kills: constructing a node service around an invalid workspaceReuse value.
+test("createNodeService rejects an invalid workspaceReuse", async () => {
+  using db = temporaryDatabase();
+  const { deps } = configure(db.path);
+  const failure: unknown = await createNodeService({
+    ...deps,
+    workspaceReuse: "bogus" as never,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(TypeError);
+  expect(failure).toHaveProperty("message", "Invalid workspace reuse mode");
+});
+
+// Kills: the reuse flag changing the fresh workspace root or the root createLease receives.
+test("acquire provisions the same fresh workspace with reuse on", async () => {
+  for (const reuse of [undefined, "on"] as const) {
+    using db = temporaryDatabase();
+    const config = configure(db.path);
+    const service = await createNodeService({
+      ...config.deps,
+      ...(reuse === undefined ? {} : { workspaceReuse: reuse }),
+    });
+    try {
+      const granted = await lease(service, config);
+      expect(config.controls.workspaces.has(granted.leaseId)).toBe(true);
+      expect(config.controls.roots).toEqual([`/workspace/${granted.leaseId}`]);
+    } finally {
+      await service.close();
+    }
+  }
 });

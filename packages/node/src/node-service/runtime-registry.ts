@@ -11,7 +11,7 @@ import type { NodeServiceDependencies } from "./types.js";
 
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
-import { provisionWorkspace } from "./workspace-provision.js";
+import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
 
 export function canProvision(kind: SandboxKind): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
@@ -39,17 +39,20 @@ export class RuntimeRegistry {
   private readonly store: LeaseStore;
   private readonly unconfirmed: ReadonlySet<string>;
   private readonly abort: AbortActivities;
+  private readonly workspaceReuse: WorkspaceReuse;
 
   constructor(
     deps: NodeServiceDependencies,
     store: LeaseStore,
     unconfirmed: ReadonlySet<string>,
     abort: AbortActivities,
+    workspaceReuse: WorkspaceReuse,
   ) {
     this.deps = deps;
     this.store = store;
     this.unconfirmed = unconfirmed;
     this.abort = abort;
+    this.workspaceReuse = workspaceReuse;
     this.publish = createWorkspacePublisher(store);
   }
 
@@ -90,7 +93,7 @@ export class RuntimeRegistry {
       {
         createWorkspace: backend.createWorkspace.bind(backend),
         setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
-        reuse: "off",
+        reuse: this.workspaceReuse,
       },
       lease,
     );
