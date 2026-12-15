@@ -89,6 +89,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
   private readonly suspended = new Set<string>();
+  private readonly managedViews = new Map<string, Set<string>>();
   private readonly dependencies: LinuxDependencies;
   private readonly retiredLeases = new Set<string>();
   private readonly invocations = new Map<string, Map<string, InvocationState>>();
@@ -161,6 +162,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       invocations: this.invocations,
       retiredLeases: this.retiredLeases,
       suspended: this.suspended,
+      managedViews: this.managedViews,
       teardown: this.teardown,
       workspaceGate: this.workspaceGate,
       cancelWorkspaceBatch: (leaseId: string): Promise<void> => this.cancelWorkspaceBatch(leaseId),
@@ -243,6 +245,7 @@ export class LinuxContainerBackend implements IsolationBackend {
             retire: () => {
               this.retiredLeases.add(leaseId);
             },
+            managedViews: () => [...(this.managedViews.get(leaseId) ?? [])],
             command: (argv) => this.base(argv),
             run: this.run,
             timeoutMs: this.workspaceStagingTimeoutMs,
@@ -514,6 +517,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   async releaseUnit(leaseId: string): Promise<void> {
     await this.lifecycle.release(leaseId);
     this.suspended.delete(leaseId);
+    this.managedViews.delete(leaseId);
   }
 
   async reap(leaseId: string): Promise<void> {

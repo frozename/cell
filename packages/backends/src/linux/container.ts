@@ -29,6 +29,7 @@ interface ContainerLifecycleDependencies {
   readonly kinds: Map<string, SandboxKind>;
   readonly invocations: Map<string, Map<string, InvocationState>>;
   readonly suspended: Set<string>;
+  readonly managedViews: Map<string, Set<string>>;
   readonly retiredLeases: Set<string>;
   readonly teardown: LeaseTeardown;
   readonly workspaceGate: WorkspaceBatchGate;
@@ -184,11 +185,13 @@ export class ContainerLifecycle implements FetchLease {
     lifecycle: ContainerLifecycle;
     teardown: LeaseTeardown;
     suspended: Set<string>;
+    managedViews: Map<string, Set<string>>;
   } {
     return {
       lifecycle: this,
       teardown: this.dependencies.teardown,
       suspended: this.dependencies.suspended,
+      managedViews: this.dependencies.managedViews,
     };
   }
 

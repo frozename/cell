@@ -1,6 +1,16 @@
 import { SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,18 +82,23 @@ test("the worker rejects invalid schema, duplicate paths and mismatched entry fr
   await tempWorkspace(async (parent, workspace) => {
     await writeFile(join(workspace, "old"), "untouched");
     for (const frame of [
-      batchFrame({ remove: ["old"], install: [{ ...metadata, mode: 0o1000 }], bytes: 3 }),
-      batchFrame({ remove: ["old", "old"], install: [], bytes: 0 }),
-      batchFrame({ remove: [], install: [metadata], bytes: 4 }),
+      batchFrame({
+        remove: ["old"],
+        install: [{ ...metadata, mode: 0o1000 }],
+        bytes: 3,
+        managedViews: [],
+      }),
+      batchFrame({ remove: ["old", "old"], install: [], bytes: 0, managedViews: [] }),
+      batchFrame({ remove: [], install: [metadata], bytes: 4, managedViews: [] }),
       batchFrame(
-        { remove: ["old"], install: [metadata], bytes: 3 },
+        { remove: ["old"], install: [metadata], bytes: 3, managedViews: [] },
         frameLength(3),
         Buffer.from("new"),
         frameLength(2),
         Uint8Array.of(10, 11, 12, publicationPermitByte),
       ),
       batchFrame(
-        { remove: ["old"], install: [metadata], bytes: 3 },
+        { remove: ["old"], install: [metadata], bytes: 3, managedViews: [] },
         frameLength(3),
         Buffer.from("bad"),
         Uint8Array.of(publicationPermitByte),
@@ -101,9 +116,9 @@ test("the worker caps header length before reading and refuses an excessive entr
   await tempWorkspace(async (_parent, workspace) => {
     expect(await rawWorker(workspace, frameLength(maxHeaderBytes + 1))).toBe(batchExit.reject);
     const remove = Array.from({ length: maxBatchEntries + 1 }, (_, i) => `file-${String(i)}`);
-    expect(await rawWorker(workspace, batchFrame({ remove, install: [], bytes: 0 }))).toBe(
-      batchExit.reject,
-    );
+    expect(
+      await rawWorker(workspace, batchFrame({ remove, install: [], bytes: 0, managedViews: [] })),
+    ).toBe(batchExit.reject);
   });
 });
 
@@ -111,7 +126,7 @@ test("the worker caps header length before reading and refuses an excessive entr
 test("removal requires an explicit publication permit before touching the workspace", async () => {
   await tempWorkspace(async (_parent, workspace) => {
     await writeFile(join(workspace, "old"), "");
-    const header = { remove: ["old"], install: [], bytes: 0 };
+    const header = { remove: ["old"], install: [], bytes: 0, managedViews: [] };
     expect(await rawWorker(workspace, batchFrame(header, Uint8Array.of(255)))).toBe(
       batchExit.reject,
     );
@@ -160,7 +175,7 @@ test("removal succeeds when the free inode and block counts are zero", async () 
   await tempWorkspace(async (_parent, workspace) => {
     await writeFile(join(workspace, "old"), "old");
     const frame = batchFrame(
-      { remove: ["old"], install: [], bytes: 0 },
+      { remove: ["old"], install: [], bytes: 0, managedViews: [] },
       Uint8Array.of(publicationPermitByte),
     );
     expect(await rawWorker(workspace, frame, "zero-space")).toBe(0);
@@ -173,7 +188,7 @@ test("file and directory syncs precede successful worker exit", async () => {
   await tempWorkspace(async (parent, workspace) => {
     await writeFile(join(workspace, "old"), "old");
     const frame = batchFrame(
-      { remove: ["old"], install: [metadata], bytes: 3 },
+      { remove: ["old"], install: [metadata], bytes: 3, managedViews: [] },
       frameLength(3),
       Buffer.from("new"),
       frameLength(3),
@@ -248,7 +263,7 @@ test("adjacent root installs stage and fsync each file, then sync the shared par
   await tempWorkspace(async (parent, workspace) => {
     const second = { ...metadata, path: "two" };
     const frame = batchFrame(
-      { remove: [], install: [metadata, second], bytes: 6 },
+      { remove: [], install: [metadata, second], bytes: 6, managedViews: [] },
       frameLength(3),
       Buffer.from("new"),
       frameLength(3),
@@ -277,7 +292,7 @@ test("a failed second rename rejects the install but still syncs the first paren
     await mkdir(join(workspace, "two"));
     const second = { ...metadata, path: "two" };
     const frame = batchFrame(
-      { remove: [], install: [metadata, second], bytes: 6 },
+      { remove: [], install: [metadata, second], bytes: 6, managedViews: [] },
       frameLength(3),
       Buffer.from("new"),
       frameLength(3),
@@ -295,5 +310,104 @@ test("a failed second rename rejects the install but still syncs the first paren
       "directory",
     ]);
     expect(await readFile(join(workspace, "new"), "utf8")).toBe("new");
+  });
+});
+
+// Kills: reinstating the recursive-removal rejection of a nested node_modules or .git child.
+test("a requested removal deletes nested dependency and VCS directories", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    await mkdir(join(workspace, "src", "node_modules", "x"), { recursive: true });
+    await writeFile(join(workspace, "src", "node_modules", "x", "index.js"), "x");
+    await mkdir(join(workspace, "src", ".git"), { recursive: true });
+    await writeFile(join(workspace, "src", ".git", "HEAD"), "ref");
+    const frame = batchFrame(
+      { remove: ["src"], install: [], bytes: 0, managedViews: [] },
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "hold-open")).toBe(0);
+    expect(await readdir(workspace)).toEqual([]);
+  });
+});
+
+// Kills: dropping the managed-view equality or ancestor precheck before the first removal.
+test.each(["packages/a", "packages"] as const)(
+  "rejects a requested removal of %s while it covers a managed view",
+  async (path) => {
+    await tempWorkspace(async (_parent, workspace) => {
+      const member = join(workspace, "packages", "a");
+      await mkdir(join(member, "node_modules"), { recursive: true });
+      await writeFile(join(member, "node_modules", "sentinel"), "mounted");
+      await writeFile(join(member, "file"), "kept");
+      const frame = batchFrame(
+        { remove: [path], install: [], bytes: 0, managedViews: ["packages/a"] },
+        Uint8Array.of(publicationPermitByte),
+      );
+      expect(await rawWorker(workspace, frame)).toBe(batchExit.reject);
+      expect(await readFile(join(member, "node_modules", "sentinel"), "utf8")).toBe("mounted");
+      expect(await readFile(join(member, "file"), "utf8")).toBe("kept");
+    });
+  },
+);
+
+// Kills: extending the managed-view guard to directories outside every managed view.
+test("removal outside every managed view still deletes a nested node_modules", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    await mkdir(join(workspace, "tools", "node_modules", "dep"), { recursive: true });
+    await writeFile(join(workspace, "tools", "node_modules", "dep", "index.js"), "dep");
+    const frame = batchFrame(
+      { remove: ["tools"], install: [], bytes: 0, managedViews: ["packages/a"] },
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "hold-open")).toBe(0);
+    expect(await readdir(workspace)).toEqual([]);
+  });
+});
+
+// Kills: following a symlinked node_modules during recursive removal.
+test("removal unlinks a symlinked node_modules without touching its target", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const outside = join(parent, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "sentinel"), "outside");
+    await mkdir(join(workspace, "src"));
+    await symlink(outside, join(workspace, "src", "node_modules"));
+    const frame = batchFrame(
+      { remove: ["src"], install: [], bytes: 0, managedViews: [] },
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "hold-open")).toBe(0);
+    expect(await readdir(workspace)).toEqual([]);
+    expect((await lstat(outside)).isDirectory()).toBe(true);
+    expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("outside");
+  });
+});
+
+// Kills: trusting a missing, malformed or out-of-workspace managedViews list at the helper boundary.
+test.each([
+  ["missing key", { remove: ["old"], install: [], bytes: 0 }],
+  ["non-array", { remove: ["old"], install: [], bytes: 0, managedViews: "a" }],
+  ["non-string entry", { remove: ["old"], install: [], bytes: 0, managedViews: [1] }],
+  ["absolute", { remove: ["old"], install: [], bytes: 0, managedViews: ["/abs"] }],
+  ["escaping", { remove: ["old"], install: [], bytes: 0, managedViews: ["../x"] }],
+  ["interior dotdot", { remove: ["old"], install: [], bytes: 0, managedViews: ["a/../b"] }],
+  ["empty segment", { remove: ["old"], install: [], bytes: 0, managedViews: ["a//b"] }],
+  ["empty path", { remove: ["old"], install: [], bytes: 0, managedViews: [""] }],
+  ["protected", { remove: ["old"], install: [], bytes: 0, managedViews: ["a/node_modules"] }],
+  ["backslash", { remove: ["old"], install: [], bytes: 0, managedViews: ["a\\b"] }],
+  ["duplicate", { remove: ["old"], install: [], bytes: 0, managedViews: ["a", "a"] }],
+  [
+    "over-bound",
+    {
+      remove: ["old"],
+      install: [],
+      bytes: 0,
+      managedViews: Array.from({ length: maxBatchEntries + 1 }, (_, i) => `view-${String(i)}`),
+    },
+  ],
+])("rejects %s managedViews without mutating the workspace", async (_label, header) => {
+  await tempWorkspace(async (_parent, workspace) => {
+    await writeFile(join(workspace, "old"), "untouched");
+    expect(await rawWorker(workspace, batchFrame(header))).toBe(batchExit.reject);
+    expect(await readFile(join(workspace, "old"), "utf8")).toBe("untouched");
   });
 });

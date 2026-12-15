@@ -13,6 +13,7 @@ interface ExposureContext {
   readonly lifecycle: ContainerLifecycle;
   readonly teardown: LeaseTeardown;
   readonly suspended: Set<string>;
+  readonly managedViews: Map<string, Set<string>>;
 }
 
 type Exposure = Pick<DependencyPreparer, "suspend" | "expose" | "currentViews">;
@@ -56,6 +57,12 @@ export function dependencyExposure(
   };
   const reconcile = async (next: readonly string[]): Promise<void> => {
     const retained = new Set(next);
+    // The set is a union of every member ever bound during the lease and never
+    // shrinks: over-protecting only reproduces a removal refusal, while
+    // under-protecting could detach a live dependency view.
+    const views = ctx.managedViews.get(leaseId) ?? new Set<string>();
+    for (const path of next) views.add(path);
+    ctx.managedViews.set(leaseId, views);
     const result = await runDependencyHelper(commands, "mountpoints", [workspace], {
       body: { remove: bound.filter((path) => !retained.has(path)), require: next },
     });

@@ -127,6 +127,7 @@ function suspendedLifecycle(
     kinds: new Map([[raceLease, "check"]]),
     invocations: new Map(),
     suspended: new Set([raceLease]),
+    managedViews: new Map(),
     retiredLeases: new Set(),
     teardown,
     workspaceGate: new WorkspaceBatchGate(),

@@ -375,15 +375,9 @@ async function stickyPlan(protectedName?: string): Promise<void> {
       reply: { need: [], remove: ["stale"] },
     });
     const apply = await runtime.syncApply({ planId: "plan-1", entries: [], bytes: 1024 });
-    if (protectedName === undefined) {
-      expect(apply).toMatchObject({ ok: true });
-      expect(await failure(lstat(stale))).toMatchObject({ code: "ENOENT" });
-      expect(runtime.isReady()).toBe(true);
-    } else {
-      expect(apply).toMatchObject({ ok: false, error: { code: "reject" } });
-      expect((await lstat(join(stale, "nested", protectedName))).isDirectory()).toBe(true);
-      expect(runtime.isReady()).toBe(false);
-    }
+    expect(apply).toMatchObject({ ok: true });
+    expect(await failure(lstat(stale))).toMatchObject({ code: "ENOENT" });
+    expect(runtime.isReady()).toBe(true);
     expect(await readFile(outside, "utf8")).toBe("sentinel");
   } finally {
     await runtime.terminate("released");
@@ -396,8 +390,8 @@ test("plans one sticky-directory removal and applies it recursively", async () =
   await stickyPlan();
 });
 
-// Kills: removing or silently skipping a protected descendant in recursive source removal.
-test.each(["NoDe_MoDuLeS", ".GIT"])("rejects a nested protected %s during apply", async (name) => {
+// Kills: refusing or silently keeping a protected descendant during recursive source removal.
+test.each(["NoDe_MoDuLeS", ".GIT"])("removes a nested protected %s during apply", async (name) => {
   await stickyPlan(name);
 });
 
@@ -503,6 +497,21 @@ test("rejects recursive removal on a different device with the same mount ID", a
       await mkdir(foreign);
       await writeFile(file, "retained");
       expect(await failure(applier.removeEntries(["foreign"]))).toBeInstanceOf(SyncReject);
+      expect(await readFile(file, "utf8")).toBe("retained");
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-device' },
+  );
+});
+
+// Kills: skipping the same-mount device check inside a protected-named subtree during recursive removal.
+test("rejects recursive removal on a different device below a protected name", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const foreign = join(workspace, "stale", "node_modules", "foreign");
+      const file = join(foreign, "file");
+      await mkdir(foreign, { recursive: true });
+      await writeFile(file, "retained");
+      expect(await failure(applier.removeEntries(["stale"]))).toBeInstanceOf(SyncReject);
       expect(await readFile(file, "utf8")).toBe("retained");
     },
     { workspaceHelperScript: 'set -- "$@" removal-device' },
