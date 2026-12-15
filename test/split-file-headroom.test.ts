@@ -1,0 +1,39 @@
+import { expect, test } from "bun:test";
+import { Linter } from "eslint";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import tseslint from "typescript-eslint";
+
+import { ROOT } from "./repo.js";
+
+const linter = new Linter();
+
+async function maxLinesMessages(file: string): Promise<string[]> {
+  const source = await readFile(join(ROOT, file), "utf8");
+  return linter
+    .verify(
+      source,
+      [
+        {
+          files: ["**/*.ts"],
+          languageOptions: { parser: tseslint.parser },
+          rules: {
+            "max-lines": ["error", { max: 500, skipBlankLines: true, skipComments: true }],
+          },
+        },
+      ],
+      "x.ts",
+    )
+    .filter((message) => message.ruleId === "max-lines")
+    .map((message) => message.message);
+}
+
+// Kills: the linux backend index regrowing past the split headroom budget.
+test("linux backend index stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/backends/src/linux/index.ts")).toEqual([]);
+});
+
+// Kills: workspace sync regrowing past the split headroom budget.
+test("workspace sync stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/executor/src/workspace/sync.ts")).toEqual([]);
+});
