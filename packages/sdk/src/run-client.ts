@@ -311,7 +311,7 @@ async function run(options: ClientOptions, deps: RunClientDependencies): Promise
     client: local.client,
     tag: options.tag,
     requirements: {
-      repoKey: local.repoKey,
+      ...(local.repoKey === "" ? {} : { repoKey: local.repoKey }),
       ...(bunVersion === undefined ? {} : { bun: bunVersion }),
     },
   });

@@ -1,4 +1,5 @@
 import {
+  type AcquireRequest,
   type ExecRequest,
   parseMarkers,
   type PrepareResponse,
@@ -59,6 +60,31 @@ test("non-allowlisted repository defers before any transport call", async () => 
   expect(await runClient(argv, deps)).toBe(75);
   expect(calls).toBe(0);
   expect(output.stderr()).toBe("llamactl sandbox: DEFER repo_not_allowed\n");
+});
+
+// Kills: sending an empty repoKey on the wire or requiring repoKey unconditionally.
+test("omits requirements.repoKey when the local key is empty", async () => {
+  const requests: AcquireRequest[] = [];
+  const output = recordOutput();
+  const base = dependencies({
+    ...output.sinks,
+    readLocal: () => Promise.resolve({ ...local, repoKey: "" }),
+  });
+  const deps: RunClientDependencies = {
+    ...base,
+    control: {
+      ...base.control,
+      acquire: (request) => {
+        requests.push(request);
+        return base.control.acquire(request);
+      },
+    },
+  };
+  expect(await runClient(argv, deps)).toBe(75);
+  const request = requests[0];
+  if (request === undefined) throw new Error("acquire was not called");
+  expect(request.requirements).toEqual({});
+  expect(output.stderr()).toBe("llamactl sandbox: DEFER PoolMemoryExhausted\n");
 });
 
 // Kills: allowing a thrown local dependency error to escape or become a check failure.
