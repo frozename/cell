@@ -360,3 +360,29 @@ test("a requested removal covering a managed view is refused on the view list al
     await cleanup(state.root);
   }
 });
+
+// Kills: never shrinking the managed-view set to the replacement container's bound members.
+test("a requested removal succeeds once the member view is detached", async () => {
+  const state = await exposureFixture();
+  try {
+    const { dependencies, workspace, unit } = await stagedLease(state);
+    await dependencies.expose(views);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("missing workspace applier");
+    await writeFile(join(workspace, "packages/a/file"), "kept");
+    await dependencies.expose({ ...views, members: ["packages/b"] });
+    expect(await failure(applier.removeEntries(["packages/b"]))).toBeInstanceOf(SyncReject);
+    await applier.removeEntries(["packages/a"]);
+    expect(await failure(lstat(join(workspace, "packages/a")))).toMatchObject({
+      code: "ENOENT",
+    });
+    await dependencies.expose(null);
+    await applier.removeEntries(["packages/b"]);
+    expect(await failure(lstat(join(workspace, "packages/b")))).toMatchObject({
+      code: "ENOENT",
+    });
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});

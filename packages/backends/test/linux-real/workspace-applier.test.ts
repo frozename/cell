@@ -437,12 +437,16 @@ test("real Podman refuses a requested removal covering a managed dependency view
         },
       } satisfies RunPrepareContext);
       expect(prepared).toMatchObject({ ok: true });
-      await writeFile(join(workspace, "packages", "a", "managed"), "kept");
-      for (const path of ["packages/a", "packages"]) {
+      // The :U bind chowns the workspace to the unit uid, so fixtures planted
+      // after prepare must go through the unit, not the host filesystem.
+      await runInUnit(unit, "plant-managed", ["/bin/sh", "-c", "printf kept > packages/a/managed"]);
+      for (const [index, path] of ["packages/a", "packages"].entries()) {
         expect(
           await workspaceApplier.removeEntries([path]).catch((error: unknown) => error),
         ).toBeInstanceOf(SyncReject);
-        expect(await readFile(join(workspace, "packages", "a", "managed"), "utf8")).toBe("kept");
+        expect(
+          await runInUnit(unit, `managed-kept-${String(index)}`, ["cat", "packages/a/managed"]),
+        ).toBe("kept");
       }
       expect((await lstat(join(workspace, "packages", "a", "node_modules"))).isDirectory()).toBe(
         true,
