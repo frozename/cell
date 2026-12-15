@@ -90,6 +90,54 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
   }
 });
 
+// Kills: shipping the reuse columns without bumping the schema version, rebuilding
+// the leases table instead of adding columns, or losing the ownership trigger and
+// the reuse index on the way.
+test("the reuse columns arrive at schema version 10 additively", () => {
+  expect(LEASE_SCHEMA_VERSION).toBe(10);
+  const entries: readonly FixtureEntry[] = manifest;
+  expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
+  for (const entry of entries) {
+    using fresh = temporaryDatabase();
+    const sql = readFileSync(join(import.meta.dir, "fixtures", "lease-db", entry.file), "utf8");
+    using seed = new Database(fresh.path, { create: true });
+    seed.run(sql);
+    seed.close();
+    const store = new LeaseStore(fresh.path, clock);
+    store.close();
+    using check = new Database(fresh.path);
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    const columns = columnNames(check, "leases");
+    for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
+      expect(columns).toContain(column);
+    }
+    for (const row of tableRows(check, "leases")) {
+      if (row["state"] === "active") {
+        expect(row["tainted"]).toBeNull();
+      } else {
+        expect(row["tainted"]).toBe(1);
+      }
+      expect(row["movedTo"]).toBeNull();
+      expect(row["adoptedAtS"]).toBeNull();
+      expect(row["needsRevalidation"]).toBeNull();
+    }
+    expect(
+      check
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'leases_reuse'",
+        )
+        .all(),
+    ).toEqual([{ name: "leases_reuse" }]);
+    expect(() =>
+      check.run(`
+      INSERT INTO leases (id, client, kind, class, pool, slot, memGiB, cpuPct,
+        createdAtS, expiresAtS, maxTtlS, lastActivityS, state)
+      VALUES ('late', 'legacy', 'check', 'small', 'p', 's', 1, 100, 100, 110, 10, 100, 'active')
+    `),
+    ).toThrow("lease workspace ownership is required");
+  }
+});
+
 // Kills: accepting a database written by a newer build, or refusing it with an
 // untyped error that hides the found and supported versions.
 test("a database newer than this build is refused with LeaseStoreError code schema-newer-than-build", () => {

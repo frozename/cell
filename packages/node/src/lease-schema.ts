@@ -120,6 +120,18 @@ const MIGRATIONS = [
     cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
     members TEXT NOT NULL CHECK (json_valid(members) AND json_type(members) = 'array')
   ) STRICT;`,
+  // Reuse bookkeeping lives on leases because its rows outlive the lease: the
+  // workspaces row is deleted at end and a workspace_gc row is a GC claim.
+  // Rows that ended before this bookkeeping existed cannot prove their tree is
+  // untouched, so the backfill marks every non-active row tainted and they are
+  // never adoptable. NULL means "not set".
+  `ALTER TABLE leases ADD COLUMN movedTo TEXT;
+  ALTER TABLE leases ADD COLUMN adoptedAtS INTEGER;
+  ALTER TABLE leases ADD COLUMN tainted INTEGER CHECK (tainted IN (0, 1));
+  ALTER TABLE leases ADD COLUMN needsRevalidation INTEGER CHECK (needsRevalidation IN (0, 1));
+  UPDATE leases SET tainted = 1 WHERE state <> 'active';
+  CREATE INDEX leases_reuse ON leases (client, kind, workspaceKey, endedAtS DESC, id DESC)
+    WHERE workspaceOwned = 1;`,
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;
@@ -180,6 +192,10 @@ type RawLease = Omit<StoredLease, "cleanupPending" | "admission" | "grant"> & {
   preemptible: unknown;
   endedAtS: unknown;
   workspaceOwned: unknown;
+  movedTo: unknown;
+  adoptedAtS: unknown;
+  tainted: unknown;
+  needsRevalidation: unknown;
   tag: unknown;
   workspaceKey: unknown;
   limits: unknown;
@@ -328,6 +344,10 @@ export function parseLease(row: unknown): StoredLease {
     preemptible,
     endedAtS: _endedAtS,
     workspaceOwned: _workspaceOwned,
+    movedTo: _movedTo,
+    adoptedAtS: _adoptedAtS,
+    tainted: _tainted,
+    needsRevalidation: _needsRevalidation,
     tag,
     workspaceKey,
     limits,

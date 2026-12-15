@@ -8,7 +8,15 @@ import type { LeaseEvent } from "../src/lease-schema.js";
 import { LeaseStoreError } from "../src/lease-store-error.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { immediate } from "../src/lease-transactions.js";
-import { clock, grant, limits, stripFixtureV5, temporaryDatabase, thrownBy } from "./fixtures.js";
+import {
+  clock,
+  grant,
+  limits,
+  stripFixtureV5,
+  stripReuseColumns,
+  temporaryDatabase,
+  thrownBy,
+} from "./fixtures.js";
 
 function withBackfilledCursors(events: LeaseEvent[], db: Database): LeaseEvent[] {
   const cursorById = db.query<{ cursor: string }, [number]>(
@@ -29,15 +37,15 @@ test("schema version is durable and newer databases are refused", () => {
   expect(store.acquire(grant, limits).granted).toBe(true);
   store.close();
   using read = new Database(fresh.path);
-  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+  expect(read.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
   const reopened = new LeaseStore(fresh.path, clock);
   expect(reopened.list("c").leases.map((lease) => lease.id)).toEqual(["a"]);
   reopened.close();
   using future = temporaryDatabase();
   using newer = new Database(future.path, { create: true });
-  newer.run("PRAGMA user_version = 10");
+  newer.run("PRAGMA user_version = 11");
   expect(() => new LeaseStore(future.path, clock)).toThrow(
-    "Unsupported lease database schema version 10",
+    "Unsupported lease database schema version 11",
   );
   const refusal = thrownBy(() => {
     new LeaseStore(future.path, clock).close();
@@ -45,10 +53,10 @@ test("schema version is durable and newer databases are refused", () => {
   expect(refusal).toBeInstanceOf(LeaseStoreError);
   if (refusal instanceof LeaseStoreError) {
     expect(refusal.code).toBe("schema-newer-than-build");
-    expect(refusal.found).toBe(10);
-    expect(refusal.supported).toBe(9);
+    expect(refusal.found).toBe(11);
+    expect(refusal.supported).toBe(10);
   }
-  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+  expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
 
@@ -205,7 +213,7 @@ test("v1 rows and outbox survive the memory and admission metadata migration", (
     lease: { memGiB: 0.25 },
   });
   expect(old.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
   migrated.close();
 });
 
@@ -223,7 +231,7 @@ test("v2 leases survive migration to a strict, lease-bound workspace table", () 
   const migrated = new LeaseStore(database.path, clock);
   expect(migrated.list(grant.client).leases).toEqual(leases);
   expect(migrated.readEvents(grant.client, 0, 10)).toEqual(withBackfilledCursors(events, old));
-  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+  expect(old.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
   expect(old.query("SELECT * FROM workspaces").all()).toEqual([]);
   old.run("PRAGMA foreign_keys = ON");
   const insert = old.query("INSERT INTO workspaces VALUES (?, '[]', ?, ?)");
@@ -242,6 +250,7 @@ test("v6 upgrades bare resources and interim exec grant envelopes to separate co
   expect(initial.acquire(envelope, limits).granted).toBe(true);
   initial.close();
   using db = new Database(database.path);
+  stripReuseColumns(db);
   db.run("ALTER TABLE leases DROP COLUMN execVerbs; PRAGMA user_version = 6");
   const verbs: SandboxExecClaimsV1["verbs"] = ["hello", "version"];
   db.run("UPDATE leases SET limits = ? WHERE id = ?", [
@@ -250,7 +259,7 @@ test("v6 upgrades bare resources and interim exec grant envelopes to separate co
   ]);
   const migrated = new LeaseStore(database.path, clock);
   try {
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
     const columns = db.query("SELECT id, limits, execVerbs FROM leases ORDER BY id");
     expect(columns.all()).toEqual([
       { id: grant.id, limits: JSON.stringify(grant.limits), execVerbs: null },
@@ -291,11 +300,12 @@ test("v7 upgrades leases to strict, lease-scoped execution IDs", () => {
   expect(initial.acquire(second, limits).granted).toBe(true);
   initial.close();
   using db = new Database(database.path);
+  stripReuseColumns(db);
   db.run("DROP TABLE IF EXISTS exec_ids; PRAGMA user_version = 7");
   const upgraded = new LeaseStore(database.path, clock);
   try {
     expect(upgraded.lookupLease(grant.id)).toMatchObject({ id: grant.id });
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
     db.run("PRAGMA foreign_keys = ON");
     const claim = db.query("INSERT INTO exec_ids (leaseId, execId) VALUES (?, ?)");
     claim.run(grant.id, "shared-id");
