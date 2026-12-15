@@ -335,3 +335,43 @@ test("ADRs 0004-0006 are accepted and record 0003's partial supersession", async
   const header = adr6Text.split("\n## ")[0] ?? "";
   expect(header).toMatch(/standalone[^\n]*custody exception[^\n]*not implemented/i);
 });
+
+// Kills: reopening settled flavour OS questions or letting section 8 grow past the three D1 open items.
+test("section 8 keeps at most three open items", async () => {
+  const source = await contract.text();
+  const section = source.split("## 8. Open issues before publication")[1]?.split("\n## 9.")[0];
+  expect(section).toBeDefined();
+  expect((section?.match(/^- /gm) ?? []).length).toBeLessThanOrEqual(3);
+  expect(section).toContain("cacheKey");
+  expect(section).toContain("offer.toolchains");
+  expect(section).toContain("darwin-native");
+  for (const settled of ["git-in", "install scripts", "AGENTS.md", "fixture"]) {
+    expect(section).not.toContain(settled);
+  }
+});
+
+// Kills: dropping a deferred item or its tracking note from section 9, or losing a settlement note.
+test("moved section 8 items stay traceable", async () => {
+  const source = await contract.text();
+  const deferred = source.split("## 9. Deferred until after production")[1] ?? "";
+  for (const item of [
+    "`git-in` ref",
+    "common-verbs",
+    "AGENTS.md",
+    "testhost executor (interpreter)",
+  ]) {
+    expect(deferred).toContain(item);
+  }
+  expect(source).toContain("outside the node contract");
+  expect(source).toContain("supersedes ADR 0003 in part");
+});
+
+// Kills: dropping a flavour's sandbox or host OS row, or the offer host-OS rule, from section 3.1.
+test("section 3.1 lists sandbox and host OS per flavour", async () => {
+  const source = await contract.text();
+  const section = source.split("### 3.1")[1]?.split("### 3.2")[0] ?? "";
+  for (const flavour of ["linux-container", "darwin-native", "linux-guest", "darwin-vm"]) {
+    expect(section).toContain(flavour);
+  }
+  expect(section).toContain("host OS of every flavour");
+});

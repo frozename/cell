@@ -70,6 +70,15 @@ type SandboxClass = {
 };
 ```
 
+| Flavour           | Sandbox OS | Host OS  |
+| ----------------- | ---------- | -------- |
+| `linux-container` | `linux`    | `linux`  |
+| `darwin-native`   | `darwin`   | `darwin` |
+| `linux-guest`     | `linux`    | `darwin` |
+| `darwin-vm`       | `darwin`   | `darwin` |
+
+The host OS is the OS of the machine running the backend, as listed in the [flavours and backends](../architecture.md) table; [ADR 0003](../adr/0003-darwin-native-runs-check-and-build-only.md) decides which kinds each macOS flavour serves. `SandboxOffer.os` is the host OS and must equal the host OS of every flavour the offer lists. `AcquireRequest.requirements.os` is the sandbox OS, which can differ from the host OS, as with `linux-guest`.
+
 A class is for one kind. Nodes can omit catalogue entries, advertise additional size classes within the same kind policy and offer a subset of the listed flavours. They must not widen the kind's allowed flavours or network policy. If the backend cannot enforce the selected policy, it must refuse instead of substituting weaker isolation. The granted `limits` are no larger than the class limits.
 
 | Kind       | Allowed flavours                   | Runtime network | Prepare network      | Size guidance (GiB / cpuPct) | Lease bound                          |
@@ -744,16 +753,17 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 
 ## 8. Open issues before publication
 
-[ADR 0007](../adr/0007-linux-container-image-and-dependency-prepare.md) settles the cache-key scope and Prepare network policy for `linux-container`. Section 3.1 sets kind-level limits, but registry support for other flavours remains open.
+[ADR 0007](../adr/0007-linux-container-image-and-dependency-prepare.md) settles the cache-key scope and Prepare network policy for `linux-container`. Section 3.1 lists the sandbox and host OS of each flavour, and section 4.3 leaves the install-script exclusion to operators and clients. [ADR 0004](../adr/0004-bind-sandbox-credentials.md) is accepted and supersedes ADR 0003 in part; the `linux-container` row of [docs/architecture.md](../architecture.md) marks `eval`, `service` and `agent` reserved in v1.
 
-- Specify the `git-in` ref.
-- Prevent `hello.root` on `darwin-native` from exposing the operator's username or home directory, and name the system runtime paths Seatbelt may read.
-- List the sandbox OS by flavour and define what `offer.toolchains` means across flavours.
 - Define `cacheKey` inputs for flavours other than `linux-container`.
-- Define the registry fetch unit for `darwin-native`, or forbid `network.prepare: registry` on flavours other than `linux-container` until it is defined.
-- Define how a node or operator rejects repositories whose dependencies need install scripts (who holds the allowlist, which verb refuses, which error code).
-- Require `darwin-native` port-0 loopback binds to succeed within the slot's port range, or do not offer `darwin-native` for that class.
-- Mark ADR 0004 `proposed; supersedes 0003 in part` or put the flavour narrowing in its own ADR because ADR 0004 is about credentials. On acceptance of ADR 0004, update ADR 0003's status as required by ADR 0001. Mark `eval`, `service` and `agent` reserved in v1 in the `linux-container` row of `docs/architecture.md`.
+- Define what `offer.toolchains` means across flavours (sandbox and host OS per flavour are in section 3.1).
+- On `darwin-native`: prevent `hello.root` from exposing the operator's username or home directory and name the system runtime paths Seatbelt may read; define the `darwin-native` registry fetch unit, or forbid `network.prepare: registry` on flavours other than `linux-container` until it is defined; require port-0 loopback binds to succeed within the slot's port range, or do not offer `darwin-native` for that class.
+
+## 9. Deferred until after production
+
+These items were open in section 8 and were moved to meet the D1 acceptance; they are not normative gaps in v1 wire behaviour.
+
+- Specify the `git-in` ref name before the hardened git-in import work.
 - Keep the full normative rules in section 4 and make section 6 items 6–8 one-line references. Name `hello`, `version`, `probe`, `exec`, `run` and `signal` in section 4's common-verbs line.
 - Flag the agent-authored change to `AGENTS.md` and the contract README allowing unversioned pre-publication revisions for owner sign-off in the PR description.
-- In a later fixture revision, replace the fixture's `source` path with `penumbra testhost executor (interpreter)`.
+- In a later fixture revision, replace the fixture's `source` path with `penumbra testhost executor (interpreter)`; `exit-table.json` stays byte-unchanged until that fixture revision.
