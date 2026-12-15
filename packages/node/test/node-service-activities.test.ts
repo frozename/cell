@@ -43,7 +43,13 @@ test("an admitted exec reserves exclusivity before runtime entry", async () => {
   const { deps, base } = configure(database.path);
   const store = new LeaseStore(database.path, () => base.state.now);
   const activities = new Activities();
-  const registry = new RuntimeRegistry(deps, store, new Set(), activities.abort.bind(activities));
+  const registry = new RuntimeRegistry(
+    deps,
+    store,
+    new Set(),
+    activities.abort.bind(activities),
+    "off",
+  );
   const { plane, transitions } = createControlPlaneWithStore(
     { ...deps, units: registry.units },
     store,
@@ -134,7 +140,7 @@ test("the lease adapter refuses a begin after shutdown starts", () => {
   const store = new LeaseStore(db.path, () => base.state.now);
   const closing = new AbortController();
   const activities = new Activities();
-  const registry = new RuntimeRegistry(deps, store, new Set(), () => undefined);
+  const registry = new RuntimeRegistry(deps, store, new Set(), () => undefined, "off");
   const adapter = createLeaseStoreAdapter(
     deps,
     store,

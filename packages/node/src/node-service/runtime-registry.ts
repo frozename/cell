@@ -11,6 +11,7 @@ import type { NodeServiceDependencies } from "./types.js";
 
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
+import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
 
 export function canProvision(kind: SandboxKind): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
@@ -38,17 +39,20 @@ export class RuntimeRegistry {
   private readonly store: LeaseStore;
   private readonly unconfirmed: ReadonlySet<string>;
   private readonly abort: AbortActivities;
+  private readonly workspaceReuse: WorkspaceReuse;
 
   constructor(
     deps: NodeServiceDependencies,
     store: LeaseStore,
     unconfirmed: ReadonlySet<string>,
     abort: AbortActivities,
+    workspaceReuse: WorkspaceReuse,
   ) {
     this.deps = deps;
     this.store = store;
     this.unconfirmed = unconfirmed;
     this.abort = abort;
+    this.workspaceReuse = workspaceReuse;
     this.publish = createWorkspacePublisher(store);
   }
 
@@ -85,24 +89,24 @@ export class RuntimeRegistry {
       return { ok: false } as const;
     }
     const options = this.deps.runtimeOptions?.(lease);
-    let workspaceRoot;
-    // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
-    this.store.workspaceGc.setOwned(leaseId, false);
-    try {
-      workspaceRoot = await backend.createWorkspace(leaseId);
-    } catch {
-      return { ok: false } as const;
-    }
-    this.store.workspaceGc.setOwned(leaseId, true);
+    const provisioned = await provisionWorkspace(
+      {
+        createWorkspace: backend.createWorkspace.bind(backend),
+        setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
+        reuse: this.workspaceReuse,
+      },
+      lease,
+    );
+    if (provisioned === undefined) return { ok: false } as const;
     const entry: Entry = {
       runtime: new LeaseRuntime({
         ...options,
         backend,
         leaseId,
-        workspaceRoot,
+        workspaceRoot: provisioned.workspaceRoot,
         kind,
         limits,
-        workspace: { origin: "fresh" },
+        workspace: { origin: provisioned.origin },
         dependencyCache: {
           client: lease.client,
           store: this.store.dependencyCache,

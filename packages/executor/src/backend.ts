@@ -1,6 +1,10 @@
 import type { Flavour } from "@cell/contract";
 
 import type { IsolationLeaseOptions, IsolationUnit } from "./exec/types.js";
+import type {
+  WorkspaceRevalidation,
+  WorkspaceRevalidationRequest,
+} from "./workspace/sync-types.js";
 
 export interface BackendProbe {
   readonly available: boolean;
@@ -33,6 +37,15 @@ export interface IsolationBackend {
   measureWorkspaceTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
   /** Idempotently remove only this lease's tree and staging residue without following links. */
   removeWorkspaceTree?(leaseId: string): Promise<void>;
+  /**
+   * Proves a retained workspace tree is safe to bind before a new lease adopts it.
+   * When omitted, cross-lease workspace reuse is DISABLED for this backend and a
+   * retained tree is never trusted. The implementation recomputes the tree's
+   * manifest in a no-follow helper process, proves the tree holds no unmanaged
+   * protected component, and maps every helper or content failure to a verdict;
+   * it does not reject.
+   */
+  revalidateWorkspace?(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation>;
 }
 
 export function needsRetirement(error: unknown): boolean {
