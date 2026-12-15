@@ -64,6 +64,18 @@ Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, 
 cap concurrent SSE streams per authenticated client. Keep operator authorization for `drain`
 separate from client credentials.
 
+`service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
+must never be exposed to clients. It rechecks eligibility inside the same write transaction
+that records the terminal state: the lease must be active, marked preemptible, of a
+preemptible kind, and holding a confirmed exec grant. A due expiry wins inside that
+transaction and is reported as `expired`. The result is `{ preempted, state }` where `state`
+is the lease's state after the call: `active` for an ineligible lease, `released` or
+`expired` for an earlier terminal transition, `unknown` for an absent id, and `preempted`
+when a preemption is committed — with `preempted: false` marking a retry after a lost
+response. The commit is durable: cleanup runs through the node's lifecycle and retries under
+`sweep()` until the backend proves the unit gone. Clients observe `preempted`
+(data-plane status 69), never `released` or `lease_invalid`.
+
 ## Client-side wiring
 
 For one selected node, `createClientDependencies` wires the SDK's pinned HTTPS control mutations
