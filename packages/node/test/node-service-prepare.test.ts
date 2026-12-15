@@ -262,12 +262,7 @@ test.each(["preempted", "released"] as const)(
     try {
       expect(await Promise.race([fake.filling.promise, preparing])).toBeInstanceOf(AbortSignal);
       if (state === "preempted") {
-        // Sweep reconciles a committed preemption, as in the exec lifecycle fixture.
-        using db = new Database(f.path);
-        db.run("UPDATE leases SET state = 'preempted', cleanupPending = 1, busy = 0 WHERE id = ?", [
-          grant.leaseId,
-        ]);
-        ending = f.service.control.sweep();
+        ending = f.service.control.preempt(grant.leaseId);
       } else {
         ending = f.service.control.release(f.base.auth({ leaseId: grant.leaseId }));
       }
