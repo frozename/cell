@@ -1,7 +1,8 @@
 # 0008. Export declared result files over the sandbox data plane
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-15
+- Note: acceptance requires the independent review and the pre-production security review (#62) that the issue names. Until both are recorded, this decision stays proposed.
 - Note: `docs/adr/` ends at 0007 and #111 plans 0008. This decision takes the next free number at merge; if #111 merges first, renumber this file and its references.
 
 ## Context
@@ -85,7 +86,7 @@ The additions are labelled `v1.1`. §2 states that v1 has no minor level and tha
 
 ### Conformance
 
-This repository records conformance data as JSON corpus files under `packages/conformance/corpus/`, not a `*.vectors.ts` module. #168 adds a `corpus/export.json` file plus the verb-enum update, covering at least: an undeclared path; the size cap; the count cap; a symlink escape; the plan digest equalling the digest of the bytes read; and export after lease expiry. Each refusal case maps to a code in the table above.
+This repository records conformance data as JSON corpus files under `packages/conformance/corpus/`, not a `*.vectors.ts` module. This draft ships `corpus/export.json` with the schemas and tests, covering at least: an undeclared path; the size cap; the count cap; a symlink escape; the plan digest equalling the digest of the bytes read, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each refusal case maps to a code in the table above. The verb-enum update and the runtime vectors land with the implementation (#168).
 
 ## Consequences
 

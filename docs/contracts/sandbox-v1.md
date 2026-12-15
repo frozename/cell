@@ -781,8 +781,8 @@ type DataPlaneVerbV11 = DataPlaneVerb | "export-plan" | "export-read";
 
 type ExportOutputs = {
   paths: string[]; // unique, ascending UTF-8 byte order, workspace-relative regular files
-  maxBytes: number; // positive integer, at most 536870912
-  maxFiles: number; // positive integer, at most the node's configured ceiling
+  maxBytes: number; // positive integer, defaults to 536870912, may only be lowered
+  maxFiles: number; // positive integer, defaults to 1024, may only be lowered
 };
 type ExportPlanFile = { path: string; sha256: string; size: number };
 type ExportPlanRequest = Request<"export-plan">;
@@ -794,6 +794,8 @@ type ExportPlanResponse = {
 type ExportReadRequest = Request<"export-read", { paths: string[] }>;
 type ExportReadResponse = { bytes: number; sha256: string };
 ```
+
+`outputs.maxBytes` defaults to 536870912, the existing 512 MiB transfer cap, and `outputs.maxFiles` defaults to 1024. A declaration may lower either bound but never raise it above the defaults; a node may configure lower defaults under its own quota.
 
 `sandbox.acquire` gains an optional `outputs: ExportOutputs` field. The node binds the declaration to the lease record, and the lease's signed exec claims carry `export-plan` and `export-read` only when both grant gates pass: the kind is `check`, whose verb eligibility admits the verbs, and the class sets `export: true`. `SandboxClass` gains an optional boolean `export`, default `false`; a class never exceeds its kind's eligibility. An acquire that declares `outputs` for a class that does not carry the export grant is a malformed request and fails the `sandbox.acquire` procedure with the standard tRPC `BAD_REQUEST` envelope, which section 4.7 maps to `client_error`. No new control-plane refusal code is introduced.
 
@@ -829,6 +831,6 @@ An acquire that declares `outputs` for a class without the export grant fails as
 
 ### 10.5 Conformance
 
-Conformance data lives in the JSON corpus files under `packages/conformance/corpus/`, extended by the implementation issue. The corpus must cover at least: an undeclared path in the read selection; the `maxBytes` cap; the `maxFiles` cap; a symlink escape; the plan digest equalling the digest of the bytes read; and export after lease expiry. Each refusal maps to a named code in 10.4. A test must also assert that no kind grants the export verbs by default.
+Conformance data lives in the JSON corpus files under `packages/conformance/corpus/`. This draft ships `corpus/export.json`, which covers at least: an undeclared path in the read selection; the `maxBytes` cap; the `maxFiles` cap; a symlink escape; the plan digest equalling the digest of the bytes read, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each refusal maps to a named code in 10.4. A test also asserts that no kind grants the export verbs by default. The implementation issue (#168) extends the corpus with runtime vectors once the verbs exist.
 
 Enabling the grant waits on the implementation (#168) and on the pre-production security review (#62), which must cover the new verbs and the class field. This section ships nothing enabled.

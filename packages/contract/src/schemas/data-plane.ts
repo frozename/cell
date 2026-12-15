@@ -60,7 +60,7 @@ function unmanagedSourcePath(value: string): boolean {
   return value.split("/").every(isSourceComponent);
 }
 
-const workspacePath = z
+export const workspacePath = z
   .string()
   .refine(
     (value) => isPosixText(value) && value.split("/").every(isComponent),
@@ -81,7 +81,7 @@ function compareBytes(left: Uint8Array, right: Uint8Array): number {
   return left.length - right.length;
 }
 
-function sortedPaths(paths: readonly string[]): boolean {
+export function sortedPaths(paths: readonly string[]): boolean {
   const encoder = new TextEncoder();
   let previous: Uint8Array | undefined;
   for (const path of paths) {
