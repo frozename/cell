@@ -211,33 +211,55 @@ test("returns promptly after a clean exit without waiting out the relay grace", 
   }
 });
 
+// The descendant holds the relay FIFO for this long; the wrapper's relay bound counts
+// iterations, so its wall time scales with process-spawn latency on the runner. The
+// test therefore asserts the bound fires before the descendant's hold ends, not under
+// a fixed wall-clock margin.
+const DESCENDANT_HOLD_S = 10;
+const DESCENDANT_HOLD_MS = DESCENDANT_HOLD_S * 1000;
+// The process timeout can never stand in for the relay bound being proven.
+const PROCESS_TIMEOUT_ALLOWANCE_MS = 5_000;
+
 // Kills: a descendant holding a relay FIFO open ends the drain before the relay bound.
-test("still bounds and marks streams held open by a descendant", async () => {
-  const root = await mkdtemp(join(tmpdir(), "cell-grace-bound-"));
-  try {
-    const wrapper = EXEC_WRAPPER.replaceAll(
-      "/sys/fs/cgroup/cpu.stat",
-      join(root, "cpu.stat"),
-    ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
-    for (const shell of ["/bin/sh", "/bin/dash"]) {
-      const startedAt = performance.now();
-      const result = await runPodmanProcess({
-        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "(sleep 3) & echo hi"],
-        env: { PATH: "/usr/bin:/bin" },
-        metricsMarker: "nonce",
-        streamsClosedMarker: "nonce:streams-closed",
-        timeoutMs: 5000,
-      });
-      const elapsed = performance.now() - startedAt;
-      expect(elapsed).toBeLessThan(1500);
-      expect(result.streamsClosedByBound).toBe(true);
-      expect(result.code).toBe(0);
-      expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+test(
+  "still bounds and marks streams held open by a descendant",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "cell-grace-bound-"));
+    try {
+      const wrapper = EXEC_WRAPPER.replaceAll(
+        "/sys/fs/cgroup/cpu.stat",
+        join(root, "cpu.stat"),
+      ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+      for (const shell of ["/bin/sh", "/bin/dash"]) {
+        const startedAt = performance.now();
+        const result = await runPodmanProcess({
+          argv: [
+            shell,
+            "-c",
+            wrapper,
+            "cell-exec",
+            "nonce",
+            "/bin/sh",
+            "-c",
+            `(sleep ${String(DESCENDANT_HOLD_S)}) & echo hi`,
+          ],
+          env: { PATH: "/usr/bin:/bin" },
+          metricsMarker: "nonce",
+          streamsClosedMarker: "nonce:streams-closed",
+          timeoutMs: DESCENDANT_HOLD_MS + PROCESS_TIMEOUT_ALLOWANCE_MS,
+        });
+        const elapsed = performance.now() - startedAt;
+        expect(elapsed).toBeLessThan(DESCENDANT_HOLD_MS);
+        expect(result.streamsClosedByBound).toBe(true);
+        expect(result.code).toBe(0);
+        expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+  },
+  2 * (DESCENDANT_HOLD_MS + PROCESS_TIMEOUT_ALLOWANCE_MS),
+);
 
 // Kills: memory peak is read without resetting and retaining the cgroup file descriptor.
 test("resets memory peak on the descriptor used to read the invocation peak", () => {

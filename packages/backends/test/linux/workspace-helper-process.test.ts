@@ -1,4 +1,9 @@
-import type { ArchiveEntry, IsolationUnit, WorkspaceApplier } from "@cell/executor";
+import type {
+  ArchiveEntry,
+  IsolationUnit,
+  PrepareWorkspacePublication,
+  WorkspaceApplier,
+} from "@cell/executor";
 
 import { SyncLeaseInvalid, SyncReject, SyncUnavailable } from "@cell/executor";
 import { expect, mock, test } from "bun:test";
@@ -213,23 +218,39 @@ test("the configured deadline aborts staging before publication", async () => {
   }
 }, 4_000);
 
+// The configured staging deadline, sized so a slow hosted runner can spawn the
+// helper and reach the ready byte within it (300 ms was observed too short on a
+// hosted macOS runner).
+const HELPER_STARTUP_ALLOWANCE_MS = 1_500;
+// The worker keeps running this long past a full deadline after signalling ready,
+// so publication always ends after the staging deadline has expired. This holds
+// however quickly the ready byte arrives, because the wait alone is longer than
+// the deadline.
+const PUBLICATION_BEYOND_DEADLINE_MS = 500;
+
 // Kills: keeping the staging deadline armed while the worker publishes or the manifest commits.
 test("publication and manifest commit may run beyond the staging deadline", async () => {
-  const state = await setup("printf '\\002'; /bin/sleep 0.55; exit 0", 300);
+  const state = await setup(undefined, HELPER_STARTUP_ALLOWANCE_MS);
   try {
     const signal = new AbortController().signal;
     if (state.applier.applyBatch === undefined) throw new Error("missing transaction support");
     let committed = false;
     const result = await failure(
-      state.applier.applyBatch(["old"], [], signal, () =>
-        Promise.resolve({
-          admit: () => true,
-          commit: async (active) => {
-            expect(active.aborted).toBe(false);
-            expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toBeNull();
-            committed = true;
-          },
-        }),
+      state.applier.applyBatch(
+        ["old"],
+        [],
+        signal,
+        async (): ReturnType<PrepareWorkspacePublication> => {
+          await Bun.sleep(HELPER_STARTUP_ALLOWANCE_MS + PUBLICATION_BEYOND_DEADLINE_MS);
+          return {
+            admit: () => true,
+            commit: async (active): Promise<void> => {
+              expect(active.aborted).toBe(false);
+              expect((await readFile(state.argvLog, "utf8")).match(/^unpause$/gm)).toBeNull();
+              committed = true;
+            },
+          };
+        },
       ),
     );
     expect(result).toBeUndefined();
@@ -238,7 +259,7 @@ test("publication and manifest commit may run beyond the staging deadline", asyn
   } finally {
     await cleanup(state.root);
   }
-});
+}, 10_000);
 
 // Kills: mapping helper exit 22 to a generic infrastructure failure.
 test("helper cancellation exits as lease invalid even when the incoming signal is live", async () => {
