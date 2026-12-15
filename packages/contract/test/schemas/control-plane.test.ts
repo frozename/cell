@@ -394,8 +394,16 @@ test.each(cases)("%s accepts only its documented control-plane shape", (name, va
 
 // Kills: dropping any allowed nested enum value from the control plane.
 test("control-plane enums accept every documented value", () => {
-  for (const os of ["linux", "darwin"]) {
-    expect(contract.SandboxOfferSchema.safeParse({ ...offer, os }).success).toBe(true);
+  for (const os of ["linux", "darwin"] as const) {
+    const value =
+      os === "darwin"
+        ? {
+            ...offer,
+            flavours: ["darwin-native"],
+            classes: [{ ...sandboxClass, flavours: ["darwin-native"] }],
+          }
+        : offer;
+    expect(contract.SandboxOfferSchema.safeParse({ ...value, os }).success).toBe(true);
   }
   for (const swapTrend of ["falling", "steady", "rising"]) {
     const value = { ...offer, host: { ...offer.host, swapTrend } };
@@ -418,6 +426,44 @@ test("control-plane enums accept every documented value", () => {
   for (const reason of ["Expired", "Unknown"]) {
     expect(contract.RenewResponseSchema.safeParse({ ok: false, reason }).success).toBe(true);
   }
+});
+
+// Kills: offering a flavour on a host OS it does not run on, or dropping a flavour from the host-OS table.
+test("an offer's os must be the host OS of every offered flavour", () => {
+  const darwinNative = { ...sandboxClass, flavours: ["darwin-native"] };
+  const linuxGuest = {
+    ...sandboxClass,
+    id: "term-s",
+    kind: "terminal",
+    flavours: ["linux-guest"],
+    maxTtlS: 120,
+  };
+  for (const value of [
+    { ...offer, os: "darwin" },
+    { ...offer, flavours: ["darwin-native"], classes: [darwinNative] },
+    { ...offer, flavours: ["linux-guest"], kinds: ["terminal"], classes: [linuxGuest] },
+  ]) {
+    expect(contract.SandboxOfferSchema.safeParse(value).success).toBe(false);
+  }
+  expect(
+    contract.SandboxOfferSchema.safeParse({
+      ...offer,
+      os: "darwin",
+      flavours: ["darwin-native"],
+      classes: [darwinNative],
+    }).success,
+  ).toBe(true);
+});
+
+// Kills: mapping a flavour to the wrong host OS or omitting a contract flavour from the host table.
+test("every flavour has its host OS", () => {
+  expect(Object.keys(contract.FLAVOUR_HOST_OS).sort()).toEqual([...contract.FLAVOURS].sort());
+  expect(contract.FLAVOUR_HOST_OS).toEqual({
+    "linux-container": "linux",
+    "darwin-native": "darwin",
+    "linux-guest": "darwin",
+    "darwin-vm": "darwin",
+  });
 });
 
 // Kills: dropping a procedure, publishing an extra procedure, or wiring renewal to lease release.

@@ -10,6 +10,7 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
     expect(await state.backend.probe()).toEqual({
       available: true,
       detail: "rootless Podman with cgroup v2",
+      storageLimit: "unenforced",
     });
     const argv = (await readFile(state.argvLog, "utf8")).split("\n");
     expect(argv).toContain("--image-volume=ignore");

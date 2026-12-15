@@ -1,7 +1,9 @@
 # 0006. Close the v1 node service contract
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-09
+- Accepted: 2026-12-14
+- Note: the standalone single-host custody exception is not implemented; `@cell/standalone` does not exist yet. `@cell/node` has since shipped.
 
 ## Context
 

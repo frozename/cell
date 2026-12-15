@@ -136,11 +136,14 @@ test("streams an addressed invocation with time beyond the executor deadline", a
     await writer.close();
     expect(await child.exited).toEqual({ rc: 0, cpuS: 0, peakRssKiB: 0 });
     expect(await Bun.file(state.stdinLog).bytes()).toEqual(Uint8Array.of(0, 1, 2, 255));
-    expect(await podmanArgs(state)).toContain("\n--workdir\n/workspace/sub\n--env\nCI\n");
+    const args = await podmanArgs(state);
+    expect(args).toContain("\n--workdir\n/workspace/sub\n--env-file\n");
+    expect(await readFile(state.envFileLog, "utf8")).toBe("CI=1\n");
     const marker = createHash("sha256").update(execId).digest("hex");
     expect(await Bun.file(state.envLog).text()).toContain(
       `SANDBOX_INVOCATION=cell-exec-${marker}\0`,
     );
+    expect(await Bun.file(state.envLog).text()).not.toContain("CI=1");
     await unit.kill(execId);
     expect(await podmanArgs(state)).toContain(`\ncell-reap\ncell-exec-${marker}\n`);
   } finally {

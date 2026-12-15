@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildBundle,
   buildCompiled,
+  buildCompiledBytecode,
   installBun,
   privateInstallDir,
   run,
@@ -16,7 +17,7 @@ import {
 
 const main = fileURLToPath(new URL("./helper-compile-main.ts", import.meta.url));
 const timeout = 60_000;
-const modes = ["compiled", "bundled"] as const;
+const modes = ["compiled", "bundled", "bytecode"] as const;
 type Mode = (typeof modes)[number];
 
 let dir = "";
@@ -31,13 +32,18 @@ function bundled(dir: string): string[] {
   return [join(dir, "bun"), "--no-env-file", "--config=/dev/null", join(dir, "host.js")];
 }
 
-const prefix = { compiled, bundled };
+function bytecode(dir: string): string[] {
+  return [join(dir, "host-bytecode")];
+}
+
+const prefix = { compiled, bundled, bytecode };
 
 beforeAll(async () => {
   dir = privateInstallDir("cell-helper-compile-");
   const entry = writeHostEntry(dir, main, { wired: true });
   await buildCompiled(entry, join(dir, "host"));
   await buildBundle(entry, join(dir, "host.js"));
+  await buildCompiledBytecode(entry, join(dir, "host-bytecode"));
   installBun(dir);
   plant = join(dir, "plant");
   preloadMarker = join(dir, "preload-ran");
@@ -189,6 +195,8 @@ test.each(modes)(
       const entry = writeHostEntry(fresh, main, { wired: true });
       if (mode === "compiled") {
         await buildCompiled(entry, join(fresh, "host"));
+      } else if (mode === "bytecode") {
+        await buildCompiledBytecode(entry, join(fresh, "host-bytecode"));
       } else {
         await buildBundle(entry, join(fresh, "host.js"));
         installBun(fresh);

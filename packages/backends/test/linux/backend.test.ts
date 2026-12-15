@@ -140,9 +140,12 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
     expect(argv).toContain(shellPayload);
     expect(argv).toContain(";");
     expect(argv).toContain("SANDBOX_INVOCATION");
+    const envFileIndex = argv.indexOf("--env-file");
+    expect(envFileIndex).toBeGreaterThanOrEqual(0);
+    expect(await readFile(state.envFileLog, "utf8")).toBe("CI=approved-value\n");
+    expect(await Bun.file(argv[envFileIndex + 1] ?? "").exists()).toBe(false);
     expect(environment.sort()).toEqual(
       [
-        `CI=approved-value`,
         `CONTAINERS_CONF=${join(state.root, "podman", "containers.conf")}`,
         `HOME=${join(state.root, "podman", "home")}`,
         `XDG_CONFIG_HOME=${join(state.root, "podman", "config")}`,
@@ -410,8 +413,8 @@ test("retires a terminal lease when bounded invocation cleanup times out", async
   }
 });
 
-// Kills: a configured env allowlist lets user values alter the host Podman client environment.
-test("rejects host-affecting client environment keys despite configured allowlisting", async () => {
+// Kills: a host-affecting envAllowlist entry is accepted at backend construction.
+test("refuses a host-affecting command environment allowlist at startup", async () => {
   const keys = [
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
@@ -428,27 +431,34 @@ test("rejects host-affecting client environment keys despite configured allowlis
     "SHELL",
     "IFS",
     "SANDBOX_INVOCATION",
+    "STORAGE_OPTS",
+    "HTTPS_PROXY",
   ];
-  const state = await harness({ envAllowlist: keys });
+  for (const key of keys) {
+    expect(await rejectionReason(harness({ envAllowlist: ["CI", key] }))).toContain(
+      "invalid command environment allowlist",
+    );
+  }
+});
+
+// Kills: the per-exec allowlist check accepts a name the operator never allowed.
+test("rejects a client environment key outside the allowlist", async () => {
+  const state = await harness({ envAllowlist: ["CI"] });
   try {
-    await state.backend.createUnit({ leaseId: "unit-host-env", kind: "terminal", limits, image });
-    await state.backend.startUnit("unit-host-env");
-    for (const key of keys) {
-      expect(
-        await rejectionReason(
-          state.backend.execUnit({
-            leaseId: "unit-host-env",
-            execId: "host-env-inv",
-            argv: ["tool"],
-            cwd: ".",
-            env: { [key]: "blocked" },
-            stdin: null,
-            limits,
-            signal: new AbortController().signal,
-          }),
-        ),
-      ).toContain("invalid command environment or arguments");
-    }
+    expect(
+      await rejectionReason(
+        state.backend.execUnit({
+          leaseId: "unit-no-env",
+          execId: "no-env-inv",
+          argv: ["tool"],
+          cwd: ".",
+          env: { NOT_ALLOWLISTED: "blocked" },
+          stdin: null,
+          limits,
+          signal: new AbortController().signal,
+        }),
+      ),
+    ).toContain("invalid command environment or arguments");
   } finally {
     await cleanup(state.root);
   }

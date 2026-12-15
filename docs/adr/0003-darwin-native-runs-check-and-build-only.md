@@ -1,6 +1,6 @@
 # 0003. darwin-native runs check and build kinds only in v1
 
-- Status: accepted
+- Status: accepted; superseded in part by 0004
 - Date: 2026-12-08
 
 ## Context

@@ -10,13 +10,18 @@ import {
   runClient,
   type RunClientDependencies,
 } from "@cell/sdk";
+import { readFileSync } from "node:fs";
+import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
-import { fixtureFs } from "./fixture.js";
+import { bulkDirectory, commitFixture, fixtureFs } from "./fixture.js";
 
 export const clientId = "e2e-client";
 export const ciTotalP50MaxS = 5;
 export const ciCellOverheadP50MaxS = 1;
+export const ciTotalP90MaxS = 10;
 const productionP50MaxS = 1;
+const productionP90MaxS = 1.5;
 const lifecyclesPerRun = 2;
 const discarded = 2;
 
@@ -34,10 +39,14 @@ type WarmVerb = (typeof warmVerbs)[number];
 type Verb = WarmVerb | "renew" | "signal";
 type Timings = Partial<Record<Verb, number>>;
 
+export type SpawnSource = { readonly read: () => readonly string[] };
+
 type Recorder = {
   readonly verbs: Timings;
   readonly exchanges: DataPlaneVerb[];
   readonly granted: Set<string>;
+  readonly spawnSource?: SpawnSource;
+  spawns?: Partial<Record<Verb, Record<string, number>>>;
   childS?: number;
   syncApplyBytes?: number;
 };
@@ -49,21 +58,35 @@ export type RunSample = {
   totalS: number;
   verbs: Timings;
   exchanges: readonly DataPlaneVerb[];
+  spawns?: Partial<Record<Verb, Record<string, number>>>;
   childS?: number;
   syncApplyBytes?: number;
   cacheHit?: boolean;
 };
 
-export function recorder(granted = new Set<string>()): Recorder {
-  return { verbs: {}, exchanges: [], granted };
+export function recorder(granted = new Set<string>(), spawnSource?: SpawnSource): Recorder {
+  return {
+    verbs: {},
+    exchanges: [],
+    granted,
+    ...(spawnSource === undefined ? {} : { spawnSource, spawns: {} }),
+  };
 }
 
 async function time<T>(record: Recorder, verb: Verb, call: () => Promise<T>): Promise<T> {
   const start = performance.now();
+  const spawnsBefore = record.spawnSource?.read().length;
   try {
     return await call();
   } finally {
     record.verbs[verb] = (record.verbs[verb] ?? 0) + (performance.now() - start) / 1000;
+    if (spawnsBefore !== undefined) {
+      // Runs are sequential, so everything appended between the verb's start and end is its own.
+      for (const subcommand of record.spawnSource?.read().slice(spawnsBefore) ?? []) {
+        const counts = ((record.spawns ??= {})[verb] ??= {});
+        counts[subcommand] = (counts[subcommand] ?? 0) + 1;
+      }
+    }
   }
 }
 
@@ -196,8 +219,9 @@ export async function recordRun(
   argv: readonly string[],
   config: ClientConfig,
   granted: Set<string>,
+  spawnSource?: SpawnSource,
 ): Promise<RunSample> {
-  const record = recorder(granted);
+  const record = recorder(granted, spawnSource);
   let stdout = "";
   let stderr = "";
   const deps = clientDependencies(
@@ -223,6 +247,7 @@ export async function recordRun(
     totalS,
     verbs: record.verbs,
     exchanges: record.exchanges,
+    ...(record.spawns === undefined ? {} : { spawns: record.spawns }),
     ...(record.childS === undefined ? {} : { childS: record.childS }),
     ...(record.syncApplyBytes === undefined ? {} : { syncApplyBytes: record.syncApplyBytes }),
     ...(cacheHit === undefined ? {} : { cacheHit }),
@@ -268,8 +293,10 @@ function roundS(value: number): number {
 type Stats = { p50S: number; p90S: number; maxS: number };
 type Baseline = { cycleS: number; execS: number };
 type Host = { parallelism: number; podman: string };
+// v2 keeps every v1 field with the same meaning and adds the p90 overhead number, the two
+// p90 gates and the per-verb podman spawn counts.
 type OverheadReport = {
-  schema: "cell-e2e-overhead/v1";
+  schema: "cell-e2e-overhead/v2";
   samples: number;
   discarded: number;
   verbs: Record<string, Stats>;
@@ -279,11 +306,16 @@ type OverheadReport = {
   syncApplyBytes: number;
   baseline: Baseline & { lifecyclesPerRun: number };
   cellOverheadP50S: number;
+  cellOverheadP90S: number;
+  podmanSpawns?: Partial<Record<WarmVerb, Record<string, number>>>;
   gates: {
     ciTotalP50MaxS: number;
     ciCellOverheadP50MaxS: number;
+    ciTotalP90MaxS: number;
     productionP50MaxS: number;
+    productionP90MaxS: number;
     productionGateMet: boolean;
+    productionP90GateMet: boolean;
   };
   host: Host;
 };
@@ -301,6 +333,31 @@ function metric(value: number | undefined, name: string): number {
   return value;
 }
 
+function warmSpawns(
+  warm: readonly RunSample[],
+): Partial<Record<WarmVerb, Record<string, number>>> | undefined {
+  if (!warm.some((sample) => sample.spawns !== undefined)) return undefined;
+  const spawns: Partial<Record<WarmVerb, Record<string, number>>> = {};
+  for (const verb of warmVerbs) {
+    const names = new Set<string>();
+    for (const sample of warm) {
+      for (const name of Object.keys(sample.spawns?.[verb] ?? {})) {
+        names.add(name);
+      }
+    }
+    spawns[verb] = Object.fromEntries(
+      [...names].sort().map((name) => [
+        name,
+        percentile(
+          warm.map((sample) => sample.spawns?.[verb]?.[name] ?? 0),
+          0.5,
+        ),
+      ]),
+    );
+  }
+  return spawns;
+}
+
 export function overheadReport(
   samples: readonly RunSample[],
   baseline: Baseline,
@@ -315,8 +372,9 @@ export function overheadReport(
     (sample, index) => metric(sample.verbs.exec, "exec") - metric(child[index], "childS"),
   );
   const totalS = stats(warm.map((sample) => sample.totalS));
+  const podmanSpawns = warmSpawns(warm);
   return {
-    schema: "cell-e2e-overhead/v1",
+    schema: "cell-e2e-overhead/v2",
     samples: warm.length,
     discarded,
     verbs,
@@ -333,12 +391,124 @@ export function overheadReport(
       lifecyclesPerRun,
     },
     cellOverheadP50S: roundS(totalS.p50S - (lifecyclesPerRun * baseline.cycleS + baseline.execS)),
+    cellOverheadP90S: roundS(totalS.p90S - (lifecyclesPerRun * baseline.cycleS + baseline.execS)),
+    ...(podmanSpawns === undefined ? {} : { podmanSpawns }),
     gates: {
       ciTotalP50MaxS,
       ciCellOverheadP50MaxS,
+      ciTotalP90MaxS,
       productionP50MaxS,
+      productionP90MaxS,
       productionGateMet: totalS.p50S < productionP50MaxS,
+      productionP90GateMet: totalS.p90S < productionP90MaxS,
     },
     host,
+  };
+}
+
+/** First positional after argv0 and the global flags: --root/--runroot take a value, other --flags stand alone. */
+export function podmanSubcommand(argv: readonly string[]): string | undefined {
+  let index = 1;
+  while (index < argv.length) {
+    const token = argv[index];
+    if (token === "--root" || token === "--runroot") {
+      index += 2;
+    } else if (token?.startsWith("--") !== true) {
+      return token;
+    } else {
+      index += 1;
+    }
+  }
+  return undefined;
+}
+
+function spawnLogSubcommands(log: string): readonly string[] {
+  let text: string;
+  try {
+    text = readFileSync(log, "utf8");
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+    throw error;
+  }
+  const subcommands: string[] = [];
+  for (const line of text.split("\n")) {
+    if (line.length === 0) continue;
+    const subcommand = podmanSubcommand(line.split("\0").filter((part) => part.length > 0));
+    if (subcommand !== undefined) subcommands.push(subcommand);
+  }
+  return subcommands;
+}
+
+export async function podmanSpawnLog(
+  dir: string,
+  realPodman: string,
+): Promise<{ path: string; source: SpawnSource }> {
+  await mkdir(dir, { recursive: true });
+  const log = join(dir, "calls.log");
+  const path = join(dir, "podman");
+  // The wrapper logs its own argv (NUL-separated, one invocation per line) then execs real podman.
+  // The log starts empty so a reused directory cannot mix calls from an earlier run.
+  await writeFile(log, "");
+  await writeFile(
+    path,
+    "#!/bin/sh\n" +
+      "{ printf '%s\\0' \"$0\" \"$@\"; printf '\\n'; } >> '" +
+      log +
+      "'\n" +
+      "exec '" +
+      realPodman +
+      '\' "$@"\n',
+  );
+  await chmod(path, 0o755);
+  return {
+    path,
+    source: {
+      read: (): readonly string[] => spawnLogSubcommands(log),
+    },
+  };
+}
+
+export type TwoLeaseRun = {
+  rc: number;
+  totalS: number;
+  syncApplyBytes?: number;
+  spawns?: Partial<Record<Verb, Record<string, number>>>;
+};
+
+export type TwoLeaseReport = {
+  schema: "cell-e2e-two-lease/v1";
+  files: number;
+  leases: [TwoLeaseRun, TwoLeaseRun];
+};
+
+function leaseRun(sample: RunSample): TwoLeaseRun {
+  return {
+    rc: sample.rc,
+    totalS: sample.totalS,
+    ...(sample.syncApplyBytes === undefined ? {} : { syncApplyBytes: sample.syncApplyBytes }),
+    ...(sample.spawns === undefined ? {} : { spawns: sample.spawns }),
+  };
+}
+
+export async function twoLeaseScenario(
+  worktree: string,
+  config: ClientConfig,
+  granted: Set<string>,
+  spawnSource?: SpawnSource,
+): Promise<TwoLeaseReport> {
+  const run = (): Promise<RunSample> =>
+    recordRun(cli(worktree, "test", ["/bin/true"]), config, granted, spawnSource);
+  const first = await run();
+  const bulk = join(worktree, bulkDirectory);
+  const names = (await readdir(bulk)).sort();
+  const changed = names[0];
+  if (changed === undefined) throw new Error("Two-lease scenario found no bulk files");
+  await writeFile(join(bulk, changed), "changed\n");
+  await commitFixture(worktree, "change one bulk file");
+  const second = await run();
+  return {
+    schema: "cell-e2e-two-lease/v1",
+    files: names.length,
+    leases: [leaseRun(first), leaseRun(second)],
   };
 }
