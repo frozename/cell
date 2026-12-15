@@ -79,3 +79,32 @@ export interface WorkspaceApplier {
 export interface ArchiveReader {
   read(signal?: AbortSignal): Promise<{ bytes: number; entries: readonly ArchiveEntry[] }>;
 }
+
+export type WorkspaceTaintReason =
+  "protected-component" | "escaping-symlink" | "hardlink" | "special-file" | "setuid";
+
+export type WorkspaceUnprovenReason =
+  | "inspector-failed"
+  | "inspector-timeout"
+  | "budget-exceeded"
+  | "manifest-unreadable"
+  | "publish-pending";
+
+/**
+ * The outcome of revalidating a retained workspace tree before a new lease binds it.
+ * The manifest is always recomputed from disk by the no-follow helper; a stored
+ * manifest is only compared against, never trusted.
+ */
+export type WorkspaceRevalidation =
+  | { readonly verdict: "clean"; readonly manifest: readonly ManifestEntry[] }
+  | { readonly verdict: "drift"; readonly manifest: readonly ManifestEntry[] }
+  | { readonly verdict: "tainted"; readonly reason: WorkspaceTaintReason; readonly path: string }
+  | { readonly verdict: "unproven"; readonly reason: WorkspaceUnprovenReason };
+
+export interface WorkspaceRevalidationRequest {
+  readonly leaseId: string;
+  /** The stored manifest; parsed here and never trusted. */
+  readonly manifest: unknown;
+  /** Member directories with a managed node_modules view; the root view is always managed. */
+  readonly managedViews: readonly string[];
+}
