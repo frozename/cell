@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -183,6 +183,14 @@ test("runs the primary under dash when memory.peak cannot be opened", async () =
   }
 });
 
+// These mirror the relay poll bound in exec-wrapper.ts: at most RELAY_POLL_MAX_TICKS
+// ticks of RELAY_POLL_TICK_S seconds each, so a clean exit must finish well under
+// RELAY_GRACE_S of wrapper sleep. The test counts the sleeps through a PATH shim
+// instead of timing them, so runner speed cannot flake the bound.
+const RELAY_POLL_MAX_TICKS = 20;
+const RELAY_POLL_TICK_S = 0.01;
+const RELAY_GRACE_S = RELAY_POLL_MAX_TICKS * RELAY_POLL_TICK_S;
+
 // Kills: a fixed post-exit sleep pays the full relay grace even when the relays already exited.
 test("returns promptly after a clean exit without waiting out the relay grace", async () => {
   const root = await mkdtemp(join(tmpdir(), "cell-grace-"));
@@ -191,20 +199,37 @@ test("returns promptly after a clean exit without waiting out the relay grace", 
       "/sys/fs/cgroup/cpu.stat",
       join(root, "cpu.stat"),
     ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+    const sleepLog = join(root, "sleep.log");
+    const realSleep = Bun.which("sleep", { PATH: "/usr/bin:/bin" });
+    if (realSleep === null) throw new Error("sleep not found on the test PATH");
+    const shimDir = join(root, "bin");
+    await mkdir(shimDir);
+    const shimPath = join(shimDir, "sleep");
+    await writeFile(
+      shimPath,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sleepLog}'\nexec '${realSleep}' "$@"\n`,
+    );
+    await chmod(shimPath, 0o755);
     for (const shell of ["/bin/sh", "/bin/dash"]) {
-      const startedAt = performance.now();
+      await writeFile(sleepLog, "");
       const result = await runPodmanProcess({
         argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo hi"],
-        env: { PATH: "/usr/bin:/bin" },
+        env: { PATH: `${shimDir}:/usr/bin:/bin` },
         metricsMarker: "nonce",
         streamsClosedMarker: "nonce:streams-closed",
         timeoutMs: 3000,
       });
-      const elapsed = performance.now() - startedAt;
       expect(result.code).toBe(0);
       expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
       expect(new TextDecoder().decode(result.stderr)).not.toContain("streams-closed");
-      expect(elapsed).toBeLessThan(120);
+      const sleepSeconds = (await readFile(sleepLog, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => Number(line));
+      expect(sleepSeconds.length).toBeLessThan(RELAY_POLL_MAX_TICKS);
+      expect(sleepSeconds.reduce((total, seconds) => total + seconds, 0)).toBeLessThan(
+        RELAY_GRACE_S,
+      );
     }
   } finally {
     await rm(root, { recursive: true, force: true });
