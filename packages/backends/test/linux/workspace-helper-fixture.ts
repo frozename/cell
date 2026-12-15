@@ -244,6 +244,29 @@ function traceDirectories(fs: WorkspaceFilesystem, trace: string, onEntry: () =>
   };
 }
 
+function recordHeaderInput(): { read: () => ReadableStream<Uint8Array>; close: () => void } {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const sink = join(dirname(path), "helper-stdin");
+  return {
+    read: (): ReadableStream<Uint8Array> => {
+      const upstream = Bun.stdin.stream().getReader();
+      return new ReadableStream<Uint8Array>({
+        async pull(controller): Promise<void> {
+          const item = await upstream.read();
+          if (item.done) {
+            controller.close();
+            return;
+          }
+          await appendFile(sink, item.value);
+          controller.enqueue(item.value);
+        },
+      });
+    },
+    close: (): void => undefined,
+  };
+}
+
 function fixtureInput(): { read: () => ReadableStream<Uint8Array>; close: () => void } {
   let close = (): void => undefined;
   return {
@@ -296,7 +319,12 @@ function tracedRemoval(
 
 if (import.meta.main) {
   const scenario = Bun.argv[5];
-  const input = scenario?.startsWith("removal-cancel-") === true ? fixtureInput() : undefined;
+  const input =
+    scenario === "record-header"
+      ? recordHeaderInput()
+      : scenario?.startsWith("removal-cancel-") === true
+        ? fixtureInput()
+        : undefined;
   await workspaceHelperMain(
     () => {
       const fs = portableWorkspaceFilesystem();

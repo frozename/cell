@@ -259,7 +259,7 @@ function unshareResponse(settings: HarnessSettings): string {
         case "$6" in
           measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
         esac
-        if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        case "$6" in apply|publish) ${settings.workspaceHelperScript ?? ":"} ;; esac
         if [ "$6" = inspect ]; then ${settings.workspaceInspectScript ?? ":"}; fi
         if [ "$6" = revalidate ]; then ${settings.workspaceRevalidateScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi

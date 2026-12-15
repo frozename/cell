@@ -72,6 +72,9 @@ export class WorkspaceRemovalTree {
       throw new SyncReject();
   }
 
+  // Callers refuse removes that reach a managed dependency view: the helper
+  // cannot see the container's view binds under `podman unshare`, so a
+  // protected-named child here is ordinary unprotected content, not a mount.
   async remove(parentFd: number, name: string | Buffer): Promise<void> {
     this.check();
     if (this.fs.removeEntry(parentFd, name, true)) return;
@@ -84,8 +87,6 @@ export class WorkspaceRemovalTree {
       await this.checkMount(fd);
       const { maxBatchEntries } = this;
       const names = await readSourceNames(this.fs, fd, (child) => {
-        // §4.2 requires detaching managed views. Until supported, reject rather than remove protected content.
-        if (protectedComponent(child.toString("latin1"))) throw new SyncReject();
         if (++this.entries > maxBatchEntries) throw new SyncQuota();
         this.check();
         // Descendants of a removed directory need not be representable as manifest paths.

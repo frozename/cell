@@ -25,7 +25,10 @@ import "./workspace-clear-timeout-case.js";
 
 type Quota = { bytes: number; entries: number };
 
-async function fixture(remaining?: () => Quota): Promise<{
+async function fixture(
+  remaining?: () => Quota,
+  workspaceHelperScript?: string,
+): Promise<{
   backend: Awaited<ReturnType<typeof harness>>["backend"];
   root: string;
   workspace: string;
@@ -34,7 +37,11 @@ async function fixture(remaining?: () => Quota): Promise<{
   unit: IsolationUnit;
   applier: WorkspaceApplier;
 }> {
-  const state = await harness({ workspaceSync: true, delaySeconds: 1 });
+  const state = await harness({
+    workspaceSync: true,
+    delaySeconds: 1,
+    ...(workspaceHelperScript === undefined ? {} : { workspaceHelperScript }),
+  });
   const parent = join(state.root, "workspaces");
   const workspace = join(parent, "sync");
   try {
@@ -656,15 +663,16 @@ test("an empty sync commits without a helper", async () => {
 
 // Kills: changing the resume condition to !unfinished after a clean post-permit helper failure, or retiring that lease.
 test("a partial removal can be replanned on the same lease", async () => {
-  const state = await fixture();
+  const state = await fixture(undefined, 'set -- "$@" removal-mount');
   const lease = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const dir = { path: "dir", type: "directory", mode: 0o700, size: 0, mtime: 0 } as const;
   let id = 0;
   try {
     await mkdir(join(state.workspace, "dir"));
     await writeFile(join(state.workspace, "dir", "untracked"), "x");
-    const managed = join(state.workspace, "dir", ".git");
+    const managed = join(state.workspace, "dir", "foreign");
     await mkdir(managed);
+    await writeFile(join(managed, "mounted"), "x");
     const sync = new WorkspaceSync(
       () => 1,
       () => String(id++),

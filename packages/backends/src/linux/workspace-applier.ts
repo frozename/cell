@@ -98,6 +98,7 @@ interface WorkspaceLeaseControls {
   readonly gate: WorkspaceBatchGate;
   readonly assertAvailable: () => void;
   readonly retire: () => void;
+  readonly managedViews: () => readonly string[];
   readonly command: (argv: readonly string[]) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly timeoutMs: number;
@@ -233,6 +234,7 @@ async function applyWithSweep(
     return await runWorkspaceHelper(
       { ...request, timeoutMs: controls.timeoutMs },
       batch,
+      controls.managedViews(),
       signal,
       prepare,
     );

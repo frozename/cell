@@ -1,7 +1,7 @@
-import { PrepareInputError, SyncUnavailable } from "@cell/executor";
+import { PrepareInputError, SyncReject, SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   dependencyHarness,
@@ -317,6 +317,70 @@ test.each(["create", "start"])("replacement %s failure retires the lease", async
     await writeFile(join(state.root, `dependency-${step}-fail`), "");
     expect(await rejectionReason(dependencies.expose(views))).toContain("slot must be retired:");
     expect(await rejectionReason(unit.spawn(spawnOptions()))).toContain("slot must be retired:");
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: sending no managed-view list, or removing a member without a real bind, in the helper batch.
+test("a requested removal covering a managed view is refused on the view list alone", async () => {
+  const state = await dependencyHarness({
+    workspaceHelperScript: 'set -- "$@" record-header',
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        await writeModules(staging);
+        await mkdir(join(staging, "tree/packages/a/node_modules"), { recursive: true });
+        await mkdir(join(staging, "tree/packages/b/node_modules"), { recursive: true });
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const { dependencies, workspace, unit } = await stagedLease(state);
+    await dependencies.expose(views);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("missing workspace applier");
+    await writeFile(join(workspace, "packages/a/file"), "kept");
+    await mkdir(join(workspace, "other/node_modules/x"), { recursive: true });
+    await writeFile(join(workspace, "other/node_modules/x/index.js"), "dep");
+    for (const path of ["packages/a", "packages"]) {
+      expect(await failure(applier.removeEntries([path]))).toBeInstanceOf(SyncReject);
+      expect(await readFile(join(workspace, "packages/a/file"), "utf8")).toBe("kept");
+    }
+    await applier.removeEntries(["other"]);
+    expect(await failure(lstat(join(workspace, "other")))).toMatchObject({ code: "ENOENT" });
+    const frame = await readFile(join(dirname(workspace), "helper-stdin"));
+    const header: unknown = JSON.parse(
+      frame.subarray(4, 4 + frame.readUInt32BE(0)).toString("utf8"),
+    );
+    expect(header).toMatchObject({ managedViews: ["packages/a", "packages/b"] });
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: never shrinking the managed-view set to the replacement container's bound members.
+test("a requested removal succeeds once the member view is detached", async () => {
+  const state = await exposureFixture();
+  try {
+    const { dependencies, workspace, unit } = await stagedLease(state);
+    await dependencies.expose(views);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("missing workspace applier");
+    await writeFile(join(workspace, "packages/a/file"), "kept");
+    await dependencies.expose({ ...views, members: ["packages/b"] });
+    expect(await failure(applier.removeEntries(["packages/b"]))).toBeInstanceOf(SyncReject);
+    await applier.removeEntries(["packages/a"]);
+    expect(await failure(lstat(join(workspace, "packages/a")))).toMatchObject({
+      code: "ENOENT",
+    });
+    await dependencies.expose(null);
+    await applier.removeEntries(["packages/b"]);
+    expect(await failure(lstat(join(workspace, "packages/b")))).toMatchObject({
+      code: "ENOENT",
+    });
   } finally {
     await relax(join(state.root, "dependency-cache"));
     await cleanup(state.root);

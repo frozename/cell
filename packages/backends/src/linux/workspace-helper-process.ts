@@ -310,6 +310,7 @@ function launchHelper(
 export async function runWorkspaceHelper(
   request: CommandRequest & { readonly timeoutMs: number },
   batch: WorkspaceUpload,
+  managedViews: readonly string[],
   signal: AbortSignal,
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
@@ -318,6 +319,7 @@ export async function runWorkspaceHelper(
     JSON.stringify({
       ...batch,
       install: batch.install.map(({ entry }) => entry),
+      managedViews,
     }),
   );
   if (header.length > maxHeaderBytes) throw new SyncQuota();

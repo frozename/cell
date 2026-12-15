@@ -35,6 +35,7 @@ test("a clear timeout after commit leaves the lease usable", async () => {
         retire: () => {
           retired = true;
         },
+        managedViews: () => [],
         command: (argv) => ({
           argv: [join(state.root, "bin", "podman"), "1", "2", "3", "4", ...argv],
           env: {},

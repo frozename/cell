@@ -1,21 +1,31 @@
+import type { DependencyFetchRequest } from "@cell/backends";
 import type { ManifestEntry } from "@cell/contract";
 import type {
   ArchiveEntry,
   IsolationLeaseOptions,
   IsolationUnit,
+  RunPrepareContext,
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncLeaseInvalid, SyncQuota, SyncReject, WorkspaceSync } from "@cell/executor";
+import {
+  runPrepare,
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  TupleLocks,
+  WorkspaceSync,
+} from "@cell/executor";
 import { expect } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
+import { digest, encoder, registry, relax, signal, store } from "../linux/dependency-fixtures.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
 
 const ready = await realPodmanGate();
@@ -26,7 +36,11 @@ const image =
 const root = join(tmpdir(), "cell-podman-integration");
 const workspaceRoot = join(root, "workspaces");
 const dependencyRoot = join(root, "dependencies");
+const dependencyCacheRoot = join(root, "dependency-cache-applier");
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 5, outputMaxBytes: 4096 };
+const lockfile = encoder.encode(
+  '{"lockfileVersion":1,"workspaces":{"":{"name":"root"},"packages/a":{"name":"a"}},"packages":{}}',
+);
 
 function makeBackend(): LinuxContainerBackend {
   const uid = getuid?.();
@@ -45,6 +59,39 @@ function makeBackend(): LinuxContainerBackend {
     serviceUid: uid,
     serviceGid: gid,
     identityProvider: () => ({ uid, gid }),
+  });
+}
+
+async function fetchFixture({ staging }: DependencyFetchRequest): Promise<{ ok: true }> {
+  const tree = join(staging, "tree");
+  const member = join(tree, "packages", "a", "node_modules");
+  await mkdir(join(tree, "node_modules", "pkg"), { recursive: true });
+  await mkdir(member, { recursive: true });
+  await writeFile(join(tree, "node_modules", "pkg", "index.js"), "dependency file\n");
+  await symlink("../../../node_modules/pkg", join(member, "dep"));
+  return { ok: true };
+}
+
+function makeDependencyBackend(): LinuxContainerBackend {
+  const uid = getuid?.();
+  const gid = getgid?.();
+  if (uid === undefined || gid === undefined) throw new Error("Linux identity unavailable");
+  return new LinuxContainerBackend({
+    root,
+    workspaceRoot,
+    dependencyRoot,
+    dependencyCacheRoot,
+    podmanPath: "/usr/bin/podman",
+    imageAllowlist: [image],
+    envAllowlist: [],
+    home: join(root, "podman", "home"),
+    configHome: join(root, "podman", "config"),
+    containersConfig: join(root, "podman", "containers.conf"),
+    serviceUid: uid,
+    serviceGid: gid,
+    identityProvider: () => ({ uid, gid }),
+    registry,
+    dependencyFetcher: fetchFixture,
   });
 }
 
@@ -305,3 +352,114 @@ test("measures and reclaims a retained Linux workspace without following symlink
     await rm(outside, { recursive: true, force: true });
   }
 }, 60_000);
+
+// Kills: rejecting nested node_modules or .git children during a requested real removal.
+test("real Podman removal deletes nested dependency and VCS directories", async () => {
+  await withWorkspace("sync-nested-removal", async (unit, applier) => {
+    await runInUnit(unit, "plant-nested", [
+      "/bin/sh",
+      "-c",
+      "mkdir -p src/node_modules/x src/.git && " +
+        "printf x > src/node_modules/x/index.js && printf ref > src/.git/HEAD",
+    ]);
+    await applier.removeEntries(["src"]);
+    expect(await runInUnit(unit, "src-gone", ["/bin/sh", "-c", "test ! -e src"])).toBe("");
+  });
+}, 60_000);
+
+// Kills: following a symlinked node_modules planted inside a removed directory on the real backend.
+test("real Podman removal unlinks a symlinked node_modules without touching its target", async () => {
+  const outside = join(root, "outside-removal-sentinel");
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, "sentinel"), "unchanged");
+  try {
+    await withWorkspace("sync-linked-modules", async (unit, applier) => {
+      await runInUnit(unit, "plant-link", [
+        "/bin/sh",
+        "-c",
+        'mkdir -p src && ln -s "$1" src/node_modules',
+        "plant-link",
+        outside,
+      ]);
+      await applier.removeEntries(["src"]);
+      expect(await runInUnit(unit, "src-gone", ["/bin/sh", "-c", "test ! -e src"])).toBe("");
+      expect(await readFile(join(outside, "sentinel"), "utf8")).toBe("unchanged");
+      expect((await lstat(outside)).isDirectory()).toBe(true);
+    });
+  } finally {
+    await rm(outside, { recursive: true, force: true });
+  }
+}, 60_000);
+
+// Kills: letting a requested removal reach a managed member mount point on the real backend.
+test("real Podman refuses a requested removal covering a managed dependency view", async () => {
+  const backend = makeDependencyBackend();
+  const leaseId = "sync-managed-view";
+  await mkdir(join(root, "podman", "home"), { recursive: true });
+  await mkdir(join(root, "podman", "config"), { recursive: true });
+  await writeFile(
+    join(root, "podman", "containers.conf"),
+    '[engine]\ncgroup_manager = "systemd"\n',
+  );
+  const workspace = join(workspaceRoot, leaseId);
+  await mkdir(join(workspace, "node_modules"), { recursive: true });
+  await mkdir(join(workspace, "packages", "a"), { recursive: true });
+  await writeFile(join(workspace, "bun.lock"), lockfile);
+  await writeFile(join(workspace, "package.json"), '{"name":"root","workspaces":["packages/*"]}');
+  await writeFile(join(workspace, "packages", "a", "package.json"), '{"name":"a"}');
+  try {
+    const unit = await backend.createLease({
+      leaseId,
+      kind: "check",
+      workspaceRoot: workspace,
+      limits,
+    });
+    try {
+      const { dependencies, workspaceApplier } = unit;
+      if (dependencies === undefined || workspaceApplier === undefined)
+        throw new Error("Linux lease is missing prepare or sync");
+      const prepared = await runPrepare({
+        preparer: dependencies,
+        namespace: "d".repeat(64),
+        leaseId,
+        store: store(),
+        locks: new TupleLocks(),
+        bun: "1.4.3",
+        lockfileDigest: digest(lockfile),
+        client: "integration-client",
+        prepareNetwork: "registry",
+        kind: "check",
+        signal,
+        nowS: (): number => 0,
+        leaseError: (): undefined => undefined,
+        retire: (reason): void => {
+          throw new Error(reason);
+        },
+      } satisfies RunPrepareContext);
+      expect(prepared).toMatchObject({ ok: true });
+      // The :U bind chowns the workspace to the unit uid, so fixtures planted
+      // after prepare must go through the unit, not the host filesystem.
+      await runInUnit(unit, "plant-managed", ["/bin/sh", "-c", "printf kept > packages/a/managed"]);
+      for (const [index, path] of ["packages/a", "packages"].entries()) {
+        expect(
+          await workspaceApplier.removeEntries([path]).catch((error: unknown) => error),
+        ).toBeInstanceOf(SyncReject);
+        expect(
+          await runInUnit(unit, `managed-kept-${String(index)}`, ["cat", "packages/a/managed"]),
+        ).toBe("kept");
+      }
+      expect((await lstat(join(workspace, "packages", "a", "node_modules"))).isDirectory()).toBe(
+        true,
+      );
+      expect(
+        await runInUnit(unit, "dep-visible", ["cat", "packages/a/node_modules/dep/index.js"]),
+      ).toBe("dependency file\n");
+    } finally {
+      await unit.cleanup();
+    }
+  } finally {
+    await relax(dependencyCacheRoot);
+    await rm(dependencyCacheRoot, { recursive: true, force: true });
+    await backend.removeWorkspaceTree(leaseId);
+  }
+}, 120_000);

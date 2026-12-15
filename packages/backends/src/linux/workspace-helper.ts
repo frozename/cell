@@ -48,8 +48,22 @@ class WorkspaceTransaction {
     await this.fs.markPublish(stageFd, parentFd, key);
   }
 
-  private async removePaths(workspaceFd: number, paths: readonly string[]): Promise<void> {
+  private async removePaths(
+    workspaceFd: number,
+    paths: readonly string[],
+    managedViews: readonly string[],
+  ): Promise<void> {
     if (paths.length === 0) return;
+    // Under `podman unshare` the mount check cannot see the container's view
+    // binds at <member>/node_modules, so refuse before the first removal any
+    // path that is a managed view or an ancestor of one. The root view and the
+    // root VCS directory are always managed; the remove path schema already
+    // forbids protected components, so equality on their names suffices.
+    for (const path of paths) {
+      for (const view of ["node_modules", ".git", ...managedViews]) {
+        if (path === view || view.startsWith(`${path}/`)) throw new SyncReject();
+      }
+    }
     const { dev } = await this.fs.entryStat(workspaceFd);
     const id = await this.fs.mountId(workspaceFd);
     const tree = new WorkspaceRemovalTree(
@@ -147,7 +161,7 @@ class WorkspaceTransaction {
     directories.sort((a, b) => a.entry.path.split("/").length - b.entry.path.split("/").length);
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
     await permit();
-    await this.removePaths(workspaceFd, batch.remove);
+    await this.removePaths(workspaceFd, batch.remove, batch.managedViews);
     let rootFilesPending = false;
     try {
       for (const { entry, key } of [
@@ -199,6 +213,7 @@ class WorkspaceTransaction {
     workspaceFd: number,
     key: string,
     paths: readonly string[],
+    managedViews: readonly string[],
     track: boolean,
   ): Promise<void> {
     await this.permit();
@@ -215,7 +230,7 @@ class WorkspaceTransaction {
         }
       }
       try {
-        await this.removePaths(workspaceFd, paths);
+        await this.removePaths(workspaceFd, paths, managedViews);
       } catch (error) {
         if (markerless) throw new MarkerlessFailure();
         throw error;
@@ -235,6 +250,7 @@ class WorkspaceTransaction {
           workspace.workspaceFd,
           key,
           batch.remove,
+          batch.managedViews,
           trackPublish,
         );
         return;
