@@ -5,9 +5,10 @@ import { expect, test } from "bun:test";
 
 import type { LeaseEvent } from "../src/lease-schema.js";
 
+import { LeaseStoreError } from "../src/lease-store-error.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { immediate } from "../src/lease-transactions.js";
-import { clock, grant, limits, stripFixtureV5, temporaryDatabase } from "./fixtures.js";
+import { clock, grant, limits, stripFixtureV5, temporaryDatabase, thrownBy } from "./fixtures.js";
 
 function withBackfilledCursors(events: LeaseEvent[], db: Database): LeaseEvent[] {
   const cursorById = db.query<{ cursor: string }, [number]>(
@@ -38,6 +39,15 @@ test("schema version is durable and newer databases are refused", () => {
   expect(() => new LeaseStore(future.path, clock)).toThrow(
     "Unsupported lease database schema version 10",
   );
+  const refusal = thrownBy(() => {
+    new LeaseStore(future.path, clock).close();
+  });
+  expect(refusal).toBeInstanceOf(LeaseStoreError);
+  if (refusal instanceof LeaseStoreError) {
+    expect(refusal.code).toBe("schema-newer-than-build");
+    expect(refusal.found).toBe(10);
+    expect(refusal.supported).toBe(9);
+  }
   expect(newer.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
   expect(newer.query("SELECT name FROM sqlite_schema").all()).toEqual([]);
 });
