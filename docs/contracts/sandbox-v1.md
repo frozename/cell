@@ -817,7 +817,7 @@ The section 4.7 error precedence and the closed vocabulary are unchanged. `expor
 
 | Verb                         | Condition                                                                | Error code      |
 | ---------------------------- | ------------------------------------------------------------------------ | --------------- |
-| `export-plan`                | Planned set exceeds `maxBytes`, `maxFiles` or the 512 MiB tar cap        | `quota`         |
+| `export-plan`                | Planned set exceeds `maxBytes` or `maxFiles`                             | `quota`         |
 | `export-read`                | Tar of the selected files exceeds the 512 MiB cap including PAX overhead | `quota`         |
 | `export-read`                | Selection names an undeclared or unplanned path                          | `reject`        |
 | `export-plan`, `export-read` | Path outside the export directory, symlink entry, or link-resolved path  | `reject`        |
