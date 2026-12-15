@@ -35,7 +35,17 @@ export const limits: Readonly<PoolLimits> = Object.freeze({
 });
 export const clock = (): number => 100;
 
+/** The reuse columns and their index did not exist before schema version 10. */
+export function stripReuseColumns(db: Database): void {
+  db.run("DROP INDEX leases_reuse");
+  for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
+    db.run(`ALTER TABLE leases DROP COLUMN ${column}`);
+  }
+}
+
 export function stripFixtureV6(db: Database): void {
+  // leases_reuse indexes workspaceKey, which the drops below remove.
+  stripReuseColumns(db);
   db.run(`
     ALTER TABLE leases DROP COLUMN execVerbs;
     ALTER TABLE leases DROP COLUMN tag;
