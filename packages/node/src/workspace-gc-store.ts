@@ -22,7 +22,7 @@ type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
-const LEGACY_BLOCKER = `EXISTS (
+export const LEGACY_BLOCKER = `EXISTS (
   SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
     AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
 )`;
@@ -31,6 +31,7 @@ const ELIGIBLE = `
   AND l.cleanupPending = 0 AND l.endedAtS <= $now - $retainS
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND l.movedTo IS NULL
   AND NOT ${LEGACY_BLOCKER}`;
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
