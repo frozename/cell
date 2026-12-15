@@ -43,7 +43,8 @@ export function helperArguments(
     | "clear"
     | "measure-tree"
     | "remove-tree"
-    | "inspect",
+    | "inspect"
+    | "revalidate",
   path: string,
   leaseId: string,
 ): string[] {

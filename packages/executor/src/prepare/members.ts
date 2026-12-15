@@ -13,7 +13,7 @@ function isLiteralSegment(segment: string): boolean {
   return segment !== "." && segment !== ".." && /^[A-Za-z0-9._@-]+$/u.test(segment);
 }
 
-function isVisibleSegment(segment: string): boolean {
+export function isVisibleSegment(segment: string): boolean {
   return (
     isLiteralSegment(segment) &&
     !segment.startsWith(".") &&

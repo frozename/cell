@@ -23,6 +23,7 @@ export {
   type StreamCommandRequest,
   type StreamingCommandResult,
 } from "./linux/index.js";
+export { protectedComponent } from "./linux/workspace-source.js";
 
 /** The backends a host of this platform can offer. Unknown platforms offer none. */
 export function backendsForPlatform(
