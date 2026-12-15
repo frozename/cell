@@ -20,6 +20,7 @@ import {
   wireText,
 } from "./client-state.js";
 import { decodeWireJson } from "./json.js";
+import { deriveRepoKey, gitRepoKeyExec } from "./repo-key.js";
 
 type Local = Awaited<ReturnType<RunClientDependencies["readLocal"]>>;
 type Snapshot = Local["snapshot"];
@@ -299,9 +300,13 @@ export function createLocal(
       if (repo === undefined) {
         return { ...empty, client: state.client, repoKey: "", disabled: false, allowlisted: false };
       }
+      const repoKey =
+        captured === undefined
+          ? ((await deriveRepoKey(gitRepoKeyExec(git, root), repo.repoKey)) ?? "")
+          : (repo.repoKey ?? "");
       return {
         client: state.client,
-        repoKey: repo.repoKey,
+        repoKey,
         disabled: false,
         allowlisted: true,
         allowlistedExecEnv: state.execEnv,
