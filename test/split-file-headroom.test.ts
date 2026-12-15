@@ -62,3 +62,23 @@ test("lease store reader stays well below the max-lines gate", async () => {
 test("lease workspace store stays well below the max-lines gate", async () => {
   expect(await maxLinesMessages("packages/node/src/lease-workspace-store.ts")).toEqual([]);
 });
+
+// Kills: the node lease schema regrowing past the split headroom budget.
+test("lease schema stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-schema.ts")).toEqual([]);
+});
+
+// Kills: the node runtime registry regrowing past the split headroom budget.
+test("runtime registry stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/node-service/runtime-registry.ts")).toEqual([]);
+});
+
+// Kills: the node workspace gc store regrowing past the split headroom budget.
+test("workspace gc store stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/workspace-gc-store.ts")).toEqual([]);
+});
+
+// Kills: the node workspace gc regrowing past the split headroom budget.
+test("workspace gc stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/workspace-gc.ts")).toEqual([]);
+});

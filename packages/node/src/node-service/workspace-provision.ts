@@ -1,0 +1,25 @@
+import type { ControlUnitLease } from "../control-plane/types.js";
+
+export type WorkspaceReuse = "off" | "revalidate-only" | "on";
+
+export async function provisionWorkspace(
+  deps: {
+    readonly createWorkspace: (id: string) => Promise<string>;
+    readonly setOwned: (id: string, owned: boolean) => void;
+    readonly reuse: WorkspaceReuse;
+  },
+  lease: Pick<ControlUnitLease, "leaseId">,
+): Promise<{ readonly workspaceRoot: string; readonly origin: "fresh" } | undefined> {
+  const { leaseId } = lease;
+  // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
+  deps.setOwned(leaseId, false);
+  let workspaceRoot: string;
+  try {
+    workspaceRoot = await deps.createWorkspace(leaseId);
+  } catch {
+    return undefined;
+  }
+  deps.setOwned(leaseId, true);
+  // Reuse modes take effect in a later phase; every mode still gets a fresh workspace.
+  return { workspaceRoot, origin: "fresh" };
+}

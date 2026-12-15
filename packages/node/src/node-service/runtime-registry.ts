@@ -11,6 +11,7 @@ import type { NodeServiceDependencies } from "./types.js";
 
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
+import { provisionWorkspace } from "./workspace-provision.js";
 
 export function canProvision(kind: SandboxKind): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
@@ -85,24 +86,24 @@ export class RuntimeRegistry {
       return { ok: false } as const;
     }
     const options = this.deps.runtimeOptions?.(lease);
-    let workspaceRoot;
-    // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
-    this.store.workspaceGc.setOwned(leaseId, false);
-    try {
-      workspaceRoot = await backend.createWorkspace(leaseId);
-    } catch {
-      return { ok: false } as const;
-    }
-    this.store.workspaceGc.setOwned(leaseId, true);
+    const provisioned = await provisionWorkspace(
+      {
+        createWorkspace: backend.createWorkspace.bind(backend),
+        setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
+        reuse: "off",
+      },
+      lease,
+    );
+    if (provisioned === undefined) return { ok: false } as const;
     const entry: Entry = {
       runtime: new LeaseRuntime({
         ...options,
         backend,
         leaseId,
-        workspaceRoot,
+        workspaceRoot: provisioned.workspaceRoot,
         kind,
         limits,
-        workspace: { origin: "fresh" },
+        workspace: { origin: provisioned.origin },
         dependencyCache: {
           client: lease.client,
           store: this.store.dependencyCache,
