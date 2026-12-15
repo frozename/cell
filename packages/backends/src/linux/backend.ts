@@ -5,6 +5,8 @@ import type {
   IsolationLeaseOptions,
   IsolationSpawnOptions,
   IsolationUnit,
+  WorkspaceRevalidation,
+  WorkspaceRevalidationRequest,
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
@@ -51,6 +53,7 @@ import {
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
+import { WorkspaceRevalidator } from "./workspace-revalidate.js";
 
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
@@ -92,6 +95,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly teardown = new LeaseTeardown();
   private readonly workspaceGate = new WorkspaceBatchGate();
   private readonly workspaceRemoval: WorkspaceRemoval;
+  private readonly workspaceRevalidator: WorkspaceRevalidator;
   private readonly helperLauncher: HelperLauncher;
   private readonly lifecycle: ContainerLifecycle;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
@@ -132,6 +136,14 @@ export class LinuxContainerBackend implements IsolationBackend {
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
+    );
+    this.workspaceRevalidator = new WorkspaceRevalidator(
+      this.workspaceRoot,
+      this.helperLauncher,
+      (argv) => this.base(argv),
+      this.run,
+      (leaseId) => this.hasUnfinishedWorkspacePublish(leaseId),
+      this.workspaceInspectionTimeoutMs,
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     this.dependencies = new LinuxDependencies(this.root, options, {
@@ -530,6 +542,9 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   removeWorkspaceTree(leaseId: string): Promise<void> {
     return this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
+  }
+  revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
+    return this.workspaceRevalidator.revalidate(request);
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);

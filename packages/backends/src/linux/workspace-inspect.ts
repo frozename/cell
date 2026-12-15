@@ -1,4 +1,4 @@
-import type { InspectedEntry } from "@cell/executor";
+import type { RevalidationRow } from "@cell/executor";
 import type { BigIntStats } from "node:fs";
 
 import { SyncQuota, SyncReject } from "@cell/executor";
@@ -25,6 +25,17 @@ interface InspectionLimits {
 type Identity = Pick<BigIntStats, "dev" | "ino">;
 type InspectionWrite = (chunk: string) => Promise<unknown>;
 
+/** "sync" drops protected names for sync planning; "revalidate" reports them without descending. */
+export type InspectionMode = "sync" | "revalidate";
+
+class NonEmptyProtected extends Error {}
+
+function leafNode(stat: BigIntStats): "file" | "symlink" | "other" {
+  if (stat.isFile()) return "file";
+  if (stat.isSymbolicLink()) return "symlink";
+  return "other";
+}
+
 const chunkBytes = 64 * 1024;
 const limits: InspectionLimits = { entries: maxBatchEntries, bytes: 512 * 1024 * 1024 };
 const readChunk = promisify(read);
@@ -39,6 +50,7 @@ class WorkspaceInspection {
   private readonly budget: InspectionLimits;
   private readonly wanted: ReadonlyMap<string, number> | undefined;
   private readonly write: InspectionWrite;
+  private readonly mode: InspectionMode;
   private readonly hashes = new Map<string, string>();
   private readonly buffer = Buffer.alloc(chunkBytes);
   private readonly lines: string[] = [];
@@ -52,12 +64,14 @@ class WorkspaceInspection {
     budget: InspectionLimits,
     wanted: ReadonlyMap<string, number> | undefined,
     write: InspectionWrite,
+    mode: InspectionMode,
   ) {
     this.fs = fs;
     this.root = root;
     this.budget = budget;
     this.wanted = wanted;
     this.write = write;
+    this.mode = mode;
   }
 
   async walk(fd: number, prefix: string): Promise<void> {
@@ -65,7 +79,7 @@ class WorkspaceInspection {
       if (++this.entries > this.budget.entries) throw new SyncQuota();
       const name = decodeSourceText(raw);
       if (name === undefined || name.includes("\\")) throw new SyncReject();
-      return protectedComponent(name) ? undefined : name;
+      return this.mode === "sync" && protectedComponent(name) ? undefined : name;
     });
     for (const name of names) await this.inspect(fd, name, prefix + name);
   }
@@ -79,19 +93,25 @@ class WorkspaceInspection {
 
   private async inspect(parent: number, name: string, path: string): Promise<void> {
     const handle = this.fs.openEntry(parent, name);
+    const restricted = this.mode === "revalidate" && protectedComponent(name);
     let stat: BigIntStats;
     let child: number;
     try {
       stat = await this.checkedStat(handle);
       if (!stat.isDirectory()) {
-        await this.emit(await this.leaf(handle, parent, name, path, stat));
+        await this.emit(
+          restricted
+            ? { path, type: "protected", node: leafNode(stat), empty: false }
+            : await this.leaf(handle, parent, name, path, stat),
+        );
         return;
       }
       child = await this.openCheckedDirectory(parent, name, stat);
     } finally {
       this.fs.closeFd(handle);
     }
-    await this.directory(child, path, stat);
+    if (restricted) await this.protectedDirectory(child, path);
+    else await this.directory(child, path, stat);
   }
 
   private async openCheckedDirectory(
@@ -125,13 +145,30 @@ class WorkspaceInspection {
     }
   }
 
+  private async protectedDirectory(fd: number, path: string): Promise<void> {
+    try {
+      let empty = true;
+      try {
+        await readSourceNames(this.fs, fd, () => {
+          throw new NonEmptyProtected();
+        });
+      } catch (error) {
+        if (!(error instanceof NonEmptyProtected)) throw error;
+        empty = false;
+      }
+      await this.emit({ path, type: "protected", node: "directory", empty });
+    } finally {
+      this.fs.closeFd(fd);
+    }
+  }
+
   private async leaf(
     handle: number,
     parent: number,
     name: string,
     path: string,
     stat: BigIntStats,
-  ): Promise<InspectedEntry> {
+  ): Promise<RevalidationRow> {
     if (stat.isFile()) return await this.file(parent, name, path, stat);
     if (stat.isSymbolicLink()) {
       const target = this.fs.readLink(handle, parent, name);
@@ -146,7 +183,8 @@ class WorkspaceInspection {
     name: string,
     path: string,
     stat: BigIntStats,
-  ): Promise<InspectedEntry> {
+  ): Promise<RevalidationRow> {
+    if (this.mode === "revalidate" && stat.nlink > 1n) return { path, type: "hardlink" };
     if (!this.shouldHash(path, stat.size)) return { path, type: "other" };
     const fd = this.fs.openRegular(parent, name);
     try {
@@ -192,8 +230,8 @@ class WorkspaceInspection {
     this.hashes.set(inode, result);
     return result;
   }
-  private async emit(entry: InspectedEntry): Promise<void> {
-    const row = entry.type === "other" ? entry : { ...entry, mtimeNs: String(entry.mtimeNs) };
+  private async emit(entry: RevalidationRow): Promise<void> {
+    const row = "mtimeNs" in entry ? { ...entry, mtimeNs: String(entry.mtimeNs) } : entry;
     const line = JSON.stringify(row) + "\n";
     this.lines.push(line);
     this.pendingBytes += Buffer.byteLength(line);
@@ -213,13 +251,14 @@ export async function inspectWorkspace(
   path: string,
   budget: InspectionLimits = limits,
   write: InspectionWrite = (chunk) => Bun.write(Bun.stdout, chunk),
+  mode: InspectionMode = "sync",
 ): Promise<void> {
-  const wanted = await readWantedFiles();
+  const wanted = mode === "sync" ? await readWantedFiles() : undefined;
   const { parentFd, workspaceFd } = fs.openWorkspace(path);
   try {
     const { dev } = await fs.entryStat(workspaceFd);
     const id = await fs.mountId(workspaceFd);
-    const inspection = new WorkspaceInspection(fs, { dev, id }, budget, wanted, write);
+    const inspection = new WorkspaceInspection(fs, { dev, id }, budget, wanted, write, mode);
     await inspection.walk(workspaceFd, "");
     await inspection.flush();
   } finally {

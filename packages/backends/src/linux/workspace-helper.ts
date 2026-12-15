@@ -284,8 +284,8 @@ async function run(
     await new WorkspaceTransaction(fs, options).apply(path, key, action === "publish");
     return 0;
   }
-  if (action === "inspect") {
-    await inspect(fs, path);
+  if (action === "inspect" || action === "revalidate") {
+    await inspect(fs, path, undefined, undefined, action === "revalidate" ? "revalidate" : "sync");
     return 0;
   }
   const parentFd = fs.openParent(path);

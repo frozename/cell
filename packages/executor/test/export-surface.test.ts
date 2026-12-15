@@ -16,6 +16,7 @@ test("workspace index export surface is unchanged", () => {
     "calculatePlan",
     "classifyInspection",
     "paxMilliseconds",
+    "revalidateWorkspaceTree",
   ]);
 });
 
