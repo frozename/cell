@@ -12,6 +12,30 @@ function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function headerText(header: Uint8Array, offset: number, length: number): string {
+  return new TextDecoder().decode(header.subarray(offset, offset + length)).split("\0")[0] ?? "";
+}
+
+function headerSize(header: Uint8Array): number {
+  const field = String.fromCharCode(...header.subarray(124, 136)).split(/[\0 ]/)[0] ?? "";
+  return field === "" ? 0 : Number.parseInt(field, 8);
+}
+
+/** Walks the tar record by record and returns the bytes of the named regular-file member. */
+function tarMember(tar: Uint8Array, name: string): Uint8Array | undefined {
+  for (let offset = 0; offset + 512 <= tar.length;) {
+    const header = tar.subarray(offset, offset + 512);
+    const size = headerSize(header);
+    const typeFlag = String.fromCharCode(header[156] ?? 0);
+    // Zero blocks (preamble and trailer) and PAX records carry no member bytes to check.
+    if (typeFlag === "0" && headerText(header, 0, 100) === name) {
+      return tar.subarray(offset + 512, offset + 512 + size);
+    }
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  return undefined;
+}
+
 // Kills: dropping an acceptance case from the corpus or inventing a case the contract lacks.
 test("covers every result-export acceptance case", () => {
   const names = Object.keys(exportCorpus["export.scenario"]).sort();
@@ -44,12 +68,43 @@ test("maps every corpus refusal case to a named code in the closed vocabulary", 
   }
 });
 
-// Kills: letting the plan digest and the read body drift without updating the corpus pin.
+// Kills: pinning a scenario verb that §10.2 or §10.3 does not refuse at, or dropping the
+// declaration, plan totals, selection or layout inputs that make the scenario reach its refusal.
+test("pins each scenario to the verb and inputs §10 refuses at", () => {
+  const expected: Record<string, { verb: string; input: string }> = {
+    "undeclared-path": { verb: "export-read", input: "selected" },
+    "size-cap": { verb: "export-plan", input: "plan" },
+    "count-cap": { verb: "export-plan", input: "plan" },
+    hardlink: { verb: "export-plan", input: "layout" },
+    "symlink-escape": { verb: "export-read", input: "layout" },
+    "lease-expired": { verb: "export-plan", input: "declaration" },
+    "digest-match": { verb: "export-read", input: "planned" },
+  };
+  for (const [name, fixture] of Object.entries(exportCorpus["export.scenario"])) {
+    const positive: Record<string, unknown> = fixture.positive;
+    const pin = expected[name];
+    if (pin === undefined) throw new Error(`Unexpected scenario ${name}`);
+    expect(positive["verb"]).toBe(pin.verb);
+    expect(positive["declaration"]).toBeDefined();
+    expect(positive[pin.input]).toBeDefined();
+  }
+  // The size cap and the count cap refuse different inputs, so they cannot collapse into one.
+  const sizeCap = exportCorpus["export.scenario"]["size-cap"].positive;
+  const countCap = exportCorpus["export.scenario"]["count-cap"].positive;
+  expect(sizeCap.declaration.maxBytes).toBeLessThan(contract.EXPORT_MAX_BYTES);
+  expect(sizeCap.plan.totalBytes).toBeGreaterThan(sizeCap.declaration.maxBytes);
+  expect(countCap.declaration.maxFiles).toBeLessThan(contract.EXPORT_MAX_FILES);
+  expect(countCap.plan.totalFiles).toBeGreaterThan(countCap.declaration.maxFiles);
+  expect(countCap.plan.totalBytes).toBeLessThanOrEqual(contract.EXPORT_MAX_BYTES);
+});
+
+// Kills: letting the plan digest and the read body drift without updating the corpus pin, or
+// letting the tar carry member bytes that do not hash to the planned digest.
 test("pins the digest-match scenario to the archive bytes the writer produces", async () => {
   const { planned, read } = exportCorpus["export.scenario"]["digest-match"].positive;
   const data = new TextEncoder().encode(digestMatchContent);
   // The plan digest is the digest of the file bytes the read streams back.
-  expect(planned.path).toBe("results/sample.csv");
+  expect(planned.path).toBe(".cell-export/sample.csv");
   expect(planned.size).toBe(data.length);
   expect(sha256(data)).toBe(planned.sha256);
   const archive = prepareArchive([
@@ -66,4 +121,10 @@ test("pins the digest-match scenario to the archive bytes the writer produces", 
   expect(offset).toBe(archive.bytes);
   expect(read.bytes).toBe(archive.bytes);
   expect(sha256(tar)).toBe(read.sha256);
+  // Extract the member from the tar itself: it must hash to the planned file digest.
+  const member = tarMember(tar, planned.path);
+  expect(member).toBeDefined();
+  expect(member?.length).toBe(planned.size);
+  expect(sha256(member ?? new Uint8Array())).toBe(planned.sha256);
+  expect(tarMember(tar, ".cell-export/missing.csv")).toBeUndefined();
 });

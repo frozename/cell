@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { sortedPaths, workspacePath } from "./data-plane.js";
+import { regularFilePath, sortedPaths, unmanagedSourcePath } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
 import { NonnegativeInt, PositiveInt, unique } from "./kinds-and-classes.js";
 
@@ -15,8 +15,30 @@ export type ExportVerb = z.infer<typeof ExportVerbSchema>;
 export const EXPORT_MAX_BYTES = 536870912;
 export const EXPORT_MAX_FILES = 1024;
 
+// §10.1 names the reserved export directory. Declared, planned and selected paths are
+// workspace-relative and must resolve inside it.
+export const EXPORT_DIRECTORY = ".cell-export";
+
 const sha256Digest = z.string().regex(/^[0-9a-f]{64}$/);
 const empty = z.strictObject({});
+
+// Export paths reuse the fs rules: a denied filename or a managed .git/node_modules component
+// is not an export path, on top of the workspacePath grammar and the export-directory prefix.
+const exportFilePath = regularFilePath
+  .refine(unmanagedSourcePath, "Managed path")
+  .refine(
+    (path: string): boolean => path.startsWith(`${EXPORT_DIRECTORY}/`),
+    "Expected a path inside the export directory",
+  );
+const sortedUniqueExportPaths = z
+  .array(exportFilePath)
+  .max(EXPORT_MAX_FILES)
+  .refine(unique, "Duplicate export path")
+  .refine(sortedPaths, "Expected UTF-8 byte order");
+const sortedExportPaths = z
+  .array(exportFilePath)
+  .max(EXPORT_MAX_FILES)
+  .refine(sortedPaths, "Expected UTF-8 byte order");
 
 // The draft envelope mirrors the data-plane request shape. It validates the token as an
 // unpadded string, like RequestHeaderSchema, because a v1 exec token cannot carry the verbs yet.
@@ -32,30 +54,28 @@ export type ExportRequest<V extends ExportVerb, Args = Record<string, never>> = 
 >;
 
 export const ExportOutputsSchema = z.strictObject({
-  paths: z
-    .array(workspacePath)
-    .refine(unique, "Duplicate export path")
-    .refine(sortedPaths, "Expected UTF-8 byte order"),
-  maxBytes: PositiveInt.max(EXPORT_MAX_BYTES),
-  maxFiles: PositiveInt.max(EXPORT_MAX_FILES),
+  paths: sortedUniqueExportPaths.min(1, "Expected a non-empty declaration"),
+  maxBytes: PositiveInt.max(EXPORT_MAX_BYTES).default(EXPORT_MAX_BYTES),
+  maxFiles: PositiveInt.max(EXPORT_MAX_FILES).default(EXPORT_MAX_FILES),
 });
 
 export const ExportPlanFileSchema = z.strictObject({
-  path: workspacePath,
+  path: exportFilePath,
   sha256: sha256Digest,
-  size: NonnegativeInt,
+  size: NonnegativeInt.max(EXPORT_MAX_BYTES),
 });
 
 // Ascending order implies uniqueness, so one check covers both.
 const sortedPlanFiles = z
   .array(ExportPlanFileSchema)
+  .max(EXPORT_MAX_FILES)
   .refine((files) => sortedPaths(files.map(({ path }) => path)), "Expected UTF-8 byte order");
 
 export const ExportPlanRequestSchema = draftRequest(z.literal("export-plan"), empty);
 export const ExportPlanResponseSchema = z
   .strictObject({
     files: sortedPlanFiles,
-    totalBytes: NonnegativeInt,
+    totalBytes: NonnegativeInt.max(EXPORT_MAX_BYTES),
     totalFiles: NonnegativeInt,
   })
   .refine(
@@ -68,10 +88,7 @@ export const ExportPlanResponseSchema = z
 export const ExportReadRequestSchema = draftRequest(
   z.literal("export-read"),
   z.strictObject({
-    paths: z
-      .array(workspacePath)
-      .min(1, "Expected a non-empty selection")
-      .refine(sortedPaths, "Expected UTF-8 byte order"),
+    paths: sortedExportPaths.min(1, "Expected a non-empty selection"),
   }),
 );
 export const ExportReadResponseSchema = z.strictObject({
@@ -84,6 +101,7 @@ export const ExportRefusalConditionSchema = z.enum([
   "over-cap",
   "undeclared-path",
   "symlink-escape",
+  "hardlink",
   "credential-content",
   "lease-expired",
   "lease-preempted",
@@ -98,6 +116,7 @@ export const EXPORT_REFUSAL_CODES = {
   "over-cap": "quota",
   "undeclared-path": "reject",
   "symlink-escape": "reject",
+  hardlink: "reject",
   "credential-content": "reject",
   "lease-expired": "lease_invalid",
   "lease-preempted": "preempted",
@@ -121,38 +140,117 @@ export const ExportScenarioNameSchema = z.enum([
   "undeclared-path",
   "size-cap",
   "count-cap",
+  "hardlink",
   "symlink-escape",
   "digest-match",
   "lease-expired",
 ]);
 export type ExportScenarioName = z.infer<typeof ExportScenarioNameSchema>;
 
-const SCENARIO_CONDITIONS = {
-  "undeclared-path": "undeclared-path",
-  "size-cap": "over-cap",
-  "count-cap": "over-cap",
-  "symlink-escape": "symlink-escape",
-  "lease-expired": "lease-expired",
-} as const satisfies Record<Exclude<ExportScenarioName, "digest-match">, ExportRefusalCondition>;
-
-export const ExportScenarioSchema = z
+/** One workspace entry a scenario declares as context: what the layout looks like at the verb. */
+const exportLayoutEntry = z
   .strictObject({
-    name: ExportScenarioNameSchema,
-    verb: ExportVerbSchema,
-    refusal: ExportRefusalSchema.optional(),
-    planned: ExportPlanFileSchema.optional(),
-    read: ExportReadResponseSchema.optional(),
+    path: exportFilePath,
+    type: z.enum(["file", "symlink", "hardlink", "special"]),
+    link: z.string().optional(),
   })
-  .refine((value) => {
-    if (value.name === "digest-match") {
-      return value.refusal === undefined && value.planned !== undefined && value.read !== undefined;
-    }
-    return (
-      value.planned === undefined &&
-      value.read === undefined &&
-      SCENARIO_CONDITIONS[value.name] === value.refusal?.condition
-    );
-  }, "Scenario body does not match its §10.5 case");
+  .refine(
+    (entry) => (entry.type === "symlink") === (entry.link !== undefined),
+    "Only symlink entries carry a link",
+  );
+
+function escapesExportDirectory(link: string): boolean {
+  return link.startsWith("/") || link.split("/").some((part) => part === "..");
+}
+
+// Each scenario name pins the verb where §10.2 or §10.3 actually refuses it, and the condition.
+const SCENARIO_CASES = {
+  "undeclared-path": { verb: "export-read", condition: "undeclared-path" },
+  "size-cap": { verb: "export-plan", condition: "over-cap" },
+  "count-cap": { verb: "export-plan", condition: "over-cap" },
+  hardlink: { verb: "export-plan", condition: "hardlink" },
+  "symlink-escape": { verb: "export-read", condition: "symlink-escape" },
+  "lease-expired": { verb: "export-plan", condition: "lease-expired" },
+} as const satisfies Record<
+  Exclude<ExportScenarioName, "digest-match">,
+  { verb: ExportVerb; condition: ExportRefusalCondition }
+>;
+
+const scenarioBody = z.strictObject({
+  name: ExportScenarioNameSchema,
+  verb: ExportVerbSchema,
+  refusal: ExportRefusalSchema.optional(),
+  declaration: ExportOutputsSchema.optional(),
+  plan: ExportPlanResponseSchema.optional(),
+  selected: sortedExportPaths.optional(),
+  layout: z.array(exportLayoutEntry).optional(),
+  planned: ExportPlanFileSchema.optional(),
+  read: ExportReadResponseSchema.optional(),
+});
+
+type Scenario = z.infer<typeof scenarioBody>;
+
+// Each refusal scenario carries the inputs §10 needs to reach it, and the inputs alone decide
+// which cap or rule fires, so size-cap and count-cap cannot collapse into one case.
+function scenarioBodyMatches(value: Scenario): boolean {
+  if (value.name === "digest-match") {
+    return value.refusal === undefined && value.planned !== undefined && value.read !== undefined;
+  }
+  const expected = SCENARIO_CASES[value.name];
+  if (value.verb !== expected.verb || value.refusal?.condition !== expected.condition) {
+    return false;
+  }
+  const { declaration, plan, selected, layout } = value;
+  if (declaration === undefined) return false;
+  switch (value.name) {
+    case "undeclared-path":
+      return (
+        selected !== undefined &&
+        selected.some((path) => !declaration.paths.includes(path)) &&
+        plan === undefined &&
+        layout === undefined
+      );
+    case "size-cap":
+      return (
+        plan !== undefined &&
+        plan.totalBytes > declaration.maxBytes &&
+        plan.totalFiles <= declaration.maxFiles &&
+        selected === undefined &&
+        layout === undefined
+      );
+    case "count-cap":
+      return (
+        plan !== undefined &&
+        plan.totalFiles > declaration.maxFiles &&
+        plan.totalBytes <= declaration.maxBytes &&
+        selected === undefined &&
+        layout === undefined
+      );
+    case "hardlink":
+      return (
+        layout?.some((entry) => entry.type === "hardlink") === true &&
+        plan === undefined &&
+        selected === undefined
+      );
+    case "symlink-escape":
+      return (
+        layout?.some(
+          (entry) => entry.type === "symlink" && escapesExportDirectory(entry.link ?? ""),
+        ) === true &&
+        plan === undefined &&
+        selected === undefined
+      );
+    case "lease-expired":
+      return plan === undefined && selected === undefined && layout === undefined;
+    default:
+      return false;
+  }
+}
+
+export const ExportScenarioSchema = scenarioBody.refine(
+  scenarioBodyMatches,
+  "Scenario body does not match its §10.5 case",
+);
 
 export type ExportOutputs = z.infer<typeof ExportOutputsSchema>;
 export type ExportPlanFile = z.infer<typeof ExportPlanFileSchema>;

@@ -217,7 +217,20 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
   "attach.request": { maps: ["args.env"] },
   "exec.args": { maps: ["env"] },
   "sync-out.response": { optional: ["refused.*.path"] },
-  "export.scenario": { optional: ["refusal", "planned", "read"] },
+  "export.outputs": { optional: ["maxBytes", "maxFiles"] },
+  "export.scenario": {
+    optional: [
+      "refusal",
+      "declaration",
+      "declaration.maxBytes",
+      "declaration.maxFiles",
+      "plan",
+      "selected",
+      "layout",
+      "planned",
+      "read",
+    ],
+  },
   "fs.request": { optional: ["args.mode"] },
   "write-back.refusal": { optional: ["path"] },
   "control.procedures": {

@@ -47,12 +47,12 @@ Rejected: a new class flavour (flavours are OS/backend pairings; inventing one w
 
 ### Export directory and confinement
 
-The node pins one reserved, workspace-relative export directory per lease. Export reads only from that directory. A declared path must resolve inside it, component by component from an open handle, without following symlinks, as §4 requires of every workspace path. A path outside the directory, a symlink entry, or a path that resolves through a link is refused as `reject`. The node never reads an undeclared location, and no export verb adds a network path.
+The node pins one reserved export directory per lease, the workspace-relative directory `.cell-export/`; declared, planned and selected paths are workspace-relative paths inside it. Export reads only from that directory. A declared path must resolve inside it, component by component from an open handle, without following symlinks, as §4 requires of every workspace path, and must survive the denied-filename and managed-path rules the `fs` verb already applies. The node checks each file through its open descriptor — regular file (S_ISREG) only, link count 1, no sparse or special files — and bounds its read to the size the descriptor reports. A path outside the directory, a symlink entry, a hard link, or a path that resolves through a link is refused as `reject`. The node never reads an undeclared location, and no export verb adds a network path.
 
 ### Caps and defaults
 
-- `outputs.maxBytes` defaults to 536870912, the existing 512 MiB transfer cap, and `outputs.maxFiles` defaults to 1024. A declaration may lower either bound but never raise it above them.
-- The sum of declared file sizes is bounded by `maxBytes`, the planned file count by `maxFiles`, and the `export-read` tar body, including PAX overhead, by 512 MiB. Exceeding any bound is `quota`, never a partial stream.
+- `outputs.maxBytes` defaults to 536870912, the existing 512 MiB transfer cap, and `outputs.maxFiles` defaults to 1024. The schema carries both as optional fields with those defaults, so a declaration may omit them. A declaration may lower either bound but never raise it above them.
+- The sum of declared file sizes is bounded by `maxBytes`, the planned file count by `maxFiles`, and the `export-read` tar body, including PAX overhead, by 512 MiB — the same constant the `maxBytes` default uses. Exceeding any bound is `quota`, never a partial stream. The declared caps refuse at `export-plan`; the tar cap refuses at `export-read`.
 
 The transfer cap is the natural ceiling because export is a transfer. Defaulting `maxBytes` at that same number keeps one constant instead of inventing a second storage knob; a node may configure lower defaults under its own quota.
 
@@ -65,6 +65,7 @@ The closed §4.7 vocabulary is unchanged. No new wire code ships; the plan's `Ex
 | Size cap, count cap or 512 MiB tar cap exceeded (`ExportTooLarge`) | `quota`         |
 | Undeclared path in the selection or outside the export directory   | `reject`        |
 | Symlink entry or path resolving through a link                     | `reject`        |
+| Hard link, sparse file or special file                             | `reject`        |
 | Denied filename or credential content in an exported file          | `reject`        |
 | Lease released or expired                                          | `lease_invalid` |
 | Lease preempted                                                    | `preempted`     |
@@ -86,7 +87,7 @@ The additions are labelled `v1.1`. §2 states that v1 has no minor level and tha
 
 ### Conformance
 
-This repository records conformance data as JSON corpus files under `packages/conformance/corpus/`, not a `*.vectors.ts` module. This draft ships `corpus/export.json` with the schemas and tests, covering at least: an undeclared path; the size cap; the count cap; a symlink escape; the plan digest equalling the digest of the bytes read, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each refusal case maps to a code in the table above. The verb-enum update and the runtime vectors land with the implementation (#168).
+This repository records conformance data as JSON corpus files under `packages/conformance/corpus/`, not a `*.vectors.ts` module. This draft ships `corpus/export.json` with the schemas and tests, covering at least: an undeclared path; the size cap; the count cap; a hard link; a symlink escape; per-file digests that equal the digests of the extracted member bytes, with the tar digest equal to the digest of the tar body, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each scenario carries the declaration, plan totals, selection or layout that makes §10 refuse it, and names the verb §10.2 or §10.3 refuses at: the declared caps at `export-plan`, the selection and stream rules at `export-read`. Each refusal case maps to a code in the table above. The verb-enum update and the runtime vectors land with the implementation (#168).
 
 ## Consequences
 

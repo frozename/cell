@@ -56,7 +56,7 @@ function isSourceComponent(component: string): boolean {
   return folded !== ".git" && folded !== "node_modules";
 }
 
-function unmanagedSourcePath(value: string): boolean {
+export function unmanagedSourcePath(value: string): boolean {
   return value.split("/").every(isSourceComponent);
 }
 
@@ -221,7 +221,7 @@ function followLink(
   return true;
 }
 
-const regularFilePath = workspacePath.refine(
+export const regularFilePath = workspacePath.refine(
   (path) => !isDeniedFileBasename(path),
   "Denied regular filename",
 );
