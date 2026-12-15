@@ -4,10 +4,25 @@ import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { createClientDependencies } from "../src/index.js";
-import { inTemp, options, runTool } from "./concrete-fixtures.js";
+import { failureOf, inTemp, options, runTool } from "./concrete-fixtures.js";
 
 async function git(dir: string, ...args: string[]): Promise<void> {
   await runTool(["git", ...args], dir);
+}
+
+async function commitAll(repo: string): Promise<void> {
+  await writeFile(join(repo, "file"), "tracked");
+  await git(repo, "add", "--", "file");
+  await git(
+    repo,
+    "-c",
+    "user.email=cell@example.com",
+    "-c",
+    "user.name=cell",
+    "commit",
+    "-qm",
+    "init",
+  );
 }
 
 async function worktree(dir: string, untracked: string[] = [], allowed = true): Promise<string> {
@@ -20,6 +35,26 @@ async function worktree(dir: string, untracked: string[] = [], allowed = true): 
       client: "client",
       repositories: allowed ? [{ worktree: repo, repoKey: "repo", untracked }] : [],
       execEnv: { LANG: "C" },
+    }),
+  );
+  return repo;
+}
+
+async function keylessWorktree(dir: string, repoKey?: string): Promise<string> {
+  const repo = join(dir, "repo");
+  await mkdir(repo);
+  await git(repo, "init", "-q");
+  await writeFile(
+    join(dir, "client.json"),
+    JSON.stringify({
+      client: "client",
+      repositories: [
+        {
+          worktree: repo,
+          ...(repoKey === undefined ? {} : { repoKey }),
+          untracked: [],
+        },
+      ],
     }),
   );
   return repo;
@@ -291,5 +326,47 @@ test("takes local configuration from state, not the ambient environment", async 
     });
     await writeFile(join(dir, "remote-heavy.disabled"), "");
     expect((await createClientDependencies(options(dir)).readLocal(repo)).disabled).toBe(true);
+  });
+});
+
+// Kills: requiring an explicit repoKey in client.json or ignoring the enrolled remote and root commit.
+test("derives a repoKey from the origin remote and root commit", async () => {
+  await inTemp(async (dir) => {
+    const repo = await keylessWorktree(dir);
+    await commitAll(repo);
+    await git(repo, "remote", "add", "origin", "https://example.com/team/project.git");
+    const local = await createClientDependencies(options(dir)).readLocal(repo);
+    expect(local.repoKey).toMatch(/^r1-[0-9a-f]{64}$/);
+    expect(local.allowlisted).toBe(true);
+  });
+});
+
+// Kills: sending a reuse key for a repository that has no remote to derive one from.
+test("reports no repoKey when the repository has no remote", async () => {
+  await inTemp(async (dir) => {
+    const repo = await keylessWorktree(dir);
+    await commitAll(repo);
+    const local = await createClientDependencies(options(dir)).readLocal(repo);
+    expect(local.repoKey).toBe("");
+    expect(local.allowlisted).toBe(true);
+  });
+});
+
+// Kills: consulting Git when client.json already pins a repoKey, or returning a derived key over it.
+test("returns an explicit repoKey without a usable repository", async () => {
+  await inTemp(async (dir) => {
+    const repo = await worktree(dir);
+    const local = await createClientDependencies(options(dir)).readLocal(repo);
+    expect(local.repoKey).toBe("repo");
+  });
+});
+
+// Kills: accepting a malformed explicit repoKey that the contract would reject on the wire.
+test("rejects an invalid explicit repoKey", async () => {
+  await inTemp(async (dir) => {
+    const repo = await keylessWorktree(dir, "");
+    expect(await failureOf(createClientDependencies(options(dir)).readLocal(repo))).toMatchObject({
+      reason: "client_error",
+    });
   });
 });
