@@ -244,7 +244,7 @@ test("export scenarios pin each §10.5 acceptance case", () => {
     },
     {
       name: "symlink-escape",
-      verb: "export-read",
+      verb: "export-plan",
       refusal: { condition: "symlink-escape", code: "reject" },
       declaration,
       layout,
@@ -295,16 +295,28 @@ test("export scenarios pin each §10.5 acceptance case", () => {
       }),
     ).success,
   ).toBe(false);
+  const symlinkCase = {
+    name: "symlink-escape",
+    verb: "export-plan",
+    refusal: { condition: "symlink-escape", code: "reject" },
+    declaration,
+    layout: [
+      { path: ".cell-export/a.csv", type: "file" },
+      { path: ".cell-export/alias.csv", type: "symlink", link: "a.csv" },
+    ],
+  };
+  expect(contract.ExportScenarioSchema.safeParse(symlinkCase).success).toBe(false);
+  // §10.2 refuses a declared path that resolves through a symlink at export-plan, like a hard
+  // link. The old pin of symlink-escape to export-read with no plan must not parse.
   expect(
-    contract.ExportScenarioSchema.safeParse(
-      rejection({
-        name: "symlink-escape",
-        layout: [
-          { path: ".cell-export/a.csv", type: "file" },
-          { path: ".cell-export/alias.csv", type: "symlink", link: "a.csv" },
-        ],
-      }),
-    ).success,
+    contract.ExportScenarioSchema.safeParse({
+      ...symlinkCase,
+      verb: "export-read",
+      layout: [
+        { path: ".cell-export/a.csv", type: "file" },
+        { path: ".cell-export/alias.csv", type: "symlink", link: "../outside" },
+      ],
+    }).success,
   ).toBe(false);
   // A selection confined to the declaration is not the undeclared-path case.
   expect(

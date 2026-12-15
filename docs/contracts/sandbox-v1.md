@@ -797,9 +797,9 @@ type ExportReadResponse = { bytes: number; sha256: string };
 
 `outputs.maxBytes` defaults to 536870912, the existing 512 MiB transfer cap, and `outputs.maxFiles` defaults to 1024. A declaration may lower either bound but never raise it above the defaults; a node may configure lower defaults under its own quota.
 
-`sandbox.acquire` gains an optional `outputs: ExportOutputs` field. The node binds the declaration to the lease record, and the lease's signed exec claims carry `export-plan` and `export-read` only when both grant gates pass: the kind is `check`, whose verb eligibility admits the verbs, and the class sets `export: true`. `SandboxClass` gains an optional boolean `export`, default `false`; a class never exceeds its kind's eligibility. An acquire that declares `outputs` for a class that does not carry the export grant is a malformed request and fails the `sandbox.acquire` procedure with the standard tRPC `BAD_REQUEST` envelope, which section 4.7 maps to `client_error`. No new control-plane refusal code is introduced.
+`sandbox.acquire` gains an optional `outputs: ExportOutputs` field. The node binds the declaration to the lease record, and the lease's signed exec claims carry `export-plan` and `export-read` only when both grant gates pass: the kind is `check`, whose verb eligibility admits the verbs, and the class sets `export: true`. `SandboxClass` gains an optional boolean `export`, default `false`; a class never exceeds its kind's eligibility. An acquire that declares `outputs` for a class that does not carry the export grant is a malformed request and fails the `sandbox.acquire` procedure with the standard tRPC `BAD_REQUEST` envelope, which section 4.7 maps to `client_error`. No new control-plane refusal code is introduced. The node re-checks the class export grant on every `export-plan` and `export-read` call, as section 3.5 re-checks the `gc` maintenance grant on each `gc` call, and refuses with `reject` when the class no longer carries the grant.
 
-The node pins one reserved export directory per lease: the workspace-relative directory `.cell-export/`. Declared, planned and selected paths are workspace-relative and must resolve inside `.cell-export/`, component by component from an open handle without following symlinks, as section 4 requires. A path with a denied filename from section 6 or a `node_modules` or `.git` component is not a valid export path. Export reads only from that directory. No export verb adds a network path.
+The node pins one reserved export directory per lease: the workspace-relative directory `.cell-export/`. Declared, planned and selected paths are workspace-relative and must resolve inside `.cell-export/`, component by component from an open handle without following symlinks, as section 4 requires. A path with a denied filename from section 6 or a `node_modules` or `.git` component is not a valid export path. Export reads only from that directory. No export verb adds a network path. A successful `export-plan` is valid only until the lease's next `exec`: any exec after a plan invalidates that plan, because exec can change the workspace underneath it, and a later `export-read` must follow a fresh `export-plan`.
 
 ### 10.2 Plan
 
@@ -815,18 +815,19 @@ On success the node writes the structured reply line `{ bytes, sha256 }` first, 
 
 The section 4.7 error precedence and the closed vocabulary are unchanged. `export-plan` and `export-read` map as follows; the plan's `ExportTooLarge` is not a wire code and maps to `quota`.
 
-| Verb                         | Condition                                                                     | Error code      |
-| ---------------------------- | ----------------------------------------------------------------------------- | --------------- |
-| `export-plan`, `export-read` | Planned or selected set exceeds `maxBytes`, `maxFiles` or the 512 MiB tar cap | `quota`         |
-| `export-read`                | Selection names an undeclared or unplanned path                               | `reject`        |
-| `export-plan`, `export-read` | Path outside the export directory, symlink entry, or link-resolved path       | `reject`        |
-| `export-plan`, `export-read` | Path is a hard link, sparse file or special file                              | `reject`        |
-| `export-plan`, `export-read` | Denied filename or credential content in an exported file                     | `reject`        |
-| `export-plan`, `export-read` | Lease released or expired                                                     | `lease_invalid` |
-| `export-plan`, `export-read` | Lease preempted                                                               | `preempted`     |
-| `export-plan`, `export-read` | Verb not granted for the class                                                | `reject`        |
-| `export-plan`, `export-read` | Verb not implemented for this node or class                                   | `unavailable`   |
-| `export-plan`, `export-read` | Conflicting live operation or unready workspace                               | `unavailable`   |
+| Verb                         | Condition                                                                | Error code      |
+| ---------------------------- | ------------------------------------------------------------------------ | --------------- |
+| `export-plan`                | Planned set exceeds `maxBytes`, `maxFiles` or the 512 MiB tar cap        | `quota`         |
+| `export-read`                | Tar of the selected files exceeds the 512 MiB cap including PAX overhead | `quota`         |
+| `export-read`                | Selection names an undeclared or unplanned path                          | `reject`        |
+| `export-plan`, `export-read` | Path outside the export directory, symlink entry, or link-resolved path  | `reject`        |
+| `export-plan`, `export-read` | Path is a hard link, sparse file or special file                         | `reject`        |
+| `export-plan`, `export-read` | Denied filename or credential content in an exported file                | `reject`        |
+| `export-plan`, `export-read` | Lease released or expired                                                | `lease_invalid` |
+| `export-plan`, `export-read` | Lease preempted                                                          | `preempted`     |
+| `export-plan`, `export-read` | Verb not granted for the class                                           | `reject`        |
+| `export-plan`, `export-read` | Verb not implemented for this node or class                              | `unavailable`   |
+| `export-plan`, `export-read` | Conflicting live operation or unready workspace                          | `unavailable`   |
 
 An acquire that declares `outputs` for a class without the export grant fails as a malformed request, as in 10.1. The credential content policy refuses the whole export; matching files are never silently omitted.
 

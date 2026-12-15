@@ -169,7 +169,9 @@ const SCENARIO_CASES = {
   "size-cap": { verb: "export-plan", condition: "over-cap" },
   "count-cap": { verb: "export-plan", condition: "over-cap" },
   hardlink: { verb: "export-plan", condition: "hardlink" },
-  "symlink-escape": { verb: "export-read", condition: "symlink-escape" },
+  // §10.2 refuses a declared path that resolves through a symlink while planning, exactly as it
+  // refuses a hard link, so symlink-escape shares the hardlink shape: a layout, no plan, no selection.
+  "symlink-escape": { verb: "export-plan", condition: "symlink-escape" },
   "lease-expired": { verb: "export-plan", condition: "lease-expired" },
 } as const satisfies Record<
   Exclude<ExportScenarioName, "digest-match">,
@@ -232,6 +234,7 @@ function scenarioBodyMatches(value: Scenario): boolean {
         plan === undefined &&
         selected === undefined
       );
+    // Same shape as hardlink: §10.2 refuses the declared path at export-plan, before any selection.
     case "symlink-escape":
       return (
         layout?.some(

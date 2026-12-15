@@ -76,7 +76,9 @@ test("pins each scenario to the verb and inputs §10 refuses at", () => {
     "size-cap": { verb: "export-plan", input: "plan" },
     "count-cap": { verb: "export-plan", input: "plan" },
     hardlink: { verb: "export-plan", input: "layout" },
-    "symlink-escape": { verb: "export-read", input: "layout" },
+    // §10.2 refuses a declared path that resolves through a symlink at export-plan, so
+    // symlink-escape shares the hardlink pin: layout at export-plan, no plan, no selection.
+    "symlink-escape": { verb: "export-plan", input: "layout" },
     "lease-expired": { verb: "export-plan", input: "declaration" },
     "digest-match": { verb: "export-read", input: "planned" },
   };
@@ -88,6 +90,18 @@ test("pins each scenario to the verb and inputs §10 refuses at", () => {
     expect(positive["declaration"]).toBeDefined();
     expect(positive[pin.input]).toBeDefined();
   }
+  // The old pin of symlink-escape to export-read must not parse: §10.2 refuses the escaping
+  // declared path while planning, before any selection exists.
+  const symlinkEscape = exportCorpus["export.scenario"]["symlink-escape"].positive as {
+    verb: string;
+    layout: { path: string; type: string; link?: string }[];
+  };
+  expect(
+    symlinkEscape.layout.some(({ type, link }) => type === "symlink" && link === "/outside"),
+  ).toBe(true);
+  expect(
+    contract.ExportScenarioSchema.safeParse({ ...symlinkEscape, verb: "export-read" }).success,
+  ).toBe(false);
   // The size cap and the count cap refuse different inputs, so they cannot collapse into one.
   const sizeCap = exportCorpus["export.scenario"]["size-cap"].positive;
   const countCap = exportCorpus["export.scenario"]["count-cap"].positive;

@@ -668,7 +668,7 @@
     "symlink-escape": {
       "positive": {
         "name": "symlink-escape",
-        "verb": "export-read",
+        "verb": "export-plan",
         "refusal": {
           "condition": "symlink-escape",
           "code": "reject"
@@ -693,6 +693,10 @@
       "negative": {
         "missing-refusal": {
           "at": ["refusal"]
+        },
+        "wrong-verb": {
+          "at": ["verb"],
+          "value": "export-read"
         },
         "contained-link": {
           "at": ["layout", 1, "link"],
