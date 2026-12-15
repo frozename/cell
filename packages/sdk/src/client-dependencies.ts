@@ -98,10 +98,15 @@ function validateStateDir(path: string): string {
 
 /**
  * Wire runClient to one embedder-selected node. State lives in client.json:
- * { client, repositories: [{ worktree, repoKey, untracked? }], execEnv? }.
+ * { client, repositories: [{ worktree, repoKey?, untracked? }], execEnv? }.
  * Repository keys are opaque, worktree paths absolute, and untracked defaults
  * to an empty list of exact paths. execEnv supplies explicit name/value pairs
  * (empty by default) and is never resolved from the host environment.
+ * repoKey is optional: when omitted, readLocal derives a stable key from the
+ * origin remote (or the sole configured remote) and the repository's root
+ * commit, reading only local Git state. There is no key — and so no reuse —
+ * when the repository has no usable remote, its remotes are ambiguous, the
+ * clone is shallow or empty, or capturedSource is in use.
  * A remote-heavy.disabled entry in stateDir disables the client before source reads.
  * With capturedSource, readLocal still matches enrollment by the runClient --worktree
  * argument but snapshots bytes only from capturedSource.root under the supplied

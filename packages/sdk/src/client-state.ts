@@ -7,7 +7,7 @@ import { decodeWireJson } from "./json.js";
 
 type Repository = {
   readonly worktree: string;
-  readonly repoKey: string;
+  readonly repoKey?: string;
   readonly untracked: readonly string[];
 };
 
@@ -49,11 +49,14 @@ function repository(value: unknown): Repository {
     typeof value !== "object" ||
     value === null ||
     !("worktree" in value) ||
-    typeof value.worktree !== "string" ||
-    !("repoKey" in value) ||
-    typeof value.repoKey !== "string"
+    typeof value.worktree !== "string"
   ) {
     throw new TypeError("Invalid repository configuration");
+  }
+  const repoKey = "repoKey" in value ? value.repoKey : undefined;
+  if (repoKey !== undefined) {
+    if (typeof repoKey !== "string") throw new TypeError("Invalid repository configuration");
+    AcquireRequestSchema.shape.requirements.shape.repoKey.parse(repoKey);
   }
   const untracked: unknown = "untracked" in value ? value.untracked : [];
   if (
@@ -62,8 +65,11 @@ function repository(value: unknown): Repository {
   ) {
     throw new TypeError("Invalid untracked allowlist");
   }
-  AcquireRequestSchema.shape.requirements.shape.repoKey.parse(value.repoKey);
-  return { worktree: absolutePath(value.worktree), repoKey: value.repoKey, untracked };
+  return {
+    worktree: absolutePath(value.worktree),
+    ...(repoKey === undefined ? {} : { repoKey }),
+    untracked,
+  };
 }
 
 export async function readClientState(

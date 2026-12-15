@@ -11,6 +11,7 @@ import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
 import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
+import { parseWorkspaceReuse } from "./workspace-provision.js";
 
 function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependencies["admission"] {
   return {
@@ -61,6 +62,7 @@ function dataPlaneFlowLimits(
 
 /** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
+  const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
   const closing = new AbortController();
   const activities = new Activities();
   const admission = serviceAdmission(deps);
@@ -89,9 +91,15 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     const unconfirmed = new Set(
       store.unconfirmedUnitIds().filter((id) => observed.live?.has(id) ?? true),
     );
-    const registry = new RuntimeRegistry(deps, store, unconfirmed, (id, reason) => {
-      activities.abort(id, reason);
-    });
+    const registry = new RuntimeRegistry(
+      deps,
+      store,
+      unconfirmed,
+      (id, reason) => {
+        activities.abort(id, reason);
+      },
+      workspaceReuse,
+    );
     const controlDeps = { ...deps, admission, units: registry.units };
     const { plane, transitions } = createControlPlaneWithStore(controlDeps, store);
     const data: DataPlaneDependencies = {

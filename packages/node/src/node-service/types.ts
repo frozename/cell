@@ -12,6 +12,7 @@ import type {
   DependencyRetentionOwner,
 } from "../dependency-collection.js";
 import type { WorkspaceRetentionPolicy } from "../workspace-gc.js";
+import type { WorkspaceReuse } from "./workspace-provision.js";
 
 export type NodeServiceDataPlaneConfig = {
   /** Absolute sandbox path and toolchains verified inside the selected backend. */
@@ -36,6 +37,8 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   runtimeOptions?(
     lease: ControlUnitLease,
   ): Pick<IsolationLeaseOptions, "image" | "workspaceStorageRemaining">;
+  /** Cross-lease workspace reuse; validated at construction, no effect yet. */
+  readonly workspaceReuse?: WorkspaceReuse;
 } & Pick<
     DataPlaneDependencies,
     | "bodyBudgetBytes"
