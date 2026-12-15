@@ -37,3 +37,28 @@ test("linux backend index stays well below the max-lines gate", async () => {
 test("workspace sync stays well below the max-lines gate", async () => {
   expect(await maxLinesMessages("packages/executor/src/workspace/sync.ts")).toEqual([]);
 });
+
+// Kills: the node lease store regrowing past the split headroom budget.
+test("lease store stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-store.ts")).toEqual([]);
+});
+
+// Kills: the node lease store types regrowing past the split headroom budget.
+test("lease store types stay well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-store-types.ts")).toEqual([]);
+});
+
+// Kills: the node lease store sql regrowing past the split headroom budget.
+test("lease store sql stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-store-sql.ts")).toEqual([]);
+});
+
+// Kills: the node lease store reader regrowing past the split headroom budget.
+test("lease store reader stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-store-reader.ts")).toEqual([]);
+});
+
+// Kills: the node lease workspace store regrowing past the split headroom budget.
+test("lease workspace store stays well below the max-lines gate", async () => {
+  expect(await maxLinesMessages("packages/node/src/lease-workspace-store.ts")).toEqual([]);
+});
