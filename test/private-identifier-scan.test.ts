@@ -132,12 +132,24 @@ test("the optional deny-list matches its literals", () => {
   expect(scanText(text, "f", ["literal-three"])).toEqual([]);
 });
 
-async function scanExit(cwd: string, ...args: readonly string[]): Promise<number> {
+interface ScanResult {
+  readonly code: number;
+  readonly stderr: string;
+}
+
+// The spawned scanner gets an explicit environment so CELL_PRIVATE_DENY and
+// CELL_DENY_REQUIRED are absent unless a case sets them.
+async function scanExit(
+  cwd: string,
+  args: readonly string[] = [],
+  env: Readonly<Record<string, string>> = {},
+): Promise<ScanResult> {
   const proc = Bun.spawn(
     [process.execPath, join(ROOT, "scripts/private-identifier-scan.ts"), ...args],
-    { cwd, stdout: "ignore", stderr: "ignore" },
+    { cwd, stdout: "ignore", stderr: "pipe", env: { PATH: process.env["PATH"] ?? "", ...env } },
   );
-  return await proc.exited;
+  const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  return { code, stderr };
 }
 
 async function git(cwd: string, ...args: readonly string[]): Promise<number> {
@@ -150,20 +162,20 @@ test("the scan covers the tree and loads the optional deny-list", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cell-identifier-scan-"));
   try {
     expect((await run(["git", "init", "-q"], dir)).code).toBe(0);
-    expect(await scanExit(dir)).toBe(0);
+    expect((await scanExit(dir)).code).toBe(0);
     await writeFile(join(dir, "notes.txt"), `path = ${hostPath(USERS, PERSON)}repo\n`);
-    expect(await scanExit(dir)).toBe(1);
+    expect((await scanExit(dir)).code).toBe(1);
     await rm(join(dir, "notes.txt"));
-    expect(await scanExit(dir)).toBe(0);
+    expect((await scanExit(dir)).code).toBe(0);
     const literal = ["zzz-fake", "identifier-7"].join("");
     // The real repository gitignores the deny-list, so the scan never sees it.
     await writeFile(join(dir, ".gitignore"), ".private-identifiers\n");
     await writeFile(join(dir, ".private-identifiers"), `# operator file\n${literal}\n`);
-    expect(await scanExit(dir)).toBe(0);
+    expect((await scanExit(dir)).code).toBe(0);
     await writeFile(join(dir, "notes.txt"), `name = ${literal}\n`);
-    expect(await scanExit(dir)).toBe(1);
+    expect((await scanExit(dir)).code).toBe(1);
     await rm(join(dir, ".private-identifiers"));
-    expect(await scanExit(dir)).toBe(0);
+    expect((await scanExit(dir)).code).toBe(0);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -181,8 +193,8 @@ test("history mode finds removed identifiers on refs", async () => {
     expect(await git(dir, "commit", "-qm", "first")).toBe(0);
     await writeFile(join(dir, "notes.txt"), "clean now\n");
     expect(await git(dir, "commit", "-qam", "remove old value")).toBe(0);
-    expect(await scanExit(dir)).toBe(0);
-    expect(await scanExit(dir, "--history")).toBe(1);
+    expect((await scanExit(dir)).code).toBe(0);
+    expect((await scanExit(dir, ["--history"])).code).toBe(1);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -194,10 +206,10 @@ test("tree scan examines symlink target text", async () => {
   try {
     expect(await git(dir, "init", "-q")).toBe(0);
     await symlink(hostPath(USERS, PERSON), join(dir, "link"));
-    expect(await scanExit(dir)).toBe(1);
+    expect((await scanExit(dir)).code).toBe(1);
     await rm(join(dir, "link"));
     await writeFile(join(dir, email("person", "private-domain.com")), "clean\n");
-    expect(await scanExit(dir)).toBe(1);
+    expect((await scanExit(dir)).code).toBe(1);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -210,7 +222,7 @@ test("oversized tree files fail closed", async () => {
     expect(await git(dir, "init", "-q")).toBe(0);
     await writeFile(join(dir, "large.txt"), "x".repeat(5_000_001));
     expect(await git(dir, "add", "large.txt")).toBe(0);
-    expect(await scanExit(dir)).toBe(1);
+    expect((await scanExit(dir)).code).toBe(1);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -222,9 +234,158 @@ test("staged mode scans the index, not the working tree", async () => {
   try {
     expect((await run(["git", "init", "-q"], dir)).code).toBe(0);
     await writeFile(join(dir, "notes.txt"), `path = ${hostPath(USERS, PERSON)}repo\n`);
-    expect(await scanExit(dir, "--staged")).toBe(0);
+    expect((await scanExit(dir, ["--staged"])).code).toBe(0);
     expect((await run(["git", "add", "."], dir)).code).toBe(0);
-    expect(await scanExit(dir, "--staged")).toBe(1);
+    expect((await scanExit(dir, ["--staged"])).code).toBe(1);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: the env deny literals never reaching the tree scan.
+test("the tree scan applies deny literals from CELL_PRIVATE_DENY", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-env-tree-"));
+  try {
+    expect((await run(["git", "init", "-q"], dir)).code).toBe(0);
+    const literal = ["zzq-fake", "denylit-9"].join("");
+    await writeFile(join(dir, "notes.txt"), `name = ${literal}\n`);
+    expect((await scanExit(dir)).code).toBe(0);
+    const hit = await scanExit(dir, [], { CELL_PRIVATE_DENY: literal });
+    expect(hit.code).toBe(1);
+    expect(hit.stderr).not.toContain(literal);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: history mode never threading the env deny literals into the added-line scan.
+test("history mode applies deny literals from CELL_PRIVATE_DENY", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-env-history-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    expect(await git(dir, "config", "user.name", "Example User")).toBe(0);
+    expect(await git(dir, "config", "user.email", "fixture@example.com")).toBe(0);
+    const literal = ["zzq-fake", "denylit-9"].join("");
+    await writeFile(join(dir, "notes.txt"), `name = ${literal}\n`);
+    expect(await git(dir, "add", ".")).toBe(0);
+    expect(await git(dir, "commit", "-qm", "add literal")).toBe(0);
+    await writeFile(join(dir, "notes.txt"), "clean\n");
+    expect(await git(dir, "commit", "-qam", "remove literal")).toBe(0);
+    expect((await scanExit(dir, ["--history"])).code).toBe(0);
+    const hit = await scanExit(dir, ["--history"], { CELL_PRIVATE_DENY: literal });
+    expect(hit.code).toBe(1);
+    expect(hit.stderr).not.toContain(literal);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: history mode scanning added lines but not the changed paths for deny literals.
+test("history mode flags a deny literal in a committed path", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-env-path-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    expect(await git(dir, "config", "user.name", "Example User")).toBe(0);
+    expect(await git(dir, "config", "user.email", "fixture@example.com")).toBe(0);
+    const literal = ["zzq-fake", "denylit-9"].join("");
+    await writeFile(join(dir, `${literal}.txt`), "clean\n");
+    expect(await git(dir, "add", ".")).toBe(0);
+    expect(await git(dir, "commit", "-qm", "add named file")).toBe(0);
+    await rm(join(dir, `${literal}.txt`));
+    expect(await git(dir, "commit", "-qam", "remove named file")).toBe(0);
+    expect((await scanExit(dir, ["--history"])).code).toBe(0);
+    const hit = await scanExit(dir, ["--history"], { CELL_PRIVATE_DENY: literal });
+    expect(hit.code).toBe(1);
+    expect(hit.stderr).not.toContain(literal);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: a missing secret passing silently when the gate is marked required.
+test("CELL_DENY_REQUIRED fails closed with no deny literals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-required-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    expect(await git(dir, "config", "user.name", "Example User")).toBe(0);
+    expect(await git(dir, "config", "user.email", "fixture@example.com")).toBe(0);
+    await writeFile(join(dir, "notes.txt"), "clean\n");
+    expect(await git(dir, "add", ".")).toBe(0);
+    expect(await git(dir, "commit", "-qm", "clean")).toBe(0);
+    const env = { CELL_DENY_REQUIRED: "true" };
+    expect((await scanExit(dir, [], env)).code).not.toBe(0);
+    expect((await scanExit(dir, ["--history"], env)).code).not.toBe(0);
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: a failure or a silent skip when the env deny list is optional and empty.
+test("an empty CELL_PRIVATE_DENY prints a notice and continues", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-notice-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    const unset = await scanExit(dir);
+    expect(unset.code).toBe(0);
+    expect(unset.stderr).toContain("::notice::");
+    const off = await scanExit(dir, [], { CELL_DENY_REQUIRED: "false" });
+    expect(off.code).toBe(0);
+    expect(off.stderr).toContain("::notice::");
+  } finally {
+    await rm(dir, { force: true, recursive: true });
+  }
+});
+
+// Kills: --pr-text scanning nothing, or echoing a matched private shape.
+test("--pr-text flags private shapes in title, body and commit messages", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-identifier-prtext-"));
+  try {
+    expect(await git(dir, "init", "-q")).toBe(0);
+    expect(await git(dir, "config", "user.name", "Example User")).toBe(0);
+    expect(await git(dir, "config", "user.email", "fixture@example.com")).toBe(0);
+    await writeFile(join(dir, "notes.txt"), "base\n");
+    expect(await git(dir, "add", ".")).toBe(0);
+    expect(await git(dir, "commit", "-qm", "base")).toBe(0);
+    const base = (await run(["git", "rev-parse", "HEAD"], dir)).stdout.trim();
+    await writeFile(join(dir, "notes.txt"), "change\n");
+    const shape = hostPath(USERS, PERSON);
+    expect(await git(dir, "commit", "-qam", `subject ${shape}`)).toBe(0);
+    const head = (await run(["git", "rev-parse", "HEAD"], dir)).stdout.trim();
+
+    const clean = await scanExit(dir, ["--pr-text"], {
+      PR_TITLE: "clean title",
+      PR_BODY: "clean body",
+      PR_BASE_SHA: base,
+      PR_HEAD_SHA: base,
+    });
+    expect(clean.code).toBe(0);
+
+    const titled = await scanExit(dir, ["--pr-text"], {
+      PR_TITLE: `review ${shape}`,
+      PR_BODY: "",
+      PR_BASE_SHA: base,
+      PR_HEAD_SHA: base,
+    });
+    expect(titled.code).toBe(1);
+    expect(titled.stderr).not.toContain(PERSON);
+
+    const bodied = await scanExit(dir, ["--pr-text"], {
+      PR_TITLE: "",
+      PR_BODY: `details ${shape}`,
+      PR_BASE_SHA: base,
+      PR_HEAD_SHA: base,
+    });
+    expect(bodied.code).toBe(1);
+    expect(bodied.stderr).not.toContain(PERSON);
+
+    const ranged = await scanExit(dir, ["--pr-text"], {
+      PR_TITLE: "clean title",
+      PR_BODY: "clean body",
+      PR_BASE_SHA: base,
+      PR_HEAD_SHA: head,
+    });
+    expect(ranged.code).toBe(1);
+    expect(ranged.stderr).not.toContain(PERSON);
   } finally {
     await rm(dir, { force: true, recursive: true });
   }
@@ -232,5 +393,5 @@ test("staged mode scans the index, not the working tree", async () => {
 
 // Kills: a rule that false-positives on the repository itself.
 test("the current tree is clean", async () => {
-  expect(await scanExit(ROOT)).toBe(0);
+  expect((await scanExit(ROOT)).code).toBe(0);
 });

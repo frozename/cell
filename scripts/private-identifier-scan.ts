@@ -1,12 +1,15 @@
 #!/usr/bin/env bun
 // Private-identifier gate for the public repository. Scans tracked text files
-// (working tree) or staged content (--staged) for shapes that could name a
-// host, a person or an operator: absolute home and volume paths, private and
-// link-local IPv4, mDNS hostnames and email addresses outside a small
-// allowlist. Findings print the file, the line and the matched category,
-// never the matched text. An optional git-ignored `.private-identifiers`
-// file (one literal per line) lets an operator add their own names without
-// ever committing them.
+// (working tree), staged content (--staged), full history (--history) or pull
+// request text (--pr-text) for shapes that could name a host, a person or an
+// operator: absolute home and volume paths, private and link-local IPv4, mDNS
+// hostnames and email addresses outside a small allowlist. Findings print the
+// file, the line and the matched category, never the matched text. Extra deny
+// literals come from the optional git-ignored `.private-identifiers` file and
+// the optional CELL_PRIVATE_DENY environment variable (same per-line format).
+// When CELL_DENY_REQUIRED is "true" an empty merged list fails closed; without
+// it an empty env list only prints a `::notice::`, so local runs and forked
+// pull requests that cannot read the secret keep working.
 import { join } from "node:path";
 
 import { gitLines, run } from "./run.js";
@@ -134,6 +137,15 @@ function scanDenyLiterals(
   return findings;
 }
 
+/** A printed location must never re-leak a deny literal, even when the literal is in the path itself. */
+function redact(text: string, denyLiterals: readonly string[]): string {
+  let redacted = text;
+  for (const literal of denyLiterals) {
+    redacted = redacted.replaceAll(literal, "<deny-literal>");
+  }
+  return redacted;
+}
+
 function lineAt(lineStarts: readonly number[], index: number): number {
   let low = 0;
   let high = lineStarts.length;
@@ -164,12 +176,33 @@ export function parseDenyLiterals(text: string): string[] {
     .filter((line) => line !== "" && !line.startsWith("#"));
 }
 
+/**
+ * Deny literals merged from the git-ignored `.private-identifiers` file and the
+ * CELL_PRIVATE_DENY environment variable (a CI secret in the same per-line
+ * format). CELL_DENY_REQUIRED=true fails closed when the merged list is empty,
+ * so a missing secret cannot silently weaken the gate on protected runs.
+ */
 async function readDenyLiterals(root: string): Promise<string[]> {
   const file = Bun.file(join(root, ".private-identifiers"));
-  return (await file.exists()) ? parseDenyLiterals(await file.text()) : [];
+  const fromFile = (await file.exists()) ? parseDenyLiterals(await file.text()) : [];
+  const fromEnv = parseDenyLiterals(process.env["CELL_PRIVATE_DENY"] ?? "");
+  const merged = [...new Set([...fromFile, ...fromEnv])];
+  const required = process.env["CELL_DENY_REQUIRED"] === "true";
+  if (required && merged.length === 0) {
+    console.error(
+      "private-identifier-scan: CELL_DENY_REQUIRED is true but no deny literals are configured (CELL_PRIVATE_DENY and .private-identifiers are both unset or empty)",
+    );
+    process.exit(1);
+  }
+  if (!required && fromEnv.length === 0) {
+    console.error(
+      "::notice::private-identifier-scan: CELL_PRIVATE_DENY is unset or empty; secret deny literals skipped",
+    );
+  }
+  return merged;
 }
 
-async function scanHistory(root: string): Promise<number> {
+async function scanHistory(root: string, denyLiterals: readonly string[]): Promise<number> {
   const commits = await gitLines(["rev-list", "--all"], root);
   let total = 0;
   let skipped = 0;
@@ -187,10 +220,12 @@ async function scanHistory(root: string): Promise<number> {
         console.error(`private-identifier-scan: skipped history ${commit} ${path}`);
         continue;
       }
-      total += reportAddedLines(result, path, commit);
-      for (const finding of scanText(path, path)) {
+      total += reportAddedLines(result, path, commit, denyLiterals);
+      for (const finding of scanText(path, path, denyLiterals)) {
         total += 1;
-        console.error(`${commit} ${path}:${String(finding.line)} ${finding.category}`);
+        console.error(
+          `${commit} ${redact(path, denyLiterals)}:${String(finding.line)} ${finding.category}`,
+        );
       }
     }
   }
@@ -227,16 +262,23 @@ async function scanHistoryPath(
   return diff.code === 0 ? diff.stdout : null;
 }
 
-function reportAddedLines(diff: string, path: string, commit: string): number {
+function reportAddedLines(
+  diff: string,
+  path: string,
+  commit: string,
+  denyLiterals: readonly string[],
+): number {
   let count = 0;
   let line = 1;
   for (const content of diff.split("\n")) {
     const hunk = /^@@ .* \+(\d+)/.exec(content);
     if (hunk?.[1] !== undefined) line = Number(hunk[1]);
     else if (content.startsWith("+") && !content.startsWith("+++")) {
-      for (const finding of scanText(content.slice(1), path)) {
+      for (const finding of scanText(content.slice(1), path, denyLiterals)) {
         count += 1;
-        console.error(`${commit} ${path}:${String(line)} ${finding.category}`);
+        console.error(
+          `${commit} ${redact(path, denyLiterals)}:${String(line)} ${finding.category}`,
+        );
       }
       line += 1;
     }
@@ -256,22 +298,63 @@ async function objectSize(root: string, object: string): Promise<number | null> 
   return Number.isFinite(size) ? size : null;
 }
 
+/** Pull-request text mode: title, body and every commit message in the PR range. */
+async function scanPrText(root: string, denyLiterals: readonly string[]): Promise<number> {
+  let count = 0;
+  const report = (label: string, text: string): void => {
+    for (const finding of scanText(text, label, denyLiterals)) {
+      count += 1;
+      console.error(`${label}:${String(finding.line)} ${finding.category}`);
+    }
+  };
+  report("<pr-title>", process.env["PR_TITLE"] ?? "");
+  report("<pr-body>", process.env["PR_BODY"] ?? "");
+  const base = process.env["PR_BASE_SHA"];
+  const head = process.env["PR_HEAD_SHA"];
+  if (base !== undefined && base !== "" && head !== undefined && head !== "") {
+    const range = `${base}..${head}`;
+    const listed = await run(["git", "rev-list", range], root);
+    if (listed.code !== 0) {
+      console.error(`private-identifier-scan: git rev-list ${range} failed`);
+      return 1;
+    }
+    for (const sha of listed.stdout.split("\n").filter((line) => line !== "")) {
+      const message = await run(["git", "log", "--format=%B", "-n", "1", sha], root);
+      if (message.code !== 0) {
+        console.error(`private-identifier-scan: git log ${sha} failed`);
+        return 1;
+      }
+      report(`commit ${sha}`, message.stdout);
+    }
+  }
+  if (count > 0) {
+    console.error(`private-identifier-scan: ${String(count)} pr-text finding(s)`);
+    return 1;
+  }
+  console.error("private-identifier-scan: pr-text clean");
+  return 0;
+}
+
 async function main(argv: readonly string[]): Promise<void> {
   const root = await repoRoot("private-identifier-scan");
+  const denyLiterals = await readDenyLiterals(root);
   if (argv.includes("--history")) {
-    process.exit(await scanHistory(root));
+    process.exit(await scanHistory(root, denyLiterals));
+  }
+  if (argv.includes("--pr-text")) {
+    process.exit(await scanPrText(root, denyLiterals));
   }
   const plan = await planScan(argv, root, "private-identifier-scan", {
     includeHistoryOption: true,
   });
-  const denyLiterals = await readDenyLiterals(root);
   const code = await scanPlan(
     plan,
     (bytes, path) => [
       ...scanBytes(bytes, path, denyLiterals),
       ...scanText(path, path, denyLiterals),
     ],
-    (finding) => `${finding.file}:${String(finding.line)} ${finding.category}`,
+    (finding) =>
+      `${redact(finding.file, denyLiterals)}:${String(finding.line)} ${finding.category}`,
     "private-identifier-scan",
   );
   process.exit(code);

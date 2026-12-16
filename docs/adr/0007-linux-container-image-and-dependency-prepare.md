@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-09
 - Accepted: 2026-12-10
-- Amended: 2026-12-10
+- Amended: 2026-12-10, 2026-12-14
 
 ## Context
 
@@ -23,6 +23,8 @@ curl -fsSI -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.oci.ima
 ```
 
 Expected `Docker-Content-Digest`: `sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598`.
+
+**Apt layer (2026-12-14 amendment).** The apt layer is now version-pinned against a fixed snapshot.debian.org timestamp instead of the moving deb.debian.org mirrors, which drop superseded package versions. The deb822 sources carry `Check-Valid-Until: no` so the frozen `trixie-security` Release stays usable past its expiry, and `apt-get install` names the exact `ca-certificates` and `git` versions present at that snapshot. CI additionally records the built image digest in the job summary.
 
 ### Dependency prepare
 
@@ -74,13 +76,13 @@ This decision closes the `linux-container` cache-key scope and Prepare network p
 
 ## Consequences
 
-The base layer is digest-pinned. The apt layer follows Debian, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when all eight cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
+The base layer is digest-pinned. The apt layer is pinned to a fixed Debian snapshot with exact package versions, and the node pins the resulting local digest at build time. A dependency fetch can use registry access without exposing it to lease processes, and published trees are immutable to sandbox commands. Leases of the same client and kind can reuse a tree when all eight cache-key inputs match. Recreating the lease container adds overhead when exposing a different tree. Operators or clients must exclude repositories whose dependencies require install scripts because the node uses `--ignore-scripts` and cannot detect that requirement.
 
 The 2026-12-10 amendment makes a change to patch bytes affect the cache key even if the lockfile is unchanged. Valid patches do not grant lifecycle script execution or broaden fetch access. Even repositories without patches need a new fill before a warm hit is possible under the new encoding.
 
 Other disagreements between the root or member `package.json` and `bun.lock` that cause the frozen install to fail are failed fills and quarantine the tuple for 600 s. The manifest files themselves are not `cacheKey` inputs. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
 
-CI checks only that the image builds and runs Bun 1.4.3; the backend integration test uses its own pinned images. It never pushes the image. Since the Containerfile copies nothing from the repository, the CI image build context is `images/`.
+CI checks that the image builds, runs Bun 1.4.3 and records the built image digest in the job summary; the backend integration test uses its own pinned images. It never pushes the image. Since the Containerfile copies nothing from the repository, the CI image build context is `images/`.
 
 ## Alternatives considered
 
