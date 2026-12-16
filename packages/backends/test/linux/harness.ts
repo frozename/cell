@@ -1,8 +1,10 @@
 import type {
   LinuxBackendOptions,
   LinuxHelperEntry,
+  SlotProjectQuota,
   StorageIsolation,
   StorageProber,
+  WorkspaceSlotConfig,
 } from "@cell/backends";
 
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -105,7 +107,7 @@ interface HarnessSettings {
   readonly cgroupParentApplied?: boolean;
   readonly sliceMissing?: boolean;
   readonly storageIsolation?: StorageIsolation;
-  readonly workspaceSlots?: readonly string[];
+  readonly workspaceSlots?: readonly (string | WorkspaceSlotConfig)[];
   /**
    * The 1B-block size the fake df reports per tmpfs mount; defaults to the probe unit's split
    * rounded up to the 64 KiB page multiple the kernel reports back (589824).
@@ -341,6 +343,7 @@ function copyExecEnvFile(envFileLog: string): string {
 const sameFilesystemProber: StorageProber = {
   device: () => Promise.resolve(1n),
   projectQuotaActive: () => Promise.resolve(false),
+  slotQuota: () => Promise.resolve(undefined),
 };
 
 /**
@@ -350,6 +353,7 @@ const sameFilesystemProber: StorageProber = {
 export function fakeStorageProber(
   devices: Readonly<Record<string, bigint>>,
   quotaRoots: readonly string[] = [],
+  slotQuota?: SlotProjectQuota,
 ): StorageProber {
   const covered = (path: string, base: string): boolean =>
     path === base ||
@@ -365,6 +369,8 @@ export function fakeStorageProber(
     },
     projectQuotaActive: (path): Promise<boolean> =>
       Promise.resolve(quotaRoots.some((base) => covered(path, base))),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> =>
+      Promise.resolve(slotQuota === undefined ? undefined : { ...slotQuota }),
   };
 }
 

@@ -47,6 +47,8 @@ When the node configures a workspace slot pool, each lease binds to one provisio
 
 Provisioning owns the slot directories and their project IDs: each slot directory carries its own XFS/ext4 project with hard block and inode limits and the project-inheritance flag, so every file created under the slot, including the staging area, inherits that slot's quota. The backend never assigns a project ID and never creates a slot directory; it allocates a slot only when the directory already exists. The probe refuses a configured slot pool unless every slot directory sits under enforced project quota, reporting `storage isolation required: workspace slot pool is configured and no enforced project quota covers the slot directories` rather than serving an unbounded lease.
 
+Mount options alone do not prove a slot's limits exist, so the backend verifies each slot individually. Every configured slot carries its project ID in the pool configuration (`{ name, project }`; a bare name is accepted but can never pass the probe), and before the probe admits a lease it requires, per slot: a configured project ID, an existing slot directory, and hard block and inode limits read back for that project. A slot missing any of them refuses with a per-slot `storage isolation required: ...` detail naming the slot. Limits are read through the injectable storage prober; the default reader shells out to `xfs_quota` on the filesystem covering the slot, so it requires XFS with xfsprogs. Environments provisioned with a different quota tool inject their own `StorageProber`.
+
 Removing a lease removes its slot tree and forgets the binding, so the slot becomes available to the next lease.
 
 ## Tmpfs mounts

@@ -43,6 +43,28 @@ test("a slot pool must be non-empty, unique and safely named", async () => {
   }
 });
 
+// Kills: a slot pool whose slots share a project id or carry a non-positive or fractional one.
+test("a slot pool project id must be a positive unique integer", async () => {
+  for (const requested of [
+    [
+      { name: "slot-0", project: 101 },
+      { name: "slot-1", project: 101 },
+    ],
+    [{ name: "slot-0", project: 0 }],
+    [{ name: "slot-0", project: -1 }],
+    [{ name: "slot-0", project: 1.5 }],
+  ] as const) {
+    const rejected = await rejectionReason(
+      (async (): Promise<LinuxContainerBackend> => {
+        const rejected = await harness({ workspaceSlots: requested });
+        await cleanup(rejected.root);
+        return rejected.backend;
+      })(),
+    );
+    expect(rejected).toMatch(/workspace slot/);
+  }
+});
+
 // Kills: binding a lease outside its slot, reusing one slot for two leases, or leaving the stage outside.
 test("each lease is bound to one slot and keeps its stage inside it", async () => {
   const state = await harness({ ...pool, workspaceSync: true });

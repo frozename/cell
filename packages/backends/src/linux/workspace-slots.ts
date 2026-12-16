@@ -2,6 +2,8 @@ import type { Dirent, Stats } from "node:fs";
 
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 
+import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
+
 import { confinedIO } from "./dependency-cache.js";
 import { confinedPath, isSafeId } from "./validation.js";
 
@@ -30,11 +32,34 @@ function validSlotName(slot: string): boolean {
   return isSafeId(slot) && !slot.startsWith(".") && slot !== SLOT_LEAF;
 }
 
-export function parseWorkspaceSlots(slots: readonly string[]): readonly string[] {
+/** A configured slot before the workspaces root is known; the probe resolves it to a directory. */
+type SlotSpec = Omit<WorkspaceSlotEntry, "directory">;
+
+/**
+ * Every slot needs a unique name. A project ID is required for the probe to verify the slot's
+ * quota, so a configured ID must be a positive integer and two slots may never share one: a
+ * shared project would pool the slots' usage under a single quota.
+ */
+export function parseWorkspaceSlots(
+  slots: readonly (string | WorkspaceSlotConfig)[],
+): readonly SlotSpec[] {
   if (slots.length === 0) throw new Error("workspace slot pool must not be empty");
-  if (new Set(slots).size !== slots.length) throw new Error("duplicate workspace slot");
-  if (!slots.every(validSlotName)) throw new Error("invalid workspace slot name");
-  return slots;
+  const specs: SlotSpec[] = slots.map((slot) =>
+    typeof slot === "string"
+      ? { name: slot, project: undefined }
+      : { name: slot.name, project: slot.project },
+  );
+  if (new Set(specs.map((spec) => spec.name)).size !== specs.length)
+    throw new Error("duplicate workspace slot");
+  if (!specs.every((spec) => validSlotName(spec.name)))
+    throw new Error("invalid workspace slot name");
+  for (const spec of specs)
+    if (spec.project !== undefined && (!Number.isSafeInteger(spec.project) || spec.project <= 0))
+      throw new Error("invalid workspace slot project id");
+  const projects = specs.map((spec) => spec.project).filter((project) => project !== undefined);
+  if (new Set(projects).size !== projects.length)
+    throw new Error("duplicate workspace slot project");
+  return specs;
 }
 
 function isMissing(error: unknown): boolean {
@@ -64,12 +89,12 @@ function decodeBindings(contents: string): Record<string, string> {
  */
 export class WorkspaceSlots {
   private readonly root: string;
-  private readonly slots: readonly string[];
+  private readonly slots: readonly SlotSpec[];
   private readonly directory: string;
   private readonly path: string;
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(root: string, slots: readonly string[]) {
+  constructor(root: string, slots: readonly (string | WorkspaceSlotConfig)[]) {
     this.root = root;
     this.slots = parseWorkspaceSlots(slots);
     this.directory = `${root}/${BINDINGS_ROOT}`;
@@ -140,7 +165,7 @@ export class WorkspaceSlots {
    */
   private async free(bindings: Record<string, string>): Promise<string | undefined> {
     const held = new Set(Object.values(bindings));
-    for (const slot of this.slots) {
+    for (const { name: slot } of this.slots) {
       if (held.has(slot)) continue;
       if (!(await this.provisioned(slot))) continue;
       const workspace = this.layout(slot).workspace;
@@ -162,7 +187,7 @@ export class WorkspaceSlots {
 
   /** True when `slot` names an entry of the configured pool. */
   owns(slot: string): boolean {
-    return this.slots.includes(slot);
+    return this.slots.some((spec) => spec.name === slot);
   }
 
   /**
@@ -240,8 +265,12 @@ export class WorkspaceSlots {
     });
   }
 
-  /** Every slot directory the pool owns, for removal and for the storage-limit probe. */
-  directories(): string[] {
-    return this.slots.map((slot) => `${this.root}/${slot}`);
+  /** Every slot resolved to its directory and project ID, for the storage-limit probe. */
+  entries(): readonly WorkspaceSlotEntry[] {
+    return this.slots.map((spec) => ({
+      name: spec.name,
+      directory: `${this.root}/${spec.name}`,
+      project: spec.project,
+    }));
   }
 }

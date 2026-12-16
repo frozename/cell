@@ -43,7 +43,10 @@ export {
 export {
   defaultStorageProber,
   mountHasProjectQuota,
+  parseSlotProjectQuota,
+  readSlotProjectQuota,
   SLOT_QUOTA_REQUIRED_DETAIL,
+  type SlotProjectQuota,
   STORAGE_ISOLATION_REQUIRED_DETAIL,
   storageLimitStatus,
   type StorageProber,
@@ -58,6 +61,8 @@ export type {
   SpawnInArgs,
   StorageIsolation,
   StorageLimitStatus,
+  WorkspaceSlotConfig,
+  WorkspaceSlotEntry,
 } from "./types.js";
 export { safeLeaseName } from "./validation.js";
 

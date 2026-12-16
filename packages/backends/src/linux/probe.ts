@@ -1,9 +1,17 @@
 import type { Resources } from "@cell/contract";
+import type { Stats } from "node:fs";
 
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { LinuxBackendProbe, StorageIsolation, StorageLimitStatus } from "./types.js";
+import type {
+  LinuxBackendProbe,
+  StorageIsolation,
+  StorageLimitStatus,
+  WorkspaceSlotEntry,
+} from "./types.js";
 
+import { confinedIO } from "./dependency-cache.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { podmanCreateArgv } from "./paths.js";
 import {
@@ -48,7 +56,7 @@ interface ProbeOptions {
   readonly dependencyCacheRoot: string;
   readonly storageIsolation: StorageIsolation;
   readonly storageProber: StorageProber;
-  readonly workspaceSlots: readonly string[] | undefined;
+  readonly workspaceSlots: readonly WorkspaceSlotEntry[] | undefined;
   readonly cgroupParentSlice: string | undefined;
   readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   readonly serviceUid: number;
@@ -89,10 +97,12 @@ export class LinuxProbe {
         workspaceRoot: this.options.workspaceRoot,
         cacheRoot: this.options.dependencyCacheRoot,
         graphRoot: this.options.storageRoot,
-        slots: this.options.workspaceSlots,
+        slots: this.options.workspaceSlots?.map((slot) => slot.directory),
       });
       const storageRefusal = this.storageRefusal(storageLimit);
       if (storageRefusal !== undefined) return storageRefusal;
+      const slotRefusal = await this.slotQuotaRefusal();
+      if (slotRefusal !== undefined) return { ...slotRefusal, storageLimit };
       const probeImage = [...this.options.images][0];
       if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
       const probeId = this.options.idSource();
@@ -115,6 +125,43 @@ export class LinuxProbe {
       return { available: false, detail: SLOT_QUOTA_REQUIRED_DETAIL, storageLimit };
     if (this.options.storageIsolation === "required" && storageLimit === "unenforced")
       return { available: false, detail: STORAGE_ISOLATION_REQUIRED_DETAIL, storageLimit };
+    return undefined;
+  }
+
+  /**
+   * Per-slot verification: every configured slot must name a project ID, its directory must
+   * exist, and the prober must report hard block and inode limits for that project. A missing
+   * directory is never accepted, even when an ancestor carries quota.
+   */
+  private async slotQuotaRefusal(): Promise<LinuxBackendProbe | undefined> {
+    const slots = this.options.workspaceSlots;
+    if (slots === undefined) return undefined;
+    for (const slot of slots) {
+      if (slot.project === undefined)
+        return {
+          available: false,
+          detail: `storage isolation required: workspace slot ${slot.name} has no configured project id`,
+        };
+      let isDirectory: boolean;
+      try {
+        isDirectory = (
+          await confinedIO<Promise<Stats>, []>(this.options.workspaceRoot, slot.directory, stat)
+        ).isDirectory();
+      } catch {
+        isDirectory = false;
+      }
+      if (!isDirectory)
+        return {
+          available: false,
+          detail: `storage isolation required: workspace slot ${slot.name} directory is missing`,
+        };
+      const quota = await this.options.storageProber.slotQuota(slot.directory, slot.project);
+      if (quota?.hardBytes === undefined || quota.hardInodes === undefined)
+        return {
+          available: false,
+          detail: `storage isolation required: workspace slot ${slot.name} has no verified project quota limits`,
+        };
+    }
     return undefined;
   }
 

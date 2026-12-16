@@ -208,7 +208,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       dependencyCacheRoot: this.dependencyCacheRoot,
       storageIsolation: this.storageIsolation,
       storageProber: this.storageProber,
-      workspaceSlots: this.slots?.directories(),
+      workspaceSlots: this.slots?.entries(),
       cgroupParentSlice: this.cgroupParentSlice,
       identityProvider: this.identityProvider,
       serviceUid: this.serviceUid,

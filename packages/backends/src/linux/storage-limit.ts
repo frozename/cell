@@ -17,6 +17,140 @@ export const SLOT_QUOTA_REQUIRED_DETAIL =
 export interface StorageProber {
   device(path: string): Promise<bigint>;
   projectQuotaActive(path: string): Promise<boolean>;
+  /**
+   * The hard block and inode limits of the project quota assigned to a slot directory. Undefined
+   * when the directory is missing or the limits cannot be read; callers fail the slot closed.
+   */
+  slotQuota(directory: string, project: number): Promise<SlotProjectQuota | undefined>;
+}
+
+/** The hard limits a slot's project quota carries. Undefined means absent or unreadable. */
+export interface SlotProjectQuota {
+  readonly hardBytes: number | undefined;
+  readonly hardInodes: number | undefined;
+}
+
+const QUOTA_SIZE_UNITS = new Map<string, number>([
+  ["b", 1],
+  ["k", 1024],
+  ["kb", 1024],
+  ["ki", 1024],
+  ["kib", 1024],
+  ["m", 1024 ** 2],
+  ["mb", 1024 ** 2],
+  ["mi", 1024 ** 2],
+  ["mib", 1024 ** 2],
+  ["g", 1024 ** 3],
+  ["gb", 1024 ** 3],
+  ["gi", 1024 ** 3],
+  ["gib", 1024 ** 3],
+  ["t", 1024 ** 4],
+  ["tb", 1024 ** 4],
+  ["ti", 1024 ** 4],
+  ["tib", 1024 ** 4],
+]);
+
+/** One quota report column: an explicit size, an explicit "no limit", or not a column at all. */
+function quotaColumn(token: string): { readonly bytes: number | undefined } | undefined {
+  if (/^(?:unlimited|-+)$/iu.test(token)) return { bytes: undefined };
+  // Split the token into its numeric part and its unit suffix without a numeric regex.
+  let digits = 0;
+  while (digits < token.length && /[0-9.]/u.test(token[digits] ?? "")) digits += 1;
+  const number = token.slice(0, digits);
+  const unit = token.slice(digits).toLowerCase();
+  if (number === "" || !/^[0-9.]+$/u.test(number)) return undefined;
+  if (unit !== "" && !QUOTA_SIZE_UNITS.has(unit)) return undefined;
+  const bytes = Number(number) * (unit === "" ? 1 : (QUOTA_SIZE_UNITS.get(unit) ?? 0));
+  return Number.isSafeInteger(bytes) ? { bytes } : undefined;
+}
+
+/**
+ * Parses a project quota report for one project: the project ID, then the used, soft and hard
+ * block limits, then the used, soft and hard inode limits. Columns carry an optional binary unit
+ * suffix, and "unlimited" means the limit is absent. A report that ends before the inode hard
+ * limit column, or never names the project, yields no limits, so the caller fails the slot
+ * closed.
+ */
+export function parseSlotProjectQuota(
+  output: string,
+  project: number,
+): SlotProjectQuota | undefined {
+  const columns: (number | undefined)[] = [];
+  for (const line of output.split("\n")) {
+    const tokens = line
+      .trim()
+      .split(/\s+/u)
+      .filter((token) => token !== "");
+    const body = tokens[0] === "Project" ? tokens.slice(1) : tokens;
+    if (body[0] !== String(project)) continue;
+    for (const token of body.slice(1)) {
+      const column = quotaColumn(token);
+      if (column === undefined) break;
+      columns.push(column.bytes);
+    }
+    break;
+  }
+  if (columns.length < 6) return undefined;
+  return { hardBytes: columns[2], hardInodes: columns[5] };
+}
+
+const QUOTA_REPORT_TOOL = "/usr/sbin/xfs_quota";
+
+/** xfs_quota expert reports for the project; the first readable report wins. */
+function quotaReportCommands(mountPoint: string, project: number): string[][] {
+  return [
+    [QUOTA_REPORT_TOOL, "-x", "-c", `quota -p -N ${String(project)}`, mountPoint],
+    [QUOTA_REPORT_TOOL, "-x", "-c", `report -p -b -i -N ${String(project)}`, mountPoint],
+  ];
+}
+
+async function runQuotaReport(
+  cmd: string[],
+): Promise<{ readonly code: number; readonly stdout: string } | undefined> {
+  try {
+    const child = Bun.spawn({
+      cmd,
+      env: { LC_ALL: "C", PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    return { code, stdout };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reads the hard block and inode limits provisioning assigned to a slot's project quota. The
+ * report is read with xfs_quota from the filesystem covering the slot directory, so the default
+ * reader requires XFS with xfsprogs; environments provisioned with a different quota tool inject
+ * their own StorageProber. A missing directory, a missing mount, a missing binary or a failed
+ * parse all yield undefined, and the probe fails the slot closed.
+ */
+export async function readSlotProjectQuota(
+  directory: string,
+  project: number,
+): Promise<SlotProjectQuota | undefined> {
+  if (!Number.isSafeInteger(project) || project <= 0) return undefined;
+  let real: string;
+  try {
+    real = await probedPath<Promise<string>, []>(directory, realpath);
+  } catch {
+    return undefined;
+  }
+  const mountinfo = await readMountinfo();
+  if (mountinfo === undefined) return undefined;
+  const covering = coveringEntry(mountinfo, real);
+  if (covering === undefined) return undefined;
+  for (const cmd of quotaReportCommands(covering.point, project)) {
+    const report = await runQuotaReport(cmd);
+    if (report?.code !== 0) continue;
+    const quota = parseSlotProjectQuota(report.stdout, project);
+    if (quota !== undefined) return quota;
+  }
+  return undefined;
 }
 
 const MOUNTINFO_PATH = "/proc/self/mountinfo";
@@ -89,7 +223,11 @@ async function projectQuotaActive(path: string): Promise<boolean> {
   return mountHasProjectQuota(mountinfo, realPath);
 }
 
-export const defaultStorageProber: StorageProber = { device, projectQuotaActive };
+export const defaultStorageProber: StorageProber = {
+  device,
+  projectQuotaActive,
+  slotQuota: readSlotProjectQuota,
+};
 
 function unescapeMountPoint(point: string): string {
   return point.replaceAll(/\\([0-7]{3})/g, (_match, octal: string) =>
@@ -129,8 +267,8 @@ function mountinfoEntry(line: string): MountinfoEntry | undefined {
   return { point: unescapeMountPoint(point), mountOptions, superOptions };
 }
 
-export function mountHasProjectQuota(mountinfo: string, realPath: string): boolean {
-  if (mountinfo.length > MOUNTINFO_MAX_BYTES) return false;
+/** The mount entry whose point covers the path with the longest mount point wins. */
+function coveringEntry(mountinfo: string, realPath: string): MountinfoEntry | undefined {
   let covering: MountinfoEntry | undefined;
   for (const line of mountinfo.split("\n")) {
     const parsed = mountinfoEntry(line);
@@ -141,6 +279,12 @@ export function mountHasProjectQuota(mountinfo: string, realPath: string): boole
     )
       covering = parsed;
   }
+  return covering;
+}
+
+export function mountHasProjectQuota(mountinfo: string, realPath: string): boolean {
+  if (mountinfo.length > MOUNTINFO_MAX_BYTES) return false;
+  const covering = coveringEntry(mountinfo, realPath);
   return (
     covering !== undefined &&
     (enforcedProjectQuota(covering.mountOptions) || enforcedProjectQuota(covering.superOptions))

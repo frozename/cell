@@ -16,12 +16,15 @@ export {
   type LinuxBackendOptions,
   type LinuxBackendProbe,
   type LinuxHelperEntry,
+  type SlotProjectQuota,
   type SpawnInArgs,
   type StorageIsolation,
   type StorageLimitStatus,
   type StorageProber,
   type StreamCommandRequest,
   type StreamingCommandResult,
+  type WorkspaceSlotConfig,
+  type WorkspaceSlotEntry,
 } from "./linux/index.js";
 export { protectedComponent } from "./linux/workspace-source.js";
 

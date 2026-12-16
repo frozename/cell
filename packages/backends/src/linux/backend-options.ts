@@ -2,7 +2,7 @@ import { resolveRoot } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 
-import type { LinuxBackendOptions, StorageIsolation } from "./types.js";
+import type { LinuxBackendOptions, StorageIsolation, WorkspaceSlotConfig } from "./types.js";
 
 import { isHostAffectingEnvironmentKey } from "./environment.js";
 import {
@@ -41,7 +41,7 @@ export interface BackendSettings {
   readonly workspaceStagingTimeoutMs: number;
   readonly workspaceInspectionTimeoutMs: number;
   readonly storageIsolation: StorageIsolation;
-  readonly workspaceSlots: readonly string[] | undefined;
+  readonly workspaceSlots: readonly (string | WorkspaceSlotConfig)[] | undefined;
   readonly storageRoot: string;
   readonly runRoot: string;
   readonly execEnvDir: string;
@@ -82,8 +82,9 @@ export function resolveBackendSettings(
   if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
     throw new Error("cgroup parent must be a systemd slice name");
   const storageIsolation = storageIsolationOption(options.storageIsolation);
-  const workspaceSlots =
-    options.workspaceSlots === undefined ? undefined : parseWorkspaceSlots(options.workspaceSlots);
+  // A bad pool fails at construction; WorkspaceSlots parses the raw pool again because it owns
+  // the directory layout and the per-lease binding record.
+  if (options.workspaceSlots !== undefined) parseWorkspaceSlots(options.workspaceSlots);
   const serviceIdentity = options.identityProvider();
   const serviceUid = new Intl.NumberFormat("en-US", {
     useGrouping: false,
@@ -133,7 +134,7 @@ export function resolveBackendSettings(
     workspaceStagingTimeoutMs,
     workspaceInspectionTimeoutMs,
     storageIsolation,
-    workspaceSlots,
+    workspaceSlots: options.workspaceSlots,
     storageRoot,
     runRoot,
     execEnvDir,
