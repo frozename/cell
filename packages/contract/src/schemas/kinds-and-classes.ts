@@ -68,6 +68,10 @@ export const ResourcesSchema = z.strictObject({
   pids: PositiveInt,
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
+  /** Optional per-lease disk budget in GiB; bounds the sandbox tmpfs mounts and workspace sync bytes. */
+  diskGiB: z.number().positive().finite().optional(),
+  /** Optional per-lease workspace inode budget; bounds workspace sync entries. */
+  inodes: PositiveInt.optional(),
 });
 
 export const NetworkPolicySchema = z.strictObject({

@@ -359,9 +359,12 @@ const flavourHosts = [
 const runtimePolicies = ["none", "brokered", "lease-private", "open"] as const;
 const offer = control["offer.response"].catalogue.positive;
 
-type ClassDescriptor = Omit<SandboxClass, "flavours" | "idleTtlS"> & {
+type ClassDescriptor = Omit<SandboxClass, "flavours" | "idleTtlS" | "limits"> & {
   flavours: Flavour[];
   idleTtlS?: number;
+  // The corpus fixture is a concrete JSON literal; the zod-inferred Resources carries
+  // optional fields as `T | undefined`, which is not JSON.
+  limits: typeof limits;
 };
 
 function classDescriptor(

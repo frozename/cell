@@ -28,6 +28,11 @@ import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
+import {
+  composeRemainingStorage,
+  leaseDiskBudget,
+  withDiskBudgetRefresh,
+} from "./disk-quota.js";
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
@@ -221,6 +226,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.releaseFailedStart(leaseId, error);
       throw error;
     }
+    const diskBudget = leaseDiskBudget(limits);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
       spawn: async (spawn, assertOpen) => await this.spawnLease(leaseId, spawn, assertOpen),
@@ -230,8 +236,16 @@ export class LinuxContainerBackend implements IsolationBackend {
       ...this.dependencies.attach(this.lifecycle, args, workspace, () => {
         this.assertWorkspaceAvailable(leaseId);
       }),
-      applier: (assertOpen) =>
-        linuxWorkspaceApplier(
+      applier: (assertOpen) => {
+        const budgetStorage =
+          diskBudget === undefined
+            ? undefined
+            : composeRemainingStorage(
+                diskBudget,
+                options.workspaceStorageRemaining,
+                () => this.workspaceRemoval.measure(leaseId),
+              );
+        const applier = linuxWorkspaceApplier(
           {
             leaseId,
             workspace,
@@ -251,8 +265,12 @@ export class LinuxContainerBackend implements IsolationBackend {
             timeoutMs: this.workspaceStagingTimeoutMs,
             inspectionTimeoutMs: this.workspaceInspectionTimeoutMs,
           },
-          options.workspaceStorageRemaining,
-        ),
+          budgetStorage?.remaining ?? options.workspaceStorageRemaining,
+        );
+        return budgetStorage === undefined
+          ? applier
+          : withDiskBudgetRefresh(applier, budgetStorage.refresh);
+      },
     });
   }
   private assertWorkspaceAvailable(leaseId: string): void {

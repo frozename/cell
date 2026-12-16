@@ -2,6 +2,8 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
+import { diskGiBToBytes } from "./disk-quota.js";
+
 interface ProbeMount {
   readonly Type?: string;
   readonly Source?: string;
@@ -147,6 +149,11 @@ export function sandboxHardeningArgs(args: {
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
+  // Podman's --mount type=tmpfs takes tmpfs-size in bytes; an omitted diskGiB keeps the default mounts.
+  const size =
+    args.limits.diskGiB === undefined
+      ? ""
+      : `,tmpfs-size=${String(diskGiBToBytes(args.limits.diskGiB))}`;
   return [
     "--network=none",
     "--pull=never",
@@ -158,9 +165,9 @@ export function sandboxHardeningArgs(args: {
     args.entrypoint,
     "--init",
     "--mount",
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev",
+    `type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev${size}`,
     "--mount",
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
+    `type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev${size}`,
     "--env",
     "HOME=/home/sandbox",
     "--pids-limit",

@@ -112,6 +112,8 @@ export class LinuxProbe {
       pids: 32,
       timeoutS: 5,
       outputMaxBytes: 4096,
+      // Bounds the probe unit's tmpfs mounts so the inspection verifies the size limit is applied.
+      diskGiB: 0.001,
     };
     await makeWorkspaceDirectory(workspace);
     const created = await this.options.run(

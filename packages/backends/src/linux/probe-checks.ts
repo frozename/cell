@@ -1,5 +1,6 @@
 import type { Resources } from "@cell/contract";
 
+import { diskGiBToBytes } from "./disk-quota.js";
 import type { IdMap } from "./probe-data.js";
 
 export interface Inspection {
@@ -78,6 +79,14 @@ export function probeResourceReason(
     !(config.CpuQuota === limits.cpuPct * 1000 && config.CpuPeriod === 100_000)
   )
     return `probe cpu limit: observed ${String(config.NanoCpus ?? `${String(config.CpuQuota)}/${String(config.CpuPeriod)}`)}, expected ${String(nanoCpus)} nanocpus`;
+  if (limits.diskGiB !== undefined) {
+    const size = `size=${String(diskGiBToBytes(limits.diskGiB))}`;
+    for (const destination of ["/tmp", "/home/sandbox"]) {
+      const observed = config?.Tmpfs?.[destination] ?? "missing";
+      if (!observed.split(",").includes(size))
+        return `probe tmpfs size for ${destination}: observed ${diagnosticValue(observed)}, expected ${size}`;
+    }
+  }
   return undefined;
 }
 

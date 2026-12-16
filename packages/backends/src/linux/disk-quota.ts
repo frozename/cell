@@ -1,0 +1,86 @@
+import type { Resources } from "@cell/contract";
+import type { IsolationUnit, WorkspaceStorageBudget, WorkspaceTreeUsage } from "@cell/executor";
+
+import type { RemainingStorage } from "./workspace-protocol.js";
+
+type WorkspaceApplier = NonNullable<IsolationUnit["workspaceApplier"]>;
+
+const unlimited = Number.MAX_SAFE_INTEGER;
+
+/** The byte count of a per-lease disk budget, rounded to whole bytes and required to be exactly representable. */
+export function diskGiBToBytes(diskGiB: number): number {
+  const bytes = Math.round(diskGiB * 1024 ** 3);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0)
+    throw new Error("diskGiB limit is outside the supported range");
+  return bytes;
+}
+
+/** The optional per-lease disk budget derived from class limits; undefined when neither field is set. */
+export interface LeaseDiskBudget {
+  readonly bytes?: number;
+  readonly inodes?: number;
+}
+
+export function leaseDiskBudget(limits: Resources): LeaseDiskBudget | undefined {
+  const bytes = limits.diskGiB === undefined ? undefined : diskGiBToBytes(limits.diskGiB);
+  const inodes = limits.inodes;
+  if (bytes === undefined && inodes === undefined) return undefined;
+  return { ...(bytes === undefined ? {} : { bytes }), ...(inodes === undefined ? {} : { inodes }) };
+}
+
+/**
+ * Composes the node-provided storage budget with the per-lease disk budget. The returned
+ * `remaining` keeps the stricter of the two counters on each axis against the last refreshed
+ * workspace usage; `refresh` measures the workspace again before the next batch is admitted.
+ */
+export function composeRemainingStorage(
+  budget: LeaseDiskBudget,
+  node: RemainingStorage | undefined,
+  usage: () => Promise<WorkspaceTreeUsage | undefined>,
+): { remaining: RemainingStorage; refresh: () => Promise<void> } {
+  let used: WorkspaceTreeUsage = { bytes: 0, inodes: 0 };
+  const remaining = (): WorkspaceStorageBudget => {
+    const observed = node?.() ?? { bytes: unlimited, entries: unlimited };
+    return {
+      bytes:
+        budget.bytes === undefined
+          ? observed.bytes
+          : Math.min(observed.bytes, Math.max(0, budget.bytes - used.bytes)),
+      entries:
+        budget.inodes === undefined
+          ? observed.entries
+          : Math.min(observed.entries, Math.max(0, budget.inodes - used.inodes)),
+    };
+  };
+  const refresh = async (): Promise<void> => {
+    used = (await usage()) ?? { bytes: 0, inodes: 0 };
+  };
+  return { remaining, refresh };
+}
+
+/** Refreshes the measured workspace usage before every mutating applier operation. */
+export function withDiskBudgetRefresh(
+  applier: WorkspaceApplier,
+  refresh: () => Promise<void>,
+): WorkspaceApplier {
+  const applyBatch = applier.applyBatch;
+  return {
+    ...(applier.inspect === undefined ? {} : { inspect: applier.inspect }),
+    removeEntries: async (paths, signal) => {
+      await refresh();
+      await applier.removeEntries(paths, signal);
+    },
+    installEntries: async (entries, signal) => {
+      await refresh();
+      await applier.installEntries(entries, signal);
+    },
+    ...(applyBatch === undefined
+      ? {}
+      : {
+          applyBatch: async (...args: Parameters<NonNullable<typeof applyBatch>>) => {
+            await refresh();
+            await applyBatch(...args);
+          },
+        }),
+  };
+}
