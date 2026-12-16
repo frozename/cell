@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { LinuxContainerBackend } from "#linux-backend";
@@ -248,6 +248,86 @@ test("binding refuses a slot directory provisioning never created", async () => 
     expect(await state.backend.createWorkspace("lease-a", "slot-1")).toBe(
       join(state.root, "workspaces", "slot-1", "workspace"),
     );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a failed workspace creation leaving its binding behind, which would hold the slot with
+// no owned GC row to release it and the slot would never be reused.
+test("a failed workspace creation releases the slot again", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    // A dangling symlink at the workspace path reads as absent, so allocation proceeds and the
+    // binding is written; the exclusive mkdir then fails because the symlink occupies the path.
+    await symlink(
+      join(state.root, "workspaces", "nowhere"),
+      join(state.root, "workspaces", "slot-1", "workspace"),
+    );
+    expect(await rejectionReason(backend.createWorkspace("lease-a", "slot-1"))).toContain(
+      "workspace directory could not be created",
+    );
+    // The failed allocation persists no binding, so the slot is not held.
+    expect(await bindings(state.root)).toEqual({});
+    // The same lease can bind once the residue is cleared.
+    await rm(join(state.root, "workspaces", "slot-1", "workspace"));
+    expect(await backend.createWorkspace("lease-a", "slot-1")).toBe(
+      join(state.root, "workspaces", "slot-1", "workspace"),
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: an explicitly requested slot with leftover workspace residue being bound on top of it,
+// handing the next lease a workspace it did not create.
+test("a slot with leftover workspace residue is not free", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    // slot-1's workspace survived a lease that never finished: residue, not a free slot.
+    await mkdir(join(state.root, "workspaces", "slot-1", "workspace"), { recursive: true });
+    expect(await rejectionReason(backend.createWorkspace("lease-a", "slot-1"))).toContain(
+      "workspace slot is not free",
+    );
+    // The refusal persists no binding at all.
+    expect(
+      await rejectionReason(
+        readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json")),
+      ),
+    ).toContain("ENOENT");
+    // Automatic allocation skips the residue slot and takes a free one instead.
+    expect(await backend.createWorkspace("lease-b")).toBe(
+      join(state.root, "workspaces", "slot-0", "workspace"),
+    );
+    expect(await bindings(state.root)).toEqual({ "lease-b": "slot-0" });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a crashed lease's staging content counting against the quota of the slot it leaves
+// behind, because reuse started from the dirty staging directory.
+test("a fresh binding starts from an empty staging directory", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    await backend.createWorkspace("lease-a", "slot-1");
+    const stage = join(state.root, "workspaces", "slot-1", ".stage");
+    await writeFile(join(stage, "residue"), "left behind by a crashed lease\n", { mode: 0o600 });
+    // Removal sweeps the lease's own staging batch only; stray staging content survives, and
+    // the binding is dropped once the tree is proven gone.
+    await backend.removeWorkspaceTree("lease-a");
+    expect(await bindings(state.root)).toEqual({});
+    expect(await readdir(stage)).toContain("residue");
+    // The next binding to the slot starts from an empty staging directory.
+    await backend.createWorkspace("lease-b", "slot-1");
+    expect(await readdir(stage)).toEqual([]);
+    expect(await bindings(state.root)).toEqual({ "lease-b": "slot-1" });
   } finally {
     await cleanup(state.root);
   }

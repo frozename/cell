@@ -251,12 +251,26 @@ export class LinuxContainerBackend implements IsolationBackend {
       }
       if (!this.slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
       const bound = await this.slots.allocate(leaseId, slot);
-      await makeWorkspaceDirectory(bound.workspace);
+      await this.makeSlotWorkspace(leaseId, bound);
       return bound;
     }
     const binding = await this.slots.allocate(leaseId);
-    await makeWorkspaceDirectory(binding.workspace);
+    await this.makeSlotWorkspace(leaseId, binding);
     return binding;
+  }
+
+  /**
+   * Creates the bound slot's workspace directory, and drops the binding again if that fails: a
+   * persisted binding with no owned GC row to remove it would hold the slot forever, and the
+   * slot would never be reused. The original failure is the one to surface.
+   */
+  private async makeSlotWorkspace(leaseId: string, bound: WorkspaceSlotBinding): Promise<void> {
+    try {
+      await makeWorkspaceDirectory(bound.workspace);
+    } catch (error) {
+      await this.slots?.forget(leaseId).catch(() => undefined);
+      throw error;
+    }
   }
 
   /** The lease's slot workspace, resolved from the persisted binding. */

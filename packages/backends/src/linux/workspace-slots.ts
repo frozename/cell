@@ -1,6 +1,6 @@
-import type { Dirent, Stats } from "node:fs";
+import type { Stats } from "node:fs";
 
-import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
@@ -158,28 +158,31 @@ export class WorkspaceSlots {
     }
   }
 
+  /** True when a path exists under the slot root. A leftover workspace directory blocks reuse. */
+  private async workspaceExists(workspace: string): Promise<boolean> {
+    try {
+      await confinedIO<Promise<Stats>, []>(this.root, workspace, stat);
+      return true;
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
+  }
+
   /**
-   * A slot is free when no lease holds its binding, provisioning created its directory, and its
-   * workspace holds no residue. An unprovisioned slot is never free: binding to it could not
-   * enforce the slot's project quota.
+   * A slot is free when no lease holds its binding, provisioning created its directory, and no
+   * workspace directory exists in it yet. An unprovisioned slot is never free: binding to it
+   * could not enforce the slot's project quota. A leftover workspace directory — even an empty
+   * one — is residue from a lease that never finished, not a free slot: the next lease would
+   * inherit a directory it did not create, and the exclusive workspace mkdir could not recreate
+   * it.
    */
   private async free(bindings: Record<string, string>): Promise<string | undefined> {
     const held = new Set(Object.values(bindings));
     for (const { name: slot } of this.slots) {
       if (held.has(slot)) continue;
       if (!(await this.provisioned(slot))) continue;
-      const workspace = this.layout(slot).workspace;
-      try {
-        const children = await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(
-          this.root,
-          workspace,
-          readdir,
-          { withFileTypes: true },
-        );
-        if (children.length > 0) continue;
-      } catch (error) {
-        if (!isMissing(error)) throw error;
-      }
+      if (await this.workspaceExists(this.layout(slot).workspace)) continue;
       return slot;
     }
     return undefined;
@@ -212,6 +215,13 @@ export class WorkspaceSlots {
       if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
       if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
       const layout = this.layout(chosen);
+      // An explicitly requested slot is held to the same rule free() applies: a leftover
+      // workspace directory is residue from a lease that never finished, not a free slot.
+      if (await this.workspaceExists(layout.workspace))
+        throw new Error("workspace slot is not free");
+      // Staging content a crashed lease left behind would count against the reused slot's
+      // project quota, so every fresh binding starts from an empty staging directory.
+      await rm(layout.stage, { recursive: true, force: true });
       await this.makeStage(layout.stage);
       bindings[leaseId] = chosen;
       await this.write(bindings);
