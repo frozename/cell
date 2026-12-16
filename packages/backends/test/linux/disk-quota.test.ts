@@ -266,7 +266,7 @@ test("createLease refuses a slot quota below the lease disk budget", async () =>
     workspaceSlots: [{ name: "slot-0", project: 101 }],
     workspaceSync: true,
     internals: {
-      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10, usedBytes: 0, usedInodes: 0 }),
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10 }),
     },
   });
   try {
@@ -311,8 +311,6 @@ test("createLease refuses a slot quota whose hard limit is zero", async () => {
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 0,
     hardInodes: 0,
-    usedBytes: 0,
-    usedInodes: 0,
   });
   try {
     expect(
@@ -335,8 +333,6 @@ test("createLease accepts a slot quota equal to the lease disk budget", async ()
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 1024 ** 3,
     hardInodes: 4096,
-    usedBytes: 0,
-    usedInodes: 0,
   });
   try {
     const created = await state.backend.createLease({
@@ -358,8 +354,6 @@ test("createLease refuses a slot quota above the lease disk budget", async () =>
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 2 * 1024 ** 3,
     hardInodes: 4096,
-    usedBytes: 0,
-    usedInodes: 0,
   });
   try {
     expect(
@@ -382,8 +376,6 @@ test("createLease accepts a slot quota within one filesystem block of the budget
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 1024 ** 3 + 4096,
     hardInodes: 4096,
-    usedBytes: 0,
-    usedInodes: 0,
     blockBytes: 4096,
   });
   try {
@@ -405,8 +397,6 @@ test("createLease refuses a slot quota further than one filesystem block off the
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 1024 ** 3 + 8192,
     hardInodes: 4096,
-    usedBytes: 0,
-    usedInodes: 0,
     blockBytes: 4096,
   });
   try {
@@ -449,8 +439,6 @@ test("createLease refuses a slot quota whose inode limit does not match the budg
   const { state, workspace } = await slotQuotaLease({
     hardBytes: 1024 ** 3,
     hardInodes: 4095,
-    usedBytes: 0,
-    usedInodes: 0,
   });
   try {
     expect(
@@ -474,7 +462,7 @@ test("createUnit refuses a slot quota that does not match the lease disk budget"
     workspaceSlots: [{ name: "slot-0", project: 101 }],
     workspaceSync: true,
     internals: {
-      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10, usedBytes: 0, usedInodes: 0 }),
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10 }),
     },
   });
   try {
@@ -501,12 +489,7 @@ test("a workload stopped by the slot's hard quota is reported as quota", async (
     workspaceSlots: [{ name: "slot-0", project: 101 }],
     workspaceSync: true,
     internals: {
-      storageProber: slotProber({
-        hardBytes: 1024,
-        hardInodes: 10,
-        usedBytes: 1024,
-        usedInodes: 3,
-      }),
+      storageProber: slotProber({ hardBytes: 1024 * 1024, hardInodes: 4096, blockBytes: 4096 }),
     },
   });
   try {
@@ -518,7 +501,10 @@ test("a workload stopped by the slot's hard quota is reported as quota", async (
       limits,
       workspaceRoot: workspace,
     });
-    // Stands in for the kernel stopping the workload at the slot's hard quota.
+    // Stands in for the kernel stopping the workload at the slot's hard quota: the harness
+    // reports the tree walk as the workspace directory plus one file, together exactly the
+    // slot's hard byte limit, so measured usage plateaus at the limit.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2040\n");
     await writeFile(join(state.root, "exec-fail"), "");
     const result = await execLease(unit);
     expect(result.ok).toBe(false);
@@ -535,12 +521,7 @@ test("an ordinary workload failure is not reported as quota when the slot still 
     workspaceSlots: [{ name: "slot-0", project: 101 }],
     workspaceSync: true,
     internals: {
-      storageProber: slotProber({
-        hardBytes: 1024,
-        hardInodes: 10,
-        usedBytes: 3,
-        usedInodes: 1,
-      }),
+      storageProber: slotProber({ hardBytes: 1024 ** 3, hardInodes: 4096, blockBytes: 4096 }),
     },
   });
   try {

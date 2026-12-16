@@ -542,8 +542,9 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   /**
    * Best-effort post-execution check: a workspace over the lease budget, or a workload that exited
-   * non-zero with the bound slot's quota saturated because the kernel stopped its write, means a
-   * breach. An unusable measurement reports nothing rather than failing the invocation.
+   * non-zero with the bound slot's quota saturated — measured workspace usage within one filesystem
+   * block of the hard limit, because the kernel stopped its write — means a breach. An unusable
+   * measurement reports nothing rather than failing the invocation.
    */
   private async workspaceQuotaBreached(
     leaseId: string,
@@ -552,12 +553,12 @@ export class LinuxContainerBackend implements IsolationBackend {
   ): Promise<boolean> {
     if (!this.kinds.has(leaseId)) return false;
     try {
-      if (budget !== undefined) {
-        const usage = await this.workspaceRemoval.measure(leaseId);
-        if (exceedsDiskBudget(budget, usage)) return true;
-      }
+      const quota = await this.leaseSlotQuota(leaseId);
+      if (budget === undefined && quota === undefined) return false;
+      const usage = await this.workspaceRemoval.measure(leaseId);
+      if (budget !== undefined && exceedsDiskBudget(budget, usage)) return true;
       if (exitedCode === 0) return false;
-      return slotQuotaSaturated(await this.leaseSlotQuota(leaseId));
+      return slotQuotaSaturated(quota, usage);
     } catch {
       return false;
     }

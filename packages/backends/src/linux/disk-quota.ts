@@ -187,22 +187,23 @@ export function slotQuotaMatchesBudget(
 }
 
 /**
- * True when a slot's project quota usage reached its hard limit. The kernel refuses a write that
- * would pass the hard limit, so a saturated quota means the workload was stopped with EDQUOT and
- * the breach is reported as the quota code rather than the workload's own error text. A hard
- * limit of zero is no limit and never saturates.
+ * True when the workspace tree's measured usage shows a slot's project quota reached its hard
+ * limit. The kernel refuses a write that would pass the hard limit, so a workload stopped with
+ * EDQUOT leaves usage at the limit — measured usage within one filesystem block of the hard
+ * limit means the workload was stopped with EDQUOT and the breach is reported as the quota code
+ * rather than the workload's own error text. The block slack absorbs block-granular measurement
+ * noise; the inode axis compares exactly, because inode counts do not round. A hard limit of zero
+ * is no limit and never saturates, and an unusable measurement saturates nothing.
  */
-export function slotQuotaSaturated(quota: SlotProjectQuota | undefined): boolean {
-  if (quota === undefined) return false;
+export function slotQuotaSaturated(
+  quota: SlotProjectQuota | undefined,
+  usage: WorkspaceTreeUsage | undefined,
+): boolean {
+  if (quota === undefined || usage === undefined) return false;
+  const slack = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
   const bytes =
-    quota.hardBytes !== undefined &&
-    quota.hardBytes > 0 &&
-    quota.usedBytes !== undefined &&
-    quota.usedBytes >= quota.hardBytes;
+    quota.hardBytes !== undefined && quota.hardBytes > 0 && usage.bytes >= quota.hardBytes - slack;
   const inodes =
-    quota.hardInodes !== undefined &&
-    quota.hardInodes > 0 &&
-    quota.usedInodes !== undefined &&
-    quota.usedInodes >= quota.hardInodes;
+    quota.hardInodes !== undefined && quota.hardInodes > 0 && usage.inodes >= quota.hardInodes;
   return bytes || inodes;
 }

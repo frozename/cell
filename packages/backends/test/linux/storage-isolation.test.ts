@@ -17,8 +17,6 @@ const sharedDevices = { workspaces: 1n, "dependency-cache": 1n, "podman/root": 1
 const enforcedLimits: SlotProjectQuota = {
   hardBytes: 1_073_741_824,
   hardInodes: 4096,
-  usedBytes: undefined,
-  usedInodes: undefined,
 };
 
 /** A prober whose slot directories carry the given attributes verbatim, under enforced quota. */
@@ -176,8 +174,6 @@ test("accepts a slot pool under enforced project quota", async () => {
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
-        usedBytes: undefined,
-        usedInodes: undefined,
       }),
     },
   });
@@ -203,8 +199,6 @@ test("refuses a slot pool whose slot has no configured project id", async () => 
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
-        usedBytes: undefined,
-        usedInodes: undefined,
       }),
     },
   });
@@ -231,8 +225,6 @@ test("refuses a slot pool whose slot directory is missing", async () => {
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
-        usedBytes: undefined,
-        usedInodes: undefined,
       }),
     },
   });
@@ -285,8 +277,6 @@ test("refuses a slot pool whose slot reports a zero hard limit", async () => {
       Promise.resolve({
         hardBytes: 0,
         hardInodes: 4096,
-        usedBytes: undefined,
-        usedInodes: undefined,
       }),
   };
   const state = await harness({

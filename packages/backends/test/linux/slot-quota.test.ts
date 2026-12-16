@@ -131,8 +131,6 @@ test("the slot quota reader reports the project's hard limits", async () => {
     expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
       hardBytes: 262_144 * 4096,
       hardInodes: 4096,
-      usedBytes: undefined,
-      usedInodes: undefined,
       blockBytes: 4096,
     });
   } finally {
@@ -157,8 +155,6 @@ test("the slot quota reader falls back to bsize when frsize is zero", async () =
     expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
       hardBytes: 262_144 * 4096,
       hardInodes: 4096,
-      usedBytes: undefined,
-      usedInodes: undefined,
       blockBytes: 4096,
     });
   } finally {

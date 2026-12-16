@@ -97,18 +97,14 @@ export async function readSlotProjectAttrs(
 }
 
 /**
- * The hard limits and current usage a slot's project quota carries. Undefined means absent or
- * unreadable. The usage columns are the evidence that the kernel enforced the quota: a write that
- * would pass the hard limit is refused, so usage plateaus just beneath it; a reader deriving the
- * limits from statfs reports no usage, because statfs does not expose it. blockBytes is the
- * filesystem block size the hard limits were derived in — the granularity a budget comparison can
+ * The hard limits a slot's project quota carries. Undefined means absent or unreadable. A zero
+ * hard limit is no limit, not a budget of zero. blockBytes is the filesystem block size the hard
+ * limits were derived in — the granularity a budget comparison and a saturation measurement can
  * agree on — and stays undefined for a prober that does not report it.
  */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
   readonly hardInodes: number | undefined;
-  readonly usedBytes: number | undefined;
-  readonly usedInodes: number | undefined;
   readonly blockBytes?: number;
 }
 
@@ -223,8 +219,6 @@ export function createSlotQuotaReader(
     return {
       hardBytes: limits.hardBytes,
       hardInodes: limits.hardInodes,
-      usedBytes: undefined,
-      usedInodes: undefined,
       blockBytes: limits.blockBytes,
     };
   };
