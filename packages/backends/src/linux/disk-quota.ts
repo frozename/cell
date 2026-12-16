@@ -24,12 +24,30 @@ export function diskGiBToBytes(diskGiB: number): number {
 }
 
 /**
- * Splits a disk budget across the sandbox's two tmpfs mounts: /tmp takes the floor of the budget
- * and /home/sandbox the remainder, so the two together never exceed it.
+ * The largest page size any supported Linux host uses. tmpfs byte sizes are aligned to this
+ * multiple before they reach the runner: the kernel rounds size= up to whole pages and df and
+ * statfs report the rounded-up value, and every supported page size divides this constant
+ * exactly, so an aligned request is reported back unchanged.
  */
-export function tmpfsMountSizes(bytes: number): { readonly tmp: number; readonly home: number } {
-  const tmp = Math.floor(bytes / 2);
-  return { tmp, home: bytes - tmp };
+export const TMPFS_PAGE_ALIGN_BYTES = 65_536;
+
+/** Rounds a byte count up to a multiple of the alignment. */
+export function pageAlignBytes(bytes: number, alignment: number): number {
+  return Math.ceil(bytes / alignment) * alignment;
+}
+
+/**
+ * Splits a disk budget across the sandbox's two tmpfs mounts: /tmp takes the floor of the budget
+ * and /home/sandbox the remainder. With a page alignment each half is rounded up to a whole page
+ * multiple, because the kernel rounds size= up anyway; the two sizes together can then exceed the
+ * budget by less than two pages.
+ */
+export function tmpfsMountSizes(
+  bytes: number,
+  alignment = 1,
+): { readonly tmp: number; readonly home: number } {
+  const tmp = pageAlignBytes(Math.floor(bytes / 2), alignment);
+  return { tmp, home: pageAlignBytes(bytes - Math.floor(bytes / 2), alignment) };
 }
 
 /** The optional per-lease disk budget derived from class limits; undefined when neither field is set. */

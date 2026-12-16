@@ -37,9 +37,9 @@ test("tolerates a slow first podman info within the default probe bound", async 
 }, 20_000);
 
 // Kills: the probe trusting the inspection's tmpfs options when the runner applied no size limit,
-// or clamped the size below the requested split.
+// or clamped the size beyond one page of slack below the requested split.
 test("reports a clear unavailable reason when the in-unit tmpfs size drifted", async () => {
-  for (const tmpfsReportedSize of [4 * 1024 ** 3, 1]) {
+  for (const tmpfsReportedSize of [4 * 1024 ** 3, 589_824 - 65_537]) {
     const state = await harness({ tmpfsReportedSize });
     try {
       const probe = await state.backend.probe();
@@ -48,6 +48,27 @@ test("reports a clear unavailable reason when the in-unit tmpfs size drifted", a
     } finally {
       await cleanup(state.root);
     }
+  }
+});
+
+// Kills: rejecting the page-aligned split the kernel reports back for a correctly applied size,
+// or accepting a size rounded further up than one page of slack.
+test("accepts the page-rounded tmpfs size within one page of the split", async () => {
+  for (const tmpfsReportedSize of [589_824, 589_824 + 65_536]) {
+    const state = await harness({ tmpfsReportedSize });
+    try {
+      expect((await state.backend.probe()).available).toBe(true);
+    } finally {
+      await cleanup(state.root);
+    }
+  }
+  const over = await harness({ tmpfsReportedSize: 589_824 + 65_537 });
+  try {
+    const probe = await over.backend.probe();
+    expect(probe.available).toBe(false);
+    expect(probe.detail).toContain("probe tmpfs size for /tmp");
+  } finally {
+    await cleanup(over.root);
   }
 });
 

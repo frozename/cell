@@ -35,15 +35,20 @@ test("mount arguments keep the default tmpfs mounts when no disk limit is set", 
 });
 
 // Kills: bounding only one tmpfs mount, giving both mounts the whole budget, rounding the byte
-// count wrongly, or dropping the limit.
+// count wrongly, passing an unaligned split the kernel would round up anyway, or dropping the
+// limit.
 test("mount arguments split the disk budget across the tmpfs mounts when diskGiB is set", () => {
   const small = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 0.001 } });
   expect(small).toContain(
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=536871",
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=589824",
   );
   expect(small).toContain(
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=536871",
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=589824",
   );
+  for (const option of small) {
+    const size = /tmpfs-size=(\d+)/.exec(option)?.[1];
+    if (size !== undefined) expect(Number(size) % 65_536).toBe(0);
+  }
   const whole = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 2 } });
   expect(whole).toContain(
     "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=1073741824",
@@ -73,10 +78,10 @@ test("mount arguments carry the split disk and inode budgets together", () => {
     limits: { ...limits, diskGiB: 0.001, inodes: 4097 },
   });
   expect(argv).toContain(
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=536871,tmpfs-nr_inodes=2048",
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=589824,tmpfs-nr_inodes=2048",
   );
   expect(argv).toContain(
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=536871,tmpfs-nr_inodes=2049",
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=589824,tmpfs-nr_inodes=2049",
   );
 });
 

@@ -2,7 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
-import { diskGiBToBytes, tmpfsMountSizes } from "./disk-quota.js";
+import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 
 interface ProbeMount {
   readonly Type?: string;
@@ -150,13 +150,14 @@ export function sandboxHardeningArgs(args: {
   readonly cgroupParent?: string | undefined;
 }): string[] {
   // Podman's --mount type=tmpfs takes tmpfs-size in bytes and tmpfs-nr_inodes in inode counts.
-  // The disk and inode budgets split across the sandbox's two tmpfs mounts, /tmp taking the floor
-  // of the split and /home/sandbox the remainder, so together they never exceed the budget; an
-  // omitted diskGiB or inodes keeps the default mounts.
+  // The disk budget splits across the sandbox's two tmpfs mounts, /tmp taking the floor of the
+  // split and /home/sandbox the remainder; each half is rounded up to a page multiple because the
+  // kernel rounds size= up to whole pages and reports the rounded-up value back, so an omitted
+  // diskGiB or inodes keeps the default mounts.
   const disk =
     args.limits.diskGiB === undefined
       ? undefined
-      : tmpfsMountSizes(diskGiBToBytes(args.limits.diskGiB));
+      : tmpfsMountSizes(diskGiBToBytes(args.limits.diskGiB), TMPFS_PAGE_ALIGN_BYTES);
   const inodes = args.limits.inodes === undefined ? undefined : tmpfsMountSizes(args.limits.inodes);
   const tmpfsOptions = (destination: "/tmp" | "/home/sandbox"): string => {
     const isTmp = destination === "/tmp";

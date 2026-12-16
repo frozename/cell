@@ -51,6 +51,6 @@ Removing a lease removes its slot tree and forgets the binding, so the slot beco
 
 ## Tmpfs mounts
 
-The backend mounts `/tmp` and `/home/sandbox` as tmpfs on every lease unit. When a class sets `diskGiB`, its byte budget splits across the two mounts: `/tmp` takes the floor of the split and `/home/sandbox` the remainder, so together they never exceed the budget. `inodes` splits the same way into per-mount inode counts. A class that sets neither keeps the runtime's default mounts.
+The backend mounts `/tmp` and `/home/sandbox` as tmpfs on every lease unit. When a class sets `diskGiB`, its byte budget splits across the two mounts: `/tmp` takes the floor of the split and `/home/sandbox` the remainder. Each half is then rounded up to a 64 KiB page multiple before it reaches the runner, because the kernel rounds `size=` up to whole pages and reports the rounded-up value back; the two mounts together can exceed the budget by less than two pages. `inodes` splits into per-mount inode counts without page rounding. A class that sets neither keeps the runtime's default mounts.
 
-The probe verifies the applied size from inside the unit with `df`: each mount must report a size within page-granularity slack below its split, and never above it. A runner that ignores or clamps the size beyond that slack makes the probe report unavailable instead of admitting a workload that runs unbounded.
+The probe verifies the applied size from inside the unit with `df`: each mount must report the page-aligned split the backend requested, within one page of slack in either direction. A runner that ignores or clamps the size beyond that slack makes the probe report unavailable instead of admitting a workload that runs unbounded.

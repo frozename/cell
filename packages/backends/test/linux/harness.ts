@@ -106,7 +106,10 @@ interface HarnessSettings {
   readonly sliceMissing?: boolean;
   readonly storageIsolation?: StorageIsolation;
   readonly workspaceSlots?: readonly string[];
-  /** The 1B-block size the fake df reports per tmpfs mount; defaults to the probe unit's split. */
+  /**
+   * The 1B-block size the fake df reports per tmpfs mount; defaults to the probe unit's split
+   * rounded up to the 64 KiB page multiple the kernel reports back (589824).
+   */
   readonly tmpfsReportedSize?: number;
 }
 
@@ -155,11 +158,12 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
         ],
         // Real Podman records tmpfs-size as size=<bytes>; the probe unit sets diskGiB 0.001
-        // (1073742 bytes), which the backend splits evenly across the two tmpfs mounts.
+        // (1073742 bytes), which the backend splits evenly across the two tmpfs mounts and
+        // rounds up to the 64 KiB page multiple 589824, the value the kernel reports back.
         Tmpfs: {
-          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=536871`,
+          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=589824`,
           "/home/sandbox":
-            "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=536871",
+            "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=589824",
         },
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
@@ -451,7 +455,7 @@ case "$1" in
       */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
-      *df\\ -B1*) /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 536_871)} 0 ${String(settings.tmpfsReportedSize ?? 536_871)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 536_871)} 0 ${String(settings.tmpfsReportedSize ?? 536_871)} 0%% /home/sandbox\\n'; exit 0 ;;
+      *df\\ -B1*) /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /home/sandbox\\n'; exit 0 ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     case "$*" in

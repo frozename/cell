@@ -2,7 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import type { IdMap } from "./probe-data.js";
 
-import { diskGiBToBytes, tmpfsMountSizes } from "./disk-quota.js";
+import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 
 export interface Inspection {
   readonly Mounts?: readonly {
@@ -83,17 +83,23 @@ export function probeResourceReason(
   return undefined;
 }
 
-/** The slack a tmpfs size may fall below the requested split: sizes round down to page units. */
+/**
+ * The slack a reported tmpfs size may carry around the requested split: the kernel rounds size=
+ * up to whole pages, and a correctly applied page-aligned split is reported back exactly, so any
+ * deviation of more than one page means the runner clamped or ignored the size.
+ */
 const TMPFS_SIZE_SLACK_BYTES = 65_536;
 
 /**
- * Verifies the effective tmpfs sizes inside the unit from `df -B1` output: each mount reports a
- * size within the page-granularity slack below the requested split, and never above it, which is
- * the limit the workload actually runs under.
+ * Verifies the effective tmpfs sizes inside the unit from `df -B1` output: each mount must report
+ * the page-aligned split the backend requested, within one page of slack. The kernel rounds size=
+ * up to whole pages, so the requested split is rounded up here too and a correctly applied limit
+ * reports back unchanged; a runner that clamped or ignored the size beyond the slack is the only
+ * other outcome, and it makes the probe fail.
  */
 export function probeTmpfsSizesReason(output: string, limits: Resources): string | undefined {
   if (limits.diskGiB === undefined) return undefined;
-  const expected = tmpfsMountSizes(diskGiBToBytes(limits.diskGiB));
+  const expected = tmpfsMountSizes(diskGiBToBytes(limits.diskGiB), TMPFS_PAGE_ALIGN_BYTES);
   const sizes = new Map<string, number>();
   for (const line of output.split("\n")) {
     const fields = line.trim().split(/\s+/);
@@ -109,13 +115,13 @@ export function probeTmpfsSizesReason(output: string, limits: Resources): string
   ] as const) {
     const observed = sizes.get(destination);
     if (observed === undefined) {
-      return `probe tmpfs size for ${destination}: observed missing, expected at most ${String(bytes)}`;
+      return `probe tmpfs size for ${destination}: observed missing, expected the page-aligned split ${String(bytes)}`;
     }
-    if (observed > bytes) {
-      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected at most ${String(bytes)}`;
+    if (observed > bytes + TMPFS_SIZE_SLACK_BYTES) {
+      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected the page-aligned split ${String(bytes)} within ${String(TMPFS_SIZE_SLACK_BYTES)} bytes`;
     }
     if (bytes - observed > TMPFS_SIZE_SLACK_BYTES) {
-      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected within ${String(TMPFS_SIZE_SLACK_BYTES)} bytes of ${String(bytes)}`;
+      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected the page-aligned split ${String(bytes)} within ${String(TMPFS_SIZE_SLACK_BYTES)} bytes`;
     }
   }
   return undefined;
