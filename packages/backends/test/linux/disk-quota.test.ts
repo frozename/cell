@@ -29,9 +29,7 @@ function file(path: string, contents = "abc"): ArchiveEntry {
 test("mount arguments keep the default tmpfs mounts when no disk limit is set", () => {
   const argv = podmanCreateArgv({ ...base, limits });
   expect(argv).toContain("type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev");
-  expect(argv).toContain(
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
-  );
+  expect(argv).toContain("type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev");
   expect(argv.join("\n")).not.toContain("tmpfs-size");
 });
 
@@ -81,12 +79,17 @@ async function quotaLease(
       kind: "terminal",
       limits: leaseLimits,
       workspaceRoot: workspace,
-      ...(workspaceStorageRemaining === undefined
-        ? {}
-        : { workspaceStorageRemaining }),
+      ...(workspaceStorageRemaining === undefined ? {} : { workspaceStorageRemaining }),
     });
-    if (unit.workspaceApplier === undefined) throw new Error("Linux lease has no workspace applier");
-    return { root: state.root, workspace, argvLog: state.argvLog, unit, applier: unit.workspaceApplier };
+    if (unit.workspaceApplier === undefined)
+      throw new Error("Linux lease has no workspace applier");
+    return {
+      root: state.root,
+      workspace,
+      argvLog: state.argvLog,
+      unit,
+      applier: unit.workspaceApplier,
+    };
   } catch (error) {
     await cleanup(state.root);
     throw error;
@@ -128,11 +131,10 @@ test("workspace sync refuses a batch beyond the per-lease inode budget", async (
 
 // Kills: taking the larger of the two budgets instead of the stricter one.
 test("workspace sync takes the stricter of the node budget and the lease disk budget", async () => {
-  const state = await quotaLease(
-    "disk-stricter",
-    { ...limits, diskGiB: 1 },
-    () => ({ bytes: 10, entries: 100 }),
-  );
+  const state = await quotaLease("disk-stricter", { ...limits, diskGiB: 1 }, () => ({
+    bytes: 10,
+    entries: 100,
+  }));
   try {
     const refused = await state.applier
       .installEntries([file("big", "x".repeat(100))])

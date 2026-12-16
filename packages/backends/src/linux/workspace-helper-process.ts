@@ -47,13 +47,12 @@ export function helperArguments(
     | "revalidate",
   path: string,
   leaseId: string,
+  /** Directory name under `path` a tree action walks. Defaults to the lease id. */
+  treeName?: string,
 ): string[] {
   const key = createHash("sha256").update(leaseId).digest("hex");
-  return launcher.argv("workspace", action, [
-    path,
-    key,
-    ...(action === "measure-tree" || action === "remove-tree" ? [leaseId] : []),
-  ]);
+  const tree = action === "measure-tree" || action === "remove-tree";
+  return launcher.argv("workspace", action, [path, key, ...(tree ? [treeName ?? leaseId] : [])]);
 }
 
 export async function workspaceMarkerAction(

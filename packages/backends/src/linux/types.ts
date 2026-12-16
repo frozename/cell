@@ -55,6 +55,13 @@ export interface LinuxBackendOptions {
   readonly cgroupParentSlice?: string;
   /** "report" (default) only reports storageLimit; "required" makes the probe unavailable when storageLimit is "unenforced". */
   readonly storageIsolation?: StorageIsolation;
+  /**
+   * Names of the provisioned workspace slot directories under the workspaces root. Each slot
+   * carries one filesystem project ID with hard block and inode limits assigned at provisioning.
+   * Set it to keep every lease workspace, and its staging directory, inside one quota unit.
+   * Omit it for the legacy layout, where each lease owns a direct child of the workspaces root.
+   */
+  readonly workspaceSlots?: readonly string[];
 }
 
 export interface CreateUnitArgs {

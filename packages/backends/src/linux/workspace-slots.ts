@@ -1,0 +1,215 @@
+import type { Dirent } from "node:fs";
+
+import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+
+import { confinedIO } from "./dependency-cache.js";
+import { confinedPath, isSafeId } from "./validation.js";
+
+/**
+ * A fixed pool of provisioned workspace slot directories. Each slot carries one filesystem
+ * project ID with hard block and inode limits assigned by provisioning, so the quota covers the
+ * slot's workspace and its staging directory together and a rename never crosses a project
+ * boundary. The backend never assigns a project ID: it binds leases to slots that already exist.
+ */
+export interface WorkspaceSlotBinding {
+  readonly slot: string;
+  readonly workspace: string;
+  readonly stage: string;
+}
+
+const BINDINGS_ROOT = ".cell-slots";
+const BINDINGS_FILE = "bindings.json";
+const BINDINGS_MAX_BYTES = 1_048_576;
+const SLOT_LEAF = "workspace";
+let temporaryCount = 0;
+
+/** A slot directory may not be hidden and may not borrow the workspace leaf name. */
+function validSlotName(slot: string): boolean {
+  return isSafeId(slot) && !slot.startsWith(".") && slot !== SLOT_LEAF;
+}
+
+export function parseWorkspaceSlots(slots: readonly string[]): readonly string[] {
+  if (slots.length === 0) throw new Error("workspace slot pool must not be empty");
+  if (new Set(slots).size !== slots.length) throw new Error("duplicate workspace slot");
+  if (!slots.every(validSlotName)) throw new Error("invalid workspace slot name");
+  return slots;
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function decodeBindings(contents: string): Record<string, string> {
+  const parsed: unknown = JSON.parse(contents);
+  if (typeof parsed !== "object" || parsed === null || !("bindings" in parsed))
+    throw new Error("Invalid workspace slot binding record");
+  const { bindings } = parsed;
+  if (typeof bindings !== "object" || bindings === null || Array.isArray(bindings))
+    throw new Error("Invalid workspace slot binding record");
+  const record: Record<string, string> = {};
+  for (const [leaseId, slot] of Object.entries(bindings as Record<string, unknown>)) {
+    if (!isSafeId(leaseId) || typeof slot !== "string" || !validSlotName(slot))
+      throw new Error("Invalid workspace slot binding record");
+    record[leaseId] = slot;
+  }
+  return record;
+}
+
+/**
+ * The persisted lease-to-slot binding. It lives under the workspaces root so a backend restart
+ * can still resolve removal and GC for a retained workspace, and so two leases can never bind the
+ * same slot.
+ */
+export class WorkspaceSlots {
+  private readonly root: string;
+  private readonly slots: readonly string[];
+  private readonly directory: string;
+  private readonly path: string;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(root: string, slots: readonly string[]) {
+    this.root = root;
+    this.slots = parseWorkspaceSlots(slots);
+    this.directory = `${root}/${BINDINGS_ROOT}`;
+    this.path = `${this.directory}/${BINDINGS_FILE}`;
+  }
+
+  /** Runs one binding mutation at a time so allocation cannot hand out the same slot twice. */
+  private exclusive<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(run, run);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async read(): Promise<Record<string, string>> {
+    try {
+      const contents = await confinedIO<Promise<Uint8Array>, []>(this.root, this.path, readFile);
+      if (contents.byteLength > BINDINGS_MAX_BYTES)
+        throw new Error("Workspace slot binding record is too large");
+      return decodeBindings(new TextDecoder().decode(contents));
+    } catch (error) {
+      if (isMissing(error)) return {};
+      throw error;
+    }
+  }
+
+  private async write(bindings: Record<string, string>): Promise<void> {
+    const contents = `${JSON.stringify({ bindings })}\n`;
+    await confinedIO(this.root, this.directory, mkdir, { recursive: true, mode: 0o700 });
+    temporaryCount += 1;
+    const temporary = `${this.directory}/${BINDINGS_FILE}.${String(temporaryCount)}`;
+    if (!confinedPath(this.path, this.root)) throw new Error("Invalid workspace slot binding path");
+    try {
+      await confinedIO(this.root, temporary, writeFile, contents, { mode: 0o600 });
+      await confinedIO(this.root, temporary, rename, this.path);
+    } catch (error) {
+      // A leftover temporary record is never read: only the final name is.
+      await rm(temporary, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private layout(slot: string): WorkspaceSlotBinding {
+    return {
+      slot,
+      workspace: `${this.root}/${slot}/${SLOT_LEAF}`,
+      stage: `${this.root}/${slot}/.stage`,
+    };
+  }
+
+  /** A slot is free when no lease holds its binding and its workspace holds no residue. */
+  private async free(bindings: Record<string, string>): Promise<string | undefined> {
+    const held = new Set(Object.values(bindings));
+    for (const slot of this.slots) {
+      if (held.has(slot)) continue;
+      const workspace = this.layout(slot).workspace;
+      try {
+        const children = await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(
+          this.root,
+          workspace,
+          readdir,
+          { withFileTypes: true },
+        );
+        if (children.length > 0) continue;
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      }
+      return slot;
+    }
+    return undefined;
+  }
+
+  /** True when `slot` names an entry of the configured pool. */
+  owns(slot: string): boolean {
+    return this.slots.includes(slot);
+  }
+
+  /**
+   * Binds a lease to a slot, creating the slot directory and its staging directory on first use.
+   * The workspace directory itself stays uncreated so the caller can create it exclusively.
+   * Binding an already-bound lease returns the same slot, so provisioning is idempotent. An
+   * explicit `slot` must be free, which keeps the binding aligned with the admitted slot.
+   */
+  async allocate(leaseId: string, slot?: string): Promise<WorkspaceSlotBinding> {
+    if (!isSafeId(leaseId)) throw new Error("invalid lease id");
+    if (slot !== undefined && !this.owns(slot))
+      throw new Error("workspace slot is not in the configured pool");
+    return await this.exclusive(async (): Promise<WorkspaceSlotBinding> => {
+      const bindings = await this.read();
+      const existing = bindings[leaseId];
+      if (existing !== undefined) return this.layout(existing);
+      if (slot !== undefined && Object.values(bindings).includes(slot))
+        throw new Error("workspace slot is already bound to another lease");
+      const chosen: string | undefined = slot ?? (await this.free(bindings));
+      if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
+      const layout = this.layout(chosen);
+      await confinedIO(this.root, layout.stage, mkdir, { mode: 0o700, recursive: true });
+      bindings[leaseId] = chosen;
+      await this.write(bindings);
+      return layout;
+    });
+  }
+
+  /** The persisted binding for a lease, or undefined when the lease never used the slot pool. */
+  async binding(leaseId: string): Promise<WorkspaceSlotBinding | undefined> {
+    if (!isSafeId(leaseId)) throw new Error("invalid lease id");
+    const slot = (await this.read())[leaseId];
+    return slot === undefined ? undefined : this.layout(slot);
+  }
+
+  /**
+   * Proves a workspace path already confined by the caller is the lease's bound slot workspace.
+   * Both sides are resolved, because a provisioned root may itself sit behind a symlink.
+   */
+  async matches(leaseId: string, workspace: string): Promise<boolean> {
+    const binding = await this.binding(leaseId);
+    if (binding === undefined) return false;
+    try {
+      return (
+        workspace ===
+        (await confinedIO<Promise<string>, []>(this.root, binding.workspace, realpath))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Drops the binding after a proven removal. The provisioned slot directory itself stays. */
+  async forget(leaseId: string): Promise<void> {
+    if (!isSafeId(leaseId)) throw new Error("invalid lease id");
+    await this.exclusive(async (): Promise<void> => {
+      const bindings = await this.read();
+      const remaining: Record<string, string> = {};
+      for (const [id, slot] of Object.entries(bindings)) if (id !== leaseId) remaining[id] = slot;
+      await this.write(remaining);
+    });
+  }
+
+  /** Every slot directory the pool owns, for removal and for the storage-limit probe. */
+  directories(): string[] {
+    return this.slots.map((slot) => `${this.root}/${slot}`);
+  }
+}

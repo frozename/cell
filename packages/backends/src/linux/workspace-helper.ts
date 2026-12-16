@@ -293,7 +293,7 @@ async function run(
   inspect: typeof inspectWorkspace,
   options: HelperOptions,
 ): Promise<number> {
-  const [action, path, key, leaseId] = options.argv ?? Bun.argv.slice(2);
+  const [action, path, key, leaseId, treeName] = options.argv ?? Bun.argv.slice(2);
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {
@@ -307,7 +307,16 @@ async function run(
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
-      return await workspaceTreeAction(fs, parentFd, path, action, leaseId, command);
+      return await workspaceTreeAction(
+        fs,
+        parentFd,
+        path,
+        action,
+        // A slot layout keeps the workspace under the slot directory, so the walked name is not
+        // always the lease id. The batch key stays the lease-derived hash either way.
+        treeName ?? leaseId,
+        command,
+      );
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();

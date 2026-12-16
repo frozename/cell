@@ -1,7 +1,8 @@
 import type { Resources } from "@cell/contract";
 
-import { diskGiBToBytes } from "./disk-quota.js";
 import type { IdMap } from "./probe-data.js";
+
+import { diskGiBToBytes } from "./disk-quota.js";
 
 export interface Inspection {
   readonly Mounts?: readonly {
@@ -82,7 +83,7 @@ export function probeResourceReason(
   if (limits.diskGiB !== undefined) {
     const size = `size=${String(diskGiBToBytes(limits.diskGiB))}`;
     for (const destination of ["/tmp", "/home/sandbox"]) {
-      const observed = config?.Tmpfs?.[destination] ?? "missing";
+      const observed = config.Tmpfs?.[destination] ?? "missing";
       if (!observed.split(",").includes(size))
         return `probe tmpfs size for ${destination}: observed ${diagnosticValue(observed)}, expected ${size}`;
     }

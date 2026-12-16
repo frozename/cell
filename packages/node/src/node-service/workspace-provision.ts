@@ -10,18 +10,18 @@ export function parseWorkspaceReuse(value: unknown): WorkspaceReuse {
 
 export async function provisionWorkspace(
   deps: {
-    readonly createWorkspace: (id: string) => Promise<string>;
+    readonly createWorkspace: (id: string, slot: string) => Promise<string>;
     readonly setOwned: (id: string, owned: boolean) => void;
     readonly reuse: WorkspaceReuse;
   },
-  lease: Pick<ControlUnitLease, "leaseId">,
+  lease: Pick<ControlUnitLease, "leaseId" | "slot">,
 ): Promise<{ readonly workspaceRoot: string; readonly origin: "fresh" } | undefined> {
   const { leaseId } = lease;
   // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
   deps.setOwned(leaseId, false);
   let workspaceRoot: string;
   try {
-    workspaceRoot = await deps.createWorkspace(leaseId);
+    workspaceRoot = await deps.createWorkspace(leaseId, lease.slot);
   } catch {
     return undefined;
   }

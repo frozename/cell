@@ -13,6 +13,19 @@ import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
 import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
 
+/** `start` has already proven the backend provisions workspaces; this narrows the type only. */
+function requireBackendWorkspace(
+  backend: IsolationBackend,
+): (id: string, slot: string) => Promise<string> {
+  if (backend.createWorkspace === undefined)
+    throw new Error("workspace provisioning is unavailable");
+  return async (id: string, slot: string): Promise<string> => {
+    if (backend.createWorkspace === undefined)
+      throw new Error("workspace provisioning is unavailable");
+    return await backend.createWorkspace(id, slot);
+  };
+}
+
 export function canProvision(kind: SandboxKind): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
 }
@@ -91,7 +104,8 @@ export class RuntimeRegistry {
     const options = this.deps.runtimeOptions?.(lease);
     const provisioned = await provisionWorkspace(
       {
-        createWorkspace: backend.createWorkspace.bind(backend),
+        createWorkspace: (id: string, slot: string): Promise<string> =>
+          requireBackendWorkspace(backend)(id, slot),
         setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
         reuse: this.workspaceReuse,
       },

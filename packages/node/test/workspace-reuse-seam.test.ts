@@ -9,7 +9,7 @@ import {
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, lease } from "./node-service-fixture.js";
 
-const LEASE = { leaseId: "lease-1" } as const;
+const LEASE = { leaseId: "lease-1", slot: "slot-1" } as const;
 
 function provisionArgs(
   reuse: WorkspaceReuse,
@@ -17,8 +17,8 @@ function provisionArgs(
   failMkdir = false,
 ): Parameters<typeof provisionWorkspace>[0] {
   return {
-    createWorkspace: (id): Promise<string> => {
-      calls.push(`mkdir:${id}`);
+    createWorkspace: (id, slot): Promise<string> => {
+      calls.push(`mkdir:${id}:${slot}`);
       return failMkdir
         ? Promise.reject(new Error("mkdir failed"))
         : Promise.resolve(`/workspace/${id}`);
@@ -34,7 +34,7 @@ function provisionArgs(
 test("off mode fences ownership around one fresh mkdir", async () => {
   const calls: string[] = [];
   const provisioned = await provisionWorkspace(provisionArgs("off", calls), LEASE);
-  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1", "owned:lease-1:true"]);
+  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1:slot-1", "owned:lease-1:true"]);
   expect(provisioned).toEqual({ workspaceRoot: "/workspace/lease-1", origin: "fresh" });
 });
 
@@ -43,7 +43,7 @@ test("a failed mkdir returns undefined with ownership still unclaimed", async ()
   const calls: string[] = [];
   const provisioned = await provisionWorkspace(provisionArgs("off", calls, true), LEASE);
   expect(provisioned).toBeUndefined();
-  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1"]);
+  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1:slot-1"]);
 });
 
 // Kills: a reuse mode changing the provisioning calls or result before reuse lands.

@@ -1,9 +1,17 @@
 import type { Resources } from "@cell/contract";
-import type { IsolationUnit, WorkspaceStorageBudget, WorkspaceTreeUsage } from "@cell/executor";
+import type {
+  ArchiveEntry,
+  InspectedEntry,
+  IsolationUnit,
+  WorkspaceStorageBudget,
+  WorkspaceTreeUsage,
+} from "@cell/executor";
 
 import type { RemainingStorage } from "./workspace-protocol.js";
 
 type WorkspaceApplier = NonNullable<IsolationUnit["workspaceApplier"]>;
+type ManifestEntryHint = Parameters<NonNullable<WorkspaceApplier["inspect"]>>[1];
+type InspectedEntries = readonly InspectedEntry[];
 
 const unlimited = Number.MAX_SAFE_INTEGER;
 
@@ -63,24 +71,43 @@ export function withDiskBudgetRefresh(
   applier: WorkspaceApplier,
   refresh: () => Promise<void>,
 ): WorkspaceApplier {
-  const applyBatch = applier.applyBatch;
-  return {
-    ...(applier.inspect === undefined ? {} : { inspect: applier.inspect }),
-    removeEntries: async (paths, signal) => {
+  // Each optional operation is forwarded by calling through the wrapped applier, so no method
+  // value is ever detached from the object that owns it.
+  const wrapped: WorkspaceApplier = {
+    removeEntries: async (paths: readonly string[], signal?: AbortSignal): Promise<void> => {
       await refresh();
       await applier.removeEntries(paths, signal);
     },
-    installEntries: async (entries, signal) => {
+    installEntries: async (
+      entries: readonly ArchiveEntry[],
+      signal?: AbortSignal,
+    ): Promise<void> => {
       await refresh();
       await applier.installEntries(entries, signal);
     },
-    ...(applyBatch === undefined
-      ? {}
-      : {
-          applyBatch: async (...args: Parameters<NonNullable<typeof applyBatch>>) => {
-            await refresh();
-            await applyBatch(...args);
-          },
-        }),
   };
+  // Optional operations are added only when the wrapped applier has them, and always forwarded by
+  // calling through it, so no method value is ever detached from its object.
+  if (applier.inspect !== undefined) {
+    wrapped.inspect = async (
+      signal: AbortSignal,
+      wanted?: ManifestEntryHint,
+    ): Promise<InspectedEntries> => {
+      const entries = await applier.inspect?.(signal, wanted);
+      if (entries === undefined) throw new Error("workspace applier lost its inspector");
+      return entries;
+    };
+  }
+  if (applier.applyBatch !== undefined) {
+    wrapped.applyBatch = async (
+      remove: readonly string[],
+      entries: readonly ArchiveEntry[],
+      signal: AbortSignal,
+      prepare: Parameters<NonNullable<WorkspaceApplier["applyBatch"]>>[3],
+    ): Promise<void> => {
+      await refresh();
+      await applier.applyBatch?.(remove, entries, signal, prepare);
+    };
+  }
+  return wrapped;
 }

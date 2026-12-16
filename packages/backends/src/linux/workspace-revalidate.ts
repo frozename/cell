@@ -79,12 +79,12 @@ function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
 
 /** Backend-level revalidation: launches the no-follow helper and folds failures into verdicts. */
 export class WorkspaceRevalidator {
-  private readonly workspaceRoot: string;
   private readonly launcher: HelperLauncher;
   private readonly command: (argv: readonly string[]) => CommandRequest;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly timeoutMs: number;
   private readonly pendingPublish: (leaseId: string) => Promise<boolean>;
+  private readonly workspaceOf: (leaseId: string) => Promise<string>;
 
   constructor(
     workspaceRoot: string,
@@ -93,20 +93,23 @@ export class WorkspaceRevalidator {
     run: (request: CommandRequest) => Promise<CommandResult>,
     pendingPublish: (leaseId: string) => Promise<boolean>,
     timeoutMs = 30_000,
+    workspaceOf?: (leaseId: string) => Promise<string>,
   ) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
       throw new Error("workspace revalidation deadline must be a positive integer");
-    this.workspaceRoot = workspaceRoot;
     this.launcher = launcher;
     this.command = command;
     this.run = run;
     this.pendingPublish = pendingPublish;
     this.timeoutMs = timeoutMs;
+    this.workspaceOf =
+      workspaceOf ??
+      (async (leaseId: string): Promise<string> => join(await realPath(workspaceRoot), leaseId));
   }
 
   private async inspect(leaseId: string): Promise<CommandResult | undefined> {
     try {
-      const workspace = join(await realPath(this.workspaceRoot), leaseId);
+      const workspace = await this.workspaceOf(leaseId);
       return await this.run({
         ...this.command(helperArguments(this.launcher, "revalidate", workspace, leaseId)),
         timeoutMs: this.timeoutMs,

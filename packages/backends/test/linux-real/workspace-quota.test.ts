@@ -86,7 +86,15 @@ test("real Podman reports a workspace breach beyond the lease disk budget as quo
       const data = new Uint8Array(2000);
       const refused = await applier
         .installEntries([
-          { path: "big", data, size: data.length, mode: 0o640, sparse: false, type: "file", mtime: "10.123" },
+          {
+            path: "big",
+            data,
+            size: data.length,
+            mode: 0o640,
+            sparse: false,
+            type: "file",
+            mtime: "10.123",
+          },
         ])
         .catch((error: unknown) => error);
       expect(refused).toBeInstanceOf(SyncQuota);

@@ -105,6 +105,7 @@ interface HarnessSettings {
   readonly cgroupParentApplied?: boolean;
   readonly sliceMissing?: boolean;
   readonly storageIsolation?: StorageIsolation;
+  readonly workspaceSlots?: readonly string[];
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -154,7 +155,8 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
         // Real Podman records tmpfs-size as size=<bytes>; the probe unit sets diskGiB 0.001 (1073742 bytes).
         Tmpfs: {
           "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=1073742`,
-          "/home/sandbox": "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=1073742",
+          "/home/sandbox":
+            "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=1073742",
         },
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
@@ -265,7 +267,7 @@ function unshareResponse(settings: HarnessSettings): string {
         if [ "$6" = revalidate ]; then ${settings.workspaceRevalidateScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" \${10:+"\${10}"} ;;
     esac
     shift 2; exec "$@"`;
 }
@@ -361,12 +363,13 @@ export function fakeStorageProber(
 
 function probePolicyOptions(
   settings: HarnessSettings,
-): Pick<LinuxBackendOptions, "cgroupParentSlice" | "storageIsolation"> {
+): Pick<LinuxBackendOptions, "cgroupParentSlice" | "storageIsolation" | "workspaceSlots"> {
   return {
     ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
     ...(settings.storageIsolation === undefined
       ? {}
       : { storageIsolation: settings.storageIsolation }),
+    ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
   };
 }
 
@@ -383,6 +386,13 @@ function createHarnessBackend(
     ...settings.internals,
   };
   return new LinuxContainerBackend(configured, internals);
+}
+
+/** A fake /proc entry lets the cleanup path find the lease's own stat record. */
+async function seedCleanupProcess(settings: HarnessSettings, procRoot: string): Promise<void> {
+  if (settings.runCleanupScript !== true) return;
+  await mkdir(join(procRoot, "self"), { recursive: true });
+  await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -468,12 +478,9 @@ esac
 `;
   await Bun.write(join(root, "fake-script"), script);
   await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
-  await mkdir(join(root, "workspaces"));
+  await mkdir(join(root, "workspaces"), { recursive: true });
   await mkdir(join(root, "dependencies"));
-  if (settings.runCleanupScript === true) {
-    await mkdir(join(procRoot, "self"), { recursive: true });
-    await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
-  }
+  await seedCleanupProcess(settings, procRoot);
   await writeFile(streamProgressLog, "0");
   await chmod(fakePath, 0o755);
   let backend: LinuxContainerBackend;
@@ -496,6 +503,7 @@ esac
       idSource: (): string => "fake-probe",
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
+      ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
       ...settings.dependencyOptions,
       ...probePolicyOptions(settings),
     });

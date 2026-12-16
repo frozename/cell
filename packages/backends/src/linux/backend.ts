@@ -12,7 +12,7 @@ import type {
 
 import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
 import type {
@@ -28,11 +28,7 @@ import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
-import {
-  composeRemainingStorage,
-  leaseDiskBudget,
-  withDiskBudgetRefresh,
-} from "./disk-quota.js";
+import { composeRemainingStorage, leaseDiskBudget, withDiskBudgetRefresh } from "./disk-quota.js";
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
@@ -57,8 +53,9 @@ import {
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
-import { WorkspaceRemoval } from "./workspace-removal.js";
+import { WorkspaceRemoval, type WorkspaceTreePosition } from "./workspace-removal.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
+import { type WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
 
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
@@ -111,6 +108,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly dependencyCacheRoot: string;
   private readonly storageIsolation: StorageIsolation;
   private readonly storageProber: StorageProber;
+  private readonly slots: WorkspaceSlots | undefined;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     const settings = resolveBackendSettings(options, internals.helperRuntime);
@@ -136,12 +134,17 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.runRoot = settings.runRoot;
     this.execEnvDir = settings.execEnvDir;
     this.run = internals.run ?? runPodmanProcess;
+    this.slots =
+      options.workspaceSlots === undefined
+        ? undefined
+        : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots);
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
       this.helperLauncher,
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
+      (leaseId) => this.slotTree(leaseId),
     );
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
@@ -150,6 +153,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       (leaseId) => this.hasUnfinishedWorkspacePublish(leaseId),
       this.workspaceInspectionTimeoutMs,
+      (leaseId) => this.slotWorkspace(leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     this.dependencies = new LinuxDependencies(this.root, options, {
@@ -206,11 +210,58 @@ export class LinuxContainerBackend implements IsolationBackend {
     }).probe();
   }
 
-  async createWorkspace(leaseId: string): Promise<string> {
+  /**
+   * Binds the lease to a workspace directory and returns the path `createLease` must accept.
+   * With a configured slot pool the directory sits inside the lease's provisioned slot; `slot`
+   * names the pool entry the node admitted the lease to.
+   */
+  async createWorkspace(leaseId: string, slot?: string): Promise<string> {
     safeLeaseName(leaseId);
-    const workspace = join(this.workspaceRoot, leaseId);
-    await makeWorkspaceDirectory(workspace);
-    return workspace;
+    if (this.slots === undefined) {
+      const workspace = join(this.workspaceRoot, leaseId);
+      await makeWorkspaceDirectory(workspace);
+      return workspace;
+    }
+    return (await this.bind(leaseId, slot)).workspace;
+  }
+
+  /** Binds a lease to its slot, checking an explicitly requested slot against the pool. */
+  private async bind(leaseId: string, slot?: string): Promise<WorkspaceSlotBinding> {
+    if (this.slots === undefined) throw new Error("workspace slot pool is not configured");
+    if (slot !== undefined) {
+      const existing = await this.slots.binding(leaseId);
+      if (existing !== undefined) {
+        if (existing.slot !== slot) throw new Error("lease is bound to another workspace slot");
+        return existing;
+      }
+      if (!this.slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
+      const bound = await this.slots.allocate(leaseId, slot);
+      await makeWorkspaceDirectory(bound.workspace);
+      return bound;
+    }
+    const binding = await this.slots.allocate(leaseId);
+    await makeWorkspaceDirectory(binding.workspace);
+    return binding;
+  }
+
+  /** The lease's slot workspace, resolved from the persisted binding. */
+  private async slotWorkspace(leaseId: string): Promise<string> {
+    if (this.slots === undefined) return join(await realPath(this.workspaceRoot), leaseId);
+    const binding = await this.slots.binding(leaseId);
+    if (binding === undefined) throw new Error("lease has no workspace slot binding");
+    return await realPath(binding.workspace);
+  }
+
+  /** Where the lease's tree and staging directory sit for measurement and removal. */
+  private async slotTree(leaseId: string): Promise<WorkspaceTreePosition> {
+    if (this.slots === undefined)
+      return { parent: await realPath(this.workspaceRoot), tree: leaseId };
+    const binding = await this.slots.binding(leaseId);
+    if (binding === undefined) throw new Error("lease has no workspace slot binding");
+    return {
+      parent: await realPath(dirname(binding.workspace)),
+      tree: basename(binding.workspace),
+    };
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
@@ -218,7 +269,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const image = options.image ?? this.defaultLeaseImage();
     const args = { leaseId, kind, limits, image };
     this.validateUnit(args);
-    const workspace = await confinedWorkspace(workspaceRoot, this.workspaceRoot, leaseId);
+    const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     await this.lifecycle.create(args, workspace);
     try {
       await this.lifecycle.start(leaseId);
@@ -240,10 +291,8 @@ export class LinuxContainerBackend implements IsolationBackend {
         const budgetStorage =
           diskBudget === undefined
             ? undefined
-            : composeRemainingStorage(
-                diskBudget,
-                options.workspaceStorageRemaining,
-                () => this.workspaceRemoval.measure(leaseId),
+            : composeRemainingStorage(diskBudget, options.workspaceStorageRemaining, () =>
+                this.workspaceRemoval.measure(leaseId),
               );
         const applier = linuxWorkspaceApplier(
           {
@@ -273,6 +322,23 @@ export class LinuxContainerBackend implements IsolationBackend {
       },
     });
   }
+  /**
+   * Accepts only the workspace directory the lease was bound to. A slot layout puts it one
+   * directory deeper than the legacy `<workspaceRoot>/<leaseId>` shape.
+   */
+  private async confineLeaseWorkspace(configured: string, leaseId: string): Promise<string> {
+    const workspace = await confinedWorkspace(
+      configured,
+      this.workspaceRoot,
+      leaseId,
+      this.slots !== undefined,
+    );
+    if (this.slots === undefined) return workspace;
+    if (!(await this.slots.matches(leaseId, workspace)))
+      throw new Error("lease workspace root does not match the lease slot binding");
+    return workspace;
+  }
+
   private assertWorkspaceAvailable(leaseId: string): void {
     this.assertNotRetired(leaseId);
     if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId) || this.suspended.has(leaseId))
@@ -306,8 +372,9 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
-    const workspace = join(this.workspaceRoot, args.leaseId);
-    await makeWorkspaceDirectory(workspace);
+    let workspace = join(this.workspaceRoot, args.leaseId);
+    if (this.slots === undefined) await makeWorkspaceDirectory(workspace);
+    else workspace = (await this.bind(args.leaseId)).workspace;
     try {
       await this.lifecycle.create(args, workspace);
     } catch (error) {
@@ -547,7 +614,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     return await this.lifecycle.stopInvocation(leaseId, execId);
   }
   async hasUnfinishedWorkspacePublish(leaseId: string): Promise<boolean> {
-    const parent = await realPath(this.workspaceRoot);
+    const parent =
+      this.slots === undefined
+        ? await realPath(this.workspaceRoot)
+        : (await this.slotTree(leaseId)).parent;
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
     return await workspaceMarkerAction(
       this.helperLauncher,
@@ -562,8 +632,10 @@ export class LinuxContainerBackend implements IsolationBackend {
   measureWorkspaceTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
     return this.workspaceRemoval.measure(leaseId);
   }
-  removeWorkspaceTree(leaseId: string): Promise<void> {
-    return this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
+  async removeWorkspaceTree(leaseId: string): Promise<void> {
+    await this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
+    // The tree is gone, so the slot is reusable and the binding has served its purpose.
+    await this.slots?.forget(leaseId);
   }
   revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
     return this.workspaceRevalidator.revalidate(request);

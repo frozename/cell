@@ -8,12 +8,21 @@ import { realPath, safeLeaseName, text } from "./validation.js";
 import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
 import { absentTreeExit } from "./workspace-tree.js";
 
+/** Where a lease's tree lives: the parent directory and the walked directory name. */
+export interface WorkspaceTreePosition {
+  readonly parent: string;
+  readonly tree: string;
+}
+
 export class WorkspaceRemoval {
   private readonly workspaceRoot: string;
   private readonly launcher: HelperLauncher;
   private readonly command: (argv: readonly string[]) => CommandRequest;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly treeTimeoutMs: number;
+  private readonly position: (
+    leaseId: string,
+  ) => Promise<WorkspaceTreePosition> | WorkspaceTreePosition;
 
   constructor(
     workspaceRoot: string,
@@ -21,6 +30,7 @@ export class WorkspaceRemoval {
     command: (argv: readonly string[]) => CommandRequest,
     run: (request: CommandRequest) => Promise<CommandResult>,
     treeTimeoutMs = 300_000,
+    position?: (leaseId: string) => Promise<WorkspaceTreePosition> | WorkspaceTreePosition,
   ) {
     if (!Number.isSafeInteger(treeTimeoutMs) || treeTimeoutMs <= 0)
       throw new Error("workspace GC deadline must be a positive integer");
@@ -29,29 +39,34 @@ export class WorkspaceRemoval {
     this.command = command;
     this.run = run;
     this.treeTimeoutMs = treeTimeoutMs;
+    this.position =
+      position ??
+      ((leaseId: string): WorkspaceTreePosition => ({ parent: this.workspaceRoot, tree: leaseId }));
   }
 
-  private async parent(leaseId: string): Promise<string> {
+  private async place(leaseId: string): Promise<WorkspaceTreePosition> {
     safeLeaseName(leaseId);
-    return await realPath(this.workspaceRoot);
+    const { parent, tree } = await this.position(leaseId);
+    return { parent: await realPath(parent), tree };
   }
 
   private async treeCommand(
     action: "measure-tree" | "remove-tree" | "sweep",
-    parent: string,
+    position: WorkspaceTreePosition,
     leaseId: string,
     timeoutMs: number,
   ): Promise<CommandResult> {
+    const treeName = action === "sweep" ? undefined : position.tree;
     return await this.run({
-      ...this.command(helperArguments(this.launcher, action, parent, leaseId)),
+      ...this.command(helperArguments(this.launcher, action, position.parent, leaseId, treeName)),
       timeoutMs,
       outputMaxBytes: 4096,
     });
   }
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
-    const parent = await this.parent(leaseId);
-    const result = await this.treeCommand("measure-tree", parent, leaseId, this.treeTimeoutMs);
+    const position = await this.place(leaseId);
+    const result = await this.treeCommand("measure-tree", position, leaseId, this.treeTimeoutMs);
     if (result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace measurement", result);
     if (result.code === absentTreeExit) return undefined;
@@ -65,20 +80,20 @@ export class WorkspaceRemoval {
   }
 
   async remove(leaseId: string, stageTimeoutMs: number): Promise<void> {
-    const parent = await this.parent(leaseId);
-    const swept = await this.treeCommand("sweep", parent, leaseId, stageTimeoutMs);
+    const position = await this.place(leaseId);
+    const swept = await this.treeCommand("sweep", position, leaseId, stageTimeoutMs);
     if (swept.code !== 0 || swept.timedOut || swept.outputLimitReached)
       throw podmanFailure("Podman workspace stage removal", swept);
     await workspaceMarkerAction(
       this.launcher,
       "clear",
-      parent,
+      position.parent,
       leaseId,
       this.command,
       this.run,
       stageTimeoutMs,
     );
-    const result = await this.treeCommand("remove-tree", parent, leaseId, this.treeTimeoutMs);
+    const result = await this.treeCommand("remove-tree", position, leaseId, this.treeTimeoutMs);
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace removal", result);
   }

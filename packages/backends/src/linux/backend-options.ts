@@ -11,6 +11,7 @@ import {
   type HelperRuntime,
 } from "./helper-launcher.js";
 import { confinedPath, isSystemdSliceName, safeVolumeSource } from "./validation.js";
+import { parseWorkspaceSlots } from "./workspace-slots.js";
 
 export const TIMEOUT_MS = { management: 30_000, workspaceInspection: 60_000 };
 
@@ -40,6 +41,7 @@ export interface BackendSettings {
   readonly workspaceStagingTimeoutMs: number;
   readonly workspaceInspectionTimeoutMs: number;
   readonly storageIsolation: StorageIsolation;
+  readonly workspaceSlots: readonly string[] | undefined;
   readonly storageRoot: string;
   readonly runRoot: string;
   readonly execEnvDir: string;
@@ -80,6 +82,8 @@ export function resolveBackendSettings(
   if (options.cgroupParentSlice !== undefined && !isSystemdSliceName(options.cgroupParentSlice))
     throw new Error("cgroup parent must be a systemd slice name");
   const storageIsolation = storageIsolationOption(options.storageIsolation);
+  const workspaceSlots =
+    options.workspaceSlots === undefined ? undefined : parseWorkspaceSlots(options.workspaceSlots);
   const serviceIdentity = options.identityProvider();
   const serviceUid = new Intl.NumberFormat("en-US", {
     useGrouping: false,
@@ -129,6 +133,7 @@ export function resolveBackendSettings(
     workspaceStagingTimeoutMs,
     workspaceInspectionTimeoutMs,
     storageIsolation,
+    workspaceSlots,
     storageRoot,
     runRoot,
     execEnvDir,
