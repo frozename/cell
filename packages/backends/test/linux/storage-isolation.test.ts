@@ -273,6 +273,39 @@ test("refuses a slot pool whose slot quota limits cannot be verified", async () 
   }
 });
 
+// Kills: a zero hard limit — xfs_quota and setquota spell "no limit" as 0 — verified as a real
+// limit by an injected prober reporting the raw numbers.
+test("refuses a slot pool whose slot reports a zero hard limit", async () => {
+  const zeroLimits: StorageProber = {
+    device: (): Promise<bigint> => Promise.resolve(1n),
+    projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
+    slotProjectAttrs: (_directory, project): Promise<SlotProjectAttrs> =>
+      Promise.resolve({ projectId: project, projectInherit: true }),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> =>
+      Promise.resolve({
+        hardBytes: 0,
+        hardInodes: 4096,
+        usedBytes: undefined,
+        usedInodes: undefined,
+      }),
+  };
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: zeroLimits },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail:
+        "storage isolation required: workspace slot slot-0 has no verified project quota limits",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a slot directory tagged with another project passing verification.
 test("refuses a slot pool whose slot directory carries another project", async () => {
   const state = await harness({

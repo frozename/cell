@@ -165,8 +165,9 @@ const SLOT_QUOTA_BLOCK_TOLERANCE_BYTES = 65_536;
  * direction — runs against a limit the class did not promise: below the budget the workload is
  * stopped before its budget is reachable, above it the slot lets the workload past what the
  * class allows. The inode axis is compared exactly: statfs reports the project's inode limit
- * without rounding. An unreadable quota never matches, so the binding is refused instead of
- * silently under- or over-enforced.
+ * without rounding. A hard limit of zero is no limit, not a budget of zero, so it never matches;
+ * an unreadable quota never matches either, and the binding is refused instead of silently
+ * under- or over-enforced.
  */
 export function slotQuotaMatchesBudget(
   quota: SlotProjectQuota | undefined,
@@ -175,26 +176,32 @@ export function slotQuotaMatchesBudget(
   if (quota === undefined) return false;
   const tolerance = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
   if (budget.bytes !== undefined) {
-    if (quota.hardBytes === undefined) return false;
+    if (quota.hardBytes === undefined || quota.hardBytes <= 0) return false;
     if (Math.abs(quota.hardBytes - budget.bytes) > tolerance) return false;
   }
-  if (budget.inodes !== undefined && quota.hardInodes !== budget.inodes) return false;
+  if (budget.inodes !== undefined) {
+    if (quota.hardInodes === undefined || quota.hardInodes <= 0) return false;
+    if (quota.hardInodes !== budget.inodes) return false;
+  }
   return true;
 }
 
 /**
  * True when a slot's project quota usage reached its hard limit. The kernel refuses a write that
  * would pass the hard limit, so a saturated quota means the workload was stopped with EDQUOT and
- * the breach is reported as the quota code rather than the workload's own error text.
+ * the breach is reported as the quota code rather than the workload's own error text. A hard
+ * limit of zero is no limit and never saturates.
  */
 export function slotQuotaSaturated(quota: SlotProjectQuota | undefined): boolean {
   if (quota === undefined) return false;
   const bytes =
     quota.hardBytes !== undefined &&
+    quota.hardBytes > 0 &&
     quota.usedBytes !== undefined &&
     quota.usedBytes >= quota.hardBytes;
   const inodes =
     quota.hardInodes !== undefined &&
+    quota.hardInodes > 0 &&
     quota.usedInodes !== undefined &&
     quota.usedInodes >= quota.hardInodes;
   return bytes || inodes;

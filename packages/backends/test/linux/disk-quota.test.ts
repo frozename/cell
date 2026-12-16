@@ -305,6 +305,31 @@ async function slotQuotaLease(
   }
 }
 
+// Kills: a zero hard limit — xfs_quota and setquota spell "no limit" as 0 — admitted as a budget
+// of zero by an injected prober reporting the raw numbers.
+test("createLease refuses a slot quota whose hard limit is zero", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 0,
+    hardInodes: 0,
+    usedBytes: 0,
+    usedInodes: 0,
+  });
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, diskGiB: 1, inodes: 4096 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota does not match the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a lease refused under a slot quota that enforces exactly its disk budget on both axes.
 test("createLease accepts a slot quota equal to the lease disk budget", async () => {
   const { state, workspace } = await slotQuotaLease({

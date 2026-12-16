@@ -131,8 +131,9 @@ export class LinuxProbe {
   /**
    * Per-slot verification: every configured slot must name a project ID, its directory must exist
    * and carry that same project ID with the inherit flag (read without privilege), and the prober
-   * must report hard block and inode limits for that project. A missing directory is never
-   * accepted, even when an ancestor carries quota.
+   * must report positive hard block and inode limits for that project. A zero hard limit is no
+   * limit, so it fails the slot just like a missing one. A missing directory is never accepted,
+   * even when an ancestor carries quota.
    */
   private async slotQuotaRefusal(): Promise<LinuxBackendProbe | undefined> {
     const slots = this.options.workspaceSlots;
@@ -165,7 +166,12 @@ export class LinuxProbe {
       return `workspace slot ${slot.name} is not in project ${String(slot.project)}`;
     if (!attrs.projectInherit) return `workspace slot ${slot.name} lacks the project inherit flag`;
     const quota = await this.options.storageProber.slotQuota(slot.directory, slot.project);
-    if (quota?.hardBytes === undefined || quota.hardInodes === undefined)
+    if (
+      quota?.hardBytes === undefined ||
+      quota.hardBytes <= 0 ||
+      quota.hardInodes === undefined ||
+      quota.hardInodes <= 0
+    )
       return `workspace slot ${slot.name} has no verified project quota limits`;
     return undefined;
   }
