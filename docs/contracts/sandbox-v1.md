@@ -54,7 +54,7 @@ type Resources = {
   pids: number; // positive integer; max tasks in the sandbox
   timeoutS: number; // positive integer; max wall-clock seconds per run
   outputMaxBytes: number; // positive integer; combined stdout and stderr payload cap per run
-  diskGiB?: number; // optional; per-lease disk budget in GiB, bounded as described below
+  diskGiB?: number; // optional; GiB budget set separately on the tmpfs mounts and the workspace quota, bounded as described below
   inodes?: number; // optional; positive integer; per-lease workspace inode budget
 };
 type NetworkPolicy = {
@@ -83,7 +83,7 @@ The host OS is the OS of the machine running the backend, as listed in the [flav
 
 A class is for one kind. Nodes can omit catalogue entries, advertise additional size classes within the same kind policy and offer a subset of the listed flavours. They must not widen the kind's allowed flavours or network policy. If the backend cannot enforce the selected policy, it must refuse instead of substituting weaker isolation. The granted `limits` are no larger than the class limits.
 
-The optional `diskGiB` and `inodes` budgets bound a lease's workspace: `diskGiB` splits the sandbox tmpfs mounts and caps the workspace write budget, `inodes` splits the tmpfs inode caps and caps the workspace entry budget. `diskGiB` is bounded to the range where the GiB-to-byte conversion produces an exactly representable positive byte count: a floor of half a byte (2^-31 GiB, which rounds up to one byte) and a ceiling of 8388607 whole GiB. Only classes offered exclusively by Linux flavours may carry either budget: the Darwin backends do not enforce per-lease budgets, so a class servable there would grant budgets no backend can keep.
+The optional `diskGiB` and `inodes` budgets bound a lease's workspace, applied to each axis separately rather than as one shared pool: `diskGiB` sets the combined size of the sandbox tmpfs mounts and the workspace write quota, and `inodes` sets the tmpfs inode caps and the workspace entry quota. The axes are independent, so a lease can write up to roughly twice its `diskGiB` in total. Tmpfs pages count against the lease's memory, so tmpfs sizes above `memGiB` are effectively capped by memory instead. `diskGiB` is bounded to the range where the GiB-to-byte conversion produces an exactly representable positive byte count: a floor of half a byte (2^-31 GiB, which rounds up to one byte) and a ceiling of 8388607 whole GiB. Only classes offered exclusively by Linux flavours may carry either budget: the Darwin backends do not enforce per-lease budgets, so a class servable there would grant budgets no backend can keep.
 
 | Kind       | Allowed flavours                   | Runtime network | Prepare network      | Size guidance (GiB / cpuPct) | Lease bound                          |
 | ---------- | ---------------------------------- | --------------- | -------------------- | ---------------------------- | ------------------------------------ |
