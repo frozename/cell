@@ -9,6 +9,8 @@ import type {
   IsolationUnit,
 } from "@cell/executor";
 
+import { WorkspaceQuotaBreach } from "@cell/executor";
+
 export class FakeClock implements ExecClock {
   readonly delays: number[] = [];
   private time = 0;
@@ -103,6 +105,12 @@ class FakeUnit implements IsolationUnit {
   exit(rc = 0): void {
     this.running = false;
     this.nextExit.resolve({ rc, cpuS: 0.125, peakRssKiB: 42 });
+  }
+
+  /** Simulates a backend whose child was stopped by the lease workspace quota. */
+  breachQuota(): void {
+    this.running = false;
+    this.nextExit.reject(new WorkspaceQuotaBreach());
   }
 
   closePipes(): void {

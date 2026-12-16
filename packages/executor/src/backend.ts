@@ -49,6 +49,23 @@ export interface IsolationBackend {
   revalidateWorkspace?(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation>;
 }
 
+/**
+ * Reported when a lease's workspace passed its disk or inode budget, either while a synchronization
+ * batch was admitted or while the lease's workload wrote into it. Carries no host or workload text.
+ */
+export class WorkspaceQuotaBreach extends Error {
+  readonly code = "quota";
+
+  constructor() {
+    super("Workspace quota exceeded");
+    this.name = "WorkspaceQuotaBreach";
+  }
+}
+
+export function isQuotaBreach(error: unknown): error is WorkspaceQuotaBreach {
+  return error instanceof WorkspaceQuotaBreach;
+}
+
 export function needsRetirement(error: unknown): boolean {
   return (
     error instanceof Error &&

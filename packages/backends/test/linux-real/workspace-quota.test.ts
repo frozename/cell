@@ -2,7 +2,7 @@ import type { SpawnInArgs } from "@cell/backends";
 import type { Resources } from "@cell/contract";
 import type { IsolationUnit } from "@cell/executor";
 
-import { SyncQuota } from "@cell/executor";
+import { runStructuredExec, SyncQuota } from "@cell/executor";
 import { afterAll, expect } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -101,6 +101,52 @@ test("real Podman reports a workspace breach beyond the lease disk budget as quo
       expect((refused as SyncQuota).code).toBe("quota");
     },
   );
+}, 60_000);
+
+// Requires a workspace root provisioned with an enforced project quota, the same precondition
+// the per-slot layout exists for. Kills: reporting a workload stopped by that quota as an ordinary
+// exit, as unavailable, or with the workload's own text.
+test("real Podman reports a workload write past the workspace quota as quota", async () => {
+  const backend = makeBackend();
+  const leaseId = "quota-workload";
+  await mkdir(workspaceRoot, { recursive: true });
+  await mkdir(dependencyRoot, { recursive: true });
+  await mkdir(join(workspaceRoot, leaseId), { recursive: true });
+  leases.add(leaseId);
+  const quotaLimits = { ...limits, diskGiB: 0.001 };
+  const unit = await backend.createLease({
+    leaseId,
+    kind: "terminal",
+    workspaceRoot: join(workspaceRoot, leaseId),
+    limits: quotaLimits,
+    image,
+  });
+  try {
+    const result = await runStructuredExec({
+      unit,
+      kind: "terminal",
+      limits: quotaLimits,
+      args: {
+        execId: "inv-workload",
+        argv: ["/bin/sh", "-c", "dd if=/dev/zero of=/workspace/fill bs=64k count=64"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        timeoutS: 30,
+        outputMaxBytes: 4096,
+      },
+      allowedEnv: new Set(),
+      isCredentialValue: () => false,
+      signal: new AbortController().signal,
+      stdout: (): void => undefined,
+      stderr: (): void => undefined,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await unit.cleanup();
+    await backend.removeWorkspaceTree(leaseId);
+  }
 }, 60_000);
 
 // Kills: leaving the tmpfs mounts unbounded so a disk-fill workload exhausts the host filesystem.

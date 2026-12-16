@@ -1,9 +1,9 @@
 import type { Resources } from "@cell/contract";
-import type { ArchiveEntry, IsolationUnit } from "@cell/executor";
+import type { ArchiveEntry, ExecOptions, IsolationUnit } from "@cell/executor";
 
-import { SyncQuota } from "@cell/executor";
+import { runStructuredExec, SyncQuota } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { podmanCreateArgv } from "#linux-backend";
@@ -152,6 +152,57 @@ test("workspace sync accepts a batch inside the per-lease disk budget", async ()
   try {
     await state.applier.installEntries([file("ok", "inside")]);
     expect(await readdir(state.workspace)).toContain("ok");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+async function execLease(
+  unit: IsolationUnit,
+): Promise<Awaited<ReturnType<typeof runStructuredExec>>> {
+  const options: ExecOptions = {
+    unit,
+    kind: "terminal",
+    limits,
+    args: {
+      execId: "disk-invocation",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      timeoutS: 1,
+      outputMaxBytes: 16,
+    },
+    allowedEnv: new Set(),
+    isCredentialValue: () => false,
+    signal: new AbortController().signal,
+    stdout: (): void => undefined,
+    stderr: (): void => undefined,
+  };
+  return await runStructuredExec(options);
+}
+
+// Kills: reporting a workload stopped by the workspace quota as an ordinary exit or as unavailable.
+test("a workload that writes past the per-lease disk budget is reported as quota", async () => {
+  const state = await quotaLease("disk-workload", { ...limits, diskGiB: 0.000001 });
+  try {
+    // Stands in for a workload write the project quota let through up to the limit.
+    await writeFile(join(state.workspace, "grown"), "x".repeat(4096));
+    const result = await execLease(state.unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: reporting every invocation of a budgeted lease as a quota breach.
+test("a workload inside the per-lease disk budget keeps its exit code", async () => {
+  const state = await quotaLease("disk-workload-within", { ...limits, diskGiB: 1 });
+  try {
+    await writeFile(join(state.workspace, "grown"), "inside");
+    const result = await execLease(state.unit);
+    expect(result.ok).toBe(true);
   } finally {
     await cleanup(state.root);
   }

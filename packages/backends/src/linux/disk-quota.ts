@@ -86,8 +86,6 @@ export function withDiskBudgetRefresh(
       await applier.installEntries(entries, signal);
     },
   };
-  // Optional operations are added only when the wrapped applier has them, and always forwarded by
-  // calling through it, so no method value is ever detached from its object.
   if (applier.inspect !== undefined) {
     wrapped.inspect = async (
       signal: AbortSignal,
@@ -110,4 +108,16 @@ export function withDiskBudgetRefresh(
     };
   }
   return wrapped;
+}
+
+/** True when a measured workspace usage passed the lease's disk or inode budget. */
+export function exceedsDiskBudget(
+  budget: LeaseDiskBudget,
+  usage: WorkspaceTreeUsage | undefined,
+): boolean {
+  if (usage === undefined) return false;
+  return (
+    (budget.bytes !== undefined && usage.bytes > budget.bytes) ||
+    (budget.inodes !== undefined && usage.inodes > budget.inodes)
+  );
 }

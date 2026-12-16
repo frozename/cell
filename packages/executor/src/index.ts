@@ -1,7 +1,9 @@
 export {
   type BackendProbe,
   type IsolationBackend,
+  isQuotaBreach,
   selectBackend,
+  WorkspaceQuotaBreach,
   type WorkspaceTreeUsage,
 } from "./backend.js";
 export {

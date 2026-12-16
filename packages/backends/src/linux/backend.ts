@@ -10,7 +10,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
+import { needsWholeUnit, SyncUnavailable, WorkspaceQuotaBreach } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 
@@ -28,7 +28,13 @@ import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
-import { composeRemainingStorage, leaseDiskBudget, withDiskBudgetRefresh } from "./disk-quota.js";
+import {
+  composeRemainingStorage,
+  exceedsDiskBudget,
+  leaseDiskBudget,
+  type LeaseDiskBudget,
+  withDiskBudgetRefresh,
+} from "./disk-quota.js";
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
@@ -90,6 +96,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceStagingTimeoutMs: number;
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
+  /** Per-lease disk budgets, kept so a direct invocation can report a breach after it exits. */
+  private readonly diskBudgets = new Map<string, LeaseDiskBudget>();
   private readonly suspended = new Set<string>();
   private readonly managedViews = new Map<string, Set<string>>();
   private readonly dependencies: LinuxDependencies;
@@ -278,9 +286,11 @@ export class LinuxContainerBackend implements IsolationBackend {
       throw error;
     }
     const diskBudget = leaseDiskBudget(limits);
+    if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
-      spawn: async (spawn, assertOpen) => await this.spawnLease(leaseId, spawn, assertOpen),
+      spawn: async (spawn, assertOpen) =>
+        await this.spawnLease(leaseId, spawn, assertOpen, diskBudget),
       knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
       stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
       release: () => this.releaseUnit(leaseId),
@@ -372,6 +382,8 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
+    const budget = leaseDiskBudget(args.limits);
+    if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
     let workspace = join(this.workspaceRoot, args.leaseId);
     if (this.slots === undefined) await makeWorkspaceDirectory(workspace);
     else workspace = (await this.bind(args.leaseId)).workspace;
@@ -409,7 +421,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     const execution = await this.prepareExecution(args, this.directProcessControls(args));
     try {
       markLaunched(execution.invocation);
-      return await this.run(execution.request);
+      const result = await this.run(execution.request);
+      if (await this.workspaceQuotaBreached(args.leaseId, this.diskBudgets.get(args.leaseId)))
+        throw new WorkspaceQuotaBreach();
+      return result;
     } catch (error) {
       if (execution.invocation.state === "cancelled") throw error;
       markFailed(execution.invocation);
@@ -442,6 +457,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     leaseId: string,
     options: IsolationSpawnOptions,
     assertOpen: () => void,
+    diskBudget?: LeaseDiskBudget,
   ): Promise<IsolationChild> {
     assertOpen();
     const args = { ...options, leaseId };
@@ -464,12 +480,33 @@ export class LinuxContainerBackend implements IsolationBackend {
       return {
         stdout,
         stderr,
-        exited: exited.then(({ rc, cpuS, peakRssKiB }) => ({ rc, cpuS, peakRssKiB })),
+        exited: exited.then(async ({ rc, cpuS, peakRssKiB }) => {
+          // A workload stopped by the workspace quota reports the quota code, never its own text.
+          if (await this.workspaceQuotaBreached(leaseId, diskBudget))
+            throw new WorkspaceQuotaBreach();
+          return { rc, cpuS, peakRssKiB };
+        }),
       };
     } catch (error) {
       markFailed(invocation);
       await removeExecEnvFile(this.root, envFile);
       throw error;
+    }
+  }
+
+  /**
+   * Best-effort post-execution check: a workspace over the lease budget means a write was stopped
+   * by the quota. An unusable measurement reports nothing rather than failing the invocation.
+   */
+  private async workspaceQuotaBreached(
+    leaseId: string,
+    budget: LeaseDiskBudget | undefined,
+  ): Promise<boolean> {
+    if (budget === undefined || !this.kinds.has(leaseId)) return false;
+    try {
+      return exceedsDiskBudget(budget, await this.workspaceRemoval.measure(leaseId));
+    } catch {
+      return false;
     }
   }
 
@@ -600,6 +637,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async releaseUnit(leaseId: string): Promise<void> {
+    this.diskBudgets.delete(leaseId);
     await this.lifecycle.release(leaseId);
     this.suspended.delete(leaseId);
     this.managedViews.delete(leaseId);
@@ -633,6 +671,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     return this.workspaceRemoval.measure(leaseId);
   }
   async removeWorkspaceTree(leaseId: string): Promise<void> {
+    this.diskBudgets.delete(leaseId);
     await this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
     // The tree is gone, so the slot is reusable and the binding has served its purpose.
     await this.slots?.forget(leaseId);
