@@ -127,6 +127,14 @@ export function enforcedProjectQuota(path: string): boolean {
   }
 }
 
+/**
+ * True on a Linux host. Tests that read real kernel state — the slot reader's project xattr and
+ * statfs — need no container runtime, so the platform alone gates them.
+ */
+export function linuxHost(): boolean {
+  return platform === "linux";
+}
+
 export function realPodmanGate(
   env: Record<string, string | undefined> = ambientEnv,
   probe: PreflightProbe = hostProbe(),
