@@ -76,7 +76,13 @@ export class LeaseWorkspaceStore {
 
   private readWorkspace(id: string): WorkspaceRecord {
     return parseWorkspace(
-      this.db.query("SELECT manifest, ready, generation FROM workspaces WHERE leaseId = ?").get(id),
+      // An ended lease's retained row is only a reuse hint, never live readiness.
+      this.db
+        .query(
+          `SELECT w.manifest, w.ready, w.generation FROM workspaces AS w
+          JOIN leases AS l ON l.id = w.leaseId WHERE w.leaseId = ? AND l.state = 'active'`,
+        )
+        .get(id),
     );
   }
 

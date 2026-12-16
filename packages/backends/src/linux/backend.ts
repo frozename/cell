@@ -52,12 +52,15 @@ import {
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
+import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
 
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+  /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */
+  readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
 }
 
@@ -137,6 +140,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
+      internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
     );
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
@@ -549,6 +553,21 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
     return this.workspaceRevalidator.revalidate(request);
+  }
+  adoptWorkspaceTree(donorId: string, newLeaseId: string): Promise<string> {
+    return this.workspaceRemoval.adopt(donorId, newLeaseId);
+  }
+  quarantineWorkspaceTree(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.quarantine(leaseId);
+  }
+  measureQuarantinedTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
+    return this.workspaceRemoval.measureQuarantined(leaseId);
+  }
+  removeQuarantinedTree(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.removeQuarantined(leaseId, this.workspaceStagingTimeoutMs);
+  }
+  sweepWorkspaceStage(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.sweepStage(leaseId, this.workspaceStagingTimeoutMs);
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);

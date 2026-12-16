@@ -10,7 +10,12 @@ import { WorkspaceInput } from "./workspace-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
 import { batchExit, stagingReadyByte } from "./workspace-protocol.js";
 import { WorkspaceRemovalTree } from "./workspace-source.js";
-import { runTreeCommand, type TreeCommand, workspaceTreeAction } from "./workspace-tree.js";
+import {
+  runTreeCommand,
+  type TreeCommand,
+  workspaceMoveAction,
+  workspaceTreeAction,
+} from "./workspace-tree.js";
 
 function target(path: string): { parts: string[]; name: string } {
   const parts = path.split("/");
@@ -293,7 +298,7 @@ async function run(
   inspect: typeof inspectWorkspace,
   options: HelperOptions,
 ): Promise<number> {
-  const [action, path, key, leaseId] = options.argv ?? Bun.argv.slice(2);
+  const [action, path, key, ...ids] = options.argv ?? Bun.argv.slice(2);
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {
@@ -307,7 +312,9 @@ async function run(
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
-      return await workspaceTreeAction(fs, parentFd, path, action, leaseId, command);
+      return await workspaceTreeAction(fs, parentFd, path, action, ids[0], command);
+    if (action === "adopt-tree" || action === "quarantine-tree")
+      return await workspaceMoveAction(fs, parentFd, path, action, ids, command);
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();

@@ -94,6 +94,15 @@ export class RuntimeRegistry {
         createWorkspace: backend.createWorkspace.bind(backend),
         setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
         reuse: this.workspaceReuse,
+        backend,
+        reuseStore:
+          this.workspaceReuse === "off"
+            ? undefined
+            : this.store.workspaceReuse({ retainS: this.deps.workspaceRetention.retainS }),
+        workspaces: this.store,
+        reuseStorage: this.deps.workspaceReuseStorage,
+        workspaceStorageRemaining: options?.workspaceStorageRemaining,
+        onWorkspaceAdopt: this.deps.onWorkspaceAdopt,
       },
       lease,
     );
@@ -106,7 +115,14 @@ export class RuntimeRegistry {
         workspaceRoot: provisioned.workspaceRoot,
         kind,
         limits,
-        workspace: { origin: provisioned.origin },
+        workspace:
+          provisioned.origin === "restored"
+            ? {
+                origin: "restored",
+                manifest: provisioned.manifest,
+                ready: provisioned.ready,
+              }
+            : { origin: "fresh" },
         dependencyCache: {
           client: lease.client,
           store: this.store.dependencyCache,

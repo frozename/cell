@@ -16,7 +16,7 @@ export interface WorkspaceStorageBudget {
 
 export interface IsolationLeaseOptions {
   readonly leaseId: string;
-  /** Existing directory prepared for this lease. Linux requires workspaces/<leaseId>; cross-lease reuse is deferred. */
+  /** Existing directory prepared for this lease. Linux requires workspaces/<leaseId>; a reused tree is first renamed to workspaces/<leaseId>. */
   readonly workspaceRoot: string;
   /** Optional node storage budget, queried anew before each installation. */
   readonly workspaceStorageRemaining?: () => WorkspaceStorageBudget;
