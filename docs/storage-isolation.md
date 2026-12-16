@@ -35,7 +35,19 @@ Alternatively keep one filesystem and turn on enforced project quota for the two
 
 The probe reports `"enforced"` only when the covering mount's options show enforced project quota (`prjquota` or `pquota`, not `pqnoenforce`). The mount option alone bounds nothing: operators must actually assign the roots to a project with a limit.
 
-The limit applies to the whole workspace root and the whole cache root, not to one lease. A per-lease quota is a tracked follow-up.
+The limit applies to the whole workspace root and the whole cache root; per-lease budgets are covered by the slot pool below.
+
+## Workspace slots
+
+When the node configures a workspace slot pool, each lease binds to one provisioned slot directory:
+
+- `<workspaces>/<slot>/workspace` holds the lease's workspace tree.
+- `<workspaces>/<slot>/.stage` is the staging area used while syncing the workspace.
+- `<workspaces>/.cell-slots/bindings.json` persists the lease-to-slot bindings.
+
+Provisioning owns the slot directories and their project IDs: each slot directory carries its own XFS/ext4 project with hard block and inode limits and the project-inheritance flag, so every file created under the slot, including the staging area, inherits that slot's quota. The backend never assigns a project ID and never creates a slot directory; it allocates a slot only when the directory already exists. The probe refuses a configured slot pool unless every slot directory sits under enforced project quota, reporting `storage isolation required: workspace slot pool is configured and no enforced project quota covers the slot directories` rather than serving an unbounded lease.
+
+Removing a lease removes its slot tree and forgets the binding, so the slot becomes available to the next lease.
 
 ## Tmpfs mounts
 
