@@ -27,7 +27,6 @@ test("linux backend export surface is unchanged", () => {
     "linuxBackends",
     "mountHasProjectQuota",
     "parseLsattrProjectLine",
-    "parseSlotProjectQuota",
     "podmanCreateArgv",
     "podmanFetchArgv",
     "probeMountsReason",
