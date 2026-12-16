@@ -157,6 +157,8 @@ test("accepts a slot pool under enforced project quota", async () => {
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
+        usedBytes: undefined,
+        usedInodes: undefined,
       }),
     },
   });
@@ -182,6 +184,8 @@ test("refuses a slot pool whose slot has no configured project id", async () => 
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
+        usedBytes: undefined,
+        usedInodes: undefined,
       }),
     },
   });
@@ -208,6 +212,8 @@ test("refuses a slot pool whose slot directory is missing", async () => {
       storageProber: fakeStorageProber(sharedDevices, ["workspaces", "dependency-cache"], {
         hardBytes: 1_073_741_824,
         hardInodes: 4096,
+        usedBytes: undefined,
+        usedInodes: undefined,
       }),
     },
   });

@@ -33,6 +33,8 @@ import {
   exceedsDiskBudget,
   leaseDiskBudget,
   type LeaseDiskBudget,
+  slotQuotaBelowBudget,
+  slotQuotaSaturated,
   withDiskBudgetRefresh,
 } from "./disk-quota.js";
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
@@ -47,7 +49,11 @@ import {
   type StreamingCommandResult,
   streamPodmanProcess,
 } from "./process.js";
-import { defaultStorageProber, type StorageProber } from "./storage-limit.js";
+import {
+  defaultStorageProber,
+  type SlotProjectQuota,
+  type StorageProber,
+} from "./storage-limit.js";
 import { LeaseTeardown } from "./teardown.js";
 import {
   assertValidExecId,
@@ -279,6 +285,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     const args = { leaseId, kind, limits, image };
     this.validateUnit(args);
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
+    const diskBudget = leaseDiskBudget(limits);
+    await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
     await this.lifecycle.create(args, workspace);
     try {
       await this.lifecycle.start(leaseId);
@@ -286,7 +294,6 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.releaseFailedStart(leaseId, error);
       throw error;
     }
-    const diskBudget = leaseDiskBudget(limits);
     if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
@@ -423,7 +430,13 @@ export class LinuxContainerBackend implements IsolationBackend {
     try {
       markLaunched(execution.invocation);
       const result = await this.run(execution.request);
-      if (await this.workspaceQuotaBreached(args.leaseId, this.diskBudgets.get(args.leaseId)))
+      if (
+        await this.workspaceQuotaBreached(
+          args.leaseId,
+          this.diskBudgets.get(args.leaseId),
+          result.code,
+        )
+      )
         throw new WorkspaceQuotaBreach();
       return result;
     } catch (error) {
@@ -483,7 +496,7 @@ export class LinuxContainerBackend implements IsolationBackend {
         stderr,
         exited: exited.then(async ({ rc, cpuS, peakRssKiB }) => {
           // A workload stopped by the workspace quota reports the quota code, never its own text.
-          if (await this.workspaceQuotaBreached(leaseId, diskBudget))
+          if (await this.workspaceQuotaBreached(leaseId, diskBudget, rc))
             throw new WorkspaceQuotaBreach();
           return { rc, cpuS, peakRssKiB };
         }),
@@ -496,16 +509,51 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   /**
-   * Best-effort post-execution check: a workspace over the lease budget means a write was stopped
-   * by the quota. An unusable measurement reports nothing rather than failing the invocation.
+   * The project quota provisioning assigned to the lease's bound slot. Undefined when the pool is
+   * unconfigured, the lease has no binding, the slot carries no project id, or the limits are
+   * unreadable; the probe gate refuses such a pool before any lease binds.
+   */
+  private async leaseSlotQuota(leaseId: string): Promise<SlotProjectQuota | undefined> {
+    if (this.slots === undefined) return undefined;
+    const binding = await this.slots.binding(leaseId);
+    if (binding === undefined) return undefined;
+    const entry = this.slots.entries().find((slot) => slot.name === binding.slot);
+    if (entry?.project === undefined) return undefined;
+    return await this.storageProber.slotQuota(entry.directory, entry.project);
+  }
+
+  /**
+   * The slot pool's hard limits are provisioned independently of the lease class. A lease whose
+   * disk budget the bound slot's quota cannot enforce is refused before the unit is created,
+   * rather than admitted to a quota that stops its writes below the promised budget.
+   */
+  private async assertSlotQuotaCoversBudget(
+    leaseId: string,
+    budget: LeaseDiskBudget | undefined,
+  ): Promise<void> {
+    if (this.slots === undefined || budget === undefined) return;
+    if (slotQuotaBelowBudget(await this.leaseSlotQuota(leaseId), budget))
+      throw new Error("workspace slot quota is below the lease disk budget");
+  }
+
+  /**
+   * Best-effort post-execution check: a workspace over the lease budget, or a workload that exited
+   * non-zero with the bound slot's quota saturated because the kernel stopped its write, means a
+   * breach. An unusable measurement reports nothing rather than failing the invocation.
    */
   private async workspaceQuotaBreached(
     leaseId: string,
     budget: LeaseDiskBudget | undefined,
+    exitedCode: number,
   ): Promise<boolean> {
-    if (budget === undefined || !this.kinds.has(leaseId)) return false;
+    if (!this.kinds.has(leaseId)) return false;
     try {
-      return exceedsDiskBudget(budget, await this.workspaceRemoval.measure(leaseId));
+      if (budget !== undefined) {
+        const usage = await this.workspaceRemoval.measure(leaseId);
+        if (exceedsDiskBudget(budget, usage)) return true;
+      }
+      if (exitedCode === 0) return false;
+      return slotQuotaSaturated(await this.leaseSlotQuota(leaseId));
     } catch {
       return false;
     }

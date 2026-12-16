@@ -6,9 +6,9 @@ import { expect, test } from "bun:test";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { podmanCreateArgv } from "#linux-backend";
+import { podmanCreateArgv, type SlotProjectQuota, type StorageProber } from "#linux-backend";
 
-import { cleanup, harness, image, limits } from "./harness.js";
+import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
 const base = { container: "cell-fixture", image, workspace: "/state/workspace" };
 
@@ -22,6 +22,15 @@ function file(path: string, contents = "abc"): ArchiveEntry {
     sparse: false,
     type: "file",
     mtime: "10.1239",
+  };
+}
+
+/** A prober reporting one slot's quota; the storage-isolation axes stay on one filesystem. */
+function slotProber(quota: SlotProjectQuota): StorageProber {
+  return {
+    device: (): Promise<bigint> => Promise.resolve(1n),
+    projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve({ ...quota }),
   };
 }
 
@@ -237,6 +246,131 @@ test("a workload inside the per-lease disk budget keeps its exit code", async ()
     await writeFile(join(state.workspace, "grown"), "inside");
     const result = await execLease(state.unit);
     expect(result.ok).toBe(true);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease admitted under a slot quota that stops its writes below the promised budget.
+test("createLease refuses a slot quota below the lease disk budget", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10, usedBytes: 0, usedInodes: 0 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, diskGiB: 1 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota is below the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease refused under a slot quota that can still enforce its disk budget.
+test("createLease accepts a slot quota at or above the lease disk budget", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({
+        hardBytes: 2 * 1024 ** 3,
+        hardInodes: 4096,
+        usedBytes: 0,
+        usedInodes: 0,
+      }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const created = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits: { ...limits, diskGiB: 1 },
+      workspaceRoot: workspace,
+    });
+    expect(created).toBeDefined();
+    await created.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a kernel-enforced slot quota breach surfacing as the workload's own error text instead of
+// the quota code, even though the lease carries no disk budget of its own.
+test("a workload stopped by the slot's hard quota is reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({
+        hardBytes: 1024,
+        hardInodes: 10,
+        usedBytes: 1024,
+        usedInodes: 3,
+      }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for the kernel stopping the workload at the slot's hard quota.
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a backend that reads any non-zero exit from a slot-backed lease as a quota breach, or
+// that saturates every slot merely because it carries a project quota.
+test("an ordinary workload failure is not reported as quota when the slot still has room", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({
+        hardBytes: 1024,
+        hardInodes: 10,
+        usedBytes: 3,
+        usedInodes: 1,
+      }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for the workload failing on its own, well inside the slot's quota.
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(true);
+    expect(result.ok ? result.result.rc : undefined).toBe(1);
   } finally {
     await cleanup(state.root);
   }

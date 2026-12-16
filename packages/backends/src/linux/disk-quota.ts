@@ -7,6 +7,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
+import type { SlotProjectQuota } from "./storage-limit.js";
 import type { RemainingStorage } from "./workspace-protocol.js";
 
 type WorkspaceApplier = NonNullable<IsolationUnit["workspaceApplier"]>;
@@ -147,4 +148,41 @@ export function exceedsDiskBudget(
     (budget.bytes !== undefined && usage.bytes > budget.bytes) ||
     (budget.inodes !== undefined && usage.inodes > budget.inodes)
   );
+}
+
+/**
+ * True when a slot's quota enforces a hard limit below the lease's disk budget. The kernel stops
+ * writes at the slot's hard limit, so a lease admitted under such a quota could never reach its
+ * diskGiB or inode budget; the binding is refused instead of silently under-enforced.
+ */
+export function slotQuotaBelowBudget(
+  quota: SlotProjectQuota | undefined,
+  budget: LeaseDiskBudget,
+): boolean {
+  if (quota === undefined) return false;
+  const bytes =
+    quota.hardBytes !== undefined && budget.bytes !== undefined && quota.hardBytes < budget.bytes;
+  const inodes =
+    quota.hardInodes !== undefined &&
+    budget.inodes !== undefined &&
+    quota.hardInodes < budget.inodes;
+  return bytes || inodes;
+}
+
+/**
+ * True when a slot's project quota usage reached its hard limit. The kernel refuses a write that
+ * would pass the hard limit, so a saturated quota means the workload was stopped with EDQUOT and
+ * the breach is reported as the quota code rather than the workload's own error text.
+ */
+export function slotQuotaSaturated(quota: SlotProjectQuota | undefined): boolean {
+  if (quota === undefined) return false;
+  const bytes =
+    quota.hardBytes !== undefined &&
+    quota.usedBytes !== undefined &&
+    quota.usedBytes >= quota.hardBytes;
+  const inodes =
+    quota.hardInodes !== undefined &&
+    quota.usedInodes !== undefined &&
+    quota.usedInodes >= quota.hardInodes;
+  return bytes || inodes;
 }

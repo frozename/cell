@@ -5,11 +5,13 @@ import { join } from "node:path";
 
 import { defaultStorageProber, parseSlotProjectQuota } from "#linux-backend";
 
-// Kills: hard limits read from the wrong report columns.
+// Kills: hard limits or usage read from the wrong report columns.
 test("parses block and inode hard limits from a project report", () => {
   expect(parseSlotProjectQuota("101 1048576 0 1073741824 100 0 4096\n", 101)).toEqual({
     hardBytes: 1_073_741_824,
     hardInodes: 4096,
+    usedBytes: 1_048_576,
+    usedInodes: 100,
   });
 });
 
@@ -18,6 +20,8 @@ test("parses unit-suffixed report columns", () => {
   expect(parseSlotProjectQuota("Project 101 1.00M 0 2.00G 50 0 1000\n", 101)).toEqual({
     hardBytes: 2 * 1024 ** 3,
     hardInodes: 1000,
+    usedBytes: 1024 ** 2,
+    usedInodes: 50,
   });
 });
 
@@ -26,6 +30,8 @@ test("keeps unlimited columns in place", () => {
   expect(parseSlotProjectQuota("101 100 0 unlimited 10 0 4096\n", 101)).toEqual({
     hardBytes: undefined,
     hardInodes: 4096,
+    usedBytes: 100,
+    usedInodes: 10,
   });
 });
 

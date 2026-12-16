@@ -464,6 +464,7 @@ case "$1" in
       *df\\ -B1*) /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /home/sandbox\\n'; exit 0 ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
+    if [ -f '${root}/exec-fail' ]; then exit 1; fi
     case "$*" in
       *stream-output*)
         stream_written=0

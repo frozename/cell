@@ -24,10 +24,16 @@ export interface StorageProber {
   slotQuota(directory: string, project: number): Promise<SlotProjectQuota | undefined>;
 }
 
-/** The hard limits a slot's project quota carries. Undefined means absent or unreadable. */
+/**
+ * The hard limits and current usage a slot's project quota carries. Undefined means absent or
+ * unreadable. The usage columns are the evidence that the kernel enforced the quota: a write that
+ * would pass the hard limit is refused, so usage plateaus just beneath it.
+ */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
   readonly hardInodes: number | undefined;
+  readonly usedBytes: number | undefined;
+  readonly usedInodes: number | undefined;
 }
 
 const QUOTA_SIZE_UNITS = new Map<string, number>([
@@ -91,7 +97,12 @@ export function parseSlotProjectQuota(
     break;
   }
   if (columns.length < 6) return undefined;
-  return { hardBytes: columns[2], hardInodes: columns[5] };
+  return {
+    hardBytes: columns[2],
+    hardInodes: columns[5],
+    usedBytes: columns[0],
+    usedInodes: columns[3],
+  };
 }
 
 const QUOTA_REPORT_TOOL = "/usr/sbin/xfs_quota";
