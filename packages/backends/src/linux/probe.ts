@@ -129,39 +129,44 @@ export class LinuxProbe {
   }
 
   /**
-   * Per-slot verification: every configured slot must name a project ID, its directory must
-   * exist, and the prober must report hard block and inode limits for that project. A missing
-   * directory is never accepted, even when an ancestor carries quota.
+   * Per-slot verification: every configured slot must name a project ID, its directory must exist
+   * and carry that same project ID with the inherit flag (read without privilege), and the prober
+   * must report hard block and inode limits for that project. A missing directory is never
+   * accepted, even when an ancestor carries quota.
    */
   private async slotQuotaRefusal(): Promise<LinuxBackendProbe | undefined> {
     const slots = this.options.workspaceSlots;
     if (slots === undefined) return undefined;
     for (const slot of slots) {
-      if (slot.project === undefined)
-        return {
-          available: false,
-          detail: `storage isolation required: workspace slot ${slot.name} has no configured project id`,
-        };
-      let isDirectory: boolean;
-      try {
-        isDirectory = (
-          await confinedIO<Promise<Stats>, []>(this.options.workspaceRoot, slot.directory, stat)
-        ).isDirectory();
-      } catch {
-        isDirectory = false;
-      }
-      if (!isDirectory)
-        return {
-          available: false,
-          detail: `storage isolation required: workspace slot ${slot.name} directory is missing`,
-        };
-      const quota = await this.options.storageProber.slotQuota(slot.directory, slot.project);
-      if (quota?.hardBytes === undefined || quota.hardInodes === undefined)
-        return {
-          available: false,
-          detail: `storage isolation required: workspace slot ${slot.name} has no verified project quota limits`,
-        };
+      const problem = await this.slotProblem(slot);
+      if (problem !== undefined)
+        return { available: false, detail: `storage isolation required: ${problem}` };
     }
+    return undefined;
+  }
+
+  /** The reason one slot fails verification, or undefined when the slot passes every check. */
+  private async slotProblem(slot: WorkspaceSlotEntry): Promise<string | undefined> {
+    if (slot.project === undefined)
+      return `workspace slot ${slot.name} has no configured project id`;
+    let isDirectory: boolean;
+    try {
+      isDirectory = (
+        await confinedIO<Promise<Stats>, []>(this.options.workspaceRoot, slot.directory, stat)
+      ).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+    if (!isDirectory) return `workspace slot ${slot.name} directory is missing`;
+    const attrs = await this.options.storageProber.slotProjectAttrs(slot.directory, slot.project);
+    if (attrs === undefined)
+      return `workspace slot ${slot.name} has no readable project attributes`;
+    if (attrs.projectId !== slot.project)
+      return `workspace slot ${slot.name} is not in project ${String(slot.project)}`;
+    if (!attrs.projectInherit) return `workspace slot ${slot.name} lacks the project inherit flag`;
+    const quota = await this.options.storageProber.slotQuota(slot.directory, slot.project);
+    if (quota?.hardBytes === undefined || quota.hardInodes === undefined)
+      return `workspace slot ${slot.name} has no verified project quota limits`;
     return undefined;
   }
 

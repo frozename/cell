@@ -6,7 +6,12 @@ import { expect, test } from "bun:test";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { podmanCreateArgv, type SlotProjectQuota, type StorageProber } from "#linux-backend";
+import {
+  podmanCreateArgv,
+  type SlotProjectAttrs,
+  type SlotProjectQuota,
+  type StorageProber,
+} from "#linux-backend";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
@@ -30,6 +35,10 @@ function slotProber(quota: SlotProjectQuota): StorageProber {
   return {
     device: (): Promise<bigint> => Promise.resolve(1n),
     projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
+    // The fake simulates a correctly provisioned slot: its directory carries the project the
+    // pool persists for it, with the inherit flag set.
+    slotProjectAttrs: (_directory, project): Promise<SlotProjectAttrs> =>
+      Promise.resolve({ projectId: project, projectInherit: true }),
     slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve({ ...quota }),
   };
 }

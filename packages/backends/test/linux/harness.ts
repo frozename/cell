@@ -1,6 +1,7 @@
 import type {
   LinuxBackendOptions,
   LinuxHelperEntry,
+  SlotProjectAttrs,
   SlotProjectQuota,
   StorageIsolation,
   StorageProber,
@@ -343,6 +344,7 @@ function copyExecEnvFile(envFileLog: string): string {
 const sameFilesystemProber: StorageProber = {
   device: () => Promise.resolve(1n),
   projectQuotaActive: () => Promise.resolve(false),
+  slotProjectAttrs: () => Promise.resolve(undefined),
   slotQuota: () => Promise.resolve(undefined),
 };
 
@@ -369,6 +371,10 @@ export function fakeStorageProber(
     },
     projectQuotaActive: (path): Promise<boolean> =>
       Promise.resolve(quotaRoots.some((base) => covered(path, base))),
+    // The fake simulates a correctly provisioned slot: its directory carries the project the
+    // pool persists for it, with the inherit flag set.
+    slotProjectAttrs: (_directory, project): Promise<SlotProjectAttrs> =>
+      Promise.resolve({ projectId: project, projectInherit: true }),
     slotQuota: (): Promise<SlotProjectQuota | undefined> =>
       Promise.resolve(slotQuota === undefined ? undefined : { ...slotQuota }),
   };

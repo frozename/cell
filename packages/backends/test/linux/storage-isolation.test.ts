@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import {
   SLOT_QUOTA_REQUIRED_DETAIL,
+  type SlotProjectAttrs,
   type SlotProjectQuota,
   STORAGE_ISOLATION_REQUIRED_DETAIL,
   type StorageProber,
@@ -12,6 +13,23 @@ import {
 import { cleanup, fakeStorageProber, harness, rejectionReason } from "./harness.js";
 
 const sharedDevices = { workspaces: 1n, "dependency-cache": 1n, "podman/root": 1n };
+
+const enforcedLimits: SlotProjectQuota = {
+  hardBytes: 1_073_741_824,
+  hardInodes: 4096,
+  usedBytes: undefined,
+  usedInodes: undefined,
+};
+
+/** A prober whose slot directories carry the given attributes verbatim, under enforced quota. */
+function attrsProber(attrs: SlotProjectAttrs | undefined): StorageProber {
+  return {
+    device: (): Promise<bigint> => Promise.resolve(1n),
+    projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
+    slotProjectAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(attrs),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve(enforcedLimits),
+  };
+}
 
 // Kills: the probe omits storageLimit, or fails to report a shared filesystem without quota as unenforced.
 test("reports unenforced storage when all roots share one filesystem", async () => {
@@ -129,6 +147,7 @@ test("refuses a slot pool when project quota misses a slot directory", async () 
   const missesSlot: StorageProber = {
     device: (): Promise<bigint> => Promise.resolve(1n),
     projectQuotaActive: (path): Promise<boolean> => Promise.resolve(!path.endsWith("/slot-1")),
+    slotProjectAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(undefined),
     slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve(undefined),
   };
   const state = await harness({
@@ -247,6 +266,79 @@ test("refuses a slot pool whose slot quota limits cannot be verified", async () 
       available: false,
       detail:
         "storage isolation required: workspace slot slot-0 has no verified project quota limits",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a slot directory tagged with another project passing verification.
+test("refuses a slot pool whose slot directory carries another project", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: attrsProber({ projectId: 102, projectInherit: true }) },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "storage isolation required: workspace slot slot-0 is not in project 101",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: an untagged slot directory (project ID 0) passing verification.
+test("refuses a slot pool whose slot directory carries no project", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: attrsProber({ projectId: 0, projectInherit: true }) },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "storage isolation required: workspace slot slot-0 is not in project 101",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a slot directory in the right project but without the inherit flag passing verification.
+test("refuses a slot pool whose slot directory lacks the project inherit flag", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: attrsProber({ projectId: 101, projectInherit: false }) },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "storage isolation required: workspace slot slot-0 lacks the project inherit flag",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a slot whose project attributes cannot be read passing verification.
+test("refuses a slot pool whose slot project attributes cannot be read", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: attrsProber(undefined) },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail:
+        "storage isolation required: workspace slot slot-0 has no readable project attributes",
       storageLimit: "enforced",
     });
   } finally {

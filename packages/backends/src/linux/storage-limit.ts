@@ -18,10 +18,82 @@ export interface StorageProber {
   device(path: string): Promise<bigint>;
   projectQuotaActive(path: string): Promise<boolean>;
   /**
+   * The project ID and inherit flag a slot directory carries, read without privilege. The
+   * `project` argument is the ID the pool persists for the directory and implementations may
+   * ignore it; the probe compares the returned ID against the persisted binding and requires the
+   * inherit flag regardless. Undefined when the directory is missing, the filesystem does not
+   * report project attributes, or the read fails; callers fail the slot closed.
+   */
+  slotProjectAttrs(directory: string, project: number): Promise<SlotProjectAttrs | undefined>;
+  /**
    * The hard block and inode limits of the project quota assigned to a slot directory. Undefined
    * when the directory is missing or the limits cannot be read; callers fail the slot closed.
    */
   slotQuota(directory: string, project: number): Promise<SlotProjectQuota | undefined>;
+}
+
+/** The project ID and inherit flag a slot directory carries on its filesystem. */
+export interface SlotProjectAttrs {
+  readonly projectId: number;
+  readonly projectInherit: boolean;
+}
+
+const LSATTR_TOOL = "/usr/bin/lsattr";
+
+/** Every short flag e2fsprogs' print_flags can emit, plus "-" for an unset flag. */
+const LSATTR_FLAG_CHARS = /^[suSDiadAcEjItTeCxFNPVm-]+$/u;
+
+/**
+ * Parses one line of `lsattr -p -d <directory>` output: the project ID in a five-column field,
+ * then the flag string (`P` is project inheritance, `-` an unset flag), then the path. Only the
+ * first two fields are read. Output that does not begin with a project ID field — an lsattr
+ * without `-p`, a truncated line, or an error message — yields undefined, so the caller fails the
+ * slot closed.
+ */
+export function parseLsattrProjectLine(output: string): SlotProjectAttrs | undefined {
+  const tokens = (output.split("\n", 1)[0] ?? "").trim().split(/\s+/u);
+  const project = tokens[0];
+  const flags = tokens[1];
+  if (project === undefined || flags === undefined) return undefined;
+  if (!/^[0-9]+$/u.test(project)) return undefined;
+  const projectId = Number(project);
+  if (!Number.isSafeInteger(projectId)) return undefined;
+  if (!LSATTR_FLAG_CHARS.test(flags)) return undefined;
+  return { projectId, projectInherit: flags.includes("P") };
+}
+
+/**
+ * Reads a slot directory's project ID and inherit flag without privilege: `lsattr -p -d` asks
+ * the kernel for the directory's project xattr (FS_IOC_FSGETXATTR), which any user allowed to
+ * read the directory may issue — no CAP_SYS_ADMIN and no quota tool. A missing directory, a
+ * filesystem that does not report project attributes, a missing binary, or output that does not
+ * parse all yield undefined, and the probe fails the slot closed.
+ */
+export async function readSlotProjectAttrs(
+  directory: string,
+): Promise<SlotProjectAttrs | undefined> {
+  let real: string;
+  try {
+    real = await probedPath<Promise<string>, []>(directory, realpath);
+  } catch {
+    return undefined;
+  }
+  let report: { readonly code: number; readonly stdout: string } | undefined;
+  try {
+    const child = Bun.spawn({
+      cmd: [LSATTR_TOOL, "-p", "-d", real],
+      env: { LC_ALL: "C", PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+    report = { code, stdout };
+  } catch {
+    return undefined;
+  }
+  if (report.code !== 0) return undefined;
+  return parseLsattrProjectLine(report.stdout);
 }
 
 /**
@@ -237,6 +309,7 @@ async function projectQuotaActive(path: string): Promise<boolean> {
 export const defaultStorageProber: StorageProber = {
   device,
   projectQuotaActive,
+  slotProjectAttrs: readSlotProjectAttrs,
   slotQuota: readSlotProjectQuota,
 };
 

@@ -16,6 +16,7 @@ export {
   type LinuxBackendOptions,
   type LinuxBackendProbe,
   type LinuxHelperEntry,
+  type SlotProjectAttrs,
   type SlotProjectQuota,
   type SpawnInArgs,
   type StorageIsolation,
