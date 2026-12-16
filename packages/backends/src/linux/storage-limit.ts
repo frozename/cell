@@ -1,6 +1,6 @@
 import type { BigIntStats } from "node:fs";
 
-import { type FileHandle, open, realpath, stat } from "node:fs/promises";
+import { type FileHandle, open, realpath, stat, statfs } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { StorageLimitStatus } from "./types.js";
@@ -99,13 +99,17 @@ export async function readSlotProjectAttrs(
 /**
  * The hard limits and current usage a slot's project quota carries. Undefined means absent or
  * unreadable. The usage columns are the evidence that the kernel enforced the quota: a write that
- * would pass the hard limit is refused, so usage plateaus just beneath it.
+ * would pass the hard limit is refused, so usage plateaus just beneath it; a reader deriving the
+ * limits from statfs reports no usage, because statfs does not expose it. blockBytes is the
+ * filesystem block size the hard limits were derived in — the granularity a budget comparison can
+ * agree on — and stays undefined for a prober that does not report it.
  */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
   readonly hardInodes: number | undefined;
   readonly usedBytes: number | undefined;
   readonly usedInodes: number | undefined;
+  readonly blockBytes?: number;
 }
 
 const QUOTA_SIZE_UNITS = new Map<string, number>([
@@ -177,64 +181,135 @@ export function parseSlotProjectQuota(
   };
 }
 
-const QUOTA_REPORT_TOOL = "/usr/sbin/xfs_quota";
-
-/** xfs_quota expert reports for the project; the first readable report wins. */
-function quotaReportCommands(mountPoint: string, project: number): string[][] {
-  return [
-    [QUOTA_REPORT_TOOL, "-x", "-c", `quota -p -N ${String(project)}`, mountPoint],
-    [QUOTA_REPORT_TOOL, "-x", "-c", `report -p -b -i -N ${String(project)}`, mountPoint],
-  ];
+/** The statfs fields the slot limit reader consumes; a filesystem statfs result satisfies it. */
+interface SlotStatfs {
+  readonly bsize: number;
+  readonly frsize: number;
+  readonly blocks: number;
+  readonly files: number;
 }
 
-async function runQuotaReport(
-  cmd: string[],
-): Promise<{ readonly code: number; readonly stdout: string } | undefined> {
-  try {
-    const child = Bun.spawn({
-      cmd,
-      env: { LC_ALL: "C", PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-    return { code, stdout };
-  } catch {
-    return undefined;
-  }
+/** The hard limits a statfs result reports for the directory's project. */
+interface StatfsLimits {
+  readonly blockBytes: number;
+  readonly hardBytes: number;
+  readonly hardInodes: number;
 }
 
 /**
- * Reads the hard block and inode limits provisioning assigned to a slot's project quota. The
- * report is read with xfs_quota from the filesystem covering the slot directory, so the default
- * reader requires XFS with xfsprogs; environments provisioned with a different quota tool inject
- * their own StorageProber. A missing directory, a missing mount, a missing binary or a failed
- * parse all yield undefined, and the probe fails the slot closed.
+ * The hard limits a statfs result reports: XFS, and ext4 mounted with prjquota, report the
+ * project's block and inode hard limits as f_blocks * f_bsize and f_files. A zero block or file
+ * count is never a real limit; a project without a hard limit reports the filesystem's own size,
+ * which the caller detects by comparison.
  */
-export async function readSlotProjectQuota(
+function statfsHardLimits(stats: SlotStatfs): StatfsLimits | undefined {
+  // frsize is the fundamental block size; a filesystem reporting it zero falls back to bsize.
+  const blockBytes = stats.frsize > 0 ? stats.frsize : stats.bsize;
+  if (!Number.isSafeInteger(blockBytes) || blockBytes <= 0) return undefined;
+  const hardBytes = stats.blocks * blockBytes;
+  if (hardBytes === 0 || !Number.isSafeInteger(hardBytes)) return undefined;
+  if (!Number.isSafeInteger(stats.files) || stats.files === 0) return undefined;
+  return { blockBytes, hardBytes, hardInodes: stats.files };
+}
+
+function sameStatfsLimits(a: StatfsLimits, b: StatfsLimits): boolean {
+  return (
+    a.blockBytes === b.blockBytes && a.hardBytes === b.hardBytes && a.hardInodes === b.hardInodes
+  );
+}
+
+/**
+ * The nearest ancestor of the slot directory that does not carry the project inherit flag, or
+ * undefined when there is none or its attributes cannot be read. Statfs on it reports the
+ * filesystem's own size, the reference an unlimited project's result is compared against.
+ */
+async function nonProjectAncestor(
+  readAttrs: (path: string) => Promise<SlotProjectAttrs | undefined>,
   directory: string,
-  project: number,
-): Promise<SlotProjectQuota | undefined> {
-  if (!Number.isSafeInteger(project) || project <= 0) return undefined;
-  let real: string;
-  try {
-    real = await probedPath<Promise<string>, []>(directory, realpath);
-  } catch {
-    return undefined;
-  }
-  const mountinfo = await readMountinfo();
-  if (mountinfo === undefined) return undefined;
-  const covering = coveringEntry(mountinfo, real);
-  if (covering === undefined) return undefined;
-  for (const cmd of quotaReportCommands(covering.point, project)) {
-    const report = await runQuotaReport(cmd);
-    if (report?.code !== 0) continue;
-    const quota = parseSlotProjectQuota(report.stdout, project);
-    if (quota !== undefined) return quota;
+): Promise<string | undefined> {
+  let current = dirname(directory);
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth += 1) {
+    if (current === "/") return undefined;
+    const attrs = await readAttrs(current);
+    if (attrs === undefined) return undefined;
+    if (!attrs.projectInherit) return current;
+    current = dirname(current);
   }
   return undefined;
 }
+
+/** The statfs and project-attribute reads the slot limit reader performs. */
+interface SlotQuotaReaderDeps {
+  readonly statfs: (path: string) => Promise<SlotStatfs>;
+  readonly readAttrs: (path: string) => Promise<SlotProjectAttrs | undefined>;
+}
+
+/** The statfs hard limits for one path, or undefined when the statfs fails or reports none. */
+async function statfsLimits(
+  deps: SlotQuotaReaderDeps,
+  path: string,
+): Promise<StatfsLimits | undefined> {
+  let stats: SlotStatfs;
+  try {
+    stats = await deps.statfs(path);
+  } catch {
+    return undefined;
+  }
+  return statfsHardLimits(stats);
+}
+
+/**
+ * Builds a reader of a slot's project quota hard limits: statfs on the slot directory reports
+ * the hard limits of the project the directory carries on XFS and on ext4 mounted with prjquota,
+ * and neither read needs privilege. The directory must first carry the pool's project with the
+ * inherit flag, or the statfs would report another project's limits or none. A result equal to
+ * the filesystem's own statfs — what a project without a hard limit reports — or a zero limit is
+ * treated as missing, and every unreadable step fails the slot closed.
+ */
+export function createSlotQuotaReader(
+  deps: SlotQuotaReaderDeps,
+): (directory: string, project: number) => Promise<SlotProjectQuota | undefined> {
+  return async (directory: string, project: number) => {
+    if (!Number.isSafeInteger(project) || project <= 0) return undefined;
+    let real: string;
+    try {
+      real = await probedPath<Promise<string>, []>(directory, realpath);
+    } catch {
+      return undefined;
+    }
+    const attrs = await deps.readAttrs(real);
+    if (attrs === undefined || !attrs.projectInherit || attrs.projectId !== project)
+      return undefined;
+    const limits = await statfsLimits(deps, real);
+    if (limits === undefined) return undefined;
+    // A project without a hard limit reports the filesystem's own size; compare against the
+    // nearest ancestor without the inherit flag and treat filesystem-sized results as missing.
+    const reference = await nonProjectAncestor(deps.readAttrs, real);
+    if (reference === undefined) return undefined;
+    const referenceLimits = await statfsLimits(deps, reference);
+    if (referenceLimits === undefined || sameStatfsLimits(limits, referenceLimits))
+      return undefined;
+    return {
+      hardBytes: limits.hardBytes,
+      hardInodes: limits.hardInodes,
+      usedBytes: undefined,
+      usedInodes: undefined,
+      blockBytes: limits.blockBytes,
+    };
+  };
+}
+
+/**
+ * Reads the hard block and inode limits provisioning assigned to a slot's project quota,
+ * rootlessly: statfs on the slot directory reports the project's limits on XFS and on ext4
+ * mounted with prjquota, and the directory's project attributes are read with lsattr. A directory
+ * that does not carry the pool's project, a project without a hard limit, a zero limit, or any
+ * unreadable step yields undefined, and the caller fails the slot closed.
+ */
+export const readSlotProjectQuota = createSlotQuotaReader({
+  statfs: (path) => statfs(path),
+  readAttrs: readSlotProjectAttrs,
+});
 
 const MOUNTINFO_PATH = "/proc/self/mountinfo";
 const MOUNTINFO_MAX_BYTES = 1_048_576;

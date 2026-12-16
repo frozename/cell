@@ -31,7 +31,7 @@ function file(path: string, contents = "abc"): ArchiveEntry {
 }
 
 /** A prober reporting one slot's quota; the storage-isolation axes stay on one filesystem. */
-function slotProber(quota: SlotProjectQuota): StorageProber {
+function slotProber(quota: SlotProjectQuota | undefined): StorageProber {
   return {
     device: (): Promise<bigint> => Promise.resolve(1n),
     projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
@@ -39,7 +39,7 @@ function slotProber(quota: SlotProjectQuota): StorageProber {
     // pool persists for it, with the inherit flag set.
     slotProjectAttrs: (_directory, project): Promise<SlotProjectAttrs> =>
       Promise.resolve({ projectId: project, projectInherit: true }),
-    slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve({ ...quota }),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve(quota),
   };
 }
 
@@ -281,29 +281,87 @@ test("createLease refuses a slot quota below the lease disk budget", async () =>
           workspaceRoot: workspace,
         }),
       ),
-    ).toContain("slot quota is below the lease disk budget");
+    ).toContain("slot quota does not match the lease disk budget");
   } finally {
     await cleanup(state.root);
   }
 });
 
-// Kills: a lease refused under a slot quota that can still enforce its disk budget.
-test("createLease accepts a slot quota at or above the lease disk budget", async () => {
+/** A one-slot pool with the given quota reported, and a lease workspace bound to its only slot. */
+async function slotQuotaLease(
+  quota: SlotProjectQuota | undefined,
+): Promise<{ state: Awaited<ReturnType<typeof harness>>; workspace: string }> {
   const state = await harness({
     workspaceSlots: [{ name: "slot-0", project: 101 }],
     workspaceSync: true,
-    internals: {
-      storageProber: slotProber({
-        hardBytes: 2 * 1024 ** 3,
-        hardInodes: 4096,
-        usedBytes: 0,
-        usedInodes: 0,
-      }),
-    },
+    internals: { storageProber: slotProber(quota) },
   });
   try {
     await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
-    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    return { state, workspace: await state.backend.createWorkspace("lease-a", "slot-0") };
+  } catch (error) {
+    await cleanup(state.root);
+    throw error;
+  }
+}
+
+// Kills: a lease refused under a slot quota that enforces exactly its disk budget on both axes.
+test("createLease accepts a slot quota equal to the lease disk budget", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 1024 ** 3,
+    hardInodes: 4096,
+    usedBytes: 0,
+    usedInodes: 0,
+  });
+  try {
+    const created = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits: { ...limits, diskGiB: 1, inodes: 4096 },
+      workspaceRoot: workspace,
+    });
+    expect(created).toBeDefined();
+    await created.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease admitted under a slot quota above its disk budget, which would let the workload
+// past what the class allows.
+test("createLease refuses a slot quota above the lease disk budget", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 2 * 1024 ** 3,
+    hardInodes: 4096,
+    usedBytes: 0,
+    usedInodes: 0,
+  });
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, diskGiB: 1 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota does not match the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the whole-block rounding of a statfs-derived limit refusing an otherwise equal budget.
+test("createLease accepts a slot quota within one filesystem block of the budget", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 1024 ** 3 + 4096,
+    hardInodes: 4096,
+    usedBytes: 0,
+    usedInodes: 0,
+    blockBytes: 4096,
+  });
+  try {
     const created = await state.backend.createLease({
       leaseId: "lease-a",
       kind: "terminal",
@@ -312,6 +370,100 @@ test("createLease accepts a slot quota at or above the lease disk budget", async
     });
     expect(created).toBeDefined();
     await created.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a slot quota more than one filesystem block off the budget treated as equal.
+test("createLease refuses a slot quota further than one filesystem block off the budget", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 1024 ** 3 + 8192,
+    hardInodes: 4096,
+    usedBytes: 0,
+    usedInodes: 0,
+    blockBytes: 4096,
+  });
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, diskGiB: 1 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota does not match the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease admitted under a slot whose quota could not be read, which enforces nothing.
+test("createLease refuses an unreadable slot quota", async () => {
+  const { state, workspace } = await slotQuotaLease(undefined);
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, diskGiB: 1 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota does not match the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease admitted under a slot whose inode limit does not match the lease inode budget.
+test("createLease refuses a slot quota whose inode limit does not match the budget", async () => {
+  const { state, workspace } = await slotQuotaLease({
+    hardBytes: 1024 ** 3,
+    hardInodes: 4095,
+    usedBytes: 0,
+    usedInodes: 0,
+  });
+  try {
+    expect(
+      await rejectionReason(
+        state.backend.createLease({
+          leaseId: "lease-a",
+          kind: "terminal",
+          limits: { ...limits, inodes: 4096 },
+          workspaceRoot: workspace,
+        }),
+      ),
+    ).toContain("slot quota does not match the lease disk budget");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a unit created directly under a slot whose quota does not match the lease disk budget.
+test("createUnit refuses a slot quota that does not match the lease disk budget", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10, usedBytes: 0, usedInodes: 0 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({
+          leaseId: "unit-a",
+          kind: "check",
+          limits: { ...limits, diskGiB: 1 },
+          image,
+        }),
+      ),
+    ).toContain("workspace slot quota does not match the lease disk budget");
   } finally {
     await cleanup(state.root);
   }

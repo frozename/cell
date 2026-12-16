@@ -151,22 +151,35 @@ export function exceedsDiskBudget(
 }
 
 /**
- * True when a slot's quota enforces a hard limit below the lease's disk budget. The kernel stops
- * writes at the slot's hard limit, so a lease admitted under such a quota could never reach its
- * diskGiB or inode budget; the binding is refused instead of silently under-enforced.
+ * The largest filesystem block a slot's hard limits may differ from the lease disk budget and
+ * still be treated as the same limit: the statfs reader derives limits in whole filesystem
+ * blocks, and no supported filesystem uses a block larger than this. A prober that does not
+ * report the block size falls back to this ceiling.
  */
-export function slotQuotaBelowBudget(
+const SLOT_QUOTA_BLOCK_TOLERANCE_BYTES = 65_536;
+
+/**
+ * True when a slot's project quota hard limits agree with the lease disk budget on every axis
+ * the budget sets, within one filesystem block of tolerance. The kernel stops writes at the
+ * slot's hard limit, so a lease admitted under a quota that differs from its budget — in either
+ * direction — runs against a limit the class did not promise: below the budget the workload is
+ * stopped before its budget is reachable, above it the slot lets the workload past what the
+ * class allows. The inode axis is compared exactly: statfs reports the project's inode limit
+ * without rounding. An unreadable quota never matches, so the binding is refused instead of
+ * silently under- or over-enforced.
+ */
+export function slotQuotaMatchesBudget(
   quota: SlotProjectQuota | undefined,
   budget: LeaseDiskBudget,
 ): boolean {
   if (quota === undefined) return false;
-  const bytes =
-    quota.hardBytes !== undefined && budget.bytes !== undefined && quota.hardBytes < budget.bytes;
-  const inodes =
-    quota.hardInodes !== undefined &&
-    budget.inodes !== undefined &&
-    quota.hardInodes < budget.inodes;
-  return bytes || inodes;
+  const tolerance = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
+  if (budget.bytes !== undefined) {
+    if (quota.hardBytes === undefined) return false;
+    if (Math.abs(quota.hardBytes - budget.bytes) > tolerance) return false;
+  }
+  if (budget.inodes !== undefined && quota.hardInodes !== budget.inodes) return false;
+  return true;
 }
 
 /**

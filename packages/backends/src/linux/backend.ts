@@ -33,7 +33,7 @@ import {
   exceedsDiskBudget,
   leaseDiskBudget,
   type LeaseDiskBudget,
-  slotQuotaBelowBudget,
+  slotQuotaMatchesBudget,
   slotQuotaSaturated,
   withDiskBudgetRefresh,
 } from "./disk-quota.js";
@@ -394,7 +394,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
     let workspace = join(this.workspaceRoot, args.leaseId);
     if (this.slots === undefined) await makeWorkspaceDirectory(workspace);
-    else workspace = (await this.bind(args.leaseId)).workspace;
+    else {
+      workspace = (await this.bind(args.leaseId)).workspace;
+      await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
+    }
     try {
       await this.lifecycle.create(args, workspace);
     } catch (error) {
@@ -524,16 +527,17 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   /**
    * The slot pool's hard limits are provisioned independently of the lease class. A lease whose
-   * disk budget the bound slot's quota cannot enforce is refused before the unit is created,
-   * rather than admitted to a quota that stops its writes below the promised budget.
+   * disk budget the bound slot's quota does not enforce exactly is refused before the unit is
+   * created: a quota below the budget stops the workload's writes early, a quota above it lets
+   * the workload past what the class allows, and an unreadable quota enforces nothing at all.
    */
   private async assertSlotQuotaCoversBudget(
     leaseId: string,
     budget: LeaseDiskBudget | undefined,
   ): Promise<void> {
     if (this.slots === undefined || budget === undefined) return;
-    if (slotQuotaBelowBudget(await this.leaseSlotQuota(leaseId), budget))
-      throw new Error("workspace slot quota is below the lease disk budget");
+    if (!slotQuotaMatchesBudget(await this.leaseSlotQuota(leaseId), budget))
+      throw new Error("workspace slot quota does not match the lease disk budget");
   }
 
   /**

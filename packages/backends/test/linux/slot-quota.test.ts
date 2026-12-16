@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import {
+  createSlotQuotaReader,
   defaultStorageProber,
   parseLsattrProjectLine,
   parseSlotProjectQuota,
+  type SlotProjectAttrs,
 } from "#linux-backend";
 
 // e2fsprogs prints the project ID in a five-column field, then the 22-character flag string
@@ -110,6 +112,198 @@ test("rejects reports for another project or truncated reports", () => {
   expect(parseSlotProjectQuota("Project used soft hard grace\n", 101)).toBeUndefined();
 });
 
+/** The statfs result shape node reports for a mounted filesystem; the reader consumes four fields. */
+interface StatfsFixture {
+  readonly type: number;
+  readonly bsize: number;
+  readonly frsize: number;
+  readonly blocks: number;
+  readonly bfree: number;
+  readonly bavail: number;
+  readonly files: number;
+  readonly ffree: number;
+  readonly favail: number;
+}
+
+function statfsFixture(overrides: Partial<StatfsFixture>): StatfsFixture {
+  return {
+    type: 0xef53,
+    bsize: 4096,
+    frsize: 4096,
+    blocks: 0,
+    bfree: 0,
+    bavail: 0,
+    files: 0,
+    ffree: 0,
+    favail: 0,
+    ...overrides,
+  };
+}
+
+/** Project-attribute fakes: the slot directory carries the pool's project, ancestors carry none. */
+function attrsBySlot(): (path: string) => Promise<SlotProjectAttrs | undefined> {
+  return (path): Promise<SlotProjectAttrs | undefined> =>
+    Promise.resolve(
+      basename(path) === "slot-0"
+        ? { projectId: 101, projectInherit: true }
+        : { projectId: 0, projectInherit: false },
+    );
+}
+
+// Kills: the project's hard limits not read from the slot directory's statfs result.
+test("the slot quota reader reports the project's hard limits", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 262_144, files: 4096, bfree: 1000, ffree: 100 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+    });
+    // The project's 1 GiB block limit reaches statfs as f_blocks * f_bsize and its inode limit
+    // as f_files; the filesystem's own size differs, so the limits are the project's.
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: 4096,
+      usedBytes: undefined,
+      usedInodes: undefined,
+      blockBytes: 4096,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: the block size read from frsize alone, which XFS leaves zero.
+test("the slot quota reader falls back to bsize when frsize is zero", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ frsize: 0, blocks: 262_144, files: 4096 })
+            : statfsFixture({ frsize: 0, blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: 4096,
+      usedBytes: undefined,
+      usedInodes: undefined,
+      blockBytes: 4096,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a slot directory in another project, with no project, or without the inherit flag — or
+// with unreadable attributes — reported as carrying the pool's limits.
+test("the slot quota reader refuses directories that do not carry the project", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const statfs = (_path: string): Promise<StatfsFixture> =>
+      Promise.resolve(statfsFixture({ blocks: 262_144, files: 4096 }));
+    for (const attrs of [
+      { projectId: 102, projectInherit: true },
+      { projectId: 0, projectInherit: true },
+      { projectId: 101, projectInherit: false },
+    ] satisfies SlotProjectAttrs[]) {
+      const reader = createSlotQuotaReader({
+        statfs,
+        readAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(attrs),
+      });
+      expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+    }
+    const unreadable = createSlotQuotaReader({
+      statfs,
+      readAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(undefined),
+    });
+    expect(await unreadable(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a project without a hard limit — which statfs reports at the filesystem's own size —
+// accepted as a real limit.
+test("the slot quota reader treats filesystem-sized limits as missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const wholeFilesystem = statfsFixture({ blocks: 25_000_000, files: 500_000 });
+    const reader = createSlotQuotaReader({
+      // The unlimited project and the non-project ancestor report the filesystem's own size.
+      statfs: (): Promise<StatfsFixture> => Promise.resolve(wholeFilesystem),
+      readAttrs: attrsBySlot(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a zero block or file count read as a real limit.
+test("the slot quota reader refuses zero limits", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 0, files: 4096 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a failing statfs crashing the reader or reported as limits.
+test("the slot quota reader refuses a failing statfs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (): Promise<StatfsFixture> => Promise.reject(new Error("statfs failed")),
+      readAttrs: attrsBySlot(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a slot whose every ancestor carries the inherit flag — with no filesystem-sized
+// reference to compare against — accepted as limited.
+test("the slot quota reader refuses without a non-project ancestor", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (): Promise<StatfsFixture> =>
+        Promise.resolve(statfsFixture({ blocks: 262_144, files: 4096 })),
+      readAttrs: (): Promise<SlotProjectAttrs | undefined> =>
+        Promise.resolve({ projectId: 101, projectInherit: true }),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // Kills: a missing slot directory accepted by the default prober.
 test("the default prober reports no limits for a missing slot directory", async () => {
   const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
@@ -120,7 +314,7 @@ test("the default prober reports no limits for a missing slot directory", async 
   }
 });
 
-// Kills: a non-positive or fractional project id reaching the quota tool.
+// Kills: a non-positive or fractional project id reaching the statfs reader.
 test("the default prober reports no limits for an invalid project id", async () => {
   const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
   try {

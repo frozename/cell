@@ -41,6 +41,7 @@ export {
   startRegistryProxy,
 } from "./registry-proxy.js";
 export {
+  createSlotQuotaReader,
   defaultStorageProber,
   mountHasProjectQuota,
   parseLsattrProjectLine,
