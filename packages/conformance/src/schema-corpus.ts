@@ -5,6 +5,7 @@ import control from "../corpus/control.json" with { type: "json" };
 import discoverySync from "../corpus/discovery-sync.json" with { type: "json" };
 import enums from "../corpus/enums.json" with { type: "json" };
 import executionFiles from "../corpus/execution-files.json" with { type: "json" };
+import exportCorpus from "../corpus/export.json" with { type: "json" };
 import nodeService from "../corpus/node-service.json" with { type: "json" };
 import {
   deriveNegatives,
@@ -126,6 +127,7 @@ const corpus: Record<SchemaKind, Variants> = {
   ...control,
   ...requests,
   ...components,
+  ...exportCorpus,
   ...nodeService,
   "admission.refusal": enumCases(enums["admission.refusal"]),
   "attach.response": executionFiles["exec.response"],
@@ -215,6 +217,20 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
   "attach.request": { maps: ["args.env"] },
   "exec.args": { maps: ["env"] },
   "sync-out.response": { optional: ["refused.*.path"] },
+  "export.outputs": { optional: ["maxBytes", "maxFiles"] },
+  "export.scenario": {
+    optional: [
+      "refusal",
+      "declaration",
+      "declaration.maxBytes",
+      "declaration.maxFiles",
+      "plan",
+      "selected",
+      "layout",
+      "planned",
+      "read",
+    ],
+  },
   "fs.request": { optional: ["args.mode"] },
   "write-back.refusal": { optional: ["path"] },
   "control.procedures": {

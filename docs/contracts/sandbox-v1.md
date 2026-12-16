@@ -747,7 +747,7 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 - **Wire naming and status.** Keep `hello` and `exec` and expose `version` and `run` as exact aliases, with `probe` a read-only per-lease check. Check versions before strict decoding and synthesize `ContractMismatch` only on the client. Use one active execution per lease and target it by ID. Treat SSH stdin EOF as a half-close, not a disconnect, and reject extra bytes on non-streaming verbs. Reserve final RC and ERR lines and the output-limit line for the node. Verify the timeout line byte for byte with rc 124, regenerate it at the CLI and neutralize child marker prefixes on both CLI streams. Keep the existing exit and DEFER values. See [ADR 0005](../adr/0005-fix-v1-framing-and-isolation-baseline.md).
 - **Minimum execution privileges.** Run with a separate sandbox UID and a nonzero subordinate identity in rootless containers. Deny privilege gain and capabilities. Keep runtime sockets, `/dev/kvm` and extra host mounts outside the sandbox. See [ADR 0005](../adr/0005-fix-v1-framing-and-isolation-baseline.md).
 - **CLI defaults.** Map test, typecheck and lint to `check-m` at requested priority 3 and build to `build-m` at requested priority 2. Clamp the CLI timeout to the grant. Build uses the existing non-test code set when enabled. Use the snapshot, toolchain, execution and renewal mapping in section 5.1. See [ADR 0006](../adr/0006-close-node-service-contract.md).
-- **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests and scope workspace reuse by client and kind. Delete every planned removal and compare archive and manifest timestamps at millisecond precision. Use race-safe path confinement, including no-follow tar extraction and GC. Bound transfers and inline data, reject partial or unsafe write-back, and generate exports only inside the lease without trusting workspace Git metadata. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format.
+- **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests and scope workspace reuse by client and kind. Delete every planned removal and compare archive and manifest timestamps at millisecond precision. Use race-safe path confinement, including no-follow tar extraction and GC. Bound transfers and inline data, reject partial or unsafe write-back, and generate exports only inside the lease without trusting workspace Git metadata. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format; that contract is drafted in [section 10](#10-result-export-v11-draft-not-in-force).
 - **Dependency preparation.** `linux-container` performs no offline build in v1. Where offline prepare runs in the lease with node-owned settings, never publish its tree to the shared cache. Before an opt-in registry fetch, stop all lease processes. Fetch in a separate short-lived unit that cannot write the workspace, never by enabling registry access in the lease. Keep node-managed dependency trees read-only to the sandbox identity during execution, including under Seatbelt.
 - **Maintenance.** Require a separate grant for GC and limit it to the caller's eligible unleased workspaces. A lease token does not give the caller general node maintenance authority.
 
@@ -767,3 +767,72 @@ These items were open in section 8 and were moved to meet the D1 acceptance; the
 - Keep the full normative rules in section 4 and make section 6 items 6–8 one-line references. Name `hello`, `version`, `probe`, `exec`, `run` and `signal` in section 4's common-verbs line.
 - Flag the agent-authored change to `AGENTS.md` and the contract README allowing unversioned pre-publication revisions for owner sign-off in the PR description.
 - In a later fixture revision, replace the fixture's `source` path with `penumbra testhost executor (interpreter)`; `exit-table.json` stays byte-unchanged until that fixture revision.
+
+## 10. Result export (`v1.1` draft, not in force)
+
+This section is drafted by [ADR 0008](../adr/0008-result-export-declared-output-files.md) and is not in force. It labels the result-export additions `v1.1`. Section 2 gives v1 no minor level and makes even additive changes a bump, so publishing this section requires amending section 2 to admit minor levels. Until that amendment and the implementation (#168) land, no node implements or advertises the export verbs, no kind or class grants them, and the rest of this document is unchanged. Contract-string comparison is exact, so a `v1.1` node and a `v1` peer do not run work together.
+
+The version string for this draft is `v1.1`. It appears as `contract: "v1.1"` in `sandbox.offer` and in the data-plane `hello` reply only once the section is in force.
+
+### 10.1 Verbs and declaration
+
+```ts
+type DataPlaneVerbV11 = DataPlaneVerb | "export-plan" | "export-read";
+
+type ExportOutputs = {
+  paths: string[]; // unique, ascending UTF-8 byte order, regular files inside .cell-export/
+  maxBytes?: number; // positive integer, defaults to 536870912, may only be lowered
+  maxFiles?: number; // positive integer, defaults to 1024, may only be lowered
+};
+type ExportPlanFile = { path: string; sha256: string; size: number };
+type ExportPlanRequest = Request<"export-plan">;
+type ExportPlanResponse = {
+  files: ExportPlanFile[]; // ascending UTF-8 byte order of path
+  totalBytes: number;
+  totalFiles: number;
+};
+type ExportReadRequest = Request<"export-read", { paths: string[] }>;
+type ExportReadResponse = { bytes: number; sha256: string };
+```
+
+`outputs.maxBytes` defaults to 536870912, the existing 512 MiB transfer cap, and `outputs.maxFiles` defaults to 1024. A declaration may lower either bound but never raise it above the defaults; a node may configure lower defaults under its own quota.
+
+`sandbox.acquire` gains an optional `outputs: ExportOutputs` field. The node binds the declaration to the lease record, and the lease's signed exec claims carry `export-plan` and `export-read` only when both grant gates pass: the kind is `check`, whose verb eligibility admits the verbs, and the class sets `export: true`. `SandboxClass` gains an optional boolean `export`, default `false`; a class never exceeds its kind's eligibility. An acquire that declares `outputs` for a class that does not carry the export grant is a malformed request and fails the `sandbox.acquire` procedure with the standard tRPC `BAD_REQUEST` envelope, which section 4.7 maps to `client_error`. No new control-plane refusal code is introduced. The node re-checks the class export grant on every `export-plan` and `export-read` call, as section 3.5 re-checks the `gc` maintenance grant on each `gc` call, and refuses with `reject` when the class no longer carries the grant.
+
+The node pins one reserved export directory per lease: the workspace-relative directory `.cell-export/`. Declared, planned and selected paths are workspace-relative and must resolve inside `.cell-export/`, component by component from an open handle without following symlinks, as section 4 requires. A path with a denied filename from section 6 or a `node_modules` or `.git` component is not a valid export path. Export reads only from that directory. No export verb adds a network path. A successful `export-plan` is valid only until the lease's next `exec`: any exec after a plan invalidates that plan, because exec can change the workspace underneath it, and a later `export-read` must follow a fresh `export-plan`.
+
+### 10.2 Plan
+
+`export-plan` takes no arguments and requires a ready workspace and exclusive workspace access, like the other workspace verbs; a conflicting live operation is `unavailable`. For each declared path that exists as a regular file inside the export directory, the node computes its SHA-256 and size and lists it in `files`. Declared paths that do not exist are omitted; a computation may produce a subset of its declaration. The node opens each declared path from an open handle without following symlinks and checks the descriptor: only a regular file (S_ISREG) with link count 1 qualifies; hard links, sparse files and special files are refused, and the read is bounded to the size the descriptor reports. A declared path that is not such a regular file, resolves through a symlink, lies outside the export directory, has a denied filename or contains credential content refuses the whole plan with `reject` and no payload. If the planned set exceeds the declared `maxBytes` or `maxFiles`, the plan is refused with `quota`.
+
+### 10.3 Read
+
+`export-read` takes an explicit selection. `paths` must be non-empty, unique, in ascending UTF-8 byte order, and a subset of the paths a successful `export-plan` reported for the lease. A path outside that set, including any path that was not declared at acquire, refuses the request with `reject` and no payload. The node re-validates every selected file as in 10.2, through the same descriptor checks, bounds its read of each file to the size the descriptor reports, and refuses the whole read with `reject` on any policy or confinement failure, and with `quota` if the tar would exceed 512 MiB including PAX overhead.
+
+On success the node writes the structured reply line `{ bytes, sha256 }` first, followed immediately by exactly `bytes` of a PAX tar of the selected files and then closes the SSH write half, the body pattern of section 4.5. Tar entries are the selected paths verbatim, regular files only, with no symlinks, no directory entries and no path outside the selection. `sha256` is the digest of the whole tar body. The client verifies the tar digest against the reply, extracts with the section 4 no-follow rules, and verifies each file's digest and size against the plan. A mismatch is a client-side verification failure, not a node result.
+
+### 10.4 Errors
+
+The section 4.7 error precedence and the closed vocabulary are unchanged. `export-plan` and `export-read` map as follows; the plan's `ExportTooLarge` is not a wire code and maps to `quota`.
+
+| Verb                         | Condition                                                                | Error code      |
+| ---------------------------- | ------------------------------------------------------------------------ | --------------- |
+| `export-plan`                | Planned set exceeds `maxBytes` or `maxFiles`                             | `quota`         |
+| `export-read`                | Tar of the selected files exceeds the 512 MiB cap including PAX overhead | `quota`         |
+| `export-read`                | Selection names an undeclared or unplanned path                          | `reject`        |
+| `export-plan`, `export-read` | Path outside the export directory, symlink entry, or link-resolved path  | `reject`        |
+| `export-plan`, `export-read` | Path is a hard link, sparse file or special file                         | `reject`        |
+| `export-plan`, `export-read` | Denied filename or credential content in an exported file                | `reject`        |
+| `export-plan`, `export-read` | Lease released or expired                                                | `lease_invalid` |
+| `export-plan`, `export-read` | Lease preempted                                                          | `preempted`     |
+| `export-plan`, `export-read` | Verb not granted for the class                                           | `reject`        |
+| `export-plan`, `export-read` | Verb not implemented for this node or class                              | `unavailable`   |
+| `export-plan`, `export-read` | Conflicting live operation or unready workspace                          | `unavailable`   |
+
+An acquire that declares `outputs` for a class without the export grant fails as a malformed request, as in 10.1. The credential content policy refuses the whole export; matching files are never silently omitted.
+
+### 10.5 Conformance
+
+Conformance data lives in the JSON corpus files under `packages/conformance/corpus/`. This draft ships `corpus/export.json`, which covers at least: an undeclared path in the read selection; the `maxBytes` cap; the `maxFiles` cap; a hard link; a symlink escape; per-file digests that equal the digests of the extracted member bytes, with the tar digest equal to the digest of the tar body, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each scenario carries the inputs section 10 needs to reach its refusal — the declaration, the plan totals, the read selection or the workspace layout — and names the verb that section 10.2 or 10.3 refuses at. Each refusal maps to a named code in 10.4. A test also asserts that no kind grants the export verbs by default. The implementation issue (#168) extends the corpus with runtime vectors once the verbs exist.
+
+Enabling the grant waits on the implementation (#168) and on the pre-production security review (#62), which must cover the new verbs and the class field. This section ships nothing enabled.
