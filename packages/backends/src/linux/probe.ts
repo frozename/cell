@@ -11,6 +11,7 @@ import {
   probeCapEffReason,
   probeCgroupParentReason,
   probeIdentityReason,
+  probeTmpfsSizesReason,
 } from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
@@ -196,6 +197,8 @@ export class LinuxProbe {
     if (stdinProblem !== undefined) return stdinProblem;
     const cgroupProblem = await this.probeCgroupParent(unit);
     if (cgroupProblem !== undefined) return cgroupProblem;
+    const tmpfsProblem = await this.probeTmpfsSizes(unit, limits);
+    if (tmpfsProblem !== undefined) return tmpfsProblem;
     const uidCheck = await this.options.run(
       this.options.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -241,6 +244,24 @@ export class LinuxProbe {
     );
     requireProbeCommand("Podman probe cgroup", cgroupCheck, "Podman probe cgroup output truncated");
     return probeCgroupParentReason(text(cgroupCheck.stdout), this.options.cgroupParentSlice);
+  }
+
+  /**
+   * The tmpfs sizes the runner actually applied, read from inside the unit: the inspection's
+   * tmpfs options echo what was requested, not what the mount enforces.
+   */
+  private async probeTmpfsSizes(unit: string, limits: Resources): Promise<string | undefined> {
+    const sizes = await this.options.run(
+      this.options.base(["exec", unit, "df", "-B1", "/tmp", "/home/sandbox"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    requireProbeCommand(
+      "Podman probe tmpfs sizes",
+      sizes,
+      "Podman probe tmpfs sizes output truncated",
+    );
+    return probeTmpfsSizesReason(text(sizes.stdout), limits);
   }
 
   private async probeExecWrapper(unit: string): Promise<string | undefined> {

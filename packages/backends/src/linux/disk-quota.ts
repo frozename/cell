@@ -23,6 +23,15 @@ export function diskGiBToBytes(diskGiB: number): number {
   return bytes;
 }
 
+/**
+ * Splits a disk budget across the sandbox's two tmpfs mounts: /tmp takes the floor of the budget
+ * and /home/sandbox the remainder, so the two together never exceed it.
+ */
+export function tmpfsMountSizes(bytes: number): { readonly tmp: number; readonly home: number } {
+  const tmp = Math.floor(bytes / 2);
+  return { tmp, home: bytes - tmp };
+}
+
 /** The optional per-lease disk budget derived from class limits; undefined when neither field is set. */
 export interface LeaseDiskBudget {
   readonly bytes?: number;

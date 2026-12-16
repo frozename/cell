@@ -106,6 +106,8 @@ interface HarnessSettings {
   readonly sliceMissing?: boolean;
   readonly storageIsolation?: StorageIsolation;
   readonly workspaceSlots?: readonly string[];
+  /** The 1B-block size the fake df reports per tmpfs mount; defaults to the probe unit's split. */
+  readonly tmpfsReportedSize?: number;
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -448,6 +450,7 @@ case "$1" in
       */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
+      *df\\ -B1*) /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 536_871)} 0 ${String(settings.tmpfsReportedSize ?? 536_871)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 536_871)} 0 ${String(settings.tmpfsReportedSize ?? 536_871)} 0%% /home/sandbox\\n'; exit 0 ;;
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     case "$*" in

@@ -36,6 +36,21 @@ test("tolerates a slow first podman info within the default probe bound", async 
   }
 }, 20_000);
 
+// Kills: the probe trusting the inspection's tmpfs options when the runner applied no size limit,
+// or clamped the size below the requested split.
+test("reports a clear unavailable reason when the in-unit tmpfs size drifted", async () => {
+  for (const tmpfsReportedSize of [4 * 1024 ** 3, 1]) {
+    const state = await harness({ tmpfsReportedSize });
+    try {
+      const probe = await state.backend.probe();
+      expect(probe.available).toBe(false);
+      expect(probe.detail).toContain("probe tmpfs size for /tmp");
+    } finally {
+      await cleanup(state.root);
+    }
+  }
+});
+
 // Kills: a Podman management operation can hang indefinitely without a named timeout result.
 test("reports a clear timeout when Podman info exceeds its management deadline", async () => {
   const state = await harness({ delayedInfo: true, probeInfoTimeoutMs: 1_000 });

@@ -2,7 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import type { IdMap } from "./probe-data.js";
 
-import { diskGiBToBytes } from "./disk-quota.js";
+import { diskGiBToBytes, tmpfsMountSizes } from "./disk-quota.js";
 
 export interface Inspection {
   readonly Mounts?: readonly {
@@ -80,12 +80,42 @@ export function probeResourceReason(
     !(config.CpuQuota === limits.cpuPct * 1000 && config.CpuPeriod === 100_000)
   )
     return `probe cpu limit: observed ${String(config.NanoCpus ?? `${String(config.CpuQuota)}/${String(config.CpuPeriod)}`)}, expected ${String(nanoCpus)} nanocpus`;
-  if (limits.diskGiB !== undefined) {
-    const size = `size=${String(diskGiBToBytes(limits.diskGiB))}`;
-    for (const destination of ["/tmp", "/home/sandbox"]) {
-      const observed = config.Tmpfs?.[destination] ?? "missing";
-      if (!observed.split(",").includes(size))
-        return `probe tmpfs size for ${destination}: observed ${diagnosticValue(observed)}, expected ${size}`;
+  return undefined;
+}
+
+/** The slack a tmpfs size may fall below the requested split: sizes round down to page units. */
+const TMPFS_SIZE_SLACK_BYTES = 65_536;
+
+/**
+ * Verifies the effective tmpfs sizes inside the unit from `df -B1` output: each mount reports a
+ * size within the page-granularity slack below the requested split, and never above it, which is
+ * the limit the workload actually runs under.
+ */
+export function probeTmpfsSizesReason(output: string, limits: Resources): string | undefined {
+  if (limits.diskGiB === undefined) return undefined;
+  const expected = tmpfsMountSizes(diskGiBToBytes(limits.diskGiB));
+  const sizes = new Map<string, number>();
+  for (const line of output.split("\n")) {
+    const fields = line.trim().split(/\s+/);
+    const mount = fields[fields.length - 1];
+    const size = Number(fields[1]);
+    if ((mount === "/tmp" || mount === "/home/sandbox") && Number.isFinite(size)) {
+      sizes.set(mount, size);
+    }
+  }
+  for (const [destination, bytes] of [
+    ["/tmp", expected.tmp],
+    ["/home/sandbox", expected.home],
+  ] as const) {
+    const observed = sizes.get(destination);
+    if (observed === undefined) {
+      return `probe tmpfs size for ${destination}: observed missing, expected at most ${String(bytes)}`;
+    }
+    if (observed > bytes) {
+      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected at most ${String(bytes)}`;
+    }
+    if (bytes - observed > TMPFS_SIZE_SLACK_BYTES) {
+      return `probe tmpfs size for ${destination}: observed ${String(observed)}, expected within ${String(TMPFS_SIZE_SLACK_BYTES)} bytes of ${String(bytes)}`;
     }
   }
   return undefined;
