@@ -3,8 +3,7 @@ import type { WorkspaceTreeUsage } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import type { LeaseEvent } from "../src/lease-schema.js";
-
+import { LEASE_SCHEMA_VERSION, type LeaseEvent } from "../src/lease-schema.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { collectUnderPressure, collectWorkspaces, createGcHandler } from "../src/workspace-gc.js";
 import { encode, exchange, lease, line, token } from "./data-plane-fixtures.js";
@@ -261,7 +260,7 @@ test("v4 migration backfills only end events and excludes legacy workspaces and 
   f.acquire("new");
   f.trees.set("new", usage);
   f.release("new");
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: LEASE_SCHEMA_VERSION });
   expect(db.query("SELECT id, endedAtS, workspaceOwned FROM leases ORDER BY id").all()).toEqual([
     { id: "legacy-ended", endedAtS: 100, workspaceOwned: 0 },
     { id: "legacy-live", endedAtS: null, workspaceOwned: 0 },

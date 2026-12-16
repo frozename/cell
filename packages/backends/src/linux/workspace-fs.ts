@@ -41,6 +41,12 @@ interface WorkspaceAbi {
   readonly atNoFollow: number;
   readonly linkHandle: number;
   readonly readLinkAtHandle?: boolean;
+  /**
+   * A rename that fails with EEXIST instead of replacing an existing target:
+   * Linux renameat2 RENAME_NOREPLACE, Darwin renameatx_np RENAME_EXCL. Without
+   * it, exclusive moves fail closed.
+   */
+  readonly exclusiveRename?: { readonly symbol: string; readonly flag: number };
   readonly mountId?: (libc: WorkspaceLibc, fd: number) => Promise<string>;
   readonly freeSpace: (
     parentFd: number,
@@ -94,6 +100,7 @@ export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
     atNoFollow: 0x100,
     linkHandle: 0x200000 | constants.O_NOFOLLOW, // O_PATH
     readLinkAtHandle: true,
+    exclusiveRename: { symbol: "renameat2", flag: 1 }, // RENAME_NOREPLACE
     mountId: linuxMountId,
     // The procfd refers to the already-open, no-follow staging parent.
     freeSpace: async (parentFd) =>
@@ -137,9 +144,29 @@ interface OpenWorkspace {
   readonly parentPath: string;
 }
 
+type ExclusiveRename = (
+  fromFd: number,
+  from: Buffer,
+  toFd: number,
+  to: Buffer,
+  flags: number,
+) => number;
+
+function openExclusiveRename(abi: WorkspaceAbi): ExclusiveRename {
+  const exclusive = abi.exclusiveRename;
+  if (exclusive === undefined) throw new SyncUnavailable("exclusive rename unavailable");
+  const { symbols } = dlopen(abi.library, {
+    [exclusive.symbol]: { args: ["i32", "buffer", "i32", "buffer", "u32"], returns: "i32" },
+  });
+  const rename = symbols[exclusive.symbol];
+  if (rename === undefined) throw new SyncUnavailable("exclusive rename unavailable");
+  return (fromFd, from, toFd, to, flags): number => rename(fromFd, from, toFd, to, flags);
+}
+
 export class WorkspaceFilesystem {
   private readonly native: ReturnType<typeof openLibc>;
   private readonly abi: WorkspaceAbi;
+  private exclusive: ExclusiveRename | undefined;
 
   constructor(abi: WorkspaceAbi) {
     this.abi = abi;
@@ -162,6 +189,20 @@ export class WorkspaceFilesystem {
     const fd = this.native.openat(parentFd, component(name), flags, 0);
     if (fd < 0) filesystemFailure(this.native.errno());
     return fd;
+  }
+
+  /** Open any leaf type without following links; undefined only when absent. */
+  probeEntry(parentFd: number, name: string): number | undefined {
+    const fd = this.native.openat(
+      parentFd,
+      component(name),
+      constants.O_NONBLOCK | this.abi.linkHandle,
+      0,
+    );
+    if (fd >= 0) return fd;
+    const code = this.native.errno();
+    if (code !== os.errno.ENOENT) filesystemFailure(code);
+    return undefined;
   }
 
   openEntry(parentFd: number, name: string): number {
@@ -295,6 +336,25 @@ export class WorkspaceFilesystem {
     const stageFd = await this.checkedStage(parentFd);
     if (stageFd === undefined) throw new SyncUnavailable("workspace stage disappeared");
     return stageFd;
+  }
+
+  /**
+   * The reserved `.quarantine` sibling holds renamed trees awaiting GC purge.
+   * Like `.stage`, it must be a node-owned 0700 directory on the same device.
+   */
+  async quarantineDirectory(parentFd: number): Promise<number> {
+    this.mkdirIn(parentFd, ".quarantine", true);
+    const dirFd = this.childDirectory(parentFd, ".quarantine");
+    if (dirFd === undefined) throw new SyncUnavailable("workspace quarantine disappeared");
+    try {
+      const [info, parent] = await Promise.all([stat(dirFd), stat(parentFd)]);
+      if (info.uid !== getuid?.() || (info.mode & 0o777) !== 0o700) throw new SyncReject();
+      if (info.dev !== parent.dev) filesystemFailure(os.errno.EXDEV);
+      return dirFd;
+    } catch (error) {
+      this.closeFd(dirFd);
+      throw error;
+    }
   }
 
   async openStage(parentFd: number, key: string): Promise<number> {
@@ -432,6 +492,16 @@ export class WorkspaceFilesystem {
   moveEntry(fromFd: number, key: string, toFd: number, name: string): void {
     if (this.native.renameat(fromFd, component(key), toFd, component(name)) !== 0)
       filesystemFailure(this.native.errno());
+  }
+
+  /** Rename that never replaces an existing target, even one created after any probe. */
+  moveEntryExclusive(fromFd: number, from: string, toFd: number, to: string): void {
+    this.exclusive ??= openExclusiveRename(this.abi);
+    const flag = this.abi.exclusiveRename?.flag ?? 0;
+    if (this.exclusive(fromFd, component(from), toFd, component(to), flag) === 0) return;
+    const code = this.native.errno();
+    if (code === os.errno.EEXIST || code === os.errno.ENOTEMPTY) throw new SyncReject();
+    filesystemFailure(code);
   }
 
   removeEntry(parentFd: number, name: string | Buffer, allowNonEmpty = false): boolean {

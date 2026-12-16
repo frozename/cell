@@ -8,7 +8,7 @@ import type { CommandRequest, CommandResult } from "./process.js";
 import { checkWorkspaceLease } from "./workspace-helper-process.js";
 import { batchExit, maxBatchEntries } from "./workspace-protocol.js";
 
-const outputMaxBytes = 32 * 1024 * 1024;
+export const inspectionOutputMaxBytes = 32 * 1024 * 1024;
 
 function validPath(path: unknown): path is string {
   return SyncPlanResponseSchema.shape.remove.safeParse([path]).success;
@@ -37,7 +37,7 @@ function file(
   return { path, type: "file", mode, mtimeNs, size, sha256 };
 }
 
-function entry(value: unknown): InspectedEntry {
+export function entry(value: unknown): InspectedEntry {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SyncReject();
   const row = value as Record<string, unknown>;
   const { path, type, mode, link } = row;
@@ -55,15 +55,18 @@ function entry(value: unknown): InspectedEntry {
   return file(row, keys, path, mode, mtimeNs);
 }
 
-function parseInspection(bytes: Uint8Array): InspectedEntry[] {
-  const entries: InspectedEntry[] = [];
+export function parseInspectionRows<T extends { readonly path: string }>(
+  bytes: Uint8Array,
+  parse: (value: unknown) => T,
+): T[] {
+  const entries: T[] = [];
   const paths = new Set<string>();
   try {
     const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     for (let start = 0; start < output.length;) {
       const end = output.indexOf("\n", start);
       if (end === -1 || entries.length === maxBatchEntries) throw new SyncReject();
-      const inspected = entry(JSON.parse(output.slice(start, end)));
+      const inspected = parse(JSON.parse(output.slice(start, end)));
       if (paths.has(inspected.path)) throw new SyncReject();
       paths.add(inspected.path);
       entries.push(inspected);
@@ -73,6 +76,10 @@ function parseInspection(bytes: Uint8Array): InspectedEntry[] {
     throw new SyncReject();
   }
   return entries;
+}
+
+function parseInspection(bytes: Uint8Array): InspectedEntry[] {
+  return parseInspectionRows(bytes, entry);
 }
 
 function inspectResult(result: CommandResult): InspectedEntry[] {
@@ -91,12 +98,15 @@ export async function runWorkspaceInspection(
   timeoutMs: number,
   signal: AbortSignal,
 ): Promise<InspectedEntry[]> {
-  const result = await run({ ...request, timeoutMs, outputMaxBytes, signal }).catch(
-    (cause: unknown) => {
-      checkWorkspaceLease(signal);
-      throw new SyncUnavailable("Linux workspace inspection failed", { cause });
-    },
-  );
+  const result = await run({
+    ...request,
+    timeoutMs,
+    outputMaxBytes: inspectionOutputMaxBytes,
+    signal,
+  }).catch((cause: unknown) => {
+    checkWorkspaceLease(signal);
+    throw new SyncUnavailable("Linux workspace inspection failed", { cause });
+  });
   checkWorkspaceLease(signal);
   return inspectResult(result);
 }

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { LeaseStore } from "../src/lease-store.js";
-import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
+import { clock, grant, limits, stripReuseColumns, temporaryDatabase } from "./fixtures.js";
 
 const tuple = { client: "client-a", namespace: "a".repeat(64), cacheKey: "b".repeat(64) };
 const record = { manifestSha256: "c".repeat(64), bytes: 1024, inodes: 4 };
@@ -16,6 +16,7 @@ test("v8 migrates to three strict, tuple-scoped dependency tables", () => {
   expect(initial.acquire(grant, limits).granted).toBe(true);
   initial.close();
   using db = new Database(database.path);
+  stripReuseColumns(db);
   db.run(`
     DROP TABLE IF EXISTS dependency_entries;
     DROP TABLE IF EXISTS dependency_quarantine;
@@ -24,7 +25,7 @@ test("v8 migrates to three strict, tuple-scoped dependency tables", () => {
   `);
   const migrated = new LeaseStore(database.path, clock);
   try {
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
     expect(migrated.lookupLease(grant.id)).toMatchObject({ id: grant.id });
     const tables = db
       .query<{ name: string; sql: string }, []>(

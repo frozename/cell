@@ -176,6 +176,43 @@ export async function openFixtureRegistry(): Promise<FixtureRegistry> {
   }
 }
 
+export async function commitFixture(dir: string, message: string): Promise<void> {
+  const scratch = await tempDirectory("commit");
+  try {
+    const env = { HOME: scratch, PATH: binPath, GIT_CONFIG_NOSYSTEM: "1" };
+    await runFixture(["/usr/bin/git", "add", "-A"], dir, env);
+    await runFixture(
+      [
+        "/usr/bin/git",
+        "-c",
+        "user.name=e2e",
+        "-c",
+        "user.email=e2e@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        message,
+      ],
+      dir,
+      env,
+    );
+  } finally {
+    await rm(scratch, { force: true, recursive: true });
+  }
+}
+
+export const bulkDirectory = "bulk";
+
+export async function writeManyFiles(dir: string, count: number): Promise<void> {
+  const bulk = join(dir, bulkDirectory);
+  await mkdir(bulk, { recursive: true });
+  for (const index of Array.from({ length: count }, (_, i) => i)) {
+    const name = "file-" + String(index).padStart(5, "0") + ".txt";
+    await writeFile(join(bulk, name), String(index).padStart(7, "0") + "\n");
+  }
+  await commitFixture(dir, "bulk files");
+}
+
 export async function writeFixtureRepo(
   dir: string,
   registry: FixtureRegistry | undefined,
@@ -223,22 +260,7 @@ export async function writeFixtureRepo(
     }
     const env = { HOME: scratch, PATH: binPath, GIT_CONFIG_NOSYSTEM: "1" };
     await runFixture(["/usr/bin/git", "init", "-q"], dir, env);
-    await runFixture(["/usr/bin/git", "add", "-A"], dir, env);
-    await runFixture(
-      [
-        "/usr/bin/git",
-        "-c",
-        "user.name=e2e",
-        "-c",
-        "user.email=e2e@example.invalid",
-        "commit",
-        "-q",
-        "-m",
-        "fixture",
-      ],
-      dir,
-      env,
-    );
+    await commitFixture(dir, "fixture");
   } finally {
     await rm(scratch, { force: true, recursive: true });
   }

@@ -117,15 +117,13 @@ test.each(["preempt", "release", "expire"] as const)(
     try {
       if (kind === "release") {
         await f.service.control.release(f.base.auth({ leaseId: granted.leaseId }));
+      } else if (kind === "preempt") {
+        expect(data(await f.service.control.preempt(granted.leaseId))).toEqual({
+          preempted: true,
+          state: "preempted",
+        });
       } else {
-        // Preemption policy is outside this slice. Sweep reconciles an already committed preemption.
-        if (kind === "preempt") {
-          using db = new Database(f.path);
-          db.run(
-            "UPDATE leases SET state = 'preempted', cleanupPending = 1, busy = 0 WHERE id = ?",
-            [granted.leaseId],
-          );
-        } else f.base.state.now = granted.expiresAt;
+        f.base.state.now = granted.expiresAt;
         await f.service.control.sweep();
       }
       refused(await live, kind === "preempt" ? "preempted" : "lease_invalid");

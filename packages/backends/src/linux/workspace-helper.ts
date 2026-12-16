@@ -10,7 +10,12 @@ import { WorkspaceInput } from "./workspace-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
 import { batchExit, stagingReadyByte } from "./workspace-protocol.js";
 import { WorkspaceRemovalTree } from "./workspace-source.js";
-import { runTreeCommand, type TreeCommand, workspaceTreeAction } from "./workspace-tree.js";
+import {
+  runTreeCommand,
+  type TreeCommand,
+  workspaceMoveAction,
+  workspaceTreeAction,
+} from "./workspace-tree.js";
 
 function target(path: string): { parts: string[]; name: string } {
   const parts = path.split("/");
@@ -48,8 +53,22 @@ class WorkspaceTransaction {
     await this.fs.markPublish(stageFd, parentFd, key);
   }
 
-  private async removePaths(workspaceFd: number, paths: readonly string[]): Promise<void> {
+  private async removePaths(
+    workspaceFd: number,
+    paths: readonly string[],
+    managedViews: readonly string[],
+  ): Promise<void> {
     if (paths.length === 0) return;
+    // Under `podman unshare` the mount check cannot see the container's view
+    // binds at <member>/node_modules, so refuse before the first removal any
+    // path that is a managed view or an ancestor of one. The root view and the
+    // root VCS directory are always managed; the remove path schema already
+    // forbids protected components, so equality on their names suffices.
+    for (const path of paths) {
+      for (const view of ["node_modules", ".git", ...managedViews]) {
+        if (path === view || view.startsWith(`${path}/`)) throw new SyncReject();
+      }
+    }
     const { dev } = await this.fs.entryStat(workspaceFd);
     const id = await this.fs.mountId(workspaceFd);
     const tree = new WorkspaceRemovalTree(
@@ -147,7 +166,7 @@ class WorkspaceTransaction {
     directories.sort((a, b) => a.entry.path.split("/").length - b.entry.path.split("/").length);
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
     await permit();
-    await this.removePaths(workspaceFd, batch.remove);
+    await this.removePaths(workspaceFd, batch.remove, batch.managedViews);
     let rootFilesPending = false;
     try {
       for (const { entry, key } of [
@@ -199,6 +218,7 @@ class WorkspaceTransaction {
     workspaceFd: number,
     key: string,
     paths: readonly string[],
+    managedViews: readonly string[],
     track: boolean,
   ): Promise<void> {
     await this.permit();
@@ -215,7 +235,7 @@ class WorkspaceTransaction {
         }
       }
       try {
-        await this.removePaths(workspaceFd, paths);
+        await this.removePaths(workspaceFd, paths, managedViews);
       } catch (error) {
         if (markerless) throw new MarkerlessFailure();
         throw error;
@@ -235,6 +255,7 @@ class WorkspaceTransaction {
           workspace.workspaceFd,
           key,
           batch.remove,
+          batch.managedViews,
           trackPublish,
         );
         return;
@@ -277,21 +298,23 @@ async function run(
   inspect: typeof inspectWorkspace,
   options: HelperOptions,
 ): Promise<number> {
-  const [action, path, key, leaseId] = options.argv ?? Bun.argv.slice(2);
+  const [action, path, key, ...ids] = options.argv ?? Bun.argv.slice(2);
   if (path === undefined || key === undefined || !/^[a-f0-9]{64}$/.test(key))
     throw new SyncReject();
   if (action === "apply" || action === "publish") {
     await new WorkspaceTransaction(fs, options).apply(path, key, action === "publish");
     return 0;
   }
-  if (action === "inspect") {
-    await inspect(fs, path);
+  if (action === "inspect" || action === "revalidate") {
+    await inspect(fs, path, undefined, undefined, action === "revalidate" ? "revalidate" : "sync");
     return 0;
   }
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
-      return await workspaceTreeAction(fs, parentFd, path, action, leaseId, command);
+      return await workspaceTreeAction(fs, parentFd, path, action, ids[0], command);
+    if (action === "adopt-tree" || action === "quarantine-tree")
+      return await workspaceMoveAction(fs, parentFd, path, action, ids, command);
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();

@@ -1,4 +1,9 @@
-import type { LinuxBackendOptions, LinuxHelperEntry } from "@cell/backends";
+import type {
+  LinuxBackendOptions,
+  LinuxHelperEntry,
+  StorageIsolation,
+  StorageProber,
+} from "@cell/backends";
 
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,6 +20,7 @@ interface Harness {
   readonly root: string;
   readonly argvLog: string;
   readonly envLog: string;
+  readonly envFileLog: string;
   readonly stdinLog: string;
   readonly writerPidLog: string;
   readonly streamProgressLog: string;
@@ -60,6 +66,7 @@ interface HarnessSettings {
   readonly workspaceSync?: boolean;
   readonly workspaceHelperScript?: string;
   readonly workspaceInspectScript?: string;
+  readonly workspaceRevalidateScript?: string;
   readonly workspaceClearScript?: string;
   readonly workspaceSweepScript?: string;
   readonly workspaceStagingTimeoutMs?: number;
@@ -97,6 +104,7 @@ interface HarnessSettings {
   readonly cgroupParent?: string;
   readonly cgroupParentApplied?: boolean;
   readonly sliceMissing?: boolean;
+  readonly storageIsolation?: StorageIsolation;
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -251,11 +259,12 @@ function unshareResponse(settings: HarnessSettings): string {
         case "$6" in
           measure-tree|remove-tree) if [ -f "$7/../tree-delay" ]; then exec /bin/sleep 2; fi ;;
         esac
-        if [ "$6" = apply ]; then ${settings.workspaceHelperScript ?? ":"}; fi
+        case "$6" in apply|publish) ${settings.workspaceHelperScript ?? ":"} ;; esac
         if [ "$6" = inspect ]; then ${settings.workspaceInspectScript ?? ":"}; fi
+        if [ "$6" = revalidate ]; then ${settings.workspaceRevalidateScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" \${10:+"\${10}"} ;;
     esac
     shift 2; exec "$@"`;
 }
@@ -310,6 +319,56 @@ function timeoutOptions(
   };
 }
 
+function copyExecEnvFile(envFileLog: string): string {
+  return `env_prev=""
+    for env_arg in "$@"; do
+      if [ "$env_prev" = --env-file ]; then /bin/cat "$env_arg" > '${envFileLog}'; fi
+      env_prev=$env_arg
+    done`;
+}
+
+/** Deterministic default: every harness root lives in one tmpdir, so report one shared device. */
+const sameFilesystemProber: StorageProber = {
+  device: () => Promise.resolve(1n),
+  projectQuotaActive: () => Promise.resolve(false),
+};
+
+/**
+ * A prober keyed by the harness root's well-known suffixes ("workspaces",
+ * "dependency-cache", "podman/root") or by absolute path prefixes.
+ */
+export function fakeStorageProber(
+  devices: Readonly<Record<string, bigint>>,
+  quotaRoots: readonly string[] = [],
+): StorageProber {
+  const covered = (path: string, base: string): boolean =>
+    path === base ||
+    path.startsWith(`${base}/`) ||
+    path.endsWith(`/${base}`) ||
+    path.includes(`/${base}/`);
+  return {
+    device: (path): Promise<bigint> => {
+      for (const [base, device] of Object.entries(devices)) {
+        if (covered(path, base)) return Promise.resolve(device);
+      }
+      return Promise.reject(new Error("no fake device for the probed path"));
+    },
+    projectQuotaActive: (path): Promise<boolean> =>
+      Promise.resolve(quotaRoots.some((base) => covered(path, base))),
+  };
+}
+
+function probePolicyOptions(
+  settings: HarnessSettings,
+): Pick<LinuxBackendOptions, "cgroupParentSlice" | "storageIsolation"> {
+  return {
+    ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
+    ...(settings.storageIsolation === undefined
+      ? {}
+      : { storageIsolation: settings.storageIsolation }),
+  };
+}
+
 function createHarnessBackend(
   settings: HarnessSettings,
   options: LinuxBackendOptions,
@@ -318,9 +377,11 @@ function createHarnessBackend(
     settings.helperEntry === undefined
       ? options
       : { ...options, helperEntry: settings.helperEntry };
-  return settings.internals === undefined
-    ? new LinuxContainerBackend(configured)
-    : new LinuxContainerBackend(configured, settings.internals);
+  const internals: LinuxBackendInternals = {
+    storageProber: sameFilesystemProber,
+    ...settings.internals,
+  };
+  return new LinuxContainerBackend(configured, internals);
 }
 
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
@@ -328,6 +389,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const canonicalRoot = await realpath(root);
   const argvLog = join(root, "argv.log");
   const envLog = join(root, "env.log");
+  const envFileLog = join(root, "env-file.log");
   const stdinLog = join(root, "stdin.log");
   const procRoot = join(root, "proc");
   const writerPidLog = join(root, "writer.pid");
@@ -368,6 +430,7 @@ case "$1" in
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;
   exec)
+    ${copyExecEnvFile(envFileLog)}
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
@@ -433,14 +496,14 @@ esac
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
       ...settings.dependencyOptions,
-      ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
+      ...probePolicyOptions(settings),
     });
   } catch (error) {
     // A construction rejection must not leak the temporary state root the harness just created.
     await cleanup(root);
     throw error;
   }
-  return { backend, root, argvLog, envLog, stdinLog, writerPidLog, streamProgressLog };
+  return { backend, root, argvLog, envLog, envFileLog, stdinLog, writerPidLog, streamProgressLog };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {

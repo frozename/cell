@@ -1,0 +1,150 @@
+import type {
+  RevalidationRow,
+  WorkspaceRevalidation,
+  WorkspaceRevalidationRequest,
+  WorkspaceUnprovenReason,
+} from "@cell/executor";
+
+import { revalidateWorkspaceTree, SyncReject } from "@cell/executor";
+import { join } from "node:path";
+
+import type { HelperLauncher } from "./helper-launcher.js";
+import type { CommandRequest, CommandResult } from "./process.js";
+
+import { realPath, safeLeaseName } from "./validation.js";
+import { helperArguments } from "./workspace-helper-process.js";
+import {
+  entry,
+  inspectionOutputMaxBytes,
+  parseInspectionRows,
+} from "./workspace-inspect-process.js";
+import { batchExit } from "./workspace-protocol.js";
+import { protectedComponent } from "./workspace-source.js";
+
+type ProtectedNode = Extract<RevalidationRow, { type: "protected" }>["node"];
+
+function hasLoneSurrogate(value: string): boolean {
+  for (const ch of value) {
+    const point = ch.codePointAt(0);
+    if (point !== undefined && point >= 0xd800 && point <= 0xdfff) return true;
+  }
+  return false;
+}
+
+// Protected and hardlink rows name managed components (".git", "node_modules"), so
+// the manifest-level unmanagedSourcePath check cannot apply; the component shape does.
+function revalidationPath(path: unknown): path is string {
+  return (
+    typeof path === "string" &&
+    !path.includes("\0") &&
+    !hasLoneSurrogate(path) &&
+    !path.includes("\\") &&
+    path
+      .split("/")
+      .every((component) => component !== "" && component !== "." && component !== "..")
+  );
+}
+
+function isProtectedNode(value: unknown): value is ProtectedNode {
+  return value === "directory" || value === "file" || value === "symlink" || value === "other";
+}
+
+// The revalidate action adds protected and hardlink rows on top of the sync row shapes.
+// Ordinary rows still go through the same strict parser the sync inspector uses.
+function revalidationRow(value: unknown): RevalidationRow {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SyncReject();
+  const row = value as Record<string, unknown>;
+  const keys = Object.keys(row).sort().join(",");
+  if (row["type"] === "hardlink") {
+    if (keys !== "path,type" || !revalidationPath(row["path"])) throw new SyncReject();
+    return { path: row["path"], type: "hardlink" };
+  }
+  if (row["type"] === "protected") {
+    const { node, empty } = row;
+    if (
+      keys !== "empty,node,path,type" ||
+      !revalidationPath(row["path"]) ||
+      !isProtectedNode(node) ||
+      typeof empty !== "boolean"
+    )
+      throw new SyncReject();
+    return { path: row["path"], type: "protected", node, empty };
+  }
+  return entry(value);
+}
+
+function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
+  return { verdict: "unproven", reason };
+}
+
+/** Backend-level revalidation: launches the no-follow helper and folds failures into verdicts. */
+export class WorkspaceRevalidator {
+  private readonly workspaceRoot: string;
+  private readonly launcher: HelperLauncher;
+  private readonly command: (argv: readonly string[]) => CommandRequest;
+  private readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  private readonly timeoutMs: number;
+  private readonly pendingPublish: (leaseId: string) => Promise<boolean>;
+
+  constructor(
+    workspaceRoot: string,
+    launcher: HelperLauncher,
+    command: (argv: readonly string[]) => CommandRequest,
+    run: (request: CommandRequest) => Promise<CommandResult>,
+    pendingPublish: (leaseId: string) => Promise<boolean>,
+    timeoutMs = 30_000,
+  ) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
+      throw new Error("workspace revalidation deadline must be a positive integer");
+    this.workspaceRoot = workspaceRoot;
+    this.launcher = launcher;
+    this.command = command;
+    this.run = run;
+    this.pendingPublish = pendingPublish;
+    this.timeoutMs = timeoutMs;
+  }
+
+  private async inspect(leaseId: string): Promise<CommandResult | undefined> {
+    try {
+      const workspace = join(await realPath(this.workspaceRoot), leaseId);
+      return await this.run({
+        ...this.command(helperArguments(this.launcher, "revalidate", workspace, leaseId)),
+        timeoutMs: this.timeoutMs,
+        outputMaxBytes: inspectionOutputMaxBytes,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  async revalidate(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
+    try {
+      safeLeaseName(request.leaseId);
+    } catch {
+      return unproven("inspector-failed");
+    }
+    try {
+      if (await this.pendingPublish(request.leaseId)) return unproven("publish-pending");
+    } catch {
+      return unproven("publish-pending");
+    }
+    const result = await this.inspect(request.leaseId);
+    if (result === undefined) return unproven("inspector-failed");
+    if (result.timedOut) return unproven("inspector-timeout");
+    if (result.outputLimitReached || result.code === batchExit.quota)
+      return unproven("budget-exceeded");
+    if (result.code !== 0) return unproven("inspector-failed");
+    let rows: RevalidationRow[];
+    try {
+      rows = parseInspectionRows(result.stdout, revalidationRow);
+    } catch {
+      return unproven("inspector-failed");
+    }
+    return revalidateWorkspaceTree(
+      rows,
+      request.manifest,
+      request.managedViews,
+      protectedComponent,
+    );
+  }
+}

@@ -496,10 +496,10 @@ test("rejects a malformed live lease", () => {
   ).toThrow(SyncReject);
 });
 
-// Kills: omitting any credential prefix from the content scan.
-test("rejects each credential prefix with a matching digest", async () => {
-  for (const prefix of ["ll_agt_", "ghp_", "gho_", "sk-"]) {
-    const payload = new TextEncoder().encode(prefix + "a".repeat(20));
+// Kills: omitting any contract credential-pattern family from the node-side content scan.
+test("rejects content matching each contract credential-policy family", async () => {
+  const applyContent = async (content: string): Promise<{ applied: number; bytes: number }> => {
+    const payload = new TextEncoder().encode(content);
     const manifest: ManifestEntry = {
       ...file,
       size: payload.length,
@@ -507,18 +507,35 @@ test("rejects each credential prefix with a matching digest", async () => {
     };
     const { sync } = fixture();
     const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [manifest]);
-    expect(
-      await failure(
-        applySync(
-          sync,
-          "lease",
-          plan.planId,
-          10,
-          reader([{ ...entry, size: payload.length, data: payload }]),
-        ),
-      ),
-    ).toBeInstanceOf(SyncReject);
+    return await applySync(
+      sync,
+      "lease",
+      plan.planId,
+      10,
+      reader([{ ...entry, size: payload.length, data: payload }]),
+    );
+  };
+  const token = "a".repeat(20);
+  const rejected: readonly string[] = [
+    "ll_agt_" + token,
+    "ghp_" + token,
+    "gho_" + token,
+    "ghs_" + token,
+    "ghu_" + token,
+    "ghr_" + token,
+    "github_pat_" + token,
+    "sk-" + token,
+    "-----BEGIN PGP PRIVATE" + " KEY BLOCK-----",
+    "-----BEGIN RSA PRIVATE" + " KEY-----",
+    "-----BEGIN PRIVATE" + " KEY-----",
+    "AGE-SECRET-" + "KEY-" + "A".repeat(20),
+    "AKIA" + "A".repeat(16),
+    "ASIA" + "A".repeat(16),
+  ];
+  for (const content of rejected) {
+    expect(await failure(applyContent(content))).toBeInstanceOf(SyncReject);
   }
+  expect(await applyContent("task-AGE-SECRET-" + "KEY-ABC")).toEqual({ applied: 1, bytes: 10 });
 });
 
 // Kills: rejecting valid directory entries.

@@ -386,7 +386,7 @@ function classDescriptor(
 function* classCases(): Generator<SemanticCase> {
   for (const [kind, allowed, policy, offered] of classTable) {
     const allowedFlavours = new Set<string>(allowed);
-    // §8 leaves “List the sandbox OS by flavour” open. The matrix does not assert an OS mapping.
+    // §3.1 fixes the host OS per flavour; the offer schema requires os to match it for every listed flavour.
     for (const [flavour, os] of flavourHosts) {
       for (const runtime of runtimePolicies) {
         const name = `matrix/${kind}/${flavour}/${runtime}`;

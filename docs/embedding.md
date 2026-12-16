@@ -13,9 +13,11 @@ and the [sandbox v1 contract](contracts/sandbox-v1.md).
 
 Select an isolation backend with `backendsForPlatform(platform, linuxOptions)` or
 `hostBackends(linuxOptions)` from `@cell/backends`. Linux configuration requires a digest-pinned
-`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. Probe the backend and only
-advertise classes it can isolate according to contract policy. An unavailable backend is not a reason
-to fall back to weaker isolation.
+`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. `envAllowlist` names the host
+Podman process could read (such as `STORAGE_OPTS`, proxy variables, or `LD_*`/`PODMAN_*` prefixes)
+are refused at backend construction; client values reach the container by env file. Probe the
+backend and only advertise classes it can isolate according to contract policy. An unavailable
+backend is not a reason to fall back to weaker isolation.
 
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it
@@ -33,12 +35,15 @@ type NodeService = {
 
 Supply these groups of `NodeServiceDependencies`:
 
-| Purpose                     | Fields                                                                                                                                                       |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                          |
-| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                     |
-| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                              |
-| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes` and `readDeadlineMs` |
+| Purpose                     | Fields                                                                                                                                                                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                  |
+| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                             |
+| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
+| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
+
+Concurrent sync bodies from one client are limited to a share of the node budget, and stalled
+bodies are cut off below a minimum transfer rate.
 
 `resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
 well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible
@@ -58,6 +63,18 @@ Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, 
 [§3 transport and SSE framing](contracts/sandbox-v1.md#3-control-plane), rate-limit `acquire` and
 cap concurrent SSE streams per authenticated client. Keep operator authorization for `drain`
 separate from client credentials.
+
+`service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
+must never be exposed to clients. It rechecks eligibility inside the same write transaction
+that records the terminal state: the lease must be active, marked preemptible, of a
+preemptible kind, and holding a confirmed exec grant. A due expiry wins inside that
+transaction and is reported as `expired`. The result is `{ preempted, state }` where `state`
+is the lease's state after the call: `active` for an ineligible lease, `released` or
+`expired` for an earlier terminal transition, `unknown` for an absent id, and `preempted`
+when a preemption is committed — with `preempted: false` marking a retry after a lost
+response. The commit is durable: cleanup runs through the node's lifecycle and retries under
+`sweep()` until the backend proves the unit gone. Clients observe `preempted`
+(data-plane status 69), never `released` or `lease_invalid`.
 
 ## Client-side wiring
 
@@ -97,6 +114,17 @@ The factory's `readLocal` honors a `remote-heavy.disabled` entry in the state di
 reading source. The factory sets `disabled: false` and the SDK never reads environment variables.
 Wire the `PENUMBRA_REMOTE_HEAVY=0` kill switch from [§5, rule 9](contracts/sandbox-v1.md#5-client-cli-exit-and-stderr-contract)
 at the embedder boundary through a `disabled` override or a `deferPolicy` returning `"disabled"`.
+
+A runner that freezes the worktree before executing can pass `capturedSource` to the factory:
+`{ root, tracked, untracked }` names an immutable directory of captured bytes plus the
+worktree-relative paths Git tracked and the non-ignored untracked paths at capture time.
+Enrollment still matches the `run` `--worktree` argument — the captured root never becomes the
+identity — and source bytes come only from `capturedSource.root`; Git is never consulted and
+the enrolled worktree is never read. The captured untracked inventory is intersected with the
+enrollment's exact allowlist, so a capture cannot widen authorization. `readLocal` fails closed
+on a malformed, duplicated or tracked-and-untracked inventory entry, on an entry that escapes
+or hides a protected path segment, and on a captured root that equals, sits inside or contains
+the enrolled worktree.
 
 ```text
 run --worktree <abs> --cwd <rel> --class test|typecheck|lint|build

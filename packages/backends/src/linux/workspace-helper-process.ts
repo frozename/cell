@@ -43,15 +43,26 @@ export function helperArguments(
     | "clear"
     | "measure-tree"
     | "remove-tree"
-    | "inspect",
+    | "adopt-tree"
+    | "quarantine-tree"
+    | "inspect"
+    | "revalidate",
   path: string,
   leaseId: string,
+  targetId?: string,
 ): string[] {
+  if (action === "adopt-tree" && targetId === undefined)
+    throw new TypeError("workspace adoption needs a target lease id");
   const key = createHash("sha256").update(leaseId).digest("hex");
   return launcher.argv("workspace", action, [
     path,
     key,
-    ...(action === "measure-tree" || action === "remove-tree" ? [leaseId] : []),
+    ...((["measure-tree", "remove-tree", "quarantine-tree"] as const).includes(
+      action as "measure-tree" | "remove-tree" | "quarantine-tree",
+    )
+      ? [leaseId]
+      : []),
+    ...(action === "adopt-tree" ? [leaseId, String(targetId)] : []),
   ]);
 }
 
@@ -309,6 +320,7 @@ function launchHelper(
 export async function runWorkspaceHelper(
   request: CommandRequest & { readonly timeoutMs: number },
   batch: WorkspaceUpload,
+  managedViews: readonly string[],
   signal: AbortSignal,
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
@@ -317,6 +329,7 @@ export async function runWorkspaceHelper(
     JSON.stringify({
       ...batch,
       install: batch.install.map(({ entry }) => entry),
+      managedViews,
     }),
   );
   if (header.length > maxHeaderBytes) throw new SyncQuota();

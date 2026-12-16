@@ -39,21 +39,21 @@ The `@cell/node` layer is defined by [ADR 0006](adr/0006-close-node-service-cont
 
 ## Flavours and backends
 
-| flavour           | host  | backend directory     | intended kinds                                        |
-| ----------------- | ----- | --------------------- | ----------------------------------------------------- |
-| `linux-container` | Linux | `backends/src/linux`  | check, build, terminal, eval, service, agent, scratch |
-| `darwin-native`   | macOS | `backends/src/darwin` | check and build only in v1 (ADR 0003)                 |
-| `linux-guest`     | macOS | `backends/src/darwin` | terminal and agent in v1 (ADR 0003, ADR 0004)         |
-| `darwin-vm`       | macOS | `backends/src/darwin` | macOS UI work (Xcode, simulator), later               |
+| flavour           | host  | backend directory     | intended kinds                                                                |
+| ----------------- | ----- | --------------------- | ----------------------------------------------------------------------------- |
+| `linux-container` | Linux | `backends/src/linux`  | check, build, terminal, scratch in v1; eval, service and agent reserved in v1 |
+| `darwin-native`   | macOS | `backends/src/darwin` | check and build only in v1 (ADR 0003)                                         |
+| `linux-guest`     | macOS | `backends/src/darwin` | terminal and agent in v1 (ADR 0003, ADR 0004)                                 |
+| `darwin-vm`       | macOS | `backends/src/darwin` | macOS UI work (Xcode, simulator), later                                       |
 
-A backend that has not landed probes unavailable, so it is never selected.
+A backend that has not landed probes unavailable, so it is never selected. The Linux backend's probe also reports whether workspace and cache storage is isolated from the Podman storage root, and can refuse a shared-filesystem layout; see [storage-isolation.md](storage-isolation.md).
 
 ## How the users fit
 
 Users are either clients or embedders (see [product.md](product.md)).
 
 - **Clients** import only `@cell/contract` and `@cell/sdk`, plus `@cell/conformance` as a test dependency to run its fixtures against a node. **penumbra** is a client. It keeps the worktree, Git and write-back.
-- **Embedders** use `@cell/contract` and the public entry points of `@cell/executor` and `@cell/backends`, never their internals. The planned service surface is the public handlers of `@cell/node`. **llamactl** owns the tRPC and SSH forced-command adapters, including the pinned HTTPS, SSE and authenticated SSH boundaries. It provisions the node's verification configuration and exec key, supplies trusted transport identity and host gate measurements to the handlers, and owns fleet inventory and placement. The fleet's control-credential issuing authority holds the signing keys separately from the node-local embedder role. cell never imports llamactl or penumbra.
+- **Embedders** use `@cell/contract` and the public entry points of `@cell/executor` and `@cell/backends`, never their internals. The service surface is the public handlers of `@cell/node`. **llamactl** owns the tRPC and SSH forced-command adapters, including the pinned HTTPS, SSE and authenticated SSH boundaries. It provisions the node's verification configuration and exec key, supplies trusted transport identity and host gate measurements to the handlers, and owns fleet inventory and placement. The fleet's control-credential issuing authority holds the signing keys separately from the node-local embedder role. cell never imports llamactl or penumbra.
 - **Standalone** will use the same transport boundary with static configuration and local host measurements. The known single-host custody exception is described in [ADR 0006](adr/0006-close-node-service-contract.md).
 
 ## Failure and observability

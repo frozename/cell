@@ -10,6 +10,8 @@ import { workspaceHelperMain } from "#linux-workspace-helper";
 import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
+const darwinExclusiveRename = { symbol: "renameatx_np", flag: 0x4 }; // RENAME_EXCL
+
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
   const darwin = suffix === "dylib";
   return new WorkspaceFilesystem({
@@ -19,6 +21,7 @@ function zeroSpaceFilesystem(): WorkspaceFilesystem {
     atRemoveDir: darwin ? 0x80 : 0x200,
     atNoFollow: darwin ? 0x20 : 0x100,
     linkHandle: darwin ? 0x200000 : 0x200000 | constants.O_NOFOLLOW,
+    exclusiveRename: darwin ? darwinExclusiveRename : { symbol: "renameat2", flag: 1 },
     freeSpace: () => Promise.resolve({ bavail: 0n, bsize: 4096n, ffree: 0n }),
   });
 }
@@ -34,6 +37,7 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           atRemoveDir: 0x80,
           atNoFollow: 0x20,
           linkHandle: 0x200000, // O_SYMLINK
+          exclusiveRename: darwinExclusiveRename,
           freeSpace: async (
             _parentFd,
             path,
@@ -185,7 +189,7 @@ function inspectionFault(fs: WorkspaceFilesystem, scenario: string | undefined):
   }
 }
 
-const portableInspect: typeof inspectWorkspace = async (fs, path) => {
+const portableInspect: typeof inspectWorkspace = async (fs, path, _budget, _write, mode) => {
   const scenario = Bun.argv[5];
   inspectionFault(fs, scenario);
   if (scenario === "inspection-device" || scenario === "inspection-mount") {
@@ -218,6 +222,7 @@ const portableInspect: typeof inspectWorkspace = async (fs, path) => {
           await Bun.write(Bun.stdout, chunk);
         }
       : undefined,
+    mode,
   );
 };
 
@@ -240,6 +245,29 @@ function traceDirectories(fs: WorkspaceFilesystem, trace: string, onEntry: () =>
         await appendFile(trace, `close ${id}\n`);
       },
     };
+  };
+}
+
+function recordHeaderInput(): { read: () => ReadableStream<Uint8Array>; close: () => void } {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const sink = join(dirname(path), "helper-stdin");
+  return {
+    read: (): ReadableStream<Uint8Array> => {
+      const upstream = Bun.stdin.stream().getReader();
+      return new ReadableStream<Uint8Array>({
+        async pull(controller): Promise<void> {
+          const item = await upstream.read();
+          if (item.done) {
+            controller.close();
+            return;
+          }
+          await appendFile(sink, item.value);
+          controller.enqueue(item.value);
+        },
+      });
+    },
+    close: (): void => undefined,
   };
 }
 
@@ -295,7 +323,12 @@ function tracedRemoval(
 
 if (import.meta.main) {
   const scenario = Bun.argv[5];
-  const input = scenario?.startsWith("removal-cancel-") === true ? fixtureInput() : undefined;
+  const input =
+    scenario === "record-header"
+      ? recordHeaderInput()
+      : scenario?.startsWith("removal-cancel-") === true
+        ? fixtureInput()
+        : undefined;
   await workspaceHelperMain(
     () => {
       const fs = portableWorkspaceFilesystem();

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -182,6 +182,109 @@ test("runs the primary under dash when memory.peak cannot be opened", async () =
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// These mirror the relay poll bound in exec-wrapper.ts: at most RELAY_POLL_MAX_TICKS
+// ticks of RELAY_POLL_TICK_S seconds each, so a clean exit must finish well under
+// RELAY_GRACE_S of wrapper sleep. The test counts the sleeps through a PATH shim
+// instead of timing them, so runner speed cannot flake the bound.
+const RELAY_POLL_MAX_TICKS = 20;
+const RELAY_POLL_TICK_S = 0.01;
+const RELAY_GRACE_S = RELAY_POLL_MAX_TICKS * RELAY_POLL_TICK_S;
+
+// Kills: a fixed post-exit sleep pays the full relay grace even when the relays already exited.
+test("returns promptly after a clean exit without waiting out the relay grace", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-grace-"));
+  try {
+    const wrapper = EXEC_WRAPPER.replaceAll(
+      "/sys/fs/cgroup/cpu.stat",
+      join(root, "cpu.stat"),
+    ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+    const sleepLog = join(root, "sleep.log");
+    const realSleep = Bun.which("sleep", { PATH: "/usr/bin:/bin" });
+    if (realSleep === null) throw new Error("sleep not found on the test PATH");
+    const shimDir = join(root, "bin");
+    await mkdir(shimDir);
+    const shimPath = join(shimDir, "sleep");
+    await writeFile(
+      shimPath,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${sleepLog}'\nexec '${realSleep}' "$@"\n`,
+    );
+    await chmod(shimPath, 0o755);
+    for (const shell of ["/bin/sh", "/bin/dash"]) {
+      await writeFile(sleepLog, "");
+      const result = await runPodmanProcess({
+        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo hi"],
+        env: { PATH: `${shimDir}:/usr/bin:/bin` },
+        metricsMarker: "nonce",
+        streamsClosedMarker: "nonce:streams-closed",
+        timeoutMs: 3000,
+      });
+      expect(result.code).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+      expect(new TextDecoder().decode(result.stderr)).not.toContain("streams-closed");
+      const sleepSeconds = (await readFile(sleepLog, "utf8"))
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => Number(line));
+      expect(sleepSeconds.length).toBeLessThan(RELAY_POLL_MAX_TICKS);
+      expect(sleepSeconds.reduce((total, seconds) => total + seconds, 0)).toBeLessThan(
+        RELAY_GRACE_S,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// The descendant holds the relay FIFO for this long; the wrapper's relay bound counts
+// iterations, so its wall time scales with process-spawn latency on the runner. The
+// test therefore asserts the bound fires before the descendant's hold ends, not under
+// a fixed wall-clock margin.
+const DESCENDANT_HOLD_S = 10;
+const DESCENDANT_HOLD_MS = DESCENDANT_HOLD_S * 1000;
+// The process timeout can never stand in for the relay bound being proven.
+const PROCESS_TIMEOUT_ALLOWANCE_MS = 5_000;
+
+// Kills: a descendant holding a relay FIFO open ends the drain before the relay bound.
+test(
+  "still bounds and marks streams held open by a descendant",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "cell-grace-bound-"));
+    try {
+      const wrapper = EXEC_WRAPPER.replaceAll(
+        "/sys/fs/cgroup/cpu.stat",
+        join(root, "cpu.stat"),
+      ).replaceAll("/sys/fs/cgroup/memory.peak", join(root, "memory.peak"));
+      for (const shell of ["/bin/sh", "/bin/dash"]) {
+        const startedAt = performance.now();
+        const result = await runPodmanProcess({
+          argv: [
+            shell,
+            "-c",
+            wrapper,
+            "cell-exec",
+            "nonce",
+            "/bin/sh",
+            "-c",
+            `(sleep ${String(DESCENDANT_HOLD_S)}) & echo hi`,
+          ],
+          env: { PATH: "/usr/bin:/bin" },
+          metricsMarker: "nonce",
+          streamsClosedMarker: "nonce:streams-closed",
+          timeoutMs: DESCENDANT_HOLD_MS + PROCESS_TIMEOUT_ALLOWANCE_MS,
+        });
+        const elapsed = performance.now() - startedAt;
+        expect(elapsed).toBeLessThan(DESCENDANT_HOLD_MS);
+        expect(result.streamsClosedByBound).toBe(true);
+        expect(result.code).toBe(0);
+        expect(new TextDecoder().decode(result.stdout)).toBe("hi\n");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  2 * (DESCENDANT_HOLD_MS + PROCESS_TIMEOUT_ALLOWANCE_MS),
+);
 
 // Kills: memory peak is read without resetting and retaining the cgroup file descriptor.
 test("resets memory peak on the descriptor used to read the invocation peak", () => {

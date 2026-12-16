@@ -2,7 +2,7 @@ import type { DependencyFetchRequest } from "@cell/backends";
 import type { DependencyPreparer, RunPrepareContext, WorkspaceApplier } from "@cell/executor";
 
 import { runPrepare, TupleLocks } from "@cell/executor";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,10 @@ import { getgid, getuid } from "node:process";
 import { leaseMountsReason, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, encoder, registry, signal, store } from "../linux/dependency-fixtures.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -101,12 +105,14 @@ async function podman(args: readonly string[], expectedCode = 0): Promise<string
 const leases = new Set<string>();
 
 beforeAll(async () => {
+  if (!ready) return;
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
 });
 
 afterAll(async () => {
+  if (!ready) return;
   for (const leaseId of leases) {
     await backend.releaseUnit(leaseId);
     await backend.removeWorkspaceTree(leaseId);

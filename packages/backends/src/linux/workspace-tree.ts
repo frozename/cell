@@ -135,3 +135,50 @@ export async function workspaceTreeAction(
   if (action === "remove-tree") await fs.syncDirectory(parentFd);
   return 0;
 }
+
+/**
+ * Same-device rename of one direct child of the workspace root. `adopt-tree`
+ * renames `<root>/<from>` to `<root>/<to>`; `quarantine-tree` renames it to
+ * `<root>/.quarantine/<from>`, creating `.quarantine` mode 0700 when missing.
+ * An existing target, even one created concurrently, or any non-directory
+ * source leaf is refused, and links are never followed. Reserved names fail isSafeId before any lookup.
+ */
+export async function workspaceMoveAction(
+  fs: WorkspaceFilesystem,
+  parentFd: number,
+  parentPath: string,
+  action: "adopt-tree" | "quarantine-tree",
+  ids: string[],
+  command: TreeCommand,
+): Promise<number> {
+  const [from, to] = ids;
+  if (from === undefined || !isSafeId(from) || (to !== undefined && !isSafeId(to)))
+    throw new SyncReject();
+  if (action === "adopt-tree" && to === undefined) throw new SyncReject();
+  if (action === "quarantine-tree" && ids.length !== 1) throw new SyncReject();
+  const sourceFd = fs.childDirectory(parentFd, from);
+  if (sourceFd === undefined) throw new SyncReject();
+  try {
+    await fs.assertSameDevice(parentFd, sourceFd);
+    const targetFd = action === "adopt-tree" ? parentFd : await fs.quarantineDirectory(parentFd);
+    const target = action === "adopt-tree" ? String(to) : from;
+    try {
+      const existing = fs.probeEntry(targetFd, target);
+      if (existing !== undefined) {
+        fs.closeFd(existing);
+        throw new SyncReject();
+      }
+      await assertUnmounted(command, `${parentPath}/${from}`);
+      // The probe is only an early refusal: a target created after it (a fresh
+      // workspace racing a late helper) must still never be replaced.
+      fs.moveEntryExclusive(parentFd, from, targetFd, target);
+      await fs.syncDirectory(targetFd);
+      if (targetFd !== parentFd) await fs.syncDirectory(parentFd);
+    } finally {
+      if (targetFd !== parentFd) fs.closeFd(targetFd);
+    }
+  } finally {
+    fs.closeFd(sourceFd);
+  }
+  return 0;
+}

@@ -13,6 +13,7 @@ interface ExposureContext {
   readonly lifecycle: ContainerLifecycle;
   readonly teardown: LeaseTeardown;
   readonly suspended: Set<string>;
+  readonly managedViews: Map<string, Set<string>>;
 }
 
 type Exposure = Pick<DependencyPreparer, "suspend" | "expose" | "currentViews">;
@@ -56,6 +57,13 @@ export function dependencyExposure(
   };
   const reconcile = async (next: readonly string[]): Promise<void> => {
     const retained = new Set(next);
+    // Add incoming views before the mountpoint edit so no replacement can bind
+    // a member that removal treats as ordinary content. The set is reset to
+    // `bound` on every container replacement: a detached member must be
+    // removable again, and over-protecting it would refuse removals forever.
+    const views = ctx.managedViews.get(leaseId) ?? new Set<string>();
+    for (const path of next) views.add(path);
+    ctx.managedViews.set(leaseId, views);
     const result = await runDependencyHelper(commands, "mountpoints", [workspace], {
       body: { remove: bound.filter((path) => !retained.has(path)), require: next },
     });
@@ -78,6 +86,7 @@ export function dependencyExposure(
     }
     mounted = views;
     bound = next;
+    ctx.managedViews.set(leaseId, new Set(next));
     ctx.suspended.delete(leaseId);
   };
   const restorePlaceholder = async (): Promise<void> => {

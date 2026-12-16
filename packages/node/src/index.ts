@@ -18,6 +18,7 @@ export type {
   ControlEventsRequest,
   ControlPlane,
   ControlPlaneDependencies,
+  ControlPreemptResult,
   ControlRequest,
   ControlResult,
   ControlUnitLease,

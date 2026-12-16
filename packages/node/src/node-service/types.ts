@@ -12,6 +12,8 @@ import type {
   DependencyRetentionOwner,
 } from "../dependency-collection.js";
 import type { WorkspaceRetentionPolicy } from "../workspace-gc.js";
+import type { WorkspaceAdoptEvent, WorkspaceReuseStorageGate } from "./workspace-adopt.js";
+import type { WorkspaceReuse } from "./workspace-provision.js";
 
 export type NodeServiceDataPlaneConfig = {
   /** Absolute sandbox path and toolchains verified inside the selected backend. */
@@ -36,7 +38,24 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   runtimeOptions?(
     lease: ControlUnitLease,
   ): Pick<IsolationLeaseOptions, "image" | "workspaceStorageRemaining">;
-} & Pick<DataPlaneDependencies, "bodyBudgetBytes" | "readDeadlineMs">;
+  /**
+   * Cross-lease workspace reuse, default off. `revalidate-only` records the
+   * donor verdict without adopting; `on` adopts after a clean or drift verdict
+   * and quarantines tainted or unproven donors.
+   */
+  readonly workspaceReuse?: WorkspaceReuse;
+  /** Storage isolation gate for reuse (#151); absent means report mode, reuse allowed. */
+  readonly workspaceReuseStorage?: WorkspaceReuseStorageGate;
+  /** Node-internal adoption telemetry; never a lease event or wire event. */
+  readonly onWorkspaceAdopt?: (event: WorkspaceAdoptEvent) => void;
+} & Pick<
+    DataPlaneDependencies,
+    | "bodyBudgetBytes"
+    | "bodyBudgetPerClientBytes"
+    | "bodyMinBytesPerSecond"
+    | "bodyRateGraceMs"
+    | "readDeadlineMs"
+  >;
 
 export type NodeService = {
   readonly control: ControlPlane;

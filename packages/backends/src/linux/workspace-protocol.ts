@@ -13,6 +13,8 @@ import {
   SyncUnavailable,
 } from "@cell/executor";
 
+import { dependencyMemberPath } from "./paths.js";
+
 export type RemainingStorage = NonNullable<IsolationLeaseOptions["workspaceStorageRemaining"]>;
 
 export type InstallEntry = {
@@ -30,6 +32,7 @@ export interface WorkspaceBatch {
   readonly remove: readonly string[];
   readonly install: readonly InstallEntry[];
   readonly bytes: number;
+  readonly managedViews: readonly string[];
 }
 
 export interface WorkspaceUpload {
@@ -132,20 +135,30 @@ export function workspaceUpload(
   return { remove: [...paths], install, bytes };
 }
 
+function managedView(value: unknown): value is string {
+  return typeof value === "string" && dependencyMemberPath(value) && validPaths([value]);
+}
+
 export function parseBatch(value: unknown): WorkspaceBatch {
   if (
     !record(value) ||
-    Object.keys(value).length !== 3 ||
+    Object.keys(value).length !== 4 ||
     !Array.isArray(value["remove"]) ||
     !Array.isArray(value["install"]) ||
+    !Array.isArray(value["managedViews"]) ||
     value["remove"].length > maxBatchEntries ||
-    value["install"].length > maxBatchEntries
+    value["install"].length > maxBatchEntries ||
+    value["managedViews"].length > maxBatchEntries
   )
     throw new SyncReject();
   const remove: unknown[] = value["remove"];
   const raw: unknown[] = value["install"];
+  const views: unknown[] = value["managedViews"];
   if (!remove.every((path): path is string => typeof path === "string") || !validPaths(remove))
     throw new SyncReject();
+  // A missing or malformed view list fails closed: defaulting to empty would
+  // let a requested removal rmdir a live dependency-view mount point.
+  if (!views.every(managedView) || new Set(views).size !== views.length) throw new SyncReject();
   const install = raw.map(installEntry);
   const bytes = install.reduce((total, entry) => total + entry.size, 0);
   if (
@@ -154,7 +167,12 @@ export function parseBatch(value: unknown): WorkspaceBatch {
     !validPaths(install.map(({ path }) => path))
   )
     throw new SyncReject();
-  return { remove: remove.sort((a, b) => comparePaths(b, a)), install, bytes };
+  return {
+    remove: remove.sort((a, b) => comparePaths(b, a)),
+    install,
+    bytes,
+    managedViews: views,
+  };
 }
 
 export function frameLength(size: number): Uint8Array {

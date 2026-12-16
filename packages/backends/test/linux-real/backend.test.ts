@@ -3,7 +3,7 @@ import type { ExecOptions, ExecResult, IsolationUnit } from "@cell/executor";
 
 import { backendsForPlatform } from "@cell/backends";
 import { runExec, selectBackend } from "@cell/executor";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { Buffer } from "node:buffer";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +13,10 @@ import { getgid, getuid } from "node:process";
 import { LinuxContainerBackend } from "#linux-backend";
 
 import { verifyLeaseRuntime } from "./lease-runtime-case.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
+
+const ready = await realPodmanGate();
+const test = realPodmanTest(ready);
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -141,6 +145,7 @@ function reportCleanupFailure(operation: string, error: unknown): void {
 }
 
 beforeAll(async () => {
+  if (!ready) return;
   await mkdir(workspaceRoot, { recursive: true });
   await mkdir(dependencyRoot, { recursive: true });
   await mkdir(join(root, "podman", "home"), { recursive: true });
@@ -152,6 +157,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (!ready) return;
   for (const leaseId of leases) {
     try {
       await backend.releaseUnit(leaseId);
@@ -174,6 +180,7 @@ test("rootless Podman probe reports availability and its failure reason", async 
   const probe = await backend.probe();
   expect(probe.available, probe.detail).toBe(true);
   expect(probe.detail).toBe("rootless Podman with cgroup v2");
+  expect(probe.storageLimit).toBeOneOf(["enforced", "separated", "unenforced"]);
 }, 60_000);
 
 // Kills: the Linux backend fails to create, start, or execute in a fresh rootless unit.
@@ -182,6 +189,18 @@ test("rootless Podman creates, starts, and executes a unit", async () => {
   expect((await exec("exec", ["/bin/printf", "ready"])).stdout).toEqual(
     new TextEncoder().encode("ready"),
   );
+}, 60_000);
+
+// Kills: allowlisted client environment reaches the container only through Podman's environment.
+test("rootless Podman delivers allowlisted environment to the exec", async () => {
+  await startLease("env", "check");
+  const result = await backend.execUnit({
+    ...request("env", "env-inv"),
+    argv: ["/usr/bin/printenv", "CI"],
+    env: { CI: "env-file-value" },
+  });
+  expect(result.code).toBe(0);
+  expect(result.stdout).toEqual(new TextEncoder().encode("env-file-value\n"));
 }, 60_000);
 
 // Kills: the production exec wrapper redirects Podman inline stdin away from the user command.

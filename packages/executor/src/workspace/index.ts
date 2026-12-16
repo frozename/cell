@@ -1,6 +1,13 @@
 export { classifyInspection, type InspectedEntry } from "./inspection.js";
 export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
+export { revalidateWorkspaceTree, type RevalidationRow } from "./revalidation.js";
+export type {
+  WorkspaceRevalidation,
+  WorkspaceRevalidationRequest,
+  WorkspaceTaintReason,
+  WorkspaceUnprovenReason,
+} from "./sync-types.js";
 export {
   type ArchiveEntry,
   type ArchiveReader,

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 
 import type { RunClientDependencies } from "./client-api.js";
 import type { ClientFileSystem } from "./client-filesystem.js";
+import type { ClientCapturedSource } from "./client-local.js";
 
 import { createControl } from "./client-control.js";
 import { createLocal } from "./client-local.js";
@@ -45,6 +46,10 @@ export type ClientDependencyOptions = Pick<
   readonly acquireSlackMs?: number;
   readonly identityFile: string;
   readonly gitBinary?: string;
+  /** Immutable copy of the enrolled worktree's source. Enrollment is still matched
+   * against the runClient --worktree argument; source bytes come only from
+   * capturedSource.root and Git is never consulted. */
+  readonly capturedSource?: ClientCapturedSource;
 };
 
 export type TransportTiming = Required<
@@ -93,15 +98,27 @@ function validateStateDir(path: string): string {
 
 /**
  * Wire runClient to one embedder-selected node. State lives in client.json:
- * { client, repositories: [{ worktree, repoKey, untracked? }], execEnv? }.
+ * { client, repositories: [{ worktree, repoKey?, untracked? }], execEnv? }.
  * Repository keys are opaque, worktree paths absolute, and untracked defaults
  * to an empty list of exact paths. execEnv supplies explicit name/value pairs
  * (empty by default) and is never resolved from the host environment.
+ * repoKey is optional: when omitted, readLocal derives a stable key from the
+ * origin remote (or the sole configured remote) and the repository's root
+ * commit, reading only local Git state. There is no key — and so no reuse —
+ * when the repository has no usable remote, its remotes are ambiguous, the
+ * clone is shallow or empty, or capturedSource is in use.
  * A remote-heavy.disabled entry in stateDir disables the client before source reads.
+ * With capturedSource, readLocal still matches enrollment by the runClient --worktree
+ * argument but snapshots bytes only from capturedSource.root under the supplied
+ * inventory; Git is never consulted.
  */
 export function createClientDependencies(options: ClientDependencyOptions): RunClientDependencies {
   const stateDir = validateStateDir(options.stateDir);
   const timing = transportTiming(options);
+  const captured =
+    options.capturedSource === undefined
+      ? undefined
+      : { ...options.capturedSource, root: absolutePath(options.capturedSource.root) };
   return {
     control: createControl({ ...options.nodes[0] }, timing),
     connect: createConnect({
@@ -111,7 +128,12 @@ export function createClientDependencies(options: ClientDependencyOptions): RunC
       sshBinary: absolutePath(options.sshBinary),
       identityFile: absolutePath(options.identityFile),
     }),
-    readLocal: createLocal(options.fs, stateDir, absolutePath(options.gitBinary ?? "/usr/bin/git")),
+    readLocal: createLocal(
+      options.fs,
+      stateDir,
+      absolutePath(options.gitBinary ?? "/usr/bin/git"),
+      captured,
+    ),
     disabled: false,
     nowEpochS: () => Math.floor(Date.now() / 1000),
     sleep: (milliseconds) => Bun.sleep(milliseconds),

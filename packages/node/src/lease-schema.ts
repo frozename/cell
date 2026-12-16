@@ -17,6 +17,7 @@ import {
 } from "@cell/contract";
 
 import { MIGRATE_OUTBOX_CURSORS } from "./lease-events-sql.js";
+import { LeaseStoreError } from "./lease-store-error.js";
 import { immediate } from "./lease-transactions.js";
 
 const WORKSPACE_COLUMNS = `
@@ -119,7 +120,59 @@ const MIGRATIONS = [
     cacheKey TEXT NOT NULL CHECK (length(cacheKey) = 64),
     members TEXT NOT NULL CHECK (json_valid(members) AND json_type(members) = 'array')
   ) STRICT;`,
+  // Reuse bookkeeping lives on leases because its rows outlive the lease: the
+  // workspaces row is deleted at end and a workspace_gc row is a GC claim.
+  // Rows that ended before this bookkeeping existed cannot prove their tree is
+  // untouched, so the backfill marks every non-active row tainted and they are
+  // never adoptable. NULL means "not set".
+  `ALTER TABLE leases ADD COLUMN movedTo TEXT;
+  ALTER TABLE leases ADD COLUMN adoptedAtS INTEGER;
+  ALTER TABLE leases ADD COLUMN tainted INTEGER CHECK (tainted IN (0, 1));
+  ALTER TABLE leases ADD COLUMN needsRevalidation INTEGER CHECK (needsRevalidation IN (0, 1));
+  UPDATE leases SET tainted = 1 WHERE state <> 'active';
+  CREATE INDEX leases_reuse ON leases (client, kind, workspaceKey, endedAtS DESC, id DESC)
+    WHERE workspaceOwned = 1;`,
+  // Quarantine purge backoff: a tree whose removal keeps failing waits until
+  // nextAtS between passes and is parked as stuck after the attempt cap. A
+  // quarantined row's lease-name remainder has its own receipt, credited once.
+  // A retained workspaces row keeps the member views its lease last bound, the
+  // only mountpoints revalidation may accept, and loses them with the row. A workspace_move row names a tree
+  // whose move helper has not been confirmed dead; GC leaves the name alone and
+  // counts the passes that could not locate it. A workspace_donor_usage row
+  // caches an ended donor's measured size, so an over-quota donor is not
+  // re-walked on every acquire on its key.
+  `CREATE TABLE IF NOT EXISTS workspace_purge (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    attempts INTEGER NOT NULL CHECK (attempts >= 1),
+    nextAtS INTEGER NOT NULL,
+    stuck INTEGER NOT NULL CHECK (stuck IN (0, 1))
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS workspace_remainder (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    state TEXT NOT NULL CHECK (state IN ('removing', 'reaped', 'absent')),
+    bytes INTEGER CHECK (bytes >= 0),
+    inodes INTEGER CHECK (inodes >= 0),
+    atS INTEGER NOT NULL,
+    CHECK ((state IN ('removing', 'reaped')) = (bytes IS NOT NULL AND inodes IS NOT NULL))
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS workspace_views (
+    leaseId TEXT PRIMARY KEY REFERENCES workspaces(leaseId) ON DELETE CASCADE,
+    views TEXT NOT NULL CHECK (json_valid(views) AND json_type(views) = 'array')
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS workspace_move (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    atS INTEGER NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS workspace_donor_usage (
+    leaseId TEXT PRIMARY KEY REFERENCES leases(id),
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    inodes INTEGER NOT NULL CHECK (inodes >= 0),
+    atS INTEGER NOT NULL
+  ) STRICT;`,
 ];
+
+export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
 const EXPIRY_REASONS = [
@@ -177,6 +230,10 @@ type RawLease = Omit<StoredLease, "cleanupPending" | "admission" | "grant"> & {
   preemptible: unknown;
   endedAtS: unknown;
   workspaceOwned: unknown;
+  movedTo: unknown;
+  adoptedAtS: unknown;
+  tainted: unknown;
+  needsRevalidation: unknown;
   tag: unknown;
   workspaceKey: unknown;
   limits: unknown;
@@ -325,6 +382,10 @@ export function parseLease(row: unknown): StoredLease {
     preemptible,
     endedAtS: _endedAtS,
     workspaceOwned: _workspaceOwned,
+    movedTo: _movedTo,
+    adoptedAtS: _adoptedAtS,
+    tainted: _tainted,
+    needsRevalidation: _needsRevalidation,
     tag,
     workspaceKey,
     limits,
@@ -393,17 +454,27 @@ export function parseEvent(row: unknown): LeaseEvent {
 function schemaVersion(db: Database): number {
   const row: unknown = db.query("PRAGMA user_version").get();
   if (!isRecord(row) || !isInteger(row["user_version"]) || row["user_version"] < 0) {
-    throw new Error("Invalid lease database schema version");
+    throw new LeaseStoreError(
+      "schema-version-invalid",
+      "Invalid lease database schema version",
+      undefined,
+      LEASE_SCHEMA_VERSION,
+    );
   }
   const version = row["user_version"];
-  if (version > MIGRATIONS.length) {
-    throw new Error(`Unsupported lease database schema version ${String(version)}`);
+  if (version > LEASE_SCHEMA_VERSION) {
+    throw new LeaseStoreError(
+      "schema-newer-than-build",
+      `Unsupported lease database schema version ${String(version)}`,
+      version,
+      LEASE_SCHEMA_VERSION,
+    );
   }
   return version;
 }
 
 export function migrate(db: Database): void {
-  if (schemaVersion(db) === MIGRATIONS.length) {
+  if (schemaVersion(db) === LEASE_SCHEMA_VERSION) {
     return;
   }
   immediate(db, () => {

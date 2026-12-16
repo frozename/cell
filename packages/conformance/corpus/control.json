@@ -69,7 +69,8 @@
       "negative": {
         "overbooked-slots": { "at": ["pool", "slots", "used"], "value": 5 },
         "missing-scratch-idle-ttl": { "at": ["classes", 1, "idleTtlS"] },
-        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "latest" }
+        "invalid-toolchain": { "at": ["toolchains", "bun", 0], "value": "latest" },
+        "host-os-flavour-mismatch": { "at": ["os"], "value": "darwin" }
       }
     },
     "disabled": {
