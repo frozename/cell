@@ -2,7 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import { join } from "node:path";
 
-import type { LinuxBackendProbe, StorageIsolation } from "./types.js";
+import type { LinuxBackendProbe, StorageIsolation, StorageLimitStatus } from "./types.js";
 
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
 import { podmanCreateArgv } from "./paths.js";
@@ -16,6 +16,7 @@ import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import {
+  SLOT_QUOTA_REQUIRED_DETAIL,
   STORAGE_ISOLATION_REQUIRED_DETAIL,
   storageLimitStatus,
   type StorageProber,
@@ -46,6 +47,7 @@ interface ProbeOptions {
   readonly dependencyCacheRoot: string;
   readonly storageIsolation: StorageIsolation;
   readonly storageProber: StorageProber;
+  readonly workspaceSlots: readonly string[] | undefined;
   readonly cgroupParentSlice: string | undefined;
   readonly identityProvider: () => { readonly uid: number; readonly gid: number };
   readonly serviceUid: number;
@@ -86,9 +88,10 @@ export class LinuxProbe {
         workspaceRoot: this.options.workspaceRoot,
         cacheRoot: this.options.dependencyCacheRoot,
         graphRoot: this.options.storageRoot,
+        slots: this.options.workspaceSlots,
       });
-      if (this.options.storageIsolation === "required" && storageLimit === "unenforced")
-        return { available: false, detail: STORAGE_ISOLATION_REQUIRED_DETAIL, storageLimit };
+      const storageRefusal = this.storageRefusal(storageLimit);
+      if (storageRefusal !== undefined) return storageRefusal;
       const probeImage = [...this.options.images][0];
       if (!isDigestImage(probeImage)) return { available: false, detail: UNAVAILABLE };
       const probeId = this.options.idSource();
@@ -100,6 +103,18 @@ export class LinuxProbe {
       const detail = error instanceof Error ? error.message : UNAVAILABLE;
       return { available: false, detail: detail.slice(0, 4096) };
     }
+  }
+
+  /**
+   * The storage gate: a configured slot pool only keeps its leases bounded under enforced project
+   * quota, and required isolation refuses a shared filesystem without active quota.
+   */
+  private storageRefusal(storageLimit: StorageLimitStatus): LinuxBackendProbe | undefined {
+    if (this.options.workspaceSlots !== undefined && storageLimit !== "enforced")
+      return { available: false, detail: SLOT_QUOTA_REQUIRED_DETAIL, storageLimit };
+    if (this.options.storageIsolation === "required" && storageLimit === "unenforced")
+      return { available: false, detail: STORAGE_ISOLATION_REQUIRED_DETAIL, storageLimit };
+    return undefined;
   }
 
   private async probeUnit(image: string, probeId: string): Promise<LinuxBackendProbe> {

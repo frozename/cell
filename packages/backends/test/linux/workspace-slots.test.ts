@@ -18,6 +18,11 @@ async function bindings(root: string): Promise<Record<string, string>> {
   return (record as { bindings: Record<string, string> }).bindings;
 }
 
+/** Provisioning creates the slot directories before any lease binds; the tests mirror that step. */
+async function provision(root: string, names: readonly string[] = slots): Promise<void> {
+  for (const slot of names) await mkdir(join(root, "workspaces", slot), { recursive: true });
+}
+
 // Kills: an empty, duplicate, hidden or reserved pool name slipping through to provisioning.
 test("a slot pool must be non-empty, unique and safely named", async () => {
   for (const requested of [
@@ -42,6 +47,7 @@ test("a slot pool must be non-empty, unique and safely named", async () => {
 test("each lease is bound to one slot and keeps its stage inside it", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     const first = await state.backend.createWorkspace("lease-a", "slot-1");
     const second = await state.backend.createWorkspace("lease-b", "slot-0");
     expect(first).toBe(join(state.root, "workspaces", "slot-1", "workspace"));
@@ -79,6 +85,7 @@ test("each lease is bound to one slot and keeps its stage inside it", async () =
 test("concurrent allocations never share a slot", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     const backend = state.backend;
     const ids = ["lease-0", "lease-1", "lease-2", "lease-3"];
     const allocated = await Promise.allSettled(ids.map((id) => backend.createWorkspace(id)));
@@ -99,6 +106,7 @@ test("concurrent allocations never share a slot", async () => {
 test("createLease accepts only the workspace bound to the lease", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     const backend = state.backend;
     const other = await backend.createWorkspace("lease-b", "slot-1");
     const workspace = await backend.createWorkspace("lease-a", "slot-0");
@@ -134,6 +142,7 @@ test("createLease accepts only the workspace bound to the lease", async () => {
 test("workspace measurement and removal walk the bound slot tree", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     const { backend, root, argvLog } = state;
     await backend.createWorkspace("lease-a", "slot-1");
     const slot = await realpath(join(root, "workspaces", "slot-1"));
@@ -163,6 +172,7 @@ test("workspace measurement and removal walk the bound slot tree", async () => {
 test("an unbound lease has no slot tree to measure or remove", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     const backend = state.backend;
     expect(await rejectionReason(backend.measureWorkspaceTree("lease-x"))).toContain(
       "no workspace slot binding",
@@ -185,6 +195,7 @@ test("an unbound lease has no slot tree to measure or remove", async () => {
 test("a unit workspace is created inside a slot", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
+    await provision(state.root);
     await state.backend.createUnit({
       leaseId: "unit-0",
       kind: "check",
@@ -195,6 +206,31 @@ test("a unit workspace is created inside a slot", async () => {
       true,
     );
     expect(await bindings(state.root)).toEqual({ "unit-0": "slot-0" });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the backend creating a slot directory itself, which could never carry a project quota.
+test("binding refuses a slot directory provisioning never created", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    // No slot directory exists yet: an explicit slot is refused and the pool stays exhausted.
+    expect(await rejectionReason(state.backend.createWorkspace("lease-a", "slot-1"))).toContain(
+      "not provisioned",
+    );
+    expect(await rejectionReason(state.backend.createWorkspace("lease-b"))).toContain("exhausted");
+    // A refused allocation persists no binding at all.
+    expect(
+      await rejectionReason(
+        readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json")),
+      ),
+    ).toContain("ENOENT");
+    // Once provisioning creates the directory, the same slot binds normally.
+    await mkdir(join(state.root, "workspaces", "slot-1"), { recursive: true });
+    expect(await state.backend.createWorkspace("lease-a", "slot-1")).toBe(
+      join(state.root, "workspaces", "slot-1", "workspace"),
+    );
   } finally {
     await cleanup(state.root);
   }

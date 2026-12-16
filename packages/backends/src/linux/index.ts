@@ -43,6 +43,7 @@ export {
 export {
   defaultStorageProber,
   mountHasProjectQuota,
+  SLOT_QUOTA_REQUIRED_DETAIL,
   STORAGE_ISOLATION_REQUIRED_DETAIL,
   storageLimitStatus,
   type StorageProber,

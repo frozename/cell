@@ -11,6 +11,7 @@ test("linux backend export surface is unchanged", () => {
     "FetchUnit",
     "LeaseTeardown",
     "LinuxContainerBackend",
+    "SLOT_QUOTA_REQUIRED_DETAIL",
     "STORAGE_ISOLATION_REQUIRED_DETAIL",
     "createHelperLauncher",
     "defaultStorageProber",

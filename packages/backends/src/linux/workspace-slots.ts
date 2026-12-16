@@ -1,6 +1,6 @@
-import type { Dirent } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 
-import { mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 
 import { confinedIO } from "./dependency-cache.js";
 import { confinedPath, isSafeId } from "./validation.js";
@@ -9,7 +9,9 @@ import { confinedPath, isSafeId } from "./validation.js";
  * A fixed pool of provisioned workspace slot directories. Each slot carries one filesystem
  * project ID with hard block and inode limits assigned by provisioning, so the quota covers the
  * slot's workspace and its staging directory together and a rename never crosses a project
- * boundary. The backend never assigns a project ID: it binds leases to slots that already exist.
+ * boundary. The backend never assigns a project ID and never creates a slot directory: it binds
+ * leases to slots provisioning already created, and a directory the backend created could never
+ * carry a quota.
  */
 export interface WorkspaceSlotBinding {
   readonly slot: string;
@@ -120,11 +122,27 @@ export class WorkspaceSlots {
     };
   }
 
-  /** A slot is free when no lease holds its binding and its workspace holds no residue. */
+  /** True when provisioning created the slot directory. A missing or non-directory slot is not provisioned. */
+  private async provisioned(slot: string): Promise<boolean> {
+    try {
+      const info = await confinedIO<Promise<Stats>, []>(this.root, `${this.root}/${slot}`, stat);
+      return info.isDirectory();
+    } catch (error) {
+      if (isMissing(error)) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * A slot is free when no lease holds its binding, provisioning created its directory, and its
+   * workspace holds no residue. An unprovisioned slot is never free: binding to it could not
+   * enforce the slot's project quota.
+   */
   private async free(bindings: Record<string, string>): Promise<string | undefined> {
     const held = new Set(Object.values(bindings));
     for (const slot of this.slots) {
       if (held.has(slot)) continue;
+      if (!(await this.provisioned(slot))) continue;
       const workspace = this.layout(slot).workspace;
       try {
         const children = await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(
@@ -148,10 +166,12 @@ export class WorkspaceSlots {
   }
 
   /**
-   * Binds a lease to a slot, creating the slot directory and its staging directory on first use.
-   * The workspace directory itself stays uncreated so the caller can create it exclusively.
-   * Binding an already-bound lease returns the same slot, so provisioning is idempotent. An
-   * explicit `slot` must be free, which keeps the binding aligned with the admitted slot.
+   * Binds a lease to a provisioned slot directory. The slot directory must already exist:
+   * provisioning assigns the project ID and its hard limits before any lease binds. The backend
+   * creates only the slot's staging directory; the workspace directory itself stays uncreated so
+   * the caller can create it exclusively. Binding an already-bound lease returns the same slot, so
+   * provisioning is idempotent. An explicit `slot` must be free and provisioned, which keeps the
+   * binding aligned with the admitted slot.
    */
   async allocate(leaseId: string, slot?: string): Promise<WorkspaceSlotBinding> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
@@ -165,12 +185,24 @@ export class WorkspaceSlots {
         throw new Error("workspace slot is already bound to another lease");
       const chosen: string | undefined = slot ?? (await this.free(bindings));
       if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
+      if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
       const layout = this.layout(chosen);
-      await confinedIO(this.root, layout.stage, mkdir, { mode: 0o700, recursive: true });
+      await this.makeStage(layout.stage);
       bindings[leaseId] = chosen;
       await this.write(bindings);
       return layout;
     });
+  }
+
+  /** Creates the slot's staging directory. Provisioning owns the slot directory itself. */
+  private async makeStage(stage: string): Promise<void> {
+    try {
+      await confinedIO(this.root, stage, mkdir, { mode: 0o700, recursive: false });
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EEXIST") return;
+      if (isMissing(error)) throw new Error("workspace slot is not provisioned", { cause: error });
+      throw error;
+    }
   }
 
   /** The persisted binding for a lease, or undefined when the lease never used the slot pool. */

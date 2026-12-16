@@ -11,6 +11,9 @@ import { safeVolumeSource, text } from "./validation.js";
 export const STORAGE_ISOLATION_REQUIRED_DETAIL =
   "storage isolation required: workspace and dependency cache roots share a filesystem with the Podman storage root and no project quota is active";
 
+export const SLOT_QUOTA_REQUIRED_DETAIL =
+  "storage isolation required: workspace slot pool is configured and no enforced project quota covers the slot directories";
+
 export interface StorageProber {
   device(path: string): Promise<bigint>;
   projectQuotaActive(path: string): Promise<boolean>;
@@ -144,19 +147,31 @@ export function mountHasProjectQuota(mountinfo: string, realPath: string): boole
   );
 }
 
+/** True when every configured slot directory sits under enforced project quota. */
+async function slotsQuotaActive(
+  prober: StorageProber,
+  slots: readonly string[] | undefined,
+): Promise<boolean> {
+  if (slots === undefined) return true;
+  const observed = await Promise.all(slots.map((slot) => prober.projectQuotaActive(slot)));
+  return observed.every((active) => active);
+}
+
 export async function storageLimitStatus(
   prober: StorageProber,
   roots: {
     readonly workspaceRoot: string;
     readonly cacheRoot: string;
     readonly graphRoot: string;
+    readonly slots: readonly string[] | undefined;
   },
 ): Promise<StorageLimitStatus> {
-  const [workspaceQuota, cacheQuota] = await Promise.all([
+  const [workspaceQuota, cacheQuota, slotsQuota] = await Promise.all([
     prober.projectQuotaActive(roots.workspaceRoot),
     prober.projectQuotaActive(roots.cacheRoot),
+    slotsQuotaActive(prober, roots.slots),
   ]);
-  if (workspaceQuota && cacheQuota) return "enforced";
+  if (workspaceQuota && cacheQuota && slotsQuota) return "enforced";
   const [workspaceDev, cacheDev, graphDev] = await Promise.all([
     prober.device(roots.workspaceRoot),
     prober.device(roots.cacheRoot),
