@@ -1,5 +1,9 @@
 # cell
 
+<p align="center">
+  <img src="./.github/branding/logo.png" alt="Cell logo" width="640" />
+</p>
+
 **Isolated, leased execution sandboxes behind a small versioned contract.**
 
 `cell` runs commands inside isolated workspaces on a single host. A client acquires a lease for a sandbox kind, syncs files in, runs commands with streamed output, and releases the lease. It is a runtime for clients such as `penumbra` and embedders such as `llamactl`.
