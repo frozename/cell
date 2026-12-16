@@ -154,11 +154,12 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
         ],
-        // Real Podman records tmpfs-size as size=<bytes>; the probe unit sets diskGiB 0.001 (1073742 bytes).
+        // Real Podman records tmpfs-size as size=<bytes>; the probe unit sets diskGiB 0.001
+        // (1073742 bytes), which the backend splits evenly across the two tmpfs mounts.
         Tmpfs: {
-          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=1073742`,
+          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=536871`,
           "/home/sandbox":
-            "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=1073742",
+            "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup,size=536871",
         },
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),

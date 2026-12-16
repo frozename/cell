@@ -36,3 +36,9 @@ Alternatively keep one filesystem and turn on enforced project quota for the two
 The probe reports `"enforced"` only when the covering mount's options show enforced project quota (`prjquota` or `pquota`, not `pqnoenforce`). The mount option alone bounds nothing: operators must actually assign the roots to a project with a limit.
 
 The limit applies to the whole workspace root and the whole cache root, not to one lease. A per-lease quota is a tracked follow-up.
+
+## Tmpfs mounts
+
+The backend mounts `/tmp` and `/home/sandbox` as tmpfs on every lease unit. When a class sets `diskGiB`, its byte budget splits across the two mounts: `/tmp` takes the floor of the split and `/home/sandbox` the remainder, so together they never exceed the budget. `inodes` splits the same way into per-mount inode counts. A class that sets neither keeps the runtime's default mounts.
+
+The probe verifies the applied size from inside the unit with `df`: each mount must report a size within page-granularity slack below its split, and never above it. A runner that ignores or clamps the size beyond that slack makes the probe report unavailable instead of admitting a workload that runs unbounded.

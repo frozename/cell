@@ -128,8 +128,10 @@ export class LinuxProbe {
       pids: 32,
       timeoutS: 5,
       outputMaxBytes: 4096,
-      // Bounds the probe unit's tmpfs mounts so the inspection verifies the size limit is applied.
+      // Bounds the probe unit's tmpfs mounts so create exercises the size and inode options and
+      // the in-unit df check verifies the effective size.
       diskGiB: 0.001,
+      inodes: 4096,
     };
     await makeWorkspaceDirectory(workspace);
     const created = await this.options.run(

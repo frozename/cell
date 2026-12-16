@@ -2,7 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
-import { diskGiBToBytes } from "./disk-quota.js";
+import { diskGiBToBytes, tmpfsMountSizes } from "./disk-quota.js";
 
 interface ProbeMount {
   readonly Type?: string;
@@ -149,11 +149,21 @@ export function sandboxHardeningArgs(args: {
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
-  // Podman's --mount type=tmpfs takes tmpfs-size in bytes; an omitted diskGiB keeps the default mounts.
-  const size =
+  // Podman's --mount type=tmpfs takes tmpfs-size in bytes and tmpfs-nr_inodes in inode counts.
+  // The disk and inode budgets split across the sandbox's two tmpfs mounts, /tmp taking the floor
+  // of the split and /home/sandbox the remainder, so together they never exceed the budget; an
+  // omitted diskGiB or inodes keeps the default mounts.
+  const disk =
     args.limits.diskGiB === undefined
-      ? ""
-      : `,tmpfs-size=${String(diskGiBToBytes(args.limits.diskGiB))}`;
+      ? undefined
+      : tmpfsMountSizes(diskGiBToBytes(args.limits.diskGiB));
+  const inodes = args.limits.inodes === undefined ? undefined : tmpfsMountSizes(args.limits.inodes);
+  const tmpfsOptions = (destination: "/tmp" | "/home/sandbox"): string => {
+    const isTmp = destination === "/tmp";
+    const bytes = isTmp ? disk?.tmp : disk?.home;
+    const entries = isTmp ? inodes?.tmp : inodes?.home;
+    return `${bytes === undefined ? "" : `,tmpfs-size=${String(bytes)}`}${entries === undefined ? "" : `,tmpfs-nr_inodes=${String(entries)}`}`;
+  };
   return [
     "--network=none",
     "--pull=never",
@@ -165,9 +175,9 @@ export function sandboxHardeningArgs(args: {
     args.entrypoint,
     "--init",
     "--mount",
-    `type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev${size}`,
+    `type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev${tmpfsOptions("/tmp")}`,
     "--mount",
-    `type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev${size}`,
+    `type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev${tmpfsOptions("/home/sandbox")}`,
     "--env",
     "HOME=/home/sandbox",
     "--pids-limit",

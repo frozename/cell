@@ -31,23 +31,52 @@ test("mount arguments keep the default tmpfs mounts when no disk limit is set", 
   expect(argv).toContain("type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev");
   expect(argv).toContain("type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev");
   expect(argv.join("\n")).not.toContain("tmpfs-size");
+  expect(argv.join("\n")).not.toContain("tmpfs-nr_inodes");
 });
 
-// Kills: bounding only one tmpfs mount, rounding the byte count wrongly, or dropping the limit.
-test("mount arguments bound both tmpfs mounts with tmpfs-size when diskGiB is set", () => {
+// Kills: bounding only one tmpfs mount, giving both mounts the whole budget, rounding the byte
+// count wrongly, or dropping the limit.
+test("mount arguments split the disk budget across the tmpfs mounts when diskGiB is set", () => {
   const small = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 0.001 } });
   expect(small).toContain(
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=1073742",
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=536871",
   );
   expect(small).toContain(
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=1073742",
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=536871",
   );
   const whole = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 2 } });
   expect(whole).toContain(
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=2147483648",
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=1073741824",
   );
   expect(whole).toContain(
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=2147483648",
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=1073741824",
+  );
+});
+
+// Kills: dropping the inode limit, bounding only one tmpfs mount with it, or splitting the odd
+// count into equal halves.
+test("mount arguments split the inode budget across the tmpfs mounts when inodes is set", () => {
+  const argv = podmanCreateArgv({ ...base, limits: { ...limits, inodes: 4097 } });
+  expect(argv).toContain(
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-nr_inodes=2048",
+  );
+  expect(argv).toContain(
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-nr_inodes=2049",
+  );
+  expect(argv.join("\n")).not.toContain("tmpfs-size");
+});
+
+// Kills: losing one budget when both are set, or emitting the options in an order Podman rejects.
+test("mount arguments carry the split disk and inode budgets together", () => {
+  const argv = podmanCreateArgv({
+    ...base,
+    limits: { ...limits, diskGiB: 0.001, inodes: 4097 },
+  });
+  expect(argv).toContain(
+    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev,tmpfs-size=536871,tmpfs-nr_inodes=2048",
+  );
+  expect(argv).toContain(
+    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev,tmpfs-size=536871,tmpfs-nr_inodes=2049",
   );
 });
 
