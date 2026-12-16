@@ -16,10 +16,10 @@ import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.j
 /** `start` has already proven the backend provisions workspaces; this narrows the type only. */
 function requireBackendWorkspace(
   backend: IsolationBackend,
-): (id: string, slot: string) => Promise<string> {
+): (id: string, slot?: string) => Promise<string> {
   if (backend.createWorkspace === undefined)
     throw new Error("workspace provisioning is unavailable");
-  return async (id: string, slot: string): Promise<string> => {
+  return async (id: string, slot?: string): Promise<string> => {
     if (backend.createWorkspace === undefined)
       throw new Error("workspace provisioning is unavailable");
     return await backend.createWorkspace(id, slot);
@@ -104,7 +104,7 @@ export class RuntimeRegistry {
     const options = this.deps.runtimeOptions?.(lease);
     const provisioned = await provisionWorkspace(
       {
-        createWorkspace: (id: string, slot: string): Promise<string> =>
+        createWorkspace: (id: string, slot?: string): Promise<string> =>
           requireBackendWorkspace(backend)(id, slot),
         setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
         reuse: this.workspaceReuse,

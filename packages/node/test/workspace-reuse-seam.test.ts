@@ -18,7 +18,7 @@ function provisionArgs(
 ): Parameters<typeof provisionWorkspace>[0] {
   return {
     createWorkspace: (id, slot): Promise<string> => {
-      calls.push(`mkdir:${id}:${slot}`);
+      calls.push(`mkdir:${id}:${String(slot)}`);
       return failMkdir
         ? Promise.reject(new Error("mkdir failed"))
         : Promise.resolve(`/workspace/${id}`);
@@ -43,7 +43,56 @@ test("a failed mkdir returns undefined with ownership still unclaimed", async ()
   const calls: string[] = [];
   const provisioned = await provisionWorkspace(provisionArgs("off", calls, true), LEASE);
   expect(provisioned).toBeUndefined();
-  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1:slot-1"]);
+  // The admitted slot is tried first, then one retry in any free slot before giving up.
+  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1:slot-1", "mkdir:lease-1:undefined"]);
+});
+
+// Kills: failing the lease because the admitted slot still holds the previous lease's retained
+// workspace binding, instead of letting the backend place the workspace in a free slot.
+test("a refused admitted slot retries in any free slot", async () => {
+  const calls: string[] = [];
+  const provisioned = await provisionWorkspace(
+    {
+      createWorkspace: (id, slot): Promise<string> => {
+        calls.push(`mkdir:${id}:${String(slot)}`);
+        return slot === undefined
+          ? Promise.resolve(`/workspace/${id}`)
+          : Promise.reject(new Error("workspace slot is already bound to another lease"));
+      },
+      setOwned: (id, owned): void => {
+        calls.push(`owned:${id}:${String(owned)}`);
+      },
+      reuse: "off",
+    },
+    LEASE,
+  );
+  expect(calls).toEqual([
+    "owned:lease-1:false",
+    "mkdir:lease-1:slot-1",
+    "mkdir:lease-1:undefined",
+    "owned:lease-1:true",
+  ]);
+  expect(provisioned).toEqual({ workspaceRoot: "/workspace/lease-1", origin: "fresh" });
+});
+
+// Kills: claiming a workspace the backend could not place anywhere, or retrying past the failure.
+test("a backend that cannot place the workspace anywhere still fails the lease", async () => {
+  const calls: string[] = [];
+  const provisioned = await provisionWorkspace(
+    {
+      createWorkspace: (id, slot): Promise<string> => {
+        calls.push(`mkdir:${id}:${String(slot)}`);
+        return Promise.reject(new Error("workspace slot pool is exhausted"));
+      },
+      setOwned: (id, owned): void => {
+        calls.push(`owned:${id}:${String(owned)}`);
+      },
+      reuse: "off",
+    },
+    LEASE,
+  );
+  expect(provisioned).toBeUndefined();
+  expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1:slot-1", "mkdir:lease-1:undefined"]);
 });
 
 // Kills: a reuse mode changing the provisioning calls or result before reuse lands.

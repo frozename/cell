@@ -10,7 +10,7 @@ export function parseWorkspaceReuse(value: unknown): WorkspaceReuse {
 
 export async function provisionWorkspace(
   deps: {
-    readonly createWorkspace: (id: string, slot: string) => Promise<string>;
+    readonly createWorkspace: (id: string, slot?: string) => Promise<string>;
     readonly setOwned: (id: string, owned: boolean) => void;
     readonly reuse: WorkspaceReuse;
   },
@@ -23,7 +23,15 @@ export async function provisionWorkspace(
   try {
     workspaceRoot = await deps.createWorkspace(leaseId, lease.slot);
   } catch {
-    return undefined;
+    // The admitted slot can still hold the binding of the previous lease's retained workspace,
+    // which the backend drops only once removal proves the tree gone. One retry lets the backend
+    // place the workspace in any free slot instead of failing the lease for want of a name; a
+    // backend that cannot place it anywhere fails the same way as before.
+    try {
+      workspaceRoot = await deps.createWorkspace(leaseId);
+    } catch {
+      return undefined;
+    }
   }
   deps.setOwned(leaseId, true);
   // Reuse modes take effect in a later phase; every mode still gets a fresh workspace.
