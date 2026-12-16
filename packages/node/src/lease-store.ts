@@ -35,9 +35,11 @@ import {
   ACQUIRE,
   BIND_EXEC_VERBS,
   END_LEASE,
+  END_WORKSPACE,
   EXPIRE_LEASES,
   OCCUPYING_LEASE,
   POOL_REFUSAL,
+  RETAIN_VIEWS,
   RETIRE_SLOT,
   UNCONFIRMED_LEASES,
 } from "./lease-store-sql.js";
@@ -59,6 +61,7 @@ import {
 import { immediate, retryBusy } from "./lease-transactions.js";
 import { LeaseWorkspaceStore, type ResolveBackend } from "./lease-workspace-store.js";
 import { WorkspaceGcStore } from "./workspace-gc-store.js";
+import { WorkspaceReuseStore } from "./workspace-reuse-store.js";
 
 export type { AcquireLeaseInput, PoolLimits, PoolRefusal } from "./lease-store-types.js";
 
@@ -177,8 +180,9 @@ export class LeaseStore {
   }
 
   private deleteWorkspace(id: string): void {
-    // The retained tree belongs to workspace GC.
-    this.db.run("DELETE FROM workspaces WHERE leaseId = ?", [id]);
+    // The retained tree belongs to workspace GC; only its ready manifest may stay.
+    this.db.query(END_WORKSPACE).run({ id });
+    this.db.query(RETAIN_VIEWS).run({ id });
     this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [id]);
   }
 
@@ -518,6 +522,11 @@ export class LeaseStore {
     resolveBackend: ResolveBackend,
   ): Promise<ReadonlyMap<string, WorkspaceState>> {
     return await this.workspaces.recoverWorkspaces(resolveBackend);
+  }
+
+  /** Shares this database and clock; callers own retention policy per use. */
+  workspaceReuse(policy: { readonly retainS: number }): WorkspaceReuseStore {
+    return new WorkspaceReuseStore(this.db, () => this.now(), policy);
   }
 
   close(): void {

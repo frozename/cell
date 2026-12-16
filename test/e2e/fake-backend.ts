@@ -131,13 +131,16 @@ async function walkRows(directory: string, prefix: string, rows: RevalidationRow
 export function fakeBackend(options: { workspaceRoot?: string } = {}): {
   backend: IsolationBackend;
   workspaces: Set<string>;
+  quarantined: Set<string>;
   spawns: SpawnSource;
 } {
   const workspaces = new Set<string>();
+  const quarantined = new Set<string>();
   const calls: string[] = [];
   const pendingPublish = (): Promise<boolean> => Promise.resolve(false);
   return {
     workspaces,
+    quarantined,
     spawns: { read: (): readonly string[] => calls },
     backend: {
       flavour: "linux-container",
@@ -181,6 +184,26 @@ export function fakeBackend(options: { workspaceRoot?: string } = {}): {
           protectedComponent,
         );
       },
+      adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
+        if (!workspaces.has(donorId) || workspaces.has(newLeaseId))
+          return Promise.reject(new Error("workspace adoption refused"));
+        workspaces.delete(donorId);
+        workspaces.add(newLeaseId);
+        return Promise.resolve("/workspace/" + newLeaseId);
+      },
+      quarantineWorkspaceTree(id): Promise<void> {
+        if (!workspaces.delete(id)) return Promise.reject(new Error("no such workspace"));
+        quarantined.add(id);
+        return Promise.resolve();
+      },
+      measureQuarantinedTree: (id): Promise<WorkspaceTreeUsage | undefined> =>
+        Promise.resolve(quarantined.has(id) ? { bytes: 4096, inodes: 2 } : undefined),
+      removeQuarantinedTree(id): Promise<void> {
+        quarantined.delete(id);
+        return Promise.resolve();
+      },
+      // No staging residue exists in this fake, so the sweep has nothing to clear.
+      sweepWorkspaceStage: (): Promise<void> => Promise.resolve(),
     },
   };
 }

@@ -92,9 +92,9 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 
 // Kills: shipping the reuse columns without bumping the schema version, rebuilding
 // the leases table instead of adding columns, or losing the ownership trigger and
-// the reuse index on the way.
-test("the reuse columns arrive at schema version 10 additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(10);
+// the reuse index on the way; the v11 purge backoff table is additive too.
+test("the reuse columns and purge backoff table arrive additively", () => {
+  expect(LEASE_SCHEMA_VERSION).toBe(11);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -106,7 +106,7 @@ test("the reuse columns arrive at schema version 10 additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
     const columns = columnNames(check, "leases");
     for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
       expect(columns).toContain(column);
@@ -128,6 +128,7 @@ test("the reuse columns arrive at schema version 10 additively", () => {
         )
         .all(),
     ).toEqual([{ name: "leases_reuse" }]);
+    expect(check.query("SELECT * FROM workspace_purge").all()).toEqual([]);
     expect(() =>
       check.run(`
       INSERT INTO leases (id, client, kind, class, pool, slot, memGiB, cpuPct,

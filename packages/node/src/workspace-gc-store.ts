@@ -5,6 +5,7 @@ import { isCount } from "./admission-gates.js";
 import { INSERT_REAP_EVENT } from "./lease-events-sql.js";
 import {
   isInteger,
+  isText,
   type LeaseEvent,
   parseEvent,
   parseLease,
@@ -13,7 +14,7 @@ import {
 import { immediate } from "./lease-transactions.js";
 
 export type GcScope = { readonly client: string | null; readonly retainS: number };
-type Position = { readonly endedAtS: number; readonly id: string };
+export type Position = { readonly endedAtS: number; readonly id: string };
 type Receipt =
   | { readonly state: "claimed" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
@@ -22,17 +23,98 @@ type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
+// An adopter is unowned only while its adoption runs, and a donor claim names it
+// for that whole window: it mounts its own name only, so it is no legacy unit.
 export const LEGACY_BLOCKER = `EXISTS (
   SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
     AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
+    AND NOT EXISTS (SELECT 1 FROM leases AS adoption WHERE adoption.movedTo = legacy.id)
 )`;
+// A tree whose move helper was never confirmed dead may still be renamed to or
+// from these names. No pass measures, claims or settles them until the move
+// pass clears the marker after its grace period.
+export function noInflightMove(ids: string): string {
+  return `NOT EXISTS (SELECT 1 FROM workspace_move AS m WHERE m.leaseId IN (${ids}))`;
+}
 const ELIGIBLE = `
   l.workspaceOwned = 1 AND l.state IN ('released', 'expired', 'preempted')
   AND l.cleanupPending = 0 AND l.endedAtS <= $now - $retainS
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
-  AND l.movedTo IS NULL
+  AND l.movedTo IS NULL AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
+
+// Quarantined rows have no retention wait: the tree was already judged suspect.
+// A row whose purge keeps failing waits for its backoff; a stuck row is parked
+// and only retried on its slow schedule.
+const QUARANTINED_ROW = `
+  l.movedTo = '.quarantine' AND l.tainted = 1
+  AND l.state IN ('released', 'expired', 'preempted')
+  AND l.cleanupPending = 0 AND l.endedAtS IS NOT NULL
+  AND ($client IS NULL OR l.client = $client)
+  AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND ${noInflightMove("l.id")}
+  AND NOT ${LEGACY_BLOCKER}`;
+const QUARANTINED = `${QUARANTINED_ROW}
+  AND NOT EXISTS (SELECT 1 FROM workspace_purge AS p WHERE p.leaseId = l.id AND p.nextAtS > $now)`;
+// The quarantine receipt may turn terminal only after the lease-name remainder
+// has its own terminal receipt, so <root>/<id> never leaks behind a reaped row.
+const QUARANTINE_READY = `${QUARANTINED}
+  AND EXISTS (SELECT 1 FROM workspace_remainder AS r WHERE r.leaseId = l.id
+    AND r.state IN ('reaped', 'absent'))`;
+
+// A lease that ended between the adopt rename and its ownership marker leaves
+// an unowned tree at its own id; the donor still points at it until this pass
+// reaps it. A tainted adopter (movedTo set) belongs to the quarantine pass.
+const INTERRUPTED_ADOPTION = `
+  l.workspaceOwned = 0 AND l.movedTo IS NULL AND l.state <> 'active'
+  AND l.cleanupPending = 0 AND l.endedAtS IS NOT NULL
+  AND ($client IS NULL OR l.client = $client)
+  AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND EXISTS (SELECT 1 FROM leases AS d WHERE d.movedTo = l.id
+    AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id))
+  AND ${noInflightMove("l.id")}
+  AND NOT ${LEGACY_BLOCKER}`;
+
+// A donor claim whose adopter is gone and is not an interrupted-adoption orphan:
+// the claim leaked (a throw or crash before, during or after the rename), or the
+// adoption completed. Only the donor's own paths are measured, never the adopter's.
+const STALE_CLAIM = `
+  l.movedTo IS NOT NULL AND l.movedTo <> '.quarantine'
+  AND l.state IN ('released', 'expired', 'preempted')
+  AND l.cleanupPending = 0 AND l.endedAtS IS NOT NULL
+  AND ($client IS NULL OR l.client = $client)
+  AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
+  AND NOT EXISTS (SELECT 1 FROM leases AS t WHERE t.id = l.movedTo
+    AND (t.state = 'active' OR t.cleanupPending = 1
+      OR (t.workspaceOwned = 0 AND t.movedTo IS NULL)))
+  AND ${noInflightMove("l.id, l.movedTo")}
+  AND NOT ${LEGACY_BLOCKER}`;
+
+/** Drop an ended lease's retained manifest hint once its tree has a terminal outcome. */
+export const FORGET_MANIFEST = `DELETE FROM workspaces WHERE leaseId = $id
+  AND EXISTS (SELECT 1 FROM leases WHERE id = $id AND state <> 'active')`;
+
+const MARK_ABSENT = `INSERT INTO workspace_gc (leaseId, state, atS) VALUES ($id, 'absent', $now)
+  ON CONFLICT (leaseId) DO NOTHING`;
+
+/** Failed purge passes before a quarantined tree is parked as stuck. */
+export const PURGE_ATTEMPT_CAP = 5;
+/** A parked row is retried at most once per this many seconds. */
+export const STUCK_RETRY_S = 86_400;
+const PURGE_BACKOFF_S = 60;
+const PURGE_BACKOFF_MAX_S = 3600;
+
+/** The lease-name remainder of a quarantined row: unmeasured, measured, or terminal. */
+export type RemainderReceipt =
+  | { readonly state: "none" }
+  | { readonly state: "done" }
+  | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
+export type QuarantineCandidate = GcCandidate & { readonly stuck: boolean };
+
+export type InterruptedAdoption = GcCandidate & { readonly donors: readonly string[] };
+export type StaleClaim = Position & { readonly lease: StoredLease; readonly target: string };
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
 
@@ -40,6 +122,18 @@ function decodeUsage({ bytes, inodes }: Omit<RawReceipt, "state">): WorkspaceTre
   if (!isInteger(bytes) || !isCount(bytes) || !isInteger(inodes) || !isCount(inodes))
     throw new Error("Invalid workspace GC measurement");
   return { bytes, inodes };
+}
+
+type Params = Record<string, string | number | null>;
+
+function cursor(after: Position | undefined): { end: number; after: string } {
+  return { end: after?.endedAtS ?? Number.MIN_SAFE_INTEGER, after: after?.id ?? "" };
+}
+
+function endedAt(row: Record<string, unknown>): number {
+  const endedAtS = row["endedAtS"];
+  if (!isInteger(endedAtS)) throw new Error("Invalid workspace GC retention timestamp");
+  return endedAtS;
 }
 
 export class WorkspaceGcStore {
@@ -57,53 +151,193 @@ export class WorkspaceGcStore {
 
   claimRetained(scope: GcScope, after: Position | undefined): Claim {
     return immediate(this.db, () => {
-      const now = this.clock();
-      const row = this.db
-        .query<Record<string, unknown>, Record<string, string | number | null>>(
-          `
-        SELECT l.* FROM leases AS l LEFT JOIN workspace_gc AS g ON g.leaseId = l.id
-        WHERE ${ELIGIBLE} AND (g.state IS NULL OR g.state IN ('claimed','removing'))
-          AND (l.endedAtS, l.id) > ($end, $after)
-        ORDER BY l.endedAtS, l.id LIMIT 1
-      `,
-        )
-        .get({
-          ...scope,
-          now,
-          end: after?.endedAtS ?? Number.MIN_SAFE_INTEGER,
-          after: after?.id ?? "",
-        });
-      if (row === null) {
-        return this.db.query(`SELECT 1 WHERE ${LEGACY_BLOCKER}`).get() === null
-          ? undefined
-          : "legacy-units-unproven";
-      }
-      const lease = parseLease(row);
-      const endedAtS = row["endedAtS"];
-      if (!isInteger(endedAtS)) throw new Error("Invalid workspace GC retention timestamp");
-
-      // The eligibility check and claim share acquire's write lock. Lease IDs are never
-      // reused, and no new mount can borrow this ID once the lease has ended.
-      this.db.run(
-        `
-        INSERT INTO workspace_gc (leaseId, state, atS) VALUES (?, 'claimed', ?)
-        ON CONFLICT (leaseId) DO NOTHING
-      `,
-        [lease.id, now],
-      );
-      const receipt = this.current(lease.id, scope, now);
-      if (receipt === undefined) throw new Error("Missing workspace GC claim");
-      return { id: lease.id, endedAtS, lease, receipt };
+      const claimed = this.claimNext(ELIGIBLE, scope, after);
+      if (claimed !== undefined) return claimed;
+      return this.db.query(`SELECT 1 WHERE ${LEGACY_BLOCKER}`).get() === null
+        ? undefined
+        : "legacy-units-unproven";
     });
   }
 
-  private current(id: string, scope: GcScope, now: number): Receipt | undefined {
+  /** Quarantined rows follow the same receipt machine; only the eligibility differs. */
+  claimQuarantined(scope: GcScope, after: Position | undefined): QuarantineCandidate | undefined {
+    return immediate(this.db, () => {
+      const claimed = this.claimNext(QUARANTINED, scope, after);
+      if (claimed === undefined) return undefined;
+      const parked = this.db
+        .query("SELECT 1 FROM workspace_purge WHERE leaseId = ? AND stuck = 1")
+        .get(claimed.id);
+      return { ...claimed, stuck: parked !== null };
+    });
+  }
+
+  /** Parked quarantined rows in scope still waiting for their slow retry. */
+  parkedQuarantined(scope: GcScope, limit: number): string[] {
+    return this.db
+      .query<{ readonly id: unknown }, Params>(
+        `SELECT l.id FROM leases AS l JOIN workspace_purge AS p ON p.leaseId = l.id
+        WHERE ${QUARANTINED_ROW} AND p.stuck = 1 AND p.nextAtS > $now
+        ORDER BY l.endedAtS, l.id LIMIT $limit`,
+      )
+      .all({ ...scope, now: this.clock(), limit })
+      .map((row) => row.id)
+      .filter(isText);
+  }
+
+  remainder(id: string): RemainderReceipt {
     const row = this.db
-      .query<RawReceipt, Record<string, string | number | null>>(
+      .query<RawReceipt, [string]>(
+        "SELECT state, bytes, inodes FROM workspace_remainder WHERE leaseId = ?",
+      )
+      .get(id);
+    if (row === null) return { state: "none" };
+    return row.state === "removing"
+      ? { state: "removing", usage: decodeUsage(row) }
+      : { state: "done" };
+  }
+
+  /**
+   * Persist the lease-name measurement while the row is still a live quarantine
+   * claim. The first writer wins, so concurrent passes share one receipt; an
+   * ineligible row returns undefined and nothing is written.
+   */
+  prepareRemainder(
+    id: string,
+    scope: GcScope,
+    usage: WorkspaceTreeUsage | undefined,
+  ): RemainderReceipt | undefined {
+    return immediate(this.db, () => {
+      const now = this.clock();
+      if (this.current(id, scope, now, QUARANTINED_ROW) === undefined) return undefined;
+      if (usage !== undefined && (!isCount(usage.bytes) || !isCount(usage.inodes)))
+        return undefined;
+      this.db.run(
+        `INSERT INTO workspace_remainder (leaseId, state, bytes, inodes, atS) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (leaseId) DO NOTHING`,
+        [
+          id,
+          usage === undefined ? "absent" : "removing",
+          usage?.bytes ?? null,
+          usage?.inodes ?? null,
+          now,
+        ],
+      );
+      return this.remainder(id);
+    });
+  }
+
+  /** Credit the remainder only on its removing -> reaped transition. */
+  finishRemainder(id: string): WorkspaceTreeUsage | undefined {
+    const row = this.db
+      .query<Omit<RawReceipt, "state">, [number, string]>(
+        `UPDATE workspace_remainder SET state = 'reaped', atS = ?
+        WHERE leaseId = ? AND state = 'removing' RETURNING bytes, inodes`,
+      )
+      .get(this.clock(), id);
+    return row === null ? undefined : decodeUsage(row);
+  }
+
+  /**
+   * A lease ended between the adopt rename and its ownership marker leaves a
+   * tree at its own id that ordinary GC can never select. The claim writes the
+   * same receipt as retained rows, so concurrent passes credit it at most once;
+   * the cursor lets a pass skip an orphan that failed and reach the rest.
+   */
+  claimInterruptedAdoption(
+    scope: GcScope,
+    after: Position | undefined,
+  ): InterruptedAdoption | undefined {
+    return immediate(this.db, () => {
+      const claimed = this.claimNext(INTERRUPTED_ADOPTION, scope, after);
+      if (claimed === undefined) return undefined;
+      return { ...claimed, donors: this.donorsOf(claimed.id) };
+    });
+  }
+
+  /** The next leaked or completed donor claim after the cursor; a read, never a receipt. */
+  nextStaleClaim(scope: GcScope, after: Position | undefined): StaleClaim | undefined {
+    const row = this.db
+      .query<Record<string, unknown>, Params>(
+        `SELECT l.* FROM leases AS l WHERE ${STALE_CLAIM}
+          AND (l.endedAtS, l.id) > ($end, $after)
+        ORDER BY l.endedAtS, l.id LIMIT 1`,
+      )
+      .get({ ...scope, now: this.clock(), ...cursor(after) });
+    if (row === null) return undefined;
+    const target = row["movedTo"];
+    if (!isText(target)) throw new Error("Invalid reuse claim target");
+    const lease = parseLease(row);
+    return { id: lease.id, endedAtS: endedAt(row), lease, target };
+  }
+
+  /** The donor's tree is at neither of its own paths: the rename landed or the tree is gone. */
+  markClaimAbsent(id: string, target: string): void {
+    immediate(this.db, () => {
+      const held = this.db
+        .query<Record<string, unknown>, Params>(
+          `SELECT 1 FROM leases AS l WHERE l.id = $id AND l.movedTo = $target
+            AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)`,
+        )
+        .get({ id, target });
+      if (held === null) return;
+      this.db.query<never, Params>(MARK_ABSENT).run({ id, now: this.clock() });
+      this.db.query<never, Params>(FORGET_MANIFEST).run({ id });
+    });
+  }
+
+  private claimNext(
+    eligible: string,
+    scope: GcScope,
+    after: Position | undefined,
+  ): GcCandidate | undefined {
+    const now = this.clock();
+    const row = this.db
+      .query<Record<string, unknown>, Params>(
+        `
+      SELECT l.* FROM leases AS l LEFT JOIN workspace_gc AS g ON g.leaseId = l.id
+      WHERE ${eligible} AND (g.state IS NULL OR g.state IN ('claimed','removing'))
+        AND (l.endedAtS, l.id) > ($end, $after)
+      ORDER BY l.endedAtS, l.id LIMIT 1
+    `,
+      )
+      .get({ ...scope, now, ...cursor(after) });
+    if (row === null) return undefined;
+    const lease = parseLease(row);
+    const endedAtS = endedAt(row);
+    // The eligibility check and claim share acquire's write lock. Lease IDs are never
+    // reused, and no new mount can borrow this ID once the lease has ended.
+    this.db.run(
+      `
+      INSERT INTO workspace_gc (leaseId, state, atS) VALUES (?, 'claimed', ?)
+      ON CONFLICT (leaseId) DO NOTHING
+    `,
+      [lease.id, now],
+    );
+    const receipt = this.current(lease.id, scope, now, eligible);
+    if (receipt === undefined) throw new Error("Missing workspace GC claim");
+    return { id: lease.id, endedAtS, lease, receipt };
+  }
+
+  private donorsOf(id: string): string[] {
+    return this.db
+      .query<{ readonly id: unknown }, Params>(
+        `
+      SELECT d.id FROM leases AS d WHERE d.movedTo = $id
+        AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id)
+    `,
+      )
+      .all({ id })
+      .map((donor) => donor.id)
+      .filter(isText);
+  }
+
+  private current(id: string, scope: GcScope, now: number, eligible: string): Receipt | undefined {
+    const row = this.db
+      .query<RawReceipt, Params>(
         `
       SELECT g.state, g.bytes, g.inodes FROM workspace_gc AS g
         JOIN leases AS l ON l.id = g.leaseId
-      WHERE l.id = $id AND ${ELIGIBLE} AND g.state IN ('claimed', 'removing')
+      WHERE l.id = $id AND ${eligible} AND g.state IN ('claimed', 'removing')
     `,
       )
       .get({ id, ...scope, now });
@@ -117,50 +351,145 @@ export class WorkspaceGcStore {
   prepareRemoval(
     id: string,
     scope: GcScope,
-    measurement?: {
-      readonly usage: WorkspaceTreeUsage | undefined;
-    },
+    measurement?: { readonly usage: WorkspaceTreeUsage | undefined },
+  ): WorkspaceTreeUsage | undefined {
+    return immediate(this.db, () => this.prepare(id, scope, measurement, ELIGIBLE));
+  }
+
+  prepareQuarantineRemoval(
+    id: string,
+    scope: GcScope,
+    measurement?: { readonly usage: WorkspaceTreeUsage | undefined },
+  ): WorkspaceTreeUsage | undefined {
+    return immediate(this.db, () => this.prepare(id, scope, measurement, QUARANTINE_READY));
+  }
+
+  /**
+   * An orphan that measured absent means the rename never landed: its donors'
+   * claims are released tainted in the same transaction, so ordinary GC reaps
+   * each donor's own tree and no claim can select it again.
+   */
+  prepareOrphanRemoval(
+    id: string,
+    scope: GcScope,
+    measurement?: { readonly usage: WorkspaceTreeUsage | undefined },
   ): WorkspaceTreeUsage | undefined {
     return immediate(this.db, () => {
-      const now = this.clock();
-      const receipt = this.current(id, scope, now);
-      if (receipt?.state === "removing") return receipt.usage;
-      if (receipt === undefined || measurement === undefined) return undefined;
-      const { usage } = measurement;
-      if (usage === undefined) {
-        this.db.run("UPDATE workspace_gc SET state = 'absent', atS = ? WHERE leaseId = ?", [
-          now,
-          id,
-        ]);
-        return undefined;
+      const usage = this.prepare(id, scope, measurement, INTERRUPTED_ADOPTION);
+      if (usage === undefined && measurement !== undefined && measurement.usage === undefined) {
+        for (const donor of this.donorsOf(id)) {
+          this.db.run(
+            `UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL,
+              tainted = 1 WHERE id = ? AND movedTo = ?`,
+            [donor, id],
+          );
+          this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+        }
       }
-      if (!isCount(usage.bytes) || !isCount(usage.inodes)) return undefined;
-      this.db.run(
-        `
-        UPDATE workspace_gc SET state = 'removing', bytes = ?, inodes = ?, atS = ? WHERE leaseId = ?
-      `,
-        [usage.bytes, usage.inodes, now, id],
-      );
       return usage;
     });
+  }
+
+  private prepare(
+    id: string,
+    scope: GcScope,
+    measurement: { readonly usage: WorkspaceTreeUsage | undefined } | undefined,
+    eligible: string,
+  ): WorkspaceTreeUsage | undefined {
+    const now = this.clock();
+    const receipt = this.current(id, scope, now, eligible);
+    if (receipt?.state === "removing") return receipt.usage;
+    if (receipt === undefined || measurement === undefined) return undefined;
+    const { usage } = measurement;
+    if (usage === undefined) {
+      this.db.run("UPDATE workspace_gc SET state = 'absent', atS = ? WHERE leaseId = ?", [now, id]);
+      this.settle(id);
+      return undefined;
+    }
+    if (!isCount(usage.bytes) || !isCount(usage.inodes)) return undefined;
+    this.db.run(
+      `
+      UPDATE workspace_gc SET state = 'removing', bytes = ?, inodes = ?, atS = ? WHERE leaseId = ?
+    `,
+      [usage.bytes, usage.inodes, now, id],
+    );
+    return usage;
+  }
+
+  /** A terminal receipt spends the manifest hint and any purge backoff. */
+  private settle(id: string): void {
+    this.db.query<never, Params>(FORGET_MANIFEST).run({ id });
+    this.db.run("DELETE FROM workspace_purge WHERE leaseId = ?", [id]);
   }
 
   finishRemoval(id: string): { usage: WorkspaceTreeUsage; event: LeaseEvent } | undefined {
     return immediate(this.db, () => {
       const now = this.clock();
-      const row = this.db
-        .query<Omit<RawReceipt, "state">, [number, string]>(
-          `
-        UPDATE workspace_gc SET state = 'reaped', atS = ?
-        WHERE leaseId = ? AND state = 'removing'
-        RETURNING bytes, inodes
-      `,
-        )
-        .get(now, id);
-      if (row === null) return undefined;
-      const usage = decodeUsage(row);
+      const usage = this.reap(id, now);
+      if (usage === undefined) return undefined;
       const event = parseEvent(this.db.query(INSERT_REAP_EVENT).get(now, id));
       return { usage, event };
+    });
+  }
+
+  /**
+   * Credit an orphan once, then give every donor that pointed at it a terminal
+   * receipt: those rows are never selectable again and never ordinary GC rows.
+   */
+  finishOrphanRemoval(id: string): WorkspaceTreeUsage | undefined {
+    return immediate(this.db, () => {
+      const now = this.clock();
+      const usage = this.reap(id, now);
+      if (usage === undefined) return undefined;
+      for (const donor of this.donorsOf(id)) {
+        this.db.query<never, Params>(MARK_ABSENT).run({ id: donor, now });
+        this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+      }
+      return usage;
+    });
+  }
+
+  private reap(id: string, now: number): WorkspaceTreeUsage | undefined {
+    const row = this.db
+      .query<Omit<RawReceipt, "state">, [number, string]>(
+        `
+      UPDATE workspace_gc SET state = 'reaped', atS = ?
+      WHERE leaseId = ? AND state = 'removing'
+      RETURNING bytes, inodes
+    `,
+      )
+      .get(now, id);
+    if (row === null) return undefined;
+    const usage = decodeUsage(row);
+    this.settle(id);
+    return usage;
+  }
+
+  /**
+   * Persist a failed purge pass (a measurement or a removal): the row waits out
+   * an exponential backoff and, at the cap, is parked as stuck and retried at
+   * most once per STUCK_RETRY_S.
+   */
+  recordPurgeFailure(id: string): "retry" | "stuck" {
+    return immediate(this.db, () => {
+      const now = this.clock();
+      const row = this.db
+        .query<{ attempts: number }, [string]>(
+          "SELECT attempts FROM workspace_purge WHERE leaseId = ?",
+        )
+        .get(id);
+      const attempts = (row?.attempts ?? 0) + 1;
+      const stuck = attempts >= PURGE_ATTEMPT_CAP;
+      const delay = stuck
+        ? STUCK_RETRY_S
+        : Math.min(PURGE_BACKOFF_S * 2 ** (attempts - 1), PURGE_BACKOFF_MAX_S);
+      this.db.run(
+        `INSERT INTO workspace_purge (leaseId, attempts, nextAtS, stuck) VALUES (?, ?, ?, ?)
+        ON CONFLICT (leaseId) DO UPDATE SET attempts = excluded.attempts,
+          nextAtS = excluded.nextAtS, stuck = excluded.stuck`,
+        [id, attempts, now + delay, stuck ? 1 : 0],
+      );
+      return stuck ? "stuck" : "retry";
     });
   }
 }

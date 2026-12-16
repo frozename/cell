@@ -43,16 +43,26 @@ export function helperArguments(
     | "clear"
     | "measure-tree"
     | "remove-tree"
+    | "adopt-tree"
+    | "quarantine-tree"
     | "inspect"
     | "revalidate",
   path: string,
   leaseId: string,
+  targetId?: string,
 ): string[] {
+  if (action === "adopt-tree" && targetId === undefined)
+    throw new TypeError("workspace adoption needs a target lease id");
   const key = createHash("sha256").update(leaseId).digest("hex");
   return launcher.argv("workspace", action, [
     path,
     key,
-    ...(action === "measure-tree" || action === "remove-tree" ? [leaseId] : []),
+    ...((["measure-tree", "remove-tree", "quarantine-tree"] as const).includes(
+      action as "measure-tree" | "remove-tree" | "quarantine-tree",
+    )
+      ? [leaseId]
+      : []),
+    ...(action === "adopt-tree" ? [leaseId, String(targetId)] : []),
   ]);
 }
 

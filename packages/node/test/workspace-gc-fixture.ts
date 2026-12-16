@@ -15,17 +15,32 @@ export const usage = { bytes: 2048, inodes: 3 };
 export const one = { removed: 1, ...usage };
 export const policy = { retainS: 10, minRetainS: 3 };
 export const client = claims.client;
+export const admission = {
+  flavour: "linux-container",
+  effectivePriority: 0,
+  preemptible: false,
+} as const;
+/** Every fixture lease is placed on this flavour and class. */
+export const placement = { flavour: admission.flavour, classId: grant.class };
 
 export type Backend = Required<
   Pick<IsolationBackend, "measureWorkspaceTree" | "removeWorkspaceTree">
->;
+> &
+  Pick<
+    IsolationBackend,
+    "measureQuarantinedTree" | "removeQuarantinedTree" | "sweepWorkspaceStage"
+  >;
 export type GcFixture = Disposable & {
   readonly path: string;
   readonly store: LeaseStore;
   readonly options: CollectWorkspacesOptions;
   readonly trees: Map<string, WorkspaceTreeUsage>;
+  readonly qtrees: Map<string, WorkspaceTreeUsage>;
   readonly measurements: string[];
   readonly removals: string[];
+  readonly qmeasurements: string[];
+  readonly qremovals: string[];
+  readonly sweeps: string[];
   readonly backend: Backend;
   readonly now: number;
   advance(seconds: number): void;
@@ -40,9 +55,13 @@ export function fixture(): GcFixture {
   let now = 100;
   let store = new LeaseStore(database.path, () => now);
   const trees = new Map<string, WorkspaceTreeUsage>();
+  const qtrees = new Map<string, WorkspaceTreeUsage>();
   const measurements: string[] = [];
   const removals: string[] = [];
-  const backend = {
+  const qmeasurements: string[] = [];
+  const qremovals: string[] = [];
+  const sweeps: string[] = [];
+  const backend: Backend = {
     measureWorkspaceTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
       measurements.push(id);
       return Promise.resolve(trees.get(id));
@@ -50,6 +69,19 @@ export function fixture(): GcFixture {
     removeWorkspaceTree(id: string): Promise<void> {
       removals.push(id);
       trees.delete(id);
+      return Promise.resolve();
+    },
+    measureQuarantinedTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
+      qmeasurements.push(id);
+      return Promise.resolve(qtrees.get(id));
+    },
+    removeQuarantinedTree(id: string): Promise<void> {
+      qremovals.push(id);
+      qtrees.delete(id);
+      return Promise.resolve();
+    },
+    sweepWorkspaceStage(id: string): Promise<void> {
+      sweeps.push(id);
       return Promise.resolve();
     },
   };
@@ -68,8 +100,12 @@ export function fixture(): GcFixture {
       };
     },
     trees,
+    qtrees,
     measurements,
     removals,
+    qmeasurements,
+    qremovals,
+    sweeps,
     backend,
     advance(seconds: number): void {
       now += seconds;
@@ -84,7 +120,7 @@ export function fixture(): GcFixture {
     acquire(id: string, owner = client, ttlS = 20): void {
       expect(
         store.acquire(
-          { ...grant, ttlS, id, client: owner, slot: id },
+          { ...grant, ttlS, id, client: owner, slot: id, admission },
           {
             ...limits,
             slots: 500,

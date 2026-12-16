@@ -176,6 +176,46 @@ test.each(["../../etc", "/abs", "a/../../x", "x/node_modules/y", "node_modules/f
   },
 );
 
+// Kills: checking each link lexically on its own, so a chain through another
+// link in the same tree (d -> . then e -> d/..) escapes the root unflagged.
+test("taints a symlink that escapes only through another symlink in the tree", () => {
+  const rows = [symlink("d", "."), symlink("e", "d/..")];
+  expect(revalidateWorkspaceTree(rows, [], [], isProtected)).toEqual({
+    verdict: "tainted",
+    reason: "escaping-symlink",
+    path: "e",
+  });
+  const nested = [directory("a"), symlink("a/up", ".."), symlink("x", "a/up/a/up/..")];
+  expect(revalidateWorkspaceTree(nested, [], [], isProtected)).toMatchObject({
+    verdict: "tainted",
+    reason: "escaping-symlink",
+  });
+});
+
+// Kills: an unbounded walk over a symlink loop, or a loop passing as safe.
+test("taints a symlink loop instead of resolving it forever", () => {
+  const rows = [symlink("p", "q/x"), symlink("q", "p/y")];
+  expect(revalidateWorkspaceTree(rows, [], [], isProtected)).toEqual({
+    verdict: "tainted",
+    reason: "escaping-symlink",
+    path: "p",
+  });
+});
+
+// Kills: tainting a chain whose every hop stays inside the root.
+test("accepts a symlink chain that resolves inside the root", () => {
+  const manifest: ManifestEntry[] = [
+    { path: "a", type: "directory", size: 0, mtime: 0, mode: 0o755 },
+    { path: "a/self", type: "symlink", size: 0, mtime: 0, mode: 0, link: "." },
+    { path: "l", type: "symlink", size: 0, mtime: 0, mode: 0, link: "a/self/self/.." },
+  ];
+  const rows = [directory("a"), symlink("a/self", "."), symlink("l", "a/self/self/..")];
+  expect(revalidateWorkspaceTree(rows, manifest, [], isProtected)).toEqual({
+    verdict: "clean",
+    manifest,
+  });
+});
+
 // Kills: empty link targets passing as safe.
 test("taints a symlink with an empty target", () => {
   expect(revalidateWorkspaceTree([symlink("l", "")], [], [], isProtected)).toEqual({
@@ -275,11 +315,35 @@ test.each([undefined, "garbage", 42, [{ path: "f", type: "file" }], [fileEntry, 
 );
 
 // Kills: silently dropping unrepresentable entries from the verdict path.
-test("reports drift for unrepresentable entries", () => {
+// Kills: dropping the unrepresentable paths, so the adopter's first sync never removes them.
+test("reports drift for unrepresentable entries and names them as stale", () => {
   const rows = [file("f"), file("sticky", 0o1640)];
   expect(revalidateWorkspaceTree(rows, [fileEntry], [], isProtected)).toEqual({
     verdict: "drift",
     manifest: [fileEntry],
+    stale: ["sticky"],
+  });
+});
+
+const staleRows: [string, RevalidationRow][] = [
+  ["a sticky file", file("sticky", 0o1640)],
+  ["a pre-1970 file", { ...file("old"), mtimeNs: -1_000_000n } as RevalidationRow],
+  ["a schema-invalid symlink", symlink("bad", "a//b")],
+];
+
+// Kills: a donor that never committed a manifest being adopted as drift because
+// one of its entries is stale; the stored manifest is checked before stale rows.
+test.each(
+  staleRows.flatMap(([name, row]) =>
+    [undefined, "garbage", [{ path: "f", type: "file" }]].flatMap((stored) => [
+      [`${name} after`, [file("f"), row], stored] as const,
+      [`${name} before`, [row, file("f")], stored] as const,
+    ]),
+  ),
+)("reports unproven for an unreadable stored manifest with %s an entry", (_name, rows, stored) => {
+  expect(revalidateWorkspaceTree(rows, stored, [], isProtected)).toEqual({
+    verdict: "unproven",
+    reason: "manifest-unreadable",
   });
 });
 

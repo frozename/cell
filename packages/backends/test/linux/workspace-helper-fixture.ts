@@ -10,6 +10,8 @@ import { workspaceHelperMain } from "#linux-workspace-helper";
 import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
+const darwinExclusiveRename = { symbol: "renameatx_np", flag: 0x4 }; // RENAME_EXCL
+
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
   const darwin = suffix === "dylib";
   return new WorkspaceFilesystem({
@@ -19,6 +21,7 @@ function zeroSpaceFilesystem(): WorkspaceFilesystem {
     atRemoveDir: darwin ? 0x80 : 0x200,
     atNoFollow: darwin ? 0x20 : 0x100,
     linkHandle: darwin ? 0x200000 : 0x200000 | constants.O_NOFOLLOW,
+    exclusiveRename: darwin ? darwinExclusiveRename : { symbol: "renameat2", flag: 1 },
     freeSpace: () => Promise.resolve({ bavail: 0n, bsize: 4096n, ffree: 0n }),
   });
 }
@@ -34,6 +37,7 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           atRemoveDir: 0x80,
           atNoFollow: 0x20,
           linkHandle: 0x200000, // O_SYMLINK
+          exclusiveRename: darwinExclusiveRename,
           freeSpace: async (
             _parentFd,
             path,

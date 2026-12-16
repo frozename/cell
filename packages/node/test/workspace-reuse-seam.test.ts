@@ -46,8 +46,9 @@ test("a failed mkdir returns undefined with ownership still unclaimed", async ()
   expect(calls).toEqual(["owned:lease-1:false", "mkdir:lease-1"]);
 });
 
-// Kills: a reuse mode changing the provisioning calls or result before reuse lands.
-test("revalidate-only and on provision exactly like off", async () => {
+// Kills: a reuse mode changing the provisioning calls or result when no donor or
+// capability exists: unsupported is always the fenced fresh mkdir.
+test("revalidate-only and on provision exactly like off without donor or capability", async () => {
   const run = async (
     reuse: WorkspaceReuse,
   ): Promise<{

@@ -66,3 +66,23 @@ export const ACTIVE_POOL_USAGE = `SELECT COUNT(*) AS slots, TOTAL(memGiB) AS mem
 
 export const BIND_EXEC_VERBS = `UPDATE leases SET execVerbs = $verbs ${LIVE_LEASE}
          AND limits IS NOT NULL AND execVerbs IS NULL`;
+
+// A ready manifest of an owned, unclaimed tree survives the lease end as the
+// reuse revalidation hint; adoption, quarantine and GC reaping drop it.
+export const END_WORKSPACE = `DELETE FROM workspaces WHERE leaseId = $id AND NOT (ready = 1
+  AND EXISTS (SELECT 1 FROM leases WHERE id = $id AND state <> 'active' AND workspaceOwned = 1
+    AND movedTo IS NULL AND (tainted IS NULL OR tainted = 0)))`;
+
+// A retained row also keeps every member view its lease bound, together with
+// any it inherited by adoption: their empty mountpoints stay on disk after the
+// unit is gone, and revalidation accepts nothing else under node_modules. The
+// views row cascades away with the workspaces row it extends.
+export const RETAIN_VIEWS = `INSERT INTO workspace_views (leaseId, views)
+  SELECT $id, (SELECT json_group_array(value) FROM (
+    SELECT value FROM json_each(COALESCE(
+      (SELECT views FROM workspace_views WHERE leaseId = $id), '[]')) WHERE type = 'text'
+    UNION
+    SELECT value FROM json_each(COALESCE(
+      (SELECT members FROM dependency_views WHERE leaseId = $id), '[]')) WHERE type = 'text'))
+  WHERE EXISTS (SELECT 1 FROM workspaces WHERE leaseId = $id)
+  ON CONFLICT (leaseId) DO UPDATE SET views = excluded.views`;
