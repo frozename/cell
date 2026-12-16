@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -12,6 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env as ambientEnv, getuid, platform } from "node:process";
+
+import { mountHasProjectQuota } from "#linux-backend";
 
 export type RealPodmanMode = "required" | "local";
 
@@ -108,6 +111,20 @@ export function hostProbe(): PreflightProbe {
       }
     },
   };
+}
+
+/**
+ * True when enforced project quota bounds the filesystem covering `path`. The workload quota
+ * tests assert a quota breach only on such a host: without a project limit the workload write
+ * succeeds and there is no breach to report, so those tests skip elsewhere.
+ */
+export function enforcedProjectQuota(path: string): boolean {
+  if (platform !== "linux") return false;
+  try {
+    return mountHasProjectQuota(readFileSync("/proc/self/mountinfo", "utf8"), realpathSync(path));
+  } catch {
+    return false;
+  }
 }
 
 export function realPodmanGate(
