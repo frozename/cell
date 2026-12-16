@@ -22,7 +22,7 @@ export class WorkspaceRemoval {
   private readonly treeTimeoutMs: number;
   private readonly position: (
     leaseId: string,
-  ) => Promise<WorkspaceTreePosition> | WorkspaceTreePosition;
+  ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined;
 
   constructor(
     workspaceRoot: string,
@@ -30,7 +30,9 @@ export class WorkspaceRemoval {
     command: (argv: readonly string[]) => CommandRequest,
     run: (request: CommandRequest) => Promise<CommandResult>,
     treeTimeoutMs = 300_000,
-    position?: (leaseId: string) => Promise<WorkspaceTreePosition> | WorkspaceTreePosition,
+    position?: (
+      leaseId: string,
+    ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined,
   ) {
     if (!Number.isSafeInteger(treeTimeoutMs) || treeTimeoutMs <= 0)
       throw new Error("workspace GC deadline must be a positive integer");
@@ -44,9 +46,12 @@ export class WorkspaceRemoval {
       ((leaseId: string): WorkspaceTreePosition => ({ parent: this.workspaceRoot, tree: leaseId }));
   }
 
-  private async place(leaseId: string): Promise<WorkspaceTreePosition> {
+  /** The lease's tree position, or undefined when the lease has no tree at all. */
+  private async place(leaseId: string): Promise<WorkspaceTreePosition | undefined> {
     safeLeaseName(leaseId);
-    const { parent, tree } = await this.position(leaseId);
+    const position = await this.position(leaseId);
+    if (position === undefined) return undefined;
+    const { parent, tree } = position;
     return { parent: await realPath(parent), tree };
   }
 
@@ -66,6 +71,8 @@ export class WorkspaceRemoval {
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
     const position = await this.place(leaseId);
+    // A lease without a tree reports absent, the same as a tree the walk never finds.
+    if (position === undefined) return undefined;
     const result = await this.treeCommand("measure-tree", position, leaseId, this.treeTimeoutMs);
     if (result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace measurement", result);
@@ -81,6 +88,9 @@ export class WorkspaceRemoval {
 
   async remove(leaseId: string, stageTimeoutMs: number): Promise<void> {
     const position = await this.place(leaseId);
+    // A lease without a tree has nothing to sweep or remove. Removal retries after the tree
+    // is gone and the binding forgotten must succeed, not fail forever on the lost binding.
+    if (position === undefined) return;
     const swept = await this.treeCommand("sweep", position, leaseId, stageTimeoutMs);
     if (swept.code !== 0 || swept.timedOut || swept.outputLimitReached)
       throw podmanFailure("Podman workspace stage removal", swept);

@@ -267,12 +267,17 @@ export class LinuxContainerBackend implements IsolationBackend {
     return await realPath(binding.workspace);
   }
 
-  /** Where the lease's tree and staging directory sit for measurement and removal. */
-  private async slotTree(leaseId: string): Promise<WorkspaceTreePosition> {
+  /**
+   * Where the lease's tree and staging directory sit for measurement and removal. A lease with
+   * no binding — it was never bound, or its tree is already removed and the binding forgotten —
+   * has no tree, so this yields undefined instead of throwing: GC removal retries after a
+   * forget stay idempotent instead of failing forever on a lost binding.
+   */
+  private async slotTree(leaseId: string): Promise<WorkspaceTreePosition | undefined> {
     if (this.slots === undefined)
       return { parent: await realPath(this.workspaceRoot), tree: leaseId };
     const binding = await this.slots.binding(leaseId);
-    if (binding === undefined) throw new Error("lease has no workspace slot binding");
+    if (binding === undefined) return undefined;
     return {
       parent: await realPath(dirname(binding.workspace)),
       tree: basename(binding.workspace),
@@ -709,7 +714,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     const parent =
       this.slots === undefined
         ? await realPath(this.workspaceRoot)
-        : (await this.slotTree(leaseId)).parent;
+        : (await this.slotTree(leaseId))?.parent;
+    // A lease without a slot tree has no staging area, so nothing can be pending in it.
+    if (parent === undefined) return false;
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
     return await workspaceMarkerAction(
       this.helperLauncher,

@@ -181,30 +181,25 @@ test("workspace measurement and removal walk the bound slot tree", async () => {
     expect(log).not.toContain(`\nsweep\n${join(root, "workspaces", "slot-0")}\n`);
     // The binding is dropped once the tree is proven gone, so the slot can be reused.
     expect(await bindings(root)).toEqual({});
-    // With the tree proven gone the binding is dropped, so a stale lease cannot be measured.
-    expect(await rejectionReason(backend.measureWorkspaceTree("lease-a"))).toContain(
-      "no workspace slot binding",
-    );
+    // A removed tree reports absent rather than throwing, and a further removal succeeds:
+    // a GC retry after the forget finishes instead of failing forever on the lost binding.
+    expect(await backend.measureWorkspaceTree("lease-a")).toBeUndefined();
+    await backend.removeWorkspaceTree("lease-a");
   } finally {
     await cleanup(state.root);
   }
 });
 
-// Kills: an unbound lease being measured or removed against a path the binding never proved.
-test("an unbound lease has no slot tree to measure or remove", async () => {
+// Kills: an unbound lease being measured, removed or checked for a pending publish against a
+// path the binding never proved, or a removal retry failing because the binding is gone.
+test("an unbound lease reports an absent tree and removes nothing", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
     await provision(state.root);
     const backend = state.backend;
-    expect(await rejectionReason(backend.measureWorkspaceTree("lease-x"))).toContain(
-      "no workspace slot binding",
-    );
-    expect(await rejectionReason(backend.removeWorkspaceTree("lease-x"))).toContain(
-      "no workspace slot binding",
-    );
-    expect(await rejectionReason(backend.hasUnfinishedWorkspacePublish("lease-x"))).toContain(
-      "no workspace slot binding",
-    );
+    expect(await backend.measureWorkspaceTree("lease-x")).toBeUndefined();
+    await backend.removeWorkspaceTree("lease-x");
+    expect(await backend.hasUnfinishedWorkspacePublish("lease-x")).toBe(false);
     await state.backend.createWorkspace("lease-x", "slot-0");
     expect(await backend.measureWorkspaceTree("lease-x")).toEqual({ bytes: 4096, inodes: 1 });
     expect(await backend.hasUnfinishedWorkspacePublish("lease-x")).toBe(false);
