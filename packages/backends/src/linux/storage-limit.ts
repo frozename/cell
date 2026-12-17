@@ -245,10 +245,6 @@ export function createSlotQuotaReader(
       return undefined;
     const limits = await statfsLimits(deps, real);
     if (limits === undefined) return undefined;
-    // The slot is read twice: a count that drifts between the reads is the filesystem's own,
-    // computed between reads — an XFS inode count is — and cannot be a fixed project limit.
-    const reread = await statfsLimits(deps, real);
-    if (reread === undefined) return undefined;
     // A project without a hard limit reports the filesystem's own size; compare against the
     // nearest ancestor without the inherit flag and treat filesystem-sized results as missing.
     const reference = await nonProjectAncestor(deps.readAttrs, real);
@@ -258,6 +254,13 @@ export function createSlotQuotaReader(
     if ((await deps.dev(real)) !== (await deps.dev(reference))) return undefined;
     const referenceLimits = await statfsLimits(deps, reference);
     if (referenceLimits === undefined) return undefined;
+    // The slot is read twice, with the reference read between the two: a count that drifts
+    // between them is the filesystem's own, computed between reads — an XFS inode count is —
+    // and cannot be a fixed project limit. Reading the reference between the slot reads keeps a
+    // count that grows during the reference walk visible as drift, where back-to-back slot
+    // reads would both see the pre-growth count.
+    const reread = await statfsLimits(deps, real);
+    if (reread === undefined) return undefined;
     const hardBytes = hasFixedLimit(limits.hardBytes, reread.hardBytes, referenceLimits.hardBytes)
       ? limits.hardBytes
       : undefined;

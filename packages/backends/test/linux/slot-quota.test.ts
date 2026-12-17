@@ -325,6 +325,47 @@ test("the slot quota reader detects a missing limit per axis", async () => {
   }
 });
 
+// Kills: a reader that reads the reference outside the two slot reads. An XFS inode count that
+// grows while the reference walk runs hides from back-to-back slot reads, and a reference read
+// later then compares two stale-equal counts as a fixed limit. The reference read must sit
+// between the slot reads, so the count that grew during the walk shows up as drift.
+test("the slot quota reader reads the reference between the two slot reads", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    let slotReads = 0;
+    let grown = false;
+    const order: string[] = [];
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> => {
+        order.push(basename(path));
+        const slot = basename(path) === "slot-0";
+        if (slot) slotReads++;
+        // The filesystem's inode count grows once the reference walk has run, standing in for
+        // XFS computing f_files between the reads.
+        if (!slot) grown = true;
+        return Promise.resolve(
+          slot
+            ? statfsFixture({ blocks: 262_144, files: grown ? 500_001 : 500_000 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_001 }),
+        );
+      },
+      readAttrs: attrsBySlot(),
+      dev: sameDevice(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: undefined,
+      blockBytes: 4096,
+      xfs: false,
+    });
+    expect(order).toEqual(["slot-0", "pool", "slot-0"]);
+    expect(slotReads).toBe(2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // Kills: a dynamically computed inode count — XFS derives f_files between reads — read as a real
 // limit when it merely differs from the reference. A count that changes between two reads of
 // the same directory cannot be a fixed project limit, so the axis is missing.
