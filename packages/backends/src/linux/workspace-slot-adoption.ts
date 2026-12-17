@@ -1,6 +1,7 @@
 import type { Resources } from "@cell/contract";
 
 import { isMoveUnsettled, WorkspaceAdoptionPreChange } from "@cell/executor";
+import { dirname } from "node:path";
 
 import type { StorageProber } from "./storage-limit.js";
 import type { WorkspaceRemoval } from "./workspace-removal.js";
@@ -56,7 +57,7 @@ export async function adoptWorkspaceTree(
  * refuse. The requested slot only names the admitted pool entry; placement follows the
  * donor's slot, because the tree cannot move to another one.
  */
-export async function adoptIntoSlot(
+async function adoptIntoSlot(
   slots: WorkspaceSlots,
   storageProber: StorageProber,
   workspaceRemoval: WorkspaceRemoval,
@@ -69,6 +70,10 @@ export async function adoptIntoSlot(
   // A donor with no binding has no tree the slot layout can hand over: its workspace is gone
   // or never existed, and adopting a path no binding proves would be a guess.
   if (binding === undefined) throw new Error("donor lease has no workspace slot binding");
+  // A donor with a tree parked under quarantine still charges its slot's project for that
+  // tree; adopting its binding would hand the adopter a slot whose usage it cannot see.
+  if (await workspaceRemoval.hasQuarantinedTree(donorId))
+    throw new Error("donor lease has a quarantined tree");
   // The tree stays charged to the donor's slot, so that slot's quota must match the adopter's
   // budget before anything changes; a mismatch refuses before the bindings write.
   const budget = limits === undefined ? undefined : leaseDiskBudget(limits);
@@ -81,11 +86,15 @@ export async function adoptIntoSlot(
     if (!slotQuotaMatchesBudget(quota, budget))
       throw new Error("workspace slot quota does not match the lease disk budget");
   }
-  // The donor's stage residue and publish marker are swept by the donor key while its binding
-  // still locates the slot. A failed sweep leaves residue in the slot's stage, under the same
-  // project charge the adopter inherits; the slot's next fresh binding clears it.
-  await workspaceRemoval.sweepStage(donorId, stagingTimeoutMs).catch(() => undefined);
   const adopted = await slots.transfer(donorId, newLeaseId);
+  // The donor's stage residue and publish marker are swept by the donor key after the transfer,
+  // under the slot the transfer just named: the residue still charges the slot's project until
+  // the sweep, and a failed sweep leaves only donor-key residue, which the slot's next fresh
+  // binding clears with the staging directory. Sweeping only after a committed transfer keeps
+  // every refusal above a true pre-change refusal: nothing donor-side has been touched.
+  await workspaceRemoval
+    .sweepStageIn(dirname(adopted.workspace), donorId, stagingTimeoutMs)
+    .catch(() => undefined);
   return adopted.workspace;
 }
 
@@ -123,9 +132,11 @@ export async function forgetUnlessQuarantined(
 }
 
 /**
- * Removes a proven-quarantined tree and ends the slot hold its binding kept. A crash between
- * the proven removal and the forget leaves the hold in place; the reclaim ends it, and only
- * with the lease's tree also proven absent.
+ * Removes a proven-quarantined tree and ends the slot hold the quarantine record kept. A crash
+ * between the proven removal and the hold release leaves the hold in place; the retry ends it.
+ * A lease that re-bound to another slot after its quarantine may still carry a binding whose
+ * tree is gone; the reclaim ends that one too, and only with its tree proven absent and nothing
+ * parked under quarantine for it.
  */
 export async function removeQuarantinedTreeAction(
   slots: WorkspaceSlots | undefined,
@@ -133,11 +144,15 @@ export async function removeQuarantinedTreeAction(
   stagingTimeoutMs: number,
   leaseId: string,
 ): Promise<void> {
-  const held = await workspaceRemoval.hasQuarantinedTree(leaseId);
-  await workspaceRemoval.removeQuarantined(leaseId, stagingTimeoutMs);
-  if (held) {
-    await slots?.forget(leaseId);
+  if (slots === undefined) {
+    // The flat layout keeps no hold record: the removal alone proves the tree gone.
+    await workspaceRemoval.removeQuarantined(leaseId, stagingTimeoutMs);
     return;
   }
+  const heldSlot = await slots.heldSlot(leaseId);
+  await workspaceRemoval.removeQuarantined(leaseId, stagingTimeoutMs);
+  // The proven removal ends only the hold this lease owns; a hold another lease owns — or a
+  // hold this lease does not — stays until its own proven removal.
+  if (heldSlot !== undefined) await slots.releaseHold(leaseId);
   await reclaimStaleSlotBinding(slots, workspaceRemoval, leaseId);
 }

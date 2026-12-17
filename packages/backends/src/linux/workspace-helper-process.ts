@@ -54,9 +54,9 @@ export function helperArguments(
   /** Rename target for a tree move: the adopted lease id, or a quarantine name. */
   targetId?: string,
   /**
-   * Directory a cross-directory move renames into. Defaults to `path` for an
-   * adoption and to `path/.quarantine` for a quarantine; a slot layout passes
-   * the adopting slot's directory, or the workspace root for a quarantined slot tree.
+   * Directory a quarantine renames into, for a quarantined slot tree whose leaf
+   * moves to the workspace root. Defaults to `path/.quarantine`; an adoption
+   * always renames within its parent, so it never passes one.
    */
   targetParent?: string,
 ): string[] {
@@ -68,8 +68,7 @@ export function helperArguments(
   const args = [path, key, ...(tree ? [treeName ?? leaseId] : [])];
   if (action === "adopt-tree") args.push(treeName ?? leaseId, String(targetId));
   if (action === "quarantine-tree" && targetId !== undefined) args.push(targetId);
-  if ((action === "adopt-tree" || action === "quarantine-tree") && targetParent !== undefined)
-    args.push(targetParent);
+  if (action === "quarantine-tree" && targetParent !== undefined) args.push(targetParent);
   return launcher.argv("workspace", action, args);
 }
 

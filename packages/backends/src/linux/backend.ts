@@ -162,10 +162,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.runRoot = settings.runRoot;
     this.execEnvDir = settings.execEnvDir;
     this.run = internals.run ?? runPodmanProcess;
-    this.slots =
-      options.workspaceSlots === undefined
-        ? undefined
-        : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots);
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
       this.helperLauncher,
@@ -175,6 +171,17 @@ export class LinuxContainerBackend implements IsolationBackend {
       internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
       (leaseId) => slotTreePosition(this.slots, this.workspaceRoot, leaseId),
     );
+    // The slot pool is built after the removal machinery so a legacy bindings record — one
+    // written before holds existed — can migrate on read: a binding whose lease has a tree
+    // parked under quarantine becomes a hold on that lease's slot, fail-closed when the
+    // quarantine state cannot be read.
+    this.slots =
+      options.workspaceSlots === undefined
+        ? undefined
+        : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots, {
+            quarantined: (leaseId): Promise<boolean> =>
+              this.workspaceRemoval.hasQuarantinedTree(leaseId),
+          });
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
       this.helperLauncher,
@@ -751,12 +758,15 @@ export class LinuxContainerBackend implements IsolationBackend {
     await this.workspaceRemoval.quarantine(leaseId);
     // A proven quarantine parks the tree under the workspace root's reserved quarantine, keyed
     // by the lease id. The tree's inodes keep charging its slot's project until the quarantine
-    // purge proves it gone, so the binding is never released here: the binding is the hold, and
-    // removeQuarantinedTree ends it once the removal is proven. A failed or unsettled rename
-    // throws before this point with the tree and the binding still in the slot. On a filesystem
-    // that carries the project on the workspace root itself, the quarantine rename can fail
-    // EXDEV: the failure leaves the tree and the binding untouched, and the lease's normal GC
-    // path removes the tree from its slot.
+    // purge proves it gone, so the lease's binding atomically becomes a hold on that slot: the
+    // held slot is excluded from allocation for every lease, the leasing one included, and the
+    // lease is free to bind a different slot for a fresh workspace. removeQuarantinedTree
+    // releases the hold once the removal is proven. A failed or unsettled rename throws before
+    // this point with the tree and the binding still in the slot. On a filesystem that carries
+    // the project on the workspace root itself, the quarantine rename can fail EXDEV: the
+    // failure leaves the tree and the binding untouched, and the lease's normal GC path removes
+    // the tree from its slot.
+    await this.slots?.hold(leaseId);
   }
   measureQuarantinedTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
     return this.workspaceRemoval.measureQuarantined(leaseId);

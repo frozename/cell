@@ -186,6 +186,16 @@ export class WorkspaceRemoval {
     return await this.measureAt(position, leaseId);
   }
 
+  /**
+   * Sweep only this id's stage residue and publish marker under an explicit parent directory;
+   * never a tree. The in-place adoption uses this to sweep the donor's residue under the slot
+   * the transfer just named, after the donor's binding is gone.
+   */
+  async sweepStageIn(parent: string, leaseId: string, stageTimeoutMs: number): Promise<void> {
+    safeLeaseName(leaseId);
+    await this.removeFrom(leaseId, stageTimeoutMs, await realPath(parent), undefined);
+  }
+
   /** Sweep only this id's stage residue and publish marker; never a tree. */
   async sweepStage(leaseId: string, stageTimeoutMs: number): Promise<void> {
     const position = await this.place(leaseId);
@@ -210,31 +220,6 @@ export class WorkspaceRemoval {
     const parent = await realPath(this.workspaceRoot);
     await this.move("Podman workspace adoption", "adopt-tree", parent, donorId, newLeaseId);
     return join(this.workspaceRoot, newLeaseId);
-  }
-
-  /**
-   * Cross-directory adoption under a slot layout: renames the donor slot's tree
-   * into the adopting lease's slot workspace. The positions are the caller's
-   * resolved bindings; the rename refuses an existing target, so a failed
-   * adoption leaves the target slot's stage empty rather than half-filled.
-   */
-  async adoptTree(
-    donorId: string,
-    from: WorkspaceTreePosition,
-    to: WorkspaceTreePosition,
-  ): Promise<void> {
-    safeLeaseName(donorId);
-    await this.move(
-      "Podman workspace adoption",
-      "adopt-tree",
-      await realPath(from.parent),
-      donorId,
-      to.tree,
-      {
-        treeName: from.tree,
-        targetParent: await realPath(to.parent),
-      },
-    );
   }
 
   /**

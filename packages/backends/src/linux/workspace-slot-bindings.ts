@@ -5,7 +5,7 @@ import type { WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js"
 
 import { makeWorkspaceDirectory, realPath } from "./validation.js";
 
-export interface SlotBindingResult {
+interface SlotBindingResult {
   readonly binding: WorkspaceSlotBinding;
   readonly created: boolean;
 }
@@ -19,8 +19,10 @@ export interface SlotBindingResult {
  * pre-existing binding whose directory is missing — provisioning never finished — it creates
  * that directory exclusively, so the returned path is one this call or a proven earlier call
  * created. An existing directory still fails, per the create contract. The admitted slot may be
- * held by another lease or carry a crashed lease's residue, so — like a fresh createWorkspace —
- * a `create: false` bind falls back to any free slot.
+ * held by another lease, held under a quarantine, or carry a crashed lease's residue, so — like
+ * a fresh createWorkspace — a `create: false` bind falls back to any free slot. A lease whose
+ * quarantine moved its binding into a hold has no binding here: the hold is a separate record,
+ * so a fresh createWorkspace binds a different free slot instead of reusing the held one.
  */
 export async function bindLeaseSlot(
   slots: WorkspaceSlots,

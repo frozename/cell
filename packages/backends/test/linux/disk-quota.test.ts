@@ -484,7 +484,7 @@ test("createUnit refuses a slot quota that does not match the lease disk budget"
     const bindings: unknown = JSON.parse(
       await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
     );
-    expect(bindings).toEqual({ bindings: {} });
+    expect(bindings).toEqual({ bindings: {}, holds: {} });
     expect(await readdir(join(state.root, "workspaces", "slot-0"))).not.toContain("workspace");
     expect(await state.backend.measureWorkspaceTree("unit-a")).toBeUndefined();
   } finally {
@@ -522,7 +522,7 @@ test("createUnit keeps the binding when the refused unit's workspace removal fai
     const bindings: unknown = JSON.parse(
       await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
     );
-    expect(bindings).toEqual({ bindings: { "unit-a": "slot-0" } });
+    expect(bindings).toEqual({ bindings: { "unit-a": "slot-0" }, holds: {} });
     expect(await state.backend.measureWorkspaceTree("unit-a")).toBeDefined();
   } finally {
     await cleanup(state.root);
@@ -561,7 +561,7 @@ test("createUnit keeps a binding it did not create when the refused unit's works
     const bindings: unknown = JSON.parse(
       await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
     );
-    expect(bindings).toEqual({ bindings: { "lease-a": "slot-0" } });
+    expect(bindings).toEqual({ bindings: { "lease-a": "slot-0" }, holds: {} });
     // The refused unit released the workspace tree it created, but the binding holds the slot:
     // the next allocation in any free slot is refused until an operator clears the binding.
     expect(await rejectionReason(state.backend.createWorkspace("lease-b"))).toContain(

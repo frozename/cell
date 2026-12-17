@@ -1,9 +1,20 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 
 import type { LinuxContainerBackend } from "#linux-backend";
+import { WorkspaceSlots } from "#linux-workspace-slots";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
@@ -360,6 +371,99 @@ test("a fresh binding starts from an empty staging directory", async () => {
     await backend.createWorkspace("lease-b", "slot-1");
     expect(await readdir(stage)).toEqual([]);
     expect(await bindings(state.root)).toEqual({ "lease-b": "slot-1" });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a bindings commit that writes the record in place instead of renaming a
+// temporary record over it — a crash mid-write would then leave a torn record the next
+// read could not trust. The commit replaces the file; the record survives untouched.
+test("a crash between the temporary write and the rename leaves the record untouched", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const path = join(state.root, "workspaces", ".cell-slots", "bindings.json");
+    let crash = false;
+    const direct = new WorkspaceSlots(join(state.root, "workspaces"), slots, {
+      beforeCommitRename: (): void => {
+        if (crash) throw new Error("crash injected between the temporary write and the rename");
+      },
+    });
+    await direct.allocate("donor", "slot-0");
+    await mkdir(join(state.root, "workspaces", "slot-0", "workspace"), { recursive: true });
+    const committed = await stat(path);
+    crash = true;
+    const refused = await direct.transfer("donor", "taker").catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(Error);
+    expect((refused as Error).message).toContain("crash injected");
+    // The committed record is untouched: the donor still holds the slot.
+    expect(await bindings(state.root)).toEqual({ donor: "slot-0" });
+    crash = false;
+    await direct.transfer("donor", "taker");
+    expect(await bindings(state.root)).toEqual({ taker: "slot-0" });
+    // A rename commit lands a fresh file: the record's inode changed, an in-place write's did not.
+    const rewritten = await stat(path);
+    expect(rewritten.ino).not.toBe(committed.ino);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: stale bindings temporary records piling up forever, and a sweep that removes
+// records the committed record does not prove stale — or anything outside the slots root.
+test("allocate sweeps only temporary records older than the committed record", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    await backend.createWorkspace("lease-a", "slot-0");
+    const directory = join(state.root, "workspaces", ".cell-slots");
+    const path = join(directory, "bindings.json");
+    const staleName = `bindings.json.${randomUUID()}`;
+    const freshName = `bindings.json.${randomUUID()}`;
+    await writeFile(join(directory, staleName), "stale temporary\n");
+    await utimes(join(directory, staleName), new Date(0), new Date(0));
+    await writeFile(join(directory, freshName), "fresh temporary\n");
+    await utimes(join(directory, freshName), new Date(Date.now() + 60_000), new Date());
+    await writeFile(join(directory, "bindings.json.tmp"), "not a record temporary\n");
+    expect(await backend.createWorkspace("lease-b", "slot-1")).toBe(
+      join(state.root, "workspaces", "slot-1", "workspace"),
+    );
+    const names = await readdir(directory);
+    expect(names).not.toContain(staleName);
+    expect(names).toContain(freshName);
+    expect(names).toContain("bindings.json.tmp");
+    expect(names).toContain("bindings.json");
+    // Without a committed record nothing is provably stale: no temporary is removed.
+    await rm(path);
+    await writeFile(join(directory, staleName), "stale temporary\n");
+    await utimes(join(directory, staleName), new Date(0), new Date(0));
+    expect(await backend.createWorkspace("lease-c", "slot-2")).toBe(
+      join(state.root, "workspaces", "slot-2", "workspace"),
+    );
+    expect(await readdir(directory)).toContain(staleName);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a corrupted holds field being read as an empty pool state — a record that
+// binds a slot and holds the same slot at once is contradictory and must fail closed.
+test("a contradictory holds record is refused, never read as empty", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const directory = join(state.root, "workspaces", ".cell-slots");
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      join(directory, "bindings.json"),
+      `${JSON.stringify({ bindings: { "lease-a": "slot-0" }, holds: { "slot-0": "lease-a" } })}\n`,
+    );
+    expect(await rejectionReason(state.backend.createWorkspace("lease-b"))).toContain(
+      "Invalid workspace slot binding record",
+    );
+    expect(await readdir(directory)).toEqual(["bindings.json"]);
   } finally {
     await cleanup(state.root);
   }
