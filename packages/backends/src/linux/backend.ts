@@ -242,10 +242,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       serviceUid: this.serviceUid,
       serviceGid: this.serviceGid,
       probeInfoTimeoutMs: this.probeInfoTimeoutMs,
-      remove: this.lifecycle.remove.bind(this.lifecycle),
-      removeProbeWorkspace: this.lifecycle.removeProbeWorkspace.bind(this.lifecycle),
-      claimUnit: this.lifecycle.claimUnit.bind(this.lifecycle),
-      sweepOrphanVolumes: this.lifecycle.sweepOrphanVolumes.bind(this.lifecycle),
+      ...this.lifecycle.probeHooks(),
     }).probe();
   }
 
@@ -619,8 +616,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     const invocation: InvocationState = { state: "pending" };
     entries.set(args.execId, invocation);
     this.invocations.set(args.leaseId, entries);
-    // Let a competing stop cancel a registered invocation before it can launch.
-    await Promise.resolve();
+    // Let a stop cancel the invocation before launch; nothing runs before the scratch check passes.
+    await this.lifecycle.assertScratchProven(args.leaseId).catch((error: unknown) => {
+      if (invocation.state === "pending") entries.delete(args.execId);
+      throw error;
+    });
     let envFile: string | undefined;
     if (Object.keys(args.env).length > 0) {
       try {

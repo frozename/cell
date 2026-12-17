@@ -8,7 +8,8 @@ import type {
   WorkspaceSlotConfig,
 } from "@cell/backends";
 
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { expect } from "bun:test";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -647,6 +648,18 @@ export function withoutScratchChecks(log: string): string {
 /** The number of scratch check execs in the fake argv log. */
 export function scratchChecks(log: string): number {
   return log.split("\n").filter((argument) => argument === "cell-scratch-check").length;
+}
+
+/** Waits up to five seconds for the argv log to hold `count` scratch checks, then returns it. */
+export async function scratchChecksLogged(argvLog: string, count: number): Promise<string> {
+  const deadline = Date.now() + 5_000;
+  let log = await readFile(argvLog, "utf8");
+  while (scratchChecks(log) < count && Date.now() < deadline) {
+    await Bun.sleep(20);
+    log = await readFile(argvLog, "utf8");
+  }
+  expect(scratchChecks(log)).toBe(count);
+  return log;
 }
 
 export async function cleanup(root: string): Promise<void> {

@@ -12,6 +12,7 @@ import {
   SCRATCH_CHECK_NAME,
   scratchCheckArgv,
   scratchCheckReason,
+  type SpawnInArgs,
 } from "#linux-backend";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
@@ -49,6 +50,19 @@ function output(patch: { tmpType?: string; tmpFlags?: string; tmpInodes?: number
     "/home/sandbox 700 1000 1000",
     "",
   ].join("\n");
+}
+
+function execArgs(execId: string): SpawnInArgs {
+  return {
+    leaseId,
+    execId,
+    argv: ["tool"],
+    cwd: ".",
+    env: {},
+    stdin: null,
+    limits: capped,
+    signal: new AbortController().signal,
+  };
 }
 
 // Kills: a scratch check that accepts a host directory, a mount without noexec, or a cap other
@@ -101,14 +115,16 @@ function result(patch: Partial<CommandResult> = {}): CommandResult {
 
 function fakeLifecycle(
   answer: (argv: readonly string[]) => Partial<CommandResult> = (): Partial<CommandResult> => ({}),
+  hold: (argv: readonly string[]) => Promise<void> = (): Promise<void> => Promise.resolve(),
 ): FakeLifecycle {
   const calls: CommandRequest[] = [];
   const retired = new Set<string>();
   const lifecycle = new ContainerLifecycle({
     base: (argv, extras): CommandRequest => ({ argv, env: {}, ...extras }),
-    run: (request): Promise<CommandResult> => {
+    run: async (request): Promise<CommandResult> => {
       calls.push(request);
-      return Promise.resolve(result(answer(request.argv)));
+      await hold(request.argv);
+      return result(answer(request.argv));
     },
     dependencyRoot: "/state/dependencies",
     cgroupParentSlice: undefined,
@@ -141,8 +157,10 @@ test("a reap gives start its own deadline and proves the scratch mounts after it
   const fake = fakeLifecycle(scratchAnswer(output));
   await created(fake);
   await fake.lifecycle.start(leaseId);
+  await fake.lifecycle.assertScratchProven(leaseId);
   const before = fake.calls.length;
   await fake.lifecycle.reap(leaseId);
+  await fake.lifecycle.assertScratchProven(leaseId);
   const reap = fake.calls.slice(before);
   expect(reap.map(({ argv }) => argv[0])).toEqual(["stop", "start", "exec"]);
   expect(reap[0]?.timeoutMs).toBe(2_000);
@@ -157,8 +175,10 @@ test("a reap that cannot prove the scratch mounts retires the lease", async () =
   const fake = fakeLifecycle(scratchAnswer(() => text));
   await created(fake);
   await fake.lifecycle.start(leaseId);
+  await fake.lifecycle.assertScratchProven(leaseId);
   text = output({ tmpType: "ext4" });
-  expect(await rejectionReason(fake.lifecycle.reap(leaseId))).toContain(
+  await fake.lifecycle.reap(leaseId);
+  expect(await rejectionReason(fake.lifecycle.assertScratchProven(leaseId))).toContain(
     "slot must be retired: sandbox scratch mounts could not be proven: probe tmpfs mount for /tmp",
   );
   expect(fake.retired).toEqual(new Set([leaseId]));
@@ -174,10 +194,42 @@ test.each([
     argv.at(-1) === SCRATCH_CHECK_NAME ? { stdout: encoder.encode(output()), ...patch } : {},
   );
   await created(fake);
-  expect(await rejectionReason(fake.lifecycle.start(leaseId))).toContain(
+  await fake.lifecycle.start(leaseId);
+  expect(await rejectionReason(fake.lifecycle.assertScratchProven(leaseId))).toContain(
     "slot must be retired: sandbox scratch mounts could not be proven",
   );
   expect(fake.retired).toEqual(new Set([leaseId]));
+});
+
+// Kills: an exec that runs before the scratch check of the unit's latest start has settled, or
+// one that settles on a check a later reap has replaced.
+test("an exec waits for the latest start's scratch check", async () => {
+  let text = output();
+  const pending: (() => void)[] = [];
+  const fake = fakeLifecycle(
+    scratchAnswer(() => text),
+    (argv) =>
+      argv.at(-1) === SCRATCH_CHECK_NAME
+        ? new Promise<void>((resolve) => pending.push(resolve))
+        : Promise.resolve(),
+  );
+  await created(fake);
+  await fake.lifecycle.start(leaseId);
+  let settled = false;
+  const proven = fake.lifecycle.assertScratchProven(leaseId).then(() => {
+    settled = true;
+  });
+  await Bun.sleep(10);
+  expect(settled).toBe(false);
+  // A reap lands while the exec waits: the exec settles on the reaped unit's check.
+  text = output({ tmpInodes: 1 });
+  const reaped = fake.lifecycle.reap(leaseId);
+  pending.shift()?.();
+  await reaped;
+  await Bun.sleep(10);
+  expect(settled).toBe(false);
+  pending.shift()?.();
+  expect(await rejectionReason(proven)).toContain("probe tmpfs inodes for /tmp");
 });
 
 // Kills: an orphaned first volume when the second create fails, or a podman create failure that
@@ -230,15 +282,17 @@ test("the orphan volume sweep skips units this process owns", async () => {
 });
 
 // Kills: a lease served with uncapped or host-directory scratch space on its first start.
-test("createLease proves the scratch mounts once after start", async () => {
+test("createLease proves the scratch mounts once after start, before the first exec", async () => {
   const state = await harness();
   try {
     const workspaceRoot = join(state.root, "workspaces", leaseId);
     await mkdir(workspaceRoot, { recursive: true });
-    await state.backend.createLease({ leaseId, kind: "check", limits: capped, workspaceRoot });
+    await state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
+    expect((await state.backend.execUnit(execArgs("first"))).code).toBe(0);
     const log = await readFile(state.argvLog, "utf8");
     expect(scratchChecks(log)).toBe(1);
     expect(log.indexOf(SCRATCH_CHECK_NAME)).toBeGreaterThan(log.lastIndexOf("\nstart\n"));
+    expect(log.indexOf(SCRATCH_CHECK_NAME)).toBeLessThan(log.indexOf("\ncell-exec\n"));
   } finally {
     await cleanup(state.root);
   }
@@ -261,12 +315,18 @@ test.each([
       await mkdir(workspaceRoot, { recursive: true });
       await writeFile(join(state.root, "scratch-unproven"), fault);
       const open = (): Promise<unknown> =>
-        state.backend.createLease({ leaseId, kind: "check", limits: capped, workspaceRoot });
-      expect(await rejectionReason(open())).toContain(
+        state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
+      await open();
+      expect(await rejectionReason(state.backend.execUnit(execArgs("first")))).toContain(
         `slot must be retired: sandbox scratch mounts could not be proven: ${reason}`,
       );
-      const log = withoutScratchChecks(await readFile(state.argvLog, "utf8"));
-      expect(log).toContain(`\nrm\n--force\n--volumes\n--time\n0\n${unit}\n`);
+      // Nothing ran in the unit, and the lease stays retired.
+      expect(withoutScratchChecks(await readFile(state.argvLog, "utf8"))).not.toContain(
+        "\ncell-exec\n",
+      );
+      expect(await rejectionReason(state.backend.execUnit(execArgs("second")))).toContain(
+        "slot must be retired",
+      );
       expect(await rejectionReason(open())).toContain("slot must be retired");
     } finally {
       await cleanup(state.root);

@@ -111,30 +111,46 @@ function settled(result: CommandResult): boolean {
   return !result.timedOut && !result.outputLimitReached;
 }
 
+function alreadyExists(result: CommandResult): boolean {
+  return settled(result) && /already exists/i.test(text(result.stderr));
+}
+
+/** Removes one volume; returns the failed removal, or undefined once the volume is gone. */
+async function removeVolume(commands: Commands, name: string): Promise<CommandResult | undefined> {
+  const removed = await commands.run(
+    commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  return removed.code !== 0 && !(settled(removed) && missingVolume(removed)) ? removed : undefined;
+}
+
 /**
  * Removes a unit's tmpfs volumes once the unit is gone; a volume that is already gone counts as
- * removed. Returns the first failed removal, or undefined when both are gone.
+ * removed. Both go in one podman volume remove; only when that fails is each removed on its own,
+ * to tell a volume that is already gone from one that survives. Returns the first failed
+ * removal, or undefined when both are gone.
  */
 export async function removeSandboxTmpfsVolumes(
   commands: Commands,
   container: string,
 ): Promise<CommandResult | undefined> {
-  for (const { suffix } of SANDBOX_TMPFS_MOUNTS) {
-    const removed = await commands.run(
-      commands.base(["volume", "remove", `${container}-${suffix}`], {
-        timeoutMs: 10_000,
-        outputMaxBytes: 4096,
-      }),
-    );
-    if (removed.code !== 0 && !(settled(removed) && missingVolume(removed))) return removed;
+  const names = SANDBOX_TMPFS_MOUNTS.map(({ suffix }) => `${container}-${suffix}`);
+  const both = await commands.run(
+    commands.base(["volume", "remove", ...names], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  if (both.code === 0 && settled(both)) return undefined;
+  for (const name of names) {
+    const failed = await removeVolume(commands, name);
+    if (failed !== undefined) return failed;
   }
   return undefined;
 }
 
 /**
- * Creates a unit's tmpfs volumes before the unit itself, replacing any left behind by an earlier
- * unit of the same name so a stale volume never carries old limits into a new unit. Returns the
- * first failed command, or undefined when both volumes exist with the requested limits.
+ * Creates a unit's tmpfs volumes before the unit itself. A volume left behind by an earlier unit
+ * of the same name makes its create fail as already existing; that volume is removed and created
+ * again, so a stale volume never carries old limits into a new unit, and a unit with no stale
+ * volumes pays for no removal. Returns the first failed command, or undefined when both volumes
+ * exist with the requested limits.
  */
 export async function createSandboxTmpfsVolumes(
   commands: Commands,
@@ -144,20 +160,27 @@ export async function createSandboxTmpfsVolumes(
 ): Promise<CommandResult | undefined> {
   const volumes = sandboxTmpfsVolumes(container, limits);
   const argvs = volumes.map(tmpfsVolumeCreateArgv);
-  const stale = await removeSandboxTmpfsVolumes(commands, container);
-  if (stale !== undefined) return stale;
   const created: string[] = [];
+  const create = (argv: readonly string[]): Promise<CommandResult> =>
+    commands.run(commands.base(argv, { timeoutMs: 10_000, outputMaxBytes: 4096, ...extras }));
   for (const [index, argv] of argvs.entries()) {
-    const result = await commands.run(
-      commands.base(argv, { timeoutMs: 10_000, outputMaxBytes: 4096, ...extras }),
-    );
+    const name = volumes[index]?.name ?? "";
+    let result = await create(argv);
+    if (result.code !== 0 && alreadyExists(result)) {
+      const stale = await removeVolume(commands, name);
+      if (stale !== undefined) {
+        await removeCreatedVolumes(commands, created);
+        return stale;
+      }
+      result = await create(argv);
+    }
     if (result.code !== 0 || result.timedOut) {
       // Remove only the volumes this call created: a failed create may have lost a race for the
       // name, and that volume belongs to whoever won it.
       await removeCreatedVolumes(commands, created);
       return result;
     }
-    created.push(volumes[index]?.name ?? "");
+    created.push(name);
   }
   return undefined;
 }
@@ -165,10 +188,7 @@ export async function createSandboxTmpfsVolumes(
 async function removeCreatedVolumes(commands: Commands, names: readonly string[]): Promise<void> {
   for (const name of names) {
     try {
-      const removed = await commands.run(
-        commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
-      );
-      if (removed.code !== 0 && !(settled(removed) && missingVolume(removed)))
+      if ((await removeVolume(commands, name)) !== undefined)
         console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
     } catch {
       console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
@@ -221,10 +241,7 @@ export async function sweepOrphanSandboxVolumes(
   for (const name of text(listed.stdout).split(/\r?\n/u)) {
     const unit = sandboxVolumeUnit(name.trim());
     if (unit === undefined || inUse(unit)) continue;
-    const result = await commands.run(
-      commands.base(["volume", "remove", name.trim()], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
-    );
-    if (result.code === 0 || (settled(result) && missingVolume(result))) removed.push(name.trim());
+    if ((await removeVolume(commands, name.trim())) === undefined) removed.push(name.trim());
     else failed.push(name.trim());
   }
   return { removed, failed };

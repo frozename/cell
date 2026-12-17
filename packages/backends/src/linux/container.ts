@@ -71,6 +71,8 @@ export class ContainerLifecycle implements FetchLease {
    * volume sweep leaves their volumes alone, since they exist briefly before their container.
    */
   private readonly ownedUnits = new Set<string>();
+  /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
+  private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
@@ -134,38 +136,58 @@ export class ContainerLifecycle implements FetchLease {
     const container = safeLeaseName(leaseId);
     const started = await this.dependencies.run(this.dependencies.base(["start", container]));
     if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
-    await this.assertScratchMounts(leaseId, container);
+    this.scratchProofs.set(leaseId, this.checkScratchMounts(leaseId, container));
   }
 
   /**
    * Proves, from inside a unit that just started, that /tmp and /home/sandbox are the bounded
-   * tmpfs mounts the lease asked for. Podman mounts a tmpfs volume afresh only when its mount
-   * count is zero; a count left above zero by an interrupted cleanup binds the volume's host
-   * directory instead, with its old contents and no size or inode cap, and nothing reports it.
-   * Any doubt retires the lease rather than serving it.
+   * tmpfs mounts the lease asked for, and resolves to the reason they are not, or undefined.
+   * Podman mounts a tmpfs volume afresh only when its mount count is zero; a count left above
+   * zero by an interrupted cleanup binds the volume's host directory instead, with its old
+   * contents and no size or inode cap, and nothing reports it.
+   *
+   * The check runs alongside whatever follows the start, so it adds no latency there: every exec
+   * in the unit first awaits it through assertScratchProven, and nothing runs in a unit whose
+   * check has not passed. It never rejects.
    */
-  private async assertScratchMounts(leaseId: string, container: string): Promise<void> {
+  private async checkScratchMounts(
+    leaseId: string,
+    container: string,
+  ): Promise<string | undefined> {
     const limits = this.limits.get(leaseId);
-    let reason: string | undefined;
-    if (limits === undefined) {
-      reason = "the lease's limits are unknown";
-    } else {
+    if (limits === undefined) return "the lease's limits are unknown";
+    try {
       const checked = await this.dependencies.run(
         this.dependencies.base(scratchCheckArgv(container), {
           timeoutMs: SCRATCH_CHECK_TIMEOUT_MS,
           outputMaxBytes: SCRATCH_CHECK_OUTPUT_MAX_BYTES,
         }),
       );
-      reason =
-        checked.code !== 0 || checked.timedOut || checked.outputLimitReached
-          ? podmanFailure("Podman scratch mount check", checked).message
-          : scratchCheckReason(text(checked.stdout), limits);
+      return checked.code !== 0 || checked.timedOut || checked.outputLimitReached
+        ? podmanFailure("Podman scratch mount check", checked).message
+        : scratchCheckReason(text(checked.stdout), limits);
+    } catch (error) {
+      return error instanceof Error ? error.message : "Podman scratch mount check failed";
     }
-    if (reason === undefined) return;
-    this.dependencies.retiredLeases.add(leaseId);
-    throw new Error(
-      `slot must be retired: sandbox scratch mounts could not be proven: ${reason.slice(0, 4096)}`,
-    );
+  }
+
+  /**
+   * Waits for the scratch check of the unit's latest start and retires the lease when it failed,
+   * so an exec never runs in a unit whose /tmp or /home/sandbox could not be proven. A start that
+   * lands while this waits replaces the check, and the replacement is awaited instead.
+   */
+  async assertScratchProven(leaseId: string): Promise<void> {
+    for (;;) {
+      const proof = this.scratchProofs.get(leaseId);
+      if (proof === undefined) return;
+      const reason = await proof;
+      if (this.scratchProofs.get(leaseId) !== proof) continue;
+      if (reason === undefined) return;
+      this.dependencies.retiredLeases.add(leaseId);
+      throw new Error(
+        `slot must be retired: sandbox scratch mounts could not be proven: ${reason.slice(0, 4096)}`,
+      );
+    }
   }
 
   /**
@@ -184,6 +206,21 @@ export class ContainerLifecycle implements FetchLease {
       if (fetchUnitName(leaseId) === unit) return true;
     }
     return false;
+  }
+
+  /** The unit operations the backend probe uses, bound to this lifecycle. */
+  probeHooks(): {
+    readonly remove: (container: string) => Promise<RemovalResult>;
+    readonly removeProbeWorkspace: (path: string) => Promise<RemovalResult>;
+    readonly claimUnit: (container: string) => () => void;
+    readonly sweepOrphanVolumes: () => Promise<VolumeSweepResult>;
+  } {
+    return {
+      remove: (container) => this.remove(container),
+      removeProbeWorkspace: (path) => this.removeProbeWorkspace(path),
+      claimUnit: (container) => this.claimUnit(container),
+      sweepOrphanVolumes: () => this.sweepOrphanVolumes(),
+    };
   }
 
   /**
@@ -228,6 +265,7 @@ export class ContainerLifecycle implements FetchLease {
       }
       this.dependencies.kinds.delete(leaseId);
       this.limits.delete(leaseId);
+      this.scratchProofs.delete(leaseId);
       this.closing.delete(leaseId);
       this.dependencies.workspaceGate.forget(leaseId);
       this.dependencies.invocations.delete(leaseId);
@@ -350,22 +388,40 @@ export class ContainerLifecycle implements FetchLease {
       // next exec: podman stop unmounts the unit's tmpfs volumes and start mounts them empty.
       // podman restart would keep them mounted, and their contents with them. Stop and start
       // each have their own deadline, and the scratch check after start has its own as well.
-      const stopped = await this.dependencies.run(
-        this.dependencies.base(["stop", "--time", "0", container], {
-          timeoutMs: CLEANUP_TIMEOUT_MS,
-          outputMaxBytes: 4096,
+      // Until the restarted unit's check settles, an exec waits on this reap's outcome.
+      let settle: (reason: string | undefined) => void = () => undefined;
+      this.scratchProofs.set(
+        leaseId,
+        new Promise((resolve) => {
+          settle = resolve;
         }),
       );
-      if (stopped.code !== 0) throw podmanFailure("Podman stop for lease reaping", stopped);
-      const started = await this.dependencies.run(
-        this.dependencies.base(["start", container], {
-          timeoutMs: REAP_START_TIMEOUT_MS,
-          outputMaxBytes: 4096,
-        }),
-      );
-      if (started.code !== 0) throw podmanFailure("Podman start for lease reaping", started);
-      await this.assertScratchMounts(leaseId, container);
+      try {
+        await this.restartUnit(container);
+      } catch (error) {
+        settle(error instanceof Error ? error.message : "lease reaping failed");
+        throw error;
+      }
+      void this.checkScratchMounts(leaseId, container).then(settle);
     });
+  }
+
+  /** The reap's podman stop and podman start. */
+  private async restartUnit(container: string): Promise<void> {
+    const stopped = await this.dependencies.run(
+      this.dependencies.base(["stop", "--time", "0", container], {
+        timeoutMs: CLEANUP_TIMEOUT_MS,
+        outputMaxBytes: 4096,
+      }),
+    );
+    if (stopped.code !== 0) throw podmanFailure("Podman stop for lease reaping", stopped);
+    const started = await this.dependencies.run(
+      this.dependencies.base(["start", container], {
+        timeoutMs: REAP_START_TIMEOUT_MS,
+        outputMaxBytes: 4096,
+      }),
+    );
+    if (started.code !== 0) throw podmanFailure("Podman start for lease reaping", started);
   }
 
   async stopInvocation(leaseId: string, execId: string): Promise<InvocationStopResult> {

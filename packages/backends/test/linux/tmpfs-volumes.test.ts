@@ -45,32 +45,63 @@ function commands(answer: (argv: readonly string[]) => Partial<CommandResult>): 
 
 const missing = { code: 1, stderr: encoder.encode("Error: no such volume cell-x-tmp") };
 
-// Kills: carrying a stale volume's old limits into a new unit, or treating an already-removed
-// volume as a failure.
-test("volume creation replaces stale volumes before creating both", async () => {
-  const fake = commands((argv) => (argv[1] === "remove" ? missing : {}));
+const exists = {
+  code: 125,
+  stderr: encoder.encode(
+    "Error: volume with name cell-x-tmp already exists: volume already exists",
+  ),
+};
+
+// Kills: paying for stale-volume removal on every create.
+test("volume creation creates both volumes without removing anything first", async () => {
+  const fake = commands(() => ({}));
   expect(
     await createSandboxTmpfsVolumes(fake, "cell-x", { ...limits, inodes: 10 }),
   ).toBeUndefined();
   expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
-    "remove cell-x-tmp",
-    "remove cell-x-home",
     "create cell-x-tmp",
     "create cell-x-home",
   ]);
-  expect(fake.calls[2]).toContain("o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,nr_inodes=5");
+  expect(fake.calls[0]).toContain("o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,nr_inodes=5");
+});
+
+// Kills: carrying a stale volume's old limits into a new unit, or treating an already-removed
+// volume as a failure.
+test("volume creation replaces a stale volume of the same name", async () => {
+  let stale = true;
+  const fake = commands((argv) => {
+    if (argv[1] === "create" && argv.at(-1) === "cell-x-tmp" && stale) {
+      stale = false;
+      return exists;
+    }
+    return argv[1] === "remove" ? missing : {};
+  });
+  expect(await createSandboxTmpfsVolumes(fake, "cell-x", limits)).toBeUndefined();
+  expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
+    "create cell-x-tmp",
+    "remove cell-x-tmp",
+    "create cell-x-tmp",
+    "create cell-x-home",
+  ]);
 });
 
 // Kills: creating a unit whose volume could not be created or whose stale volume is still held.
 test("volume creation reports the first failed command", async () => {
   const held = { code: 2, stderr: encoder.encode("volume is being used") };
-  const stale = commands((argv) => (argv[1] === "remove" ? held : {}));
+  const stale = commands((argv) => (argv[1] === "remove" ? held : exists));
   expect((await createSandboxTmpfsVolumes(stale, "cell-x", limits))?.code).toBe(2);
-  expect(stale.calls.some((argv) => argv[1] === "create")).toBe(false);
+  expect(stale.calls.filter((argv) => argv[1] === "create")).toHaveLength(1);
   const refused = commands((argv) => (argv[1] === "create" ? { code: 125 } : missing));
   expect((await createSandboxTmpfsVolumes(refused, "cell-x", limits))?.code).toBe(125);
   const timedOut = commands((argv) => (argv[1] === "create" ? { timedOut: true } : missing));
   expect((await createSandboxTmpfsVolumes(timedOut, "cell-x", limits))?.timedOut).toBe(true);
+});
+
+// Kills: paying two removals when one podman volume remove proves both volumes gone.
+test("volume removal removes both volumes in one command", async () => {
+  const fake = commands(() => ({}));
+  expect(await removeSandboxTmpfsVolumes(fake, "cell-x")).toBeUndefined();
+  expect(fake.calls).toEqual([["volume", "remove", "cell-x-tmp", "cell-x-home"]]);
 });
 
 // Kills: reporting a unit removed while one of its volumes survived, or trusting a removal whose
@@ -100,17 +131,13 @@ test("volume removal proves both volumes gone", async () => {
 // did not create.
 test("a failed second volume create removes the first", async () => {
   const fake = commands((argv) =>
-    argv[1] === "remove" && fake.calls.length <= 2
-      ? missing
-      : argv[1] === "create" && argv.at(-1) === "cell-x-home"
-        ? { code: 125, stderr: encoder.encode("create failed") }
-        : {},
+    argv[1] === "create" && argv.at(-1) === "cell-x-home"
+      ? { code: 125, stderr: encoder.encode("create failed") }
+      : {},
   );
   const failed = await createSandboxTmpfsVolumes(fake, "cell-x", limits);
   expect(failed?.code).toBe(125);
   expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
-    "remove cell-x-tmp",
-    "remove cell-x-home",
     "create cell-x-tmp",
     "create cell-x-home",
     "remove cell-x-tmp",
@@ -124,8 +151,6 @@ test("a failed first volume create removes nothing", async () => {
   );
   expect((await createSandboxTmpfsVolumes(fake, "cell-x", limits))?.code).toBe(125);
   expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
-    "remove cell-x-tmp",
-    "remove cell-x-home",
     "create cell-x-tmp",
   ]);
 });
