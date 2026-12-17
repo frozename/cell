@@ -16,6 +16,16 @@ export const ENV = {
       'Set to "local" to skip the real-Podman test suites on an unprovisioned host. Never opts out on CI.',
     sensitive: false,
   },
+  CELL_REAL_QUOTA_WORKSPACES: {
+    description:
+      'Absolute workspace root whose provisioned "slot-0" directory the real-host slot quota test binds a lease into. The test skips without it.',
+    sensitive: false,
+  },
+  CELL_REAL_QUOTA_SLOT_PROJECT: {
+    description:
+      "Project id carried by the operator-provisioned slot named by CELL_REAL_QUOTA_WORKSPACES. The real-host slot quota test skips without it.",
+    sensitive: false,
+  },
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",
