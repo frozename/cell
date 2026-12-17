@@ -181,6 +181,25 @@ async function nonProjectAncestor(
   return undefined;
 }
 
+/**
+ * True when the slot's nearest ancestor without the project inherit flag sits on another device
+ * than the slot. The limit reader bounds a filesystem-sized statfs result against that
+ * ancestor's filesystem, and a reference on another filesystem says nothing about the slot's
+ * quota, so the slot's limits read as missing. A dedicated quota filesystem whose mount root
+ * itself carries the inherit flag leaves every slot below it exactly this way: the walk finds an
+ * untagged directory only above the mount boundary, on another device, and no same-filesystem
+ * reference ever bounds the slot.
+ */
+export async function slotReferenceOnAnotherFilesystem(
+  readAttrs: (path: string) => Promise<SlotProjectAttrs | undefined>,
+  dev: (path: string) => Promise<bigint>,
+  directory: string,
+): Promise<boolean> {
+  const reference = await nonProjectAncestor(readAttrs, directory);
+  if (reference === undefined) return false;
+  return (await dev(directory)) !== (await dev(reference));
+}
+
 /** The statfs and project-attribute reads the slot limit reader performs. */
 interface SlotQuotaReaderDeps {
   readonly statfs: (path: string) => Promise<SlotStatfs>;

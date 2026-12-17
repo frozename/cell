@@ -265,6 +265,38 @@ test("refuses a slot pool whose slot quota limits cannot be verified", async () 
   }
 });
 
+// Kills: a slot whose parent chain reaches an untagged directory only on another filesystem — a
+// dedicated quota mount tagged at its root, say — refused with the generic missing-limits detail.
+// The same-filesystem rule is why the limits are missing, so the refusal names it.
+test("refuses a slot whose parent chain reaches an untagged directory on another filesystem", async () => {
+  const crossDeviceProber: StorageProber = {
+    device: (path): Promise<bigint> => Promise.resolve(path.includes("slot-0") ? 1n : 2n),
+    projectQuotaActive: (): Promise<boolean> => Promise.resolve(true),
+    slotProjectAttrs: (directory, project): Promise<SlotProjectAttrs> =>
+      Promise.resolve(
+        directory.includes("slot-0")
+          ? { projectId: project, projectInherit: true }
+          : { projectId: 0, projectInherit: false },
+      ),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> => Promise.resolve(undefined),
+  };
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    internals: { storageProber: crossDeviceProber },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail:
+        "storage isolation required: workspace slot slot-0 has no verified project quota limits: its parent chain does not reach an untagged directory on the same filesystem",
+      storageLimit: "enforced",
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a zero hard limit — xfs_quota and setquota spell "no limit" as 0 — verified as a real
 // limit by an injected prober reporting the raw numbers.
 test("refuses a slot pool whose slot reports a zero hard limit", async () => {

@@ -26,6 +26,7 @@ import { parseJson, parseProcMap } from "./probe-data.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import {
   SLOT_QUOTA_REQUIRED_DETAIL,
+  slotReferenceOnAnotherFilesystem,
   STORAGE_ISOLATION_REQUIRED_DETAIL,
   storageLimitStatus,
   type StorageProber,
@@ -150,8 +151,8 @@ export class LinuxProbe {
 
   /** The reason one slot fails verification, or undefined when the slot passes every check. */
   private async slotProblem(slot: WorkspaceSlotEntry): Promise<string | undefined> {
-    if (slot.project === undefined)
-      return `workspace slot ${slot.name} has no configured project id`;
+    const project = slot.project;
+    if (project === undefined) return `workspace slot ${slot.name} has no configured project id`;
     let isDirectory: boolean;
     try {
       isDirectory = (
@@ -161,20 +162,32 @@ export class LinuxProbe {
       isDirectory = false;
     }
     if (!isDirectory) return `workspace slot ${slot.name} directory is missing`;
-    const attrs = await this.options.storageProber.slotProjectAttrs(slot.directory, slot.project);
+    const attrs = await this.options.storageProber.slotProjectAttrs(slot.directory, project);
     if (attrs === undefined)
       return `workspace slot ${slot.name} has no readable project attributes`;
-    if (attrs.projectId !== slot.project)
-      return `workspace slot ${slot.name} is not in project ${String(slot.project)}`;
+    if (attrs.projectId !== project)
+      return `workspace slot ${slot.name} is not in project ${String(project)}`;
     if (!attrs.projectInherit) return `workspace slot ${slot.name} lacks the project inherit flag`;
-    const quota = await this.options.storageProber.slotQuota(slot.directory, slot.project);
+    const quota = await this.options.storageProber.slotQuota(slot.directory, project);
     if (
       quota?.hardBytes === undefined ||
       quota.hardBytes <= 0 ||
       quota.hardInodes === undefined ||
       quota.hardInodes <= 0
-    )
+    ) {
+      // The limits read missing because the slot's parent chain reaches an untagged directory
+      // only on another filesystem — a dedicated quota mount tagged at its root, say — so the
+      // refusal names the same-filesystem rule that caused the missing limits.
+      if (
+        await slotReferenceOnAnotherFilesystem(
+          (path) => this.options.storageProber.slotProjectAttrs(path, project),
+          (path) => this.options.storageProber.device(path),
+          slot.directory,
+        )
+      )
+        return `workspace slot ${slot.name} has no verified project quota limits: its parent chain does not reach an untagged directory on the same filesystem`;
       return `workspace slot ${slot.name} has no verified project quota limits`;
+    }
     return undefined;
   }
 
