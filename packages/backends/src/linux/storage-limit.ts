@@ -150,12 +150,6 @@ function statfsHardLimits(stats: SlotStatfs): StatfsLimits | undefined {
   return { blockBytes, hardBytes, hardInodes: stats.files };
 }
 
-function sameStatfsLimits(a: StatfsLimits, b: StatfsLimits): boolean {
-  return (
-    a.blockBytes === b.blockBytes && a.hardBytes === b.hardBytes && a.hardInodes === b.hardInodes
-  );
-}
-
 /**
  * The nearest ancestor of the slot directory that does not carry the project inherit flag, or
  * undefined when there is none or its attributes cannot be read. Statfs on it reports the
@@ -180,6 +174,18 @@ async function nonProjectAncestor(
 interface SlotQuotaReaderDeps {
   readonly statfs: (path: string) => Promise<SlotStatfs>;
   readonly readAttrs: (path: string) => Promise<SlotProjectAttrs | undefined>;
+  /** The device the path's filesystem lives on, so the reference can be checked for sameness. */
+  readonly dev: (path: string) => Promise<bigint>;
+}
+
+/**
+ * Whether the project at one path carries a fixed limit on an axis: the count must hold across
+ * two reads of the directory — a count that drifts is the filesystem's own, computed between
+ * reads the way an XFS inode count is — and differ from the non-project reference's. A project
+ * without a limit on the axis reports the filesystem's own count, which is a missing limit.
+ */
+function hasFixedLimit(first: number, second: number, reference: number): boolean {
+  return first === second && first !== reference;
 }
 
 /** The statfs hard limits for one path, or undefined when the statfs fails or reports none. */
@@ -200,9 +206,12 @@ async function statfsLimits(
  * Builds a reader of a slot's project quota limits: statfs on the slot directory reports the
  * project's limits on XFS and on ext4 mounted with prjquota, and neither read needs privilege.
  * The directory must first carry the pool's project with the inherit flag, or the statfs would
- * report another project's limits or none. A result equal to the filesystem's own statfs — what
- * a project without a limit reports — or a zero limit is treated as missing, and every
- * unreadable step fails the slot closed.
+ * report another project's limits or none. Each axis is decided against the filesystem's own
+ * statfs independently: a count equal to the reference's, or one that drifts between two reads
+ * of the slot, is a missing limit the way a project without a limit reports the filesystem's
+ * own size. A slot limited on one axis only reports `undefined` on the other, a slot missing
+ * both axes, a zero limit and every unreadable step fail the slot closed, and a reference that
+ * lives on another device — which says nothing about this slot's filesystem — fails closed too.
  *
  * `statfs` reports the project's soft limit whenever one is set and the hard limit otherwise, and
  * a rootless reader cannot distinguish the two. The reader therefore treats the reported number
@@ -225,16 +234,34 @@ export function createSlotQuotaReader(
       return undefined;
     const limits = await statfsLimits(deps, real);
     if (limits === undefined) return undefined;
+    // The slot is read twice: a count that drifts between the reads is the filesystem's own,
+    // computed between reads — an XFS inode count is — and cannot be a fixed project limit.
+    const reread = await statfsLimits(deps, real);
+    if (reread === undefined) return undefined;
     // A project without a hard limit reports the filesystem's own size; compare against the
     // nearest ancestor without the inherit flag and treat filesystem-sized results as missing.
     const reference = await nonProjectAncestor(deps.readAttrs, real);
     if (reference === undefined) return undefined;
+    // A reference on another device — a pool root tagged at a mount root, say — says nothing
+    // about this slot's filesystem, so the comparison fails closed rather than proving nothing.
+    if ((await deps.dev(real)) !== (await deps.dev(reference))) return undefined;
     const referenceLimits = await statfsLimits(deps, reference);
-    if (referenceLimits === undefined || sameStatfsLimits(limits, referenceLimits))
-      return undefined;
+    if (referenceLimits === undefined) return undefined;
+    const hardBytes = hasFixedLimit(limits.hardBytes, reread.hardBytes, referenceLimits.hardBytes)
+      ? limits.hardBytes
+      : undefined;
+    const hardInodes = hasFixedLimit(
+      limits.hardInodes,
+      reread.hardInodes,
+      referenceLimits.hardInodes,
+    )
+      ? limits.hardInodes
+      : undefined;
+    // A slot missing both axes proves no limit at all and fails closed like an unreadable read.
+    if (hardBytes === undefined && hardInodes === undefined) return undefined;
     return {
-      hardBytes: limits.hardBytes,
-      hardInodes: limits.hardInodes,
+      hardBytes,
+      hardInodes,
       blockBytes: limits.blockBytes,
     };
   };
@@ -251,6 +278,7 @@ export function createSlotQuotaReader(
 export const readSlotProjectQuota = createSlotQuotaReader({
   statfs: (path) => statfs(path),
   readAttrs: readSlotProjectAttrs,
+  dev: statDevice,
 });
 
 const MOUNTINFO_PATH = "/proc/self/mountinfo";

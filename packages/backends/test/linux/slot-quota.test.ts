@@ -112,6 +112,11 @@ function attrsBySlot(): (path: string) => Promise<SlotProjectAttrs | undefined> 
     );
 }
 
+/** One shared filesystem device for every path; the reader compares the slot against its reference. */
+function sameDevice(): (path: string) => Promise<bigint> {
+  return (): Promise<bigint> => Promise.resolve(1n);
+}
+
 // Kills: the project's hard limits not read from the slot directory's statfs result.
 test("the slot quota reader reports the project's hard limits", async () => {
   const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
@@ -125,6 +130,7 @@ test("the slot quota reader reports the project's hard limits", async () => {
             : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
         ),
       readAttrs: attrsBySlot(),
+      dev: sameDevice(),
     });
     // The project's 1 GiB block limit reaches statfs as f_blocks * f_bsize and its inode limit
     // as f_files; the filesystem's own size differs, so the limits are the project's.
@@ -151,6 +157,7 @@ test("the slot quota reader falls back to bsize when frsize is zero", async () =
             : statfsFixture({ frsize: 0, blocks: 25_000_000, files: 500_000 }),
         ),
       readAttrs: attrsBySlot(),
+      dev: sameDevice(),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
       hardBytes: 262_144 * 4096,
@@ -178,12 +185,14 @@ test("the slot quota reader refuses directories that do not carry the project", 
       const reader = createSlotQuotaReader({
         statfs,
         readAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(attrs),
+        dev: sameDevice(),
       });
       expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
     }
     const unreadable = createSlotQuotaReader({
       statfs,
       readAttrs: (): Promise<SlotProjectAttrs | undefined> => Promise.resolve(undefined),
+      dev: sameDevice(),
     });
     expect(await unreadable(join(root, "pool", "slot-0"), 101)).toBeUndefined();
   } finally {
@@ -202,6 +211,7 @@ test("the slot quota reader treats filesystem-sized limits as missing", async ()
       // The unlimited project and the non-project ancestor report the filesystem's own size.
       statfs: (): Promise<StatfsFixture> => Promise.resolve(wholeFilesystem),
       readAttrs: attrsBySlot(),
+      dev: sameDevice(),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
   } finally {
@@ -222,6 +232,7 @@ test("the slot quota reader refuses zero limits", async () => {
             : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
         ),
       readAttrs: attrsBySlot(),
+      dev: sameDevice(),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
   } finally {
@@ -237,6 +248,7 @@ test("the slot quota reader refuses a failing statfs", async () => {
     const reader = createSlotQuotaReader({
       statfs: (): Promise<StatfsFixture> => Promise.reject(new Error("statfs failed")),
       readAttrs: attrsBySlot(),
+      dev: sameDevice(),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
   } finally {
@@ -255,6 +267,108 @@ test("the slot quota reader refuses without a non-project ancestor", async () =>
         Promise.resolve(statfsFixture({ blocks: 262_144, files: 4096 })),
       readAttrs: (): Promise<SlotProjectAttrs | undefined> =>
         Promise.resolve({ projectId: 101, projectInherit: true }),
+      dev: sameDevice(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a project limited on one axis only reported as limited on both. The byte axis of an
+// inode-only project reports the filesystem's free size, and the free size is not a limit the
+// probe may call verified.
+test("the slot quota reader detects a missing limit per axis", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    // The inode-only project: its byte axis reports the filesystem's free blocks, which match
+    // the reference, and its inode axis is the project's real limit.
+    const inodeOnly = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 24_999_000, files: 4096 })
+            : statfsFixture({ blocks: 24_999_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+      dev: sameDevice(),
+    });
+    expect(await inodeOnly(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: undefined,
+      hardInodes: 4096,
+      blockBytes: 4096,
+    });
+    // The byte-only project: its inode axis reports the filesystem's own count, which matches
+    // the reference, and its byte axis is the project's real limit.
+    const bytesOnly = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 262_144, files: 500_000 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+      dev: sameDevice(),
+    });
+    expect(await bytesOnly(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: undefined,
+      blockBytes: 4096,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a dynamically computed inode count — XFS derives f_files between reads — read as a real
+// limit when it merely differs from the reference. A count that changes between two reads of
+// the same directory cannot be a fixed project limit, so the axis is missing.
+test("the slot quota reader treats a varying inode count as missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    let slotReads = 0;
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({
+                blocks: 262_144,
+                // The slot's own inode count drifts between reads: the filesystem computes it.
+                files: 500_000 + (slotReads++ % 2),
+              })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+      dev: sameDevice(),
+    });
+    expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: undefined,
+      blockBytes: 4096,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a reference ancestor on another filesystem — the pool root tagged at a mount root —
+// compared against the slot's limits as if they shared a size. The comparison is meaningless
+// across devices, so the slot fails closed.
+test("the slot quota reader refuses a reference on another filesystem", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 262_144, files: 4096 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: attrsBySlot(),
+      dev: (path): Promise<bigint> => Promise.resolve(BigInt(basename(path) === "slot-0" ? 1 : 2)),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
   } finally {
