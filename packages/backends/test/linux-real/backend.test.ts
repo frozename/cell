@@ -505,7 +505,7 @@ test("the scratch check refuses a volume bound as its host directory", async () 
       "--mount",
       "type=volume,source=scratch-check-plain,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
       "--tmpfs",
-      "/home/sandbox:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000",
+      "/home/sandbox:rw,noexec,nosuid,nodev",
       "--entrypoint",
       shell,
       image,
