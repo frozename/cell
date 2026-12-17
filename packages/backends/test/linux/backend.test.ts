@@ -113,11 +113,17 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain("--cpus");
     expect(argv).toContain("2");
     expect(argv).not.toContain("--tmpfs");
+    expect(argv).toContain("--read-only-tmpfs=false");
     expect(argv).toContain(
-      'type=volume,destination=/tmp,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=1777,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+      "type=volume,source=cell-unit-flags-tmp,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
     );
     expect(argv).toContain(
-      'type=volume,destination=/home/sandbox,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=0700,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+      "type=volume,source=cell-unit-flags-home,destination=/home/sandbox,rw,noexec,nosuid,nodev,U=true",
+    );
+    // Both tmpfs volumes are created, under the unit's name, before the unit itself.
+    expect(argv).toContain("o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev");
+    expect(argv.indexOf("o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev")).toBeLessThan(
+      argv.indexOf("--name"),
     );
   } finally {
     await cleanup(state.root);

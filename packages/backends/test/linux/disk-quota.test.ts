@@ -8,10 +8,11 @@ import { join } from "node:path";
 
 import {
   podmanCreateArgv,
-  sandboxTmpfsMount,
+  sandboxTmpfsVolumes,
   type SlotProjectAttrs,
   type SlotProjectQuota,
   type StorageProber,
+  tmpfsVolumeCreateArgv,
 } from "#linux-backend";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
@@ -44,9 +45,11 @@ function slotProber(quota: SlotProjectQuota | undefined): StorageProber {
   };
 }
 
-/** The literal --mount value Podman receives for one sandbox tmpfs volume with these o= options. */
-function tmpfsVolume(destination: string, options: string): string {
-  return `type=volume,destination=${destination},volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=${options}",rw,noexec,nosuid,nodev,U=true`;
+/** The o= options each tmpfs volume of a unit with these limits hands to mount(8). */
+function tmpfsOptions(unitLimits: Resources): string[] {
+  return sandboxTmpfsVolumes(base.container, unitLimits).map(
+    (volume) => tmpfsVolumeCreateArgv(volume).at(-2) ?? "",
+  );
 }
 
 // Kills: always appending size= or nr_inodes=, so an omitted diskGiB or inodes would change the
@@ -55,83 +58,95 @@ function tmpfsVolume(destination: string, options: string): string {
 test("mount arguments keep the default tmpfs mounts when no disk limit is set", () => {
   const argv = podmanCreateArgv({ ...base, limits });
   expect(argv).not.toContain("--tmpfs");
+  expect(argv).toContain("--read-only-tmpfs=false");
   expect(argv.filter((arg) => arg === "--mount")).toHaveLength(2);
-  expect(argv).toContain(tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev"));
-  expect(argv).toContain(tmpfsVolume("/home/sandbox", "mode=0700,noexec,nosuid,nodev"));
-  expect(argv.join("\n")).not.toContain("size=");
-  expect(argv.join("\n")).not.toContain("nr_inodes=");
+  expect(argv).toContain(
+    "type=volume,source=cell-fixture-tmp,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
+  );
+  expect(argv).toContain(
+    "type=volume,source=cell-fixture-home,destination=/home/sandbox,rw,noexec,nosuid,nodev,U=true",
+  );
+  expect(tmpfsOptions(limits)).toEqual([
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev",
+    "o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev",
+  ]);
+  const [tmp] = sandboxTmpfsVolumes(base.container, limits);
+  if (tmp === undefined) throw new Error("no /tmp volume");
+  expect(tmpfsVolumeCreateArgv(tmp)).toEqual([
+    "volume",
+    "create",
+    "--driver",
+    "local",
+    "--opt",
+    "type=tmpfs",
+    "--opt",
+    "device=tmpfs",
+    "--opt",
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev",
+    "cell-fixture-tmp",
+  ]);
 });
 
 // Kills: bounding only one tmpfs mount, giving both mounts the whole budget, rounding the byte
 // count wrongly, passing an unaligned split the kernel would round up anyway, or dropping the
 // limit.
 test("mount arguments split the disk budget across the tmpfs mounts when diskGiB is set", () => {
-  const small = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 0.001 } });
-  expect(small).toContain(tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev,size=589824"));
-  expect(small).toContain(
-    tmpfsVolume("/home/sandbox", "mode=0700,noexec,nosuid,nodev,size=589824"),
-  );
+  const small = tmpfsOptions({ ...limits, diskGiB: 0.001 });
+  expect(small).toEqual([
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,size=589824",
+    "o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev,size=589824",
+  ]);
   for (const option of small) {
     const size = /,size=(\d+)/.exec(option)?.[1];
     if (size !== undefined) expect(Number(size) % 65_536).toBe(0);
   }
-  const whole = podmanCreateArgv({ ...base, limits: { ...limits, diskGiB: 2 } });
-  expect(whole).toContain(tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev,size=1073741824"));
-  expect(whole).toContain(
-    tmpfsVolume("/home/sandbox", "mode=0700,noexec,nosuid,nodev,size=1073741824"),
-  );
+  expect(tmpfsOptions({ ...limits, diskGiB: 2 })).toEqual([
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,size=1073741824",
+    "o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev,size=1073741824",
+  ]);
 });
 
 // Kills: dropping the inode limit, bounding only one tmpfs mount with it, or splitting the odd
 // count into equal halves.
 test("mount arguments split the inode budget across the tmpfs mounts when inodes is set", () => {
+  expect(tmpfsOptions({ ...limits, inodes: 4097 })).toEqual([
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,nr_inodes=2048",
+    "o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev,nr_inodes=2049",
+  ]);
   const argv = podmanCreateArgv({ ...base, limits: { ...limits, inodes: 4097 } });
-  expect(argv).toContain(tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev,nr_inodes=2048"));
-  expect(argv).toContain(
-    tmpfsVolume("/home/sandbox", "mode=0700,noexec,nosuid,nodev,nr_inodes=2049"),
-  );
-  expect(argv.join("\n")).not.toContain("size=");
-  expect(argv.join("\n")).not.toContain("tmpfs-nr_inodes");
+  expect(argv.join("\n")).not.toContain("nr_inodes");
 });
 
 // Kills: emitting nr_inodes=0 for a one-inode budget, which the kernel reads as no inode cap at
 // all, instead of refusing the unit.
 test("mount arguments refuse an inode budget that leaves a tmpfs mount without a cap", () => {
+  expect(() => tmpfsOptions({ ...limits, inodes: 1 })).toThrow("invalid tmpfs inode limit");
   expect(() => podmanCreateArgv({ ...base, limits: { ...limits, inodes: 1 } })).toThrow(
     "invalid tmpfs inode limit",
   );
-  expect(podmanCreateArgv({ ...base, limits: { ...limits, inodes: 2 } })).toContain(
-    tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev,nr_inodes=1"),
+  expect(tmpfsOptions({ ...limits, inodes: 2 })[0]).toBe(
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,nr_inodes=1",
   );
 });
 
 // Kills: emitting size=0, which tmpfs reads as no size limit at all, instead of refusing the
 // unit.
 test("mount arguments refuse a tmpfs size of zero", () => {
+  const volume = { name: "cell-fixture-tmp", destination: "/tmp", mode: "1777" };
   for (const bytes of [0, -1, 0.5]) {
-    expect(() => sandboxTmpfsMount({ destination: "/tmp", mode: "1777", bytes })).toThrow(
-      "invalid tmpfs size limit",
-    );
+    expect(() => tmpfsVolumeCreateArgv({ ...volume, bytes })).toThrow("invalid tmpfs size limit");
   }
   for (const inodes of [0, -1, 0.5]) {
-    expect(() => sandboxTmpfsMount({ destination: "/tmp", mode: "1777", inodes })).toThrow(
-      "invalid tmpfs inode limit",
-    );
+    expect(() => tmpfsVolumeCreateArgv({ ...volume, inodes })).toThrow("invalid tmpfs inode limit");
   }
 });
 
 // Kills: losing one budget when both are set, or emitting the options in an order Podman rejects.
 test("mount arguments carry the split disk and inode budgets together", () => {
-  const argv = podmanCreateArgv({
-    ...base,
-    limits: { ...limits, diskGiB: 0.001, inodes: 4097 },
-  });
-  expect(argv).toContain(
-    tmpfsVolume("/tmp", "mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048"),
-  );
-  expect(argv).toContain(
-    tmpfsVolume("/home/sandbox", "mode=0700,noexec,nosuid,nodev,size=589824,nr_inodes=2049"),
-  );
+  expect(tmpfsOptions({ ...limits, diskGiB: 0.001, inodes: 4097 })).toEqual([
+    "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048",
+    "o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev,size=589824,nr_inodes=2049",
+  ]);
 });
 
 // Kills: accepting a diskGiB whose byte count is not a safe integer and would corrupt the argv.

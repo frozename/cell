@@ -92,7 +92,7 @@ test("reports a clear unavailable reason when the in-unit tmpfs inode cap drifte
     const argv = (await readFile(state.argvLog, "utf8")).split("\n");
     expect(argv).toContain("-i");
     expect(argv).toContain(
-      'type=volume,destination=/tmp,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048",rw,noexec,nosuid,nodev,U=true',
+      "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048",
     );
   } finally {
     await cleanup(state.root);

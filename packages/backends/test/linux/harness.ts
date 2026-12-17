@@ -161,27 +161,32 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
           Options: ["nosuid", "nodev", "rbind"],
         },
-        // The sandbox tmpfs mounts are anonymous tmpfs volumes; real Podman lists their processed
-        // --mount options, volume-opt entries included, and the volume's _data path as Source.
+        // The sandbox tmpfs mounts are the unit's two named tmpfs volumes; real Podman 4.9.3 lists
+        // them with the volume's _data path as Source and the processed --mount options.
         ...[
-          ["/tmp", "1777"],
-          ["/home/sandbox", "0700"],
-        ].map(([destination, mode]) => ({
+          ["/tmp", "tmp"],
+          ["/home/sandbox", "home"],
+        ].map(([destination, suffix]) => ({
           Type: "volume",
-          Name: `volume-${String(mode)}`,
-          Source: join(root, "podman", "root", "volumes", `volume-${String(mode)}`, "_data"),
+          Name: `cell-probe-fake-probe-${String(suffix)}`,
+          Source: join(
+            root,
+            "podman",
+            "root",
+            "volumes",
+            `cell-probe-fake-probe-${String(suffix)}`,
+            "_data",
+          ),
           Destination: destination,
           Driver: "local",
           RW: true,
           Options: [
-            "volume-opt=type=tmpfs",
-            "volume-opt=device=tmpfs",
-            `volume-opt=o=mode=${String(mode)},noexec,nosuid,nodev,size=589824,nr_inodes=2048`,
             ...(settings.badInspection === "tmpfs-option" && destination === "/tmp"
               ? []
               : ["noexec"]),
             "nosuid",
             "nodev",
+            "U",
             "rbind",
           ],
         })),
@@ -194,8 +199,8 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-          "volume-1777:/tmp:volume-opt=type=tmpfs,noexec,nosuid,nodev,rbind",
-          "volume-0700:/home/sandbox:volume-opt=type=tmpfs,noexec,nosuid,nodev,rbind",
+          "cell-probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell-probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
         ],
         Tmpfs: {},
         CapDrop: [
@@ -498,7 +503,7 @@ case "$1" in
       fi ;;
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
-  rm) ${removeCommand(settings, root)} ;;
+  rm) ${removeCommand(settings, root)} ;; volume) exit 0 ;;
   restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;

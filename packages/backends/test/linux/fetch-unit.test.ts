@@ -69,6 +69,8 @@ interface FakeFetch {
     stagingSweeps: number;
   };
   readonly unit: FetchUnit;
+  /** The `podman volume` commands, kept apart from the unit lifecycle verbs. */
+  readonly volumes: (readonly string[])[];
   clean(): Promise<void>;
 }
 
@@ -79,7 +81,12 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
   const scenarios = { open: true, psFails: false, psTruncated: false, stagingSweeps: 0 };
   const calls: CommandRequest[] = [];
   const lifecycle: string[] = [];
+  const volumes: (readonly string[])[] = [];
   const run = async (command: CommandRequest): Promise<CommandResult> => {
+    if (command.argv[0] === "volume") {
+      volumes.push(command.argv);
+      return result();
+    }
     calls.push(command);
     const verb = command.argv[0];
     if (verb !== undefined) lifecycle.push(verb);
@@ -147,6 +154,7 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
     lifecycle,
     scenarios,
     unit,
+    volumes,
     clean: (): Promise<void> => rm(controlRoot, { recursive: true, force: true }),
   };
 }
@@ -177,6 +185,13 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
     expect(mode(await lstat(f.controlRoot))).toBe(0o700);
     expect(await f.unit.fetch(request, f.lease)).toEqual({ ok: true });
     expect(f.lifecycle).toEqual(["ps", "begin", "rm", "create", "start", "inspect", "end", "rm"]);
+    // The unit's two tmpfs volumes replace any stale ones and exist before the unit is created.
+    expect(f.volumes.map((argv) => [argv[1], argv.at(-1)])).toEqual([
+      ["remove", `${name}-tmp`],
+      ["remove", `${name}-home`],
+      ["create", `${name}-tmp`],
+      ["create", `${name}-home`],
+    ]);
     const create = f.calls[2];
     const control = create?.argv
       .find((arg) => arg.endsWith(":/cell/ctl:ro,nosuid,nodev,noexec"))
@@ -445,6 +460,11 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
       ["ps", "--all", "--format", "{{.Names}}"],
       ["ps", "--all", "--format", "{{.Names}}"],
       ["rm", "--force", "--volumes", "--time", "0", "cell.fetch-old"],
+    ]);
+    // The orphan's tmpfs volumes go with it.
+    expect(f.volumes).toEqual([
+      ["volume", "remove", "cell.fetch-old-tmp"],
+      ["volume", "remove", "cell.fetch-old-home"],
     ]);
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect(await readdir(f.controlRoot)).toEqual(["not-ours"]);

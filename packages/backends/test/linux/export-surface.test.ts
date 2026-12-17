@@ -14,6 +14,7 @@ test("linux backend export surface is unchanged", () => {
     "SLOT_QUOTA_REQUIRED_DETAIL",
     "STORAGE_ISOLATION_REQUIRED_DETAIL",
     "createHelperLauncher",
+    "createSandboxTmpfsVolumes",
     "createSlotQuotaReader",
     "defaultStorageProber",
     "dependencyHelperMain",
@@ -33,11 +34,13 @@ test("linux backend export surface is unchanged", () => {
     "readSlotProjectAttrs",
     "readSlotProjectQuota",
     "registryProxyPlan",
+    "removeSandboxTmpfsVolumes",
     "runDependencyHelper",
     "runPodmanProcess",
     "safeLeaseName",
-    "sandboxTmpfsMount",
+    "sandboxTmpfsVolumes",
     "startRegistryProxy",
     "storageLimitStatus",
+    "tmpfsVolumeCreateArgv",
   ]);
 });

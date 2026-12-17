@@ -33,6 +33,7 @@ import {
   storageLimitStatus,
   type StorageProber,
 } from "./storage-limit.js";
+import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
 import {
   isDigestImage,
   isSafeId,
@@ -209,6 +210,15 @@ export class LinuxProbe {
       inodes: 4096,
     };
     await makeWorkspaceDirectory(workspace);
+    const volumes = await createSandboxTmpfsVolumes(this.options, unit, limits);
+    if (volumes !== undefined) {
+      await removeSandboxTmpfsVolumes(this.options, unit);
+      await this.options.removeProbeWorkspace(workspace);
+      return {
+        available: false,
+        detail: podmanFailure("Podman create probe tmpfs volumes", volumes).message,
+      };
+    }
     const created = await this.options.run(
       this.options.base(
         podmanCreateArgv({
@@ -222,6 +232,7 @@ export class LinuxProbe {
       ),
     );
     if (created.code !== 0) {
+      await removeSandboxTmpfsVolumes(this.options, unit);
       await this.options.removeProbeWorkspace(workspace);
       return {
         available: false,

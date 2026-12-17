@@ -2,7 +2,12 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
-import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
+import {
+  SANDBOX_TMPFS_MOUNTS,
+  sandboxTmpfsMount,
+  sandboxTmpfsVolumes,
+  tmpfsVolumeCreateArgv,
+} from "./tmpfs-volumes.js";
 
 interface ProbeMount {
   readonly Type?: string;
@@ -69,8 +74,9 @@ export function leaseMountsReason(
   const mounts = value?.Mounts;
   if (config?.Binds === undefined) return "probe mount check: HostConfig.Binds is missing";
   if (mounts === undefined) return "probe mount check: Mounts is missing";
-  // The sandbox tmpfs mounts are tmpfs-backed volumes, so Podman lists them as volume mounts and
-  // as Binds entries, and a plain --tmpfs entry means a runner path without the inode cap.
+  // The sandbox tmpfs mounts are tmpfs volumes, so Podman lists them as volume mounts and as Binds
+  // entries, and a plain --tmpfs entry means a runner path without the inode cap. That each
+  // volume really is a bounded tmpfs is checked inside the unit, with mountinfo and df.
   const tmpfsEntries = Object.keys(config.Tmpfs ?? {}).length;
   if (tmpfsEntries !== 0)
     return `probe tmpfs check: observed ${String(tmpfsEntries)} plain tmpfs entries, expected the two tmpfs volumes`;
@@ -89,7 +95,7 @@ export function leaseMountsReason(
   const volumes = mounts.filter((mount) => mount.Type === "volume");
   for (const { destination } of SANDBOX_TMPFS_MOUNTS) {
     const volume = volumes.find((mount) => mount.Destination === destination);
-    const required = ["noexec", "nosuid", "nodev", "volume-opt=type=tmpfs"];
+    const required = ["noexec", "nosuid", "nodev"];
     if (volume?.RW !== true || required.some((option) => volume.Options?.includes(option) !== true))
       return `probe tmpfs check for ${destination}: observed ${volume === undefined ? "missing" : formatMount({ ...volume, Source: "[volume]" })}, expected a writable tmpfs volume with noexec,nosuid,nodev`;
   }
@@ -145,84 +151,17 @@ function dependencyBindArgs(views: DependencyBindSources): string[] {
   return volumes;
 }
 
-/** The sandbox's two size- and inode-bounded mounts and the mode each one's root carries. */
-export const SANDBOX_TMPFS_MOUNTS = [
-  { destination: "/tmp", mode: "1777" },
-  { destination: "/home/sandbox", mode: "0700" },
-] as const;
-
-/**
- * The --mount value for one sandbox tmpfs mount. Podman's --mount type=tmpfs and --tmpfs both
- * run their options through an allowlist that has no inode option (Podman 4.9.3 has no uid= or
- * gid= there either), so neither can carry the inode cap. The mount is therefore an anonymous
- * local-driver volume of type tmpfs: Podman hands the volume's o= options to mount(8) as given,
- * so size= and nr_inodes= reach the kernel tmpfs mount. The volume is created with the unit and
- * removed with it (every unit removal passes --volumes), and Podman remounts it empty whenever
- * the unit starts, so a restart clears it like a plain tmpfs. U=true chowns the volume root to
- * the exec user on every start; noexec, nosuid and nodev apply both to the tmpfs and to the bind
- * into the unit. The o= value holds commas, so it is a double-quoted CSV field, which is how
- * Podman reads --mount values.
- */
-export function sandboxTmpfsMount(args: {
-  readonly destination: string;
-  readonly mode: string;
-  readonly bytes?: number | undefined;
-  readonly inodes?: number | undefined;
-}): string {
-  // size=0 and nr_inodes=0 both mean "no limit" to tmpfs, so a split that rounds to zero refuses
-  // the unit instead of mounting it unbounded.
-  if (args.bytes !== undefined && (!Number.isSafeInteger(args.bytes) || args.bytes < 1))
-    throw new Error("invalid tmpfs size limit");
-  if (args.inodes !== undefined && (!Number.isSafeInteger(args.inodes) || args.inodes < 1))
-    throw new Error("invalid tmpfs inode limit");
-  const options = [
-    `mode=${args.mode}`,
-    "noexec",
-    "nosuid",
-    "nodev",
-    ...(args.bytes === undefined ? [] : [`size=${String(args.bytes)}`]),
-    ...(args.inodes === undefined ? [] : [`nr_inodes=${String(args.inodes)}`]),
-  ];
-  return [
-    "type=volume",
-    `destination=${args.destination}`,
-    "volume-opt=type=tmpfs",
-    "volume-opt=device=tmpfs",
-    `"volume-opt=o=${options.join(",")}"`,
-    "rw",
-    "noexec",
-    "nosuid",
-    "nodev",
-    "U=true",
-  ].join(",");
-}
-
 export function sandboxHardeningArgs(args: {
+  readonly container: string;
   readonly entrypoint: string;
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
-  // The disk budget splits across the two mounts, /tmp taking the floor of the split and
-  // /home/sandbox the remainder; each half is rounded up to a page multiple because the kernel
-  // rounds size= up to whole pages and reports the rounded-up value back. The inode budget splits
-  // the same way, unrounded. An omitted diskGiB or inodes keeps tmpfs's default size or inode
-  // count.
-  const disk =
-    args.limits.diskGiB === undefined
-      ? undefined
-      : tmpfsMountSizes(diskGiBToBytes(args.limits.diskGiB), TMPFS_PAGE_ALIGN_BYTES);
-  const inodes = args.limits.inodes === undefined ? undefined : tmpfsMountSizes(args.limits.inodes);
-  const tmpfsMounts = SANDBOX_TMPFS_MOUNTS.flatMap(({ destination, mode }) => {
-    const isTmp = destination === "/tmp";
-    return [
-      "--mount",
-      sandboxTmpfsMount({
-        destination,
-        mode,
-        bytes: isTmp ? disk?.tmp : disk?.home,
-        inodes: isTmp ? inodes?.tmp : inodes?.home,
-      }),
-    ];
+  // Building each volume's create argv refuses a zero size or inode split here too, so no unit
+  // argv exists for limits its volumes would mount unbounded.
+  const tmpfsMounts = sandboxTmpfsVolumes(args.container, args.limits).flatMap((volume) => {
+    tmpfsVolumeCreateArgv(volume);
+    return ["--mount", sandboxTmpfsMount(volume)];
   });
   return [
     "--network=none",
@@ -231,6 +170,11 @@ export function sandboxHardeningArgs(args: {
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--read-only",
+    // Podman's read-only tmpfs mounts on /tmp, /var/tmp and /run skip a destination that already
+    // has a tmpfs or bind mount but not a volume, so with it on, an unbounded tmpfs would cover the
+    // /tmp volume. Off, /var/tmp and /run stay part of the read-only root filesystem, and the two
+    // bounded volumes are the unit's only writable scratch space.
+    "--read-only-tmpfs=false",
     "--entrypoint",
     args.entrypoint,
     "--init",

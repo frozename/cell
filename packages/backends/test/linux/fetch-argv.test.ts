@@ -19,13 +19,14 @@ const hardening = [
   "--cap-drop=ALL",
   "--security-opt=no-new-privileges",
   "--read-only",
+  "--read-only-tmpfs=false",
   "--entrypoint",
   '["sleep","infinity"]',
   "--init",
   "--mount",
-  'type=volume,destination=/tmp,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=1777,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+  "type=volume,source=cell-fixture-tmp,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
   "--mount",
-  'type=volume,destination=/home/sandbox,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=0700,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+  "type=volume,source=cell-fixture-home,destination=/home/sandbox,rw,noexec,nosuid,nodev,U=true",
   "--env",
   "HOME=/home/sandbox",
   "--pids-limit",
@@ -88,8 +89,11 @@ const fetchArgs = {
 
 // Kills: a workspace bind, a writable control dir, a missing --network=none/--pull=never/--cap-drop, a shared cache dir, or a dropped cgroup parent in the fetch unit.
 test("fetch uses the lease hardening, exactly three dedicated binds, and only a per-fill cache", () => {
+  // The fetch unit shares the lease hardening with its own entrypoint and its own tmpfs volumes.
   const common = hardening.map((arg) =>
-    arg === '["sleep","infinity"]' ? '["bun","/cell/ctl/driver.js"]' : arg,
+    arg === '["sleep","infinity"]'
+      ? '["bun","/cell/ctl/driver.js"]'
+      : arg.replace("source=cell-fixture-", "source=cell.fetch-fixture-"),
   );
   const tail = [
     "--env",
@@ -124,7 +128,9 @@ test("fetch uses the lease hardening, exactly three dedicated binds, and only a 
     ...tail,
   ]);
   expect(
-    argv.slice(3, prefix.length).map((arg) => (arg === common[7] ? hardening[7] : arg)),
+    argv
+      .slice(3, prefix.length)
+      .map((arg, index) => (arg === common[index] ? hardening[index] : arg)),
   ).toEqual(podmanCreateArgv(lease).slice(3, prefix.length));
 });
 

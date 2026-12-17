@@ -25,12 +25,7 @@ export { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fet
 export { type FetchLease, FetchUnit } from "./fetch-unit.js";
 export { createHelperLauncher, type HelperRuntime } from "./helper-launcher.js";
 export { dispatchCellHelper } from "./helper-wiring.js";
-export {
-  leaseMountsReason,
-  podmanCreateArgv,
-  probeMountsReason,
-  sandboxTmpfsMount,
-} from "./paths.js";
+export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";
 export { runPodmanProcess } from "./process.js";
 export type {
   CommandRequest,
@@ -60,6 +55,12 @@ export {
   type StorageProber,
 } from "./storage-limit.js";
 export { LeaseTeardown } from "./teardown.js";
+export {
+  createSandboxTmpfsVolumes,
+  removeSandboxTmpfsVolumes,
+  sandboxTmpfsVolumes,
+  tmpfsVolumeCreateArgv,
+} from "./tmpfs-volumes.js";
 export type {
   CreateUnitArgs,
   InvocationStopResult,

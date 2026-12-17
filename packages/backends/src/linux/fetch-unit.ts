@@ -15,6 +15,7 @@ import { record } from "./dependency-inputs.js";
 import { FETCH_UNIT_PREFIX, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
 import { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
 import { type RegistryProxy, startRegistryProxy } from "./registry-proxy.js";
+import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
 import { isSafeId, safeToRemove, text } from "./validation.js";
 
 export interface FetchLease {
@@ -78,7 +79,8 @@ export async function removeDependencyFetchContainer(
     return (
       !result.timedOut &&
       (result.code === 0 ||
-        (!result.outputLimitReached && safeToRemove(result.code, result.stderr)))
+        (!result.outputLimitReached && safeToRemove(result.code, result.stderr))) &&
+      (await removeSandboxTmpfsVolumes(commands, name)) === undefined
     );
   } catch {
     return false;
@@ -234,12 +236,16 @@ export class FetchUnit {
     const { signal } = request;
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
-    const created = await lease.createFetchUnit(request.leaseId, () =>
-      this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
+    const created = await lease.createFetchUnit(request.leaseId, async () => {
+      const volumes = await createSandboxTmpfsVolumes(this.options.commands, name, request.limits, {
+        signal,
+      });
+      if (volumes !== undefined) return volumes;
+      return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
         outputMaxBytes: 4096,
         signal,
-      }),
-    );
+      });
+    });
     const afterCreate = termination(request, lease);
     if (afterCreate !== undefined) return afterCreate;
     if (created.code !== 0 || created.timedOut) return unavailable;

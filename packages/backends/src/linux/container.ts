@@ -12,6 +12,7 @@ import { fetchUnitName } from "./fetch-argv.js";
 import { type FetchLease, removeDependencyFetchContainer } from "./fetch-unit.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
 export interface InvocationState {
@@ -57,8 +58,9 @@ export class ContainerLifecycle implements FetchLease {
     workspace: string,
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
+    const container = safeLeaseName(args.leaseId);
     const argv = podmanCreateArgv({
-      container: safeLeaseName(args.leaseId),
+      container,
       image: args.image,
       workspace,
       limits: args.limits,
@@ -66,8 +68,20 @@ export class ContainerLifecycle implements FetchLease {
       ...(dependencyViews === undefined ? {} : { dependencyViews }),
       cgroupParent: this.dependencies.cgroupParentSlice,
     });
+    const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, args.limits);
+    if (volumes !== undefined) {
+      if (/in use|being used/i.test(text(volumes.stderr))) {
+        throw new Error(
+          `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
+        );
+      }
+      throw podmanFailure("Podman create isolation unit tmpfs volumes", volumes);
+    }
     const created = await this.dependencies.run(this.dependencies.base(argv));
     if (created.code !== 0) {
+      // The unit was not created, so nothing holds its volumes; the next create replaces any the
+      // removal leaves behind.
+      await removeSandboxTmpfsVolumes(this.dependencies, container);
       if (/already exists|name .* in use/i.test(text(created.stderr))) {
         throw new Error(
           `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}`,
@@ -331,8 +345,13 @@ export class ContainerLifecycle implements FetchLease {
         !removed.timedOut &&
         (removed.code === 0 ||
           (!removed.outputLimitReached && safeToRemove(removed.code, removed.stderr)))
-      )
-        return { removed: true };
+      ) {
+        const volumes = await removeSandboxTmpfsVolumes(this.dependencies, container);
+        if (volumes === undefined) return { removed: true };
+        const error = podmanFailure("Podman unit tmpfs volume removal", volumes);
+        console.error(error.message);
+        return { removed: false, error };
+      }
       const error = podmanFailure("Podman unit removal", removed);
       console.error(error.message);
       return { removed: false, error };
