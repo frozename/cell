@@ -1,6 +1,7 @@
 import type { AcquireRequest } from "@cell/contract";
 import type { WorkspaceRevalidation, WorkspaceStorageBudget } from "@cell/executor";
 
+import { WorkspaceAdoptionPreChange } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
@@ -52,6 +53,36 @@ test("a clean donor tree is renamed to the new lease and committed ready", async
       verdict: "clean",
     },
   ]);
+});
+
+// Kills: adopting a reused tree without naming the slot the new lease was admitted to,
+// which would leave a renaming backend placing the tree outside any quota binding, or
+// dropping the class limits an in-place backend must budget-check the donor's slot against.
+test("adoption names the admitted lease's slot and carries the lease's limits", async () => {
+  await using f = await reuseService("on", (deps) => {
+    let next = 0;
+    return {
+      admission: {
+        ...deps.admission,
+        poolTotals: { ...deps.admission.poolTotals, slots: 2 },
+        selectSlot: (): string => `slot-${String(next++)}`,
+      },
+    };
+  });
+  const donor = await lease(f.service, f, shared());
+  await release(f, donor.leaseId);
+  f.controls.revalidate = (): Promise<WorkspaceRevalidation> =>
+    Promise.resolve({ verdict: "clean", manifest });
+  const grant = await lease(f.service, f, shared());
+  expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
+  // The donor held the first slot; the grant was admitted to the second, and the call
+  // must name that slot and carry the lease's limits: a renaming backend places the
+  // tree there, an in-place one budget-checks the donor's slot against them.
+  expect(leaseRow(f.path, donor.leaseId)["slot"]).toBe("slot-0");
+  expect(leaseRow(f.path, grant.leaseId)["slot"]).toBe("slot-1");
+  expect(f.controls.adoptSlots).toEqual(["slot-1"]);
+  expect(f.controls.adoptLimits[0]).toBeDefined();
+  expect(f.controls.workspaces.has(grant.leaseId)).toBe(true);
 });
 
 // Kills: committing a drift tree as ready, or forgetting to keep the row unready for sync.
@@ -214,6 +245,33 @@ test("an EXDEV adopt falls back to a fresh mkdir with ownership fenced around it
       verdict: "clean",
     },
   ]);
+});
+
+// Kills: an in-place adoption refusal that taints a donor whose tree, binding and slot
+// the refusal provably never touched, or that strands the donor's claim pointing at the
+// new lease.
+test("a pre-change adoption refusal releases the donor untainted and provisions fresh", async () => {
+  await using f = await reuseService("on");
+  const donor = await lease(f.service, f, shared());
+  await release(f, donor.leaseId);
+  f.controls.revalidate = (): Promise<WorkspaceRevalidation> =>
+    Promise.resolve({ verdict: "clean", manifest });
+  f.controls.adoptError = new WorkspaceAdoptionPreChange(
+    "workspace slot quota does not match the lease disk budget",
+  );
+  const grant = await lease(f.service, f, shared());
+  expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
+  // The refusal changed nothing: the donor keeps its tree, its claim is released
+  // untainted, and the grant provisions fresh beside it.
+  expect(f.controls.workspaces.has(donor.leaseId)).toBe(true);
+  expect(f.controls.workspaces.has(grant.leaseId)).toBe(true);
+  expect(leaseRow(f.path, donor.leaseId)).toMatchObject({ movedTo: null, tainted: null });
+  expect(leaseRow(f.path, grant.leaseId)).toMatchObject({ workspaceOwned: 1 });
+  expect(f.events.at(-1)).toMatchObject({
+    leaseId: grant.leaseId,
+    donorId: donor.leaseId,
+    outcome: "fallback-fresh",
+  });
 });
 
 // Kills: orphaning the renamed tree when the lease dies between rename and ownership.

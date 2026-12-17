@@ -31,7 +31,11 @@ export function podmanFetchArgv(args: {
     "create",
     "--name",
     fetchUnitName(args.leaseId),
-    ...sandboxHardeningArgs({ ...args, entrypoint: '["bun","/cell/ctl/driver.js"]' }),
+    ...sandboxHardeningArgs({
+      ...args,
+      container: fetchUnitName(args.leaseId),
+      entrypoint: '["bun","/cell/ctl/driver.js"]',
+    }),
     "--env",
     "BUN_INSTALL_CACHE_DIR=/cell/cache",
     "--env",

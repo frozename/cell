@@ -55,6 +55,15 @@ export interface LinuxBackendOptions {
   readonly cgroupParentSlice?: string;
   /** "report" (default) only reports storageLimit; "required" makes the probe unavailable when storageLimit is "unenforced". */
   readonly storageIsolation?: StorageIsolation;
+  /**
+   * The provisioned workspace slot directories under the workspaces root, each with the
+   * filesystem project ID provisioning assigned to it. Set it to keep every lease workspace,
+   * and its staging directory, inside one quota unit. A bare name is accepted but can never
+   * pass the probe: without a configured project ID the backend cannot verify the slot's
+   * quota. Omit it for the legacy layout, where each lease owns a direct child of the
+   * workspaces root.
+   */
+  readonly workspaceSlots?: readonly (string | WorkspaceSlotConfig)[];
 }
 
 export interface CreateUnitArgs {
@@ -72,6 +81,19 @@ export type InvocationStopResult = "proven" | "unproven";
 export type StorageLimitStatus = "enforced" | "separated" | "unenforced";
 
 export type StorageIsolation = "report" | "required";
+
+/** One provisioned workspace slot: its directory name and its filesystem project ID. */
+export interface WorkspaceSlotConfig {
+  readonly name: string;
+  readonly project: number;
+}
+
+/** A configured slot resolved against the workspaces root, for the storage probe. */
+export interface WorkspaceSlotEntry {
+  readonly name: string;
+  readonly directory: string;
+  readonly project: number | undefined;
+}
 
 export interface LinuxBackendProbe extends BackendProbe {
   readonly storageLimit?: StorageLimitStatus;

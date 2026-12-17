@@ -25,6 +25,13 @@ export const EpochSSchema = z.int();
 export const NonnegativeInt = z.int().nonnegative();
 export const PositiveInt = z.int().positive();
 
+// diskGiBToBytes rounds diskGiB to whole bytes and rejects anything that is not a safe positive
+// integer, so the schema bounds diskGiB to the region that rounds into one: half a byte is the
+// smallest budget (it rounds up to a single byte) and 8388607 GiB is the largest whole GiB whose
+// byte count stays exactly representable.
+const DISK_GIB_MIN = 0.5 / 1024 ** 3;
+const DISK_GIB_MAX = 8388607;
+
 export const LeaseIdSchema = Identifier;
 
 const semverPart = /^[0-9A-Za-z-]+$/;
@@ -68,6 +75,10 @@ export const ResourcesSchema = z.strictObject({
   pids: PositiveInt,
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
+  /** Optional per-lease disk budget in GiB; bounds the sandbox tmpfs mounts and workspace sync bytes. */
+  diskGiB: z.number().min(DISK_GIB_MIN).max(DISK_GIB_MAX).optional(),
+  /** Optional per-lease workspace inode budget; bounds workspace sync entries. */
+  inodes: PositiveInt.optional(),
 });
 
 export const NetworkPolicySchema = z.strictObject({
@@ -222,6 +233,12 @@ export const SandboxClassSchema = z
         ? idleTtlS !== undefined && idleTtlS <= Math.min(1800, maxTtlS)
         : idleTtlS === undefined,
     "Only scratch has an idle TTL, bounded by its total TTL and 1800 seconds",
+  )
+  .refine(
+    ({ flavours, limits }) =>
+      (limits.diskGiB === undefined && limits.inodes === undefined) ||
+      flavours.every((flavour) => FLAVOUR_HOST_OS[flavour] === "linux"),
+    "Disk and inode budgets are offered only by classes served exclusively by Linux flavours",
   );
 
 export const ToolchainsSchema = z.strictObject({

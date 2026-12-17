@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
-import { LinuxContainerBackend } from "#linux-backend";
+import { LinuxContainerBackend, scratchCheckArgv, scratchCheckReason } from "#linux-backend";
 
 import { verifyLeaseRuntime } from "./lease-runtime-case.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
@@ -459,13 +459,76 @@ test("bounds terminal draining when an escaped holder keeps stdout open", async 
   await backend.releaseUnit("escaped-holder");
 }, 60_000);
 
-// Kills: Podman mounts an image-declared volume over the scratch filesystem.
+// Kills: Podman mounts an image-declared volume over the scratch filesystem, or a unit's tmpfs
+// volumes outlive the unit.
 test("rootless Podman ignores image-declared volumes", async () => {
   await startLease("volumes", "check");
-  const volumes = JSON.parse(
-    await podman(["volume", "ls", "--format", "json"]),
-  ) as readonly unknown[];
-  expect(volumes).toHaveLength(0);
+  const [unit] = JSON.parse(await podman(["inspect", "cell-volumes"])) as readonly {
+    readonly Mounts: readonly {
+      readonly Type: string;
+      readonly Name?: string;
+      readonly Destination: string;
+    }[];
+  }[];
+  const volumes = (unit?.Mounts ?? []).filter((mount) => mount.Type === "volume");
+  // The only volumes are the sandbox's two named tmpfs volumes, never the image's /data.
+  expect(volumes.map((volume) => volume.Destination).sort()).toEqual(["/home/sandbox", "/tmp"]);
+  expect(volumes.map((volume) => volume.Name).sort()).toEqual([
+    "cell-volumes-home",
+    "cell-volumes-tmp",
+  ]);
+  await backend.releaseUnit("volumes");
+  const remaining = (await podman(["volume", "ls", "--format", "{{.Name}}"])).split("\n");
+  for (const volume of volumes) {
+    expect(volume.Name).toBeDefined();
+    expect(remaining).not.toContain(volume.Name);
+  }
+}, 60_000);
+
+// Kills: a scratch check that passes a unit whose /tmp volume Podman bound as its host directory,
+// the shape a tmpfs volume takes when Podman skips mounting it, or one that fails a started lease.
+test("the scratch check refuses a volume bound as its host directory", async () => {
+  await startLease("scratch-pass", "check");
+  const [, , ...script] = scratchCheckArgv("cell-scratch-pass");
+  expect(
+    scratchCheckReason(await podman(["exec", "cell-scratch-pass", ...script]), limits),
+  ).toBeUndefined();
+  await backend.releaseUnit("scratch-pass");
+  await podman(["volume", "create", "scratch-check-plain"]);
+  try {
+    const [shell = "/bin/sh", ...rest] = script;
+    const observed = await podman([
+      "run",
+      "--rm",
+      "--network=none",
+      "--user=1000:1000",
+      "--mount",
+      "type=volume,source=scratch-check-plain,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
+      "--tmpfs",
+      "/home/sandbox:rw,noexec,nosuid,nodev",
+      "--entrypoint",
+      shell,
+      image,
+      ...rest,
+    ]);
+    expect(scratchCheckReason(observed, limits)).toContain("probe tmpfs mount for /tmp");
+  } finally {
+    await podman(["volume", "rm", "--force", "scratch-check-plain"]);
+  }
+}, 60_000);
+
+// Kills: a probe that leaves sandbox volumes no container uses, or sweeps volumes it does not own.
+test("the probe sweeps orphan sandbox tmpfs volumes and nothing else", async () => {
+  await podman(["volume", "create", "cell-orphan-sweep-tmp"]);
+  await podman(["volume", "create", "orphan-sweep-keep"]);
+  try {
+    expect((await backend.probe()).available).toBe(true);
+    const remaining = (await podman(["volume", "ls", "--format", "{{.Name}}"])).split("\n");
+    expect(remaining).not.toContain("cell-orphan-sweep-tmp");
+    expect(remaining).toContain("orphan-sweep-keep");
+  } finally {
+    await podman(["volume", "rm", "--force", "orphan-sweep-keep"]);
+  }
 }, 60_000);
 
 // Kills: the Linux backend cannot write or remove a workspace with subordinate-UID-owned files.

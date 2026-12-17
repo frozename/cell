@@ -1,16 +1,24 @@
 import type {
   LinuxBackendOptions,
   LinuxHelperEntry,
+  SlotProjectAttrs,
+  SlotProjectQuota,
   StorageIsolation,
   StorageProber,
+  WorkspaceSlotConfig,
 } from "@cell/backends";
 
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { expect } from "bun:test";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { type LinuxBackendInternals, LinuxContainerBackend } from "#linux-backend";
+import {
+  type LinuxBackendInternals,
+  LinuxContainerBackend,
+  SCRATCH_CHECK_NAME,
+} from "#linux-backend";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
 export const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
@@ -18,7 +26,12 @@ export const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMax
 interface Harness {
   readonly backend: LinuxContainerBackend;
   readonly root: string;
+  /** Every fake podman call except the post-start scratch checks, one argument per line. */
   readonly argvLog: string;
+  /** The post-start scratch check calls alone, which run in the background after each start. */
+  readonly scratchLog: string;
+  /** Every fake podman call, scratch checks included, in the order the fake recorded them. */
+  readonly callLog: string;
   readonly envLog: string;
   readonly envFileLog: string;
   readonly stdinLog: string;
@@ -84,6 +97,8 @@ interface HarnessSettings {
   readonly delayedInfo?: boolean;
   readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
+  /** Makes every `podman unshare /bin/rm` fail, so a probe workspace removal cannot succeed. */
+  readonly probeWorkspaceRemovalFailure?: boolean;
   readonly createConflict?: boolean;
   readonly startFailure?: boolean;
   readonly removeFailure?: boolean;
@@ -105,6 +120,23 @@ interface HarnessSettings {
   readonly cgroupParentApplied?: boolean;
   readonly sliceMissing?: boolean;
   readonly storageIsolation?: StorageIsolation;
+  readonly workspaceSlots?: readonly (string | WorkspaceSlotConfig)[];
+  /** Seconds the fake holds each scratch check before recording and answering it. */
+  readonly scratchCheckDelaySeconds?: number;
+  /**
+   * The 1B-block size the fake df reports per tmpfs mount; defaults to the probe unit's split
+   * rounded up to the 64 KiB page multiple the kernel reports back (589824).
+   */
+  readonly tmpfsReportedSize?: number;
+  /**
+   * The total inode count the fake df -i reports per tmpfs mount; defaults to the probe unit's
+   * inode split (2048), the nr_inodes cap tmpfs reports back as its total.
+   */
+  readonly tmpfsReportedInodes?: number;
+  /** The fake in-unit /proc/self/mountinfo per-mount options for /tmp; defaults to the hardened set. */
+  readonly tmpfsMountOptions?: string;
+  /** The fake in-unit `stat -c '%n %a %u %g'` line for /tmp; defaults to the sandbox-owned 1777 root. */
+  readonly tmpfsRootStat?: string;
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -141,6 +173,35 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
           Options: ["nosuid", "nodev", "rbind"],
         },
+        // The sandbox tmpfs mounts are the unit's two named tmpfs volumes; real Podman 4.9.3 lists
+        // them with the volume's _data path as Source and the processed --mount options.
+        ...[
+          ["/tmp", "tmp"],
+          ["/home/sandbox", "home"],
+        ].map(([destination, suffix]) => ({
+          Type: "volume",
+          Name: `cell-probe-fake-probe-${String(suffix)}`,
+          Source: join(
+            root,
+            "podman",
+            "root",
+            "volumes",
+            `cell-probe-fake-probe-${String(suffix)}`,
+            "_data",
+          ),
+          Destination: destination,
+          Driver: "local",
+          RW: true,
+          Options: [
+            ...(settings.badInspection === "tmpfs-option" && destination === "/tmp"
+              ? []
+              : ["noexec"]),
+            "nosuid",
+            "nodev",
+            "U",
+            "rbind",
+          ],
+        })),
         ...(settings.badInspection === "extra-mount"
           ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
           : []),
@@ -150,11 +211,10 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
+          "cell-probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell-probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
         ],
-        Tmpfs: {
-          "/tmp": `mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup`,
-          "/home/sandbox": "mode=0700,uid=1000,gid=1000,noexec,nosuid,nodev,rw,rprivate,tmpcopyup",
-        },
+        Tmpfs: {},
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
           "CAP_CHOWN",
@@ -186,6 +246,81 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
       },
     },
   ]);
+}
+
+/** The fake in-unit df, /proc/self/mountinfo, and stat output for the two sandbox tmpfs mounts. */
+function tmpfsMountResponses(settings: HarnessSettings): string {
+  return `*df\\ -*) ${dfResponse(settings)} ;;
+    */proc/self/mountinfo*) /usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' '2 1 0:2 / /tmp ${settings.tmpfsMountOptions ?? "rw,nosuid,nodev,noexec,relatime"} - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=1777' '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=700'; exit 0 ;;
+    *stat\\ -c*) /usr/bin/printf '%s\\n' '${settings.tmpfsRootStat ?? "/tmp 1777 1000 1000"}' '/home/sandbox 700 1000 1000'; exit 0 ;;`;
+}
+
+/**
+ * A scratch check runs in the background after every start and can land at any time, so the fake
+ * records it in its own log rather than argvLog and answers it before touching anything else,
+ * env.log included. Every call, checks too, also lands in callLog in order.
+ */
+function scratchCheckCommand(
+  settings: HarnessSettings,
+  root: string,
+  scratchLog: string,
+  callLog: string,
+): string {
+  const delay = settings.scratchCheckDelaySeconds;
+  return `case "$*" in *' ${SCRATCH_CHECK_NAME}')
+  ${delay === undefined ? ":" : `/bin/sleep ${String(delay)}`}
+  /usr/bin/printf '%s\\n' "$@" >> '${scratchLog}'
+  /usr/bin/printf '%s\\n' "$@" >> '${callLog}'
+  shift 4
+  ${scratchCheckResponse(root)} ;;
+esac`;
+}
+
+/**
+ * The fake volume command records each created volume's o= options under the root, so the fake
+ * scratch check can report the caps the kernel would apply. A `volume-create-fail` file fails the
+ * create of the volume it names, and `volume ls` prints the `dangling-volumes` file.
+ */
+function volumeCommand(root: string): string {
+  return [
+    'if [ "$2" = create ]; then',
+    `  if [ "$(/bin/cat '${root}/volume-create-fail' 2>/dev/null)" = "\${11}" ]; then exit 125; fi`,
+    `  /bin/mkdir -p '${root}/volumes'; /usr/bin/printf '%s' "\${10#o=}" > '${root}/volumes/'"\${11}"`,
+    "fi",
+    `if [ "$2" = ls ]; then /bin/cat '${root}/dangling-volumes' 2>/dev/null; fi; exit 0`,
+  ].join("\n");
+}
+
+/**
+ * The fake in-unit scratch check: mountinfo, df -B1, df -i and stat sections built from the
+ * unit's recorded volume options. A `scratch-unproven` file breaks one section: "type" reports
+ * /tmp as the volume's host directory on ext4, "inodes" reports an inode total one off the cap,
+ * "size" reports a size eight pages off, "flags" drops noexec, and "fail" exits nonzero.
+ */
+function scratchCheckResponse(root: string): string {
+  const cap = (suffix: string, option: string, fallback: string): string =>
+    `$(/usr/bin/sed -n 's/.*,${option}=\\([0-9]*\\).*/\\1/p' '${root}/volumes/'"$2-${suffix}" 2>/dev/null | /usr/bin/grep . || echo ${fallback})`;
+  return [
+    `scratch_fault=$(/bin/cat '${root}/scratch-unproven' 2>/dev/null)`,
+    'if [ "$scratch_fault" = fail ]; then exit 1; fi',
+    `tmp_bytes=${cap("tmp", "size", "1073741824")}; home_bytes=${cap("home", "size", "1073741824")}`,
+    `tmp_inodes=${cap("tmp", "nr_inodes", "253952")}; home_inodes=${cap("home", "nr_inodes", "253952")}`,
+    "tmp_type=tmpfs; tmp_flags=rw,nosuid,nodev,noexec,relatime",
+    'case "$scratch_fault" in type) tmp_type=ext4 ;; flags) tmp_flags=rw,nosuid,nodev,relatime ;; inodes) tmp_inodes=$((tmp_inodes + 1)) ;; size) tmp_bytes=$((tmp_bytes + 524288)) ;; esac',
+    "/usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' \"2 1 0:2 / /tmp $tmp_flags - $tmp_type tmpfs rw\" '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw'",
+    "echo cell-scratch-section",
+    '/usr/bin/printf \'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs %s 0 %s 0%% /tmp\\ntmpfs %s 0 %s 0%% /home/sandbox\\n\' "$tmp_bytes" "$tmp_bytes" "$home_bytes" "$home_bytes"',
+    "echo cell-scratch-section",
+    '/usr/bin/printf \'Filesystem Inodes IUsed IFree IUse%% Mounted on\\ntmpfs %s 1 %s 1%% /tmp\\ntmpfs %s 1 %s 1%% /home/sandbox\\n\' "$tmp_inodes" "$tmp_inodes" "$home_inodes" "$home_inodes"',
+    "echo cell-scratch-section",
+    "/usr/bin/printf '%s\\n' '/tmp 1777 1000 1000' '/home/sandbox 700 1000 1000'",
+    "exit 0",
+  ].join("\n");
+}
+
+/** The fake in-unit df output: inode totals for df -i, byte sizes for df -B1. */
+function dfResponse(settings: HarnessSettings): string {
+  return `case "$*" in *df\\ -i*) /usr/bin/printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /tmp\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /home/sandbox\\n'; exit 0 ;; esac; /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /home/sandbox\\n'; exit 0`;
 }
 
 function managementOutput(
@@ -240,6 +375,7 @@ function unshareResponse(settings: HarnessSettings): string {
   );
   return `
     if [ "$2" = /bin/rm ]; then
+      ${settings.probeWorkspaceRemovalFailure === true ? "exit 125;" : ""}
       case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
@@ -264,7 +400,7 @@ function unshareResponse(settings: HarnessSettings): string {
         if [ "$6" = revalidate ]; then ${settings.workspaceRevalidateScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" \${10:+"\${10}"} ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" \${10:+"\${10}"} \${11:+"\${11}"} ;;
     esac
     shift 2; exec "$@"`;
 }
@@ -331,6 +467,8 @@ function copyExecEnvFile(envFileLog: string): string {
 const sameFilesystemProber: StorageProber = {
   device: () => Promise.resolve(1n),
   projectQuotaActive: () => Promise.resolve(false),
+  slotProjectAttrs: () => Promise.resolve(undefined),
+  slotQuota: () => Promise.resolve(undefined),
 };
 
 /**
@@ -340,6 +478,7 @@ const sameFilesystemProber: StorageProber = {
 export function fakeStorageProber(
   devices: Readonly<Record<string, bigint>>,
   quotaRoots: readonly string[] = [],
+  slotQuota?: SlotProjectQuota,
 ): StorageProber {
   const covered = (path: string, base: string): boolean =>
     path === base ||
@@ -355,17 +494,24 @@ export function fakeStorageProber(
     },
     projectQuotaActive: (path): Promise<boolean> =>
       Promise.resolve(quotaRoots.some((base) => covered(path, base))),
+    // The fake simulates a correctly provisioned slot: its directory carries the project the
+    // pool persists for it, with the inherit flag set.
+    slotProjectAttrs: (_directory, project): Promise<SlotProjectAttrs> =>
+      Promise.resolve({ projectId: project, projectInherit: true }),
+    slotQuota: (): Promise<SlotProjectQuota | undefined> =>
+      Promise.resolve(slotQuota === undefined ? undefined : { ...slotQuota }),
   };
 }
 
 function probePolicyOptions(
   settings: HarnessSettings,
-): Pick<LinuxBackendOptions, "cgroupParentSlice" | "storageIsolation"> {
+): Pick<LinuxBackendOptions, "cgroupParentSlice" | "storageIsolation" | "workspaceSlots"> {
   return {
     ...(settings.cgroupParent === undefined ? {} : { cgroupParentSlice: settings.cgroupParent }),
     ...(settings.storageIsolation === undefined
       ? {}
       : { storageIsolation: settings.storageIsolation }),
+    ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
   };
 }
 
@@ -384,16 +530,35 @@ function createHarnessBackend(
   return new LinuxContainerBackend(configured, internals);
 }
 
+/** A fake /proc entry lets the cleanup path find the lease's own stat record. */
+async function seedCleanupProcess(settings: HarnessSettings, procRoot: string): Promise<void> {
+  if (settings.runCleanupScript !== true) return;
+  await mkdir(join(procRoot, "self"), { recursive: true });
+  await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
+}
+
+type HarnessLogs = Omit<Harness, "backend" | "root">;
+
+function harnessLogs(root: string): HarnessLogs {
+  return {
+    argvLog: join(root, "argv.log"),
+    scratchLog: join(root, "scratch.log"),
+    callLog: join(root, "call.log"),
+    envLog: join(root, "env.log"),
+    envFileLog: join(root, "env-file.log"),
+    stdinLog: join(root, "stdin.log"),
+    writerPidLog: join(root, "writer.pid"),
+    streamProgressLog: join(root, "stream.progress"),
+  };
+}
+
 export async function harness(settings: HarnessSettings = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "cell-podman-fake-"));
   const canonicalRoot = await realpath(root);
-  const argvLog = join(root, "argv.log");
-  const envLog = join(root, "env.log");
-  const envFileLog = join(root, "env-file.log");
-  const stdinLog = join(root, "stdin.log");
+  const logs = harnessLogs(root);
+  const { argvLog, scratchLog, callLog, envLog, envFileLog, stdinLog } = logs;
+  const { writerPidLog, streamProgressLog } = logs;
   const procRoot = join(root, "proc");
-  const writerPidLog = join(root, "writer.pid");
-  const streamProgressLog = join(root, "stream.progress");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
   const runRoot = "/run/user/2000/cell-podman";
@@ -407,10 +572,12 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
       ? "libpod-1.scope"
       : `${settings.cgroupParent}/libpod-1.scope`;
   const script = `#!/bin/sh
+${scratchCheckCommand(settings, root, scratchLog, callLog)}
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
+/usr/bin/printf '%s\\n' "$@" >> '${callLog}'
 shift 4
 case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
-if [ "$1" = restart ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
+if [ "$1" = stop ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
@@ -425,8 +592,8 @@ case "$1" in
       fi ;;
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
-  rm) ${removeCommand(settings, root)} ;;
-  restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
+  rm) ${removeCommand(settings, root)} ;; volume) ${volumeCommand(root)} ;;
+  stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;
   exec)
@@ -437,8 +604,10 @@ case "$1" in
       */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
+      ${tmpfsMountResponses(settings)}
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
+    if [ -f '${root}/exec-fail' ]; then exit 1; fi
     case "$*" in
       *stream-output*)
         stream_written=0
@@ -467,12 +636,9 @@ esac
 `;
   await Bun.write(join(root, "fake-script"), script);
   await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
-  await mkdir(join(root, "workspaces"));
+  await mkdir(join(root, "workspaces"), { recursive: true });
   await mkdir(join(root, "dependencies"));
-  if (settings.runCleanupScript === true) {
-    await mkdir(join(procRoot, "self"), { recursive: true });
-    await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
-  }
+  await seedCleanupProcess(settings, procRoot);
   await writeFile(streamProgressLog, "0");
   await chmod(fakePath, 0o755);
   let backend: LinuxContainerBackend;
@@ -495,6 +661,7 @@ esac
       idSource: (): string => "fake-probe",
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
+      ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
       ...settings.dependencyOptions,
       ...probePolicyOptions(settings),
     });
@@ -503,7 +670,7 @@ esac
     await cleanup(root);
     throw error;
   }
-  return { backend, root, argvLog, envLog, envFileLog, stdinLog, writerPidLog, streamProgressLog };
+  return { backend, root, ...logs };
 }
 
 async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
@@ -515,7 +682,55 @@ async function mkdirPath(fakePath: string, binPath: string, statePath: string): 
   await writeFile(fakePath, await Bun.file(join(fakePath, "../../fake-script")).text());
 }
 
+/** The number of scratch check calls in a fake podman log. */
+export function scratchChecks(log: string): number {
+  return log.split("\n").filter((argument) => argument === SCRATCH_CHECK_NAME).length;
+}
+
+/** Waits up to five seconds for a fake podman log to hold `count` scratch checks, then returns it. */
+export async function scratchChecksLogged(path: string, count: number): Promise<string> {
+  const deadline = Date.now() + 5_000;
+  let log = await readOptional(path);
+  while (scratchChecks(log) < count && Date.now() < deadline) {
+    await Bun.sleep(20);
+    log = await readOptional(path);
+  }
+  expect(scratchChecks(log)).toBe(count);
+  return log;
+}
+
+async function readOptional(path: string): Promise<string> {
+  return await readFile(path, "utf8").catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  });
+}
+
+/**
+ * Waits up to ten seconds for the fake podman scratch checks still running under `root` to exit,
+ * so a check a start left in the background never outlives the state root it writes into.
+ */
+async function settleScratchChecks(root: string): Promise<void> {
+  const fake = join(root, "bin", "podman").replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    let found: number;
+    try {
+      found = await Bun.spawn({
+        cmd: ["pgrep", "-f", `${fake} .* ${SCRATCH_CHECK_NAME}$`],
+        stdout: "ignore",
+        stderr: "ignore",
+      }).exited;
+    } catch {
+      return;
+    }
+    if (found !== 0) return;
+    await Bun.sleep(20);
+  }
+}
+
 export async function cleanup(root: string): Promise<void> {
+  await settleScratchChecks(root);
   await rm(root, { recursive: true, force: true });
 }
 

@@ -100,6 +100,24 @@ test.each(cases)("%s accepts only the documented shape", (name, valid, invalid) 
   }
 });
 
+// Kills: offering a class with a disk or inode budget on a flavour whose backend cannot enforce
+// one, or refusing the budget on a class served only by Linux flavours.
+test("disk and inode budgets require classes served only by Linux flavours", () => {
+  const budget = { ...limits, diskGiB: 0.001, inodes: 10 };
+  expect(contract.SandboxClassSchema.safeParse({ ...checkClass, limits: budget }).success).toBe(
+    false,
+  );
+  const linuxOnly = {
+    ...checkClass,
+    id: "check-linux",
+    flavours: ["linux-container"],
+    limits: budget,
+  };
+  const parsed: unknown = contract.SandboxClassSchema.safeParse(linuxOnly);
+  expect(parsed).toEqual({ success: true, data: linuxOnly });
+  expect(contract.SandboxClassSchema.safeParse(checkClass).success).toBe(true);
+});
+
 // Kills: allowing registry preparation for kinds whose catalogue policy requires prepare network none.
 test("only check and build classes may opt into registry preparation", () => {
   for (const kind of ["check", "build"]) {

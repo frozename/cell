@@ -2,6 +2,13 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
+import {
+  SANDBOX_TMPFS_MOUNTS,
+  sandboxTmpfsMount,
+  sandboxTmpfsVolumes,
+  tmpfsVolumeCreateArgv,
+} from "./tmpfs-volumes.js";
+
 interface ProbeMount {
   readonly Type?: string;
   readonly Source?: string;
@@ -16,12 +23,6 @@ interface ProbeMountInspection {
     readonly Binds?: readonly string[];
     readonly Tmpfs?: Readonly<Record<string, string>>;
   };
-}
-
-function diagnosticOption(value: string | undefined): string {
-  if (value === undefined) return "missing";
-  const bounded = value.slice(0, 160);
-  return bounded.includes("/") ? "[path-containing value]" : bounded;
 }
 
 function probeMountEntriesReason(
@@ -72,9 +73,13 @@ export function leaseMountsReason(
   const config = value?.HostConfig;
   const mounts = value?.Mounts;
   if (config?.Binds === undefined) return "probe mount check: HostConfig.Binds is missing";
-  if (config.Tmpfs === undefined) return "probe mount check: HostConfig.Tmpfs is missing";
   if (mounts === undefined) return "probe mount check: Mounts is missing";
-  const expectedTmpfs = { "/tmp": "1777", "/home/sandbox": "0700" };
+  // The sandbox tmpfs mounts are tmpfs volumes, so Podman lists them as volume mounts and as Binds
+  // entries, and a plain --tmpfs entry means a runner path without the inode cap. That each
+  // volume really is a bounded tmpfs is checked inside the unit, with mountinfo and df.
+  const tmpfsEntries = Object.keys(config.Tmpfs ?? {}).length;
+  if (tmpfsEntries !== 0)
+    return `probe tmpfs check: observed ${String(tmpfsEntries)} plain tmpfs entries, expected the two tmpfs volumes`;
   const expectedMounts: readonly Required<ProbeMount>[] = binds.map(
     ({ source, destination, rw }) => ({
       Type: "bind",
@@ -84,18 +89,22 @@ export function leaseMountsReason(
       Options: ["nosuid", "nodev"],
     }),
   );
-  if (config.Binds.length !== binds.length)
-    return `probe mount check: observed ${String(config.Binds.length)} binds; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;
-  for (const [destination, mode] of Object.entries(expectedTmpfs)) {
-    const observed = config.Tmpfs[destination];
-    const options = observed?.split(",") ?? [];
-    const required = ["rw", "noexec", "nosuid", "nodev", `mode=${mode}`, "uid=1000", "gid=1000"];
-    if (observed === undefined || required.some((option) => !options.includes(option)))
-      return `probe tmpfs check for ${destination}: observed ${diagnosticOption(observed)}, expected rw,noexec,nosuid,nodev,mode=${mode},uid=1000,gid=1000`;
+  const expectedBinds = binds.length + SANDBOX_TMPFS_MOUNTS.length;
+  if (config.Binds.length !== expectedBinds)
+    return `probe mount check: observed ${String(config.Binds.length)} binds, expected ${String(expectedBinds)}; observed ${mounts.map(formatMount).join("; ").slice(0, 1200)}; expected ${expectedMounts.map(formatMount).join("; ").slice(0, 1200)}`;
+  const volumes = mounts.filter((mount) => mount.Type === "volume");
+  for (const { destination } of SANDBOX_TMPFS_MOUNTS) {
+    const volume = volumes.find((mount) => mount.Destination === destination);
+    const required = ["noexec", "nosuid", "nodev"];
+    if (volume?.RW !== true || required.some((option) => volume.Options?.includes(option) !== true))
+      return `probe tmpfs check for ${destination}: observed ${volume === undefined ? "missing" : formatMount({ ...volume, Source: "[volume]" })}, expected a writable tmpfs volume with noexec,nosuid,nodev`;
   }
-  if (Object.keys(config.Tmpfs).length !== 2)
-    return `probe tmpfs check: observed ${String(Object.keys(config.Tmpfs).length)} entries, expected 2`;
-  return probeMountEntriesReason(mounts, expectedMounts);
+  if (volumes.length !== SANDBOX_TMPFS_MOUNTS.length)
+    return `probe tmpfs check: observed ${String(volumes.length)} volume mounts, expected ${String(SANDBOX_TMPFS_MOUNTS.length)}`;
+  return probeMountEntriesReason(
+    mounts.filter((mount) => mount.Type !== "volume"),
+    expectedMounts,
+  );
 }
 
 export function containerCwd(cwd: string): string {
@@ -143,10 +152,17 @@ function dependencyBindArgs(views: DependencyBindSources): string[] {
 }
 
 export function sandboxHardeningArgs(args: {
+  readonly container: string;
   readonly entrypoint: string;
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
+  // Building each volume's create argv refuses a zero size or inode split here too, so no unit
+  // argv exists for limits its volumes would mount unbounded.
+  const tmpfsMounts = sandboxTmpfsVolumes(args.container, args.limits).flatMap((volume) => {
+    tmpfsVolumeCreateArgv(volume);
+    return ["--mount", sandboxTmpfsMount(volume)];
+  });
   return [
     "--network=none",
     "--pull=never",
@@ -154,13 +170,15 @@ export function sandboxHardeningArgs(args: {
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--read-only",
+    // Podman's read-only tmpfs mounts on /tmp, /var/tmp and /run skip a destination that already
+    // has a tmpfs or bind mount but not a volume, so with it on, an unbounded tmpfs would cover the
+    // /tmp volume. Off, /var/tmp and /run stay part of the read-only root filesystem, and the two
+    // bounded volumes are the unit's only writable scratch space.
+    "--read-only-tmpfs=false",
     "--entrypoint",
     args.entrypoint,
     "--init",
-    "--mount",
-    "type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev",
-    "--mount",
-    "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
+    ...tmpfsMounts,
     "--env",
     "HOME=/home/sandbox",
     "--pids-limit",

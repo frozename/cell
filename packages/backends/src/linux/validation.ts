@@ -70,10 +70,27 @@ export function confinedPath(path: string, root: string): boolean {
   );
 }
 
+function isSlotWorkspace(leaf: string): boolean {
+  const [slot, name] = leaf.split(sep);
+  return (
+    name === "workspace" &&
+    slot !== undefined &&
+    isSafeId(slot) &&
+    !slot.startsWith(".") &&
+    slot !== ".stage"
+  );
+}
+
+/**
+ * Validates a configured lease workspace path. The legacy layout is exactly
+ * `<root>/<leaseId>`; the slot layout is `<root>/<slot>/workspace`, whose slot the caller proves
+ * against the persisted binding.
+ */
 export async function confinedWorkspace(
   path: string,
   root: string,
   leaseId: string,
+  slotLayout = false,
 ): Promise<string> {
   const invalid =
     "lease workspace root must be an existing direct child of the configured workspaces root";
@@ -87,10 +104,14 @@ export async function confinedWorkspace(
   }
   // A nested mount could expose another lease's staging sibling.
   const leaf = relative(realRoot, workspace);
-  if (!confinedPath(workspace, realRoot) || leaf.includes(sep) || leaf === ".stage")
-    throw new Error(invalid);
-  if (workspace !== join(realRoot, leaseId))
-    throw new Error("lease workspace root must match the lease ID");
+  if (!confinedPath(workspace, realRoot)) throw new Error(invalid);
+  if (!slotLayout) {
+    if (leaf.includes(sep) || leaf === ".stage") throw new Error(invalid);
+    if (workspace !== join(realRoot, leaseId))
+      throw new Error("lease workspace root must match the lease ID");
+    return workspace;
+  }
+  if (!isSlotWorkspace(leaf)) throw new Error(invalid);
   return workspace;
 }
 

@@ -1,4 +1,4 @@
-import type { Flavour } from "@cell/contract";
+import type { Flavour, Resources } from "@cell/contract";
 
 import type { IsolationLeaseOptions, IsolationUnit } from "./exec/types.js";
 import type {
@@ -20,9 +20,10 @@ export interface WorkspaceTreeUsage {
 export interface IsolationBackend {
   readonly flavour: Flavour;
   probe(): Promise<BackendProbe>;
-  /** Creates exactly one new empty directory <workspaceRoot>/<leaseId> exclusively.
-   * Fails if it already exists and returns the path accepted by createLease. */
-  createWorkspace?(leaseId: string): Promise<string>;
+  /** Creates exactly one new empty directory for the lease exclusively and returns the path
+   * accepted by createLease. A backend with a provisioned workspace slot pool takes the admitted
+   * slot as `slot` and places the directory inside it. Fails if the directory already exists. */
+  createWorkspace?(leaseId: string, slot?: string): Promise<string>;
   /** Required to admit leases. Pending probe-only backends leave this undefined. */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
   /**
@@ -47,20 +48,36 @@ export interface IsolationBackend {
    */
   revalidateWorkspace?(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation>;
   /**
-   * Renames `<workspaceRoot>/<donorId>` to `<workspaceRoot>/<newLeaseId>` after a
-   * clean or drift revalidation. Same-device only: the implementation must fail
-   * on EXDEV or another device, must refuse an existing target, and must not
-   * follow links. Returns the adopted path, the same value createWorkspace
-   * would return for the new id. Never copies a tree. A helper that may still
-   * be running when this rejects must reject with WorkspaceMoveUnsettled.
+   * Renames the donor's tree to the new lease after a clean or drift
+   * revalidation: `<workspaceRoot>/<donorId>` to `<workspaceRoot>/<newLeaseId>`
+   * on a plain backend. A backend with a provisioned workspace slot pool adopts
+   * in place instead: a rename could cross a project-quota boundary the kernel
+   * refuses, so the implementation transfers the donor's slot binding to the new
+   * lease atomically and the tree stays where the donor's project already charges
+   * it. `limits` are the new lease's class limits; the in-place implementation
+   * must verify, before any transfer, that the donor's slot quota matches that
+   * budget and refuse otherwise. `slot` names the admitted pool entry exactly as
+   * createWorkspace takes it; an in-place implementation ignores it, because the
+   * tree cannot move to another slot. Same-device only on a renaming backend:
+   * the implementation must fail on EXDEV or another device, must refuse an
+   * existing target, and must not follow links. Returns the adopted path, the
+   * same value createWorkspace would return for the new id. Never copies a tree.
+   * A helper that may still be running when this rejects must reject with
+   * WorkspaceMoveUnsettled.
    */
-  adoptWorkspaceTree?(donorId: string, newLeaseId: string): Promise<string>;
+  adoptWorkspaceTree?(
+    donorId: string,
+    newLeaseId: string,
+    slot?: string,
+    limits?: Resources,
+  ): Promise<string>;
   /**
-   * Renames `<workspaceRoot>/<leaseId>` to `<workspaceRoot>/.quarantine/<leaseId>`,
-   * creating `.quarantine` mode 0700 when missing, on the same device. Fails
-   * rather than copies on EXDEV or a different device. The `.quarantine` name
-   * is reserved: it is never a valid lease id. Rejects with
-   * WorkspaceMoveUnsettled when the helper may still be running.
+   * Renames the lease's tree — wherever the backend places it — to
+   * `<workspaceRoot>/.quarantine/<leaseId>`, creating `.quarantine` mode 0700
+   * when missing, on the same device. Fails rather than copies on EXDEV or a
+   * different device. The `.quarantine` name is reserved: it is never a valid
+   * lease id. Rejects with WorkspaceMoveUnsettled when the helper may still be
+   * running.
    */
   quarantineWorkspaceTree?(leaseId: string): Promise<void>;
   /** Same semantics as measureWorkspaceTree under `<workspaceRoot>/.quarantine`. */
@@ -91,6 +108,42 @@ export function isMoveUnsettled(error: unknown): boolean {
     "moveUnsettled" in error &&
     error.moveUnsettled === true
   );
+}
+
+/**
+ * An adoption refusal that provably changed nothing: no binding was written, no
+ * tree was renamed, and no helper can change anything afterwards. The caller may
+ * release the donor's claim untainted and provision fresh, because the donor's
+ * tree, binding and slot are exactly as this call found them.
+ */
+export class WorkspaceAdoptionPreChange extends Error {
+  readonly adoptionPreChange = true;
+}
+
+export function isAdoptionPreChange(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "adoptionPreChange" in error &&
+    error.adoptionPreChange === true
+  );
+}
+
+/**
+ * Reported when a lease's workspace passed its disk or inode budget, either while a synchronization
+ * batch was admitted or while the lease's workload wrote into it. Carries no host or workload text.
+ */
+export class WorkspaceQuotaBreach extends Error {
+  readonly code = "quota";
+
+  constructor() {
+    super("Workspace quota exceeded");
+    this.name = "WorkspaceQuotaBreach";
+  }
+}
+
+export function isQuotaBreach(error: unknown): error is WorkspaceQuotaBreach {
+  return error instanceof WorkspaceQuotaBreach;
 }
 
 export function needsRetirement(error: unknown): boolean {

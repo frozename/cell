@@ -62,6 +62,7 @@ interface FakeFetch {
   readonly controlRoot: string;
   readonly lease: FetchLease;
   readonly lifecycle: string[];
+  readonly retired: string[];
   readonly scenarios: {
     open: boolean;
     psFails: boolean;
@@ -69,6 +70,8 @@ interface FakeFetch {
     stagingSweeps: number;
   };
   readonly unit: FetchUnit;
+  /** The `podman volume` commands, kept apart from the unit lifecycle verbs. */
+  readonly volumes: (readonly string[])[];
   clean(): Promise<void>;
 }
 
@@ -79,7 +82,13 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
   const scenarios = { open: true, psFails: false, psTruncated: false, stagingSweeps: 0 };
   const calls: CommandRequest[] = [];
   const lifecycle: string[] = [];
+  const volumes: (readonly string[])[] = [];
+  const retired: string[] = [];
   const run = async (command: CommandRequest): Promise<CommandResult> => {
+    if (command.argv[0] === "volume") {
+      volumes.push(command.argv);
+      return result();
+    }
     calls.push(command);
     const verb = command.argv[0];
     if (verb !== undefined) lifecycle.push(verb);
@@ -126,6 +135,9 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
       await removeFetchUnit();
       if (script.endError !== undefined) throw script.endError;
     },
+    retireDependencyLease(id) {
+      retired.push(id);
+    },
   };
   const unit = new FetchUnit({
     commands: { base: (argv, extras): CommandRequest => ({ argv, env: {}, ...extras }), run },
@@ -145,8 +157,10 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
     controlRoot,
     lease,
     lifecycle,
+    retired,
     scenarios,
     unit,
+    volumes,
     clean: (): Promise<void> => rm(controlRoot, { recursive: true, force: true }),
   };
 }
@@ -158,7 +172,12 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
   const f = await fake({
     async onCreate(control) {
       expect(mode(await lstat(control))).toBe(0o755);
-      expect((await readdir(control)).sort()).toEqual(["bunfig.toml", "driver.js", "proxy.sock"]);
+      expect((await readdir(control)).sort()).toEqual([
+        "bunfig.toml",
+        "driver.js",
+        "proxy.sock",
+        "scratch.json",
+      ]);
       for (const [name, expected] of [
         ["driver.js", fetchDriverSource()],
         ["bunfig.toml", fetchBunfig(registry)],
@@ -177,6 +196,11 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
     expect(mode(await lstat(f.controlRoot))).toBe(0o700);
     expect(await f.unit.fetch(request, f.lease)).toEqual({ ok: true });
     expect(f.lifecycle).toEqual(["ps", "begin", "rm", "create", "start", "inspect", "end", "rm"]);
+    // The unit's two tmpfs volumes exist before the unit is created.
+    expect(f.volumes.map((argv) => [argv[1], argv.at(-1)])).toEqual([
+      ["create", `${name}-tmp`],
+      ["create", `${name}-home`],
+    ]);
     const create = f.calls[2];
     const control = create?.argv
       .find((arg) => arg.endsWith(":/cell/ctl:ro,nosuid,nodev,noexec"))
@@ -237,6 +261,52 @@ test.each([
     }
   },
 );
+
+// Kills: serving a fetch whose driver found /tmp or /home/sandbox other than the bounded tmpfs it
+// was given, or leaving the lease admitted after it.
+test("a driver that cannot prove its scratch mounts retires the lease", async () => {
+  const f = await fake({ state: { ExitCode: 87 } });
+  try {
+    expect(await rejectionReason(f.unit.fetch(request, f.lease))).toBe(
+      "Error: slot must be retired: dependency fetch scratch mounts could not be proven",
+    );
+    expect(f.retired).toEqual([leaseId]);
+    expect(f.lifecycle.slice(-2)).toEqual(["end", "rm"]);
+    expect(await readdir(f.controlRoot)).toEqual([]);
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: a driver that checks caps other than the volumes the fetch unit was created with.
+test("the driver's scratch expectations are the fetch unit's volume caps", async () => {
+  let written: unknown;
+  const f = await fake({
+    async onCreate(control) {
+      written = JSON.parse(await readFile(join(control, "scratch.json"), "utf8"));
+      expect(mode(await lstat(join(control, "scratch.json")))).toBe(0o444);
+    },
+  });
+  try {
+    const capped = { ...request, limits: { ...limits, diskGiB: 0.001, inodes: 4096 } };
+    expect(await f.unit.fetch(capped, f.lease)).toEqual({ ok: true });
+    expect(written).toEqual([
+      { bytes: 589_824, inodes: 2048 },
+      { bytes: 589_824, inodes: 2048 },
+    ]);
+    expect(f.volumes.find((argv) => argv[1] === "create")).toContain(
+      "o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048",
+    );
+    written = undefined;
+    expect(await f.unit.fetch(request, f.lease)).toEqual({ ok: true });
+    expect(written).toEqual([
+      { bytes: null, inodes: null },
+      { bytes: null, inodes: null },
+    ]);
+  } finally {
+    await f.clean();
+  }
+});
 
 // Kills: running-unit-accepted and negative-exit-accepted.
 test.each([{ Status: "running" }, { Status: "paused" }, { ExitCode: -1 }] as const)(
@@ -446,6 +516,8 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
       ["ps", "--all", "--format", "{{.Names}}"],
       ["rm", "--force", "--volumes", "--time", "0", "cell.fetch-old"],
     ]);
+    // The orphan's tmpfs volumes go with it.
+    expect(f.volumes).toEqual([["volume", "remove", "cell.fetch-old-tmp", "cell.fetch-old-home"]]);
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect(await readdir(f.controlRoot)).toEqual(["not-ours"]);
     expect(await readFile(foreign, "utf8")).toBe("foreign");

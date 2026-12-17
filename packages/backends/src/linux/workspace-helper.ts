@@ -312,7 +312,16 @@ async function run(
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
-      return await workspaceTreeAction(fs, parentFd, path, action, ids[0], command);
+      return await workspaceTreeAction(
+        fs,
+        parentFd,
+        path,
+        action,
+        // A slot layout keeps the workspace under the slot directory, so the walked name is not
+        // always the lease id. The batch key stays the lease-derived hash either way.
+        ids[0],
+        command,
+      );
     if (action === "adopt-tree" || action === "quarantine-tree")
       return await workspaceMoveAction(fs, parentFd, path, action, ids, command);
     if (action === "pending" || action === "clear")

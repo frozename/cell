@@ -12,7 +12,11 @@ import { helperArguments, workspaceMarkerAction } from "./workspace-helper-proce
 import { commandMoveRunner, type MoveRunner } from "./workspace-move-process.js";
 import { absentTreeExit } from "./workspace-tree.js";
 
-type TreeAction = "measure-tree" | "remove-tree" | "sweep" | "adopt-tree" | "quarantine-tree";
+/** Where a lease's tree lives: the parent directory and the walked directory name. */
+export interface WorkspaceTreePosition {
+  readonly parent: string;
+  readonly tree: string;
+}
 
 export class WorkspaceRemoval {
   private readonly workspaceRoot: string;
@@ -21,10 +25,15 @@ export class WorkspaceRemoval {
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly treeTimeoutMs: number;
   private readonly runMove: MoveRunner;
+  private readonly position: (
+    leaseId: string,
+  ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined;
 
   /**
-   * `runMove` runs the rename helpers; without one they go through `run`,
-   * which cannot prove a timed-out helper's process group is gone.
+   * `position` locates a lease's tree; a slot layout resolves it through the lease
+   * binding and returns undefined for a lease that has no tree at all. `runMove`
+   * runs the rename helpers; without one they go through `run`, which cannot prove
+   * a timed-out helper's process group is gone.
    */
   constructor(
     workspaceRoot: string,
@@ -33,6 +42,9 @@ export class WorkspaceRemoval {
     run: (request: CommandRequest) => Promise<CommandResult>,
     treeTimeoutMs = 300_000,
     runMove: MoveRunner = commandMoveRunner(run),
+    position?: (
+      leaseId: string,
+    ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined,
   ) {
     if (!Number.isSafeInteger(treeTimeoutMs) || treeTimeoutMs <= 0)
       throw new Error("workspace GC deadline must be a positive integer");
@@ -42,11 +54,18 @@ export class WorkspaceRemoval {
     this.run = run;
     this.treeTimeoutMs = treeTimeoutMs;
     this.runMove = runMove;
+    this.position =
+      position ??
+      ((leaseId: string): WorkspaceTreePosition => ({ parent: this.workspaceRoot, tree: leaseId }));
   }
 
-  private async parent(leaseId: string): Promise<string> {
+  /** The lease's tree position, or undefined when the lease has no tree at all. */
+  private async place(leaseId: string): Promise<WorkspaceTreePosition | undefined> {
     safeLeaseName(leaseId);
-    return await realPath(this.workspaceRoot);
+    const position = await this.position(leaseId);
+    if (position === undefined) return undefined;
+    const { parent, tree } = position;
+    return { parent: await realPath(parent), tree };
   }
 
   /**
@@ -69,25 +88,48 @@ export class WorkspaceRemoval {
     return await realPath(path);
   }
 
+  /**
+   * True when a tree is parked under this id's quarantine leaf. An unresolvable
+   * `.quarantine` proves nothing was ever quarantined; any other failure rejects,
+   * and a caller holding a slot on this lease's account keeps the hold rather than
+   * releasing it on doubt.
+   */
+  async hasQuarantinedTree(leaseId: string): Promise<boolean> {
+    safeLeaseName(leaseId);
+    const parent = await this.quarantineParent();
+    if (parent === undefined) return false;
+    try {
+      // The leaf is a fixed child of the resolved quarantine directory.
+      await confinedIO(parent, join(parent, leaseId), lstat);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   private async treeCommand(
-    action: TreeAction,
-    parent: string,
+    action: "measure-tree" | "remove-tree" | "sweep",
+    position: WorkspaceTreePosition,
     leaseId: string,
     timeoutMs: number,
-    targetId?: string,
   ): Promise<CommandResult> {
+    // The batch key stays the lease-derived hash in every layout. A sweep walks
+    // the fixed stage name under the parent; the tree actions walk the slot
+    // layout's name, which is not always the lease id.
+    const treeName = action === "sweep" ? undefined : position.tree;
     return await this.run({
-      ...this.command(helperArguments(this.launcher, action, parent, leaseId, targetId)),
+      ...this.command(helperArguments(this.launcher, action, position.parent, leaseId, treeName)),
       timeoutMs,
       outputMaxBytes: 4096,
     });
   }
 
-  private async measureIn(
-    parent: string,
+  private async measureAt(
+    position: WorkspaceTreePosition,
     leaseId: string,
   ): Promise<WorkspaceTreeUsage | undefined> {
-    const result = await this.treeCommand("measure-tree", parent, leaseId, this.treeTimeoutMs);
+    const result = await this.treeCommand("measure-tree", position, leaseId, this.treeTimeoutMs);
     if (result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace measurement", result);
     if (result.code === absentTreeExit) return undefined;
@@ -100,43 +142,75 @@ export class WorkspaceRemoval {
     return { bytes, inodes };
   }
 
-  /** Sweep stage residue and clear the publish marker before removing the tree. */
+  /**
+   * Sweep this id's stage residue and publish marker, then remove its tree. Each
+   * step is skipped when its parent is unknown: a forgotten lease has no stage of
+   * its own left to sweep, and a tree already gone or quarantined has nothing to
+   * walk.
+   */
   private async removeFrom(
     leaseId: string,
     stageTimeoutMs: number,
-    treeParent: string | undefined,
+    sweepParent: string | undefined,
+    tree: WorkspaceTreePosition | undefined,
   ): Promise<void> {
-    const root = await realPath(this.workspaceRoot);
-    const swept = await this.treeCommand("sweep", root, leaseId, stageTimeoutMs);
-    if (swept.code !== 0 || swept.timedOut || swept.outputLimitReached)
-      throw podmanFailure("Podman workspace stage removal", swept);
-    await workspaceMarkerAction(
-      this.launcher,
-      "clear",
-      root,
-      leaseId,
-      this.command,
-      this.run,
-      stageTimeoutMs,
-    );
-    if (treeParent === undefined) return;
-    const result = await this.treeCommand("remove-tree", treeParent, leaseId, this.treeTimeoutMs);
+    if (sweepParent !== undefined) {
+      const swept = await this.treeCommand(
+        "sweep",
+        { parent: sweepParent, tree: leaseId },
+        leaseId,
+        stageTimeoutMs,
+      );
+      if (swept.code !== 0 || swept.timedOut || swept.outputLimitReached)
+        throw podmanFailure("Podman workspace stage removal", swept);
+      await workspaceMarkerAction(
+        this.launcher,
+        "clear",
+        sweepParent,
+        leaseId,
+        this.command,
+        this.run,
+        stageTimeoutMs,
+      );
+    }
+    if (tree === undefined) return;
+    const result = await this.treeCommand("remove-tree", tree, leaseId, this.treeTimeoutMs);
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace removal", result);
   }
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
-    return await this.measureIn(await this.parent(leaseId), leaseId);
+    const position = await this.place(leaseId);
+    // A lease without a tree reports absent, the same as a tree the walk never finds.
+    if (position === undefined) return undefined;
+    return await this.measureAt(position, leaseId);
+  }
+
+  /**
+   * Sweep only this id's stage residue and publish marker under an explicit parent directory;
+   * never a tree. The in-place adoption uses this to sweep the donor's residue under the slot
+   * the transfer just named, after the donor's binding is gone.
+   */
+  async sweepStageIn(parent: string, leaseId: string, stageTimeoutMs: number): Promise<void> {
+    safeLeaseName(leaseId);
+    await this.removeFrom(leaseId, stageTimeoutMs, await realPath(parent), undefined);
   }
 
   /** Sweep only this id's stage residue and publish marker; never a tree. */
   async sweepStage(leaseId: string, stageTimeoutMs: number): Promise<void> {
-    safeLeaseName(leaseId);
-    await this.removeFrom(leaseId, stageTimeoutMs, undefined);
+    const position = await this.place(leaseId);
+    // A lease the layout cannot place has no stage of its own: under a slot layout
+    // its binding is already gone, and the slot's next binding starts from an
+    // empty stage.
+    await this.removeFrom(leaseId, stageTimeoutMs, position?.parent, undefined);
   }
 
   async remove(leaseId: string, stageTimeoutMs: number): Promise<void> {
-    await this.removeFrom(leaseId, stageTimeoutMs, await this.parent(leaseId));
+    const position = await this.place(leaseId);
+    // A lease without a tree has nothing to sweep or remove. Removal retries after the
+    // tree is gone and the binding forgotten must succeed, not fail forever on the
+    // lost binding.
+    await this.removeFrom(leaseId, stageTimeoutMs, position?.parent, position);
   }
 
   /** Same-device rename to the new lease name; never copies. Fails on an existing target. */
@@ -148,10 +222,31 @@ export class WorkspaceRemoval {
     return join(this.workspaceRoot, newLeaseId);
   }
 
-  /** Same-device rename into the reserved `.quarantine` sibling; never copies. */
+  /**
+   * Same-device rename into the reserved `.quarantine`; never copies. The tree is
+   * walked wherever the layout places it, but the quarantined leaf takes the lease
+   * id under the workspace root's reserved quarantine, so quarantine measurement
+   * and removal resolve it from the lease id alone, for as long as the tree keeps
+   * charging its slot's project.
+   */
   async quarantine(leaseId: string): Promise<void> {
-    const parent = await this.parent(leaseId);
-    await this.move("Podman workspace quarantine", "quarantine-tree", parent, leaseId);
+    const position = (await this.place(leaseId)) ?? {
+      parent: await realPath(this.workspaceRoot),
+      tree: leaseId,
+    };
+    const root = await realPath(this.workspaceRoot);
+    // A plain lease is already the leaf name under the root, which keeps the
+    // one-name quarantine protocol. A slot tree shares the pool's tree name across
+    // every slot, so its quarantine is named by the lease id at the root.
+    const slotShaped = position.parent !== root || position.tree !== leaseId;
+    await this.move(
+      "Podman workspace quarantine",
+      "quarantine-tree",
+      position.parent,
+      leaseId,
+      slotShaped ? leaseId : undefined,
+      slotShaped ? { treeName: position.tree, targetParent: root } : { treeName: position.tree },
+    );
   }
 
   /**
@@ -166,9 +261,20 @@ export class WorkspaceRemoval {
     parent: string,
     leaseId: string,
     targetId?: string,
+    placement: { readonly treeName?: string; readonly targetParent?: string } = {},
   ): Promise<void> {
     const outcome = await this.runMove({
-      ...this.command(helperArguments(this.launcher, action, parent, leaseId, targetId)),
+      ...this.command(
+        helperArguments(
+          this.launcher,
+          action,
+          parent,
+          leaseId,
+          placement.treeName,
+          targetId,
+          placement.targetParent,
+        ),
+      ),
       timeoutMs: this.treeTimeoutMs,
       outputMaxBytes: 4096,
     });
@@ -188,11 +294,20 @@ export class WorkspaceRemoval {
     safeLeaseName(leaseId);
     const parent = await this.quarantineParent();
     if (parent === undefined) return undefined;
-    return await this.measureIn(parent, leaseId);
+    return await this.measureAt({ parent, tree: leaseId }, leaseId);
   }
 
   async removeQuarantined(leaseId: string, stageTimeoutMs: number): Promise<void> {
     safeLeaseName(leaseId);
-    await this.removeFrom(leaseId, stageTimeoutMs, await this.quarantineParent());
+    const parent = await this.quarantineParent();
+    // The sweep and marker clear resolve at the workspace root: a quarantined
+    // lease's stage residue never moved with its tree. Only an existing
+    // `.quarantine` proves a tree to remove.
+    await this.removeFrom(
+      leaseId,
+      stageTimeoutMs,
+      await realPath(this.workspaceRoot),
+      parent === undefined ? undefined : { parent, tree: leaseId },
+    );
   }
 }

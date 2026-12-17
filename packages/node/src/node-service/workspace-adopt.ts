@@ -7,7 +7,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { isMoveUnsettled } from "@cell/executor";
+import { isAdoptionPreChange, isMoveUnsettled } from "@cell/executor";
 
 import type { ControlUnitLease } from "../control-plane/types.js";
 import type { LeaseStore } from "../lease-store.js";
@@ -56,7 +56,7 @@ type ReuseBackend = Pick<
 };
 
 export type WorkspaceAdoptDeps = {
-  readonly createWorkspace: (id: string) => Promise<string>;
+  readonly createWorkspace: (id: string, slot?: string) => Promise<string>;
   readonly setOwned: (id: string, owned: boolean) => void;
   readonly reuse: WorkspaceReuse;
   readonly backend?: ReuseBackend | undefined;
@@ -68,7 +68,12 @@ export type WorkspaceAdoptDeps = {
 };
 
 export type AdoptLease = Pick<ControlUnitLease, "leaseId"> &
-  Partial<Pick<ControlUnitLease, "client" | "kind" | "workspaceKey" | "flavour" | "class">>;
+  Partial<
+    Pick<
+      ControlUnitLease,
+      "client" | "kind" | "workspaceKey" | "flavour" | "class" | "slot" | "limits"
+    >
+  >;
 
 /**
  * Every capability reuse depends on, including the ones only GC calls later:
@@ -115,18 +120,30 @@ type ReuseSelection =
       readonly claim: ReuseClaim;
     };
 
-/** The fenced mkdir sequence every outcome falls back to; identical to off mode. */
-async function provisionFresh(
+/**
+ * The fenced mkdir sequence every outcome falls back to; identical to off mode.
+ * The admitted slot is offered first, and a backend that cannot place the
+ * workspace there retries in any free slot — a slot may still hold the binding
+ * of a previous lease's retained workspace, which removal proves gone only once
+ * the tree is removed.
+ */
+export async function provisionFresh(
   deps: Pick<WorkspaceAdoptDeps, "createWorkspace" | "setOwned">,
   leaseId: string,
+  slot?: string,
 ): Promise<Provisioned | undefined> {
   // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
   deps.setOwned(leaseId, false);
   let workspaceRoot: string;
   try {
-    workspaceRoot = await deps.createWorkspace(leaseId);
+    workspaceRoot = await deps.createWorkspace(leaseId, slot);
   } catch {
-    return undefined;
+    if (slot === undefined) return undefined;
+    try {
+      workspaceRoot = await deps.createWorkspace(leaseId);
+    } catch {
+      return undefined;
+    }
   }
   deps.setOwned(leaseId, true);
   return { workspaceRoot, origin: "fresh" };
@@ -368,6 +385,10 @@ type Adoption = {
   readonly reuseStore: WorkspaceReuseStore;
   readonly workspaces: WorkspaceCommitter;
   readonly leaseId: string;
+  /** The admitted slot; a renaming backend places the adopted tree inside it. */
+  readonly slot: string | undefined;
+  /** The lease's class limits; an in-place backend checks the donor slot's quota against them. */
+  readonly limits: AdoptLease["limits"];
   readonly donorId: string;
   readonly emit: EmitAdoption;
 };
@@ -384,7 +405,7 @@ type Adoption = {
  * never lands on the fresh directory made below.
  */
 async function recoverFailedAdopt(
-  { deps, backend, reuseStore, leaseId, donorId, emit }: Adoption,
+  { deps, backend, reuseStore, leaseId, slot, donorId, emit }: Adoption,
   verdict: ReusableVerdict,
   unsettled: boolean,
 ): Promise<Provisioned | undefined> {
@@ -397,7 +418,7 @@ async function recoverFailedAdopt(
   }
   emit("fallback-fresh", donorId, verdictLabel(verdict));
   // An occupied lease name fails the fenced mkdir and with it this acquire.
-  return await provisionFresh(deps, leaseId);
+  return await provisionFresh(deps, leaseId, slot);
 }
 
 /**
@@ -414,14 +435,22 @@ async function adoptValidatedDonor(
   verdict: ReusableVerdict,
   fence: number,
 ): Promise<Provisioned | undefined> {
-  const { deps, backend, reuseStore, workspaces, leaseId, donorId, emit } = adoption;
+  const { deps, backend, reuseStore, workspaces, leaseId, slot, limits, donorId, emit } = adoption;
   deps.setOwned(leaseId, false);
   let workspaceRoot: string;
   try {
     workspaceRoot = await reservedMove(reuseStore, [donorId, leaseId], () =>
-      backend.adoptWorkspaceTree(donorId, leaseId),
+      backend.adoptWorkspaceTree(donorId, leaseId, slot, limits),
     );
   } catch (error) {
+    if (isAdoptionPreChange(error)) {
+      // An in-place adoption refused before any change: no binding, tree, or rename was
+      // touched, and no helper is left that could touch them. The donor keeps its claim
+      // released untainted and its normal non-reuse path; this lease provisions fresh.
+      reuseStore.releaseClaim(donorId, leaseId, { tainted: false });
+      emit("fallback-fresh", donorId, verdictLabel(verdict));
+      return await provisionFresh(deps, leaseId, slot);
+    }
     return await recoverFailedAdopt(adoption, verdict, isMoveUnsettled(error));
   }
   reuseStore.markAdopted(donorId, leaseId);
@@ -440,7 +469,7 @@ async function adoptValidatedDonor(
     reuseStore.markLeaseQuarantined(leaseId);
     await quarantineQuietly(backend, reuseStore, leaseId);
     emit("rejected:fence", donorId, verdictLabel(verdict));
-    return await provisionFresh(deps, leaseId);
+    return await provisionFresh(deps, leaseId, slot);
   }
   emit("adopted", donorId, verdictLabel(verdict));
   return { workspaceRoot, origin: "restored", manifest: restoredManifest(verdict), ready };
@@ -499,7 +528,8 @@ export async function provisionWithReuse(
       // Telemetry never changes the provisioning outcome.
     }
   };
-  const fresh = async (): Promise<Provisioned | undefined> => await provisionFresh(deps, leaseId);
+  const fresh = async (): Promise<Provisioned | undefined> =>
+    await provisionFresh(deps, leaseId, lease.slot);
   const selection = selectReuse(deps, lease);
   if (selection.kind === "skip") {
     emit(selection.outcome);
@@ -507,7 +537,17 @@ export async function provisionWithReuse(
   }
   const { backend, reuseStore, workspaces, claim } = selection;
   const { donorId } = claim;
-  const adoption: Adoption = { deps, backend, reuseStore, workspaces, leaseId, donorId, emit };
+  const adoption: Adoption = {
+    deps,
+    backend,
+    reuseStore,
+    workspaces,
+    leaseId,
+    slot: lease.slot,
+    limits: lease.limits,
+    donorId,
+    emit,
+  };
   let prepared: Prepared;
   const evidence: DonorEvidence = { suspect: false };
   try {

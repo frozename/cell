@@ -1,6 +1,7 @@
 import {
   type AdoptLease,
   type Provisioned,
+  provisionFresh,
   provisionWithReuse,
   type WorkspaceAdoptDeps,
 } from "./workspace-adopt.js";
@@ -20,15 +21,5 @@ export async function provisionWorkspace(
   lease: AdoptLease,
 ): Promise<Provisioned | undefined> {
   if (deps.reuse !== "off") return await provisionWithReuse(deps, lease);
-  const { leaseId } = lease;
-  // A failed mkdir is not proof that a pre-existing tree belongs to this grant.
-  deps.setOwned(leaseId, false);
-  let workspaceRoot: string;
-  try {
-    workspaceRoot = await deps.createWorkspace(leaseId);
-  } catch {
-    return undefined;
-  }
-  deps.setOwned(leaseId, true);
-  return { workspaceRoot, origin: "fresh" };
+  return await provisionFresh(deps, lease.leaseId, lease.slot);
 }

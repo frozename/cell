@@ -9,6 +9,7 @@ import type {
   StructuredExecResult,
 } from "./types.js";
 
+import { isQuotaBreach } from "../backend.js";
 import { scheduleDeadline, systemClock } from "./clock.js";
 import { ExecOutput } from "./output.js";
 
@@ -23,7 +24,11 @@ export const execErrors = {
 type ErrorCode = keyof typeof execErrors;
 type CancellationCode = "lease_invalid" | "preempted" | "unavailable";
 type Cancellation = { code: CancellationCode; stopped: Promise<boolean> };
-type End = { kind: "exit"; exit: IsolationExit } | { kind: "timeout" } | { kind: "failed" };
+type End =
+  | { kind: "exit"; exit: IsolationExit }
+  | { kind: "timeout" }
+  | { kind: "quota" }
+  | { kind: "failed" };
 const noUsage: IsolationExit = { rc: 124, cpuS: 0, peakRssKiB: 0 };
 
 function abortCode(signal: AbortSignal): CancellationCode {
@@ -102,8 +107,10 @@ async function waitForExit(
       observed(exit);
       return { kind: "exit", exit };
     }
-  } catch {
-    // Backend errors can contain host details or child-controlled text.
+  } catch (error) {
+    // Backend errors can contain host details or child-controlled text. Only the quota breach is
+    // reported, and only as its code.
+    if (isQuotaBreach(error)) return { kind: "quota" };
   }
   return { kind: "failed" };
 }
@@ -216,6 +223,7 @@ async function supervise(
     if (stopFailed || !drained || end === undefined || end.kind === "failed") {
       return refused(output, "unavailable", stopFailed);
     }
+    if (end.kind === "quota") return refused(output, "quota", stopFailed);
     const timedOut = end.kind === "timeout";
     const exit = timedOut ? { ...usage, rc: 124 } : end.exit;
     return {

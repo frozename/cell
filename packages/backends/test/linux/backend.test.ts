@@ -7,20 +7,34 @@ import { join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
-import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
+import {
+  cleanup,
+  harness,
+  image,
+  limits,
+  rejectionReason,
+  scratchChecksLogged,
+} from "./harness.js";
 
-// Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory.
+// Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory, or a
+// refused createUnit deletes the workspace a previous call left behind.
 test("derives a fresh workspace from the lease id and refuses an existing directory", async () => {
   const state = await harness();
   const workspace = join(state.root, "workspaces", "unit-derived");
   try {
     await state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image });
     expect((await stat(workspace)).isDirectory()).toBe(true);
+    await writeFile(join(workspace, "keep.txt"), "live tree");
     expect(
       await rejectionReason(
         state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image }),
       ),
     ).toContain("workspace directory could not be created");
+    // The refused second call created nothing, so it removes nothing: the workspace belongs to
+    // the first unit, and a cleanup rm -rf here would delete a live tree.
+    expect(await readFile(join(workspace, "keep.txt"), "utf8")).toBe("live tree");
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv.some((line) => line.includes("unshare"))).toBe(false);
   } finally {
     await cleanup(state.root);
   }
@@ -105,10 +119,18 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain("4g");
     expect(argv).toContain("--cpus");
     expect(argv).toContain("2");
-    expect(argv).toContain("--mount");
-    expect(argv).toContain("type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev");
+    expect(argv).not.toContain("--tmpfs");
+    expect(argv).toContain("--read-only-tmpfs=false");
     expect(argv).toContain(
-      "type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev",
+      "type=volume,source=cell-unit-flags-tmp,destination=/tmp,rw,noexec,nosuid,nodev,U=true",
+    );
+    expect(argv).toContain(
+      "type=volume,source=cell-unit-flags-home,destination=/home/sandbox,rw,noexec,nosuid,nodev,U=true",
+    );
+    // Both tmpfs volumes are created, under the unit's name, before the unit itself.
+    expect(argv).toContain("o=uid=0,gid=0,mode=1777,noexec,nosuid,nodev");
+    expect(argv.indexOf("o=uid=0,gid=0,mode=0700,noexec,nosuid,nodev")).toBeLessThan(
+      argv.indexOf("--name"),
     );
   } finally {
     await cleanup(state.root);
@@ -341,9 +363,20 @@ test("restarts a check unit after exec while preserving its lease", async () => 
       limits,
       signal: new AbortController().signal,
     });
-    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(result.code).toBe(0);
-    expect(argv.slice(-4)).toEqual(["restart", "--time", "0", "cell-unit-reap"]);
+    // The reap stops and starts the unit; the restarted unit's scratch check follows the start.
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv.slice(-10)).toEqual([
+      "stop",
+      "--time",
+      "0",
+      "cell-unit-reap",
+      ...argv.slice(-6, -2),
+      "start",
+      "cell-unit-reap",
+    ]);
+    const checked = await scratchChecksLogged(state.callLog, 2);
+    expect(checked.lastIndexOf("cell-scratch-check")).toBeGreaterThan(checked.lastIndexOf("start"));
     expect(await state.backend.killUnit("unit-reap")).toBe(true);
   } finally {
     await cleanup(state.root);
@@ -518,7 +551,7 @@ test("stops only the aborted invocation for terminal units", async () => {
     expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
     expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
     expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
-    expect(argv).not.toContain("restart");
+    expect(argv).not.toContain("stop");
   } finally {
     await cleanup(state.root);
   }

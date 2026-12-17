@@ -101,3 +101,36 @@ test("termination during environment validation wins before spawn", async () => 
     stderr: "",
   });
 });
+
+// Kills: reporting a workspace quota breach as unavailable, or as the child's own exit.
+test("a workspace quota breach is reported as the quota code", async () => {
+  const { unit } = new FakeBackend();
+  const pending = runStructuredExec({
+    unit,
+    clock: new FakeClock(),
+    kind: "check",
+    limits: { memGiB: 1, cpuPct: 100, pids: 16, timeoutS: 10, outputMaxBytes: 100 },
+    args: {
+      execId: "sample",
+      argv: ["bun", "tools/task"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      timeoutS: 5,
+      outputMaxBytes: 7,
+    },
+    allowedEnv: new Set(),
+    isCredentialValue: () => false,
+    signal: new AbortController().signal,
+    stdout: (): void => undefined,
+    stderr: (): void => undefined,
+  });
+  unit.closePipes();
+  unit.breachQuota();
+  expect(await pending).toEqual({
+    ok: false,
+    error: { code: "quota", sshExit: 65, message: "Requested limits exceed the grant" },
+    outputLimited: false,
+    retireSlot: false,
+  });
+});

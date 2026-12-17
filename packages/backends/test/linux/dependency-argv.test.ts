@@ -58,19 +58,25 @@ const binds = [
 function observed(mounts: typeof binds): Parameters<typeof leaseMountsReason>[0] {
   return {
     HostConfig: {
-      Binds: mounts.map(({ source }) => source),
-      Tmpfs: {
-        "/tmp": "rw,noexec,nosuid,nodev,mode=1777,uid=1000,gid=1000",
-        "/home/sandbox": "rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000",
-      },
+      Binds: [...mounts.map(({ source }) => source), "tmp-volume", "home-volume"],
+      Tmpfs: {},
     },
-    Mounts: mounts.map(({ source, destination, rw }) => ({
-      Type: "bind",
-      Source: source,
-      Destination: destination,
-      RW: rw,
-      Options: ["nosuid", "nodev"],
-    })),
+    Mounts: [
+      ...mounts.map(({ source, destination, rw }) => ({
+        Type: "bind",
+        Source: source,
+        Destination: destination,
+        RW: rw,
+        Options: ["nosuid", "nodev"],
+      })),
+      ...["/tmp", "/home/sandbox"].map((destination) => ({
+        Type: "volume",
+        Source: "/state/anonymous-volume",
+        Destination: destination,
+        RW: true,
+        Options: ["volume-opt=type=tmpfs", "noexec", "nosuid", "nodev"],
+      })),
+    ],
   };
 }
 
@@ -78,7 +84,9 @@ function observed(mounts: typeof binds): Parameters<typeof leaseMountsReason>[0]
 test("only the lease inspection accepts extra declared member binds", () => {
   const mounted = observed(binds);
   expect(leaseMountsReason(mounted, binds)).toBeUndefined();
-  expect(probeMountsReason(mounted, "/state/workspace", dependencyViews.root)).toContain("3 binds");
+  expect(probeMountsReason(mounted, "/state/workspace", dependencyViews.root)).toContain(
+    "observed 5 binds, expected 4",
+  );
   const baseline = observed(binds.slice(0, 2));
   expect(probeMountsReason(baseline, "/state/workspace", dependencyViews.root)).toBeUndefined();
   expect(leaseMountsReason(baseline, binds)).toBeDefined();

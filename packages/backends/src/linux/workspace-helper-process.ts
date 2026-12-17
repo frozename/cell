@@ -49,21 +49,27 @@ export function helperArguments(
     | "revalidate",
   path: string,
   leaseId: string,
+  /** Directory name under `path` a tree action walks. Defaults to the lease id. */
+  treeName?: string,
+  /** Rename target for a tree move: the adopted lease id, or a quarantine name. */
   targetId?: string,
+  /**
+   * Directory a quarantine renames into, for a quarantined slot tree whose leaf
+   * moves to the workspace root. Defaults to `path/.quarantine`; an adoption
+   * always renames within its parent, so it never passes one.
+   */
+  targetParent?: string,
 ): string[] {
   if (action === "adopt-tree" && targetId === undefined)
     throw new TypeError("workspace adoption needs a target lease id");
   const key = createHash("sha256").update(leaseId).digest("hex");
-  return launcher.argv("workspace", action, [
-    path,
-    key,
-    ...((["measure-tree", "remove-tree", "quarantine-tree"] as const).includes(
-      action as "measure-tree" | "remove-tree" | "quarantine-tree",
-    )
-      ? [leaseId]
-      : []),
-    ...(action === "adopt-tree" ? [leaseId, String(targetId)] : []),
-  ]);
+  const tree =
+    action === "measure-tree" || action === "remove-tree" || action === "quarantine-tree";
+  const args = [path, key, ...(tree ? [treeName ?? leaseId] : [])];
+  if (action === "adopt-tree") args.push(treeName ?? leaseId, String(targetId));
+  if (action === "quarantine-tree" && targetId !== undefined) args.push(targetId);
+  if (action === "quarantine-tree" && targetParent !== undefined) args.push(targetParent);
+  return launcher.argv("workspace", action, args);
 }
 
 export async function workspaceMarkerAction(

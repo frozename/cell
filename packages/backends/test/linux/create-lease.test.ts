@@ -179,7 +179,7 @@ test.each(["check", "build"] as const)(
       expect(await rejectionReason(unit.kill(execId))).toBe("resolved");
       expect(await rejectionReason(unit.kill())).toBe("resolved");
       const log = await podmanArgs(state);
-      expect(log.match(/\nrestart\n--time\n0\ncell-executor-lease\n/g)).toHaveLength(2);
+      expect(log.match(/\nstop\n--time\n0\ncell-executor-lease\n/g)).toHaveLength(2);
       expect(log).not.toContain("\nrm\n");
       expect(log).not.toContain("\ncell-reap\n");
     } finally {
@@ -198,7 +198,7 @@ test.each(["terminal", "scratch"] as const)(
       await unit.kill();
       const log = await podmanArgs(state);
       expect(log).toContain("\nrm\n--force\n--volumes\n--time\n0\ncell-executor-lease\n");
-      expect(log).not.toContain("\nrestart\n");
+      expect(log).not.toContain("\nstop\n");
     } finally {
       await cleanup(state.root);
     }
@@ -387,7 +387,7 @@ test("reaping a check cancels a pending launch", async () => {
     expect(await spawn).toContain("invocation cancelled before launch");
     const log = await podmanArgs(state);
     expect(log).not.toContain("\nexec\n");
-    expect(log.match(/\nrestart\n/g)).toHaveLength(1);
+    expect(log.match(/\nstop\n/g)).toHaveLength(1);
   } finally {
     await cleanup(state.root);
   }
@@ -545,7 +545,7 @@ test("runExec reaps a completed check once", async () => {
   try {
     const unit = await createLease(state, "check");
     expect(await run(unit, "check")).toEqual({ sshExit: 0, retireSlot: false });
-    expect((await podmanArgs(state)).match(/\nrestart\n/g)).toHaveLength(1);
+    expect((await podmanArgs(state)).match(/\nstop\n/g)).toHaveLength(1);
   } finally {
     await cleanup(state.root);
   }
@@ -557,7 +557,7 @@ test("runExec retires a slot when the check reap fails", async () => {
   try {
     const unit = await createLease(state, "check");
     expect(await run(unit, "check")).toEqual({ sshExit: 69, retireSlot: true });
-    expect((await podmanArgs(state)).match(/\nrestart\n/g)).toHaveLength(1);
+    expect((await podmanArgs(state)).match(/\nstop\n/g)).toHaveLength(1);
   } finally {
     await cleanup(state.root);
   }

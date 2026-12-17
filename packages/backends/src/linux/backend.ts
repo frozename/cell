@@ -1,4 +1,4 @@
-import type { SandboxKind } from "@cell/contract";
+import type { Resources, SandboxKind } from "@cell/contract";
 import type {
   IsolationBackend,
   IsolationChild,
@@ -10,7 +10,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
+import { needsWholeUnit, SyncUnavailable, WorkspaceQuotaBreach } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
@@ -28,6 +28,15 @@ import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
 import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
+import {
+  composeRemainingStorage,
+  exceedsDiskBudget,
+  leaseDiskBudget,
+  type LeaseDiskBudget,
+  slotQuotaMatchesBudget,
+  slotQuotaSaturated,
+  withDiskBudgetRefresh,
+} from "./disk-quota.js";
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
@@ -40,14 +49,17 @@ import {
   type StreamingCommandResult,
   streamPodmanProcess,
 } from "./process.js";
-import { defaultStorageProber, type StorageProber } from "./storage-limit.js";
+import {
+  defaultStorageProber,
+  type SlotProjectQuota,
+  type StorageProber,
+} from "./storage-limit.js";
 import { LeaseTeardown } from "./teardown.js";
 import {
   assertValidExecId,
   confinedWorkspace,
   isDigestImage,
   makeWorkspaceDirectory,
-  realPath,
   safeLeaseName,
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
@@ -55,6 +67,19 @@ import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
+import {
+  adoptWorkspaceTree,
+  forgetUnlessQuarantined,
+  reclaimStaleSlotBinding,
+  removeQuarantinedTreeAction,
+} from "./workspace-slot-adoption.js";
+import {
+  bindLeaseSlot,
+  slotTreePosition,
+  slotWorkspacePath,
+  workspaceTreeParent,
+} from "./workspace-slot-bindings.js";
+import { WorkspaceSlots } from "./workspace-slots.js";
 
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
@@ -91,6 +116,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceStagingTimeoutMs: number;
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly kinds = new Map<string, SandboxKind>();
+  /** Per-lease disk budgets, kept so a direct invocation can report a breach after it exits. */
+  private readonly diskBudgets = new Map<string, LeaseDiskBudget>();
   private readonly suspended = new Set<string>();
   private readonly managedViews = new Map<string, Set<string>>();
   private readonly dependencies: LinuxDependencies;
@@ -109,6 +136,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly dependencyCacheRoot: string;
   private readonly storageIsolation: StorageIsolation;
   private readonly storageProber: StorageProber;
+  private readonly slots: WorkspaceSlots | undefined;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     const settings = resolveBackendSettings(options, internals.helperRuntime);
@@ -141,7 +169,19 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       options.workspaceGcTimeoutMs,
       internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
+      (leaseId) => slotTreePosition(this.slots, this.workspaceRoot, leaseId),
     );
+    // The slot pool is built after the removal machinery so a legacy bindings record — one
+    // written before holds existed — can migrate on read: a binding whose lease has a tree
+    // parked under quarantine becomes a hold on that lease's slot, fail-closed when the
+    // quarantine state cannot be read.
+    this.slots =
+      options.workspaceSlots === undefined
+        ? undefined
+        : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots, {
+            quarantined: (leaseId): Promise<boolean> =>
+              this.workspaceRemoval.hasQuarantinedTree(leaseId),
+          });
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
       this.helperLauncher,
@@ -149,6 +189,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       (leaseId) => this.hasUnfinishedWorkspacePublish(leaseId),
       this.workspaceInspectionTimeoutMs,
+      (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     this.dependencies = new LinuxDependencies(this.root, options, {
@@ -195,21 +236,29 @@ export class LinuxContainerBackend implements IsolationBackend {
       dependencyCacheRoot: this.dependencyCacheRoot,
       storageIsolation: this.storageIsolation,
       storageProber: this.storageProber,
+      workspaceSlots: this.slots?.entries(),
       cgroupParentSlice: this.cgroupParentSlice,
       identityProvider: this.identityProvider,
       serviceUid: this.serviceUid,
       serviceGid: this.serviceGid,
       probeInfoTimeoutMs: this.probeInfoTimeoutMs,
-      remove: this.lifecycle.remove.bind(this.lifecycle),
-      removeProbeWorkspace: this.lifecycle.removeProbeWorkspace.bind(this.lifecycle),
+      ...this.lifecycle.probeHooks(),
     }).probe();
   }
 
-  async createWorkspace(leaseId: string): Promise<string> {
+  /**
+   * Binds the lease to a workspace directory and returns the path `createLease` must accept.
+   * With a configured slot pool the directory sits inside the lease's provisioned slot; `slot`
+   * names the pool entry the node admitted the lease to.
+   */
+  async createWorkspace(leaseId: string, slot?: string): Promise<string> {
     safeLeaseName(leaseId);
-    const workspace = join(this.workspaceRoot, leaseId);
-    await makeWorkspaceDirectory(workspace);
-    return workspace;
+    if (this.slots === undefined) {
+      const workspace = join(this.workspaceRoot, leaseId);
+      await makeWorkspaceDirectory(workspace);
+      return workspace;
+    }
+    return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
@@ -217,7 +266,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     const image = options.image ?? this.defaultLeaseImage();
     const args = { leaseId, kind, limits, image };
     this.validateUnit(args);
-    const workspace = await confinedWorkspace(workspaceRoot, this.workspaceRoot, leaseId);
+    const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
+    const diskBudget = leaseDiskBudget(limits);
+    await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
     await this.lifecycle.create(args, workspace);
     try {
       await this.lifecycle.start(leaseId);
@@ -225,17 +276,25 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.releaseFailedStart(leaseId, error);
       throw error;
     }
+    if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
-      spawn: async (spawn, assertOpen) => await this.spawnLease(leaseId, spawn, assertOpen),
+      spawn: async (spawn, assertOpen) =>
+        await this.spawnLease(leaseId, spawn, assertOpen, diskBudget),
       knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
       stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
       release: () => this.releaseUnit(leaseId),
       ...this.dependencies.attach(this.lifecycle, args, workspace, () => {
         this.assertWorkspaceAvailable(leaseId);
       }),
-      applier: (assertOpen) =>
-        linuxWorkspaceApplier(
+      applier: (assertOpen) => {
+        const budgetStorage =
+          diskBudget === undefined
+            ? undefined
+            : composeRemainingStorage(diskBudget, options.workspaceStorageRemaining, () =>
+                this.workspaceRemoval.measure(leaseId),
+              );
+        const applier = linuxWorkspaceApplier(
           {
             leaseId,
             workspace,
@@ -255,10 +314,31 @@ export class LinuxContainerBackend implements IsolationBackend {
             timeoutMs: this.workspaceStagingTimeoutMs,
             inspectionTimeoutMs: this.workspaceInspectionTimeoutMs,
           },
-          options.workspaceStorageRemaining,
-        ),
+          budgetStorage?.remaining ?? options.workspaceStorageRemaining,
+        );
+        return budgetStorage === undefined
+          ? applier
+          : withDiskBudgetRefresh(applier, budgetStorage.refresh);
+      },
     });
   }
+  /**
+   * Accepts only the workspace directory the lease was bound to. A slot layout puts it one
+   * directory deeper than the legacy `<workspaceRoot>/<leaseId>` shape.
+   */
+  private async confineLeaseWorkspace(configured: string, leaseId: string): Promise<string> {
+    const workspace = await confinedWorkspace(
+      configured,
+      this.workspaceRoot,
+      leaseId,
+      this.slots !== undefined,
+    );
+    if (this.slots === undefined) return workspace;
+    if (!(await this.slots.matches(leaseId, workspace)))
+      throw new Error("lease workspace root does not match the lease slot binding");
+    return workspace;
+  }
+
   private assertWorkspaceAvailable(leaseId: string): void {
     this.assertNotRetired(leaseId);
     if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId) || this.suspended.has(leaseId))
@@ -292,12 +372,39 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
-    const workspace = join(this.workspaceRoot, args.leaseId);
-    await makeWorkspaceDirectory(workspace);
+    const budget = leaseDiskBudget(args.limits);
+    if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
+    if (this.slots === undefined) {
+      const workspace = join(this.workspaceRoot, args.leaseId);
+      // Cleanup may remove only what this call created: a mkdir that failed on an existing
+      // directory leaves a live tree the call does not own, and removing it would destroy
+      // another unit's workspace.
+      let created = false;
+      try {
+        await makeWorkspaceDirectory(workspace);
+        created = true;
+        await this.lifecycle.create(args, workspace);
+      } catch (error) {
+        if (created) await this.removeProbeWorkspace(workspace);
+        throw error;
+      }
+      return;
+    }
+    // The quota assertion and the container creation share one failure path with the binding:
+    // the direct createUnit path has no owned GC row, so a refused unit must release the
+    // binding it created and its workspace itself, or the slot is held with nothing able to
+    // free it. A binding that already existed is never dropped.
+    const { binding, created } = await bindLeaseSlot(this.slots, args.leaseId, undefined);
     try {
-      await this.lifecycle.create(args, workspace);
+      await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
+      await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
-      await this.removeProbeWorkspace(workspace);
+      const removed = await this.removeProbeWorkspace(binding.workspace);
+      // A binding this call created is released with the workspace it created. When the removal
+      // failed the tree is still there and the binding stays with it: a direct createUnit lease
+      // has no GC row that would ever retry the removal, so the binding now holds the slot —
+      // free() and workspaceExists refuse it — until an operator clears it by hand.
+      if (created && removed.removed) await this.slots.forget(args.leaseId).catch(() => undefined);
       throw error;
     }
   }
@@ -328,7 +435,16 @@ export class LinuxContainerBackend implements IsolationBackend {
     const execution = await this.prepareExecution(args, this.directProcessControls(args));
     try {
       markLaunched(execution.invocation);
-      return await this.run(execution.request);
+      const result = await this.run(execution.request);
+      if (
+        await this.workspaceQuotaBreached(
+          args.leaseId,
+          this.diskBudgets.get(args.leaseId),
+          result.code,
+        )
+      )
+        throw new WorkspaceQuotaBreach();
+      return result;
     } catch (error) {
       if (execution.invocation.state === "cancelled") throw error;
       markFailed(execution.invocation);
@@ -361,6 +477,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     leaseId: string,
     options: IsolationSpawnOptions,
     assertOpen: () => void,
+    diskBudget?: LeaseDiskBudget,
   ): Promise<IsolationChild> {
     assertOpen();
     const args = { ...options, leaseId };
@@ -383,12 +500,70 @@ export class LinuxContainerBackend implements IsolationBackend {
       return {
         stdout,
         stderr,
-        exited: exited.then(({ rc, cpuS, peakRssKiB }) => ({ rc, cpuS, peakRssKiB })),
+        exited: exited.then(async ({ rc, cpuS, peakRssKiB }) => {
+          // A workload stopped by the workspace quota reports the quota code, never its own text.
+          if (await this.workspaceQuotaBreached(leaseId, diskBudget, rc))
+            throw new WorkspaceQuotaBreach();
+          return { rc, cpuS, peakRssKiB };
+        }),
       };
     } catch (error) {
       markFailed(invocation);
       await removeExecEnvFile(this.root, envFile);
       throw error;
+    }
+  }
+
+  /**
+   * The project quota provisioning assigned to the lease's bound slot. Undefined when the pool is
+   * unconfigured, the lease has no binding, the slot carries no project id, or the limits are
+   * unreadable; the probe gate refuses such a pool before any lease binds.
+   */
+  private async leaseSlotQuota(leaseId: string): Promise<SlotProjectQuota | undefined> {
+    if (this.slots === undefined) return undefined;
+    const binding = await this.slots.binding(leaseId);
+    if (binding === undefined) return undefined;
+    const entry = this.slots.entries().find((slot) => slot.name === binding.slot);
+    if (entry?.project === undefined) return undefined;
+    return await this.storageProber.slotQuota(entry.directory, entry.project);
+  }
+
+  /**
+   * The slot pool's hard limits are provisioned independently of the lease class. A lease whose
+   * disk budget the bound slot's quota does not enforce exactly is refused before the unit is
+   * created: a quota below the budget stops the workload's writes early, a quota above it lets
+   * the workload past what the class allows, and an unreadable quota enforces nothing at all.
+   */
+  private async assertSlotQuotaCoversBudget(
+    leaseId: string,
+    budget: LeaseDiskBudget | undefined,
+  ): Promise<void> {
+    if (this.slots === undefined || budget === undefined) return;
+    if (!slotQuotaMatchesBudget(await this.leaseSlotQuota(leaseId), budget))
+      throw new Error("workspace slot quota does not match the lease disk budget");
+  }
+
+  /**
+   * Best-effort post-execution check: a workspace over the lease budget, or a workload that exited
+   * non-zero with the bound slot's quota saturated — measured workspace usage inside the
+   * saturation window the quota docs state, because the kernel stopped its write — means a
+   * breach. An unusable measurement reports nothing rather than failing the invocation.
+   */
+  private async workspaceQuotaBreached(
+    leaseId: string,
+    budget: LeaseDiskBudget | undefined,
+    exitedCode: number,
+  ): Promise<boolean> {
+    if (!this.kinds.has(leaseId)) return false;
+    try {
+      const quota = await this.leaseSlotQuota(leaseId);
+      if (budget === undefined && quota === undefined) return false;
+      const usage = await this.workspaceRemoval.measure(leaseId);
+      if (budget !== undefined && exceedsDiskBudget(budget, usage)) return true;
+      if (exitedCode === 0) return false;
+      return slotQuotaSaturated(quota, usage);
+    } catch {
+      return false;
     }
   }
 
@@ -441,8 +616,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     const invocation: InvocationState = { state: "pending" };
     entries.set(args.execId, invocation);
     this.invocations.set(args.leaseId, entries);
-    // Let a competing stop cancel a registered invocation before it can launch.
-    await Promise.resolve();
+    // Let a stop cancel the invocation before launch; nothing runs before the scratch check passes.
+    await this.lifecycle.assertScratchProven(args.leaseId).catch((error: unknown) => {
+      if (invocation.state === "pending") entries.delete(args.execId);
+      throw error;
+    });
     let envFile: string | undefined;
     if (Object.keys(args.env).length > 0) {
       try {
@@ -519,6 +697,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async releaseUnit(leaseId: string): Promise<void> {
+    this.diskBudgets.delete(leaseId);
     await this.lifecycle.release(leaseId);
     this.suspended.delete(leaseId);
     this.managedViews.delete(leaseId);
@@ -533,7 +712,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     return await this.lifecycle.stopInvocation(leaseId, execId);
   }
   async hasUnfinishedWorkspacePublish(leaseId: string): Promise<boolean> {
-    const parent = await realPath(this.workspaceRoot);
+    const parent = await workspaceTreeParent(this.slots, this.workspaceRoot, leaseId);
+    // A lease without a slot tree has no staging area, so nothing can be pending in it.
+    if (parent === undefined) return false;
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
     return await workspaceMarkerAction(
       this.helperLauncher,
@@ -548,26 +729,70 @@ export class LinuxContainerBackend implements IsolationBackend {
   measureWorkspaceTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
     return this.workspaceRemoval.measure(leaseId);
   }
-  removeWorkspaceTree(leaseId: string): Promise<void> {
-    return this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
+  async removeWorkspaceTree(leaseId: string): Promise<void> {
+    this.diskBudgets.delete(leaseId);
+    await this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
+    // The tree is gone. A lease with a tree parked under quarantine and no hold recorded
+    // for it — the crash window between the quarantine rename and the hold write — keeps
+    // its binding: the slot's project still charges the parked tree. Once the hold is
+    // recorded the hold, not the binding, fences the slot, and a workspace the lease
+    // re-bound elsewhere is forgotten with its tree.
+    await forgetUnlessQuarantined(this.slots, this.workspaceRemoval, leaseId);
   }
   revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
     return this.workspaceRevalidator.revalidate(request);
   }
-  adoptWorkspaceTree(donorId: string, newLeaseId: string): Promise<string> {
-    return this.workspaceRemoval.adopt(donorId, newLeaseId);
+  async adoptWorkspaceTree(
+    donorId: string,
+    newLeaseId: string,
+    _slot?: string,
+    limits?: Resources,
+  ): Promise<string> {
+    return await adoptWorkspaceTree(
+      this.slots,
+      this.workspaceRemoval,
+      this.storageProber,
+      this.workspaceStagingTimeoutMs,
+      donorId,
+      newLeaseId,
+      limits,
+    );
   }
-  quarantineWorkspaceTree(leaseId: string): Promise<void> {
-    return this.workspaceRemoval.quarantine(leaseId);
+
+  async quarantineWorkspaceTree(leaseId: string): Promise<void> {
+    await this.workspaceRemoval.quarantine(leaseId);
+    // A proven quarantine parks the tree under the workspace root's reserved quarantine, keyed
+    // by the lease id. The tree's inodes keep charging its slot's project until the quarantine
+    // purge proves it gone, so the lease's binding atomically becomes a hold on that slot: the
+    // held slot is excluded from allocation for every lease, the leasing one included, and the
+    // lease is free to bind a different slot for a fresh workspace. removeQuarantinedTree
+    // releases the hold once the removal is proven. A failed or unsettled rename throws before
+    // this point with the tree and the binding still in the slot. On a filesystem that carries
+    // the project on the workspace root itself, the quarantine rename can fail EXDEV: the
+    // failure leaves the tree and the binding untouched, and the lease's normal GC path removes
+    // the tree from its slot.
+    await this.slots?.hold(leaseId);
   }
   measureQuarantinedTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
     return this.workspaceRemoval.measureQuarantined(leaseId);
   }
-  removeQuarantinedTree(leaseId: string): Promise<void> {
-    return this.workspaceRemoval.removeQuarantined(leaseId, this.workspaceStagingTimeoutMs);
+  async removeQuarantinedTree(leaseId: string): Promise<void> {
+    // The removal proves the quarantined tree gone, and the hold ends with it. A crash
+    // between the proven removal and the forget leaves the hold in place; the retry and the
+    // sweep reclaim it, only with the lease's tree also proven absent.
+    await removeQuarantinedTreeAction(
+      this.slots,
+      this.workspaceRemoval,
+      this.workspaceStagingTimeoutMs,
+      leaseId,
+    );
   }
-  sweepWorkspaceStage(leaseId: string): Promise<void> {
-    return this.workspaceRemoval.sweepStage(leaseId, this.workspaceStagingTimeoutMs);
+  async sweepWorkspaceStage(leaseId: string): Promise<void> {
+    await this.workspaceRemoval.sweepStage(leaseId, this.workspaceStagingTimeoutMs);
+    // A stale-claim or settle pass sweeps a lease whose tree is already resolved; the same
+    // sweep reclaims its binding when the tree is proven absent and nothing is parked under
+    // quarantine for it, so a binding whose lease never returns cannot hold its slot forever.
+    await reclaimStaleSlotBinding(this.slots, this.workspaceRemoval, leaseId);
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
