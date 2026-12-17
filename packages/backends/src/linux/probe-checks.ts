@@ -127,6 +127,36 @@ export function probeTmpfsSizesReason(output: string, limits: Resources): string
   return undefined;
 }
 
+/**
+ * Verifies the effective tmpfs inode caps inside the unit from `df -i` output: tmpfs reports its
+ * nr_inodes cap as the filesystem's total inode count, so each mount must report exactly the
+ * split the backend requested. A runner that dropped or changed the cap reports a different
+ * total (an uncapped tmpfs reports a RAM-derived default), and the probe fails.
+ */
+export function probeTmpfsInodesReason(output: string, limits: Resources): string | undefined {
+  if (limits.inodes === undefined) return undefined;
+  const expected = tmpfsMountSizes(limits.inodes);
+  const totals = new Map<string, number>();
+  for (const line of output.split("\n")) {
+    const fields = line.trim().split(/\s+/);
+    const mount = fields[fields.length - 1];
+    const total = Number(fields[1]);
+    if ((mount === "/tmp" || mount === "/home/sandbox") && Number.isSafeInteger(total)) {
+      totals.set(mount, total);
+    }
+  }
+  for (const [destination, inodes] of [
+    ["/tmp", expected.tmp],
+    ["/home/sandbox", expected.home],
+  ] as const) {
+    const observed = totals.get(destination);
+    if (observed !== inodes) {
+      return `probe tmpfs inodes for ${destination}: observed ${observed === undefined ? "missing" : String(observed)}, expected the split ${String(inodes)}`;
+    }
+  }
+  return undefined;
+}
+
 export function probeConfigurationReason(values: readonly Inspection[]): string | undefined {
   const value = values[0];
   if (value === undefined) return "probe inspection: observed no units, expected one";

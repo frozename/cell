@@ -72,6 +72,33 @@ test("accepts the page-rounded tmpfs size within one page of the split", async (
   }
 });
 
+// Kills: the probe trusting the inspection's nr_inodes option when the runner applied no inode
+// cap (an uncapped tmpfs reports a RAM-derived total) or a different one, or skipping df -i.
+test("reports a clear unavailable reason when the in-unit tmpfs inode cap drifted", async () => {
+  for (const tmpfsReportedInodes of [1_000_000, 2047, 2049]) {
+    const state = await harness({ tmpfsReportedInodes });
+    try {
+      const probe = await state.backend.probe();
+      expect(probe.available).toBe(false);
+      expect(probe.detail).toContain("probe tmpfs inodes for /tmp");
+      expect(probe.detail).toContain("expected the split 2048");
+    } finally {
+      await cleanup(state.root);
+    }
+  }
+  const state = await harness();
+  try {
+    expect((await state.backend.probe()).available).toBe(true);
+    const argv = (await readFile(state.argvLog, "utf8")).split("\n");
+    expect(argv).toContain("-i");
+    expect(argv).toContain(
+      "/tmp:rw,noexec,nosuid,nodev,mode=1777,uid=1000,gid=1000,size=589824,nr_inodes=2048",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a Podman management operation can hang indefinitely without a named timeout result.
 test("reports a clear timeout when Podman info exceeds its management deadline", async () => {
   const state = await harness({ delayedInfo: true, probeInfoTimeoutMs: 1_000 });

@@ -149,21 +149,28 @@ export function sandboxHardeningArgs(args: {
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
 }): string[] {
-  // Podman's --mount type=tmpfs takes tmpfs-size in bytes and tmpfs-nr_inodes in inode counts.
-  // The disk budget splits across the sandbox's two tmpfs mounts, /tmp taking the floor of the
-  // split and /home/sandbox the remainder; each half is rounded up to a page multiple because the
-  // kernel rounds size= up to whole pages and reports the rounded-up value back, so an omitted
-  // diskGiB or inodes keeps the default mounts.
+  // The tmpfs mounts go through --tmpfs <dst>:<options>, whose options Podman passes to the
+  // kernel tmpfs mount as given: size= in bytes and nr_inodes= in inode counts. Podman 4.9's
+  // --mount type=tmpfs rejects any inode option (tmpfs-nr_inodes is an invalid mount option
+  // there), so the --mount form cannot carry the inode cap. uid=1000,gid=1000 are the exec user's
+  // IDs, which is exactly what U=true resolved to on a tmpfs mount. The disk budget splits across
+  // the two mounts, /tmp taking the floor of the split and /home/sandbox the remainder; each half
+  // is rounded up to a page multiple because the kernel rounds size= up to whole pages and
+  // reports the rounded-up value back. An omitted diskGiB or inodes keeps the default size or
+  // inode count.
   const disk =
     args.limits.diskGiB === undefined
       ? undefined
       : tmpfsMountSizes(diskGiBToBytes(args.limits.diskGiB), TMPFS_PAGE_ALIGN_BYTES);
   const inodes = args.limits.inodes === undefined ? undefined : tmpfsMountSizes(args.limits.inodes);
-  const tmpfsOptions = (destination: "/tmp" | "/home/sandbox"): string => {
+  const tmpfsMount = (destination: "/tmp" | "/home/sandbox"): string => {
     const isTmp = destination === "/tmp";
     const bytes = isTmp ? disk?.tmp : disk?.home;
     const entries = isTmp ? inodes?.tmp : inodes?.home;
-    return `${bytes === undefined ? "" : `,tmpfs-size=${String(bytes)}`}${entries === undefined ? "" : `,tmpfs-nr_inodes=${String(entries)}`}`;
+    if (entries !== undefined && (!Number.isSafeInteger(entries) || entries < 1))
+      throw new Error("invalid tmpfs inode limit");
+    const mode = isTmp ? "1777" : "0700";
+    return `${destination}:rw,noexec,nosuid,nodev,mode=${mode},uid=1000,gid=1000${bytes === undefined ? "" : `,size=${String(bytes)}`}${entries === undefined ? "" : `,nr_inodes=${String(entries)}`}`;
   };
   return [
     "--network=none",
@@ -175,10 +182,10 @@ export function sandboxHardeningArgs(args: {
     "--entrypoint",
     args.entrypoint,
     "--init",
-    "--mount",
-    `type=tmpfs,dst=/tmp,tmpfs-mode=1777,U=true,noexec,nosuid,nodev${tmpfsOptions("/tmp")}`,
-    "--mount",
-    `type=tmpfs,dst=/home/sandbox,tmpfs-mode=0700,U=true,noexec,nosuid,nodev${tmpfsOptions("/home/sandbox")}`,
+    "--tmpfs",
+    tmpfsMount("/tmp"),
+    "--tmpfs",
+    tmpfsMount("/home/sandbox"),
     "--env",
     "HOME=/home/sandbox",
     "--pids-limit",

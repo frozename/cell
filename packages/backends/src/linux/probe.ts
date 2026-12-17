@@ -19,6 +19,7 @@ import {
   probeCapEffReason,
   probeCgroupParentReason,
   probeIdentityReason,
+  probeTmpfsInodesReason,
   probeTmpfsSizesReason,
 } from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
@@ -202,7 +203,7 @@ export class LinuxProbe {
       timeoutS: 5,
       outputMaxBytes: 4096,
       // Bounds the probe unit's tmpfs mounts so create exercises the size and inode options and
-      // the in-unit df check verifies the effective size.
+      // the in-unit df checks verify the effective size and inode cap.
       diskGiB: 0.001,
       inodes: 4096,
     };
@@ -274,6 +275,8 @@ export class LinuxProbe {
     if (cgroupProblem !== undefined) return cgroupProblem;
     const tmpfsProblem = await this.probeTmpfsSizes(unit, limits);
     if (tmpfsProblem !== undefined) return tmpfsProblem;
+    const inodeProblem = await this.probeTmpfsInodes(unit, limits);
+    if (inodeProblem !== undefined) return inodeProblem;
     const uidCheck = await this.options.run(
       this.options.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -337,6 +340,25 @@ export class LinuxProbe {
       "Podman probe tmpfs sizes output truncated",
     );
     return probeTmpfsSizesReason(text(sizes.stdout), limits);
+  }
+
+  /**
+   * The tmpfs inode caps the runner actually applied, read from inside the unit with df -i:
+   * tmpfs reports its nr_inodes cap as the total inode count.
+   */
+  private async probeTmpfsInodes(unit: string, limits: Resources): Promise<string | undefined> {
+    if (limits.inodes === undefined) return undefined;
+    const counts = await this.options.run(
+      this.options.base(["exec", unit, "df", "-i", "/tmp", "/home/sandbox"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    requireProbeCommand(
+      "Podman probe tmpfs inodes",
+      counts,
+      "Podman probe tmpfs inodes output truncated",
+    );
+    return probeTmpfsInodesReason(text(counts.stdout), limits);
   }
 
   private async probeExecWrapper(unit: string): Promise<string | undefined> {
