@@ -190,9 +190,10 @@ export function slotQuotaMatchesBudget(
  * The project inodes a slot's own directories hold outside the workspace tree: the slot
  * directory itself and the staging directory both carry the project ID, and the workspace tree
  * walk measures neither. A lease whose inode budget exactly matches the slot's hard inode limit
- * therefore creates at most budget minus this many names before the kernel refuses one — the
- * provisioning rule the docs state — and a workload stopped at the limit leaves the measured
- * tree this many names short.
+ * therefore creates at most budget minus this many names — the names include the workspace
+ * directory itself, which the walk counts as one name — before the kernel refuses one, the
+ * provisioning rule the docs state, and a workload stopped at the limit leaves the measured tree
+ * this many names short.
  */
 export const SLOT_DIRECTORY_OVERHEAD_INODES = 2;
 

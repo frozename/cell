@@ -183,10 +183,13 @@ if (ready && !slotHandoverReady) {
       `to its workspace root and CELL_REAL_QUOTA_SLOT_PROJECT to its project id. As root, on ` +
       `a quota-enabled filesystem:\n` +
       `  mkdir -p <root>/${SLOT_NAME} && chattr +P -p <id> <root>/${SLOT_NAME}\n` +
-      "  setquota -P <id> 0 <KiB blocks> 0 <inodes> <mount>  (the block unit is 1 KiB; soft " +
-      "limits must stay 0)\n" +
-      `  xfs_quota -x -c 'project -s ${SLOT_NAME}' -c ` +
-      "'limit -p bsoft=0 bhard=<KiB blocks> isoft=0 ihard=<inodes> <slot>' <mount>\n" +
+      "  setquota -P <id> 0 <KiB blocks> 0 <inodes> <mount>  (setquota counts blocks in 1 KiB; " +
+      "soft limits must stay 0)\n" +
+      "  xfs_quota -x -c 'limit -p bsoft=0 bhard=<bytes> isoft=0 ihard=<inodes> <id>' <mount>\n" +
+      "  (xfs_quota reads a suffix-less block number as bytes; the numeric id needs no " +
+      "/etc/projid name lookup)\n" +
+      `  chown <test-uid>:<test-gid> <root> <root>/${SLOT_NAME}  (the backend runs rootless and ` +
+      "creates the bindings file and the slot's directories itself)\n" +
       "The slot belongs to this test alone: the backend clears its staging directory and binds " +
       "a lease inside it.",
   );
