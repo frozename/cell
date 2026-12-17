@@ -14,7 +14,6 @@ import {
   limits,
   rejectionReason,
   scratchChecksLogged,
-  withoutScratchChecks,
 } from "./harness.js";
 
 // Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory, or a
@@ -366,8 +365,7 @@ test("restarts a check unit after exec while preserving its lease", async () => 
     });
     expect(result.code).toBe(0);
     // The reap stops and starts the unit; the restarted unit's scratch check follows the start.
-    const log = await readFile(state.argvLog, "utf8");
-    const argv = withoutScratchChecks(log).trimEnd().split("\n");
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv.slice(-10)).toEqual([
       "stop",
       "--time",
@@ -377,7 +375,7 @@ test("restarts a check unit after exec while preserving its lease", async () => 
       "start",
       "cell-unit-reap",
     ]);
-    const checked = await scratchChecksLogged(state.argvLog, 2);
+    const checked = await scratchChecksLogged(state.callLog, 2);
     expect(checked.lastIndexOf("cell-scratch-check")).toBeGreaterThan(checked.lastIndexOf("start"));
     expect(await state.backend.killUnit("unit-reap")).toBe(true);
   } finally {

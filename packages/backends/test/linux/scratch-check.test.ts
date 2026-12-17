@@ -23,7 +23,7 @@ import {
   limits,
   rejectionReason,
   scratchChecks,
-  withoutScratchChecks,
+  scratchChecksLogged,
 } from "./harness.js";
 
 const encoder = new TextEncoder();
@@ -324,12 +324,38 @@ test("createLease proves the scratch mounts once after start, before the first e
     await mkdir(workspaceRoot, { recursive: true });
     await state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
     expect((await state.backend.execUnit(execArgs("first"))).code).toBe(0);
-    const log = await readFile(state.argvLog, "utf8");
+    const log = await readFile(state.callLog, "utf8");
     expect(scratchChecks(log)).toBe(1);
+    expect(scratchChecks(await readFile(state.argvLog, "utf8"))).toBe(0);
     expect(log.indexOf(SCRATCH_CHECK_NAME)).toBeGreaterThan(log.lastIndexOf("\nstart\n"));
     expect(log.indexOf(SCRATCH_CHECK_NAME)).toBeLessThan(log.indexOf("\ncell-exec\n"));
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: a scratch check that lands after a start returns reaching the argv log assertions about
+// other calls read, or still running when the state root is removed.
+test("a late scratch check stays out of the argv log and settles before cleanup", async () => {
+  const state = await harness({ scratchCheckDelaySeconds: 0.3 });
+  let removed = false;
+  try {
+    const workspaceRoot = join(state.root, "workspaces", leaseId);
+    await mkdir(workspaceRoot, { recursive: true });
+    await state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
+    await writeFile(state.argvLog, "");
+    expect(scratchChecks(await readFile(state.callLog, "utf8"))).toBe(0);
+    await scratchChecksLogged(state.scratchLog, 1);
+    expect(await readFile(state.argvLog, "utf8")).toBe("");
+    // A second start's check is still held by the fake when cleanup begins, and cleanup waits.
+    await state.backend.reap(leaseId);
+    const started = Date.now();
+    await cleanup(state.root);
+    removed = true;
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+    expect(await Bun.file(state.scratchLog).exists()).toBe(false);
+  } finally {
+    if (!removed) await cleanup(state.root);
   }
 });
 
@@ -356,9 +382,7 @@ test.each([
         `slot must be retired: sandbox scratch mounts could not be proven: ${reason}`,
       );
       // Nothing ran in the unit, and the lease stays retired.
-      expect(withoutScratchChecks(await readFile(state.argvLog, "utf8"))).not.toContain(
-        "\ncell-exec\n",
-      );
+      expect(await readFile(state.argvLog, "utf8")).not.toContain("\ncell-exec\n");
       expect(await rejectionReason(state.backend.execUnit(execArgs("second")))).toContain(
         "slot must be retired",
       );
