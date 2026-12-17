@@ -340,7 +340,9 @@ test("the slot quota reader treats a varying inode count as missing", async () =
             ? statfsFixture({
                 blocks: 262_144,
                 // The slot's own inode count drifts between reads: the filesystem computes it.
-                files: 500_000 + (slotReads++ % 2),
+                // The drift starts away from the reference count, so the axis reads as missing
+                // on the drift alone, never by coinciding with the filesystem's own count.
+                files: 480_000 + (slotReads++ % 2),
               })
             : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
         ),

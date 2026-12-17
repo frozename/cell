@@ -579,11 +579,12 @@ test("a workload stopped at the slot's inode quota is reported as quota", async 
       limits,
       workspaceRoot: workspace,
     });
-    // Stands in for the kernel refusing new names at the inode hard limit: with the two
-    // directory inodes the project holds outside the tree, the walk sees exactly
-    // hardInodes - 2 names when the workload is stopped.
+    // Stands in for the kernel refusing new names at the inode hard limit: the project holds
+    // the slot directory and the staging directory outside the tree, so the walk sees exactly
+    // hardInodes - 2 names — the workspace directory plus 4093 files — when the workload is
+    // stopped, and no more. One inode over, and the kernel would have refused a name already.
     const names = Array.from(
-      { length: 4094 },
+      { length: 4093 },
       (_unused, index) => `f 8:${String(index + 2)} 1 1`,
     ).join("\n");
     await writeFile(join(state.root, "workspaces", "tree-stats"), `d 8:1 2 8\n${names}\n`);
@@ -597,8 +598,10 @@ test("a workload stopped at the slot's inode quota is reported as quota", async 
 });
 
 // Kills: a byte-axis saturation on a filesystem that charges directory blocks to the project
-// (ext4) reported as anything but quota. Two directory blocks keep the measured workspace tree
-// two blocks short of the hard limit when the kernel stops the write.
+// (ext4) reported as anything but quota. ext4's worst case keeps the measured workspace tree
+// three filesystem blocks short of the hard limit when the kernel stops the write: the two
+// directory blocks the slot's own directories charge to the project, plus the partial block the
+// refused write left.
 test("a workload stopped by the byte quota on a block-charged directory filesystem is reported as quota", async () => {
   const state = await harness({
     workspaceSlots: [{ name: "slot-0", project: 101 }],
@@ -616,9 +619,10 @@ test("a workload stopped by the byte quota on a block-charged directory filesyst
       limits,
       workspaceRoot: workspace,
     });
-    // Stands in for the kernel stopping the write at the byte hard limit: the two directory
-    // blocks the project holds outside the tree leave the walk at hardBytes - 2 * blockBytes.
-    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2024\n");
+    // Stands in for the kernel stopping the write at the byte hard limit: ext4's worst case
+    // leaves the walk at hardBytes - 3 * blockBytes, one filesystem block below the saturation
+    // window's floor, so the directory-overhead term is what carries the classification.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2016\n");
     await writeFile(join(state.root, "exec-fail"), "");
     const result = await execLease(unit);
     expect(result.ok).toBe(false);
@@ -685,8 +689,9 @@ test("an ordinary failure beyond the directory overhead is not reported as quota
       limits,
       workspaceRoot: workspace,
     });
-    // The workload fails on its own with the tree four blocks past the directory overhead:
-    // measured usage sits below the saturation window even with the overhead counted.
+    // The workload fails on its own with the tree four filesystem blocks below the hard limit:
+    // one block past the saturation window's floor even with the directory overhead counted, so
+    // only a window widened past the documented bound would classify this as quota.
     await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2008\n");
     await writeFile(join(state.root, "exec-fail"), "");
     const result = await execLease(unit);
