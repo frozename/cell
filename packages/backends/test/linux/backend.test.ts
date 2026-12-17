@@ -112,9 +112,13 @@ test("creates a confined digest-pinned unit with the production isolation shape"
     expect(argv).toContain("4g");
     expect(argv).toContain("--cpus");
     expect(argv).toContain("2");
-    expect(argv).toContain("--tmpfs");
-    expect(argv).toContain("/tmp:rw,noexec,nosuid,nodev,mode=1777,uid=1000,gid=1000");
-    expect(argv).toContain("/home/sandbox:rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000");
+    expect(argv).not.toContain("--tmpfs");
+    expect(argv).toContain(
+      'type=volume,destination=/tmp,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=1777,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+    );
+    expect(argv).toContain(
+      'type=volume,destination=/home/sandbox,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=0700,noexec,nosuid,nodev",rw,noexec,nosuid,nodev,U=true',
+    );
   } finally {
     await cleanup(state.root);
   }

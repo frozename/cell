@@ -49,7 +49,7 @@ test("reports a clear unavailable reason when the in-unit tmpfs size drifted", a
       await cleanup(state.root);
     }
   }
-});
+}, 30_000);
 
 // Kills: rejecting the page-aligned split the kernel reports back for a correctly applied size,
 // or accepting a size rounded further up than one page of slack.
@@ -70,7 +70,7 @@ test("accepts the page-rounded tmpfs size within one page of the split", async (
   } finally {
     await cleanup(over.root);
   }
-});
+}, 30_000);
 
 // Kills: the probe trusting the inspection's nr_inodes option when the runner applied no inode
 // cap (an uncapped tmpfs reports a RAM-derived total) or a different one, or skipping df -i.
@@ -92,12 +92,32 @@ test("reports a clear unavailable reason when the in-unit tmpfs inode cap drifte
     const argv = (await readFile(state.argvLog, "utf8")).split("\n");
     expect(argv).toContain("-i");
     expect(argv).toContain(
-      "/tmp:rw,noexec,nosuid,nodev,mode=1777,uid=1000,gid=1000,size=589824,nr_inodes=2048",
+      'type=volume,destination=/tmp,volume-opt=type=tmpfs,volume-opt=device=tmpfs,"volume-opt=o=mode=1777,noexec,nosuid,nodev,size=589824,nr_inodes=2048",rw,noexec,nosuid,nodev,U=true',
     );
   } finally {
     await cleanup(state.root);
   }
-});
+}, 30_000);
+
+// Kills: the probe trusting the inspection when the unit sees a tmpfs without noexec, or a tmpfs
+// root the sandbox user does not own with the expected mode.
+test("reports a clear unavailable reason when the in-unit tmpfs mount drifted", async () => {
+  const cases = [
+    [{ tmpfsMountOptions: "rw,nosuid,nodev,relatime" }, "probe tmpfs mount for /tmp"],
+    [{ tmpfsRootStat: "/tmp 1777 0 0" }, "probe tmpfs owner for /tmp"],
+    [{ tmpfsRootStat: "/tmp 755 1000 1000" }, "probe tmpfs owner for /tmp"],
+  ] as const;
+  for (const [settings, detail] of cases) {
+    const state = await harness(settings);
+    try {
+      const probe = await state.backend.probe();
+      expect(probe.available).toBe(false);
+      expect(probe.detail).toContain(detail);
+    } finally {
+      await cleanup(state.root);
+    }
+  }
+}, 30_000);
 
 // Kills: a Podman management operation can hang indefinitely without a named timeout result.
 test("reports a clear timeout when Podman info exceeds its management deadline", async () => {

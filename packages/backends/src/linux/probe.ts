@@ -20,6 +20,7 @@ import {
   probeCgroupParentReason,
   probeIdentityReason,
   probeTmpfsInodesReason,
+  probeTmpfsMountsReason,
   probeTmpfsSizesReason,
 } from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
@@ -277,6 +278,8 @@ export class LinuxProbe {
     if (tmpfsProblem !== undefined) return tmpfsProblem;
     const inodeProblem = await this.probeTmpfsInodes(unit, limits);
     if (inodeProblem !== undefined) return inodeProblem;
+    const mountProblem = await this.probeTmpfsMounts(unit);
+    if (mountProblem !== undefined) return mountProblem;
     const uidCheck = await this.options.run(
       this.options.base(["exec", unit, "cat", "/proc/self/uid_map"], {
         outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
@@ -359,6 +362,35 @@ export class LinuxProbe {
       "Podman probe tmpfs inodes output truncated",
     );
     return probeTmpfsInodesReason(text(counts.stdout), limits);
+  }
+
+  /**
+   * The tmpfs mount flags, type, and root ownership the unit actually sees: the tmpfs volumes'
+   * options are applied by Podman's volume mount and the bind into the unit, not echoed by
+   * inspection.
+   */
+  private async probeTmpfsMounts(unit: string): Promise<string | undefined> {
+    const mountinfo = await this.options.run(
+      this.options.base(["exec", unit, "cat", "/proc/self/mountinfo"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    requireProbeCommand(
+      "Podman probe tmpfs mounts",
+      mountinfo,
+      "Podman probe tmpfs mounts output truncated",
+    );
+    const stats = await this.options.run(
+      this.options.base(["exec", unit, "stat", "-c", "%n %a %u %g", "/tmp", "/home/sandbox"], {
+        outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES,
+      }),
+    );
+    requireProbeCommand(
+      "Podman probe tmpfs owners",
+      stats,
+      "Podman probe tmpfs owners output truncated",
+    );
+    return probeTmpfsMountsReason(text(mountinfo.stdout), text(stats.stdout));
   }
 
   private async probeExecWrapper(unit: string): Promise<string | undefined> {

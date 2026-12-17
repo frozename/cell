@@ -121,6 +121,10 @@ interface HarnessSettings {
    * inode split (2048), the nr_inodes cap tmpfs reports back as its total.
    */
   readonly tmpfsReportedInodes?: number;
+  /** The fake in-unit /proc/self/mountinfo per-mount options for /tmp; defaults to the hardened set. */
+  readonly tmpfsMountOptions?: string;
+  /** The fake in-unit `stat -c '%n %a %u %g'` line for /tmp; defaults to the sandbox-owned 1777 root. */
+  readonly tmpfsRootStat?: string;
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -157,6 +161,30 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
           Options: ["nosuid", "nodev", "rbind"],
         },
+        // The sandbox tmpfs mounts are anonymous tmpfs volumes; real Podman lists their processed
+        // --mount options, volume-opt entries included, and the volume's _data path as Source.
+        ...[
+          ["/tmp", "1777"],
+          ["/home/sandbox", "0700"],
+        ].map(([destination, mode]) => ({
+          Type: "volume",
+          Name: `volume-${String(mode)}`,
+          Source: join(root, "podman", "root", "volumes", `volume-${String(mode)}`, "_data"),
+          Destination: destination,
+          Driver: "local",
+          RW: true,
+          Options: [
+            "volume-opt=type=tmpfs",
+            "volume-opt=device=tmpfs",
+            `volume-opt=o=mode=${String(mode)},noexec,nosuid,nodev,size=589824,nr_inodes=2048`,
+            ...(settings.badInspection === "tmpfs-option" && destination === "/tmp"
+              ? []
+              : ["noexec"]),
+            "nosuid",
+            "nodev",
+            "rbind",
+          ],
+        })),
         ...(settings.badInspection === "extra-mount"
           ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
           : []),
@@ -166,16 +194,10 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
+          "volume-1777:/tmp:volume-opt=type=tmpfs,noexec,nosuid,nodev,rbind",
+          "volume-0700:/home/sandbox:volume-opt=type=tmpfs,noexec,nosuid,nodev,rbind",
         ],
-        // Podman records the --tmpfs options as given plus its defaults; the probe unit sets
-        // diskGiB 0.001 (1073742 bytes), which the backend splits evenly across the two tmpfs
-        // mounts and rounds up to the 64 KiB page multiple 589824, the value the kernel reports
-        // back, and inodes 4096, split into 2048 per mount.
-        Tmpfs: {
-          "/tmp": `rw,noexec,nosuid,nodev,mode=${settings.badInspection === "tmpfs-option" ? "1776" : "1777"},uid=1000,gid=1000,size=589824,nr_inodes=2048,rprivate,tmpcopyup`,
-          "/home/sandbox":
-            "rw,noexec,nosuid,nodev,mode=0700,uid=1000,gid=1000,size=589824,nr_inodes=2048,rprivate,tmpcopyup",
-        },
+        Tmpfs: {},
         CapDrop: [
           ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
           "CAP_CHOWN",
@@ -207,6 +229,13 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
       },
     },
   ]);
+}
+
+/** The fake in-unit df, /proc/self/mountinfo, and stat output for the two sandbox tmpfs mounts. */
+function tmpfsMountResponses(settings: HarnessSettings): string {
+  return `*df\\ -*) ${dfResponse(settings)} ;;
+    */proc/self/mountinfo*) /usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' '2 1 0:2 / /tmp ${settings.tmpfsMountOptions ?? "rw,nosuid,nodev,noexec,relatime"} - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=1777' '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=700'; exit 0 ;;
+    *stat\\ -c*) /usr/bin/printf '%s\\n' '${settings.tmpfsRootStat ?? "/tmp 1777 1000 1000"}' '/home/sandbox 700 1000 1000'; exit 0 ;;`;
 }
 
 /** The fake in-unit df output: inode totals for df -i, byte sizes for df -B1. */
@@ -481,7 +510,7 @@ case "$1" in
       */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
-      *df\\ -*) ${dfResponse(settings)} ;;
+      ${tmpfsMountResponses(settings)}
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     if [ -f '${root}/exec-fail' ]; then exit 1; fi

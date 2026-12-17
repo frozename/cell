@@ -36,6 +36,7 @@ test("linux backend export surface is unchanged", () => {
     "runDependencyHelper",
     "runPodmanProcess",
     "safeLeaseName",
+    "sandboxTmpfsMount",
     "startRegistryProxy",
     "storageLimitStatus",
   ]);

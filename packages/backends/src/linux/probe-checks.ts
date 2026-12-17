@@ -229,3 +229,74 @@ export function probeIdentityReason(
     return `probe gid map: observed ${String(gidMap?.length ?? "missing")} ranges, expected an unprivileged mapping for gid 1000`;
   return undefined;
 }
+
+/** The in-unit mode, owner, and group each sandbox tmpfs root must carry, as `stat -c '%n %a %u %g'` prints them. */
+const TMPFS_ROOT_STAT: Readonly<Record<string, string>> = {
+  "/tmp": "1777 1000 1000",
+  "/home/sandbox": "700 1000 1000",
+};
+
+interface MountInfoEntry {
+  readonly options: readonly string[];
+  readonly fstype: string | undefined;
+}
+
+/** The topmost /proc/self/mountinfo entry per sandbox tmpfs destination. */
+function sandboxMountInfo(mountinfo: string): Map<string, MountInfoEntry> {
+  const mounts = new Map<string, MountInfoEntry>();
+  for (const line of mountinfo.split("\n")) {
+    const [before, after] = line.split(" - ");
+    const fields = before?.trim().split(" ") ?? [];
+    const mountPoint = fields[4];
+    if (after === undefined || mountPoint === undefined || !(mountPoint in TMPFS_ROOT_STAT))
+      continue;
+    mounts.set(mountPoint, {
+      options: (fields[5] ?? "").split(","),
+      fstype: after.trim().split(" ")[0],
+    });
+  }
+  return mounts;
+}
+
+/** The `stat -c '%n %a %u %g'` remainder per path. */
+function statLines(stats: string): Map<string, string> {
+  const observed = new Map<string, string>();
+  for (const line of stats.split("\n")) {
+    const [name, ...rest] = line.trim().split(/\s+/);
+    if (name !== undefined) observed.set(name, rest.join(" "));
+  }
+  return observed;
+}
+
+function tmpfsMountEntryReason(
+  destination: string,
+  mount: MountInfoEntry | undefined,
+): string | undefined {
+  const required = ["rw", "noexec", "nosuid", "nodev"];
+  if (mount?.fstype === "tmpfs" && required.every((option) => mount.options.includes(option)))
+    return undefined;
+  const observed =
+    mount === undefined
+      ? "missing"
+      : `${String(mount.fstype).slice(0, 16)} ${mount.options.join(",").slice(0, 120)}`;
+  return `probe tmpfs mount for ${destination}: observed ${observed}, expected tmpfs rw,noexec,nosuid,nodev`;
+}
+
+/**
+ * Verifies the sandbox tmpfs mounts from inside the unit: each destination's topmost mount in
+ * /proc/self/mountinfo must be a tmpfs mounted rw with noexec, nosuid, and nodev, and `stat`
+ * must report the mode and the sandbox uid and gid on its root. The inspection only echoes the
+ * requested options; this is what the unit actually sees.
+ */
+export function probeTmpfsMountsReason(mountinfo: string, stats: string): string | undefined {
+  const mounts = sandboxMountInfo(mountinfo);
+  const observedStats = statLines(stats);
+  for (const [destination, expectedStat] of Object.entries(TMPFS_ROOT_STAT)) {
+    const mountProblem = tmpfsMountEntryReason(destination, mounts.get(destination));
+    if (mountProblem !== undefined) return mountProblem;
+    const observed = observedStats.get(destination);
+    if (observed !== expectedStat)
+      return `probe tmpfs owner for ${destination}: observed ${observed === undefined ? "missing" : observed.slice(0, 40)}, expected mode, uid, gid ${expectedStat}`;
+  }
+  return undefined;
+}
