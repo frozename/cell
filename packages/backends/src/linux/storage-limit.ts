@@ -149,6 +149,11 @@ interface StatfsLimits {
  * f_files — the soft limit when one is set, the hard limit otherwise. A zero block or file count
  * is never a real limit; a project without a limit reports the filesystem's own size, which the
  * caller detects by comparison.
+ *
+ * Known limit, no code change: f_files reports whichever limit is visible at the moment of the
+ * statfs, so a soft limit changed by an operator between the probe and the comparison leaves the
+ * reported limit stale, and a change that returns the value to its original state (ABA) cannot be
+ * detected by re-reading. The probe result is trusted as the single snapshot.
  */
 function statfsHardLimits(stats: SlotStatfs): StatfsLimits | undefined {
   // frsize is the fundamental block size; a filesystem reporting it zero falls back to bsize.
