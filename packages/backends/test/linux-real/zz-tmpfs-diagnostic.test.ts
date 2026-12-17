@@ -48,6 +48,7 @@ async function run(args: readonly string[]): Promise<string> {
     .slice(0, 6000)}\n`;
 }
 
+// Kills: nothing; temporary diagnostic that reports the real tmpfs volume mount state.
 test("diagnostic: tmpfs volume mount", async () => {
   const mount = sandboxTmpfsMount({
     destination: "/tmp",

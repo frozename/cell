@@ -459,13 +459,26 @@ test("bounds terminal draining when an escaped holder keeps stdout open", async 
   await backend.releaseUnit("escaped-holder");
 }, 60_000);
 
-// Kills: Podman mounts an image-declared volume over the scratch filesystem.
+// Kills: Podman mounts an image-declared volume over the scratch filesystem, or a unit's tmpfs
+// volumes outlive the unit.
 test("rootless Podman ignores image-declared volumes", async () => {
   await startLease("volumes", "check");
-  const volumes = JSON.parse(
-    await podman(["volume", "ls", "--format", "json"]),
-  ) as readonly unknown[];
-  expect(volumes).toHaveLength(0);
+  const [unit] = JSON.parse(await podman(["inspect", "cell-volumes"])) as readonly {
+    readonly Mounts: readonly {
+      readonly Type: string;
+      readonly Name?: string;
+      readonly Destination: string;
+    }[];
+  }[];
+  const volumes = (unit?.Mounts ?? []).filter((mount) => mount.Type === "volume");
+  // The only volumes are the sandbox's two anonymous tmpfs volumes, never the image's /data.
+  expect(volumes.map((volume) => volume.Destination).sort()).toEqual(["/home/sandbox", "/tmp"]);
+  await backend.releaseUnit("volumes");
+  const remaining = (await podman(["volume", "ls", "--format", "{{.Name}}"])).split("\n");
+  for (const volume of volumes) {
+    expect(volume.Name).toBeDefined();
+    expect(remaining).not.toContain(volume.Name);
+  }
 }, 60_000);
 
 // Kills: the Linux backend cannot write or remove a workspace with subordinate-UID-owned files.
