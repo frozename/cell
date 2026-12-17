@@ -4,7 +4,17 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { collectWorkspaces } from "../src/workspace-gc.js";
-import { client, fixture, one, receipt, usage, zero } from "./workspace-gc-fixture.js";
+import { grant } from "./fixtures.js";
+import {
+  client,
+  fixture,
+  one,
+  placement,
+  policy,
+  receipt,
+  usage,
+  zero,
+} from "./workspace-gc-fixture.js";
 
 type GcFixture = ReturnType<typeof fixture>;
 
@@ -38,6 +48,51 @@ function row(f: GcFixture, id: string): unknown {
   using db = new Database(f.path, { strict: true });
   return db.query("SELECT movedTo, tainted FROM leases WHERE id = ?").get(id);
 }
+
+// Kills: inserting or claiming a lease as workspace-owned before its tree exists,
+// or tainting its donor when the absent target proves the rename never ran.
+test("a crashed claim target stays treeless and its donor stays selectable", async () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.trees.set("donor", usage);
+  f.release("donor");
+  f.advance(1);
+  f.acquireUnprovisioned("treeless");
+  const reuse = f.store.workspaceReuse(policy);
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "treeless", placement)?.donorId,
+  ).toBe("donor");
+  f.release("treeless");
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
+  {
+    using db = new Database(f.path, { strict: true });
+    expect(db.query("SELECT workspaceOwned FROM leases WHERE id = 'treeless'").get()).toEqual({
+      workspaceOwned: 0,
+    });
+  }
+  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId).toBe(
+    "donor",
+  );
+});
+
+// Kills: treating a modern lease's provisioning window as a legacy unit and
+// blocking every donor claim behind it.
+test("an unowned lease with a stored grant does not block reuse as legacy", () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.release("donor");
+  f.acquireUnprovisioned("provisioning");
+  {
+    using db = new Database(f.path, { strict: true });
+    db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'provisioning'");
+  }
+  expect(
+    f.store
+      .workspaceReuse(policy)
+      .claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId,
+  ).toBe("donor");
+});
 
 // Kills: two concurrent passes both crediting the same orphan from a read-only claim.
 test("concurrent passes credit an interrupted adoption once", async () => {
