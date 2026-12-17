@@ -154,6 +154,19 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   expect(f.trees.has("donor")).toBe(false);
 });
 
+// Kills: dropping a journaled donor-side verdict when the stale claim is released.
+test("a leaked claim keeps its journaled donor taint", async () => {
+  using f = fixture();
+  seedLeakedClaim(f, "donor", "target");
+  f.trees.set("donor", usage);
+  {
+    using db = new Database(f.path, { strict: true });
+    db.run("UPDATE leases SET tainted = 1 WHERE id = 'donor'");
+  }
+  await collectWorkspaces(f.options);
+  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: 1 });
+});
+
 // Kills: touching a donor whose adopter is still live.
 test("a claim held by a live adopter is never touched", async () => {
   using f = fixture();

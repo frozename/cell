@@ -262,6 +262,9 @@ export class LeaseStore {
         }),
       );
       if (lease !== null) {
+        // The insert trigger predates the ownership journal; this first journal
+        // write commits or rolls back with the insert.
+        this.db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = ?", [lease.id]);
         events.push(this.emit(lease, "acquire", now));
         return { granted: true, lease };
       }

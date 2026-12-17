@@ -66,7 +66,7 @@ export function stripFixtureV6(db: Database): void {
 export function stripFixtureV5(db: Database): void {
   stripFixtureV6(db);
   db.run(`
-    DROP TRIGGER IF EXISTS require_workspace_owner;
+    DROP TRIGGER require_workspace_owner;
     DROP INDEX workspace_gc_order;
     DROP TABLE workspace_gc;
     ALTER TABLE leases DROP COLUMN endedAtS;

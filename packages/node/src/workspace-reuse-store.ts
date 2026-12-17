@@ -69,8 +69,6 @@ const ADOPT = `
   WHERE id = $donor AND movedTo IS NULL
 `;
 
-const UNOWN_TARGET = "UPDATE leases SET workspaceOwned = 0 WHERE id = $target";
-
 const TAINT_CLAIM = `
   UPDATE leases SET tainted = 1 WHERE id = $donor AND movedTo = $target
 `;
@@ -163,9 +161,6 @@ export class WorkspaceReuseStore {
     if (!this.adoptable(donor, now)) {
       return undefined;
     }
-    // The lease is unowned from acquire, and restating that fence in this write
-    // transaction keeps a claimed pre-provisioning crash from becoming a donor.
-    this.db.query<never, Record<string, string>>(UNOWN_TARGET).run({ target: newLeaseId });
     const { changes } = this.db
       .query<never, Record<string, string | number>>(ADOPT)
       .run({ target: newLeaseId, now, donor: donor.id });
