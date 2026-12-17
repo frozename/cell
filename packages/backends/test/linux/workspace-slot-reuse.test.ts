@@ -675,6 +675,51 @@ test("a recorded hold fences its slot once and the re-bound workspace is reclaim
   }
 });
 
+// Kills: allocate converting a live re-bound binding into a second hold. A lease whose
+// quarantine hold is already recorded keeps its fresh binding: the hold fences the
+// quarantined slot on its own, and converting the live binding too would strand the tree
+// it points at once the purge releases every hold. The repeated create must refuse on the
+// exclusive mkdir and leave the record — and the live tree — untouched.
+test("a repeated create over a re-bound workspace refuses instead of holding the live slot", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const parent = join(state.root, "workspaces");
+    await backend.createWorkspace("taker", "slot-0");
+    await writeFile(join(parent, "slot-0", "workspace", "keep"), "kept");
+    // The quarantine succeeds and records the hold on slot-0.
+    await backend.quarantineWorkspaceTree("taker");
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: { "slot-0": "taker" } });
+    // The fresh workspace lands in slot-1 and carries a live tree.
+    expect(await backend.createWorkspace("taker")).toBe(join(parent, "slot-1", "workspace"));
+    await writeFile(join(parent, "slot-1", "workspace", "mine"), "mine");
+    expect(await record(state.root)).toEqual({
+      bindings: { taker: "slot-1" },
+      holds: { "slot-0": "taker" },
+    });
+    // The repeated create finds the live binding with the tree parked elsewhere: it
+    // refuses on the exclusive mkdir over the tree that is already there and changes
+    // nothing — the live binding never becomes a second hold.
+    expect(await rejectionReason(backend.createWorkspace("taker"))).toContain(
+      "workspace directory could not be created",
+    );
+    expect(await record(state.root)).toEqual({
+      bindings: { taker: "slot-1" },
+      holds: { "slot-0": "taker" },
+    });
+    expect(await Bun.file(join(parent, "slot-1", "workspace", "mine")).text()).toBe("mine");
+    // The hold still fences slot-0, and the purge releases only that hold: the live
+    // binding and its tree survive the purge.
+    expect(await rejectionReason(backend.createWorkspace("other", "slot-0"))).toContain("held");
+    await backend.removeQuarantinedTree("taker");
+    expect(await record(state.root)).toEqual({ bindings: { taker: "slot-1" }, holds: {} });
+    expect(await Bun.file(join(parent, "slot-1", "workspace", "mine")).text()).toBe("mine");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the adoption quota gate pinning only the byte axis and letting an inode budget
 // through that the slot project cannot enforce — the workload would then write past the
 // inode class limit the slot quota reports.

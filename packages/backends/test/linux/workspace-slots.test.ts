@@ -1,7 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type FileHandle,
   mkdir,
+  mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
@@ -11,6 +14,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { LinuxContainerBackend } from "#linux-backend";
@@ -481,6 +485,72 @@ test("allocate sweeps only temporary records older than the committed record", a
     expect(await readdir(directory)).toContain(staleName);
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: the parent-directory fsync that never ran. The slots root is the confinement
+// boundary, not a child of itself, so the confined sync refused it and the catch swallowed
+// the refusal: the first record committed while the root directory entry stayed unsynced.
+// The root is synced now — against its own parent — and only the first creation does so.
+test("the first record write syncs the slots root itself, and only the first", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const workspaces = join(state.root, "workspaces");
+    // Every sync the writer performs goes through FileHandle.prototype.sync: the slots
+    // root on the first creation, the record file, and the record directory.
+    const probe = await open(workspaces, "r");
+    const prototype = Object.getPrototypeOf(probe) as FileHandle;
+    await probe.close();
+    const spy = spyOn(prototype, "sync");
+    try {
+      const direct = new WorkspaceSlots(workspaces, slots);
+      await direct.allocate("lease-a", "slot-0");
+      // The first creation syncs three things: the slots root, the record file and the
+      // record directory — the root entry must reach the disk before the record inside.
+      expect(spy).toHaveBeenCalledTimes(3);
+      // A later write syncs only the record and its directory: the root entry is durable
+      // by then, so the root is not synced again.
+      await direct.allocate("lease-b", "slot-1");
+      expect(spy).toHaveBeenCalledTimes(5);
+      expect(await bindings(state.root)).toEqual({ "lease-a": "slot-0", "lease-b": "slot-1" });
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the same swallowed refusal from the other side. A root the writer cannot open —
+// here a root that is itself a symlink, which the direct O_NOFOLLOW open refuses — must
+// fail the first write with the open's own errno instead of committing the record silently.
+test("a root the writer cannot sync fails the first write instead of hiding it", async () => {
+  const base = await mkdtemp(join(tmpdir(), "cell-slot-root-sync-"));
+  try {
+    const real = join(base, "real");
+    await mkdir(real);
+    for (const slot of slots) await mkdir(join(real, slot));
+    const link = join(base, "link");
+    await symlink(real, link);
+    const direct = new WorkspaceSlots(link, slots);
+    // The refusal is the direct open's errno (ELOOP on Linux, ENOTDIR on macOS) — never
+    // the confinement error the broken path threw, and never silence.
+    const refused = await direct.allocate("lease-a", "slot-0").catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(Error);
+    const code = (refused as NodeJS.ErrnoException).code;
+    expect(code === "ELOOP" || code === "ENOTDIR").toBe(true);
+    // Nothing was committed: the failed write stopped at the root sync, before the record.
+    expect(await readdir(join(real, ".cell-slots"))).toEqual([]);
+    // The next writer on a root it can sync commits the record normally.
+    const next = new WorkspaceSlots(real, slots);
+    await next.allocate("lease-a", "slot-0");
+    expect(JSON.parse(await readFile(join(real, ".cell-slots", "bindings.json"), "utf8"))).toEqual({
+      bindings: { "lease-a": "slot-0" },
+      holds: {},
+    });
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });
 

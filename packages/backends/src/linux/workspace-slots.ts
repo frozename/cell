@@ -1,6 +1,5 @@
-import type { Stats } from "node:fs";
-
 import { randomUUID } from "node:crypto";
+import { constants, type Stats } from "node:fs";
 import {
   type FileHandle,
   lstat,
@@ -13,6 +12,7 @@ import {
   rm,
   stat,
 } from "node:fs/promises";
+import { dirname } from "node:path";
 
 import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
@@ -242,9 +242,12 @@ export class WorkspaceSlots {
     await confinedIO(this.root, this.directory, mkdir, { recursive: true, mode: 0o700 });
     if (firstDirectory) {
       // The directory entry for the slots root must reach the disk before the first
-      // record inside it: fsync the parent directory, best effort like the record
-      // directory's own sync below.
-      await this.syncDirectory(this.root).catch(() => undefined);
+      // record inside it. The root is the confinement boundary, not a child of itself,
+      // so the confined sync against it would refuse the path — syncRoot confines it
+      // against its own parent instead. The failure propagates: the record is not
+      // committed yet, so failing the write cannot misreport a committed record, and
+      // skipping the fsync silently would leave the directory entry undurable.
+      await this.syncRoot();
     }
     // A unique suffix keeps a crash leftover from ever colliding with a later writer's
     // temporary record; the stale sweep removes leftovers older than the committed record.
@@ -281,6 +284,27 @@ export class WorkspaceSlots {
 
   private async syncDirectory(directory: string): Promise<void> {
     const handle = await confinedIO<Promise<FileHandle>, [string]>(this.root, directory, open, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
+   * Syncs the configured root itself: the root is the confinement boundary, not a child of
+   * itself, so the confined sync against it would refuse the path — it is confined against
+   * its own parent instead, which the confined path accepts. O_RDONLY and O_DIRECTORY keep
+   * the open read-only and on a real directory, and O_NOFOLLOW keeps it on the configured
+   * path's own leaf instead of following a symlink through it.
+   */
+  private async syncRoot(): Promise<void> {
+    const handle = await confinedIO<Promise<FileHandle>, [number]>(
+      dirname(this.root),
+      this.root,
+      open,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
     try {
       await handle.sync();
     } finally {
@@ -384,9 +408,15 @@ export class WorkspaceSlots {
    * provisioning assigns the project ID and its hard limits before any lease binds. The backend
    * creates only the slot's staging directory; the workspace directory itself stays uncreated so
    * the caller can create it exclusively. Binding an already-bound lease returns the same slot, so
-   * provisioning is idempotent. An explicit `slot` must be free, provisioned and unheld, which
-   * keeps the binding aligned with the admitted slot. A slot under a quarantine hold is never
-   * free and never allocated — not even to the lease that holds it — until the hold is released.
+   * provisioning is idempotent — with one exception, the window a failed hold write leaves:
+   * while the lease's tree is parked under quarantine and no hold is recorded for it yet, the
+   * stale binding is converted into the hold and a fresh slot is allocated instead. A lease whose
+   * hold is already recorded keeps its live binding — the hold, not the binding, fences the
+   * quarantined slot — so a repeated create over an existing workspace refuses on the exclusive
+   * mkdir instead of converting the live binding into a second hold and stranding its tree.
+   * An explicit `slot` must be free, provisioned and unheld, which keeps the binding aligned with
+   * the admitted slot. A slot under a quarantine hold is never free and never allocated — not
+   * even to the lease that holds it — until the hold is released.
    *
    * `created` reports whether this call wrote the binding: a caller that must not disturb a
    * pre-existing binding — a workspace mkdir failure that would otherwise forget it — can tell
@@ -408,7 +438,14 @@ export class WorkspaceSlots {
         let record = await this.read();
         const existing = record.bindings[leaseId];
         if (existing !== undefined) {
-          if (!(await this.parkedUnderQuarantine(leaseId)))
+          // The binding converts into a hold only while the lease's tree is parked under
+          // quarantine and no hold is recorded for it yet — the window a failed hold write
+          // leaves behind, matching the narrowed forget and reclaim guards. A recorded hold
+          // already fences the quarantined slot on its own, so the live binding stands and
+          // the call returns it: converting it too would strand the tree it points at once
+          // the purge releases every hold.
+          const alreadyHeld = Object.values(record.holds).includes(leaseId);
+          if (!(await this.parkedUnderQuarantine(leaseId)) || alreadyHeld)
             return { binding: this.layout(existing), created: false };
           record = await this.holdStaleBinding(record, leaseId, existing);
         }
