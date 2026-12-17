@@ -38,6 +38,53 @@ async function provision(root: string, names: readonly string[] = slots): Promis
   for (const slot of names) await mkdir(join(root, "workspaces", slot), { recursive: true });
 }
 
+interface SyncedHandle {
+  readonly dev: number;
+  readonly ino: number;
+  readonly directory: boolean;
+}
+
+interface SyncWatch {
+  readonly restore: () => void;
+}
+
+async function fileHandlePrototype(path: string): Promise<FileHandle> {
+  const probe = await open(path, "r");
+  const prototype = Object.getPrototypeOf(probe) as FileHandle;
+  await probe.close();
+  return prototype;
+}
+
+/** Watches every file-handle sync, records which handle it ran on, and keeps the real sync. */
+function watchSyncs(
+  prototype: FileHandle,
+  synced: SyncedHandle[],
+  shouldReject?: (entry: SyncedHandle) => boolean,
+): SyncWatch {
+  const original = prototype.sync;
+  const spy = spyOn(prototype, "sync").mockImplementation(async function (this: FileHandle) {
+    const info = await this.stat();
+    const entry = { dev: info.dev, ino: info.ino, directory: info.isDirectory() };
+    synced.push(entry);
+    if (shouldReject?.(entry) === true) throw new Error("injected directory sync failure");
+    await original.call(this);
+  });
+  return {
+    restore: (): void => {
+      spy.mockRestore();
+    },
+  };
+}
+
+function directorySyncs(
+  synced: readonly SyncedHandle[],
+  directory: { readonly dev: number; readonly ino: number },
+): SyncedHandle[] {
+  return synced.filter(
+    (entry) => entry.directory && entry.dev === directory.dev && entry.ino === directory.ino,
+  );
+}
+
 // Kills: an empty, duplicate, hidden or reserved pool name slipping through to provisioning.
 test("a slot pool must be non-empty, unique and safely named", async () => {
   for (const requested of [

@@ -17,7 +17,7 @@ import { dirname } from "node:path";
 import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
 import { confinedIO } from "./dependency-cache.js";
-import { confinedPath, isSafeId } from "./validation.js";
+import { confinedPath, isSafeId, realPath } from "./validation.js";
 
 /**
  * A fixed pool of provisioned workspace slot directories. Each slot carries one filesystem
@@ -232,21 +232,21 @@ export class WorkspaceSlots {
         ? { bindings: record.bindings, holds: record.holds }
         : { bindings: record.bindings },
     )}\n`;
-    let firstDirectory = false;
+    let needsRootSync = false;
     try {
-      await confinedIO<Promise<Stats>, []>(this.root, this.directory, stat);
+      await confinedIO<Promise<Stats>, []>(this.root, this.path, lstat);
     } catch (error) {
-      if (isMissing(error)) firstDirectory = true;
+      if (isMissing(error)) needsRootSync = true;
       else throw error;
     }
     await confinedIO(this.root, this.directory, mkdir, { recursive: true, mode: 0o700 });
-    if (firstDirectory) {
-      // The directory entry for the slots root must reach the disk before the first
-      // record inside it. The root is the confinement boundary, not a child of itself,
-      // so the confined sync against it would refuse the path — syncRoot confines it
-      // against its own parent instead. The failure propagates: the record is not
-      // committed yet, so failing the write cannot misreport a committed record, and
-      // skipping the fsync silently would leave the directory entry undurable.
+    if (needsRootSync) {
+      // The .cell-slots entry inside the root must reach the disk before the first
+      // committed record inside it. The test is the absent record, not the freshly
+      // created directory: if the sync fails or the process crashes after the mkdir,
+      // the next writer still finds no committed record and retries the sync. The
+      // failure propagates before the commit, so it cannot misreport a committed
+      // record, and skipping the fsync silently would leave the entry undurable.
       await this.syncRoot();
     }
     // A unique suffix keeps a crash leftover from ever colliding with a later writer's
@@ -292,18 +292,19 @@ export class WorkspaceSlots {
   }
 
   /**
-   * Syncs the configured root itself: the root is the confinement boundary, not a child of
-   * itself, so the confined sync against it would refuse the path — it is confined against
-   * its own parent instead, which the confined path accepts. O_RDONLY and O_DIRECTORY keep
-   * the open read-only and on a real directory, and O_NOFOLLOW keeps it on the configured
-   * path's own leaf instead of following a symlink through it.
+   * Syncs the real directory the configured root resolves to: a provisioned root may sit
+   * behind a symlink, and resolving it first keeps that supported layout synced instead of
+   * refused. The real root is the confinement boundary, not a child of itself, so the open
+   * is confined as a leaf of its own parent. O_RDONLY and O_DIRECTORY keep the open
+   * read-only and refuse anything that is not a real directory.
    */
   private async syncRoot(): Promise<void> {
+    const resolved = await realPath(this.root);
     const handle = await confinedIO<Promise<FileHandle>, [number]>(
-      dirname(this.root),
-      this.root,
+      dirname(resolved),
+      resolved,
       open,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+      constants.O_RDONLY | constants.O_DIRECTORY,
     );
     try {
       await handle.sync();
@@ -443,7 +444,9 @@ export class WorkspaceSlots {
           // leaves behind, matching the narrowed forget and reclaim guards. A recorded hold
           // already fences the quarantined slot on its own, so the live binding stands and
           // the call returns it: converting it too would strand the tree it points at once
-          // the purge releases every hold.
+          // the purge releases every hold. A stale hold for this lease can still mask a
+          // second failed hold write in a compound state; the node never quarantines one
+          // lease twice, so that state is not reachable today.
           const alreadyHeld = Object.values(record.holds).includes(leaseId);
           if (!(await this.parkedUnderQuarantine(leaseId)) || alreadyHeld)
             return { binding: this.layout(existing), created: false };
