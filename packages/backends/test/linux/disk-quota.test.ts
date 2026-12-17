@@ -492,6 +492,41 @@ test("createUnit refuses a slot quota that does not match the lease disk budget"
   }
 });
 
+// Kills: a createUnit slot refusal that forgets the binding when the workspace removal failed.
+// The tree is still there, and the binding is the only thing that leads GC to it: dropping it
+// would strand the workspace and hold the slot with nothing able to free it.
+test("createUnit keeps the binding when the refused unit's workspace removal failed", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    probeWorkspaceRemovalFailure: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({
+          leaseId: "unit-a",
+          kind: "check",
+          limits: { ...limits, diskGiB: 1 },
+          image,
+        }),
+      ),
+    ).toContain("workspace slot quota does not match the lease disk budget");
+    // The removal failed, so the binding stays and GC can still reach the workspace tree.
+    const bindings: unknown = JSON.parse(
+      await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
+    );
+    expect(bindings).toEqual({ bindings: { "unit-a": "slot-0" } });
+    expect(await state.backend.measureWorkspaceTree("unit-a")).toBeDefined();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a kernel-enforced slot quota breach surfacing as the workload's own error text instead of
 // the quota code, even though the lease carries no disk budget of its own.
 test("a workload stopped by the slot's hard quota is reported as quota", async () => {

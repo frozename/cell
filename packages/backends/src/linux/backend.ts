@@ -423,11 +423,16 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
     if (this.slots === undefined) {
       const workspace = join(this.workspaceRoot, args.leaseId);
+      // Cleanup may remove only what this call created: a mkdir that failed on an existing
+      // directory leaves a live tree the call does not own, and removing it would destroy
+      // another unit's workspace.
+      let created = false;
       try {
         await makeWorkspaceDirectory(workspace);
+        created = true;
         await this.lifecycle.create(args, workspace);
       } catch (error) {
-        await this.removeProbeWorkspace(workspace);
+        if (created) await this.removeProbeWorkspace(workspace);
         throw error;
       }
       return;
@@ -441,8 +446,11 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
-      await this.removeProbeWorkspace(binding.workspace);
-      if (created) await this.slots.forget(args.leaseId).catch(() => undefined);
+      const removed = await this.removeProbeWorkspace(binding.workspace);
+      // A binding this call created is released with the workspace it created. When the removal
+      // failed the tree is still there and the binding is the only thing leading GC to it, so the
+      // binding stays and GC can retry the removal.
+      if (created && removed.removed) await this.slots.forget(args.leaseId).catch(() => undefined);
       throw error;
     }
   }

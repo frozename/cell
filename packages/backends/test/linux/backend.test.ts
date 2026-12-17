@@ -9,18 +9,25 @@ import { LinuxContainerBackend } from "#linux-backend";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
-// Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory.
+// Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory, or a
+// refused createUnit deletes the workspace a previous call left behind.
 test("derives a fresh workspace from the lease id and refuses an existing directory", async () => {
   const state = await harness();
   const workspace = join(state.root, "workspaces", "unit-derived");
   try {
     await state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image });
     expect((await stat(workspace)).isDirectory()).toBe(true);
+    await writeFile(join(workspace, "keep.txt"), "live tree");
     expect(
       await rejectionReason(
         state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image }),
       ),
     ).toContain("workspace directory could not be created");
+    // The refused second call created nothing, so it removes nothing: the workspace belongs to
+    // the first unit, and a cleanup rm -rf here would delete a live tree.
+    expect(await readFile(join(workspace, "keep.txt"), "utf8")).toBe("live tree");
+    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    expect(argv.some((line) => line.includes("unshare"))).toBe(false);
   } finally {
     await cleanup(state.root);
   }

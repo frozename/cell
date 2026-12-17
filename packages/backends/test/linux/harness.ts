@@ -87,6 +87,8 @@ interface HarnessSettings {
   readonly delayedInfo?: boolean;
   readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
+  /** Makes every `podman unshare /bin/rm` fail, so a probe workspace removal cannot succeed. */
+  readonly probeWorkspaceRemovalFailure?: boolean;
   readonly createConflict?: boolean;
   readonly startFailure?: boolean;
   readonly removeFailure?: boolean;
@@ -253,6 +255,7 @@ function unshareResponse(settings: HarnessSettings): string {
   );
   return `
     if [ "$2" = /bin/rm ]; then
+      ${settings.probeWorkspaceRemovalFailure === true ? "exit 125;" : ""}
       case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
