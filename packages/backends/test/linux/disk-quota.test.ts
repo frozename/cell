@@ -670,6 +670,46 @@ test("a workload stopped short of the limit by an XFS write reservation is repor
   }
 });
 
+// Kills: the write-reservation widening applied on XFS only, so a workload stopped short of the
+// hard limit within the reservation slack by a filesystem the reader does not flag — ext4 with
+// large folios fails a whole folio chunk with EDQUOT, and a 64 KiB-page kernel stops more than
+// three blocks short — reports its own error text instead of quota. The widening is unconditional.
+// The margin here, 4 MiB, is also what kills a slack reduced to 1 MiB: the window must reach
+// past it.
+test("a workload stopped short of the limit within the write-reservation slack is reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({
+        hardBytes: 64 * 1024 * 1024,
+        hardInodes: 4096,
+        blockBytes: 4096,
+      }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for the kernel refusing a whole buffered write whose delalloc reservation
+    // failed: the walk stops 4 MiB below the hard limit, far outside the three-block window a
+    // per-page reservation needs, and the reader flags no filesystem here at all.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 122872\n");
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the directory-overhead slack widened so far that an ordinary failure just beyond it is
 // reported as quota.
 test("an ordinary failure beyond the directory overhead is not reported as quota", async () => {
@@ -689,10 +729,11 @@ test("an ordinary failure beyond the directory overhead is not reported as quota
       limits,
       workspaceRoot: workspace,
     });
-    // The workload fails on its own with the tree four filesystem blocks below the hard limit:
-    // one block past the saturation window's floor even with the directory overhead counted, so
-    // only a window widened past the documented bound would classify this as quota.
-    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2008\n");
+    // The workload fails on its own with the tree 256 KiB below the hard limit: past the
+    // saturation window's floor even with the directory overhead and the slot's one-eighth
+    // reservation slack counted, so only a window widened past the documented bound would
+    // classify this as quota.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 1528\n");
     await writeFile(join(state.root, "exec-fail"), "");
     const result = await execLease(unit);
     expect(result.ok).toBe(true);

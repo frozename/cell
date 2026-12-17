@@ -198,29 +198,51 @@ export function slotQuotaMatchesBudget(
 export const SLOT_DIRECTORY_OVERHEAD_INODES = 2;
 
 /**
- * The documented ceiling on one XFS buffered write's delalloc quota reservation. XFS reserves the
- * quota for a buffered write's whole remaining range and refuses the whole write when the
- * reservation fails, so a workload stopped by EDQUOT can leave the project up to one reservation
- * short of the hard limit. XFS caps the reservation at the filesystem's write I/O size (1 MiB by
- * default); this ceiling covers that bound with margin, and the byte saturation window widens by
- * it on XFS only. On a slot whose hard byte limit is smaller than the widening, every non-zero
- * exit would classify as quota — a documented cost of the all-or-nothing reservation, bounded by
- * the slot's own size.
+ * The page count a filesystem can delalloc-reserve for one buffered write and refuse whole: XFS
+ * reserves up to MAX_WRITEBACK_PAGES (1024) pages per buffered write, and ext4 on kernels with
+ * large folios fails a whole folio chunk — up to 2 MiB — with EDQUOT, so the reservation bound is
+ * a page multiple on both. O_DIRECT writes reserve no delalloc range and the kernel refuses them
+ * at the limit itself, so they are not bounded by this.
  */
-export const XFS_WRITE_RESERVATION_SLACK_BYTES = 4 * 1024 * 1024;
+const WRITE_RESERVATION_MAX_PAGES = 1024;
+
+/**
+ * The ceiling on one buffered write's delalloc quota reservation: no supported host reserves more
+ * than WRITE_RESERVATION_MAX_PAGES pages of the largest page size any supported host uses
+ * (TMPFS_PAGE_ALIGN_BYTES), because the reservation is bounded by pages, not by the write I/O
+ * size. The byte saturation window widens by it on every filesystem, not XFS only: ext4 with
+ * large folios fails a whole folio chunk with EDQUOT, and a 64 KiB-page kernel stops more than
+ * three blocks short. Reading the host page size instead (getconf PAGESIZE) would make the
+ * classification window vary per host and put a subprocess on the post-execution failure path,
+ * so the bound derives from the documented page-size ceiling and holds on every supported host.
+ */
+const WRITE_RESERVATION_BOUND_BYTES = WRITE_RESERVATION_MAX_PAGES * TMPFS_PAGE_ALIGN_BYTES;
+
+/**
+ * The write-reservation slack never exceeds one slot's hard byte limit divided by this divisor.
+ * The saturation window must stay a strict subset of the slot: uncapped slack could swallow a
+ * whole small slot and classify every non-zero exit as quota. Capping — rather than refusing
+ * slots smaller than the slack at probe time — keeps the bound inside the measurement instead of
+ * changing which pools the probe admits, and costs only that a workload truly stopped on a slot
+ * smaller than eight times the bound keeps its own exit code instead of the quota code.
+ */
+const WRITE_RESERVATION_SLOT_DIVISOR = 8;
 
 /**
  * True when the workspace tree's measured usage shows a slot's project quota reached its hard
  * limit. The kernel refuses a write that would pass the hard limit, so a workload stopped with
  * EDQUOT leaves the project at, or short of, the limit. Where short depends on the filesystem's
  * reservation granularity: ext4 reserves delalloc per page and stops within one page, while XFS
- * reserves the write's whole remaining range all or nothing and can stop up to one write
- * reservation short. The saturation window therefore reaches from the hard limit down by one
- * block of measurement slack, plus the directory blocks the slot's own directories charge to the
- * project on a block-charged filesystem (ext4), plus — on XFS, when the reader reports the XFS
- * statfs magic — one write reservation. The inode axis needs no such widening: the inode limit
- * is charged per name, never per range. A hard limit of zero — or, on the inode axis, of no more
- * than the directory overhead — is no usable limit and never saturates, and an unusable
+ * reserves up to 1024 pages per buffered write and refuses the whole reservation, and ext4 with
+ * large folios fails a whole folio chunk the same way. The saturation window therefore reaches
+ * from the hard limit down by one block of measurement slack, plus the directory blocks the
+ * slot's own directories charge to the project on a block-charged filesystem (ext4), plus — on
+ * every filesystem, not XFS only — one buffered write's delalloc reservation, capped at one
+ * slot's hard byte limit divided by WRITE_RESERVATION_SLOT_DIVISOR so the window can never
+ * swallow a whole small slot. O_DIRECT writes are not bounded by the widening: they reserve no
+ * delalloc range and stop at the limit itself. The inode axis needs no such widening: the inode
+ * limit is charged per name, never per range. A hard limit of zero — or, on the inode axis, of
+ * no more than the directory overhead — is no usable limit and never saturates, and an unusable
  * measurement saturates nothing.
  */
 export function slotQuotaSaturated(
@@ -230,11 +252,17 @@ export function slotQuotaSaturated(
   if (quota === undefined || usage === undefined) return false;
   const blockBytes = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
   // One block of measurement slack, the directory blocks the two overhead directories charge to
-  // the project on a block-charged filesystem, and on XFS one buffered write's delalloc
-  // reservation, which the kernel can refuse whole and short of the hard limit.
-  const bytesSlack =
-    blockBytes * (1 + SLOT_DIRECTORY_OVERHEAD_INODES) +
-    (quota.xfs === true ? XFS_WRITE_RESERVATION_SLACK_BYTES : 0);
+  // the project on a block-charged filesystem, and one buffered write's delalloc reservation,
+  // which the kernel can refuse whole and short of the hard limit on every filesystem, capped at
+  // a fraction of the slot's hard limit so the window never swallows a whole small slot.
+  const reservationSlack =
+    quota.hardBytes !== undefined && quota.hardBytes > 0
+      ? Math.min(
+          WRITE_RESERVATION_BOUND_BYTES,
+          Math.max(1, Math.floor(quota.hardBytes / WRITE_RESERVATION_SLOT_DIVISOR)),
+        )
+      : 0;
+  const bytesSlack = blockBytes * (1 + SLOT_DIRECTORY_OVERHEAD_INODES) + reservationSlack;
   const bytes =
     quota.hardBytes !== undefined &&
     quota.hardBytes > 0 &&

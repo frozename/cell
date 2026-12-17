@@ -113,9 +113,8 @@ export async function readSlotProjectAttrs(
  * after the fact by the budget breach check.
  *
  * `xfs` is true when the slot's filesystem reports the XFS statfs magic, false for every other
- * filesystem. XFS reserves a buffered write's delalloc quota for the write's whole remaining
- * range and refuses the whole write when the reservation fails, so the saturation measurement
- * widens its byte window by one write reservation on XFS.
+ * filesystem. It reports the slot's filesystem only: the saturation measurement widens its byte
+ * window by one write reservation on every filesystem, so nothing branches on this flag.
  */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
