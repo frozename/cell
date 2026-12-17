@@ -99,8 +99,9 @@ async function settleClaim(input: Collection, claim: StaleClaim): Promise<void> 
   const backend = input.resolveBackend(claim.lease);
   const root = await locate(input, claim.id, backend?.measureWorkspaceTree?.bind(backend));
   if (root === "present") {
-    // The rename never landed: ordinary GC reaps the donor at its own path.
-    input.reuse.releaseClaim(claim.id, claim.target, { tainted: true });
+    // The rename never landed. Only a journaled donor-side verdict taints it;
+    // a claim that crashed before revalidation returns to reuse and ordinary GC.
+    input.reuse.releaseClaim(claim.id, claim.target, { tainted: claim.tainted });
     return;
   }
   if (root === "unknown") return;

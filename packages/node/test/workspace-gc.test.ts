@@ -535,16 +535,16 @@ test("seeded lease and GC interleavings satisfy the lifecycle and receipt invari
   expect([...f.trees.keys()]).toEqual(["legacy"]);
 });
 
-// Kills: allowing an already-open legacy writer to insert a new unowned lease after GC checks for legacy units.
-test("migration fences legacy acquire writers as well as legacy rows", () => {
+// Kills: treating a row with no grant snapshot as a modern provisioning lease.
+test("a legacy row without a grant snapshot still fences GC", () => {
   using f = fixture();
   using db = new Database(f.path);
-  expect(() =>
-    db.run(`
+  db.run(`
     INSERT INTO leases (id, client, kind, class, pool, slot, memGiB, cpuPct,
       createdAtS, expiresAtS, maxTtlS, lastActivityS, state)
     VALUES ('late', 'legacy', 'check', 'small', 'p', 's', 1, 100, 100, 110, 10, 100, 'active')
-  `),
-  ).toThrow("lease workspace ownership is required");
-  expect(f.store.list("legacy").leases).toEqual([]);
+  `);
+  expect(f.store.workspaceGc.claimRetained({ client: null, retainS: 0 }, undefined)).toBe(
+    "legacy-units-unproven",
+  );
 });

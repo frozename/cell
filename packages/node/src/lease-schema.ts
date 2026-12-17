@@ -170,6 +170,9 @@ const MIGRATIONS = [
     inodes INTEGER NOT NULL CHECK (inodes >= 0),
     atS INTEGER NOT NULL
   ) STRICT;`,
+  // Ownership is a provisioning journal, not an insert invariant: the lease starts
+  // unowned and becomes owned only after workspace creation or adoption succeeds.
+  `DROP TRIGGER IF EXISTS require_workspace_owner;`,
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;

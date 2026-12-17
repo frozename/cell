@@ -69,6 +69,12 @@ const ADOPT = `
   WHERE id = $donor AND movedTo IS NULL
 `;
 
+const UNOWN_TARGET = "UPDATE leases SET workspaceOwned = 0 WHERE id = $target";
+
+const TAINT_CLAIM = `
+  UPDATE leases SET tainted = 1 WHERE id = $donor AND movedTo = $target
+`;
+
 const RELEASE_CLAIM = `
   UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL,
     tainted = CASE WHEN $tainted THEN 1 ELSE tainted END
@@ -157,6 +163,9 @@ export class WorkspaceReuseStore {
     if (!this.adoptable(donor, now)) {
       return undefined;
     }
+    // The lease is unowned from acquire, and restating that fence in this write
+    // transaction keeps a claimed pre-provisioning crash from becoming a donor.
+    this.db.query<never, Record<string, string>>(UNOWN_TARGET).run({ target: newLeaseId });
     const { changes } = this.db
       .query<never, Record<string, string | number>>(ADOPT)
       .run({ target: newLeaseId, now, donor: donor.id });
@@ -181,6 +190,20 @@ export class WorkspaceReuseStore {
         .query<never, Record<string, string | number>>(RELEASE_CLAIM)
         .run({ donor: donorId, target: newLeaseId, tainted: options.tainted ? 1 : 0 });
       if (changes === 1 && options.tainted) this.forgetManifest(donorId);
+    });
+  }
+
+  /**
+   * Persist donor-side suspicion before touching the tree. If the process dies before
+   * the quarantine rename, the stale-claim pass can tell this apart from a claim that
+   * never reached revalidation and must be released untainted.
+   */
+  taintClaim(donorId: string, newLeaseId: string): void {
+    immediate(this.db, () => {
+      const { changes } = this.db
+        .query<never, Record<string, string>>(TAINT_CLAIM)
+        .run({ donor: donorId, target: newLeaseId });
+      if (changes !== 1) throw new Error("Missing reuse claim");
     });
   }
 

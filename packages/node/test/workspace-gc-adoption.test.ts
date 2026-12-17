@@ -145,7 +145,7 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   f.trees.set("donor", usage);
   f.trees.set("target", { bytes: 8, inodes: 1 });
   await collectWorkspaces(f.options);
-  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: 1 });
+  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
   // The adopter's own tree is never measured or removed through the donor.
   expect(f.removals).not.toContain("target");
   f.advance(10);

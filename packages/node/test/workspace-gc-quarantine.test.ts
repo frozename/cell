@@ -264,7 +264,7 @@ test("an interrupted adoption's orphan tree is reaped at the new id", async () =
 
 // Kills: treating an absent orphan as proof the rename landed, stranding the
 // donor's claim while its tree waits at the original path.
-test("an interrupted adoption with no renamed tree releases the donor claim tainted", async () => {
+test("an interrupted adoption with no renamed tree releases an unsuspected donor claim", async () => {
   using f = fixture();
   seedInterruptedAdoption(f, "donor", "target");
   f.trees.set("donor", usage); // rename never landed: the tree still sits at the donor path
@@ -272,7 +272,7 @@ test("an interrupted adoption with no renamed tree releases the donor claim tain
   using db = new Database(f.path, { strict: true });
   expect(db.query("SELECT movedTo, tainted FROM leases WHERE id = 'donor'").get()).toEqual({
     movedTo: null,
-    tainted: 1,
+    tainted: null,
   });
   // Ordinary GC reaps the donor's own tree on the next pass.
   f.advance(10);

@@ -23,10 +23,11 @@ type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
-// An adopter is unowned only while its adoption runs, and a donor claim names it
-// for that whole window: it mounts its own name only, so it is no legacy unit.
+// Rows with a grant snapshot are modern: they start unowned before provisioning and
+// never run a unit in that state, so their provisioning window must not stall GC.
 export const LEGACY_BLOCKER = `EXISTS (
   SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
+    AND legacy.limits IS NULL
     AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
     AND NOT EXISTS (SELECT 1 FROM leases AS adoption WHERE adoption.movedTo = legacy.id)
 )`;
@@ -114,7 +115,11 @@ export type RemainderReceipt =
 export type QuarantineCandidate = GcCandidate & { readonly stuck: boolean };
 
 export type InterruptedAdoption = GcCandidate & { readonly donors: readonly string[] };
-export type StaleClaim = Position & { readonly lease: StoredLease; readonly target: string };
+export type StaleClaim = Position & {
+  readonly lease: StoredLease;
+  readonly target: string;
+  readonly tainted: boolean;
+};
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
 
@@ -265,9 +270,11 @@ export class WorkspaceGcStore {
       .get({ ...scope, now: this.clock(), ...cursor(after) });
     if (row === null) return undefined;
     const target = row["movedTo"];
-    if (!isText(target)) throw new Error("Invalid reuse claim target");
+    const tainted = row["tainted"];
+    if (!isText(target) || (tainted !== null && tainted !== 0 && tainted !== 1))
+      throw new Error("Invalid reuse claim target");
     const lease = parseLease(row);
-    return { id: lease.id, endedAtS: endedAt(row), lease, target };
+    return { id: lease.id, endedAtS: endedAt(row), lease, target, tainted: tainted === 1 };
   }
 
   /** The donor's tree is at neither of its own paths: the rename landed or the tree is gone. */
@@ -366,8 +373,8 @@ export class WorkspaceGcStore {
 
   /**
    * An orphan that measured absent means the rename never landed: its donors'
-   * claims are released tainted in the same transaction, so ordinary GC reaps
-   * each donor's own tree and no claim can select it again.
+   * claims are released in the same transaction. Donor-side evidence is the only
+   * taint source; without it each donor returns to ordinary reuse and GC.
    */
   prepareOrphanRemoval(
     id: string,
@@ -379,11 +386,16 @@ export class WorkspaceGcStore {
       if (usage === undefined && measurement !== undefined && measurement.usage === undefined) {
         for (const donor of this.donorsOf(id)) {
           this.db.run(
-            `UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL,
-              tainted = 1 WHERE id = ? AND movedTo = ?`,
+            `UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL
+              WHERE id = ? AND movedTo = ?`,
             [donor, id],
           );
-          this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+          const row = this.db
+            .query<{ readonly tainted: unknown }, [string]>(
+              "SELECT tainted FROM leases WHERE id = ?",
+            )
+            .get(donor);
+          if (row?.tainted === 1) this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
         }
       }
       return usage;

@@ -91,10 +91,10 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 });
 
 // Kills: shipping the reuse columns without bumping the schema version, rebuilding
-// the leases table instead of adding columns, or losing the ownership trigger and
-// the reuse index on the way; the v11 purge backoff table is additive too.
+// the leases table instead of adding columns, losing the reuse index, or keeping
+// the obsolete insert-time ownership trigger; the v11 purge backoff table is additive too.
 test("the reuse columns and purge backoff table arrive additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(11);
+  expect(LEASE_SCHEMA_VERSION).toBe(12);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -106,7 +106,7 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
     const columns = columnNames(check, "leases");
     for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
       expect(columns).toContain(column);
@@ -129,13 +129,13 @@ test("the reuse columns and purge backoff table arrive additively", () => {
         .all(),
     ).toEqual([{ name: "leases_reuse" }]);
     expect(check.query("SELECT * FROM workspace_purge").all()).toEqual([]);
-    expect(() =>
-      check.run(`
-      INSERT INTO leases (id, client, kind, class, pool, slot, memGiB, cpuPct,
-        createdAtS, expiresAtS, maxTtlS, lastActivityS, state)
-      VALUES ('late', 'legacy', 'check', 'small', 'p', 's', 1, 100, 100, 110, 10, 100, 'active')
-    `),
-    ).toThrow("lease workspace ownership is required");
+    expect(
+      check
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'require_workspace_owner'",
+        )
+        .all(),
+    ).toEqual([]);
   }
 });
 

@@ -29,6 +29,7 @@ function endRow(
       limits,
     ).granted,
   ).toBe(true);
+  f.store.workspaceGc.setOwned(id, true);
   expect(f.store.release(id, owner).changed).toBe(true);
   expect(f.store.markCleaned(id).changed).toBe(true);
 }
@@ -206,7 +207,9 @@ test("a live or uncleaned legacy unit blocks reuse until it is cleaned", () => {
   f.release("donor");
   f.acquire("legacy");
   using db = new Database(f.path, { strict: true });
-  db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'legacy'");
+  db.run(
+    "UPDATE leases SET workspaceOwned = 0, tag = NULL, workspaceKey = NULL, limits = NULL WHERE id = 'legacy'",
+  );
   const reuse = reuseOn(f, db);
   expect(
     reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement),
@@ -241,6 +244,7 @@ test("preempted donors wait for recorded expiry; expired and preempted need reva
       limits,
     ).granted,
   ).toBe(true);
+  f.store.workspaceGc.setOwned("preempted", true);
   expect(f.store.preempt("preempted").changed).toBe(true);
   expect(f.store.markCleaned("preempted").changed).toBe(true);
   endRow(f, { id: "released", workspaceKey: "k-release" });
@@ -258,6 +262,7 @@ test("preempted donors wait for recorded expiry; expired and preempted need reva
       limits,
     ).granted,
   ).toBe(true);
+  f.store.workspaceGc.setOwned("expired", true);
   using db = new Database(f.path, { strict: true });
   const reuse = reuseOn(f, db);
   expect(reuse.claimForReuse(client, "check", "k-preempt", "new-p", placement)).toBeUndefined();

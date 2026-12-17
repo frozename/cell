@@ -20,7 +20,7 @@ export const ACQUIRE = `${OCCUPANCY}
   )
   SELECT $id, $client, $kind, $class, $pool, $slot, $memGiB, $cpuPct,
     $now, $expiry, $maxTtlS, $idleTtlS, $now, 'active',
-    $flavour, $effectivePriority, $preemptible, 1, $tag, $workspaceKey, $limits
+    $flavour, $effectivePriority, $preemptible, 0, $tag, $workspaceKey, $limits
   WHERE ${MEMORY_FITS} AND ${CPU_FITS} AND ${SLOT_FITS}
   ON CONFLICT (id) DO NOTHING
   RETURNING *`;
