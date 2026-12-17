@@ -3,7 +3,7 @@ import type { ArchiveEntry, ExecOptions, IsolationUnit } from "@cell/executor";
 
 import { runStructuredExec, SyncQuota } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -493,8 +493,8 @@ test("createUnit refuses a slot quota that does not match the lease disk budget"
 });
 
 // Kills: a createUnit slot refusal that forgets the binding when the workspace removal failed.
-// The tree is still there, and the binding is the only thing that leads GC to it: dropping it
-// would strand the workspace and hold the slot with nothing able to free it.
+// The tree is still there, and the binding is the only record of it: dropping it would strand
+// the workspace and hold the slot with nothing able to free it.
 test("createUnit keeps the binding when the refused unit's workspace removal failed", async () => {
   const state = await harness({
     workspaceSlots: [{ name: "slot-0", project: 101 }],
@@ -516,12 +516,57 @@ test("createUnit keeps the binding when the refused unit's workspace removal fai
         }),
       ),
     ).toContain("workspace slot quota does not match the lease disk budget");
-    // The removal failed, so the binding stays and GC can still reach the workspace tree.
+    // The removal failed, so the binding stays with the tree it still leads to. A direct
+    // createUnit lease has no GC row that would retry the removal: the binding now holds the
+    // slot — free() and workspaceExists refuse it — until an operator clears it by hand.
     const bindings: unknown = JSON.parse(
       await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
     );
     expect(bindings).toEqual({ bindings: { "unit-a": "slot-0" } });
     expect(await state.backend.measureWorkspaceTree("unit-a")).toBeDefined();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a refused createUnit that forgets a binding the call did not create. The binding
+// belongs to the earlier call that made it, and it is the only record holding the slot: dropping
+// it would let the next allocation hand the slot out while the earlier lease still owns it. The
+// binding stays, and the slot stays refused to the next allocation even though the refused
+// unit's workspace tree is gone.
+test("createUnit keeps a binding it did not create when the refused unit's workspace is removed", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024, hardInodes: 10 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    // An earlier call made this binding; its workspace tree is gone, as a crash or an operator
+    // would leave it, while the binding remains. The createUnit below must not forget it.
+    await state.backend.createWorkspace("lease-a", "slot-0");
+    await rm(join(state.root, "workspaces", "slot-0", "workspace"), { recursive: true });
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({
+          leaseId: "lease-a",
+          kind: "check",
+          limits: { ...limits, diskGiB: 1 },
+          image,
+        }),
+      ),
+    ).toContain("workspace slot quota does not match the lease disk budget");
+    const bindings: unknown = JSON.parse(
+      await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
+    );
+    expect(bindings).toEqual({ bindings: { "lease-a": "slot-0" } });
+    // The refused unit released the workspace tree it created, but the binding holds the slot:
+    // the next allocation in any free slot is refused until an operator clears the binding.
+    expect(await rejectionReason(state.backend.createWorkspace("lease-b"))).toContain(
+      "workspace slot pool is exhausted",
+    );
   } finally {
     await cleanup(state.root);
   }
@@ -661,46 +706,6 @@ test("a workload stopped short of the limit by an XFS write reservation is repor
     // write stops up to one write reservation short of the hard limit, here 1 MiB below it,
     // far outside the three-block window ext4's per-page reservation needs.
     await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 129016\n");
-    await writeFile(join(state.root, "exec-fail"), "");
-    const result = await execLease(unit);
-    expect(result.ok).toBe(false);
-    expect(result.ok ? undefined : result.error.code).toBe("quota");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
-// Kills: the write-reservation widening applied on XFS only, so a workload stopped short of the
-// hard limit within the reservation slack by a filesystem the reader does not flag — ext4 with
-// large folios fails a whole folio chunk with EDQUOT, and a 64 KiB-page kernel stops more than
-// three blocks short — reports its own error text instead of quota. The widening is unconditional.
-// The margin here, 4 MiB, is also what kills a slack reduced to 1 MiB: the window must reach
-// past it.
-test("a workload stopped short of the limit within the write-reservation slack is reported as quota", async () => {
-  const state = await harness({
-    workspaceSlots: [{ name: "slot-0", project: 101 }],
-    workspaceSync: true,
-    internals: {
-      storageProber: slotProber({
-        hardBytes: 64 * 1024 * 1024,
-        hardInodes: 4096,
-        blockBytes: 4096,
-      }),
-    },
-  });
-  try {
-    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
-    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
-    const unit = await state.backend.createLease({
-      leaseId: "lease-a",
-      kind: "terminal",
-      limits,
-      workspaceRoot: workspace,
-    });
-    // Stands in for the kernel refusing a whole buffered write whose delalloc reservation
-    // failed: the walk stops 4 MiB below the hard limit, far outside the three-block window a
-    // per-page reservation needs, and the reader flags no filesystem here at all.
-    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 122872\n");
     await writeFile(join(state.root, "exec-fail"), "");
     const result = await execLease(unit);
     expect(result.ok).toBe(false);

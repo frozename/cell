@@ -448,8 +448,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     } catch (error) {
       const removed = await this.removeProbeWorkspace(binding.workspace);
       // A binding this call created is released with the workspace it created. When the removal
-      // failed the tree is still there and the binding is the only thing leading GC to it, so the
-      // binding stays and GC can retry the removal.
+      // failed the tree is still there and the binding stays with it: a direct createUnit lease
+      // has no GC row that would ever retry the removal, so the binding now holds the slot —
+      // free() and workspaceExists refuse it — until an operator clears it by hand.
       if (created && removed.removed) await this.slots.forget(args.leaseId).catch(() => undefined);
       throw error;
     }
