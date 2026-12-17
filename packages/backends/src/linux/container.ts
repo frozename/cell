@@ -1,4 +1,4 @@
-import type { SandboxKind } from "@cell/contract";
+import type { Resources, SandboxKind } from "@cell/contract";
 
 import { needsWholeUnit } from "@cell/executor";
 
@@ -12,7 +12,13 @@ import { fetchUnitName } from "./fetch-argv.js";
 import { type FetchLease, removeDependencyFetchContainer } from "./fetch-unit.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
-import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
+import { scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
+import {
+  createSandboxTmpfsVolumes,
+  removeSandboxTmpfsVolumes,
+  sweepOrphanSandboxVolumes,
+  type VolumeSweepResult,
+} from "./tmpfs-volumes.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
 export interface InvocationState {
@@ -38,6 +44,16 @@ interface ContainerLifecycleDependencies {
 }
 
 const CLEANUP_TIMEOUT_MS = 2_000;
+/**
+ * A reap's podman start has its own deadline rather than what podman stop leaves of the cleanup
+ * deadline: a stop that took nearly all of it would otherwise leave start about a millisecond, and
+ * a start that times out retires the lease. Start mounts the unit's storage and tmpfs volumes and
+ * chowns their roots, so it gets more room than stop.
+ */
+const REAP_START_TIMEOUT_MS = 5_000;
+/** The deadline for the one in-unit exec that proves the scratch mounts after a start. */
+const SCRATCH_CHECK_TIMEOUT_MS = 10_000;
+const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 
 interface FetchRegistration {
   creating?: Promise<void>;
@@ -48,6 +64,13 @@ export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchUnits = new Map<string, FetchRegistration>();
   private readonly closing = new Set<string>();
+  /** Each lease's resource limits, for the scratch check after every start. */
+  private readonly limits = new Map<string, Resources>();
+  /**
+   * Units whose tmpfs volumes this process created and has not yet proven removed: the orphan
+   * volume sweep leaves their volumes alone, since they exist briefly before their container.
+   */
+  private readonly ownedUnits = new Set<string>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
@@ -68,8 +91,10 @@ export class ContainerLifecycle implements FetchLease {
       ...(dependencyViews === undefined ? {} : { dependencyViews }),
       cgroupParent: this.dependencies.cgroupParentSlice,
     });
+    this.ownedUnits.add(container);
     const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, args.limits);
     if (volumes !== undefined) {
+      this.ownedUnits.delete(container);
       if (/in use|being used/i.test(text(volumes.stderr))) {
         throw new Error(
           `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
@@ -78,25 +103,96 @@ export class ContainerLifecycle implements FetchLease {
       throw podmanFailure("Podman create isolation unit tmpfs volumes", volumes);
     }
     const created = await this.dependencies.run(this.dependencies.base(argv));
-    if (created.code !== 0) {
-      // The unit was not created, so nothing holds its volumes; the next create replaces any the
-      // removal leaves behind.
-      await removeSandboxTmpfsVolumes(this.dependencies, container);
-      if (/already exists|name .* in use/i.test(text(created.stderr))) {
-        throw new Error(
-          `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}`,
-        );
-      }
-      throw podmanFailure("Podman create isolation unit", created);
-    }
+    if (created.code !== 0) throw await this.createFailure(container, created);
     this.dependencies.kinds.set(args.leaseId, args.kind);
+    this.limits.set(args.leaseId, args.limits);
+  }
+
+  /**
+   * The error for a failed podman create. The unit was not created, so nothing holds its volumes:
+   * they are removed here, and a removal that cannot be proven is logged and named in the error;
+   * the next create of the same unit replaces them, and the orphan volume sweep reclaims them.
+   */
+  private async createFailure(container: string, created: CommandResult): Promise<Error> {
+    const volumesLeft = await removeSandboxTmpfsVolumes(this.dependencies, container);
+    this.ownedUnits.delete(container);
+    const unproven =
+      volumesLeft === undefined
+        ? ""
+        : podmanFailure("Podman unit tmpfs volume removal", volumesLeft).message;
+    if (unproven !== "") console.error(unproven);
+    const suffix = unproven === "" ? "" : `; ${unproven}`;
+    if (/already exists|name .* in use/i.test(text(created.stderr)))
+      return new Error(
+        `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}${suffix}`,
+      );
+    const failure = podmanFailure("Podman create isolation unit", created);
+    return suffix === "" ? failure : new Error(failure.message + suffix, { cause: failure });
   }
 
   async start(leaseId: string): Promise<void> {
-    const started = await this.dependencies.run(
-      this.dependencies.base(["start", safeLeaseName(leaseId)]),
-    );
+    const container = safeLeaseName(leaseId);
+    const started = await this.dependencies.run(this.dependencies.base(["start", container]));
     if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
+    await this.assertScratchMounts(leaseId, container);
+  }
+
+  /**
+   * Proves, from inside a unit that just started, that /tmp and /home/sandbox are the bounded
+   * tmpfs mounts the lease asked for. Podman mounts a tmpfs volume afresh only when its mount
+   * count is zero; a count left above zero by an interrupted cleanup binds the volume's host
+   * directory instead, with its old contents and no size or inode cap, and nothing reports it.
+   * Any doubt retires the lease rather than serving it.
+   */
+  private async assertScratchMounts(leaseId: string, container: string): Promise<void> {
+    const limits = this.limits.get(leaseId);
+    let reason: string | undefined;
+    if (limits === undefined) {
+      reason = "the lease's limits are unknown";
+    } else {
+      const checked = await this.dependencies.run(
+        this.dependencies.base(scratchCheckArgv(container), {
+          timeoutMs: SCRATCH_CHECK_TIMEOUT_MS,
+          outputMaxBytes: SCRATCH_CHECK_OUTPUT_MAX_BYTES,
+        }),
+      );
+      reason =
+        checked.code !== 0 || checked.timedOut || checked.outputLimitReached
+          ? podmanFailure("Podman scratch mount check", checked).message
+          : scratchCheckReason(text(checked.stdout), limits);
+    }
+    if (reason === undefined) return;
+    this.dependencies.retiredLeases.add(leaseId);
+    throw new Error(
+      `slot must be retired: sandbox scratch mounts could not be proven: ${reason.slice(0, 4096)}`,
+    );
+  }
+
+  /**
+   * Removes the sandbox tmpfs volumes no container uses, skipping those of units this process is
+   * creating or holds and those of a dependency fetch in flight.
+   */
+  async sweepOrphanVolumes(): Promise<VolumeSweepResult> {
+    return await sweepOrphanSandboxVolumes(
+      this.dependencies,
+      (unit) => this.ownedUnits.has(unit) || this.fetchUnitInFlight(unit),
+    );
+  }
+
+  private fetchUnitInFlight(unit: string): boolean {
+    for (const leaseId of this.fetchUnits.keys()) {
+      if (fetchUnitName(leaseId) === unit) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Marks a unit whose volumes the probe is about to create, so the sweep leaves them alone; the
+   * returned release drops the mark when the unit was never created. A proven removal drops it too.
+   */
+  claimUnit(container: string): () => void {
+    this.ownedUnits.add(container);
+    return () => this.ownedUnits.delete(container);
   }
 
   async removeProbeWorkspace(path: string): Promise<RemovalResult> {
@@ -131,6 +227,7 @@ export class ContainerLifecycle implements FetchLease {
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
       this.dependencies.kinds.delete(leaseId);
+      this.limits.delete(leaseId);
       this.closing.delete(leaseId);
       this.dependencies.workspaceGate.forget(leaseId);
       this.dependencies.invocations.delete(leaseId);
@@ -251,8 +348,8 @@ export class ContainerLifecycle implements FetchLease {
       await this.dependencies.cancelWorkspaceBatch(leaseId);
       // Stopping and starting the unit retains the workspace and clears /tmp and /home for the
       // next exec: podman stop unmounts the unit's tmpfs volumes and start mounts them empty.
-      // podman restart would keep them mounted, and their contents with them.
-      const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
+      // podman restart would keep them mounted, and their contents with them. Stop and start
+      // each have their own deadline, and the scratch check after start has its own as well.
       const stopped = await this.dependencies.run(
         this.dependencies.base(["stop", "--time", "0", container], {
           timeoutMs: CLEANUP_TIMEOUT_MS,
@@ -262,11 +359,12 @@ export class ContainerLifecycle implements FetchLease {
       if (stopped.code !== 0) throw podmanFailure("Podman stop for lease reaping", stopped);
       const started = await this.dependencies.run(
         this.dependencies.base(["start", container], {
-          timeoutMs: Math.max(deadline - Date.now(), 1),
+          timeoutMs: REAP_START_TIMEOUT_MS,
           outputMaxBytes: 4096,
         }),
       );
       if (started.code !== 0) throw podmanFailure("Podman start for lease reaping", started);
+      await this.assertScratchMounts(leaseId, container);
     });
   }
 
@@ -357,7 +455,10 @@ export class ContainerLifecycle implements FetchLease {
           (!removed.outputLimitReached && safeToRemove(removed.code, removed.stderr)))
       ) {
         const volumes = await removeSandboxTmpfsVolumes(this.dependencies, container);
-        if (volumes === undefined) return { removed: true };
+        if (volumes === undefined) {
+          this.ownedUnits.delete(container);
+          return { removed: true };
+        }
         const error = podmanFailure("Podman unit tmpfs volume removal", volumes);
         console.error(error.message);
         return { removed: false, error };

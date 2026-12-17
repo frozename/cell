@@ -3,7 +3,8 @@ import type { Resources } from "@cell/contract";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
-import { text } from "./validation.js";
+import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
+import { isSafeId, text } from "./validation.js";
 
 /** The sandbox's two size- and inode-bounded mounts, the mode each root carries, and its volume suffix. */
 export const SANDBOX_TMPFS_MOUNTS = [
@@ -145,11 +146,86 @@ export async function createSandboxTmpfsVolumes(
   const argvs = volumes.map(tmpfsVolumeCreateArgv);
   const stale = await removeSandboxTmpfsVolumes(commands, container);
   if (stale !== undefined) return stale;
-  for (const argv of argvs) {
-    const created = await commands.run(
+  const created: string[] = [];
+  for (const [index, argv] of argvs.entries()) {
+    const result = await commands.run(
       commands.base(argv, { timeoutMs: 10_000, outputMaxBytes: 4096, ...extras }),
     );
-    if (created.code !== 0 || created.timedOut) return created;
+    if (result.code !== 0 || result.timedOut) {
+      // Remove only the volumes this call created: a failed create may have lost a race for the
+      // name, and that volume belongs to whoever won it.
+      await removeCreatedVolumes(commands, created);
+      return result;
+    }
+    created.push(volumes[index]?.name ?? "");
   }
   return undefined;
+}
+
+async function removeCreatedVolumes(commands: Commands, names: readonly string[]): Promise<void> {
+  for (const name of names) {
+    try {
+      const removed = await commands.run(
+        commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+      );
+      if (removed.code !== 0 && !(settled(removed) && missingVolume(removed)))
+        console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
+    } catch {
+      console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
+    }
+  }
+}
+
+/**
+ * The unit a sandbox tmpfs volume belongs to, or undefined when the name is not one the backend
+ * creates: `cell-<id>-tmp` and `cell-<id>-home` for lease and probe units, `cell.fetch-<id>-tmp`
+ * and `cell.fetch-<id>-home` for dependency fetch units.
+ */
+export function sandboxVolumeUnit(volume: string): string | undefined {
+  for (const { suffix } of SANDBOX_TMPFS_MOUNTS) {
+    if (!volume.endsWith(`-${suffix}`)) continue;
+    const unit = volume.slice(0, -(suffix.length + 1));
+    for (const prefix of ["cell-", FETCH_UNIT_PREFIX]) {
+      if (unit.startsWith(prefix) && isSafeId(unit.slice(prefix.length))) return unit;
+    }
+  }
+  return undefined;
+}
+
+export interface VolumeSweepResult {
+  readonly removed: readonly string[];
+  readonly failed: readonly string[];
+}
+
+/**
+ * Removes sandbox tmpfs volumes no container uses: a unit create that failed after its volumes,
+ * or a removal interrupted between the unit and its volumes, leaves them behind. Podman lists a
+ * volume as dangling only while no container, running or not, references it. `inUse` names units
+ * this process is creating or holds, whose volumes exist for a moment before their container and
+ * must not be swept. A listing failure throws; a removal that cannot be proven is reported in
+ * `failed` and left for the next sweep.
+ */
+export async function sweepOrphanSandboxVolumes(
+  commands: Commands,
+  inUse: (unit: string) => boolean,
+): Promise<VolumeSweepResult> {
+  const listed = await commands.run(
+    commands.base(["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"], {
+      timeoutMs: 10_000,
+      outputMaxBytes: 1_048_576,
+    }),
+  );
+  if (listed.code !== 0 || !settled(listed)) throw new Error("tmpfs volume sweep listing failed");
+  const removed: string[] = [];
+  const failed: string[] = [];
+  for (const name of text(listed.stdout).split(/\r?\n/u)) {
+    const unit = sandboxVolumeUnit(name.trim());
+    if (unit === undefined || inUse(unit)) continue;
+    const result = await commands.run(
+      commands.base(["volume", "remove", name.trim()], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+    );
+    if (result.code === 0 || (settled(result) && missingVolume(result))) removed.push(name.trim());
+    else failed.push(name.trim());
+  }
+  return { removed, failed };
 }

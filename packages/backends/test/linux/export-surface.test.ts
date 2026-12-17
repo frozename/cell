@@ -6,11 +6,14 @@ import * as linuxBackend from "#linux-backend";
 test("linux backend export surface is unchanged", () => {
   expect(Object.keys(linuxBackend).sort()).toEqual([
     "ContainerLifecycle",
+    "FETCH_DRIVER_SCRATCH_UNPROVEN",
     "FETCH_DRIVER_START_FAILED",
+    "FETCH_SCRATCH_FILE",
     "FETCH_UNIT_PREFIX",
     "FetchUnit",
     "LeaseTeardown",
     "LinuxContainerBackend",
+    "SCRATCH_CHECK_NAME",
     "SLOT_QUOTA_REQUIRED_DETAIL",
     "STORAGE_ISOLATION_REQUIRED_DETAIL",
     "createHelperLauncher",
@@ -21,6 +24,7 @@ test("linux backend export surface is unchanged", () => {
     "dispatchCellHelper",
     "fetchBunfig",
     "fetchDriverSource",
+    "fetchScratchExpectations",
     "fetchUnitName",
     "isAllowedCommandEnvironment",
     "isHostAffectingEnvironmentKey",
@@ -39,8 +43,12 @@ test("linux backend export surface is unchanged", () => {
     "runPodmanProcess",
     "safeLeaseName",
     "sandboxTmpfsVolumes",
+    "sandboxVolumeUnit",
+    "scratchCheckArgv",
+    "scratchCheckReason",
     "startRegistryProxy",
     "storageLimitStatus",
+    "sweepOrphanSandboxVolumes",
     "tmpfsVolumeCreateArgv",
   ]);
 });

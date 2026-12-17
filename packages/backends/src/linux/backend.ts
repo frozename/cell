@@ -244,6 +244,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       probeInfoTimeoutMs: this.probeInfoTimeoutMs,
       remove: this.lifecycle.remove.bind(this.lifecycle),
       removeProbeWorkspace: this.lifecycle.removeProbeWorkspace.bind(this.lifecycle),
+      claimUnit: this.lifecycle.claimUnit.bind(this.lifecycle),
+      sweepOrphanVolumes: this.lifecycle.sweepOrphanVolumes.bind(this.lifecycle),
     }).probe();
   }
 

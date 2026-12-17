@@ -70,6 +70,9 @@ interface ProbeOptions {
     path: string,
   ) => Promise<{ readonly removed: boolean; readonly error?: Error }>;
   readonly remove: (unit: string) => Promise<{ readonly removed: boolean; readonly error?: Error }>;
+  /** Marks the probe unit as this process's own, so the orphan volume sweep skips its volumes. */
+  readonly claimUnit: (unit: string) => () => void;
+  readonly sweepOrphanVolumes: () => Promise<{ readonly failed: readonly string[] }>;
 }
 export class LinuxProbe {
   private readonly options: ProbeOptions;
@@ -97,6 +100,7 @@ export class LinuxProbe {
         this.options.runRoot,
       );
       if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
+      await this.sweepOrphanVolumes();
       const storageLimit = await storageLimitStatus(this.options.storageProber, {
         workspaceRoot: this.options.workspaceRoot,
         cacheRoot: this.options.dependencyCacheRoot,
@@ -194,6 +198,21 @@ export class LinuxProbe {
     return undefined;
   }
 
+  /**
+   * The startup sweep for sandbox tmpfs volumes no container uses. An orphan volume holds no
+   * workload and every unit create replaces a stale volume of its own name, so a sweep failure is
+   * logged rather than refusing the backend.
+   */
+  private async sweepOrphanVolumes(): Promise<void> {
+    try {
+      const { failed } = await this.options.sweepOrphanVolumes();
+      if (failed.length > 0)
+        console.error(`unproven orphan tmpfs volume removal: ${failed.join(", ").slice(0, 4096)}`);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "orphan tmpfs volume sweep failed");
+    }
+  }
+
   private async probeUnit(image: string, probeId: string): Promise<LinuxBackendProbe> {
     const leaseId = `probe-${probeId}`;
     const unit = safeLeaseName(leaseId);
@@ -210,9 +229,11 @@ export class LinuxProbe {
       inodes: 4096,
     };
     await makeWorkspaceDirectory(workspace);
+    const releaseClaim = this.options.claimUnit(unit);
     const volumes = await createSandboxTmpfsVolumes(this.options, unit, limits);
     if (volumes !== undefined) {
-      await removeSandboxTmpfsVolumes(this.options, unit);
+      await this.removeProbeVolumes(unit);
+      releaseClaim();
       await this.options.removeProbeWorkspace(workspace);
       return {
         available: false,
@@ -232,7 +253,8 @@ export class LinuxProbe {
       ),
     );
     if (created.code !== 0) {
-      await removeSandboxTmpfsVolumes(this.options, unit);
+      await this.removeProbeVolumes(unit);
+      releaseClaim();
       await this.options.removeProbeWorkspace(workspace);
       return {
         available: false,
@@ -253,6 +275,13 @@ export class LinuxProbe {
     return inspectionProblem === undefined
       ? { available: true, detail: "rootless Podman with cgroup v2" }
       : { available: false, detail: inspectionProblem.slice(0, 4096) };
+  }
+
+  /** Removes the probe unit's volumes when the unit was never created, logging an unproven removal. */
+  private async removeProbeVolumes(unit: string): Promise<void> {
+    const left = await removeSandboxTmpfsVolumes(this.options, unit);
+    if (left !== undefined)
+      console.error(podmanFailure("Podman probe tmpfs volume removal", left).message);
   }
 
   private async inspectProbeUnit(

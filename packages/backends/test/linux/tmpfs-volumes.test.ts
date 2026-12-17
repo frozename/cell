@@ -5,9 +5,11 @@ import {
   type CommandResult,
   createSandboxTmpfsVolumes,
   removeSandboxTmpfsVolumes,
+  sandboxVolumeUnit,
+  sweepOrphanSandboxVolumes,
 } from "#linux-backend";
 
-import { limits } from "./harness.js";
+import { limits, rejectionReason } from "./harness.js";
 
 const encoder = new TextEncoder();
 
@@ -92,4 +94,91 @@ test("volume removal proves both volumes gone", async () => {
   expect((await removeSandboxTmpfsVolumes(failed, "cell-x"))?.code).toBe(1);
   const truncated = commands(() => ({ ...missing, outputLimitReached: true }));
   expect(await removeSandboxTmpfsVolumes(truncated, "cell-x")).toBeDefined();
+});
+
+// Kills: orphaning the first volume when the second create fails, or removing a volume this call
+// did not create.
+test("a failed second volume create removes the first", async () => {
+  const fake = commands((argv) =>
+    argv[1] === "remove" && fake.calls.length <= 2
+      ? missing
+      : argv[1] === "create" && argv.at(-1) === "cell-x-home"
+        ? { code: 125, stderr: encoder.encode("create failed") }
+        : {},
+  );
+  const failed = await createSandboxTmpfsVolumes(fake, "cell-x", limits);
+  expect(failed?.code).toBe(125);
+  expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
+    "remove cell-x-tmp",
+    "remove cell-x-home",
+    "create cell-x-tmp",
+    "create cell-x-home",
+    "remove cell-x-tmp",
+  ]);
+});
+
+// Kills: removing a volume that a failed create never made, which may belong to another unit.
+test("a failed first volume create removes nothing", async () => {
+  const fake = commands((argv) =>
+    argv[1] === "remove" ? missing : { code: 125, stderr: encoder.encode("create failed") },
+  );
+  expect((await createSandboxTmpfsVolumes(fake, "cell-x", limits))?.code).toBe(125);
+  expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
+    "remove cell-x-tmp",
+    "remove cell-x-home",
+    "create cell-x-tmp",
+  ]);
+});
+
+// Kills: a sweep that claims volumes outside the unit naming pattern or misreads their unit.
+test.each([
+  ["cell-lease-1-tmp", "cell-lease-1"],
+  ["cell-lease-1-home", "cell-lease-1"],
+  ["cell.fetch-lease_2-home", "cell.fetch-lease_2"],
+  ["cell-probe-abc-tmp", "cell-probe-abc"],
+  ["cell--tmp", undefined],
+  ["cell-x-data", undefined],
+  ["cell-a/b-tmp", undefined],
+  ["other-x-tmp", undefined],
+  ["cellx-tmp", undefined],
+] as const)("the sweep reads %s as a volume of %s", (volume, unit) => {
+  expect(sandboxVolumeUnit(volume)).toBe(unit);
+});
+
+// Kills: a sweep that removes foreign or claimed volumes, hides an unproven removal, or carries on
+// from a failed listing.
+test("the sweep removes only unclaimed sandbox volumes and reports failures", async () => {
+  const fake = commands((argv) => {
+    if (argv[1] === "ls")
+      return {
+        stdout: encoder.encode(
+          "cell-gone-tmp\ncell-busy-home\ncell-mine-tmp\nforeign\ncell.fetch-old-tmp\n\n",
+        ),
+      };
+    if (argv.at(-1) === "cell-busy-home") return { code: 125, stderr: encoder.encode("in use") };
+    if (argv.at(-1) === "cell.fetch-old-tmp") return missing;
+    return {};
+  });
+  expect(await sweepOrphanSandboxVolumes(fake, (unit) => unit === "cell-mine")).toEqual({
+    removed: ["cell-gone-tmp", "cell.fetch-old-tmp"],
+    failed: ["cell-busy-home"],
+  });
+  expect(fake.calls[0]).toEqual([
+    "volume",
+    "ls",
+    "--filter",
+    "dangling=true",
+    "--format",
+    "{{.Name}}",
+  ]);
+  expect(fake.calls.slice(1).map((argv) => argv.at(-1))).toEqual([
+    "cell-gone-tmp",
+    "cell-busy-home",
+    "cell.fetch-old-tmp",
+  ]);
+  const unlisted = commands(() => ({ code: 125 }));
+  expect(await rejectionReason(sweepOrphanSandboxVolumes(unlisted, () => false))).toContain(
+    "tmpfs volume sweep listing failed",
+  );
+  expect(unlisted.calls).toHaveLength(1);
 });

@@ -237,10 +237,53 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
 }
 
 /** The fake in-unit df, /proc/self/mountinfo, and stat output for the two sandbox tmpfs mounts. */
-function tmpfsMountResponses(settings: HarnessSettings): string {
-  return `*df\\ -*) ${dfResponse(settings)} ;;
+function tmpfsMountResponses(settings: HarnessSettings, root: string): string {
+  return `*cell-scratch-check*) ${scratchCheckResponse(root)} ;;
+    *df\\ -*) ${dfResponse(settings)} ;;
     */proc/self/mountinfo*) /usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' '2 1 0:2 / /tmp ${settings.tmpfsMountOptions ?? "rw,nosuid,nodev,noexec,relatime"} - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=1777' '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=700'; exit 0 ;;
     *stat\\ -c*) /usr/bin/printf '%s\\n' '${settings.tmpfsRootStat ?? "/tmp 1777 1000 1000"}' '/home/sandbox 700 1000 1000'; exit 0 ;;`;
+}
+
+/**
+ * The fake volume command records each created volume's o= options under the root, so the fake
+ * scratch check can report the caps the kernel would apply. A `volume-create-fail` file fails the
+ * create of the volume it names, and `volume ls` prints the `dangling-volumes` file.
+ */
+function volumeCommand(root: string): string {
+  return [
+    'if [ "$2" = create ]; then',
+    `  if [ "$(/bin/cat '${root}/volume-create-fail' 2>/dev/null)" = "\${11}" ]; then exit 125; fi`,
+    `  /bin/mkdir -p '${root}/volumes'; /usr/bin/printf '%s' "\${10#o=}" > '${root}/volumes/'"\${11}"`,
+    "fi",
+    `if [ "$2" = ls ]; then /bin/cat '${root}/dangling-volumes' 2>/dev/null; fi; exit 0`,
+  ].join("\n");
+}
+
+/**
+ * The fake in-unit scratch check: mountinfo, df -B1, df -i and stat sections built from the
+ * unit's recorded volume options. A `scratch-unproven` file breaks one section: "type" reports
+ * /tmp as the volume's host directory on ext4, "inodes" reports an inode total one off the cap,
+ * "size" reports a size eight pages off, "flags" drops noexec, and "fail" exits nonzero.
+ */
+function scratchCheckResponse(root: string): string {
+  const cap = (suffix: string, option: string, fallback: string): string =>
+    `$(/usr/bin/sed -n 's/.*,${option}=\\([0-9]*\\).*/\\1/p' '${root}/volumes/'"$2-${suffix}" 2>/dev/null | /usr/bin/grep . || echo ${fallback})`;
+  return [
+    `scratch_fault=$(/bin/cat '${root}/scratch-unproven' 2>/dev/null)`,
+    'if [ "$scratch_fault" = fail ]; then exit 1; fi',
+    `tmp_bytes=${cap("tmp", "size", "1073741824")}; home_bytes=${cap("home", "size", "1073741824")}`,
+    `tmp_inodes=${cap("tmp", "nr_inodes", "253952")}; home_inodes=${cap("home", "nr_inodes", "253952")}`,
+    "tmp_type=tmpfs; tmp_flags=rw,nosuid,nodev,noexec,relatime",
+    'case "$scratch_fault" in type) tmp_type=ext4 ;; flags) tmp_flags=rw,nosuid,nodev,relatime ;; inodes) tmp_inodes=$((tmp_inodes + 1)) ;; size) tmp_bytes=$((tmp_bytes + 524288)) ;; esac',
+    "/usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' \"2 1 0:2 / /tmp $tmp_flags - $tmp_type tmpfs rw\" '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw'",
+    "echo cell-scratch-section",
+    '/usr/bin/printf \'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs %s 0 %s 0%% /tmp\\ntmpfs %s 0 %s 0%% /home/sandbox\\n\' "$tmp_bytes" "$tmp_bytes" "$home_bytes" "$home_bytes"',
+    "echo cell-scratch-section",
+    '/usr/bin/printf \'Filesystem Inodes IUsed IFree IUse%% Mounted on\\ntmpfs %s 1 %s 1%% /tmp\\ntmpfs %s 1 %s 1%% /home/sandbox\\n\' "$tmp_inodes" "$tmp_inodes" "$home_inodes" "$home_inodes"',
+    "echo cell-scratch-section",
+    "/usr/bin/printf '%s\\n' '/tmp 1777 1000 1000' '/home/sandbox 700 1000 1000'",
+    "exit 0",
+  ].join("\n");
 }
 
 /** The fake in-unit df output: inode totals for df -i, byte sizes for df -B1. */
@@ -503,7 +546,7 @@ case "$1" in
       fi ;;
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
-  rm) ${removeCommand(settings, root)} ;; volume) exit 0 ;;
+  rm) ${removeCommand(settings, root)} ;; volume) ${volumeCommand(root)} ;;
   stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;
@@ -515,7 +558,7 @@ case "$1" in
       */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
-      ${tmpfsMountResponses(settings)}
+      ${tmpfsMountResponses(settings, root)}
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     if [ -f '${root}/exec-fail' ]; then exit 1; fi
@@ -591,6 +634,19 @@ async function mkdirPath(fakePath: string, binPath: string, statePath: string): 
     stderr: "ignore",
   }).exited;
   await writeFile(fakePath, await Bun.file(join(fakePath, "../../fake-script")).text());
+}
+
+/**
+ * The fake argv log with every post-start scratch check exec removed, for assertions about the
+ * execs a lease runs.
+ */
+export function withoutScratchChecks(log: string): string {
+  return log.replaceAll(/\nexec\n[^\n]+\n\/bin\/sh\n-c\n[^\n]+\ncell-scratch-check(?=\n)/gu, "");
+}
+
+/** The number of scratch check execs in the fake argv log. */
+export function scratchChecks(log: string): number {
+  return log.split("\n").filter((argument) => argument === "cell-scratch-check").length;
 }
 
 export async function cleanup(root: string): Promise<void> {

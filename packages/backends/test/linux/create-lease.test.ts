@@ -13,7 +13,14 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
+import {
+  cleanup,
+  harness,
+  image,
+  limits,
+  rejectionReason,
+  withoutScratchChecks,
+} from "./harness.js";
 
 const leaseId = "executor-lease";
 const execId = "executor-invocation";
@@ -55,7 +62,7 @@ function spawnOptions(options: Partial<IsolationSpawnOptions> = {}): IsolationSp
 }
 
 async function podmanArgs(state: State): Promise<string> {
-  return await readFile(state.argvLog, "utf8");
+  return withoutScratchChecks(await readFile(state.argvLog, "utf8"));
 }
 
 // Kills: a Linux lease is not created and started with the granted resources, or cleanup does not release it.

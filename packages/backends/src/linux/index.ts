@@ -21,7 +21,14 @@ export type {
 } from "./dependency-preparer.js";
 export { isAllowedCommandEnvironment, isHostAffectingEnvironmentKey } from "./environment.js";
 export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";
-export { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
+export {
+  FETCH_DRIVER_SCRATCH_UNPROVEN,
+  FETCH_DRIVER_START_FAILED,
+  FETCH_SCRATCH_FILE,
+  fetchBunfig,
+  fetchDriverSource,
+  fetchScratchExpectations,
+} from "./fetch-driver.js";
 export { type FetchLease, FetchUnit } from "./fetch-unit.js";
 export { createHelperLauncher, type HelperRuntime } from "./helper-launcher.js";
 export { dispatchCellHelper } from "./helper-wiring.js";
@@ -40,6 +47,7 @@ export {
   type RegistryProxyStats,
   startRegistryProxy,
 } from "./registry-proxy.js";
+export { SCRATCH_CHECK_NAME, scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
 export {
   createSlotQuotaReader,
   defaultStorageProber,
@@ -59,7 +67,10 @@ export {
   createSandboxTmpfsVolumes,
   removeSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
+  sandboxVolumeUnit,
+  sweepOrphanSandboxVolumes,
   tmpfsVolumeCreateArgv,
+  type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
 export type {
   CreateUnitArgs,

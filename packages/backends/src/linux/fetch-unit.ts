@@ -12,10 +12,21 @@ import type { CommandRequest, CommandResult } from "./process.js";
 
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
-import { FETCH_UNIT_PREFIX, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
-import { FETCH_DRIVER_START_FAILED, fetchBunfig, fetchDriverSource } from "./fetch-driver.js";
+import { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
+import {
+  FETCH_DRIVER_SCRATCH_UNPROVEN,
+  FETCH_DRIVER_START_FAILED,
+  FETCH_SCRATCH_FILE,
+  fetchBunfig,
+  fetchDriverSource,
+  fetchScratchExpectations,
+} from "./fetch-driver.js";
 import { type RegistryProxy, startRegistryProxy } from "./registry-proxy.js";
-import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
+import {
+  createSandboxTmpfsVolumes,
+  removeSandboxTmpfsVolumes,
+  sandboxTmpfsVolumes,
+} from "./tmpfs-volumes.js";
 import { isSafeId, safeToRemove, text } from "./validation.js";
 
 export interface FetchLease {
@@ -25,6 +36,8 @@ export interface FetchLease {
   removeFetchUnit(leaseId: string): Promise<void>;
   createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult>;
   endFetch(leaseId: string): Promise<void>;
+  /** Retires the lease whose fetch unit could not prove its scratch mounts. */
+  retireDependencyLease(leaseId: string): void;
 }
 
 interface FetchOptions {
@@ -118,6 +131,17 @@ function commandFailed(result: CommandResult): boolean {
   return result.code !== 0 || result.timedOut || result.outputLimitReached;
 }
 
+/** Whether the stopped fetch unit's driver exited because its scratch mounts were not proven. */
+function scratchUnproven(result: CommandResult): boolean {
+  if (commandFailed(result)) return false;
+  try {
+    const state: unknown = JSON.parse(text(result.stdout));
+    return record(state) && state["ExitCode"] === FETCH_DRIVER_SCRATCH_UNPROVEN;
+  } catch {
+    return false;
+  }
+}
+
 function classify(
   result: CommandResult,
   proxy: RegistryProxy,
@@ -200,7 +224,7 @@ export class FetchUnit {
       await this.ensureControlRoot();
       await confinedIO(controlRoot, path, mkdir, { mode: 0o755, recursive: false });
       control = path;
-      await this.writeControlFiles(control);
+      await this.writeControlFiles(control, request);
       proxy = await startRegistryProxy({ socketPath, origins });
       await confinedIO(controlRoot, socketPath, chmod, 0o666);
       await lease.removeFetchUnit(leaseId);
@@ -257,13 +281,17 @@ export class FetchUnit {
     const afterStart = termination(request, lease);
     if (afterStart !== undefined) return afterStart;
     if (started.timedOut) return failure("Dependency fetch timed out");
-    return classify(
-      await this.run(["inspect", "--type", "container", "--format", "{{json .State}}", name], {
-        outputMaxBytes: 65_536,
-      }),
-      proxy,
-      started.stderr,
+    const state = await this.run(
+      ["inspect", "--type", "container", "--format", "{{json .State}}", name],
+      { outputMaxBytes: 65_536 },
     );
+    if (scratchUnproven(state)) {
+      // The driver found /tmp or /home/sandbox other than the bounded tmpfs it was given, and
+      // exited before the install: the unit's volumes did not mount as created.
+      lease.retireDependencyLease(request.leaseId);
+      throw new Error("slot must be retired: dependency fetch scratch mounts could not be proven");
+    }
+    return classify(state, proxy, started.stderr);
   }
 
   private run(argv: readonly string[], extras: Partial<CommandRequest>): Promise<CommandResult> {
@@ -286,13 +314,19 @@ export class FetchUnit {
       throw new Error("Dependency fetch control root is not private");
   }
 
-  private async writeControlFiles(control: string): Promise<void> {
+  private async writeControlFiles(control: string, request: DependencyFetchRequest): Promise<void> {
     const { controlRoot } = this.options;
     // Bun's resolver must be able to list the read-only bind as an unmapped user.
     await confinedIO(controlRoot, control, chmod, 0o755);
     for (const [name, source] of [
       ["driver.js", fetchDriverSource()],
       ["bunfig.toml", this.bunfig],
+      [
+        FETCH_SCRATCH_FILE,
+        fetchScratchExpectations(
+          sandboxTmpfsVolumes(fetchUnitName(request.leaseId), request.limits),
+        ),
+      ],
     ] as const) {
       const path = join(control, name);
       await confinedIO(controlRoot, path, writeFile, source, { mode: 0o444, flag: "wx" });

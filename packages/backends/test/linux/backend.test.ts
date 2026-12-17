@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { LinuxContainerBackend } from "#linux-backend";
+import { LinuxContainerBackend, scratchCheckArgv } from "#linux-backend";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
@@ -358,14 +358,17 @@ test("restarts a check unit after exec while preserving its lease", async () => 
     });
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(result.code).toBe(0);
-    expect(argv.slice(-10)).toEqual([
+    // The reap stops and starts the unit, then proves its scratch mounts with one exec.
+    expect(argv.slice(-20)).toEqual([
       "stop",
       "--time",
       "0",
       "cell-unit-reap",
-      ...argv.slice(-6, -2),
+      ...argv.slice(-16, -12),
       "start",
       "cell-unit-reap",
+      ...argv.slice(-10, -6),
+      ...scratchCheckArgv("cell-unit-reap"),
     ]);
     expect(await state.backend.killUnit("unit-reap")).toBe(true);
   } finally {
