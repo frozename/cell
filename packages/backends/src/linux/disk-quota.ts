@@ -187,23 +187,43 @@ export function slotQuotaMatchesBudget(
 }
 
 /**
+ * The project inodes a slot's own directories hold outside the workspace tree: the slot
+ * directory itself and the staging directory both carry the project ID, and the workspace tree
+ * walk measures neither. A lease whose inode budget exactly matches the slot's hard inode limit
+ * therefore creates at most budget minus this many names before the kernel refuses one — the
+ * provisioning rule the docs state — and a workload stopped at the limit leaves the measured
+ * tree this many names short.
+ */
+export const SLOT_DIRECTORY_OVERHEAD_INODES = 2;
+
+/**
  * True when the workspace tree's measured usage shows a slot's project quota reached its hard
  * limit. The kernel refuses a write that would pass the hard limit, so a workload stopped with
- * EDQUOT leaves usage at the limit — measured usage within one filesystem block of the hard
- * limit means the workload was stopped with EDQUOT and the breach is reported as the quota code
- * rather than the workload's own error text. The block slack absorbs block-granular measurement
- * noise; the inode axis compares exactly, because inode counts do not round. A hard limit of zero
- * is no limit and never saturates, and an unusable measurement saturates nothing.
+ * EDQUOT leaves the project at the limit — but the slot directory and the staging directory hold
+ * the overhead outside the measured tree: two project inodes, and on a filesystem that charges
+ * directory blocks to the project (ext4) up to two filesystem blocks. The saturation window
+ * therefore reaches from the hard limit down by one block of measurement slack plus that
+ * overhead, and a workload stopped with EDQUOT on either axis classifies as the quota code
+ * rather than its own error text. A hard limit of zero — or, on the inode axis, of no more than
+ * the directory overhead — is no usable limit and never saturates, and an unusable measurement
+ * saturates nothing.
  */
 export function slotQuotaSaturated(
   quota: SlotProjectQuota | undefined,
   usage: WorkspaceTreeUsage | undefined,
 ): boolean {
   if (quota === undefined || usage === undefined) return false;
-  const slack = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
+  const blockBytes = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
+  // One block of measurement slack, plus the directory blocks the two overhead directories
+  // charge to the project on a block-charged filesystem.
+  const bytesSlack = blockBytes * (1 + SLOT_DIRECTORY_OVERHEAD_INODES);
   const bytes =
-    quota.hardBytes !== undefined && quota.hardBytes > 0 && usage.bytes >= quota.hardBytes - slack;
+    quota.hardBytes !== undefined &&
+    quota.hardBytes > 0 &&
+    usage.bytes >= quota.hardBytes - bytesSlack;
   const inodes =
-    quota.hardInodes !== undefined && quota.hardInodes > 0 && usage.inodes >= quota.hardInodes;
+    quota.hardInodes !== undefined &&
+    quota.hardInodes > SLOT_DIRECTORY_OVERHEAD_INODES &&
+    usage.inodes >= quota.hardInodes - SLOT_DIRECTORY_OVERHEAD_INODES;
   return bytes || inodes;
 }

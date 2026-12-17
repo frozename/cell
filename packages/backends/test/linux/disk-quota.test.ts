@@ -514,6 +514,106 @@ test("a workload stopped by the slot's hard quota is reported as quota", async (
   }
 });
 
+// Kills: a workload stopped at the slot's inode hard limit reported as anything but quota.
+// The slot directory and the staging directory each hold one project inode the workspace tree
+// walk never counts, so the kernel stops the workload at hardInodes - 2 workspace names.
+test("a workload stopped at the slot's inode quota is reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024 ** 3, hardInodes: 4096, blockBytes: 4096 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for the kernel refusing new names at the inode hard limit: with the two
+    // directory inodes the project holds outside the tree, the walk sees exactly
+    // hardInodes - 2 names when the workload is stopped.
+    const names = Array.from(
+      { length: 4094 },
+      (_unused, index) => `f 8:${String(index + 2)} 1 1`,
+    ).join("\n");
+    await writeFile(join(state.root, "workspaces", "tree-stats"), `d 8:1 2 8\n${names}\n`);
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a byte-axis saturation on a filesystem that charges directory blocks to the project
+// (ext4) reported as anything but quota. Two directory blocks keep the measured workspace tree
+// two blocks short of the hard limit when the kernel stops the write.
+test("a workload stopped by the byte quota on a block-charged directory filesystem is reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024 * 1024, hardInodes: 4096, blockBytes: 4096 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for the kernel stopping the write at the byte hard limit: the two directory
+    // blocks the project holds outside the tree leave the walk at hardBytes - 2 * blockBytes.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2024\n");
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the directory-overhead slack widened so far that an ordinary failure just beyond it is
+// reported as quota.
+test("an ordinary failure beyond the directory overhead is not reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({ hardBytes: 1024 * 1024, hardInodes: 4096, blockBytes: 4096 }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // The workload fails on its own with the tree four blocks past the directory overhead:
+    // measured usage sits below the saturation window even with the overhead counted.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 2008\n");
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(true);
+    expect(result.ok ? result.result.rc : undefined).toBe(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a backend that reads any non-zero exit from a slot-backed lease as a quota breach, or
 // that saturates every slot merely because it carries a project quota.
 test("an ordinary workload failure is not reported as quota when the slot still has room", async () => {
