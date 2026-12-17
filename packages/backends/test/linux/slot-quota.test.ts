@@ -8,6 +8,7 @@ import {
   defaultStorageProber,
   parseLsattrProjectLine,
   type SlotProjectAttrs,
+  type SlotProjectQuota,
 } from "#linux-backend";
 
 // e2fsprogs prints the project ID in a five-column field, then the 22-character flag string
@@ -135,6 +136,43 @@ test("the slot quota reader reports the project's hard limits", async () => {
     // The project's 1 GiB block limit reaches statfs as f_blocks * f_bsize and its inode limit
     // as f_files; the filesystem's own size differs, so the limits are the project's.
     expect(await reader(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: 4096,
+      blockBytes: 4096,
+      xfs: false,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a wrong statfs magic reported as the XFS magic or vice versa. The reader's XFS flag
+// pins the magic value a test can see: XFS_SUPER_MAGIC (0x58465342) reads true, every other
+// filesystem — ext4's 0xef53 among them — reads false.
+test("the slot quota reader reports the XFS statfs magic and only the XFS statfs magic", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    await mkdir(join(root, "pool", "slot-0"), { recursive: true });
+    const readerWith = (
+      type: number,
+    ): ((directory: string, project: number) => Promise<SlotProjectQuota | undefined>) =>
+      createSlotQuotaReader({
+        statfs: (path): Promise<StatfsFixture> =>
+          Promise.resolve(
+            basename(path) === "slot-0"
+              ? statfsFixture({ type, blocks: 262_144, files: 4096 })
+              : statfsFixture({ type, blocks: 25_000_000, files: 500_000 }),
+          ),
+        readAttrs: attrsBySlot(),
+        dev: sameDevice(),
+      });
+    expect(await readerWith(0x58465342)(join(root, "pool", "slot-0"), 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: 4096,
+      blockBytes: 4096,
+      xfs: true,
+    });
+    expect(await readerWith(0xef53)(join(root, "pool", "slot-0"), 101)).toEqual({
       hardBytes: 262_144 * 4096,
       hardInodes: 4096,
       blockBytes: 4096,
@@ -419,6 +457,55 @@ test("the slot quota reader refuses a reference on another filesystem", async ()
       dev: (path): Promise<bigint> => Promise.resolve(BigInt(basename(path) === "slot-0" ? 1 : 2)),
     });
     expect(await reader(join(root, "pool", "slot-0"), 101)).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: a reference-device comparison that reads the wrong paths — the slot against an
+// inherit-flagged ancestor the walk skips, or against a higher ancestor — decided as another
+// filesystem. The comparison is exactly the slot directory's resolved device against the nearest
+// untagged ancestor's device, and those two reads alone decide it.
+test("the slot quota reader compares only the slot directory's device against the reference's", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cell-slot-quota-"));
+  try {
+    const slot = join(root, "outer", "mid", "slot-0");
+    await mkdir(slot, { recursive: true });
+    const devCalls: string[] = [];
+    // The slot and its grandparent share a device; the middle directory — which the attribute
+    // walk skips because it still carries the inherit flag — sits on another one, and the
+    // reference is the grandparent the walk stops at.
+    const devices = new Map([
+      ["slot-0", 1n],
+      ["mid", 2n],
+      ["outer", 1n],
+    ]);
+    const reader = createSlotQuotaReader({
+      statfs: (path): Promise<StatfsFixture> =>
+        Promise.resolve(
+          basename(path) === "slot-0"
+            ? statfsFixture({ blocks: 262_144, files: 4096 })
+            : statfsFixture({ blocks: 25_000_000, files: 500_000 }),
+        ),
+      readAttrs: (path): Promise<SlotProjectAttrs | undefined> =>
+        Promise.resolve({
+          projectId: basename(path) === "slot-0" ? 101 : 0,
+          projectInherit: basename(path) !== "outer",
+        }),
+      dev: (path): Promise<bigint> => {
+        devCalls.push(path);
+        return Promise.resolve(devices.get(basename(path)) ?? 1n);
+      },
+    });
+    expect(await reader(slot, 101)).toEqual({
+      hardBytes: 262_144 * 4096,
+      hardInodes: 4096,
+      blockBytes: 4096,
+      xfs: false,
+    });
+    // The device probe reads exactly the slot's resolved directory and the reference ancestor,
+    // and never the skipped middle directory.
+    expect(devCalls.map((path) => basename(path))).toEqual(["slot-0", "outer"]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
