@@ -237,38 +237,48 @@ export class LinuxContainerBackend implements IsolationBackend {
       await makeWorkspaceDirectory(workspace);
       return workspace;
     }
-    return (await this.bind(leaseId, slot)).workspace;
+    return (await this.bind(leaseId, slot)).binding.workspace;
   }
 
   /** Binds a lease to its slot, checking an explicitly requested slot against the pool. */
-  private async bind(leaseId: string, slot?: string): Promise<WorkspaceSlotBinding> {
+  private async bind(
+    leaseId: string,
+    slot?: string,
+  ): Promise<{ readonly binding: WorkspaceSlotBinding; readonly created: boolean }> {
     if (this.slots === undefined) throw new Error("workspace slot pool is not configured");
     if (slot !== undefined) {
       const existing = await this.slots.binding(leaseId);
       if (existing !== undefined) {
         if (existing.slot !== slot) throw new Error("lease is bound to another workspace slot");
-        return existing;
+        return { binding: existing, created: false };
       }
       if (!this.slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
-      const bound = await this.slots.allocate(leaseId, slot);
-      await this.makeSlotWorkspace(leaseId, bound);
-      return bound;
+      const { binding, created } = await this.slots.allocate(leaseId, slot);
+      await this.makeSlotWorkspace(leaseId, binding, created);
+      return { binding, created };
     }
-    const binding = await this.slots.allocate(leaseId);
-    await this.makeSlotWorkspace(leaseId, binding);
-    return binding;
+    const { binding, created } = await this.slots.allocate(leaseId);
+    await this.makeSlotWorkspace(leaseId, binding, created);
+    return { binding, created };
   }
 
   /**
-   * Creates the bound slot's workspace directory, and drops the binding again if that fails: a
-   * persisted binding with no owned GC row to remove it would hold the slot forever, and the
-   * slot would never be reused. The original failure is the one to surface.
+   * Creates the bound slot's workspace directory, and drops the binding again if that fails and
+   * this call created it: a persisted binding with no owned GC row to remove it would hold the
+   * slot forever, and the slot would never be reused. A binding that already existed — the
+   * node's free-slot fallback retries a bound lease without a slot name — is never forgotten,
+   * because dropping it would strand the live workspace tree. The original failure is the one to
+   * surface.
    */
-  private async makeSlotWorkspace(leaseId: string, bound: WorkspaceSlotBinding): Promise<void> {
+  private async makeSlotWorkspace(
+    leaseId: string,
+    bound: WorkspaceSlotBinding,
+    created: boolean,
+  ): Promise<void> {
     try {
       await makeWorkspaceDirectory(bound.workspace);
     } catch (error) {
-      await this.slots?.forget(leaseId).catch(() => undefined);
+      if (created) await this.slots?.forget(leaseId).catch(() => undefined);
       throw error;
     }
   }
@@ -414,7 +424,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     let workspace = join(this.workspaceRoot, args.leaseId);
     if (this.slots === undefined) await makeWorkspaceDirectory(workspace);
     else {
-      workspace = (await this.bind(args.leaseId)).workspace;
+      workspace = (await this.bind(args.leaseId)).binding.workspace;
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
     }
     try {

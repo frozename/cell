@@ -253,6 +253,35 @@ test("binding refuses a slot directory provisioning never created", async () => 
   }
 });
 
+// Kills: the node's free-slot fallback path — an admitted slot that refuses the lease, then one
+// unslotted retry — dropping a live lease's binding when the exclusive workspace mkdir fails on
+// the tree that is already there. The binding was not created by that call, so forgetting it
+// would strand the tree: GC removal turns into a no-op and the slot is never freed.
+test("a repeated unslotted createWorkspace keeps a live binding", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const workspace = await backend.createWorkspace("lease-a", "slot-1");
+    // An admitted slot that holds this lease's own binding under another name refuses first —
+    // the state the node's fallback retries from — and an unbound slot refuses as taken.
+    expect(await rejectionReason(backend.createWorkspace("lease-a", "slot-0"))).toContain(
+      "bound to another workspace slot",
+    );
+    // The unslotted retry finds the existing binding and fails on the exclusive mkdir over the
+    // tree that is already there; the binding must survive the failed call untouched.
+    expect(await rejectionReason(backend.createWorkspace("lease-a"))).toContain(
+      "workspace directory could not be created",
+    );
+    expect(await bindings(state.root)).toEqual({ "lease-a": "slot-1" });
+    // Measurement still resolves the live tree through the surviving binding.
+    expect(await backend.measureWorkspaceTree("lease-a")).toEqual({ bytes: 4096, inodes: 1 });
+    expect(workspace).toBe(join(state.root, "workspaces", "slot-1", "workspace"));
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a failed workspace creation leaving its binding behind, which would hold the slot with
 // no owned GC row to release it and the slot would never be reused.
 test("a failed workspace creation releases the slot again", async () => {

@@ -200,33 +200,45 @@ export class WorkspaceSlots {
    * the caller can create it exclusively. Binding an already-bound lease returns the same slot, so
    * provisioning is idempotent. An explicit `slot` must be free and provisioned, which keeps the
    * binding aligned with the admitted slot.
+   *
+   * `created` reports whether this call wrote the binding: a caller that must not disturb a
+   * pre-existing binding — a workspace mkdir failure that would otherwise forget it — can tell
+   * the two apart instead of racing a separate read against this allocation.
    */
-  async allocate(leaseId: string, slot?: string): Promise<WorkspaceSlotBinding> {
+  async allocate(
+    leaseId: string,
+    slot?: string,
+  ): Promise<{ readonly binding: WorkspaceSlotBinding; readonly created: boolean }> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
     if (slot !== undefined && !this.owns(slot))
       throw new Error("workspace slot is not in the configured pool");
-    return await this.exclusive(async (): Promise<WorkspaceSlotBinding> => {
-      const bindings = await this.read();
-      const existing = bindings[leaseId];
-      if (existing !== undefined) return this.layout(existing);
-      if (slot !== undefined && Object.values(bindings).includes(slot))
-        throw new Error("workspace slot is already bound to another lease");
-      const chosen: string | undefined = slot ?? (await this.free(bindings));
-      if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
-      if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
-      const layout = this.layout(chosen);
-      // An explicitly requested slot is held to the same rule free() applies: a leftover
-      // workspace directory is residue from a lease that never finished, not a free slot.
-      if (await this.workspaceExists(layout.workspace))
-        throw new Error("workspace slot is not free");
-      // Staging content a crashed lease left behind would count against the reused slot's
-      // project quota, so every fresh binding starts from an empty staging directory.
-      await rm(layout.stage, { recursive: true, force: true });
-      await this.makeStage(layout.stage);
-      bindings[leaseId] = chosen;
-      await this.write(bindings);
-      return layout;
-    });
+    return await this.exclusive(
+      async (): Promise<{
+        readonly binding: WorkspaceSlotBinding;
+        readonly created: boolean;
+      }> => {
+        const bindings = await this.read();
+        const existing = bindings[leaseId];
+        if (existing !== undefined) return { binding: this.layout(existing), created: false };
+        if (slot !== undefined && Object.values(bindings).includes(slot))
+          throw new Error("workspace slot is already bound to another lease");
+        const chosen: string | undefined = slot ?? (await this.free(bindings));
+        if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
+        if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
+        const layout = this.layout(chosen);
+        // An explicitly requested slot is held to the same rule free() applies: a leftover
+        // workspace directory is residue from a lease that never finished, not a free slot.
+        if (await this.workspaceExists(layout.workspace))
+          throw new Error("workspace slot is not free");
+        // Staging content a crashed lease left behind would count against the reused slot's
+        // project quota, so every fresh binding starts from an empty staging directory.
+        await rm(layout.stage, { recursive: true, force: true });
+        await this.makeStage(layout.stage);
+        bindings[leaseId] = chosen;
+        await this.write(bindings);
+        return { binding: layout, created: true };
+      },
+    );
   }
 
   /** Creates the slot's staging directory. Provisioning owns the slot directory itself. */
