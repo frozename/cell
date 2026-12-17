@@ -3,7 +3,7 @@ import type { ArchiveEntry, ExecOptions, IsolationUnit } from "@cell/executor";
 
 import { runStructuredExec, SyncQuota } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -456,7 +456,9 @@ test("createLease refuses a slot quota whose inode limit does not match the budg
   }
 });
 
-// Kills: a unit created directly under a slot whose quota does not match the lease disk budget.
+// Kills: a unit created directly under a slot whose quota does not match the lease disk budget,
+// and the binding and empty workspace the refusal leaves behind: the direct createUnit path has
+// no owned GC row, so a leaked binding holds the slot from free() and workspaceExists forever.
 test("createUnit refuses a slot quota that does not match the lease disk budget", async () => {
   const state = await harness({
     workspaceSlots: [{ name: "slot-0", project: 101 }],
@@ -477,6 +479,14 @@ test("createUnit refuses a slot quota that does not match the lease disk budget"
         }),
       ),
     ).toContain("workspace slot quota does not match the lease disk budget");
+    // The refused unit releases what it created: no binding holds the slot, and the workspace
+    // directory is gone, so the slot is free for the next lease.
+    const bindings: unknown = JSON.parse(
+      await readFile(join(state.root, "workspaces", ".cell-slots", "bindings.json"), "utf8"),
+    );
+    expect(bindings).toEqual({ bindings: {} });
+    expect(await readdir(join(state.root, "workspaces", "slot-0"))).not.toContain("workspace");
+    expect(await state.backend.measureWorkspaceTree("unit-a")).toBeUndefined();
   } finally {
     await cleanup(state.root);
   }

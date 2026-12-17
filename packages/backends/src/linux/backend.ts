@@ -421,16 +421,28 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.validateUnit(args);
     const budget = leaseDiskBudget(args.limits);
     if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
-    let workspace = join(this.workspaceRoot, args.leaseId);
-    if (this.slots === undefined) await makeWorkspaceDirectory(workspace);
-    else {
-      workspace = (await this.bind(args.leaseId)).binding.workspace;
-      await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
+    if (this.slots === undefined) {
+      const workspace = join(this.workspaceRoot, args.leaseId);
+      try {
+        await makeWorkspaceDirectory(workspace);
+        await this.lifecycle.create(args, workspace);
+      } catch (error) {
+        await this.removeProbeWorkspace(workspace);
+        throw error;
+      }
+      return;
     }
+    // The quota assertion and the container creation share one failure path with the binding:
+    // the direct createUnit path has no owned GC row, so a refused unit must release the
+    // binding it created and its workspace itself, or the slot is held with nothing able to
+    // free it. A binding that already existed is never dropped.
+    const { binding, created } = await this.bind(args.leaseId);
     try {
-      await this.lifecycle.create(args, workspace);
+      await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
+      await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
-      await this.removeProbeWorkspace(workspace);
+      await this.removeProbeWorkspace(binding.workspace);
+      if (created) await this.slots.forget(args.leaseId).catch(() => undefined);
       throw error;
     }
   }
