@@ -50,6 +50,8 @@ type BackendState = {
   quarantineRemovals: string[];
   sweeps: string[];
   adoptions: [string, string][];
+  /** The slot each adoption was asked to place the reused tree in, in call order. */
+  adoptSlots: (string | undefined)[];
   installed: ArchiveEntry[];
   /** What the unit's workspace inspection reports; empty by default. */
   inspected?: readonly InspectedEntry[];
@@ -83,8 +85,14 @@ type BackendState = {
   marker(leaseId: string): Promise<boolean>;
 };
 
-function adoptTree(state: BackendState, donorId: string, newLeaseId: string): Promise<string> {
+function adoptTree(
+  state: BackendState,
+  donorId: string,
+  newLeaseId: string,
+  slot?: string,
+): Promise<string> {
   state.adoptions.push([donorId, newLeaseId]);
+  state.adoptSlots.push(slot);
   if (state.adoptError !== undefined && state.lateRename === true) {
     state.lateMoves.push(() => {
       if (!state.workspaces.has(donorId) || state.workspaces.has(newLeaseId)) return;
@@ -178,9 +186,9 @@ function fakeBackend(state: BackendState): IsolationBackend {
         ? Promise.resolve({ verdict: "unproven", reason: "inspector-failed" })
         : revalidate(request);
     },
-    async adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
+    async adoptWorkspaceTree(donorId, newLeaseId, slot?): Promise<string> {
       await state.beforeAdopt?.();
-      return await adoptTree(state, donorId, newLeaseId);
+      return await adoptTree(state, donorId, newLeaseId, slot);
     },
     quarantineWorkspaceTree(id): Promise<void> {
       if (state.quarantineError !== undefined && state.lateRename === true) {
@@ -239,6 +247,7 @@ export function configure(databasePath: string): {
     quarantineRemovals: [],
     sweeps: [],
     adoptions: [],
+    adoptSlots: [],
     lateMoves: [],
     installed: [],
     entryRemovals: [],

@@ -54,6 +54,33 @@ test("a clean donor tree is renamed to the new lease and committed ready", async
   ]);
 });
 
+// Kills: adopting a reused tree outside the slot the new lease was admitted to, which would
+// leave the slot quota binding pointing at a directory no tree was ever renamed into.
+test("adoption places the reused tree in the admitted lease's slot", async () => {
+  await using f = await reuseService("on", (deps) => {
+    let next = 0;
+    return {
+      admission: {
+        ...deps.admission,
+        poolTotals: { ...deps.admission.poolTotals, slots: 2 },
+        selectSlot: (): string => `slot-${String(next++)}`,
+      },
+    };
+  });
+  const donor = await lease(f.service, f, shared());
+  await release(f, donor.leaseId);
+  f.controls.revalidate = (): Promise<WorkspaceRevalidation> =>
+    Promise.resolve({ verdict: "clean", manifest });
+  const grant = await lease(f.service, f, shared());
+  expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
+  // The donor held the first slot; the grant was admitted to the second, and the rename
+  // must be asked for that slot rather than the workspace root or the donor's slot.
+  expect(leaseRow(f.path, donor.leaseId)["slot"]).toBe("slot-0");
+  expect(leaseRow(f.path, grant.leaseId)["slot"]).toBe("slot-1");
+  expect(f.controls.adoptSlots).toEqual(["slot-1"]);
+  expect(f.controls.workspaces.has(grant.leaseId)).toBe(true);
+});
+
 // Kills: committing a drift tree as ready, or forgetting to keep the row unready for sync.
 test("a drift donor is adopted unready until the first sync commit", async () => {
   await using f = await reuseService("on");
