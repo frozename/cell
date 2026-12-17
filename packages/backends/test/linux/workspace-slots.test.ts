@@ -74,8 +74,11 @@ test("each lease is bound to one slot and keeps its stage inside it", async () =
     const second = await state.backend.createWorkspace("lease-b", "slot-0");
     expect(first).toBe(join(state.root, "workspaces", "slot-1", "workspace"));
     expect(second).toBe(join(state.root, "workspaces", "slot-0", "workspace"));
-    // Re-binding the same lease is idempotent and never moves the workspace.
-    expect(await state.backend.createWorkspace("lease-a", "slot-1")).toBe(first);
+    // Re-creating the same lease's workspace fails on the exclusive mkdir over the
+    // directory that is already there, per the create contract, and never moves it.
+    expect(await rejectionReason(state.backend.createWorkspace("lease-a", "slot-1"))).toContain(
+      "workspace directory could not be created",
+    );
     expect(await bindings(state.root)).toEqual({ "lease-a": "slot-1", "lease-b": "slot-0" });
     for (const slot of ["slot-0", "slot-1"]) {
       expect((await stat(join(state.root, "workspaces", slot, ".stage"))).isDirectory()).toBe(true);

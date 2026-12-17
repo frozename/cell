@@ -14,13 +14,13 @@ export interface SlotBindingResult {
  * Binds a lease to its slot, matching an explicitly requested slot against the pool. `create`
  * also materializes the slot's workspace directory and, if that fails on a binding this call
  * created, releases it again: a persisted binding with no owned GC row to remove it would hold
- * the slot forever, and the slot would never be reused. A binding that already existed — the
- * node's free-slot fallback retries a bound lease without a slot name — is never forgotten,
- * because dropping it would strand the live workspace tree. An adoption passes `create: false`:
- * it renames the donor's tree into the directory exclusively, and a directory the backend
- * created would make that rename refuse. The admitted slot may be held by another lease or
- * carry a crashed lease's residue, so — like a fresh createWorkspace — the adoption falls back
- * to any free slot.
+ * the slot forever, and the slot would never be reused. A binding that already existed is never
+ * forgotten, because dropping it would strand the live workspace tree; when `create` finds a
+ * pre-existing binding whose directory is missing — provisioning never finished — it creates
+ * that directory exclusively, so the returned path is one this call or a proven earlier call
+ * created. An existing directory still fails, per the create contract. The admitted slot may be
+ * held by another lease or carry a crashed lease's residue, so — like a fresh createWorkspace —
+ * a `create: false` bind falls back to any free slot.
  */
 export async function bindLeaseSlot(
   slots: WorkspaceSlots,
@@ -32,6 +32,7 @@ export async function bindLeaseSlot(
   const existing = await slots.binding(leaseId);
   if (existing !== undefined) {
     if (existing.slot !== slot) throw new Error("lease is bound to another workspace slot");
+    if (create) await makeSlotWorkspace(slots, leaseId, existing, false);
     return { binding: existing, created: false };
   }
   if (!slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
@@ -81,6 +82,19 @@ export async function slotWorkspacePath(
   const binding = await slots.binding(leaseId);
   if (binding === undefined) throw new Error("lease has no workspace slot binding");
   return await realPath(binding.workspace);
+}
+
+/**
+ * The parent directory the lease's staging marker is checked against: the workspace root in
+ * the flat layout, the lease's bound slot in a slot layout. A lease with no tree has no
+ * staging area, so this yields undefined instead of throwing.
+ */
+export async function workspaceTreeParent(
+  slots: WorkspaceSlots | undefined,
+  workspaceRoot: string,
+  leaseId: string,
+): Promise<string | undefined> {
+  return (await slotTreePosition(slots, workspaceRoot, leaseId))?.parent;
 }
 
 /**

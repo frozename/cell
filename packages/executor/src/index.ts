@@ -1,9 +1,11 @@
 export {
   type BackendProbe,
+  isAdoptionPreChange,
   isMoveUnsettled,
   type IsolationBackend,
   isQuotaBreach,
   selectBackend,
+  WorkspaceAdoptionPreChange,
   WorkspaceMoveUnsettled,
   WorkspaceQuotaBreach,
   type WorkspaceTreeUsage,

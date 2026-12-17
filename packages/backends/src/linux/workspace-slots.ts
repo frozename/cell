@@ -1,6 +1,15 @@
 import type { Stats } from "node:fs";
 
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  type FileHandle,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 
 import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
@@ -130,12 +139,44 @@ export class WorkspaceSlots {
     const temporary = `${this.directory}/${BINDINGS_FILE}.${String(temporaryCount)}`;
     if (!confinedPath(this.path, this.root)) throw new Error("Invalid workspace slot binding path");
     try {
-      await confinedIO(this.root, temporary, writeFile, contents, { mode: 0o600 });
+      // The replacement is fsynced before the rename makes it visible, so a crash leaves
+      // either the previous record or the replacement fully on disk — after a binding
+      // transfer, exactly one of the donor or the adopter owns the slot.
+      const replacement = await confinedIO<Promise<FileHandle>, [string, number]>(
+        this.root,
+        temporary,
+        open,
+        "wx",
+        0o600,
+      );
+      try {
+        await replacement.writeFile(contents);
+        await replacement.sync();
+      } finally {
+        await replacement.close();
+      }
       await confinedIO(this.root, temporary, rename, this.path);
     } catch (error) {
       // A leftover temporary record is never read: only the final name is.
       await rm(temporary, { force: true }).catch(() => undefined);
       throw error;
+    }
+    // The directory fsync is best effort: the rename has already succeeded, and failing the
+    // write on a filesystem that refuses a directory sync would misreport a committed record.
+    await this.syncDirectory().catch(() => undefined);
+  }
+
+  private async syncDirectory(): Promise<void> {
+    const directory = await confinedIO<Promise<FileHandle>, [string]>(
+      this.root,
+      this.directory,
+      open,
+      "r",
+    );
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
     }
   }
 
@@ -257,6 +298,37 @@ export class WorkspaceSlots {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
     const slot = (await this.read())[leaseId];
     return slot === undefined ? undefined : this.layout(slot);
+  }
+
+  /**
+   * In-place slot adoption: moves the donor's slot binding to the adopter lease in one atomic
+   * write. The workspace tree stays where the donor's project already charges it, so adoption
+   * never renames across a project-quota boundary the kernel would refuse. An adopter holding
+   * a binding to another slot — a prior admission or a failed attempt — is released in the same
+   * write, so a slot is never leaked. Refuses without changing anything when the donor has no
+   * binding or the bound slot's workspace directory is missing: there is nothing to transfer,
+   * and a fabricated tree would hand the adopter a workspace the store never created.
+   */
+  async transfer(donorId: string, adopterId: string): Promise<WorkspaceSlotBinding> {
+    if (!isSafeId(donorId) || !isSafeId(adopterId)) throw new Error("invalid lease id");
+    if (donorId === adopterId) throw new Error("a lease cannot adopt its own slot");
+    return await this.exclusive(async (): Promise<WorkspaceSlotBinding> => {
+      const bindings = await this.read();
+      const slot = bindings[donorId];
+      if (slot === undefined) throw new Error("donor lease has no workspace slot binding");
+      const layout = this.layout(slot);
+      if (!(await this.workspaceExists(layout.workspace)))
+        throw new Error("donor workspace directory is missing");
+      // The single write below is the whole transfer: the donor loses its binding, the adopter
+      // releases any slot it held, and the adopter takes the donor's slot in its place.
+      const next: Record<string, string> = {};
+      for (const [id, bound] of Object.entries(bindings)) {
+        if (id !== donorId && id !== adopterId) next[id] = bound;
+      }
+      next[adopterId] = slot;
+      await this.write(next);
+      return layout;
+    });
   }
 
   /**

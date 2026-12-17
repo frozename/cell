@@ -7,7 +7,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { isMoveUnsettled } from "@cell/executor";
+import { isAdoptionPreChange, isMoveUnsettled } from "@cell/executor";
 
 import type { ControlUnitLease } from "../control-plane/types.js";
 import type { LeaseStore } from "../lease-store.js";
@@ -69,7 +69,10 @@ export type WorkspaceAdoptDeps = {
 
 export type AdoptLease = Pick<ControlUnitLease, "leaseId"> &
   Partial<
-    Pick<ControlUnitLease, "client" | "kind" | "workspaceKey" | "flavour" | "class" | "slot">
+    Pick<
+      ControlUnitLease,
+      "client" | "kind" | "workspaceKey" | "flavour" | "class" | "slot" | "limits"
+    >
   >;
 
 /**
@@ -382,8 +385,10 @@ type Adoption = {
   readonly reuseStore: WorkspaceReuseStore;
   readonly workspaces: WorkspaceCommitter;
   readonly leaseId: string;
-  /** The admitted slot; a slot-layout backend places the adopted tree inside it. */
+  /** The admitted slot; a renaming backend places the adopted tree inside it. */
   readonly slot: string | undefined;
+  /** The lease's class limits; an in-place backend checks the donor slot's quota against them. */
+  readonly limits: AdoptLease["limits"];
   readonly donorId: string;
   readonly emit: EmitAdoption;
 };
@@ -430,14 +435,22 @@ async function adoptValidatedDonor(
   verdict: ReusableVerdict,
   fence: number,
 ): Promise<Provisioned | undefined> {
-  const { deps, backend, reuseStore, workspaces, leaseId, slot, donorId, emit } = adoption;
+  const { deps, backend, reuseStore, workspaces, leaseId, slot, limits, donorId, emit } = adoption;
   deps.setOwned(leaseId, false);
   let workspaceRoot: string;
   try {
     workspaceRoot = await reservedMove(reuseStore, [donorId, leaseId], () =>
-      backend.adoptWorkspaceTree(donorId, leaseId, slot),
+      backend.adoptWorkspaceTree(donorId, leaseId, slot, limits),
     );
   } catch (error) {
+    if (isAdoptionPreChange(error)) {
+      // An in-place adoption refused before any change: no binding, tree, or rename was
+      // touched, and no helper is left that could touch them. The donor keeps its claim
+      // released untainted and its normal non-reuse path; this lease provisions fresh.
+      reuseStore.releaseClaim(donorId, leaseId, { tainted: false });
+      emit("fallback-fresh", donorId, verdictLabel(verdict));
+      return await provisionFresh(deps, leaseId, slot);
+    }
     return await recoverFailedAdopt(adoption, verdict, isMoveUnsettled(error));
   }
   reuseStore.markAdopted(donorId, leaseId);
@@ -531,6 +544,7 @@ export async function provisionWithReuse(
     workspaces,
     leaseId,
     slot: lease.slot,
+    limits: lease.limits,
     donorId,
     emit,
   };

@@ -1,0 +1,143 @@
+import type { Resources } from "@cell/contract";
+
+import { isMoveUnsettled, WorkspaceAdoptionPreChange } from "@cell/executor";
+
+import type { StorageProber } from "./storage-limit.js";
+import type { WorkspaceRemoval } from "./workspace-removal.js";
+import type { WorkspaceSlots } from "./workspace-slots.js";
+
+import { leaseDiskBudget, slotQuotaMatchesBudget } from "./disk-quota.js";
+import { safeLeaseName } from "./validation.js";
+
+/**
+ * Adopts the donor's tree for the new lease: in place under a slot layout, by transferring
+ * the donor's binding, and by renaming the tree on a plain backend. A slot-layout refusal
+ * that is not an unsettled move is a pre-change refusal: the transfer is a single atomic
+ * write that either commits or changes nothing, so the caller can release the donor untainted
+ * and provision fresh.
+ */
+export async function adoptWorkspaceTree(
+  slots: WorkspaceSlots | undefined,
+  workspaceRemoval: WorkspaceRemoval,
+  storageProber: StorageProber,
+  stagingTimeoutMs: number,
+  donorId: string,
+  newLeaseId: string,
+  limits: Resources | undefined,
+): Promise<string> {
+  safeLeaseName(donorId);
+  safeLeaseName(newLeaseId);
+  if (slots === undefined) return await workspaceRemoval.adopt(donorId, newLeaseId);
+  try {
+    return await adoptIntoSlot(
+      slots,
+      storageProber,
+      workspaceRemoval,
+      stagingTimeoutMs,
+      donorId,
+      newLeaseId,
+      limits,
+    );
+  } catch (error) {
+    if (isMoveUnsettled(error)) throw error;
+    // A slot-layout adoption is a binding transfer: no rename exists, and the transfer is a
+    // single atomic write that either commits or changes nothing. Any refusal therefore
+    // proves the bindings record, the trees, and the donor's slot are exactly as this call
+    // found them, and the caller can release the donor untainted and provision fresh.
+    throw new WorkspaceAdoptionPreChange(error instanceof Error ? error.message : String(error), {
+      cause: error,
+    });
+  }
+}
+
+/**
+ * In-place adoption under a slot layout: the adopter takes over the donor's slot binding, so
+ * the tree never moves and never renames across a project-quota boundary the kernel would
+ * refuse. The requested slot only names the admitted pool entry; placement follows the
+ * donor's slot, because the tree cannot move to another one.
+ */
+export async function adoptIntoSlot(
+  slots: WorkspaceSlots,
+  storageProber: StorageProber,
+  workspaceRemoval: WorkspaceRemoval,
+  stagingTimeoutMs: number,
+  donorId: string,
+  newLeaseId: string,
+  limits: Resources | undefined,
+): Promise<string> {
+  const binding = await slots.binding(donorId);
+  // A donor with no binding has no tree the slot layout can hand over: its workspace is gone
+  // or never existed, and adopting a path no binding proves would be a guess.
+  if (binding === undefined) throw new Error("donor lease has no workspace slot binding");
+  // The tree stays charged to the donor's slot, so that slot's quota must match the adopter's
+  // budget before anything changes; a mismatch refuses before the bindings write.
+  const budget = limits === undefined ? undefined : leaseDiskBudget(limits);
+  if (budget !== undefined) {
+    const entry = slots.entries().find((spec) => spec.name === binding.slot);
+    const quota =
+      entry?.project === undefined
+        ? undefined
+        : await storageProber.slotQuota(entry.directory, entry.project);
+    if (!slotQuotaMatchesBudget(quota, budget))
+      throw new Error("workspace slot quota does not match the lease disk budget");
+  }
+  // The donor's stage residue and publish marker are swept by the donor key while its binding
+  // still locates the slot. A failed sweep leaves residue in the slot's stage, under the same
+  // project charge the adopter inherits; the slot's next fresh binding clears it.
+  await workspaceRemoval.sweepStage(donorId, stagingTimeoutMs).catch(() => undefined);
+  const adopted = await slots.transfer(donorId, newLeaseId);
+  return adopted.workspace;
+}
+
+/**
+ * Ends a slot binding's hold when the lease's tree is proven absent and nothing is parked
+ * under quarantine for it. Any doubt — an unreadable tree, a parked quarantine, no binding —
+ * keeps the hold: freeing a slot the project still charges would let the next lease land on
+ * usage it cannot see.
+ */
+export async function reclaimStaleSlotBinding(
+  slots: WorkspaceSlots | undefined,
+  workspaceRemoval: WorkspaceRemoval,
+  leaseId: string,
+): Promise<void> {
+  if (slots === undefined) return;
+  if ((await slots.binding(leaseId)) === undefined) return;
+  if ((await workspaceRemoval.measure(leaseId)) !== undefined) return;
+  if (await workspaceRemoval.hasQuarantinedTree(leaseId)) return;
+  await slots.forget(leaseId);
+}
+
+/**
+ * Forgets a removed lease's binding. A lease with a tree parked under quarantine still
+ * charges its slot's project, so its binding — the slot's hold — stays until that tree is
+ * purged too; the purge's own removal ends the hold.
+ */
+export async function forgetUnlessQuarantined(
+  slots: WorkspaceSlots | undefined,
+  workspaceRemoval: WorkspaceRemoval,
+  leaseId: string,
+): Promise<void> {
+  if (slots === undefined) return;
+  if (await workspaceRemoval.hasQuarantinedTree(leaseId)) return;
+  await slots.forget(leaseId);
+}
+
+/**
+ * Removes a proven-quarantined tree and ends the slot hold its binding kept. A crash between
+ * the proven removal and the forget leaves the hold in place; the reclaim ends it, and only
+ * with the lease's tree also proven absent.
+ */
+export async function removeQuarantinedTreeAction(
+  slots: WorkspaceSlots | undefined,
+  workspaceRemoval: WorkspaceRemoval,
+  stagingTimeoutMs: number,
+  leaseId: string,
+): Promise<void> {
+  const held = await workspaceRemoval.hasQuarantinedTree(leaseId);
+  await workspaceRemoval.removeQuarantined(leaseId, stagingTimeoutMs);
+  if (held) {
+    await slots?.forget(leaseId);
+    return;
+  }
+  await reclaimStaleSlotBinding(slots, workspaceRemoval, leaseId);
+}

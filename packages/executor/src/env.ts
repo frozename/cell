@@ -22,6 +22,11 @@ export const ENV = {
       'Absolute workspace root whose provisioned "slot-0" directory the real-host slot quota test binds a lease into. The test skips without it.',
     sensitive: false,
   },
+  CELL_REAL_QUOTA_SLOT_B_PROJECT: {
+    description:
+      "Project id of a second, distinct operator-provisioned slot on the same root named by CELL_REAL_QUOTA_WORKSPACES. The real-host cross-slot adoption test skips without it.",
+    sensitive: false,
+  },
   CELL_REAL_QUOTA_SLOT_PROJECT: {
     description:
       "Project id carried by the operator-provisioned slot named by CELL_REAL_QUOTA_WORKSPACES. The real-host slot quota test skips without it.",

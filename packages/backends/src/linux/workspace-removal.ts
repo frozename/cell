@@ -88,6 +88,26 @@ export class WorkspaceRemoval {
     return await realPath(path);
   }
 
+  /**
+   * True when a tree is parked under this id's quarantine leaf. An unresolvable
+   * `.quarantine` proves nothing was ever quarantined; any other failure rejects,
+   * and a caller holding a slot on this lease's account keeps the hold rather than
+   * releasing it on doubt.
+   */
+  async hasQuarantinedTree(leaseId: string): Promise<boolean> {
+    safeLeaseName(leaseId);
+    const parent = await this.quarantineParent();
+    if (parent === undefined) return false;
+    try {
+      // The leaf is a fixed child of the resolved quarantine directory.
+      await confinedIO(parent, join(parent, leaseId), lstat);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   private async treeCommand(
     action: "measure-tree" | "remove-tree" | "sweep",
     position: WorkspaceTreePosition,
@@ -221,7 +241,8 @@ export class WorkspaceRemoval {
    * Same-device rename into the reserved `.quarantine`; never copies. The tree is
    * walked wherever the layout places it, but the quarantined leaf takes the lease
    * id under the workspace root's reserved quarantine, so quarantine measurement
-   * and removal resolve it from the lease id alone — after any binding is gone.
+   * and removal resolve it from the lease id alone, for as long as the tree keeps
+   * charging its slot's project.
    */
   async quarantine(leaseId: string): Promise<void> {
     const position = (await this.place(leaseId)) ?? {
