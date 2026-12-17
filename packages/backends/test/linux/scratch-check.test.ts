@@ -201,6 +201,41 @@ test.each([
   expect(fake.retired).toEqual(new Set([leaseId]));
 });
 
+// Kills: retiring a lease because a workspace sync held its unit paused when the check ran, or
+// retrying any other refusal.
+test("the scratch check retries while the unit is paused", async () => {
+  let paused = 2;
+  const improper = {
+    code: 255,
+    stderr: encoder.encode(
+      "Error: can only create exec sessions on running containers: container state improper",
+    ),
+  };
+  const fake = fakeLifecycle((argv) => {
+    if (argv.at(-1) !== SCRATCH_CHECK_NAME) return {};
+    if (paused > 0) {
+      paused -= 1;
+      return improper;
+    }
+    return { stdout: encoder.encode(output()) };
+  });
+  await created(fake);
+  await fake.lifecycle.start(leaseId);
+  await fake.lifecycle.assertScratchProven(leaseId);
+  expect(fake.calls.filter(({ argv }) => argv.at(-1) === SCRATCH_CHECK_NAME)).toHaveLength(3);
+  const refused = fakeLifecycle((argv) =>
+    argv.at(-1) === SCRATCH_CHECK_NAME
+      ? { code: 125, stderr: encoder.encode("no such container") }
+      : {},
+  );
+  await created(refused);
+  await refused.lifecycle.start(leaseId);
+  expect(await rejectionReason(refused.lifecycle.assertScratchProven(leaseId))).toContain(
+    "slot must be retired",
+  );
+  expect(refused.calls.filter(({ argv }) => argv.at(-1) === SCRATCH_CHECK_NAME)).toHaveLength(1);
+});
+
 // Kills: an exec that runs before the scratch check of the unit's latest start has settled, or
 // one that settles on a check a later reap has replaced.
 test("an exec waits for the latest start's scratch check", async () => {

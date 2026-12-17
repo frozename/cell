@@ -54,6 +54,8 @@ const REAP_START_TIMEOUT_MS = 5_000;
 /** The deadline for the one in-unit exec that proves the scratch mounts after a start. */
 const SCRATCH_CHECK_TIMEOUT_MS = 10_000;
 const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
+/** The pause between attempts while a workspace sync holds the unit paused. */
+const SCRATCH_CHECK_RETRY_MS = 50;
 
 interface FetchRegistration {
   creating?: Promise<void>;
@@ -73,6 +75,8 @@ export class ContainerLifecycle implements FetchLease {
   private readonly ownedUnits = new Set<string>();
   /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
   private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
+  /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
+  private readonly scratchGenerations = new Map<string, number>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
@@ -148,7 +152,9 @@ export class ContainerLifecycle implements FetchLease {
    *
    * The check runs alongside whatever follows the start, so it adds no latency there: every exec
    * in the unit first awaits it through assertScratchProven, and nothing runs in a unit whose
-   * check has not passed. It never rejects.
+   * check has not passed. A workspace sync may pause the unit meanwhile, and Podman refuses an
+   * exec in a paused unit, so that refusal is retried until the check's deadline while this is
+   * still the check of the unit's latest start. It never rejects.
    */
   private async checkScratchMounts(
     leaseId: string,
@@ -156,16 +162,30 @@ export class ContainerLifecycle implements FetchLease {
   ): Promise<string | undefined> {
     const limits = this.limits.get(leaseId);
     if (limits === undefined) return "the lease's limits are unknown";
+    const generation = (this.scratchGenerations.get(leaseId) ?? 0) + 1;
+    this.scratchGenerations.set(leaseId, generation);
+    const deadline = Date.now() + SCRATCH_CHECK_TIMEOUT_MS;
     try {
-      const checked = await this.dependencies.run(
-        this.dependencies.base(scratchCheckArgv(container), {
-          timeoutMs: SCRATCH_CHECK_TIMEOUT_MS,
-          outputMaxBytes: SCRATCH_CHECK_OUTPUT_MAX_BYTES,
-        }),
-      );
-      return checked.code !== 0 || checked.timedOut || checked.outputLimitReached
-        ? podmanFailure("Podman scratch mount check", checked).message
-        : scratchCheckReason(text(checked.stdout), limits);
+      for (;;) {
+        const checked = await this.dependencies.run(
+          this.dependencies.base(scratchCheckArgv(container), {
+            timeoutMs: Math.max(deadline - Date.now(), 1),
+            outputMaxBytes: SCRATCH_CHECK_OUTPUT_MAX_BYTES,
+          }),
+        );
+        if (
+          checked.code !== 0 &&
+          /state improper|is paused/i.test(text(checked.stderr)) &&
+          Date.now() < deadline &&
+          this.scratchGenerations.get(leaseId) === generation
+        ) {
+          await Bun.sleep(SCRATCH_CHECK_RETRY_MS);
+          continue;
+        }
+        return checked.code !== 0 || checked.timedOut || checked.outputLimitReached
+          ? podmanFailure("Podman scratch mount check", checked).message
+          : scratchCheckReason(text(checked.stdout), limits);
+      }
     } catch (error) {
       return error instanceof Error ? error.message : "Podman scratch mount check failed";
     }
@@ -266,6 +286,7 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.kinds.delete(leaseId);
       this.limits.delete(leaseId);
       this.scratchProofs.delete(leaseId);
+      this.scratchGenerations.delete(leaseId);
       this.closing.delete(leaseId);
       this.dependencies.workspaceGate.forget(leaseId);
       this.dependencies.invocations.delete(leaseId);
