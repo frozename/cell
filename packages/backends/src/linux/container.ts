@@ -249,14 +249,24 @@ export class ContainerLifecycle implements FetchLease {
         return;
       }
       await this.dependencies.cancelWorkspaceBatch(leaseId);
-      // Restart retains the workspace and clears tmpfs /tmp and /home for the next exec.
-      const restarted = await this.dependencies.run(
-        this.dependencies.base(["restart", "--time", "0", container], {
+      // Stopping and starting the unit retains the workspace and clears /tmp and /home for the
+      // next exec: podman stop unmounts the unit's tmpfs volumes and start mounts them empty.
+      // podman restart would keep them mounted, and their contents with them.
+      const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
+      const stopped = await this.dependencies.run(
+        this.dependencies.base(["stop", "--time", "0", container], {
           timeoutMs: CLEANUP_TIMEOUT_MS,
           outputMaxBytes: 4096,
         }),
       );
-      if (restarted.code !== 0) throw podmanFailure("Podman restart for lease reaping", restarted);
+      if (stopped.code !== 0) throw podmanFailure("Podman stop for lease reaping", stopped);
+      const started = await this.dependencies.run(
+        this.dependencies.base(["start", container], {
+          timeoutMs: Math.max(deadline - Date.now(), 1),
+          outputMaxBytes: 4096,
+        }),
+      );
+      if (started.code !== 0) throw podmanFailure("Podman start for lease reaping", started);
     });
   }
 

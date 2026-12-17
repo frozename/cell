@@ -29,8 +29,9 @@ interface Commands {
  * through an allowlist with no inode option (and --tmpfs has no uid= or gid= there either), so
  * neither can carry the inode cap. Each sandbox mount is therefore a local-driver volume of type
  * tmpfs, named after its unit: Podman hands the volume's o= options to mount(8) as given, so
- * size= and nr_inodes= reach the kernel tmpfs mount, and it remounts the volume empty whenever
- * the unit starts, so a restart clears it like a plain tmpfs.
+ * size= and nr_inodes= reach the kernel tmpfs mount. Podman unmounts the volume when the unit
+ * stops and mounts it empty when the unit starts, so stopping and starting the unit clears it like
+ * a plain tmpfs; podman restart keeps it mounted.
  *
  * The disk budget splits across the two mounts, /tmp taking the floor of the split and
  * /home/sandbox the remainder; each half is rounded up to a page multiple because the kernel

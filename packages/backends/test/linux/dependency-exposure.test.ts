@@ -79,7 +79,7 @@ test("suspend removes the container and blocks exec and sync without restarting"
     await unit.kill();
     const argv = await readFile(state.argvLog, "utf8");
     expect(argv).toContain("rm\n--force\n--volumes\n--time\n0\ncell-dependency-lease\n");
-    expect(argv.split("\n")).not.toContain("restart");
+    expect(argv.split("\n")).not.toContain("stop");
   } finally {
     await cleanup(state.root);
   }

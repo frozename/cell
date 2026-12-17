@@ -186,7 +186,7 @@ test.each(["release", "reap", "stop"] as const)(
       await Bun.sleep(150);
       expect(await readFile(heartbeat, "utf8")).toBe(last);
       const commands = (await readFile(state.argvLog, "utf8")).split("\n");
-      const teardown = action === "release" ? "rm" : action === "reap" ? "restart" : "cell-reap";
+      const teardown = action === "release" ? "rm" : action === "reap" ? "stop" : "cell-reap";
       expect(commands.indexOf("unpause")).toBeGreaterThan(commands.indexOf("unshare"));
       expect(commands.indexOf(teardown)).toBeGreaterThan(commands.indexOf("unpause"));
     } finally {

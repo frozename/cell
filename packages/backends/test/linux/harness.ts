@@ -488,7 +488,7 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 shift 4
 case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
-if [ "$1" = restart ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
+if [ "$1" = stop ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
 /usr/bin/env -0 > '${envLog}'
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
@@ -504,7 +504,7 @@ case "$1" in
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removeCommand(settings, root)} ;; volume) exit 0 ;;
-  restart) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
+  stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;
   exec)

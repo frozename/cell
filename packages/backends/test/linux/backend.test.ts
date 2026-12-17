@@ -358,7 +358,15 @@ test("restarts a check unit after exec while preserving its lease", async () => 
     });
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(result.code).toBe(0);
-    expect(argv.slice(-4)).toEqual(["restart", "--time", "0", "cell-unit-reap"]);
+    expect(argv.slice(-10)).toEqual([
+      "stop",
+      "--time",
+      "0",
+      "cell-unit-reap",
+      ...argv.slice(-6, -2),
+      "start",
+      "cell-unit-reap",
+    ]);
     expect(await state.backend.killUnit("unit-reap")).toBe(true);
   } finally {
     await cleanup(state.root);
@@ -533,7 +541,7 @@ test("stops only the aborted invocation for terminal units", async () => {
     expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
     expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
     expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
-    expect(argv).not.toContain("restart");
+    expect(argv).not.toContain("stop");
   } finally {
     await cleanup(state.root);
   }
