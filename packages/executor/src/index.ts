@@ -1,8 +1,10 @@
 export {
   type BackendProbe,
+  isMoveUnsettled,
   type IsolationBackend,
   isQuotaBreach,
   selectBackend,
+  WorkspaceMoveUnsettled,
   WorkspaceQuotaBreach,
   type WorkspaceTreeUsage,
 } from "./backend.js";

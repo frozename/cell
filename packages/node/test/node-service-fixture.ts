@@ -11,6 +11,8 @@ import type {
   IsolationSpawnOptions,
   IsolationUnit,
   PrepareNetwork,
+  WorkspaceRevalidation,
+  WorkspaceRevalidationRequest,
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
@@ -37,14 +39,37 @@ const verbs: readonly DataPlaneVerb[] = [
 const stash = { bytes: 4096, inodes: 2 };
 
 type Latch = ReturnType<typeof Promise.withResolvers<undefined>>;
+type Revalidate = (request: WorkspaceRevalidationRequest) => Promise<WorkspaceRevalidation>;
 type BackendState = {
   workspaces: Set<string>;
+  quarantined: Set<string>;
   roots: string[];
   stops: string[];
   cleanups: string[];
   removals: string[];
+  quarantineRemovals: string[];
+  sweeps: string[];
+  adoptions: [string, string][];
   installed: ArchiveEntry[];
+  /** What the unit's workspace inspection reports; empty by default. */
+  inspected?: readonly InspectedEntry[];
+  /** Every path list the unit's applier was asked to remove. */
+  entryRemovals: string[][];
   onMeasure?: (id: string) => Promise<undefined>;
+  revalidate?: Revalidate;
+  adoptError?: Error;
+  /** Awaited inside the adopt helper, before its rename. */
+  beforeAdopt?: () => Promise<void>;
+  quarantineError?: Error;
+  /** The rename lands before the helper reports the configured error. */
+  renameLands?: boolean;
+  /**
+   * The helper reports the configured error while it is still running: its
+   * rename is queued here and lands, never replacing a target, when run.
+   */
+  lateRename?: boolean;
+  lateMoves: (() => void)[];
+  beforeMkdir?: (id: string) => void;
   dependencies?: DependencyPreparer;
   classPrepareNetwork?: PrepareNetwork;
   dataPlanePrepareNetwork?: PrepareNetwork;
@@ -58,11 +83,32 @@ type BackendState = {
   marker(leaseId: string): Promise<boolean>;
 };
 
+function adoptTree(state: BackendState, donorId: string, newLeaseId: string): Promise<string> {
+  state.adoptions.push([donorId, newLeaseId]);
+  if (state.adoptError !== undefined && state.lateRename === true) {
+    state.lateMoves.push(() => {
+      if (!state.workspaces.has(donorId) || state.workspaces.has(newLeaseId)) return;
+      state.workspaces.delete(donorId);
+      state.workspaces.add(newLeaseId);
+    });
+    return Promise.reject(state.adoptError);
+  }
+  if (state.adoptError !== undefined && state.renameLands !== true)
+    return Promise.reject(state.adoptError);
+  if (!state.workspaces.has(donorId) || state.workspaces.has(newLeaseId))
+    return Promise.reject(new Error("workspace adoption refused"));
+  state.workspaces.delete(donorId);
+  state.workspaces.add(newLeaseId);
+  if (state.adoptError !== undefined) return Promise.reject(state.adoptError);
+  return Promise.resolve(`/workspace/${newLeaseId}`);
+}
+
 function fakeBackend(state: BackendState): IsolationBackend {
   return {
     flavour: "linux-container",
     probe: (): Promise<BackendProbe> => Promise.resolve({ available: true, detail: "ready" }),
     async createWorkspace(id): Promise<string> {
+      state.beforeMkdir?.(id);
       if (state.failMkdir || state.workspaces.has(id)) {
         state.workspaces.add(id);
         throw new Error("workspace already exists");
@@ -77,8 +123,11 @@ function fakeBackend(state: BackendState): IsolationBackend {
       return Promise.resolve({
         ...(state.dependencies === undefined ? {} : { dependencies: state.dependencies }),
         workspaceApplier: {
-          inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve([]),
-          removeEntries: (): Promise<void> => Promise.resolve(),
+          inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve(state.inspected ?? []),
+          removeEntries(paths): Promise<void> {
+            state.entryRemovals.push([...paths]);
+            return Promise.resolve();
+          },
           installEntries(entries): Promise<void> {
             state.installed.push(...entries);
             return Promise.resolve();
@@ -123,6 +172,43 @@ function fakeBackend(state: BackendState): IsolationBackend {
       state.workspaces.delete(id);
       return Promise.resolve();
     },
+    revalidateWorkspace(request): Promise<WorkspaceRevalidation> {
+      const revalidate = state.revalidate;
+      return revalidate === undefined
+        ? Promise.resolve({ verdict: "unproven", reason: "inspector-failed" })
+        : revalidate(request);
+    },
+    async adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
+      await state.beforeAdopt?.();
+      return await adoptTree(state, donorId, newLeaseId);
+    },
+    quarantineWorkspaceTree(id): Promise<void> {
+      if (state.quarantineError !== undefined && state.lateRename === true) {
+        state.lateMoves.push(() => {
+          if (state.quarantined.has(id) || !state.workspaces.delete(id)) return;
+          state.quarantined.add(id);
+        });
+        return Promise.reject(state.quarantineError);
+      }
+      if (state.quarantineError !== undefined && state.renameLands !== true)
+        return Promise.reject(state.quarantineError);
+      if (!state.workspaces.delete(id)) return Promise.reject(new Error("no such workspace"));
+      state.quarantined.add(id);
+      if (state.quarantineError !== undefined) return Promise.reject(state.quarantineError);
+      return Promise.resolve();
+    },
+    measureQuarantinedTree(id): Promise<WorkspaceTreeUsage | undefined> {
+      return Promise.resolve(state.quarantined.has(id) ? stash : undefined);
+    },
+    removeQuarantinedTree(id): Promise<void> {
+      state.quarantineRemovals.push(id);
+      state.quarantined.delete(id);
+      return Promise.resolve();
+    },
+    sweepWorkspaceStage(id): Promise<void> {
+      state.sweeps.push(id);
+      return Promise.resolve();
+    },
   };
 }
 
@@ -145,11 +231,17 @@ export function configure(databasePath: string): {
   const base = fixture(databasePath);
   const controls: BackendState = {
     workspaces: new Set(),
+    quarantined: new Set(),
     roots: [],
     stops: [],
     cleanups: [],
     removals: [],
+    quarantineRemovals: [],
+    sweeps: [],
+    adoptions: [],
+    lateMoves: [],
     installed: [],
+    entryRemovals: [],
     received: [],
     spawned: Promise.withResolvers<undefined>(),
     failMkdir: false,

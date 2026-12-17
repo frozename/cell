@@ -10,7 +10,12 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { needsWholeUnit, SyncUnavailable, WorkspaceQuotaBreach } from "@cell/executor";
+import {
+  isMoveUnsettled,
+  needsWholeUnit,
+  SyncUnavailable,
+  WorkspaceQuotaBreach,
+} from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 
@@ -65,13 +70,17 @@ import {
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { workspaceMarkerAction } from "./workspace-helper-process.js";
-import { WorkspaceRemoval, type WorkspaceTreePosition } from "./workspace-removal.js";
+import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
+import { WorkspaceRemoval } from "./workspace-removal.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
-import { type WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
+import { bindLeaseSlot, slotTreePosition, slotWorkspacePath } from "./workspace-slot-bindings.js";
+import { WorkspaceSlots } from "./workspace-slots.js";
 
 export interface LinuxBackendInternals {
   readonly helperRuntime?: HelperRuntime;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+  /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */
+  readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
 }
 
@@ -158,7 +167,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
-      (leaseId) => this.slotTree(leaseId),
+      internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
+      (leaseId) => slotTreePosition(this.slots, this.workspaceRoot, leaseId),
     );
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
@@ -167,7 +177,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       (leaseId) => this.hasUnfinishedWorkspacePublish(leaseId),
       this.workspaceInspectionTimeoutMs,
-      (leaseId) => this.slotWorkspace(leaseId),
+      (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     this.dependencies = new LinuxDependencies(this.root, options, {
@@ -237,75 +247,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await makeWorkspaceDirectory(workspace);
       return workspace;
     }
-    return (await this.bind(leaseId, slot)).binding.workspace;
-  }
-
-  /** Binds a lease to its slot, checking an explicitly requested slot against the pool. */
-  private async bind(
-    leaseId: string,
-    slot?: string,
-  ): Promise<{ readonly binding: WorkspaceSlotBinding; readonly created: boolean }> {
-    if (this.slots === undefined) throw new Error("workspace slot pool is not configured");
-    if (slot !== undefined) {
-      const existing = await this.slots.binding(leaseId);
-      if (existing !== undefined) {
-        if (existing.slot !== slot) throw new Error("lease is bound to another workspace slot");
-        return { binding: existing, created: false };
-      }
-      if (!this.slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
-      const { binding, created } = await this.slots.allocate(leaseId, slot);
-      await this.makeSlotWorkspace(leaseId, binding, created);
-      return { binding, created };
-    }
-    const { binding, created } = await this.slots.allocate(leaseId);
-    await this.makeSlotWorkspace(leaseId, binding, created);
-    return { binding, created };
-  }
-
-  /**
-   * Creates the bound slot's workspace directory, and drops the binding again if that fails and
-   * this call created it: a persisted binding with no owned GC row to remove it would hold the
-   * slot forever, and the slot would never be reused. A binding that already existed — the
-   * node's free-slot fallback retries a bound lease without a slot name — is never forgotten,
-   * because dropping it would strand the live workspace tree. The original failure is the one to
-   * surface.
-   */
-  private async makeSlotWorkspace(
-    leaseId: string,
-    bound: WorkspaceSlotBinding,
-    created: boolean,
-  ): Promise<void> {
-    try {
-      await makeWorkspaceDirectory(bound.workspace);
-    } catch (error) {
-      if (created) await this.slots?.forget(leaseId).catch(() => undefined);
-      throw error;
-    }
-  }
-
-  /** The lease's slot workspace, resolved from the persisted binding. */
-  private async slotWorkspace(leaseId: string): Promise<string> {
-    if (this.slots === undefined) return join(await realPath(this.workspaceRoot), leaseId);
-    const binding = await this.slots.binding(leaseId);
-    if (binding === undefined) throw new Error("lease has no workspace slot binding");
-    return await realPath(binding.workspace);
-  }
-
-  /**
-   * Where the lease's tree and staging directory sit for measurement and removal. A lease with
-   * no binding — it was never bound, or its tree is already removed and the binding forgotten —
-   * has no tree, so this yields undefined instead of throwing: GC removal retries after a
-   * forget stay idempotent instead of failing forever on a lost binding.
-   */
-  private async slotTree(leaseId: string): Promise<WorkspaceTreePosition | undefined> {
-    if (this.slots === undefined)
-      return { parent: await realPath(this.workspaceRoot), tree: leaseId };
-    const binding = await this.slots.binding(leaseId);
-    if (binding === undefined) return undefined;
-    return {
-      parent: await realPath(dirname(binding.workspace)),
-      tree: basename(binding.workspace),
-    };
+    return (await bindLeaseSlot(this.slots, leaseId, slot, true)).binding.workspace;
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
@@ -441,7 +383,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     // the direct createUnit path has no owned GC row, so a refused unit must release the
     // binding it created and its workspace itself, or the slot is held with nothing able to
     // free it. A binding that already existed is never dropped.
-    const { binding, created } = await this.bind(args.leaseId);
+    const { binding, created } = await bindLeaseSlot(this.slots, args.leaseId, undefined, true);
     try {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
@@ -759,7 +701,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const parent =
       this.slots === undefined
         ? await realPath(this.workspaceRoot)
-        : (await this.slotTree(leaseId))?.parent;
+        : (await slotTreePosition(this.slots, this.workspaceRoot, leaseId))?.parent;
     // A lease without a slot tree has no staging area, so nothing can be pending in it.
     if (parent === undefined) return false;
     const command = (argv: readonly string[]): CommandRequest => this.base(argv);
@@ -784,6 +726,56 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {
     return this.workspaceRevalidator.revalidate(request);
+  }
+  async adoptWorkspaceTree(donorId: string, newLeaseId: string, slot?: string): Promise<string> {
+    safeLeaseName(donorId);
+    safeLeaseName(newLeaseId);
+    if (this.slots === undefined) return await this.workspaceRemoval.adopt(donorId, newLeaseId);
+    const donor = await slotTreePosition(this.slots, this.workspaceRoot, donorId);
+    // A donor with no binding has no tree the slot layout can rename: its workspace is gone or
+    // never existed, and adopting a path no binding proves would be a guess.
+    if (donor === undefined) throw new Error("donor lease has no workspace slot binding");
+    const { binding, created } = await bindLeaseSlot(this.slots, newLeaseId, slot, false);
+    try {
+      await this.workspaceRemoval.adoptTree(donorId, donor, {
+        parent: dirname(binding.workspace),
+        tree: basename(binding.workspace),
+      });
+    } catch (error) {
+      // A settled refusal proves the rename never lands, so the binding this call created would
+      // hold a slot with no tree in it forever and is released. An unsettled move may still
+      // land, and the binding must describe where it lands.
+      if (created && !isMoveUnsettled(error))
+        await this.slots.forget(newLeaseId).catch(() => undefined);
+      throw error;
+    }
+    // The donor's stage residue and publish marker are swept by the donor key while its binding
+    // still locates the slot, then the freed slot is released for the next lease. Residue a
+    // failed sweep leaves is cleared by the slot's next binding, which starts from an empty
+    // stage.
+    await this.workspaceRemoval
+      .sweepStage(donorId, this.workspaceStagingTimeoutMs)
+      .catch(() => undefined);
+    await this.slots.forget(donorId).catch(() => undefined);
+    return binding.workspace;
+  }
+  async quarantineWorkspaceTree(leaseId: string): Promise<void> {
+    await this.workspaceRemoval.quarantine(leaseId);
+    // A proven quarantine parks the tree under the workspace root's reserved quarantine, keyed
+    // by the lease id, and quarantine measurement and removal resolve it from that id alone. A
+    // slot binding kept past the rename would hold its slot with no tree in it forever, so the
+    // rename releases it; a failed or unsettled rename throws before this point and keeps the
+    // binding with the tree.
+    await this.slots?.forget(leaseId).catch(() => undefined);
+  }
+  measureQuarantinedTree(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
+    return this.workspaceRemoval.measureQuarantined(leaseId);
+  }
+  removeQuarantinedTree(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.removeQuarantined(leaseId, this.workspaceStagingTimeoutMs);
+  }
+  sweepWorkspaceStage(leaseId: string): Promise<void> {
+    return this.workspaceRemoval.sweepStage(leaseId, this.workspaceStagingTimeoutMs);
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);

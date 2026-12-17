@@ -9,7 +9,14 @@ import { LeaseStore } from "../src/lease-store.js";
 import { WorkspaceReuseStore } from "../src/workspace-reuse-store.js";
 import { clock, grant, limits, temporaryDatabase } from "./fixtures.js";
 import manifest from "./fixtures/lease-db/manifest.json" with { type: "json" };
-import { client, fixture, type GcFixture, policy } from "./workspace-gc-fixture.js";
+import {
+  admission,
+  client,
+  fixture,
+  type GcFixture,
+  placement,
+  policy,
+} from "./workspace-gc-fixture.js";
 
 function endRow(
   f: GcFixture,
@@ -17,7 +24,10 @@ function endRow(
 ): void {
   const { id, client: owner = client, kind = "check", workspaceKey = grant.workspaceKey } = row;
   expect(
-    f.store.acquire({ ...grant, id, client: owner, kind, workspaceKey, slot: id }, limits).granted,
+    f.store.acquire(
+      { ...grant, id, client: owner, kind, workspaceKey, slot: id, admission },
+      limits,
+    ).granted,
   ).toBe(true);
   expect(f.store.release(id, owner).changed).toBe(true);
   expect(f.store.markCleaned(id).changed).toBe(true);
@@ -62,7 +72,7 @@ function expectMatchedClaim(
   k: SandboxKind,
   key: string,
 ): void {
-  const claim = reuse.claimForReuse(c, k, key, `new-${c}-${k}-${key}`);
+  const claim = reuse.claimForReuse(c, k, key, `new-${c}-${k}-${key}`, placement);
   const wanted = expected.get(`${c}|${k}|${key}`);
   if (claim === undefined || wanted === undefined) {
     throw new Error("Missing reuse claim");
@@ -85,7 +95,9 @@ test("claims the newest ended donor, id breaking the endedAtS tie", () => {
   f.release("tie-a");
   f.release("tie-b");
   using db = new Database(f.path, { strict: true });
-  expect(reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next")).toEqual({
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toEqual({
     donorId: "tie-b",
     donorState: "released",
     endedAtS: 102,
@@ -103,7 +115,9 @@ test("an unadoptable newest donor blocks the key without falling back", () => {
   f.release("newest");
   using db = new Database(f.path, { strict: true });
   db.run("UPDATE leases SET tainted = 1 WHERE id = 'newest'");
-  expect(reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
 });
 
 // Kills: matching the donor on the workspace key alone, so a row belonging to
@@ -120,9 +134,9 @@ test("every claim matches the stored client, kind and key columns", () => {
       }
     }
   }
-  expect(reuse.claimForReuse("client-c", "check", "key-alpha", "x")).toBeUndefined();
-  expect(reuse.claimForReuse("client-a", "check", "no-such-key", "y")).toBeUndefined();
-  expect(reuse.claimForReuse("client-a", "check", "key-alpha", "again")).toBeUndefined();
+  expect(reuse.claimForReuse("client-c", "check", "key-alpha", "x", placement)).toBeUndefined();
+  expect(reuse.claimForReuse("client-a", "check", "no-such-key", "y", placement)).toBeUndefined();
+  expect(reuse.claimForReuse("client-a", "check", "key-alpha", "again", placement)).toBeUndefined();
 });
 
 // Kills: adopting a live lease or one whose unit cleanup never completed.
@@ -132,7 +146,9 @@ test("active and cleanup-pending rows are not donors", () => {
   f.acquire("pending");
   expect(f.store.release("pending", client).changed).toBe(true);
   using db = new Database(f.path, { strict: true });
-  expect(reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
 });
 
 // Kills: adopting a row whose workspace ownership was never proven.
@@ -142,7 +158,9 @@ test("a donor with workspaceOwned = 0 is never adopted", () => {
   f.release("unowned");
   using db = new Database(f.path, { strict: true });
   db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'unowned'");
-  expect(reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
 });
 
 // Kills: adopting a donor whose workspace_gc receipt is claimed, removing,
@@ -163,7 +181,7 @@ test.each(["claimed", "removing", "reaped", "absent"] as const)(
       db.run("INSERT INTO workspace_gc (leaseId, state, atS) VALUES ('donor', ?, 100)", [state]);
     }
     expect(
-      reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next"),
+      reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
     ).toBeUndefined();
   },
 );
@@ -175,7 +193,9 @@ test("a donor already moved to another lease is skipped", () => {
   f.release("donor");
   using db = new Database(f.path, { strict: true });
   db.run("UPDATE leases SET movedTo = 'other-lease' WHERE id = 'donor'");
-  expect(reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
 });
 
 // Kills: adopting while a legacy unit without proven ownership is live or
@@ -188,13 +208,19 @@ test("a live or uncleaned legacy unit blocks reuse until it is cleaned", () => {
   using db = new Database(f.path, { strict: true });
   db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'legacy'");
   const reuse = reuseOn(f, db);
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
   expect(f.store.release("legacy", client).changed).toBe(true);
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next")).toBeUndefined();
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toBeUndefined();
   expect(f.store.markCleaned("legacy").changed).toBe(true);
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next")).toMatchObject({
-    donorId: "donor",
-  });
+  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement)).toMatchObject(
+    {
+      donorId: "donor",
+    },
+  );
 });
 
 // Kills: adopting a preempted donor before its recorded expiry, or misrecording
@@ -203,7 +229,15 @@ test("preempted donors wait for recorded expiry; expired and preempted need reva
   using f = fixture();
   expect(
     f.store.acquire(
-      { ...grant, id: "preempted", client, slot: "s-p", ttlS: 5, workspaceKey: "k-preempt" },
+      {
+        ...grant,
+        id: "preempted",
+        client,
+        slot: "s-p",
+        ttlS: 5,
+        workspaceKey: "k-preempt",
+        admission,
+      },
       limits,
     ).granted,
   ).toBe(true);
@@ -212,28 +246,36 @@ test("preempted donors wait for recorded expiry; expired and preempted need reva
   endRow(f, { id: "released", workspaceKey: "k-release" });
   expect(
     f.store.acquire(
-      { ...grant, id: "expired", client, slot: "s-e", ttlS: 5, workspaceKey: "k-expire" },
+      {
+        ...grant,
+        id: "expired",
+        client,
+        slot: "s-e",
+        ttlS: 5,
+        workspaceKey: "k-expire",
+        admission,
+      },
       limits,
     ).granted,
   ).toBe(true);
   using db = new Database(f.path, { strict: true });
   const reuse = reuseOn(f, db);
-  expect(reuse.claimForReuse(client, "check", "k-preempt", "new-p")).toBeUndefined();
+  expect(reuse.claimForReuse(client, "check", "k-preempt", "new-p", placement)).toBeUndefined();
   f.advance(5);
   f.store.expireDue();
   expect(f.store.markCleaned("expired").changed).toBe(true);
-  expect(reuse.claimForReuse(client, "check", "k-preempt", "new-p")).toMatchObject({
+  expect(reuse.claimForReuse(client, "check", "k-preempt", "new-p", placement)).toMatchObject({
     donorId: "preempted",
     donorState: "preempted",
     endedAtS: 100,
     needsRevalidation: true,
   });
-  expect(reuse.claimForReuse(client, "check", "k-expire", "new-e")).toMatchObject({
+  expect(reuse.claimForReuse(client, "check", "k-expire", "new-e", placement)).toMatchObject({
     donorId: "expired",
     donorState: "expired",
     needsRevalidation: true,
   });
-  expect(reuse.claimForReuse(client, "check", "k-release", "new-r")).toMatchObject({
+  expect(reuse.claimForReuse(client, "check", "k-release", "new-r", placement)).toMatchObject({
     donorId: "released",
     donorState: "released",
     needsRevalidation: false,
@@ -287,14 +329,18 @@ test("the retention window is strict at its deadline and a failed claim writes n
         "SELECT endedAtS, expiresAtS, movedTo, adoptedAtS, tainted, needsRevalidation FROM leases WHERE id = ?",
       )
       .get(id);
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next")).toMatchObject({
-    donorId: "just-in-time",
-  });
+  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement)).toMatchObject(
+    {
+      donorId: "just-in-time",
+    },
+  );
   f.acquire("too-late");
   f.release("too-late");
   f.advance(10);
   const before = snapshot("too-late");
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next-2")).toBeUndefined();
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next-2", placement),
+  ).toBeUndefined();
   expect(snapshot("too-late")).toEqual(before);
   expect(db.query("SELECT COUNT(*) AS n FROM workspace_gc").get()).toEqual({ n: 0 });
 });
@@ -309,16 +355,18 @@ test("reuse claims hide donors from GC and GC receipts hide donors from reuse", 
   const scope = { client, retainS: policy.retainS };
   f.acquire("adopted");
   f.release("adopted");
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "new-a")?.donorId).toBe(
-    "adopted",
-  );
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "new-a", placement)?.donorId,
+  ).toBe("adopted");
   f.advance(10);
   expect(gc.claimRetained(scope, undefined)).toBeUndefined();
   f.acquire("gc-held");
   f.release("gc-held");
   f.advance(10);
   expect(gc.claimRetained(scope, undefined)).toMatchObject({ id: "gc-held" });
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "new-2")).toBeUndefined();
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "new-2", placement),
+  ).toBeUndefined();
   f.acquire("older");
   f.release("older");
   f.advance(1);
@@ -340,8 +388,12 @@ test("two claimants on separate handles take a donor exactly once", () => {
   using dbB = new Database(f.path, { strict: true });
   const reuseA = new WorkspaceReuseStore(dbA, () => f.now, policy);
   const reuseB = new WorkspaceReuseStore(dbB, () => f.now, policy);
-  expect(reuseA.claimForReuse(client, "check", grant.workspaceKey, "new-a")?.donorId).toBe("donor");
-  expect(reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b")).toBeUndefined();
+  expect(
+    reuseA.claimForReuse(client, "check", grant.workspaceKey, "new-a", placement)?.donorId,
+  ).toBe("donor");
+  expect(
+    reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b", placement),
+  ).toBeUndefined();
   expect(dbA.query("SELECT id, movedTo FROM leases WHERE id = 'donor'").get()).toEqual({
     id: "donor",
     movedTo: "new-a",
@@ -370,13 +422,15 @@ test("a claim under a held write lock raises SQLITE_BUSY, writes nothing, then w
     dbB.query("SELECT movedTo, adoptedAtS, needsRevalidation FROM leases WHERE id = 'donor'").get();
   const before = snapshot();
   dbA.run("BEGIN IMMEDIATE");
-  expect(() => reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b")).toThrow(
-    expect.objectContaining({ code: "SQLITE_BUSY" }),
-  );
+  expect(() =>
+    reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b", placement),
+  ).toThrow(expect.objectContaining({ code: "SQLITE_BUSY" }));
   expect(clocks).toBe(0);
   dbA.run("ROLLBACK");
   expect(snapshot()).toEqual(before);
-  expect(reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b")?.donorId).toBe("donor");
+  expect(
+    reuseB.claimForReuse(client, "check", grant.workspaceKey, "new-b", placement)?.donorId,
+  ).toBe("donor");
   expect(clocks).toBe(1);
 });
 
@@ -400,8 +454,11 @@ test("a donor ended before the reuse columns existed is never claimable", () => 
       { id: "b", tainted: 1 },
       { id: "c", tainted: 1 },
     ]);
-    expect(reuse.claimForReuse("d", "check", grant.workspaceKey, "next")).toBeUndefined();
-    expect(reuse.claimForReuse("c", "check", grant.workspaceKey, "next")).toBeUndefined();
+    // Give the legacy rows a placement so only the taint can refuse them.
+    db.run("UPDATE leases SET flavour = 'linux-container' WHERE id IN ('b', 'c')");
+    const legacy = { flavour: "linux-container", classId: "standard" };
+    expect(reuse.claimForReuse("d", "check", grant.workspaceKey, "next", legacy)).toBeUndefined();
+    expect(reuse.claimForReuse("c", "check", grant.workspaceKey, "next", legacy)).toBeUndefined();
     expect(db.query("SELECT movedTo, adoptedAtS FROM leases WHERE id = 'b'").get()).toEqual({
       movedTo: null,
       adoptedAtS: null,
@@ -416,11 +473,173 @@ test("a blank or donor-colliding target id is rejected", () => {
   f.release("donor");
   using db = new Database(f.path, { strict: true });
   const reuse = reuseOn(f, db);
-  expect(() => reuse.claimForReuse(client, "check", grant.workspaceKey, "")).toThrow(
+  expect(() => reuse.claimForReuse(client, "check", grant.workspaceKey, "", placement)).toThrow(
     "Invalid reuse target lease id",
   );
-  expect(() => reuse.claimForReuse(client, "check", grant.workspaceKey, " ")).toThrow(
+  expect(() => reuse.claimForReuse(client, "check", grant.workspaceKey, " ", placement)).toThrow(
     "Invalid reuse target lease id",
   );
-  expect(() => reuse.claimForReuse(client, "check", grant.workspaceKey, "donor")).toThrow("donor");
+  expect(() =>
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "donor", placement),
+  ).toThrow("donor");
+});
+
+// Kills: dropping `AND l.movedTo IS NULL` from NEWEST_DONOR, so the newest moved
+// row shadows the older unmoved donor and the claim fails outright.
+test("an older unmoved donor is selected when the newest donor was already moved", () => {
+  using f = fixture();
+  f.acquire("old");
+  f.release("old");
+  f.advance(1);
+  f.acquire("new");
+  f.release("new");
+  using db = new Database(f.path, { strict: true });
+  db.run("UPDATE leases SET movedTo = 'x' WHERE id = 'new'");
+  expect(
+    reuseOn(f, db).claimForReuse(client, "check", grant.workspaceKey, "next", placement),
+  ).toMatchObject({
+    donorId: "old",
+  });
+  expect(db.query("SELECT movedTo FROM leases WHERE id = 'old'").get()).toEqual({
+    movedTo: "next",
+  });
+});
+
+// Kills: a clean release that keeps movedTo or writes taint, and a release that
+// clears a claim it does not hold.
+test("releaseClaim restores only the claim it holds and stays reapable", () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.release("donor");
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId).toBe(
+    "donor",
+  );
+  reuse.releaseClaim("donor", "next", { tainted: false });
+  expect(
+    db
+      .query(
+        "SELECT movedTo, adoptedAtS, needsRevalidation, tainted FROM leases WHERE id = 'donor'",
+      )
+      .get(),
+  ).toEqual({ movedTo: null, adoptedAtS: null, needsRevalidation: null, tainted: null });
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next-2", placement)?.donorId,
+  ).toBe("donor");
+  reuse.releaseClaim("donor", "other", { tainted: true });
+  expect(db.query("SELECT movedTo, tainted FROM leases WHERE id = 'donor'").get()).toEqual({
+    movedTo: "next-2",
+    tainted: null,
+  });
+});
+
+// Kills: a tainted release that leaves the donor selectable, or that hides it
+// from ordinary GC, which owns the tree at the donor's original path.
+test("a tainted release is never claimable again but stays GC-eligible", () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.release("donor");
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement);
+  reuse.releaseClaim("donor", "next", { tainted: true });
+  expect(
+    db
+      .query(
+        "SELECT movedTo, adoptedAtS, needsRevalidation, tainted FROM leases WHERE id = 'donor'",
+      )
+      .get(),
+  ).toEqual({ movedTo: null, adoptedAtS: null, needsRevalidation: null, tainted: 1 });
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next-2", placement),
+  ).toBeUndefined();
+  f.advance(10);
+  expect(
+    f.store.workspaceGc.claimRetained({ client, retainS: policy.retainS }, undefined),
+  ).toMatchObject({ id: "donor" });
+});
+
+// Kills: a quarantined row that a claim or ordinary GC eligibility can still
+// select, double-owning the suspect tree.
+test("a quarantined donor is never selectable and invisible to ordinary GC", () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.release("donor");
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement);
+  reuse.markQuarantined("donor", "next");
+  expect(
+    db.query("SELECT movedTo, adoptedAtS, tainted FROM leases WHERE id = 'donor'").get(),
+  ).toEqual({ movedTo: ".quarantine", adoptedAtS: 100, tainted: 1 });
+  expect(
+    reuse.claimForReuse(client, "check", grant.workspaceKey, "next-2", placement),
+  ).toBeUndefined();
+  f.advance(10);
+  expect(
+    f.store.workspaceGc.claimRetained({ client, retainS: policy.retainS }, undefined),
+  ).toBeUndefined();
+  expect(
+    f.store.workspaceGc.claimQuarantined({ client, retainS: policy.retainS }, undefined),
+  ).toMatchObject({ id: "donor" });
+});
+
+// Kills: marking over an existing movedTo, which would orphan another lease's
+// claim bookkeeping.
+test("markLeaseQuarantined only marks a row with no claim on it", () => {
+  using f = fixture();
+  f.acquire("marked");
+  f.acquire("donor");
+  f.release("donor");
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  reuse.markLeaseQuarantined("marked");
+  expect(db.query("SELECT movedTo, tainted FROM leases WHERE id = 'marked'").get()).toEqual({
+    movedTo: ".quarantine",
+    tainted: 1,
+  });
+  db.run("UPDATE leases SET movedTo = 'other' WHERE id = 'donor'");
+  reuse.markLeaseQuarantined("donor");
+  expect(db.query("SELECT movedTo, tainted FROM leases WHERE id = 'donor'").get()).toEqual({
+    movedTo: "other",
+    tainted: null,
+  });
+});
+
+// Kills: reading a workspaces row that is gone or unparsable, or returning text
+// never parsed as a manifest.
+test("donorManifest parses the stored manifest or reports undefined", () => {
+  using f = fixture();
+  f.acquire("donor");
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  expect(reuse.donorManifest("donor")).toBeUndefined();
+  db.run(
+    "INSERT INTO workspaces (leaseId, manifest, ready, generation) VALUES ('donor', '[{\"p\":1}]', 1, 1)",
+  );
+  expect(reuse.donorManifest("donor")).toEqual([{ p: 1 }]);
+  db.run("UPDATE workspaces SET manifest = '{oops' WHERE leaseId = 'donor'");
+  expect(reuse.donorManifest("donor")).toBeUndefined();
+  f.release("donor");
+  expect(reuse.donorManifest("donor")).toBeUndefined();
+});
+
+// Kills: matching a donor on client, kind and key alone across placements.
+test("a donor is only claimed for the same flavour and class", () => {
+  using f = fixture();
+  endRow(f, { id: "donor" });
+  using db = new Database(f.path, { strict: true });
+  const reuse = reuseOn(f, db);
+  const key = grant.workspaceKey;
+  expect(
+    reuse.claimForReuse(client, "check", key, "n1", { ...placement, flavour: "macos-vm" }),
+  ).toBeUndefined();
+  expect(
+    reuse.claimForReuse(client, "check", key, "n2", { ...placement, classId: "class-b" }),
+  ).toBeUndefined();
+  expect(db.query("SELECT movedTo FROM leases WHERE id = 'donor'").get()).toEqual({
+    movedTo: null,
+  });
+  expect(reuse.claimForReuse(client, "check", key, "n3", placement)?.donorId).toBe("donor");
 });

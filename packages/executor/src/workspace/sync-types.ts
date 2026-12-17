@@ -97,7 +97,12 @@ export type WorkspaceUnprovenReason =
  */
 export type WorkspaceRevalidation =
   | { readonly verdict: "clean"; readonly manifest: readonly ManifestEntry[] }
-  | { readonly verdict: "drift"; readonly manifest: readonly ManifestEntry[] }
+  | {
+      readonly verdict: "drift";
+      readonly manifest: readonly ManifestEntry[];
+      /** On-disk paths the manifest cannot represent; the first sync must remove them. */
+      readonly stale?: readonly string[];
+    }
   | { readonly verdict: "tainted"; readonly reason: WorkspaceTaintReason; readonly path: string }
   | { readonly verdict: "unproven"; readonly reason: WorkspaceUnprovenReason };
 

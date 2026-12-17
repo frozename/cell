@@ -25,7 +25,7 @@ test("v8 migrates to three strict, tuple-scoped dependency tables", () => {
   `);
   const migrated = new LeaseStore(database.path, clock);
   try {
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 10 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
     expect(migrated.lookupLease(grant.id)).toMatchObject({ id: grant.id });
     const tables = db
       .query<{ name: string; sql: string }, []>(

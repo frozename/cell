@@ -47,6 +47,56 @@ export interface IsolationBackend {
    * it does not reject.
    */
   revalidateWorkspace?(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation>;
+  /**
+   * Renames the donor's tree to the new lease after a clean or drift
+   * revalidation: `<workspaceRoot>/<donorId>` to `<workspaceRoot>/<newLeaseId>`
+   * on a plain backend. A backend with a provisioned workspace slot pool binds
+   * the new lease to a slot and places the adopted tree inside it, so the tree
+   * stays under the slot's quota; `slot` names the admitted pool entry exactly
+   * as createWorkspace takes it. Same-device only: the implementation must
+   * fail on EXDEV or another device, must refuse an existing target, and must
+   * not follow links. Returns the adopted path, the same value createWorkspace
+   * would return for the new id. Never copies a tree. A helper that may still
+   * be running when this rejects must reject with WorkspaceMoveUnsettled.
+   */
+  adoptWorkspaceTree?(donorId: string, newLeaseId: string, slot?: string): Promise<string>;
+  /**
+   * Renames the lease's tree — wherever the backend places it — to
+   * `<workspaceRoot>/.quarantine/<leaseId>`, creating `.quarantine` mode 0700
+   * when missing, on the same device. Fails rather than copies on EXDEV or a
+   * different device. The `.quarantine` name is reserved: it is never a valid
+   * lease id. Rejects with WorkspaceMoveUnsettled when the helper may still be
+   * running.
+   */
+  quarantineWorkspaceTree?(leaseId: string): Promise<void>;
+  /** Same semantics as measureWorkspaceTree under `<workspaceRoot>/.quarantine`. */
+  measureQuarantinedTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
+  /** Same semantics as removeWorkspaceTree under `<workspaceRoot>/.quarantine`. */
+  removeQuarantinedTree?(leaseId: string): Promise<void>;
+  /**
+   * Sweeps only this lease id's staging residue and clears its publish marker,
+   * never a tree. Used for a donor whose tree was renamed away by adoption, so
+   * its own removal never runs. Idempotent; resolves when nothing is left.
+   */
+  sweepWorkspaceStage?(leaseId: string): Promise<void>;
+}
+
+/**
+ * A workspace tree move whose helper timed out or was killed before its exit
+ * was observed. The rename may still land afterwards, so a measurement taken
+ * now proves nothing about where the tree ends up.
+ */
+export class WorkspaceMoveUnsettled extends Error {
+  readonly moveUnsettled = true;
+}
+
+export function isMoveUnsettled(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "moveUnsettled" in error &&
+    error.moveUnsettled === true
+  );
 }
 
 /**

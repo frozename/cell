@@ -1,0 +1,757 @@
+{
+  "export.outputs": {
+    "defaults": {
+      "positive": {
+        "paths": [".cell-export/a.csv", ".cell-export/report.md"],
+        "maxBytes": 536870912,
+        "maxFiles": 1024
+      },
+      "negative": {
+        "over-bytes": {
+          "at": ["maxBytes"],
+          "value": 536870913
+        },
+        "over-files": {
+          "at": ["maxFiles"],
+          "value": 1025
+        },
+        "unsorted-paths": {
+          "at": ["paths"],
+          "value": [".cell-export/report.md", ".cell-export/a.csv"]
+        },
+        "duplicate-paths": {
+          "at": ["paths"],
+          "value": [".cell-export/a.csv", ".cell-export/a.csv"]
+        },
+        "escaping-path": {
+          "at": ["paths", 0],
+          "value": "../outside"
+        },
+        "outside-directory": {
+          "at": ["paths", 0],
+          "value": "src/main.ts"
+        },
+        "denied-filename": {
+          "at": ["paths", 0],
+          "value": ".cell-export/.env"
+        },
+        "managed-path": {
+          "at": ["paths", 0],
+          "value": ".cell-export/.git/config"
+        },
+        "empty-paths": {
+          "at": ["paths"],
+          "value": []
+        }
+      }
+    },
+    "lowered": {
+      "positive": {
+        "paths": [".cell-export/sample.csv"],
+        "maxBytes": 1048576,
+        "maxFiles": 8
+      },
+      "negative": {}
+    }
+  },
+  "export.plan-file": {
+    "file": {
+      "positive": {
+        "path": ".cell-export/sample.csv",
+        "sha256": "0a8b7aa80243032c27f0a988820048b3bc8ec77275076ac847e2387681b195af",
+        "size": 18
+      },
+      "negative": {
+        "nonhex-digest": {
+          "at": ["sha256"],
+          "value": "xyz"
+        },
+        "negative-size": {
+          "at": ["size"],
+          "value": -1
+        },
+        "over-size": {
+          "at": ["size"],
+          "value": 536870913
+        },
+        "denied-filename": {
+          "at": ["path"],
+          "value": ".cell-export/.env"
+        },
+        "managed-path": {
+          "at": ["path"],
+          "value": ".cell-export/node_modules/pkg/index.js"
+        }
+      }
+    }
+  },
+  "export.verb": {
+    "export-plan": {
+      "positive": "export-plan",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "hello"
+        }
+      }
+    },
+    "export-read": {
+      "positive": "export-read",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "acquire"
+        }
+      }
+    }
+  },
+  "export-plan.request": {
+    "plan": {
+      "positive": {
+        "verb": "export-plan",
+        "execToken": "$fixture-token",
+        "args": {}
+      },
+      "negative": {
+        "unexpected-args": {
+          "at": ["args"],
+          "extra": true
+        },
+        "read-verb": {
+          "at": ["verb"],
+          "value": "export-read"
+        }
+      }
+    }
+  },
+  "export-plan.response": {
+    "manifest": {
+      "positive": {
+        "files": [
+          {
+            "path": ".cell-export/a.csv",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 12
+          },
+          {
+            "path": ".cell-export/report.md",
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "size": 34
+          }
+        ],
+        "totalBytes": 46,
+        "totalFiles": 2
+      },
+      "negative": {
+        "total-mismatch": {
+          "at": ["totalBytes"],
+          "value": 47
+        },
+        "count-mismatch": {
+          "at": ["totalFiles"],
+          "value": 1
+        },
+        "unsorted-paths": {
+          "at": ["files", 1, "path"],
+          "value": ".cell-export/0.md"
+        },
+        "nonhex-digest": {
+          "at": ["files", 0, "sha256"],
+          "value": "xyz"
+        },
+        "denied-filename": {
+          "at": ["files", 0, "path"],
+          "value": ".cell-export/.npmrc"
+        }
+      }
+    },
+    "empty": {
+      "positive": {
+        "files": [],
+        "totalBytes": 0,
+        "totalFiles": 0
+      },
+      "negative": {
+        "nonzero-total": {
+          "at": ["totalFiles"],
+          "value": 1
+        }
+      }
+    }
+  },
+  "export-read.request": {
+    "selection": {
+      "positive": {
+        "verb": "export-read",
+        "execToken": "$fixture-token",
+        "args": {
+          "paths": [".cell-export/a.csv", ".cell-export/report.md"]
+        }
+      },
+      "negative": {
+        "empty-selection": {
+          "at": ["args", "paths"],
+          "value": []
+        },
+        "unsorted-paths": {
+          "at": ["args", "paths"],
+          "value": [".cell-export/report.md", ".cell-export/a.csv"]
+        },
+        "duplicate-paths": {
+          "at": ["args", "paths"],
+          "value": [".cell-export/a.csv", ".cell-export/a.csv"]
+        },
+        "outside-directory": {
+          "at": ["args", "paths", 0],
+          "value": "src/main.ts"
+        },
+        "denied-filename": {
+          "at": ["args", "paths", 0],
+          "value": ".cell-export/.env"
+        },
+        "unexpected-args": {
+          "at": ["args"],
+          "extra": true
+        }
+      }
+    }
+  },
+  "export-read.response": {
+    "body": {
+      "positive": {
+        "bytes": 2048,
+        "sha256": "eb2df4e8cb588c4142135e1754d1913bfbe3fecb1d2356b4a55ab26ffbd03d86"
+      },
+      "negative": {
+        "over-cap": {
+          "at": ["bytes"],
+          "value": 536870913
+        },
+        "nonhex-digest": {
+          "at": ["sha256"],
+          "value": "xyz"
+        }
+      }
+    }
+  },
+  "export.refusal": {
+    "over-cap": {
+      "positive": {
+        "condition": "over-cap",
+        "code": "quota"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "reject"
+        }
+      }
+    },
+    "undeclared-path": {
+      "positive": {
+        "condition": "undeclared-path",
+        "code": "reject"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "quota"
+        }
+      }
+    },
+    "symlink-escape": {
+      "positive": {
+        "condition": "symlink-escape",
+        "code": "reject"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "lease_invalid"
+        }
+      }
+    },
+    "hardlink": {
+      "positive": {
+        "condition": "hardlink",
+        "code": "reject"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "quota"
+        }
+      }
+    },
+    "credential-content": {
+      "positive": {
+        "condition": "credential-content",
+        "code": "reject"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "quota"
+        }
+      }
+    },
+    "lease-expired": {
+      "positive": {
+        "condition": "lease-expired",
+        "code": "lease_invalid"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "reject"
+        }
+      }
+    },
+    "lease-preempted": {
+      "positive": {
+        "condition": "lease-preempted",
+        "code": "preempted"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "lease_invalid"
+        }
+      }
+    },
+    "verb-not-granted": {
+      "positive": {
+        "condition": "verb-not-granted",
+        "code": "reject"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "unavailable"
+        }
+      }
+    },
+    "verb-not-implemented": {
+      "positive": {
+        "condition": "verb-not-implemented",
+        "code": "unavailable"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "reject"
+        }
+      }
+    },
+    "busy": {
+      "positive": {
+        "condition": "busy",
+        "code": "unavailable"
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["code"],
+          "value": "quota"
+        }
+      }
+    }
+  },
+  "export.refusal-condition": {
+    "over-cap": {
+      "positive": "over-cap",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "undeclared-path": {
+      "positive": "undeclared-path",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "symlink-escape": {
+      "positive": "symlink-escape",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "hardlink": {
+      "positive": "hardlink",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "credential-content": {
+      "positive": "credential-content",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "lease-expired": {
+      "positive": "lease-expired",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "lease-preempted": {
+      "positive": "lease-preempted",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "verb-not-granted": {
+      "positive": "verb-not-granted",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "verb-not-implemented": {
+      "positive": "verb-not-implemented",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    },
+    "busy": {
+      "positive": "busy",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "ExportTooLarge"
+        }
+      }
+    }
+  },
+  "export.scenario-name": {
+    "undeclared-path": {
+      "positive": "undeclared-path",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "size-cap": {
+      "positive": "size-cap",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "count-cap": {
+      "positive": "count-cap",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "hardlink": {
+      "positive": "hardlink",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "symlink-escape": {
+      "positive": "symlink-escape",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "digest-match": {
+      "positive": "digest-match",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    },
+    "lease-expired": {
+      "positive": "lease-expired",
+      "negative": {
+        "not-a-member": {
+          "at": [],
+          "value": "sample"
+        }
+      }
+    }
+  },
+  "export.scenario": {
+    "undeclared-path": {
+      "positive": {
+        "name": "undeclared-path",
+        "verb": "export-read",
+        "refusal": {
+          "condition": "undeclared-path",
+          "code": "reject"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        },
+        "selected": [".cell-export/a.csv", ".cell-export/notes.txt"]
+      },
+      "negative": {
+        "wrong-condition": {
+          "at": ["refusal", "condition"],
+          "value": "symlink-escape"
+        },
+        "within-declaration": {
+          "at": ["declaration", "paths"],
+          "value": [".cell-export/a.csv", ".cell-export/notes.txt"]
+        }
+      }
+    },
+    "size-cap": {
+      "positive": {
+        "name": "size-cap",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "over-cap",
+          "code": "quota"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv", ".cell-export/report.md"],
+          "maxBytes": 32,
+          "maxFiles": 1024
+        },
+        "plan": {
+          "files": [
+            {
+              "path": ".cell-export/a.csv",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 12
+            },
+            {
+              "path": ".cell-export/report.md",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 34
+            }
+          ],
+          "totalBytes": 46,
+          "totalFiles": 2
+        }
+      },
+      "negative": {
+        "unexpected-refusal": {
+          "at": ["refusal"],
+          "value": {
+            "condition": "busy",
+            "code": "unavailable"
+          }
+        },
+        "under-cap": {
+          "at": ["declaration", "maxBytes"],
+          "value": 64
+        }
+      }
+    },
+    "count-cap": {
+      "positive": {
+        "name": "count-cap",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "over-cap",
+          "code": "quota"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv", ".cell-export/b.csv", ".cell-export/c.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 2
+        },
+        "plan": {
+          "files": [
+            {
+              "path": ".cell-export/a.csv",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 12
+            },
+            {
+              "path": ".cell-export/b.csv",
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "size": 12
+            },
+            {
+              "path": ".cell-export/c.csv",
+              "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "size": 12
+            }
+          ],
+          "totalBytes": 36,
+          "totalFiles": 3
+        }
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["refusal", "code"],
+          "value": "reject"
+        },
+        "within-cap": {
+          "at": ["declaration", "maxFiles"],
+          "value": 4
+        }
+      }
+    },
+    "hardlink": {
+      "positive": {
+        "name": "hardlink",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "hardlink",
+          "code": "reject"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv", ".cell-export/linked.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        },
+        "layout": [
+          {
+            "path": ".cell-export/a.csv",
+            "type": "file"
+          },
+          {
+            "path": ".cell-export/linked.csv",
+            "type": "hardlink"
+          }
+        ]
+      },
+      "negative": {
+        "no-hardlink": {
+          "at": ["layout", 1, "type"],
+          "value": "file"
+        },
+        "wrong-verb": {
+          "at": ["verb"],
+          "value": "export-read"
+        }
+      }
+    },
+    "symlink-escape": {
+      "positive": {
+        "name": "symlink-escape",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "symlink-escape",
+          "code": "reject"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv", ".cell-export/alias.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        },
+        "layout": [
+          {
+            "path": ".cell-export/a.csv",
+            "type": "file"
+          },
+          {
+            "path": ".cell-export/alias.csv",
+            "type": "symlink",
+            "link": "/outside"
+          }
+        ]
+      },
+      "negative": {
+        "missing-refusal": {
+          "at": ["refusal"]
+        },
+        "wrong-verb": {
+          "at": ["verb"],
+          "value": "export-read"
+        },
+        "contained-link": {
+          "at": ["layout", 1, "link"],
+          "value": "a.csv"
+        }
+      }
+    },
+    "lease-expired": {
+      "positive": {
+        "name": "lease-expired",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "lease-expired",
+          "code": "lease_invalid"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        }
+      },
+      "negative": {
+        "wrong-code": {
+          "at": ["refusal", "code"],
+          "value": "reject"
+        }
+      }
+    },
+    "digest-match": {
+      "positive": {
+        "name": "digest-match",
+        "verb": "export-read",
+        "declaration": {
+          "paths": [".cell-export/sample.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        },
+        "planned": {
+          "path": ".cell-export/sample.csv",
+          "sha256": "0a8b7aa80243032c27f0a988820048b3bc8ec77275076ac847e2387681b195af",
+          "size": 18
+        },
+        "read": {
+          "bytes": 2048,
+          "sha256": "eb2df4e8cb588c4142135e1754d1913bfbe3fecb1d2356b4a55ab26ffbd03d86"
+        }
+      },
+      "negative": {
+        "missing-planned": {
+          "at": ["planned"]
+        },
+        "missing-read": {
+          "at": ["read"]
+        }
+      }
+    }
+  }
+}

@@ -14,12 +14,14 @@ export * from "./control-plane.js";
 export { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
+export * from "./export.js";
 export {
   type EpochS,
   EpochSSchema,
   FLAVOUR_HOST_OS,
   FLAVOUR_OS,
   FlavourSchema,
+  hasKindVerbs,
   isKindPreemptibility,
   isOfferedKind,
   LeaseIdSchema,
