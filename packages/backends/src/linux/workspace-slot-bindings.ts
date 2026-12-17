@@ -11,52 +11,43 @@ interface SlotBindingResult {
 }
 
 /**
- * Binds a lease to its slot, matching an explicitly requested slot against the pool. `create`
- * also materializes the slot's workspace directory and, if that fails on a binding this call
- * created, releases it again: a persisted binding with no owned GC row to remove it would hold
- * the slot forever, and the slot would never be reused. A binding that already existed is never
- * forgotten, because dropping it would strand the live workspace tree; when `create` finds a
- * pre-existing binding whose directory is missing — provisioning never finished — it creates
- * that directory exclusively, so the returned path is one this call or a proven earlier call
- * created. An existing directory still fails, per the create contract. The admitted slot may be
- * held by another lease, held under a quarantine, or carry a crashed lease's residue, so — like
- * a fresh createWorkspace — a `create: false` bind falls back to any free slot. A lease whose
- * quarantine moved its binding into a hold has no binding here: the hold is a separate record,
- * so a fresh createWorkspace binds a different free slot instead of reusing the held one.
+ * Binds a lease to its slot, matching an explicitly requested slot against the pool, and
+ * materializes the slot's workspace directory. If that mkdir fails on a binding this call
+ * created, the binding is released again: a persisted binding with no owned GC row to remove
+ * it would hold the slot forever, and the slot would never be reused. A binding that already
+ * existed is never forgotten, because dropping it would strand the live workspace tree; when
+ * a pre-existing binding's directory is missing — provisioning never finished — it is created
+ * exclusively, so the returned path is one this call or a proven earlier call created. An
+ * existing directory still fails, per the create contract. The admitted slot may be held by
+ * another lease, held under a quarantine, or carry a crashed lease's residue: the bind refuses
+ * it, and the caller's fresh retry binds any free slot instead. A lease whose quarantine moved
+ * its binding into a hold has no binding here: the hold is a separate record, so a fresh
+ * createWorkspace binds a different free slot instead of reusing the held one.
+ *
+ * An explicitly requested slot goes through the allocation under the slots lock, so a lease
+ * whose binding still stands while its tree is parked under quarantine — the window a failed
+ * hold write leaves — has that binding converted into the hold instead of completing it: the
+ * call refuses the slot, and the caller's fresh retry lands elsewhere.
  */
 export async function bindLeaseSlot(
   slots: WorkspaceSlots,
   leaseId: string,
   slot: string | undefined,
-  create: boolean,
 ): Promise<SlotBindingResult> {
-  if (slot === undefined) return await allocateSlot(slots, leaseId, undefined, create);
-  const existing = await slots.binding(leaseId);
-  if (existing !== undefined) {
-    if (existing.slot !== slot) throw new Error("lease is bound to another workspace slot");
-    if (create) await makeSlotWorkspace(slots, leaseId, existing, false);
-    return { binding: existing, created: false };
-  }
-  if (!slots.owns(slot)) throw new Error("workspace slot is not in the configured pool");
-  if (!create) {
-    try {
-      return await slots.allocate(leaseId, slot);
-    } catch {
-      // The admitted slot is held, unprovisioned, or carries residue: try any free slot.
-      return await allocateSlot(slots, leaseId, undefined, false);
-    }
-  }
-  return await allocateSlot(slots, leaseId, slot, create);
+  if (slot === undefined) return await allocateSlot(slots, leaseId, undefined);
+  const result = await slots.allocate(leaseId, slot);
+  if (result.binding.slot !== slot) throw new Error("lease is bound to another workspace slot");
+  await makeSlotWorkspace(slots, leaseId, result.binding, result.created);
+  return result;
 }
 
 async function allocateSlot(
   slots: WorkspaceSlots,
   leaseId: string,
   slot: string | undefined,
-  create: boolean,
 ): Promise<SlotBindingResult> {
   const result = await slots.allocate(leaseId, slot);
-  if (create) await makeSlotWorkspace(slots, leaseId, result.binding, result.created);
+  await makeSlotWorkspace(slots, leaseId, result.binding, result.created);
   return result;
 }
 

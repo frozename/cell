@@ -157,7 +157,6 @@ export class WorkspaceSlots {
   private readonly path: string;
   private readonly internals: WorkspaceSlotInternals;
   private queue: Promise<unknown> = Promise.resolve();
-  private holdsMigrated = false;
 
   constructor(
     root: string,
@@ -198,12 +197,13 @@ export class WorkspaceSlots {
    * binding whose lease has a tree parked under quarantine becomes a hold on that lease's
    * slot, so the lease is free to bind a different slot and the held slot stays excluded.
    * An unreadable quarantine state keeps the record as it stands, the fail-closed direction:
-   * a bound slot is never handed out.
+   * a bound slot is never handed out. A migration that cannot run leaves the record in its
+   * legacy shape, so the next read retries it: only a migration that actually ran writes
+   * the holds field.
    */
-  private async read(): Promise<SlotRecord> {
+  private async read(): Promise<DecodedRecord> {
     const record = await this.readRaw();
-    if (record.holdsPresent || this.holdsMigrated || this.internals.quarantined === undefined)
-      return record;
+    if (record.holdsPresent || this.internals.quarantined === undefined) return record;
     const moved: [string, string][] = [];
     for (const [leaseId, slot] of Object.entries(record.bindings)) {
       try {
@@ -212,7 +212,6 @@ export class WorkspaceSlots {
         return record;
       }
     }
-    this.holdsMigrated = true;
     if (moved.length === 0) return record;
     const heldLeases = new Set(moved.map(([, leaseId]) => leaseId));
     const bindings: Record<string, string> = {};
@@ -220,14 +219,33 @@ export class WorkspaceSlots {
       if (!heldLeases.has(leaseId)) bindings[leaseId] = slot;
     const holds = { ...record.holds };
     for (const [slot, leaseId] of moved) holds[slot] = leaseId;
-    const migrated: SlotRecord = { bindings, holds };
+    const migrated: DecodedRecord = { bindings, holds, holdsPresent: true };
     await this.write(migrated);
     return migrated;
   }
 
-  private async write(record: SlotRecord): Promise<void> {
-    const contents = `${JSON.stringify({ bindings: record.bindings, holds: record.holds })}\n`;
+  private async write(record: DecodedRecord): Promise<void> {
+    // A record that never migrated keeps its legacy shape — no holds field — so a
+    // later read still runs the migration; only a migration that ran writes holds.
+    const contents = `${JSON.stringify(
+      record.holdsPresent
+        ? { bindings: record.bindings, holds: record.holds }
+        : { bindings: record.bindings },
+    )}\n`;
+    let firstDirectory = false;
+    try {
+      await confinedIO<Promise<Stats>, []>(this.root, this.directory, stat);
+    } catch (error) {
+      if (isMissing(error)) firstDirectory = true;
+      else throw error;
+    }
     await confinedIO(this.root, this.directory, mkdir, { recursive: true, mode: 0o700 });
+    if (firstDirectory) {
+      // The directory entry for the slots root must reach the disk before the first
+      // record inside it: fsync the parent directory, best effort like the record
+      // directory's own sync below.
+      await this.syncDirectory(this.root).catch(() => undefined);
+    }
     // A unique suffix keeps a crash leftover from ever colliding with a later writer's
     // temporary record; the stale sweep removes leftovers older than the committed record.
     const temporary = `${this.directory}/${BINDINGS_FILE}.${randomUUID()}`;
@@ -258,20 +276,15 @@ export class WorkspaceSlots {
     }
     // The directory fsync is best effort: the rename has already succeeded, and failing the
     // write on a filesystem that refuses a directory sync would misreport a committed record.
-    await this.syncDirectory().catch(() => undefined);
+    await this.syncDirectory(this.directory).catch(() => undefined);
   }
 
-  private async syncDirectory(): Promise<void> {
-    const directory = await confinedIO<Promise<FileHandle>, [string]>(
-      this.root,
-      this.directory,
-      open,
-      "r",
-    );
+  private async syncDirectory(directory: string): Promise<void> {
+    const handle = await confinedIO<Promise<FileHandle>, [string]>(this.root, directory, open, "r");
     try {
-      await directory.sync();
+      await handle.sync();
     } finally {
-      await directory.close();
+      await handle.close();
     }
   }
 
@@ -392,9 +405,13 @@ export class WorkspaceSlots {
         readonly created: boolean;
       }> => {
         await this.sweepStaleRecords();
-        const record = await this.read();
+        let record = await this.read();
         const existing = record.bindings[leaseId];
-        if (existing !== undefined) return { binding: this.layout(existing), created: false };
+        if (existing !== undefined) {
+          if (!(await this.parkedUnderQuarantine(leaseId)))
+            return { binding: this.layout(existing), created: false };
+          record = await this.holdStaleBinding(record, leaseId, existing);
+        }
         if (slot !== undefined && Object.values(record.bindings).includes(slot))
           throw new Error("workspace slot is already bound to another lease");
         if (slot !== undefined && record.holds[slot] !== undefined)
@@ -416,6 +433,41 @@ export class WorkspaceSlots {
         return { binding: layout, created: true };
       },
     );
+  }
+
+  /**
+   * Defense in depth against a failed hold write after a proven quarantine rename:
+   * the record still binds this lease to the slot its parked tree charges. Completes
+   * the hold conversion under the slots lock — the same write the quarantine path
+   * attempts — so a fresh binding lands in a different slot. If the conversion write
+   * fails this throws, and the node does not serve this lease from this slot.
+   */
+  private async holdStaleBinding(
+    record: DecodedRecord,
+    leaseId: string,
+    slot: string,
+  ): Promise<DecodedRecord> {
+    const bindings: Record<string, string> = {};
+    for (const [id, bound] of Object.entries(record.bindings))
+      if (id !== leaseId) bindings[id] = bound;
+    const converted: DecodedRecord = {
+      bindings,
+      holds: { ...record.holds, [slot]: leaseId },
+      holdsPresent: true,
+    };
+    await this.write(converted);
+    return converted;
+  }
+
+  /**
+   * True when this lease's tree is parked under quarantine while its binding still
+   * stands — the window a failed hold write leaves behind. Without the quarantine
+   * seam there is nothing to probe, and the record's binding stands as written; the
+   * removal and sweep guards keep that window closed on the backend's side.
+   */
+  private async parkedUnderQuarantine(leaseId: string): Promise<boolean> {
+    if (this.internals.quarantined === undefined) return false;
+    return await this.internals.quarantined(leaseId);
   }
 
   /** Creates the slot's staging directory. Provisioning owns the slot directory itself. */
@@ -452,7 +504,11 @@ export class WorkspaceSlots {
       const bindings: Record<string, string> = {};
       for (const [id, bound] of Object.entries(record.bindings))
         if (id !== leaseId) bindings[id] = bound;
-      await this.write({ bindings, holds: { ...record.holds, [slot]: leaseId } });
+      await this.write({
+        bindings,
+        holds: { ...record.holds, [slot]: leaseId },
+        holdsPresent: true,
+      });
     });
   }
 
@@ -484,7 +540,7 @@ export class WorkspaceSlots {
         holds[slot] = holder;
       }
       if (!removed) return;
-      await this.write({ bindings: record.bindings, holds });
+      await this.write({ bindings: record.bindings, holds, holdsPresent: true });
     });
   }
 
@@ -524,7 +580,7 @@ export class WorkspaceSlots {
         if (id !== donorId && id !== adopterId) bindings[id] = bound;
       }
       bindings[adopterId] = slot;
-      await this.write({ bindings, holds: record.holds });
+      await this.write({ bindings, holds: record.holds, holdsPresent: record.holdsPresent });
       return layout;
     });
   }
@@ -558,7 +614,7 @@ export class WorkspaceSlots {
       const bindings: Record<string, string> = {};
       for (const [id, slot] of Object.entries(record.bindings))
         if (id !== leaseId) bindings[id] = slot;
-      await this.write({ bindings, holds: record.holds });
+      await this.write({ bindings, holds: record.holds, holdsPresent: record.holdsPresent });
     });
   }
 

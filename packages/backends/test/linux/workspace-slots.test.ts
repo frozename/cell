@@ -410,6 +410,42 @@ test("a crash between the temporary write and the rename leaves the record untou
   }
 });
 
+// Kills: a legacy migration that failed once never retrying — the write-back must keep
+// the record in its legacy shape until the migration has actually run, so the next read
+// runs the migration instead of reading a holds-stripped record as migrated.
+test("a legacy migration that fails is retried on the next read", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const directory = join(state.root, "workspaces", ".cell-slots");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "bindings.json");
+    await writeFile(path, `${JSON.stringify({ bindings: { keeper: "slot-0" } })}\n`);
+    let probeFails = true;
+    const direct = new WorkspaceSlots(join(state.root, "workspaces"), slots, {
+      quarantined: (leaseId: string): Promise<boolean> =>
+        probeFails
+          ? Promise.reject(new Error("quarantine state unreadable"))
+          : Promise.resolve(leaseId === "keeper"),
+    });
+    // The first read fails the probe: the record stays fail-closed and is written back
+    // in its legacy shape — no holds field — so the migration runs again on the next read.
+    await direct.allocate("fresh", "slot-1");
+    const afterFirst = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    expect("holds" in afterFirst).toBe(false);
+    expect(afterFirst["bindings"]).toEqual({ keeper: "slot-0", fresh: "slot-1" });
+    // With the probe readable, the next read migrates the legacy binding into a hold.
+    probeFails = false;
+    await direct.allocate("other");
+    expect(JSON.parse(await readFile(path, "utf8"))).toEqual({
+      bindings: { fresh: "slot-1", other: "slot-2" },
+      holds: { "slot-0": "keeper" },
+    });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: stale bindings temporary records piling up forever, and a sweep that removes
 // records the committed record does not prove stale — or anything outside the slots root.
 test("allocate sweeps only temporary records older than the committed record", async () => {

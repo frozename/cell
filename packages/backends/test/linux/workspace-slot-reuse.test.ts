@@ -1,7 +1,7 @@
 import { WorkspaceAdoptionPreChange } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { cleanup, fakeStorageProber, harness, rejectionReason } from "./harness.js";
@@ -560,6 +560,116 @@ test("a quarantine purge releases only the hold it owns", async () => {
     expect(await rejectionReason(backend.createWorkspace("x", "slot-1"))).toContain("held");
     await backend.removeQuarantinedTree("other");
     expect(await record(state.root)).toEqual({ bindings: {}, holds: {} });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the write-failure window the quarantine rename leaves behind — the rename lands,
+// the hold write fails, and the record still binds the lease to the slot its parked tree
+// charges. The next allocation must convert that binding into the hold and land the fresh
+// workspace in a different slot; while the record's directory stays unwritable the conversion
+// write fails, and the allocation fails closed instead of serving the lease from the slot.
+test("a fresh workspace after a failed hold write converts the binding into the hold first", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  const slotsDirectory = join(state.root, "workspaces", ".cell-slots");
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const parent = join(state.root, "workspaces");
+    await backend.createWorkspace("keeper", "slot-0");
+    await writeFile(join(parent, "slot-0", "workspace", "keep"), "kept");
+    // The record's directory goes unwritable: the quarantine rename lands, but the hold
+    // write fails, leaving the binding on the slot the project still charges.
+    await chmod(slotsDirectory, 0o500);
+    expect(await caught(() => backend.quarantineWorkspaceTree("keeper"))).toBeInstanceOf(Error);
+    // Fail closed while the directory stays unwritable: the conversion write fails, and the
+    // node does not serve this lease from the slot the parked tree charges.
+    expect(await caught(() => backend.createWorkspace("keeper"))).toBeInstanceOf(Error);
+    await chmod(slotsDirectory, 0o700);
+    // The record still shows the failed window: the binding stands, no hold, tree parked.
+    expect(await record(state.root)).toEqual({ bindings: { keeper: "slot-0" }, holds: {} });
+    expect(await Bun.file(join(parent, ".quarantine", "keeper", "keep")).text()).toBe("kept");
+    // The fresh provisioning converts the stale binding into the hold and lands elsewhere.
+    expect(await backend.createWorkspace("keeper")).toBe(join(parent, "slot-1", "workspace"));
+    expect(await record(state.root)).toEqual({
+      bindings: { keeper: "slot-1" },
+      holds: { "slot-0": "keeper" },
+    });
+    // The hold fences slot-0 until the purge proves the removal, then frees it.
+    expect(await rejectionReason(backend.createWorkspace("next", "slot-0"))).toContain("held");
+    await backend.removeQuarantinedTree("keeper");
+    expect(await record(state.root)).toEqual({ bindings: { keeper: "slot-1" }, holds: {} });
+    expect(await backend.createWorkspace("next", "slot-0")).toBe(
+      join(parent, "slot-0", "workspace"),
+    );
+  } finally {
+    await chmod(slotsDirectory, 0o700).catch(() => undefined);
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a purge that releases the hold before the removal is proven — a failed removal
+// would then free a slot the parked tree still charges, the r8 defect on the GC path.
+test("a failed quarantine purge keeps the hold until the removal is proven", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const parent = join(state.root, "workspaces");
+    await backend.createWorkspace("keeper", "slot-0");
+    await writeFile(join(parent, "slot-0", "workspace", "keep"), "kept");
+    await backend.quarantineWorkspaceTree("keeper");
+    // The removal helper fails: the hold must survive the failed purge, and the
+    // quarantined tree stays parked and charged.
+    await writeFile(join(parent, "tree-rm-fail"), "");
+    expect(await caught(() => backend.removeQuarantinedTree("keeper"))).toBeInstanceOf(Error);
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: { "slot-0": "keeper" } });
+    expect(await Bun.file(join(parent, ".quarantine", "keeper", "keep")).text()).toBe("kept");
+    await rm(join(parent, "tree-rm-fail"));
+    // The retry proves the removal and ends the hold.
+    await backend.removeQuarantinedTree("keeper");
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: {} });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: the reclaim guards fencing a slot twice — once by the hold and again by the
+// lease's fresh binding — so a stuck quarantine strands two slots per lease instead of
+// one. Once the hold is recorded the hold, not the binding, fences the slot: the sweep and
+// the removal reclaim the re-bound workspace with its tree, while the crash-window test
+// pins the other direction (quarantined, no hold recorded: the binding stays).
+test("a recorded hold fences its slot once and the re-bound workspace is reclaimed", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const parent = join(state.root, "workspaces");
+    await backend.createWorkspace("taker", "slot-0");
+    await writeFile(join(parent, "slot-0", "workspace", "keep"), "kept");
+    await backend.quarantineWorkspaceTree("taker");
+    // The normal path: the hold replaced the binding, and the fresh workspace re-bound
+    // a different slot.
+    expect(await backend.createWorkspace("taker")).toBe(join(parent, "slot-1", "workspace"));
+    // The sweep reclaims the re-bound binding once the tree is proven absent: the
+    // hold on slot-0 is already recorded, so the guard does not double-fence.
+    await rm(join(parent, "slot-1", "workspace"), { recursive: true });
+    await backend.sweepWorkspaceStage("taker");
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: { "slot-0": "taker" } });
+    // The same holds for a removal of the re-bound workspace: the binding is forgotten
+    // with its tree, and slot-1 is free for the next lease.
+    expect(await backend.createWorkspace("taker")).toBe(join(parent, "slot-1", "workspace"));
+    await writeFile(join(parent, "slot-1", "workspace", "mine"), "mine");
+    await backend.removeWorkspaceTree("taker");
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: { "slot-0": "taker" } });
+    expect(await backend.createWorkspace("next", "slot-1")).toBe(
+      join(parent, "slot-1", "workspace"),
+    );
+    // The hold still fences slot-0 until the purge proves the removal.
+    expect(await rejectionReason(backend.createWorkspace("other", "slot-0"))).toContain("held");
+    await backend.removeQuarantinedTree("taker");
+    expect(await record(state.root)).toEqual({ bindings: { next: "slot-1" }, holds: {} });
   } finally {
     await cleanup(state.root);
   }

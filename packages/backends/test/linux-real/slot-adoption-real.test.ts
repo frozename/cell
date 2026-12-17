@@ -39,7 +39,7 @@ const slotAdoptionTest = realPodmanTest(ready && slotHandoverReady);
 const secondProject = Number.parseInt(readEnv("CELL_REAL_QUOTA_SLOT_B_PROJECT") ?? "", 10);
 const pairHandoverReady =
   slotHandoverReady && Number.isSafeInteger(secondProject) && secondProject > 0;
-const pairAdoptionTest = realPodmanTest(pairHandoverReady);
+const pairAdoptionTest = realPodmanTest(ready && pairHandoverReady);
 if (ready && slotHandoverReady && !pairHandoverReady) {
   console.error(
     `real cross-slot adoption test: skipped — set CELL_REAL_QUOTA_SLOT_B_PROJECT to a second, ` +

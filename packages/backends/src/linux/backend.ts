@@ -259,7 +259,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await makeWorkspaceDirectory(workspace);
       return workspace;
     }
-    return (await bindLeaseSlot(this.slots, leaseId, slot, true)).binding.workspace;
+    return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
@@ -395,7 +395,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     // the direct createUnit path has no owned GC row, so a refused unit must release the
     // binding it created and its workspace itself, or the slot is held with nothing able to
     // free it. A binding that already existed is never dropped.
-    const { binding, created } = await bindLeaseSlot(this.slots, args.leaseId, undefined, true);
+    const { binding, created } = await bindLeaseSlot(this.slots, args.leaseId, undefined);
     try {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
@@ -730,8 +730,11 @@ export class LinuxContainerBackend implements IsolationBackend {
   async removeWorkspaceTree(leaseId: string): Promise<void> {
     this.diskBudgets.delete(leaseId);
     await this.workspaceRemoval.remove(leaseId, this.workspaceStagingTimeoutMs);
-    // The tree is gone. A lease with a tree parked under quarantine still charges its slot's
-    // project, so its binding — the slot's hold — stays until that tree is purged too.
+    // The tree is gone. A lease with a tree parked under quarantine and no hold recorded
+    // for it — the crash window between the quarantine rename and the hold write — keeps
+    // its binding: the slot's project still charges the parked tree. Once the hold is
+    // recorded the hold, not the binding, fences the slot, and a workspace the lease
+    // re-bound elsewhere is forgotten with its tree.
     await forgetUnlessQuarantined(this.slots, this.workspaceRemoval, leaseId);
   }
   revalidateWorkspace(request: WorkspaceRevalidationRequest): Promise<WorkspaceRevalidation> {

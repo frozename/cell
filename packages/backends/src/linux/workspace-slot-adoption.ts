@@ -100,9 +100,13 @@ async function adoptIntoSlot(
 
 /**
  * Ends a slot binding's hold when the lease's tree is proven absent and nothing is parked
- * under quarantine for it. Any doubt — an unreadable tree, a parked quarantine, no binding —
- * keeps the hold: freeing a slot the project still charges would let the next lease land on
- * usage it cannot see.
+ * under quarantine for it without a hold recorded. Any doubt — an unreadable tree, a parked
+ * quarantine with no hold on the lease's account, no binding — keeps the binding: freeing a
+ * slot the project still charges would let the next lease land on usage it cannot see. A
+ * recorded hold fences the quarantined slot on its own, so a workspace the lease re-bound
+ * elsewhere is reclaimed with its tree instead of stranding a second slot per stuck
+ * quarantine; the crash window between the quarantine rename and the hold write — quarantined
+ * and no hold recorded — stays protected.
  */
 export async function reclaimStaleSlotBinding(
   slots: WorkspaceSlots | undefined,
@@ -112,14 +116,20 @@ export async function reclaimStaleSlotBinding(
   if (slots === undefined) return;
   if ((await slots.binding(leaseId)) === undefined) return;
   if ((await workspaceRemoval.measure(leaseId)) !== undefined) return;
-  if (await workspaceRemoval.hasQuarantinedTree(leaseId)) return;
+  if (
+    (await workspaceRemoval.hasQuarantinedTree(leaseId)) &&
+    (await slots.heldSlot(leaseId)) === undefined
+  )
+    return;
   await slots.forget(leaseId);
 }
 
 /**
- * Forgets a removed lease's binding. A lease with a tree parked under quarantine still
- * charges its slot's project, so its binding — the slot's hold — stays until that tree is
- * purged too; the purge's own removal ends the hold.
+ * Forgets a removed lease's binding. A lease with a tree parked under quarantine and no hold
+ * recorded for it — the crash window between the quarantine rename and the hold write — keeps
+ * its binding: the slot's project still charges the parked tree. Once the hold is recorded the
+ * hold, not the binding, fences the slot, and a workspace the lease re-bound elsewhere is
+ * forgotten with its tree; the purge's own removal ends the hold.
  */
 export async function forgetUnlessQuarantined(
   slots: WorkspaceSlots | undefined,
@@ -127,7 +137,11 @@ export async function forgetUnlessQuarantined(
   leaseId: string,
 ): Promise<void> {
   if (slots === undefined) return;
-  if (await workspaceRemoval.hasQuarantinedTree(leaseId)) return;
+  if (
+    (await workspaceRemoval.hasQuarantinedTree(leaseId)) &&
+    (await slots.heldSlot(leaseId)) === undefined
+  )
+    return;
   await slots.forget(leaseId);
 }
 
@@ -136,7 +150,7 @@ export async function forgetUnlessQuarantined(
  * between the proven removal and the hold release leaves the hold in place; the retry ends it.
  * A lease that re-bound to another slot after its quarantine may still carry a binding whose
  * tree is gone; the reclaim ends that one too, and only with its tree proven absent and nothing
- * parked under quarantine for it.
+ * parked under quarantine for it without a hold recorded.
  */
 export async function removeQuarantinedTreeAction(
   slots: WorkspaceSlots | undefined,
