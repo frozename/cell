@@ -219,7 +219,10 @@ slotQuotaTest(
     leases.add(leaseId);
     const backend = makeBackend([{ name: SLOT_NAME, project }], workspaces);
     // The write runs past the byte limit so the kernel refuses it with EDQUOT; the fill size
-    // follows the operator's limit, so a modest slot keeps the host bounded either way.
+    // follows the operator's limit, so a modest slot keeps the host bounded either way. The fill
+    // needs no alignment with the limit: ext4 stops the write per page and XFS can stop it up to
+    // one write reservation short, and the saturation window covers both stop points whatever
+    // the operator's hard limit is aligned to.
     const fillBlocks = Math.ceil((quota.hardBytes + 4 * 1024 * 1024) / 64 / 1024);
     // The operator's slot directory and its limits stay untouched: only the workspace tree
     // and the binding this test created are removed.

@@ -197,16 +197,30 @@ export function slotQuotaMatchesBudget(
 export const SLOT_DIRECTORY_OVERHEAD_INODES = 2;
 
 /**
+ * The documented ceiling on one XFS buffered write's delalloc quota reservation. XFS reserves the
+ * quota for a buffered write's whole remaining range and refuses the whole write when the
+ * reservation fails, so a workload stopped by EDQUOT can leave the project up to one reservation
+ * short of the hard limit. XFS caps the reservation at the filesystem's write I/O size (1 MiB by
+ * default); this ceiling covers that bound with margin, and the byte saturation window widens by
+ * it on XFS only. On a slot whose hard byte limit is smaller than the widening, every non-zero
+ * exit would classify as quota — a documented cost of the all-or-nothing reservation, bounded by
+ * the slot's own size.
+ */
+export const XFS_WRITE_RESERVATION_SLACK_BYTES = 4 * 1024 * 1024;
+
+/**
  * True when the workspace tree's measured usage shows a slot's project quota reached its hard
  * limit. The kernel refuses a write that would pass the hard limit, so a workload stopped with
- * EDQUOT leaves the project at the limit — but the slot directory and the staging directory hold
- * the overhead outside the measured tree: two project inodes, and on a filesystem that charges
- * directory blocks to the project (ext4) up to two filesystem blocks. The saturation window
- * therefore reaches from the hard limit down by one block of measurement slack plus that
- * overhead, and a workload stopped with EDQUOT on either axis classifies as the quota code
- * rather than its own error text. A hard limit of zero — or, on the inode axis, of no more than
- * the directory overhead — is no usable limit and never saturates, and an unusable measurement
- * saturates nothing.
+ * EDQUOT leaves the project at, or short of, the limit. Where short depends on the filesystem's
+ * reservation granularity: ext4 reserves delalloc per page and stops within one page, while XFS
+ * reserves the write's whole remaining range all or nothing and can stop up to one write
+ * reservation short. The saturation window therefore reaches from the hard limit down by one
+ * block of measurement slack, plus the directory blocks the slot's own directories charge to the
+ * project on a block-charged filesystem (ext4), plus — on XFS, when the reader reports the XFS
+ * statfs magic — one write reservation. The inode axis needs no such widening: the inode limit
+ * is charged per name, never per range. A hard limit of zero — or, on the inode axis, of no more
+ * than the directory overhead — is no usable limit and never saturates, and an unusable
+ * measurement saturates nothing.
  */
 export function slotQuotaSaturated(
   quota: SlotProjectQuota | undefined,
@@ -214,9 +228,12 @@ export function slotQuotaSaturated(
 ): boolean {
   if (quota === undefined || usage === undefined) return false;
   const blockBytes = quota.blockBytes ?? SLOT_QUOTA_BLOCK_TOLERANCE_BYTES;
-  // One block of measurement slack, plus the directory blocks the two overhead directories
-  // charge to the project on a block-charged filesystem.
-  const bytesSlack = blockBytes * (1 + SLOT_DIRECTORY_OVERHEAD_INODES);
+  // One block of measurement slack, the directory blocks the two overhead directories charge to
+  // the project on a block-charged filesystem, and on XFS one buffered write's delalloc
+  // reservation, which the kernel can refuse whole and short of the hard limit.
+  const bytesSlack =
+    blockBytes * (1 + SLOT_DIRECTORY_OVERHEAD_INODES) +
+    (quota.xfs === true ? XFS_WRITE_RESERVATION_SLACK_BYTES : 0);
   const bytes =
     quota.hardBytes !== undefined &&
     quota.hardBytes > 0 &&

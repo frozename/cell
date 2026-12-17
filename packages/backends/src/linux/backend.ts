@@ -591,9 +591,9 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   /**
    * Best-effort post-execution check: a workspace over the lease budget, or a workload that exited
-   * non-zero with the bound slot's quota saturated — measured workspace usage within one filesystem
-   * block of the hard limit, because the kernel stopped its write — means a breach. An unusable
-   * measurement reports nothing rather than failing the invocation.
+   * non-zero with the bound slot's quota saturated — measured workspace usage inside the
+   * saturation window the quota docs state, because the kernel stopped its write — means a
+   * breach. An unusable measurement reports nothing rather than failing the invocation.
    */
   private async workspaceQuotaBreached(
     leaseId: string,

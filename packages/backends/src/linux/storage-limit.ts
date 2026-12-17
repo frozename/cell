@@ -111,26 +111,37 @@ export async function readSlotProjectAttrs(
  * reader cannot tell the two apart. With a soft limit set, the number read here lets writes
  * continue to the hard limit until the grace period expires, and the overrun is caught only
  * after the fact by the budget breach check.
+ *
+ * `xfs` is true when the slot's filesystem reports the XFS statfs magic, false for every other
+ * filesystem. XFS reserves a buffered write's delalloc quota for the write's whole remaining
+ * range and refuses the whole write when the reservation fails, so the saturation measurement
+ * widens its byte window by one write reservation on XFS.
  */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
   readonly hardInodes: number | undefined;
   readonly blockBytes?: number;
+  readonly xfs?: boolean;
 }
 
 /** The statfs fields the slot limit reader consumes; a filesystem statfs result satisfies it. */
 interface SlotStatfs {
+  readonly type: number;
   readonly bsize: number;
   readonly frsize: number;
   readonly blocks: number;
   readonly files: number;
 }
 
+/** The XFS statfs magic (XFS_SUPER_MAGIC), reported for every XFS filesystem. */
+const XFS_STATFS_MAGIC = 0x58465342;
+
 /** The hard limits a statfs result reports for the directory's project. */
 interface StatfsLimits {
   readonly blockBytes: number;
   readonly hardBytes: number;
   readonly hardInodes: number;
+  readonly xfs: boolean;
 }
 
 /**
@@ -147,7 +158,7 @@ function statfsHardLimits(stats: SlotStatfs): StatfsLimits | undefined {
   const hardBytes = stats.blocks * blockBytes;
   if (hardBytes === 0 || !Number.isSafeInteger(hardBytes)) return undefined;
   if (!Number.isSafeInteger(stats.files) || stats.files === 0) return undefined;
-  return { blockBytes, hardBytes, hardInodes: stats.files };
+  return { blockBytes, hardBytes, hardInodes: stats.files, xfs: stats.type === XFS_STATFS_MAGIC };
 }
 
 /**
@@ -259,11 +270,7 @@ export function createSlotQuotaReader(
       : undefined;
     // A slot missing both axes proves no limit at all and fails closed like an unreadable read.
     if (hardBytes === undefined && hardInodes === undefined) return undefined;
-    return {
-      hardBytes,
-      hardInodes,
-      blockBytes: limits.blockBytes,
-    };
+    return { hardBytes, hardInodes, blockBytes: limits.blockBytes, xfs: limits.xfs };
   };
 }
 

@@ -628,6 +628,44 @@ test("a workload stopped by the byte quota on a block-charged directory filesyst
   }
 });
 
+// Kills: the byte saturation window sized for ext4's per-page reservation only, so a workload
+// stopped by XFS's all-or-nothing delalloc reservation — which can fail a write up to one write
+// reservation short of the hard limit — reports its own error text instead of quota.
+test("a workload stopped short of the limit by an XFS write reservation is reported as quota", async () => {
+  const state = await harness({
+    workspaceSlots: [{ name: "slot-0", project: 101 }],
+    workspaceSync: true,
+    internals: {
+      storageProber: slotProber({
+        hardBytes: 64 * 1024 * 1024,
+        hardInodes: 4096,
+        blockBytes: 4096,
+        xfs: true,
+      }),
+    },
+  });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"), { recursive: true });
+    const workspace = await state.backend.createWorkspace("lease-a", "slot-0");
+    const unit = await state.backend.createLease({
+      leaseId: "lease-a",
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // Stands in for XFS refusing a whole buffered write whose delalloc reservation failed: the
+    // write stops up to one write reservation short of the hard limit, here 1 MiB below it,
+    // far outside the three-block window ext4's per-page reservation needs.
+    await writeFile(join(state.root, "workspaces", "tree-stats"), "d 8:1 2 8\nf 8:2 1 129016\n");
+    await writeFile(join(state.root, "exec-fail"), "");
+    const result = await execLease(unit);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the directory-overhead slack widened so far that an ordinary failure just beyond it is
 // reported as quota.
 test("an ordinary failure beyond the directory overhead is not reported as quota", async () => {

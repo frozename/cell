@@ -138,6 +138,7 @@ test("the slot quota reader reports the project's hard limits", async () => {
       hardBytes: 262_144 * 4096,
       hardInodes: 4096,
       blockBytes: 4096,
+      xfs: false,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -163,6 +164,7 @@ test("the slot quota reader falls back to bsize when frsize is zero", async () =
       hardBytes: 262_144 * 4096,
       hardInodes: 4096,
       blockBytes: 4096,
+      xfs: false,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -298,6 +300,7 @@ test("the slot quota reader detects a missing limit per axis", async () => {
       hardBytes: undefined,
       hardInodes: 4096,
       blockBytes: 4096,
+      xfs: false,
     });
     // The byte-only project: its inode axis reports the filesystem's own count, which matches
     // the reference, and its byte axis is the project's real limit.
@@ -315,6 +318,7 @@ test("the slot quota reader detects a missing limit per axis", async () => {
       hardBytes: 262_144 * 4096,
       hardInodes: undefined,
       blockBytes: 4096,
+      xfs: false,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -347,6 +351,7 @@ test("the slot quota reader treats a varying inode count as missing", async () =
       hardBytes: 262_144 * 4096,
       hardInodes: undefined,
       blockBytes: 4096,
+      xfs: false,
     });
   } finally {
     await rm(root, { recursive: true, force: true });
