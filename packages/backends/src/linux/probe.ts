@@ -131,9 +131,11 @@ export class LinuxProbe {
   /**
    * Per-slot verification: every configured slot must name a project ID, its directory must exist
    * and carry that same project ID with the inherit flag (read without privilege), and the prober
-   * must report positive hard block and inode limits for that project. A zero hard limit is no
-   * limit, so it fails the slot just like a missing one. A missing directory is never accepted,
-   * even when an ancestor carries quota.
+   * must report positive block and inode limits for that project. statfs reports the soft limit
+   * whenever one is set, so the operator requirement is unset soft limits (`bsoft=isoft=0`); the
+   * reported numbers are then the hard limits. A zero limit is no limit, so it fails the slot
+   * just like a missing one. A missing directory is never accepted, even when an ancestor carries
+   * quota.
    */
   private async slotQuotaRefusal(): Promise<LinuxBackendProbe | undefined> {
     const slots = this.options.workspaceSlots;

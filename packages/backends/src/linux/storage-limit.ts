@@ -64,10 +64,13 @@ export function parseLsattrProjectLine(output: string): SlotProjectAttrs | undef
 
 /**
  * Reads a slot directory's project ID and inherit flag without privilege: `lsattr -p -d` asks
- * the kernel for the directory's project xattr (FS_IOC_FSGETXATTR), which any user allowed to
- * read the directory may issue — no CAP_SYS_ADMIN and no quota tool. A missing directory, a
- * filesystem that does not report project attributes, a missing binary, or output that does not
- * parse all yield undefined, and the probe fails the slot closed.
+ * the kernel for the directory's project xattr (FS_IOC_FSGETXATTR) and its flag bits
+ * (FS_IOC_GETFLAGS), both of which any user allowed to read the directory may issue — no
+ * CAP_SYS_ADMIN and no quota tool. Note that XFS reports the `P` inherit flag from the flag
+ * string only on kernel 5.13 and later, where the XFS flag ioctls were unified with the fileattr
+ * layer; on older XFS kernels the flag never appears and every slot fails closed. A missing
+ * directory, a filesystem that does not report project attributes, a missing binary, or output
+ * that does not parse all yield undefined, and the probe fails the slot closed.
  */
 export async function readSlotProjectAttrs(
   directory: string,
@@ -97,10 +100,17 @@ export async function readSlotProjectAttrs(
 }
 
 /**
- * The hard limits a slot's project quota carries. Undefined means absent or unreadable. A zero
- * hard limit is no limit, not a budget of zero. blockBytes is the filesystem block size the hard
- * limits were derived in — the granularity a budget comparison and a saturation measurement can
- * agree on — and stays undefined for a prober that does not report it.
+ * The limits a slot's project quota carries, as `statfs` reports them. Undefined means absent or
+ * unreadable. A zero limit is no limit, not a budget of zero. blockBytes is the filesystem block
+ * size the limits were derived in — the granularity a budget comparison and a saturation
+ * measurement can agree on — and stays undefined for a prober that does not report it.
+ *
+ * These are the project's hard limits only when both soft limits are unset, which provisioning
+ * must guarantee (`bsoft=isoft=0`): `statfs` reports the soft limit whenever one is set — XFS
+ * answers `soft ? soft : hard`, ext4 the lesser non-zero of soft and hard — and a rootless
+ * reader cannot tell the two apart. With a soft limit set, the number read here lets writes
+ * continue to the hard limit until the grace period expires, and the overrun is caught only
+ * after the fact by the budget breach check.
  */
 export interface SlotProjectQuota {
   readonly hardBytes: number | undefined;
@@ -124,10 +134,11 @@ interface StatfsLimits {
 }
 
 /**
- * The hard limits a statfs result reports: XFS, and ext4 mounted with prjquota, report the
- * project's block and inode hard limits as f_blocks * f_bsize and f_files. A zero block or file
- * count is never a real limit; a project without a hard limit reports the filesystem's own size,
- * which the caller detects by comparison.
+ * The limits a statfs result reports for the directory's project: XFS, and ext4 mounted with
+ * prjquota, report the project's block limit as f_blocks * f_bsize and its inode limit as
+ * f_files — the soft limit when one is set, the hard limit otherwise. A zero block or file count
+ * is never a real limit; a project without a limit reports the filesystem's own size, which the
+ * caller detects by comparison.
  */
 function statfsHardLimits(stats: SlotStatfs): StatfsLimits | undefined {
   // frsize is the fundamental block size; a filesystem reporting it zero falls back to bsize.
@@ -186,12 +197,17 @@ async function statfsLimits(
 }
 
 /**
- * Builds a reader of a slot's project quota hard limits: statfs on the slot directory reports
- * the hard limits of the project the directory carries on XFS and on ext4 mounted with prjquota,
- * and neither read needs privilege. The directory must first carry the pool's project with the
- * inherit flag, or the statfs would report another project's limits or none. A result equal to
- * the filesystem's own statfs — what a project without a hard limit reports — or a zero limit is
- * treated as missing, and every unreadable step fails the slot closed.
+ * Builds a reader of a slot's project quota limits: statfs on the slot directory reports the
+ * project's limits on XFS and on ext4 mounted with prjquota, and neither read needs privilege.
+ * The directory must first carry the pool's project with the inherit flag, or the statfs would
+ * report another project's limits or none. A result equal to the filesystem's own statfs — what
+ * a project without a limit reports — or a zero limit is treated as missing, and every
+ * unreadable step fails the slot closed.
+ *
+ * `statfs` reports the project's soft limit whenever one is set and the hard limit otherwise, and
+ * a rootless reader cannot distinguish the two. The reader therefore treats the reported number
+ * as enforced only under the operator requirement documented in the storage docs: provisioning
+ * leaves both soft limits unset (`bsoft=isoft=0`), so the reported number is the hard limit.
  */
 export function createSlotQuotaReader(
   deps: SlotQuotaReaderDeps,
@@ -225,11 +241,12 @@ export function createSlotQuotaReader(
 }
 
 /**
- * Reads the hard block and inode limits provisioning assigned to a slot's project quota,
+ * Reads the block and inode limits provisioning assigned to a slot's project quota,
  * rootlessly: statfs on the slot directory reports the project's limits on XFS and on ext4
- * mounted with prjquota, and the directory's project attributes are read with lsattr. A directory
- * that does not carry the pool's project, a project without a hard limit, a zero limit, or any
- * unreadable step yields undefined, and the caller fails the slot closed.
+ * mounted with prjquota — the soft limit when one is set, which is why provisioning must leave
+ * both soft limits at zero — and the directory's project attributes are read with lsattr. A
+ * directory that does not carry the pool's project, a project without a limit, a zero limit, or
+ * any unreadable step yields undefined, and the caller fails the slot closed.
  */
 export const readSlotProjectQuota = createSlotQuotaReader({
   statfs: (path) => statfs(path),
