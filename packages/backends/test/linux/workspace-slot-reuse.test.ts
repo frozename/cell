@@ -609,6 +609,43 @@ test("a fresh workspace after a failed hold write converts the binding into the 
   }
 });
 
+// Kills: an alreadyHeld check that counts any lease's hold instead of this lease's own.
+// Lease B has a recorded hold; lease A sits in the failed-hold-write window — its tree is
+// parked, it has no hold, and its binding still names the slot that tree charges. B's hold
+// must not pass for A's: A's fresh workspace converts its stale binding into A's own hold
+// and lands in a slot that is neither bound nor held.
+test("another lease's hold never stands in for this lease's missing hold", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  const slotsDirectory = join(state.root, "workspaces", ".cell-slots");
+  try {
+    await provision(state.root);
+    const backend = state.backend;
+    const parent = join(state.root, "workspaces");
+    await backend.createWorkspace("lease-b", "slot-0");
+    await backend.quarantineWorkspaceTree("lease-b");
+    expect(await record(state.root)).toEqual({ bindings: {}, holds: { "slot-0": "lease-b" } });
+    await backend.createWorkspace("lease-a", "slot-1");
+    await writeFile(join(parent, "slot-1", "workspace", "keep"), "kept");
+    await chmod(slotsDirectory, 0o500);
+    expect(await caught(() => backend.quarantineWorkspaceTree("lease-a"))).toBeInstanceOf(Error);
+    await chmod(slotsDirectory, 0o700);
+    expect(await record(state.root)).toEqual({
+      bindings: { "lease-a": "slot-1" },
+      holds: { "slot-0": "lease-b" },
+    });
+    expect(await Bun.file(join(parent, ".quarantine", "lease-a", "keep")).text()).toBe("kept");
+    expect(await backend.createWorkspace("lease-a")).toBe(join(parent, "slot-2", "workspace"));
+    expect(await record(state.root)).toEqual({
+      bindings: { "lease-a": "slot-2" },
+      holds: { "slot-0": "lease-b", "slot-1": "lease-a" },
+    });
+    expect(await Bun.file(join(parent, ".quarantine", "lease-a", "keep")).text()).toBe("kept");
+  } finally {
+    await chmod(slotsDirectory, 0o700).catch(() => undefined);
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a purge that releases the hold before the removal is proven — a failed removal
 // would then free a slot the parked tree still charges, the r8 defect on the GC path.
 test("a failed quarantine purge keeps the hold until the removal is proven", async () => {

@@ -61,7 +61,7 @@ function watchSyncs(
   synced: SyncedHandle[],
   shouldReject?: (entry: SyncedHandle) => boolean,
 ): SyncWatch {
-  const original = prototype.sync;
+  const original = Reflect.get(prototype, "sync");
   const spy = spyOn(prototype, "sync").mockImplementation(async function (this: FileHandle) {
     const info = await this.stat();
     const entry = { dev: info.dev, ino: info.ino, directory: info.isDirectory() };
@@ -535,67 +535,123 @@ test("allocate sweeps only temporary records older than the committed record", a
   }
 });
 
-// Kills: the parent-directory fsync that never ran. The slots root is the confinement
-// boundary, not a child of itself, so the confined sync refused it and the catch swallowed
-// the refusal: the first record committed while the root directory entry stayed unsynced.
-// The root is synced now — against its own parent — and only the first creation does so.
-test("the first record write syncs the slots root itself, and only the first", async () => {
+// Kills: the parent-directory fsync that never ran, and a sync aimed at the wrong
+// directory. The slots root is the confinement boundary, not a child of itself, so the
+// confined sync refused it and the catch swallowed the refusal: the first record committed
+// while the .cell-slots entry inside the root stayed unsynced. The root itself is synced
+// now — the synced handle's inode is the root's — and once a record has committed, a later
+// write no longer syncs it.
+test("the first record write syncs the slots root itself, and a committed record stops it", async () => {
   const state = await harness({ ...pool, workspaceSync: true });
   try {
     await provision(state.root);
     const workspaces = join(state.root, "workspaces");
-    // Every sync the writer performs goes through FileHandle.prototype.sync: the slots
-    // root on the first creation, the record file, and the record directory.
-    const probe = await open(workspaces, "r");
-    const prototype = Object.getPrototypeOf(probe) as FileHandle;
-    await probe.close();
-    const spy = spyOn(prototype, "sync");
+    const root = await stat(await realpath(workspaces));
+    const synced: SyncedHandle[] = [];
+    const watch = watchSyncs(await fileHandlePrototype(workspaces), synced);
     try {
       const direct = new WorkspaceSlots(workspaces, slots);
       await direct.allocate("lease-a", "slot-0");
-      // The first creation syncs three things: the slots root, the record file and the
-      // record directory — the root entry must reach the disk before the record inside.
-      expect(spy).toHaveBeenCalledTimes(3);
-      // A later write syncs only the record and its directory: the root entry is durable
-      // by then, so the root is not synced again.
+      // The root entry must reach the disk before the first record inside it.
+      expect(directorySyncs(synced, root)).toHaveLength(1);
+      // A later write finds the committed record: the root entry is durable by then.
       await direct.allocate("lease-b", "slot-1");
-      expect(spy).toHaveBeenCalledTimes(5);
+      expect(directorySyncs(synced, root)).toHaveLength(1);
       expect(await bindings(state.root)).toEqual({ "lease-a": "slot-0", "lease-b": "slot-1" });
     } finally {
-      spy.mockRestore();
+      watch.restore();
     }
   } finally {
     await cleanup(state.root);
   }
 });
 
-// Kills: the same swallowed refusal from the other side. A root the writer cannot open —
-// here a root that is itself a symlink, which the direct O_NOFOLLOW open refuses — must
-// fail the first write with the open's own errno instead of committing the record silently.
-test("a root the writer cannot sync fails the first write instead of hiding it", async () => {
-  const base = await mkdtemp(join(tmpdir(), "cell-slot-root-sync-"));
+// Kills: a root sync that runs only once, and a swallowed sync error inside it. When the
+// root's own fsync fails after the mkdir, the write must fail with nothing committed, and
+// because no record committed, the next writer must perform the root sync before it commits
+// — deciding from the freshly created directory instead would skip it forever after.
+test("a failed root sync fails the write, and the next writer retries the sync", async () => {
+  const state = await harness({ ...pool, workspaceSync: true });
+  try {
+    await provision(state.root);
+    const workspaces = join(state.root, "workspaces");
+    const root = await stat(await realpath(workspaces));
+    const synced: SyncedHandle[] = [];
+    let failures = 1;
+    const watch = watchSyncs(await fileHandlePrototype(workspaces), synced, (entry) => {
+      if (!(entry.directory && entry.dev === root.dev && entry.ino === root.ino)) return false;
+      if (failures === 0) return false;
+      failures -= 1;
+      return true;
+    });
+    try {
+      const direct = new WorkspaceSlots(workspaces, slots);
+      const refused = await direct.allocate("lease-a", "slot-0").catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(Error);
+      expect((refused as Error).message).toContain("injected directory sync failure");
+      expect(directorySyncs(synced, root)).toHaveLength(1);
+      // Nothing was committed: the failed write stopped at the root sync, before the record.
+      expect(await readdir(join(workspaces, ".cell-slots"))).toEqual([]);
+      // The .cell-slots directory exists now, but no record committed: the retry syncs the
+      // root again, and only then commits.
+      await direct.allocate("lease-a", "slot-0");
+      expect(directorySyncs(synced, root)).toHaveLength(2);
+      expect(await bindings(state.root)).toEqual({ "lease-a": "slot-0" });
+    } finally {
+      watch.restore();
+    }
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a symlinked workspace root refused at the first write. The rest of the backend
+// resolves a provisioned root that sits behind a symlink, so the root sync resolves it too
+// and syncs the real directory instead of refusing the link.
+test("a symlinked root's first write succeeds and syncs the real directory", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "cell-slot-root-sync-")));
   try {
     const real = join(base, "real");
     await mkdir(real);
     for (const slot of slots) await mkdir(join(real, slot));
     const link = join(base, "link");
     await symlink(real, link);
-    const direct = new WorkspaceSlots(link, slots);
-    // The refusal is the direct open's errno (ELOOP on Linux, ENOTDIR on macOS) — never
-    // the confinement error the broken path threw, and never silence.
-    const refused = await direct.allocate("lease-a", "slot-0").catch((error: unknown) => error);
-    expect(refused).toBeInstanceOf(Error);
-    const code = (refused as NodeJS.ErrnoException).code;
-    expect(code === "ELOOP" || code === "ENOTDIR").toBe(true);
-    // Nothing was committed: the failed write stopped at the root sync, before the record.
-    expect(await readdir(join(real, ".cell-slots"))).toEqual([]);
-    // The next writer on a root it can sync commits the record normally.
-    const next = new WorkspaceSlots(real, slots);
-    await next.allocate("lease-a", "slot-0");
+    const target = await stat(real);
+    const synced: SyncedHandle[] = [];
+    const watch = watchSyncs(await fileHandlePrototype(real), synced);
+    try {
+      const direct = new WorkspaceSlots(link, slots);
+      expect((await direct.allocate("lease-a", "slot-0")).created).toBe(true);
+      expect(directorySyncs(synced, target)).toHaveLength(1);
+    } finally {
+      watch.restore();
+    }
     expect(JSON.parse(await readFile(join(real, ".cell-slots", "bindings.json"), "utf8"))).toEqual({
       bindings: { "lease-a": "slot-0" },
       holds: {},
     });
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+// Kills: a root that is not a directory being written through. A root that is a plain
+// file, directly or behind a symlink, refuses the first write and commits nothing.
+test("a root that is not a directory refuses the first write", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "cell-slot-root-sync-")));
+  try {
+    const file = join(base, "file");
+    await writeFile(file, "not a directory\n");
+    const link = join(base, "link");
+    await symlink(file, link);
+    for (const root of [file, link]) {
+      const refused = await new WorkspaceSlots(root, slots)
+        .allocate("lease-a", "slot-0")
+        .catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(Error);
+    }
+    expect((await readdir(base)).sort()).toEqual(["file", "link"]);
+    expect(await readFile(file, "utf8")).toBe("not a directory\n");
   } finally {
     await rm(base, { recursive: true, force: true });
   }
