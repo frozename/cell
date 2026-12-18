@@ -262,8 +262,8 @@ export class LeaseStore {
         }),
       );
       if (lease !== null) {
-        // The insert trigger predates the ownership journal; this first journal
-        // write commits or rolls back with the insert.
+        // Satisfy the legacy insert trigger, but commit the grant as unowned.
+        // Only successful workspace creation or adoption records ownership.
         this.db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = ?", [lease.id]);
         events.push(this.emit(lease, "acquire", now));
         return { granted: true, lease };

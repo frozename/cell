@@ -87,9 +87,8 @@ const STALE_CLAIM = `
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
   AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
-  AND NOT EXISTS (SELECT 1 FROM leases AS t WHERE t.id = l.movedTo
-    AND (t.state = 'active' OR t.cleanupPending = 1
-      OR (t.workspaceOwned = 0 AND t.movedTo IS NULL)))
+  AND (t.id IS NULL OR (t.state <> 'active' AND t.cleanupPending = 0
+    AND (t.workspaceOwned = 1 OR t.movedTo IS NOT NULL OR targetGc.state = 'absent')))
   AND ${noInflightMove("l.id, l.movedTo")}
   AND NOT ${LEGACY_BLOCKER}`;
 
@@ -118,7 +117,7 @@ export type InterruptedAdoption = GcCandidate & { readonly donors: readonly stri
 export type StaleClaim = Position & {
   readonly lease: StoredLease;
   readonly target: string;
-  readonly tainted: boolean;
+  readonly taintOnRelease: boolean;
 };
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
@@ -263,18 +262,26 @@ export class WorkspaceGcStore {
   nextStaleClaim(scope: GcScope, after: Position | undefined): StaleClaim | undefined {
     const row = this.db
       .query<Record<string, unknown>, Params>(
-        `SELECT l.* FROM leases AS l WHERE ${STALE_CLAIM}
-          AND (l.endedAtS, l.id) > ($end, $after)
+        `SELECT l.*, CASE WHEN t.workspaceOwned = 0 AND t.movedTo IS NULL
+            AND targetGc.state = 'absent' AND l.tainted IS NOT 1 THEN 0 ELSE 1 END AS taintOnRelease
+          FROM leases AS l
+          LEFT JOIN leases AS t ON t.id = l.movedTo
+          LEFT JOIN workspace_gc AS targetGc ON targetGc.leaseId = t.id
+          WHERE ${STALE_CLAIM} AND (l.endedAtS, l.id) > ($end, $after)
         ORDER BY l.endedAtS, l.id LIMIT 1`,
       )
       .get({ ...scope, now: this.clock(), ...cursor(after) });
     if (row === null) return undefined;
     const target = row["movedTo"];
-    const tainted = row["tainted"];
-    if (!isText(target) || (tainted !== null && tainted !== 0 && tainted !== 1))
-      throw new Error("Invalid reuse claim target");
+    if (!isText(target)) throw new Error("Invalid reuse claim target");
     const lease = parseLease(row);
-    return { id: lease.id, endedAtS: endedAt(row), lease, target, tainted: tainted === 1 };
+    return {
+      id: lease.id,
+      endedAtS: endedAt(row),
+      lease,
+      target,
+      taintOnRelease: row["taintOnRelease"] !== 0,
+    };
   }
 
   /** The donor's tree is at neither of its own paths: the rename landed or the tree is gone. */
@@ -372,34 +379,15 @@ export class WorkspaceGcStore {
   }
 
   /**
-   * An orphan that measured absent means the rename never landed: its donors'
-   * claims are released in the same transaction. Donor-side evidence is the only
-   * taint source; without it each donor returns to ordinary reuse and GC.
+   * An absent orphan's receipt hands its donor claims to the stale-claim pass.
+   * Keep the claims until that pass checks the donors' own paths.
    */
   prepareOrphanRemoval(
     id: string,
     scope: GcScope,
     measurement?: { readonly usage: WorkspaceTreeUsage | undefined },
   ): WorkspaceTreeUsage | undefined {
-    return immediate(this.db, () => {
-      const usage = this.prepare(id, scope, measurement, INTERRUPTED_ADOPTION);
-      if (usage === undefined && measurement !== undefined && measurement.usage === undefined) {
-        for (const donor of this.donorsOf(id)) {
-          this.db.run(
-            `UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL
-              WHERE id = ? AND movedTo = ?`,
-            [donor, id],
-          );
-          const row = this.db
-            .query<{ readonly tainted: unknown }, [string]>(
-              "SELECT tainted FROM leases WHERE id = ?",
-            )
-            .get(donor);
-          if (row?.tainted === 1) this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
-        }
-      }
-      return usage;
-    });
+    return immediate(this.db, () => this.prepare(id, scope, measurement, INTERRUPTED_ADOPTION));
   }
 
   private prepare(

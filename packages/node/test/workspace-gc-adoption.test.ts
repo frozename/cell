@@ -76,6 +76,22 @@ test("a crashed claim target stays treeless and its donor stays selectable", asy
   );
 });
 
+// Kills: persisting a newly acquired lease as owned until a provisioning path runs.
+test("a newer unprovisioned lease cannot donate after restart, even before GC", () => {
+  using f = fixture();
+  f.acquire("donor");
+  f.release("donor");
+  f.advance(1);
+  f.acquireUnprovisioned("treeless");
+  f.release("treeless");
+  f.restart();
+  expect(
+    f.store
+      .workspaceReuse(policy)
+      .claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId,
+  ).toBe("donor");
+});
+
 // Kills: treating a modern lease's provisioning window as a legacy unit and
 // blocking every donor claim behind it.
 test("an unowned lease with a stored grant does not block reuse as legacy", () => {
@@ -145,7 +161,7 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   f.trees.set("donor", usage);
   f.trees.set("target", { bytes: 8, inodes: 1 });
   await collectWorkspaces(f.options);
-  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
+  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: 1 });
   // The adopter's own tree is never measured or removed through the donor.
   expect(f.removals).not.toContain("target");
   f.advance(10);
@@ -154,17 +170,28 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   expect(f.trees.has("donor")).toBe(false);
 });
 
-// Kills: dropping a journaled donor-side verdict when the stale claim is released.
-test("a leaked claim keeps its journaled donor taint", async () => {
+// Kills: dropping a journaled donor-side verdict when the absent target is settled.
+test("an absent claim target does not clear its donor's recorded suspicion", async () => {
   using f = fixture();
-  seedLeakedClaim(f, "donor", "target");
+  seedOrphan(f, "donor", "target");
   f.trees.set("donor", usage);
-  {
-    using db = new Database(f.path, { strict: true });
-    db.run("UPDATE leases SET tainted = 1 WHERE id = 'donor'");
-  }
+  f.store.workspaceReuse(policy).taintClaim("donor", "target");
+  f.restart();
   await collectWorkspaces(f.options);
   expect(row(f, "donor")).toEqual({ movedTo: null, tainted: 1 });
+});
+
+// Kills: releasing a claim after checking the absent target but before checking quarantine.
+test("a donor quarantined before the adopter provisioned remains quarantined", async () => {
+  using f = fixture();
+  seedOrphan(f, "donor", "target");
+  f.qtrees.set("donor", usage);
+  f.store.workspaceReuse(policy).taintClaim("donor", "target");
+  f.restart();
+  await collectWorkspaces(f.options);
+  expect(row(f, "donor")).toEqual({ movedTo: ".quarantine", tainted: 1 });
+  expect(await collectWorkspaces(f.options)).toEqual(one);
+  expect(f.qtrees.size).toBe(0);
 });
 
 // Kills: touching a donor whose adopter is still live.
