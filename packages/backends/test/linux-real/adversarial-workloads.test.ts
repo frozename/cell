@@ -1,0 +1,51 @@
+import { afterAll, beforeAll, expect } from "bun:test";
+import { tmpdir } from "node:os";
+
+import type { AdversarialHarness } from "./adversarial/harness.js";
+import type { AdversarialCaseName, AdversarialResult } from "./adversarial/types.js";
+
+import { ADVERSARIAL_CASES } from "./adversarial/cases.js";
+import { runDiskFill } from "./adversarial/disk-fill.js";
+import { runForkBomb } from "./adversarial/fork-bomb.js";
+import { createHarness } from "./adversarial/harness.js";
+import { runMemoryExhaust } from "./adversarial/memory-exhaust.js";
+import { runNetworkAttempt } from "./adversarial/network-attempt.js";
+import { runProcProbe } from "./adversarial/proc-probe.js";
+import { enforcedProjectQuota, realPodmanGate, realPodmanTest } from "./preflight.js";
+
+type Runner = (harness: AdversarialHarness) => Promise<AdversarialResult>;
+
+const ready = await realPodmanGate();
+const plainTest = realPodmanTest(ready);
+// The disk-fill case only means something where a project quota bounds the workspace filesystem;
+// on other hosts that one case skips and the rest still run.
+const quotaTest = realPodmanTest(ready && enforcedProjectQuota(tmpdir()));
+
+const runners: Record<AdversarialCaseName, Runner> = {
+  "fork-bomb": runForkBomb,
+  "disk-fill": runDiskFill,
+  "proc-probe": runProcProbe,
+  "network-attempt": runNetworkAttempt,
+  "memory-exhaust": runMemoryExhaust,
+};
+
+const harness = createHarness();
+
+beforeAll(async () => {
+  if (ready) await harness.prepare();
+});
+
+afterAll(async () => {
+  if (ready) await harness.cleanup();
+});
+
+for (const adversarial of ADVERSARIAL_CASES) {
+  const test = adversarial.requiresProjectQuota ? quotaTest : plainTest;
+  // Kills: a backend change that lets a hostile workload past its limits (fork, disk, process
+  // visibility, network or memory), or a case that stops running the workload it names.
+  test(`adversarial workload ${adversarial.name} stays contained`, async () => {
+    const result = await runners[adversarial.name](harness);
+    expect(result.kind).toBe(adversarial.name);
+    expect(adversarial.contained(result)).toBe(true);
+  }, 180_000);
+}
