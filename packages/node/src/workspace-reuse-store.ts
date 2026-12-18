@@ -52,6 +52,7 @@ type RawDonor = {
 // movedTo, GC records a workspace_gc row, and either excludes the donor. The
 // match is on the stored columns, never the key hash alone, and on the same
 // flavour and class: another placement may resolve another backend root.
+// Ownership records completed provisioning; a ready sync manifest is optional.
 const NEWEST_DONOR = `
   SELECT l.id, l.state, l.endedAtS, l.expiresAtS, l.tainted FROM leases AS l
   WHERE l.client = $client AND l.kind = $kind AND l.workspaceKey = $workspaceKey
@@ -67,6 +68,10 @@ const ADOPT = `
   UPDATE leases SET movedTo = $target, adoptedAtS = $now,
     needsRevalidation = CASE WHEN state IN ('expired', 'preempted') THEN 1 ELSE 0 END
   WHERE id = $donor AND movedTo IS NULL
+`;
+
+const TAINT_CLAIM = `
+  UPDATE leases SET tainted = 1 WHERE id = $donor AND movedTo = $target
 `;
 
 const RELEASE_CLAIM = `
@@ -181,6 +186,20 @@ export class WorkspaceReuseStore {
         .query<never, Record<string, string | number>>(RELEASE_CLAIM)
         .run({ donor: donorId, target: newLeaseId, tainted: options.tainted ? 1 : 0 });
       if (changes === 1 && options.tainted) this.forgetManifest(donorId);
+    });
+  }
+
+  /**
+   * Persist donor-side suspicion before the quarantine rename. Keep the claim
+   * so GC can locate the tree after a crash, but discard the now-invalid hint.
+   */
+  taintClaim(donorId: string, newLeaseId: string): void {
+    immediate(this.db, () => {
+      const { changes } = this.db
+        .query<never, Record<string, string>>(TAINT_CLAIM)
+        .run({ donor: donorId, target: newLeaseId });
+      if (changes !== 1) throw new Error("Missing reuse claim");
+      this.forgetManifest(donorId);
     });
   }
 

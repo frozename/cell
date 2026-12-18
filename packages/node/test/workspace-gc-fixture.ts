@@ -46,6 +46,7 @@ export type GcFixture = Disposable & {
   advance(seconds: number): void;
   restart(): void;
   acquire(id: string, owner?: string, ttlS?: number): void;
+  acquireUnprovisioned(id: string, owner?: string, ttlS?: number): void;
   release(id: string, owner?: string): void;
   reap(owner?: string): LeaseEvent[];
 };
@@ -85,6 +86,19 @@ export function fixture(): GcFixture {
       return Promise.resolve();
     },
   };
+  const acquireUnprovisioned = (id: string, owner = client, ttlS = 20): void => {
+    expect(
+      store.acquire(
+        { ...grant, ttlS, id, client: owner, slot: id, admission },
+        {
+          ...limits,
+          slots: 500,
+          cpuQuotaPct: 50_000,
+          memGiB: 1_500,
+        },
+      ).granted,
+    ).toBe(true);
+  };
   return {
     path: database.path,
     get store(): LeaseStore {
@@ -118,18 +132,10 @@ export function fixture(): GcFixture {
       store = new LeaseStore(database.path, () => now);
     },
     acquire(id: string, owner = client, ttlS = 20): void {
-      expect(
-        store.acquire(
-          { ...grant, ttlS, id, client: owner, slot: id, admission },
-          {
-            ...limits,
-            slots: 500,
-            cpuQuotaPct: 50_000,
-            memGiB: 1_500,
-          },
-        ).granted,
-      ).toBe(true);
+      acquireUnprovisioned(id, owner, ttlS);
+      store.workspaceGc.setOwned(id, true);
     },
+    acquireUnprovisioned,
     release(id: string, owner = client): void {
       expect(store.release(id, owner).changed).toBe(true);
       expect(store.markCleaned(id).changed).toBe(true);
