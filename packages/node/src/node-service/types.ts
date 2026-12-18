@@ -12,6 +12,8 @@ import type {
   DependencyRetentionOwner,
 } from "../dependency-collection.js";
 import type { WorkspaceRetentionPolicy } from "../workspace-gc.js";
+import type { NodeHealth } from "./health.js";
+import type { NodeSnapshot } from "./observations.js";
 import type { WorkspaceAdoptEvent, WorkspaceReuseStorageGate } from "./workspace-adopt.js";
 import type { WorkspaceReuse } from "./workspace-provision.js";
 
@@ -59,6 +61,10 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
 
 export type NodeService = {
   readonly control: ControlPlane;
+  /** Process-local, cumulative observations. Scraping does not probe or reset them. */
+  snapshot(): NodeSnapshot;
+  /** Advisory readiness and liveness; this does not gate requests. */
+  health(): Promise<NodeHealth>;
   /** Until runtime rehydration lands, a restored workspace alone cannot serve probe or workspace operations. */
   handle(input: Omit<HandleDataPlaneInput, "deps">): Promise<number>;
   readonly collectDependencies?: (minimumAgeS: number) => Promise<DependencyCollectionResult>;

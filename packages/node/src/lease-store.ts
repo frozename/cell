@@ -72,10 +72,17 @@ export class LeaseStore {
   private readonly db: Database;
   private readonly clock: () => number;
   private readonly workspaces: LeaseWorkspaceStore;
+  private readonly onEvent: ((event: LeaseEvent) => void) | undefined;
 
   /** Backend listing is optional until the node reconciler sweep supplies live lease IDs. */
-  constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
+  constructor(
+    path: string,
+    clock: () => number,
+    liveLeaseIds?: () => ReadonlySet<string>,
+    onEvent?: (event: LeaseEvent) => void,
+  ) {
     this.clock = clock;
+    this.onEvent = onEvent;
     this.db = new Database(path, { create: true, strict: true });
     this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
     this.dependencyCache = new SqliteDependencyCacheStore(this.db);
@@ -123,7 +130,7 @@ export class LeaseStore {
         : this.db.query("SELECT * FROM leases WHERE state = 'active'").all().map(parseLease);
     const live = lister?.();
     const missing = live === undefined ? [] : candidates.filter(({ id }) => !live.has(id));
-    immediate(this.db, () => {
+    const events = immediate(this.db, () => {
       const now = this.now();
       if (live === undefined) {
         this.db.run("UPDATE leases SET busy = 0 WHERE state = 'active' AND busy > 0");
@@ -132,11 +139,18 @@ export class LeaseStore {
           this.db.run("UPDATE leases SET busy = 0 WHERE id = ? AND state = 'active'", [id]);
         }
       }
-      this.expire(now, null);
+      const { transitions } = this.expire(now, null);
       for (const { id } of missing) {
-        this.endMissingUnit(id, now);
+        const event = this.endMissingUnit(id, now);
+        if (event !== undefined) transitions.push(event);
       }
+      return transitions;
     });
+    this.publish(events);
+  }
+
+  private publish(events: readonly LeaseEvent[]): void {
+    for (const event of events) this.onEvent?.(event);
   }
 
   private emit(
@@ -160,11 +174,13 @@ export class LeaseStore {
   }
 
   recordRefusal(client: string, reason: NodeSandboxRefusal): LeaseEvent {
-    return immediate(this.db, () =>
+    const event = immediate(this.db, () =>
       parseEvent(
         this.db.query(INSERT_LEASE_EVENT).get(null, client, "refuse", reason, this.now(), null),
       ),
     );
+    this.publish([event]);
+    return event;
   }
 
   private end(
@@ -186,9 +202,9 @@ export class LeaseStore {
     this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [id]);
   }
 
-  private endMissingUnit(id: string, now: number): void {
+  private endMissingUnit(id: string, now: number): LeaseEvent | undefined {
     const lease = this.end(id, null, "expired", now, "unit_missing");
-    if (lease !== null) this.emit(lease, "expire", now, lease.reason);
+    return lease === null ? undefined : this.emit(lease, "expire", now, lease.reason);
   }
 
   private expire(now: number, client: string | null): LeaseResults {
@@ -206,11 +222,13 @@ export class LeaseStore {
     client: string | null,
     operation: (now: number, events: LeaseEvent[]) => T,
   ): T & Transitions {
-    return immediate(this.db, () => {
+    const result = immediate(this.db, () => {
       const now = this.now();
       const { transitions } = this.expire(now, client);
       return { ...operation(now, transitions), transitions };
     });
+    this.publish(result.transitions);
+    return result;
   }
 
   /**
@@ -351,7 +369,9 @@ export class LeaseStore {
 
   /** Call only after the backend proves the unit is gone, not just that cleanup was requested. */
   markCleaned(id: string): Changed {
-    return immediate(this.db, () => this.markUnitCleaned(id, this.now()));
+    const result = immediate(this.db, () => this.markUnitCleaned(id, this.now()));
+    this.publish(result.transitions);
+    return result;
   }
 
   private markUnitCleaned(id: string, now: number): Changed {
@@ -368,25 +388,30 @@ export class LeaseStore {
 
   recordStoppedUnits(units: readonly StoppedUnit[]): void {
     if (units.length === 0) return;
-    immediate(this.db, () => {
+    const events = immediate(this.db, () => {
       const now = this.now();
-      for (const unit of units) this.recordStoppedUnit(unit, now);
+      return units.flatMap((unit) => this.recordStoppedUnit(unit, now));
     });
+    this.publish(events);
   }
 
-  private recordStoppedUnit({ id, cleaned, retire }: StoppedUnit, now: number): void {
+  private recordStoppedUnit({ id, cleaned, retire }: StoppedUnit, now: number): LeaseEvent[] {
+    const events: LeaseEvent[] = [];
     if (cleaned) {
-      this.endMissingUnit(id, now);
+      const event = this.endMissingUnit(id, now);
+      if (event !== undefined) events.push(event);
     } else {
       // Active rows cannot carry cleanupPending, and an unproven stop is not a missing unit.
       const lease = this.end(id, null, "released", now);
-      if (lease !== null) this.emit(lease, "release", now);
+      if (lease !== null) events.push(this.emit(lease, "release", now));
     }
     if (retire !== undefined) {
       const lease = this.lookupLease(id);
-      if (lease !== null) this.recordRetirement(lease.pool, lease.slot, retire, now);
+      if (lease !== null)
+        events.push(...this.recordRetirement(lease.pool, lease.slot, retire, now).transitions);
     }
-    if (cleaned) this.markUnitCleaned(id, now);
+    if (cleaned) events.push(...this.markUnitCleaned(id, now).transitions);
+    return events;
   }
 
   retireSlot(pool: string, slot: string, reason: string): Changed {
@@ -395,7 +420,9 @@ export class LeaseStore {
         throw new Error(`Invalid retirement ${name}`);
       }
     }
-    return immediate(this.db, () => this.recordRetirement(pool, slot, reason, this.now()));
+    const result = immediate(this.db, () => this.recordRetirement(pool, slot, reason, this.now()));
+    this.publish(result.transitions);
+    return result;
   }
 
   private recordRetirement(pool: string, slot: string, reason: string, now: number): Changed {
@@ -411,7 +438,9 @@ export class LeaseStore {
   }
 
   expireDue(): LeaseResults {
-    return immediate(this.db, () => this.expire(this.now(), null));
+    const result = immediate(this.db, () => this.expire(this.now(), null));
+    this.publish(result.transitions);
+    return result;
   }
 
   sweepDue(unconfirmedGraceS: number): Transitions {

@@ -1,0 +1,152 @@
+import { LeaseIdSchema, NodeSandboxRefusalSchema, SandboxOfferSchema } from "@cell/contract";
+import { z } from "zod";
+
+import type { LeaseEvent } from "./lease-schema.js";
+import type { WorkspaceAdoptEvent } from "./node-service/workspace-adopt.js";
+
+const taintReasons = [
+  "protected-component",
+  "escaping-symlink",
+  "hardlink",
+  "special-file",
+  "setuid",
+];
+const unprovenReasons = [
+  "inspector-failed",
+  "inspector-timeout",
+  "budget-exceeded",
+  "manifest-unreadable",
+  "publish-pending",
+];
+const header = { node: SandboxOfferSchema.shape.node, atS: z.int() };
+const lifecycle = { ...header, leaseId: LeaseIdSchema };
+
+export const NodeLogSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ ...lifecycle, kind: z.literal(["acquire", "renew"]), expiresAtS: z.int() }),
+  z.strictObject({ ...lifecycle, kind: z.literal("preempt"), reason: z.literal("requested") }),
+  z.strictObject({
+    ...lifecycle,
+    kind: z.literal([
+      "release",
+      "expire",
+      "cleaned",
+      "retire",
+      "reap",
+      "oom",
+      "acquire-rollback-failed",
+    ]),
+  }),
+  z.strictObject({ ...header, kind: z.literal("refuse"), code: NodeSandboxRefusalSchema }),
+  z.strictObject({
+    ...lifecycle,
+    kind: z.literal("workspace-adopt"),
+    donorId: LeaseIdSchema.optional(),
+    outcome: z.literal([
+      "adopted",
+      "fallback-fresh",
+      "rejected:fence",
+      "skipped:backend-unsupported",
+      "skipped:no-donor",
+      "skipped:over-quota",
+      "skipped:revalidate-only",
+      "skipped:storage-isolation",
+      "skipped:unsupported",
+      ...[...taintReasons, ...unprovenReasons].map((reason) => `rejected:${reason}`),
+    ]),
+    verdict: z
+      .literal([
+        "clean",
+        "drift",
+        ...taintReasons.map((reason) => `tainted:${reason}`),
+        ...unprovenReasons.map((reason) => `unproven:${reason}`),
+      ])
+      .optional(),
+  }),
+]);
+
+export type NodeLog = z.infer<typeof NodeLogSchema>;
+type Diagnostic = { kind: "acquire-rollback-failed"; leaseId: string };
+
+function fields(event: LeaseEvent): object {
+  const { atS, kind } = event;
+  switch (event.kind) {
+    case "refuse":
+      return { kind, atS, code: event.reason };
+    case "preempt":
+      // The only control-plane preemption entry point is a trusted in-process request.
+      return { kind, atS, leaseId: event.leaseId, reason: "requested" };
+    case "acquire":
+    case "renew":
+      return { kind, atS, leaseId: event.leaseId, expiresAtS: event.expiresAtS };
+    case "release":
+    case "expire":
+    case "cleaned":
+    case "retire":
+    case "reap":
+    case "oom":
+      return { kind, atS, leaseId: event.leaseId };
+  }
+}
+
+function deliver(action: () => void): void {
+  try {
+    action();
+  } catch {
+    // Telemetry sinks must not affect committed operations or other sinks.
+  }
+}
+
+export function createNodeLogger(
+  node: string,
+  sink?: (line: string) => void,
+  diagnostic?: (event: Diagnostic) => void,
+  adoption?: (event: WorkspaceAdoptEvent) => void,
+): {
+  event(event: LeaseEvent): void;
+  rollbackFailed(leaseId: string, atS: number): void;
+  workspaceAdopt(event: WorkspaceAdoptEvent, atS: number): void;
+} {
+  function emit(candidate: object): void {
+    const parsed = NodeLogSchema.safeParse({ ...candidate, node });
+    if (!parsed.success) return;
+    const entry = parsed.data;
+    if (sink !== undefined)
+      deliver(() => {
+        sink(JSON.stringify(entry));
+      });
+    const { kind } = entry;
+    if (kind === "acquire-rollback-failed") {
+      if (diagnostic !== undefined) {
+        deliver(() => {
+          diagnostic({ kind, leaseId: entry.leaseId });
+        });
+      } else if (sink === undefined) {
+        console.warn(JSON.stringify(entry));
+      }
+    }
+    if (kind === "workspace-adopt" && adoption !== undefined) {
+      const { leaseId, donorId, outcome, verdict } = entry;
+      deliver(() => {
+        adoption({
+          kind,
+          leaseId,
+          outcome,
+          ...(donorId === undefined ? {} : { donorId }),
+          ...(verdict === undefined ? {} : { verdict }),
+        });
+      });
+    }
+  }
+
+  return {
+    event: (event): void => {
+      if (sink !== undefined) emit(fields(event));
+    },
+    rollbackFailed: (leaseId, atS): void => {
+      emit({ kind: "acquire-rollback-failed", leaseId, atS });
+    },
+    workspaceAdopt: (event, atS): void => {
+      emit({ ...event, atS });
+    },
+  };
+}
