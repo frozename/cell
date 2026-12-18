@@ -77,9 +77,9 @@ const INTERRUPTED_ADOPTION = `
   AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
 
-// A donor claim whose adopter is gone and is not an interrupted-adoption orphan:
-// the claim leaked (a throw or crash before, during or after the rename), or the
-// adoption completed. Only the donor's own paths are measured, never the adopter's.
+// A leaked or completed donor claim can settle once the ended adopter's tree
+// has another GC path or was measured absent. Only the donor's paths are
+// measured here, never the adopter's.
 const STALE_CLAIM = `
   l.movedTo IS NOT NULL AND l.movedTo <> '.quarantine'
   AND l.state IN ('released', 'expired', 'preempted')
@@ -263,7 +263,7 @@ export class WorkspaceGcStore {
     const row = this.db
       .query<Record<string, unknown>, Params>(
         `SELECT l.*, CASE WHEN t.workspaceOwned = 0 AND t.movedTo IS NULL
-            AND targetGc.state = 'absent' AND l.tainted IS NOT 1 THEN 0 ELSE 1 END AS taintOnRelease
+            AND targetGc.state = 'absent' THEN 0 ELSE 1 END AS taintOnRelease
           FROM leases AS l
           LEFT JOIN leases AS t ON t.id = l.movedTo
           LEFT JOIN workspace_gc AS targetGc ON targetGc.leaseId = t.id

@@ -190,9 +190,8 @@ export class WorkspaceReuseStore {
   }
 
   /**
-   * Persist donor-side suspicion before touching the tree. If the process dies before
-   * the quarantine rename, the stale-claim pass can tell this apart from a claim that
-   * never reached revalidation and must be released untainted.
+   * Persist donor-side suspicion before the quarantine rename. Keep the claim
+   * so GC can locate the tree after a crash, but discard the now-invalid hint.
    */
   taintClaim(donorId: string, newLeaseId: string): void {
     immediate(this.db, () => {
@@ -200,6 +199,7 @@ export class WorkspaceReuseStore {
         .query<never, Record<string, string>>(TAINT_CLAIM)
         .run({ donor: donorId, target: newLeaseId });
       if (changes !== 1) throw new Error("Missing reuse claim");
+      this.forgetManifest(donorId);
     });
   }
 

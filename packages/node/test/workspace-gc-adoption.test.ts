@@ -170,6 +170,30 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   expect(f.trees.has("donor")).toBe(false);
 });
 
+// Kills: releasing the claim on target absence alone, or requiring a fresh target
+// measurement after restart instead of using the durable absence receipt.
+test("an absent target keeps its claim until the donor can be located", async () => {
+  using f = fixture();
+  seedOrphan(f, "donor", "target");
+  f.trees.set("donor", usage);
+  const measure = f.backend.measureWorkspaceTree;
+  f.backend.measureWorkspaceTree = (id): Promise<WorkspaceTreeUsage | undefined> =>
+    id === "donor" ? Promise.reject(new Error("stat failed")) : measure(id);
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  expect(row(f, "donor")).toEqual({ movedTo: "target", tainted: null });
+  {
+    using db = new Database(f.path, { strict: true });
+    expect(receipt(db, "target")).toMatchObject({ state: "absent" });
+  }
+
+  f.restart();
+  f.backend.measureWorkspaceTree = measure;
+  f.measurements.length = 0;
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  expect(f.measurements).toEqual(["donor"]);
+  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
+});
+
 // Kills: dropping a journaled donor-side verdict when the absent target is settled.
 test("an absent claim target does not clear its donor's recorded suspicion", async () => {
   using f = fixture();
