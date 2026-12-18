@@ -64,7 +64,6 @@ test("opaque cursor lookup is client-visible and pages strictly after the resolv
   using database = temporaryDatabase();
   const store = new LeaseStore(database.path, clock);
   expect(store.acquire(grant, limits).granted).toBe(true);
-  store.workspaceGc.setOwned(grant.id, true);
   const refusal = store.recordRefusal("other", "Draining");
   expect(store.release(grant.id, grant.client).changed).toBe(true);
   expect(store.retireSlot(grant.pool, grant.slot, "unavailable").changed).toBe(true);

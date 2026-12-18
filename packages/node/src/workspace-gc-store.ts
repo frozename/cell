@@ -23,11 +23,10 @@ type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
-// Rows with a grant snapshot are modern: they start unowned before provisioning and
-// never run a unit in that state, so their provisioning window must not stall GC.
+// An adopter is unowned only while its adoption runs, and a donor claim names it
+// for that whole window: it mounts its own name only, so it is no legacy unit.
 export const LEGACY_BLOCKER = `EXISTS (
   SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
-    AND legacy.limits IS NULL
     AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
     AND NOT EXISTS (SELECT 1 FROM leases AS adoption WHERE adoption.movedTo = legacy.id)
 )`;
@@ -77,9 +76,9 @@ const INTERRUPTED_ADOPTION = `
   AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
 
-// A leaked or completed donor claim can settle once the ended adopter's tree
-// has another GC path or was measured absent. Only the donor's paths are
-// measured here, never the adopter's.
+// A donor claim whose adopter is gone and is not an interrupted-adoption orphan:
+// the claim leaked (a throw or crash before, during or after the rename), or the
+// adoption completed. Only the donor's own paths are measured, never the adopter's.
 const STALE_CLAIM = `
   l.movedTo IS NOT NULL AND l.movedTo <> '.quarantine'
   AND l.state IN ('released', 'expired', 'preempted')
@@ -87,8 +86,9 @@ const STALE_CLAIM = `
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
   AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
-  AND (t.id IS NULL OR (t.state <> 'active' AND t.cleanupPending = 0
-    AND (t.workspaceOwned = 1 OR t.movedTo IS NOT NULL OR targetGc.state = 'absent')))
+  AND NOT EXISTS (SELECT 1 FROM leases AS t WHERE t.id = l.movedTo
+    AND (t.state = 'active' OR t.cleanupPending = 1
+      OR (t.workspaceOwned = 0 AND t.movedTo IS NULL)))
   AND ${noInflightMove("l.id, l.movedTo")}
   AND NOT ${LEGACY_BLOCKER}`;
 
@@ -114,11 +114,7 @@ export type RemainderReceipt =
 export type QuarantineCandidate = GcCandidate & { readonly stuck: boolean };
 
 export type InterruptedAdoption = GcCandidate & { readonly donors: readonly string[] };
-export type StaleClaim = Position & {
-  readonly lease: StoredLease;
-  readonly target: string;
-  readonly taintOnRelease: boolean;
-};
+export type StaleClaim = Position & { readonly lease: StoredLease; readonly target: string };
 
 type RawReceipt = { state: unknown; bytes: unknown; inodes: unknown };
 
@@ -262,12 +258,8 @@ export class WorkspaceGcStore {
   nextStaleClaim(scope: GcScope, after: Position | undefined): StaleClaim | undefined {
     const row = this.db
       .query<Record<string, unknown>, Params>(
-        `SELECT l.*, CASE WHEN t.workspaceOwned = 0 AND t.movedTo IS NULL
-            AND targetGc.state = 'absent' THEN 0 ELSE 1 END AS taintOnRelease
-          FROM leases AS l
-          LEFT JOIN leases AS t ON t.id = l.movedTo
-          LEFT JOIN workspace_gc AS targetGc ON targetGc.leaseId = t.id
-          WHERE ${STALE_CLAIM} AND (l.endedAtS, l.id) > ($end, $after)
+        `SELECT l.* FROM leases AS l WHERE ${STALE_CLAIM}
+          AND (l.endedAtS, l.id) > ($end, $after)
         ORDER BY l.endedAtS, l.id LIMIT 1`,
       )
       .get({ ...scope, now: this.clock(), ...cursor(after) });
@@ -275,13 +267,7 @@ export class WorkspaceGcStore {
     const target = row["movedTo"];
     if (!isText(target)) throw new Error("Invalid reuse claim target");
     const lease = parseLease(row);
-    return {
-      id: lease.id,
-      endedAtS: endedAt(row),
-      lease,
-      target,
-      taintOnRelease: row["taintOnRelease"] !== 0,
-    };
+    return { id: lease.id, endedAtS: endedAt(row), lease, target };
   }
 
   /** The donor's tree is at neither of its own paths: the rename landed or the tree is gone. */
@@ -379,15 +365,29 @@ export class WorkspaceGcStore {
   }
 
   /**
-   * An absent orphan's receipt hands its donor claims to the stale-claim pass.
-   * Keep the claims until that pass checks the donors' own paths.
+   * An orphan that measured absent means the rename never landed: its donors'
+   * claims are released tainted in the same transaction, so ordinary GC reaps
+   * each donor's own tree and no claim can select it again.
    */
   prepareOrphanRemoval(
     id: string,
     scope: GcScope,
     measurement?: { readonly usage: WorkspaceTreeUsage | undefined },
   ): WorkspaceTreeUsage | undefined {
-    return immediate(this.db, () => this.prepare(id, scope, measurement, INTERRUPTED_ADOPTION));
+    return immediate(this.db, () => {
+      const usage = this.prepare(id, scope, measurement, INTERRUPTED_ADOPTION);
+      if (usage === undefined && measurement !== undefined && measurement.usage === undefined) {
+        for (const donor of this.donorsOf(id)) {
+          this.db.run(
+            `UPDATE leases SET movedTo = NULL, adoptedAtS = NULL, needsRevalidation = NULL,
+              tainted = 1 WHERE id = ? AND movedTo = ?`,
+            [donor, id],
+          );
+          this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+        }
+      }
+      return usage;
+    });
   }
 
   private prepare(

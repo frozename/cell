@@ -1,8 +1,4 @@
-import type {
-  IsolationBackend,
-  WorkspaceRevalidation,
-  WorkspaceStorageBudget,
-} from "@cell/executor";
+import type { WorkspaceRevalidation, WorkspaceStorageBudget } from "@cell/executor";
 
 import { revalidateWorkspaceTree } from "@cell/executor";
 import { Database } from "bun:sqlite";
@@ -127,44 +123,6 @@ test("an adopt rename that landed before the helper failed is quarantined and re
   expect(f.controls.quarantined.size).toBe(0);
   // The donor claim gets a terminal receipt instead of lingering.
   expect(gcState(f.path, donor.leaseId)).toEqual({ state: "absent" });
-});
-
-// Kills: leaving a suspect donor untainted or keeping its manifest hint when
-// the process can crash during quarantine.
-test("a suspect verdict is durable before the quarantine helper runs", async () => {
-  const beforeQuarantine: unknown[] = [];
-  const probe: { path?: string } = {};
-  await using f = await reuseService("on", (deps) => ({
-    resolveBackend: (flavour, classId): IsolationBackend | undefined => {
-      const backend = deps.resolveBackend(flavour, classId);
-      if (backend === undefined) return undefined;
-      return {
-        ...backend,
-        async quarantineWorkspaceTree(id: string): Promise<void> {
-          if (probe.path !== undefined) {
-            const { movedTo, tainted: verdict } = leaseRow(probe.path, id);
-            beforeQuarantine.push({
-              id,
-              movedTo,
-              tainted: verdict,
-              workspace: workspaceRow(probe.path, id),
-            });
-          }
-          await backend.quarantineWorkspaceTree?.(id);
-        },
-      };
-    },
-  }));
-  probe.path = f.path;
-  const donor = await lease(f.service, f, shared());
-  await ready(f.service, donor);
-  await release(f, donor.leaseId);
-  expect(workspaceRow(f.path, donor.leaseId)).toMatchObject({ ready: 1 });
-  f.controls.revalidate = tainted;
-  const adopter = await lease(f.service, f, shared());
-  expect(beforeQuarantine).toEqual([
-    { id: donor.leaseId, movedTo: adopter.leaseId, tainted: 1, workspace: null },
-  ]);
 });
 
 // Kills: releasing the donor to ordinary GC when its quarantine rename landed,

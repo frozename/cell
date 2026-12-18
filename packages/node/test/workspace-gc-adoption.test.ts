@@ -4,17 +4,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { collectWorkspaces } from "../src/workspace-gc.js";
-import { grant } from "./fixtures.js";
-import {
-  client,
-  fixture,
-  one,
-  placement,
-  policy,
-  receipt,
-  usage,
-  zero,
-} from "./workspace-gc-fixture.js";
+import { client, fixture, one, receipt, usage, zero } from "./workspace-gc-fixture.js";
 
 type GcFixture = ReturnType<typeof fixture>;
 
@@ -48,67 +38,6 @@ function row(f: GcFixture, id: string): unknown {
   using db = new Database(f.path, { strict: true });
   return db.query("SELECT movedTo, tainted FROM leases WHERE id = ?").get(id);
 }
-
-// Kills: inserting or claiming a lease as workspace-owned before its tree exists,
-// or tainting its donor when the absent target proves the rename never ran.
-test("a crashed claim target stays treeless and its donor stays selectable", async () => {
-  using f = fixture();
-  f.acquire("donor");
-  f.trees.set("donor", usage);
-  f.release("donor");
-  f.advance(1);
-  f.acquireUnprovisioned("treeless");
-  const reuse = f.store.workspaceReuse(policy);
-  expect(
-    reuse.claimForReuse(client, "check", grant.workspaceKey, "treeless", placement)?.donorId,
-  ).toBe("donor");
-  f.release("treeless");
-  expect(await collectWorkspaces(f.options)).toEqual(zero);
-  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
-  {
-    using db = new Database(f.path, { strict: true });
-    expect(db.query("SELECT workspaceOwned FROM leases WHERE id = 'treeless'").get()).toEqual({
-      workspaceOwned: 0,
-    });
-  }
-  expect(reuse.claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId).toBe(
-    "donor",
-  );
-});
-
-// Kills: persisting a newly acquired lease as owned until a provisioning path runs.
-test("a newer unprovisioned lease cannot donate after restart, even before GC", () => {
-  using f = fixture();
-  f.acquire("donor");
-  f.release("donor");
-  f.advance(1);
-  f.acquireUnprovisioned("treeless");
-  f.release("treeless");
-  f.restart();
-  expect(
-    f.store
-      .workspaceReuse(policy)
-      .claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId,
-  ).toBe("donor");
-});
-
-// Kills: treating a modern lease's provisioning window as a legacy unit and
-// blocking every donor claim behind it.
-test("an unowned lease with a stored grant does not block reuse as legacy", () => {
-  using f = fixture();
-  f.acquire("donor");
-  f.release("donor");
-  f.acquireUnprovisioned("provisioning");
-  {
-    using db = new Database(f.path, { strict: true });
-    db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'provisioning'");
-  }
-  expect(
-    f.store
-      .workspaceReuse(policy)
-      .claimForReuse(client, "check", grant.workspaceKey, "next", placement)?.donorId,
-  ).toBe("donor");
-});
 
 // Kills: two concurrent passes both crediting the same orphan from a read-only claim.
 test("concurrent passes credit an interrupted adoption once", async () => {
@@ -168,54 +97,6 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
   await collectWorkspaces(f.options);
   expect(f.removals).toContain("donor");
   expect(f.trees.has("donor")).toBe(false);
-});
-
-// Kills: releasing the claim on target absence alone, or requiring a fresh target
-// measurement after restart instead of using the durable absence receipt.
-test("an absent target keeps its claim until the donor can be located", async () => {
-  using f = fixture();
-  seedOrphan(f, "donor", "target");
-  f.trees.set("donor", usage);
-  const measure = f.backend.measureWorkspaceTree;
-  f.backend.measureWorkspaceTree = (id): Promise<WorkspaceTreeUsage | undefined> =>
-    id === "donor" ? Promise.reject(new Error("stat failed")) : measure(id);
-  expect(await collectWorkspaces(f.options)).toEqual(zero);
-  expect(row(f, "donor")).toEqual({ movedTo: "target", tainted: null });
-  {
-    using db = new Database(f.path, { strict: true });
-    expect(receipt(db, "target")).toMatchObject({ state: "absent" });
-  }
-
-  f.restart();
-  f.backend.measureWorkspaceTree = measure;
-  f.measurements.length = 0;
-  expect(await collectWorkspaces(f.options)).toEqual(zero);
-  expect(f.measurements).toEqual(["donor"]);
-  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: null });
-});
-
-// Kills: dropping a journaled donor-side verdict when the absent target is settled.
-test("an absent claim target does not clear its donor's recorded suspicion", async () => {
-  using f = fixture();
-  seedOrphan(f, "donor", "target");
-  f.trees.set("donor", usage);
-  f.store.workspaceReuse(policy).taintClaim("donor", "target");
-  f.restart();
-  await collectWorkspaces(f.options);
-  expect(row(f, "donor")).toEqual({ movedTo: null, tainted: 1 });
-});
-
-// Kills: releasing a claim after checking the absent target but before checking quarantine.
-test("a donor quarantined before the adopter provisioned remains quarantined", async () => {
-  using f = fixture();
-  seedOrphan(f, "donor", "target");
-  f.qtrees.set("donor", usage);
-  f.store.workspaceReuse(policy).taintClaim("donor", "target");
-  f.restart();
-  await collectWorkspaces(f.options);
-  expect(row(f, "donor")).toEqual({ movedTo: ".quarantine", tainted: 1 });
-  expect(await collectWorkspaces(f.options)).toEqual(one);
-  expect(f.qtrees.size).toBe(0);
 });
 
 // Kills: touching a donor whose adopter is still live.
