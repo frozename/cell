@@ -506,7 +506,10 @@ async function prepareAdoption(adoption: Adoption, evidence: DonorEvidence): Pro
     release(suspect(verdict));
     return { kind: "done", outcome: "skipped:revalidate-only", verdict };
   }
-  if (suspect(verdict)) return { kind: "suspect", verdict };
+  if (suspect(verdict)) {
+    reuseStore.taintClaim(donorId, leaseId);
+    return { kind: "suspect", verdict };
+  }
   return { kind: "adopt", verdict, fence };
 }
 
