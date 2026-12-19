@@ -263,7 +263,7 @@ export class DependencyCache {
     }
   }
 
-  private async removeStage(staging: string): Promise<void> {
+  async removeStage(staging: string): Promise<void> {
     if (!confinedPath(staging, (await this.layout()).staging))
       throw new Error("Invalid dependency staging path");
     const result = await this.commands.run(
@@ -272,7 +272,8 @@ export class DependencyCache {
         timeoutMs: 60_000,
       }),
     );
-    if (result.code !== 0 || result.timedOut) throw new Error("Dependency staging removal failed");
+    if (result.code !== 0 || result.timedOut || result.outputLimitReached)
+      throw new Error("Dependency staging removal failed");
   }
 
   async publish(

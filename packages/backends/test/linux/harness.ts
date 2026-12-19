@@ -367,7 +367,7 @@ function cleanupResponse(
   return ":";
 }
 
-function unshareResponse(settings: HarnessSettings): string {
+function unshareResponse(settings: HarnessSettings, root: string): string {
   if (settings.workspaceSync !== true) return `exit ${String(settings.exitCode ?? 0)}`;
   const fixture = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
   const dependencyFixture = fileURLToPath(
@@ -376,7 +376,9 @@ function unshareResponse(settings: HarnessSettings): string {
   return `
     if [ "$2" = /bin/rm ]; then
       ${settings.probeWorkspaceRemovalFailure === true ? "exit 125;" : ""}
-      case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
+      case "$6" in */dependency-cache/staging/*)
+        if [ -f '${root}/staging-rm-fail' ]; then exit 125; fi
+        /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
     if [ "$4" = __cell-helper ]; then
@@ -604,7 +606,7 @@ case "$1" in
   container) ${fetchExistsCommand(root)} ;;
   stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
-  unshare) ${unshareResponse(settings)} ;;
+  unshare) ${unshareResponse(settings, root)} ;;
   exec)
     ${copyExecEnvFile(envFileLog)}
     case "$*" in

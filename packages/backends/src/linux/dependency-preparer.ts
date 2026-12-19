@@ -73,8 +73,8 @@ function configuredRegistry(
 }
 
 function fillFailure(error: unknown, signal: AbortSignal): FillOutcome {
-  if (signal.aborted) return stopped();
   if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
+  if (signal.aborted) return stopped();
   return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
 }
 
@@ -105,6 +105,7 @@ export class LinuxDependencies {
         cgroupParent: options.cgroupParentSlice,
         serviceUid: options.serviceUid,
         sweepStaging: (): Promise<void> => this.cache.sweepStaging(),
+        removeStage: (staging): Promise<void> => this.cache.removeStage(staging),
       });
     this.commands = commands;
   }
@@ -214,7 +215,7 @@ export class LinuxDependencies {
     let cleanupStage = true;
     try {
       signal.throwIfAborted();
-      const ready = await this.fetchUnit?.ready().then(
+      const ready = await this.fetchUnit?.ready(lifecycle).then(
         () => true,
         () => false,
       );

@@ -31,11 +31,13 @@ import { isMissingContainer, isSafeId, text } from "./validation.js";
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal. */
-  beginFetch(leaseId: string, onRemoval?: () => void): string;
+  beginFetch(leaseId: string): string;
   fetchOpen(leaseId: string): boolean;
   removeFetchUnit(leaseId: string): Promise<void>;
+  removeOrphanFetchUnit(name: string): Promise<boolean>;
   createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult>;
-  endFetch(leaseId: string): Promise<void>;
+  /** Takes ownership of the fill's bind sources if removal cannot be proven. */
+  endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void>;
   /** Retires the lease whose fetch unit could not prove its scratch mounts. */
   retireDependencyLease(leaseId: string): void;
 }
@@ -49,6 +51,7 @@ interface FetchOptions {
   readonly serviceUid: number;
   readonly timeoutMs: number;
   readonly sweepStaging: () => Promise<void>;
+  readonly removeStage: (staging: string) => Promise<void>;
 }
 
 const unavailable = {
@@ -115,11 +118,14 @@ export class FetchRemovalUnproven extends Error {
   }
 }
 
-async function requireFetchRemoval(lease: FetchLease, leaseId: string): Promise<void> {
+async function requireFetchRemoval(
+  lease: FetchLease,
+  leaseId: string,
+  reclaim: () => Promise<void>,
+): Promise<void> {
   try {
-    await lease.endFetch(leaseId);
+    await lease.endFetch(leaseId, reclaim);
   } catch (error) {
-    // Control and staging may still be mounted. Leave both for the startup sweep.
     throw new FetchRemovalUnproven(error);
   }
 }
@@ -223,8 +229,8 @@ export class FetchUnit {
     this.bunfig = fetchBunfig(options.registry);
   }
 
-  ready(): Promise<void> {
-    this.readiness ??= this.sweep().catch((error: unknown) => {
+  ready(lease: FetchLease): Promise<void> {
+    this.readiness ??= this.sweep(lease).catch((error: unknown) => {
       delete this.readiness;
       throw error;
     });
@@ -238,10 +244,7 @@ export class FetchUnit {
     const { controlRoot, origins } = this.options;
     let control: string | undefined;
     let proxy: RegistryProxy | undefined;
-    // Release can prove removal on a later retry, after this fill has already failed.
-    const name = lease.beginFetch(leaseId, () => {
-      void proxy?.stop().catch(() => undefined);
-    });
+    const name = lease.beginFetch(leaseId);
     let retirement: Error | undefined;
     let outcome: DependencyFetchOutcome = unavailable;
     try {
@@ -260,20 +263,30 @@ export class FetchUnit {
       if (isRetirement(error)) retirement = error;
       else outcome = termination(request, lease) ?? unavailable;
     } finally {
-      await requireFetchRemoval(lease, leaseId);
-      await cleanup(
-        [
-          async (): Promise<void> => {
-            await proxy?.stop();
-          },
-          async (): Promise<void> => {
-            if (control !== undefined) await this.removeControl(control);
-          },
-        ],
-        retirement,
-      );
+      await this.finishFetch(lease, request, control, proxy, retirement);
     }
     return termination(request, lease) ?? outcome;
+  }
+
+  private async finishFetch(
+    lease: FetchLease,
+    { leaseId, staging }: DependencyFetchRequest,
+    control: string | undefined,
+    proxy: RegistryProxy | undefined,
+    retirement: Error | undefined,
+  ): Promise<void> {
+    const removeControl = async (): Promise<void> => {
+      if (control !== undefined) await this.removeControl(control);
+    };
+    try {
+      await proxy?.stop();
+    } finally {
+      // Only a failed removal transfers ownership of staging to the registration.
+      await requireFetchRemoval(lease, leaseId, () =>
+        cleanup([removeControl, (): Promise<void> => this.options.removeStage(staging)], undefined),
+      );
+      await cleanup([removeControl], retirement);
+    }
   }
 
   private async runUnit(
@@ -365,7 +378,7 @@ export class FetchUnit {
     return confinedIO(this.options.controlRoot, path, rm, { recursive: true, force: true });
   }
 
-  private async sweep(): Promise<void> {
+  private async sweep(lease: FetchLease): Promise<void> {
     const listed = await this.run(["ps", "--all", "--format", "{{.Names}}"], {
       outputMaxBytes: 1024 * 1024,
     });
@@ -373,7 +386,7 @@ export class FetchUnit {
     for (const name of text(listed.stdout).split(/\r?\n/u)) {
       if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(name.slice(FETCH_UNIT_PREFIX.length)))
         continue;
-      if (!(await removeDependencyFetchContainer(this.options.commands, name)))
+      if (!(await lease.removeOrphanFetchUnit(name)))
         throw new Error("Orphan dependency fetch removal could not be proven");
     }
     await this.options.sweepStaging();

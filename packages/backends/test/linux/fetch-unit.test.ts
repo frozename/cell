@@ -15,6 +15,7 @@ import {
   type FetchLease,
   FetchUnit,
   podmanFetchArgv,
+  removeDependencyFetchContainer,
 } from "#linux-backend";
 
 import { encoder, inputs, registry, signal, tuple } from "./dependency-fixtures.js";
@@ -122,31 +123,42 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
   const removeFetchUnit = async (): Promise<void> => {
     await run({ argv: ["rm", "--force", "--volumes", "--time", "0", name], env: {} });
   };
+  const commands = {
+    base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest => ({
+      argv,
+      env: {},
+      ...extras,
+    }),
+    run,
+  };
   const lease: FetchLease = {
-    beginFetch(id) {
+    beginFetch(id): string {
       expect(id).toBe(leaseId);
       lifecycle.push("begin");
       return name;
     },
-    fetchOpen: () => scenarios.open,
+    fetchOpen: (): boolean => scenarios.open,
     removeFetchUnit,
-    createFetchUnit: (_id, create) => create(),
+    removeOrphanFetchUnit: (unit): Promise<boolean> =>
+      removeDependencyFetchContainer(commands, unit),
+    createFetchUnit: (_id, create): Promise<CommandResult> => create(),
     async endFetch(): Promise<void> {
       lifecycle.push("end");
       await removeFetchUnit();
     },
-    retireDependencyLease(id) {
+    retireDependencyLease(id): void {
       retired.push(id);
     },
   };
   const unit = new FetchUnit({
-    commands: { base: (argv, extras): CommandRequest => ({ argv, env: {}, ...extras }), run },
+    commands,
     registry,
     origins: ["https://registry.example"],
     controlRoot,
     cgroupParent: "fixture.slice",
     serviceUid: uid,
     timeoutMs: 12345,
+    removeStage: (): Promise<void> => Promise.reject(new Error("unexpected staging removal")),
     sweepStaging: (): Promise<void> => {
       scenarios.stagingSweeps += 1;
       return Promise.resolve();
@@ -192,7 +204,7 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
     },
   });
   try {
-    await f.unit.ready();
+    await f.unit.ready(f.lease);
     expect(mode(await lstat(f.controlRoot))).toBe(0o700);
     expect(await f.unit.fetch(request, f.lease)).toEqual({ ok: true });
     expect(f.lifecycle).toEqual(["ps", "begin", "rm", "create", "start", "inspect", "end", "rm"]);
@@ -481,11 +493,13 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
     await mkdir(stale);
     await writeFile(foreign, "foreign");
     f.scenarios.psFails = true;
-    expect(await rejectionReason(f.unit.ready())).toContain("Dependency fetch sweep unavailable");
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain(
+      "Dependency fetch sweep unavailable",
+    );
     expect(f.scenarios.stagingSweeps).toBe(0);
     f.scenarios.psFails = false;
-    await Promise.all([f.unit.ready(), f.unit.ready()]);
-    await f.unit.ready();
+    await Promise.all([f.unit.ready(f.lease), f.unit.ready(f.lease)]);
+    await f.unit.ready(f.lease);
     expect(f.calls.map(({ argv }) => argv)).toEqual([
       ["ps", "--all", "--format", "{{.Names}}"],
       ["ps", "--all", "--format", "{{.Names}}"],
@@ -524,19 +538,21 @@ test.each([
     await symlink(foreign, link);
     await writeFile(file, "keep");
     f.scenarios.psTruncated = true;
-    expect(await rejectionReason(f.unit.ready())).toContain("Dependency fetch sweep unavailable");
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain(
+      "Dependency fetch sweep unavailable",
+    );
     expect(f.calls.map(({ argv }) => argv[0])).toEqual(["ps"]);
     f.scenarios.psTruncated = false;
-    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
     removal = { timedOut: true };
-    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
     removal = { code: 1, stderr: encoder.encode("no such container"), outputLimitReached: true };
-    expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
     expect(f.scenarios.stagingSweeps).toBe(0);
     expect((await lstat(stale)).isDirectory()).toBe(true);
 
     removal = { code: 1, stderr: encoder.encode(missing) };
-    await f.unit.ready();
+    await f.unit.ready(f.lease);
     expect(f.calls.at(-1)?.argv[0]).toBe("rm");
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect((await readdir(f.controlRoot)).sort()).toEqual([
@@ -577,8 +593,9 @@ test.each([
     onExists: () => exists,
   });
   try {
-    if (absent) await f.unit.ready();
-    else expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    if (absent) await f.unit.ready(f.lease);
+    else
+      expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
     expect(f.calls.at(-1)?.argv).toEqual(["container", "exists", "cell.fetch-stale"]);
     expect(f.scenarios.stagingSweeps).toBe(absent ? 1 : 0);
     expect(f.volumes).toHaveLength(absent ? 1 : 0);

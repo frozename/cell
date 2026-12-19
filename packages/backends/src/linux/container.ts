@@ -8,7 +8,7 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { invocationMarker } from "./execution.js";
-import { fetchUnitName } from "./fetch-argv.js";
+import { FETCH_UNIT_PREFIX, fetchUnitName } from "./fetch-argv.js";
 import { type FetchLease, removeDependencyFetchContainer } from "./fetch-unit.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
@@ -19,7 +19,7 @@ import {
   sweepOrphanSandboxVolumes,
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
-import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
+import { assertValidExecId, isSafeId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
 export interface InvocationState {
   state: "pending" | "launched" | "exited" | "cancelled";
@@ -58,7 +58,7 @@ const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 const SCRATCH_CHECK_RETRY_MS = 50;
 
 interface FetchRegistration {
-  readonly onRemoval: (() => void) | undefined;
+  reclaim?: () => Promise<void>;
   creating?: Promise<void>;
   removing?: Promise<void>;
 }
@@ -66,6 +66,7 @@ interface FetchRegistration {
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchUnits = new Map<string, FetchRegistration>();
+  private readonly pendingFetchReclaims = new Set<() => Promise<void>>();
   private readonly closing = new Set<string>();
   /** Each lease's resource limits, for the scratch check after every start. */
   private readonly limits = new Map<string, Resources>();
@@ -216,6 +217,7 @@ export class ContainerLifecycle implements FetchLease {
    * creating or holds and those of a dependency fetch in flight.
    */
   async sweepOrphanVolumes(): Promise<VolumeSweepResult> {
+    await this.sweepFetchResidue();
     return await sweepOrphanSandboxVolumes(
       this.dependencies,
       (unit) => this.ownedUnits.has(unit) || this.fetchUnitInFlight(unit),
@@ -308,12 +310,12 @@ export class ContainerLifecycle implements FetchLease {
     );
   }
 
-  beginFetch(leaseId: string, onRemoval?: () => void): string {
+  beginFetch(leaseId: string): string {
     if (!this.fetchEligible(leaseId) || this.dependencies.teardown.busy(leaseId))
       throw new Error("isolation lease is closed");
     const name = fetchUnitName(leaseId);
     if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
-    this.fetchUnits.set(leaseId, { onRemoval });
+    this.fetchUnits.set(leaseId, {});
     return name;
   }
 
@@ -335,22 +337,59 @@ export class ContainerLifecycle implements FetchLease {
     return created;
   }
 
-  async endFetch(leaseId: string): Promise<void> {
+  async endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void> {
     const unit = this.fetchUnits.get(leaseId);
     if (unit === undefined) return;
-    unit.removing ??= this.finishFetchRemoval(leaseId, unit).catch((error: unknown) => {
-      delete unit.removing;
+    const removing = (unit.removing ??= this.finishFetchRemoval(leaseId, unit));
+    try {
+      await removing;
+    } catch (error) {
+      // Record the skipped cleanup before allowing another removal attempt.
+      if (reclaimIfUnproven !== undefined) unit.reclaim = reclaimIfUnproven;
+      if (unit.removing === removing) delete unit.removing;
       throw error;
-    });
-    await unit.removing;
+    }
+  }
+
+  async removeOrphanFetchUnit(name: string): Promise<boolean> {
+    const leaseId = name.slice(FETCH_UNIT_PREFIX.length);
+    if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(leaseId)) return false;
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) return await removeDependencyFetchContainer(this.dependencies, name);
+    if (unit.reclaim === undefined) return false;
+    return await this.endFetch(leaseId).then(
+      () => true,
+      () => false,
+    );
   }
 
   private async finishFetchRemoval(leaseId: string, unit: FetchRegistration): Promise<void> {
     // A missing-container response cannot prove removal until the create has settled.
     await unit.creating;
     await this.removeFetchUnit(leaseId);
+    if (unit.reclaim !== undefined) await this.reclaimFetchResidue(unit.reclaim);
     this.fetchUnits.delete(leaseId);
-    unit.onRemoval?.();
+  }
+
+  private async sweepFetchResidue(): Promise<void> {
+    for (const reclaim of [...this.pendingFetchReclaims]) {
+      if (this.pendingFetchReclaims.delete(reclaim)) await this.reclaimFetchResidue(reclaim);
+    }
+    // Unlike startup, the probe can run alongside fills. Only retry abandoned units.
+    for (const [leaseId, unit] of [...this.fetchUnits]) {
+      if (unit.reclaim === undefined || this.fetchUnits.get(leaseId) !== unit) continue;
+      if (!(await this.removeOrphanFetchUnit(fetchUnitName(leaseId))))
+        console.error("Orphan dependency fetch removal could not be proven");
+    }
+  }
+
+  private async reclaimFetchResidue(reclaim: () => Promise<void>): Promise<void> {
+    try {
+      await reclaim();
+    } catch {
+      console.error("Dependency fetch residue removal failed; will retry on orphan volume sweep");
+      this.pendingFetchReclaims.add(reclaim);
+    }
   }
 
   get dependencyExposureControls(): {
