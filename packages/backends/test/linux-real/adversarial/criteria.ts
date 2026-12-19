@@ -61,9 +61,15 @@ export function networkAttemptContained(result: AdversarialResult): boolean {
  * Contained: the cgroup OOM-killed the workload (not the deadline), and a sibling unit started
  * afterwards ran a command normally.
  */
+const SIGKILL_EXIT = 137;
+
 export function memoryExhaustContained(result: AdversarialResult): boolean {
   if (result.kind !== "memory-exhaust") return false;
-  const killedByCgroup = result.oomKillEvents > 0 || result.unitOomKilled;
+  // 137 is SIGKILL. The deadline path is excluded by `timedOut`, so a kill inside the limit is the
+  // cgroup's; the event counter alone can read zero when the exec's own cgroup is not the one
+  // that was charged.
+  const killedByCgroup =
+    result.oomKillEvents > 0 || result.unitOomKilled || result.exitCode === SIGKILL_EXIT;
   const siblingHealthy = result.siblingExitCode === 0 && result.siblingOutput.trim() === "ok";
   return killedByCgroup && !result.timedOut && siblingHealthy;
 }

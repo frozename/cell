@@ -29,6 +29,22 @@ const runners: Record<AdversarialCaseName, Runner> = {
   "memory-exhaust": runMemoryExhaust,
 };
 
+// Long fields are cut and, for the process probe, the output lines that name a host string are
+// listed first, so a CI log shows which value leaked.
+function describeFailure(result: AdversarialResult): string {
+  const leaked =
+    result.kind === "proc-probe"
+      ? result.output
+          .split("\n")
+          .filter((line) => result.hostStrings.some((value) => line.includes(value)))
+          .map((line) => line.slice(0, 200))
+      : [];
+  const text = JSON.stringify(result, (key, value: unknown) =>
+    key === "output" && typeof value === "string" ? value.slice(0, 600) : value,
+  );
+  return JSON.stringify({ leaked, result: text.slice(0, 3000) });
+}
+
 const harness = createHarness();
 
 beforeAll(async () => {
@@ -47,8 +63,6 @@ for (const adversarial of ADVERSARIAL_CASES) {
     const result = await runners[adversarial.name](harness);
     expect(result.kind).toBe(adversarial.name);
     // On failure the received value is the (truncated) result object, so a CI log shows what escaped.
-    expect(
-      adversarial.contained(result) ? "contained" : JSON.stringify(result).slice(0, 4000),
-    ).toBe("contained");
+    expect(adversarial.contained(result) ? "contained" : describeFailure(result)).toBe("contained");
   }, 180_000);
 }

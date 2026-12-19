@@ -134,3 +134,14 @@ test("network criterion rejects results that prove nothing", () => {
   expect(verdict([])).toBe(false);
   expect(verdict(attempts(124))).toBe(true);
 });
+
+// Kills: a memory criterion that needs the cgroup event counter (which can read zero when the
+// exec's cgroup is not the charged one), or that accepts a plain failure as an OOM kill.
+test("memory criterion accepts a SIGKILL inside the deadline and rejects an ordinary failure", () => {
+  const criterion = ADVERSARIAL_CASES.find((entry) => entry.name === "memory-exhaust")?.contained;
+  expect(criterion).toBeDefined();
+  const base = contained["memory-exhaust"];
+  if (base.kind !== "memory-exhaust" || criterion === undefined) return;
+  expect(criterion({ ...base, oomKillEvents: 0, unitOomKilled: false, exitCode: 137 })).toBe(true);
+  expect(criterion({ ...base, oomKillEvents: 0, unitOomKilled: false, exitCode: 1 })).toBe(false);
+});
