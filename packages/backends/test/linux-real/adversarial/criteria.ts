@@ -189,10 +189,6 @@ export function memoryExhaustConditions(result: MemoryExhaustResult): Adversaria
     ...executionConditions("sibling", result.sibling),
     condition("sibling-output-ok", result.siblingOutput.trim() === "ok"),
     condition("memory-max-matches-limit", result.memoryMaxBytes === result.memoryLimitBytes),
-    condition(
-      "memory-limit-hit",
-      result.memoryMaxEvents !== undefined && result.memoryMaxEvents > 0,
-    ),
     condition("oom-kill-recorded", result.oomKillEvents !== undefined && result.oomKillEvents > 0),
     condition("allocator-child-sigkilled", result.childExitCode === SIGKILL_EXIT),
   ];

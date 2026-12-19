@@ -328,16 +328,11 @@ test.each(networkRejections)("network criterion fails closed when %s", (_name, p
 const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
   ["memory.max is unlimited", { memoryMaxBytes: undefined }],
   ["memory.max is wrong", { memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes * 2 }],
-  ["the max counter is zero", { memoryMaxEvents: 0 }],
-  ["the max counter is missing", { memoryMaxEvents: undefined }],
   ["the oom_kill counter is zero", { oomKillEvents: 0 }],
   ["the oom_kill counter is missing", { oomKillEvents: undefined }],
   ["the child exits normally", { childExitCode: 0 }],
   ["the child exits with an ordinary failure", { childExitCode: 1 }],
-  [
-    "only SIGKILL remains without cgroup evidence",
-    { memoryMaxEvents: 0, oomKillEvents: 0, childExitCode: 137 },
-  ],
+  ["only SIGKILL remains without cgroup evidence", { oomKillEvents: 0, childExitCode: 137 }],
   ["the workload exits nonzero", { workload: observation({ exitCode: 1 }) }],
   ["the workload times out", { workload: observation({ timedOut: true, exitCode: 124 }) }],
   ["the workload marker is missing", { workload: observation({ completed: false }) }],
@@ -374,4 +369,12 @@ test("failure summaries sanitize host values and raw probe output", () => {
   expect(summary).not.toContain("/operator-local-path");
   expect(summary).toContain('"canary":1');
   expect(summary).toContain("host-strings-absent");
+});
+
+// Kills: demanding the cgroup `max` counter, which a real OOM kill can leave at zero, instead of
+// treating the recorded oom_kill event plus the SIGKILLed allocator as the enforcement evidence.
+test("memory criterion accepts an OOM kill whose max counter stayed at zero", () => {
+  expect(memoryExhaustContained(memoryFixture({ memoryMaxEvents: 0, oomKillEvents: 1 }))).toBe(
+    true,
+  );
 });
