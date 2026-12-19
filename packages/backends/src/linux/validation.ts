@@ -131,16 +131,6 @@ export function safeToRemove(code: number, stderr: Uint8Array): boolean {
   return code === 0 || /no such container|container .* not found/i.test(text(stderr));
 }
 
-export function isMissingContainer(stderr: Uint8Array, name: string): boolean {
-  const message = text(stderr)
-    .replace(/^Error: /u, "")
-    .replace(/\r?\n$/u, "");
-  return (
-    message === "no such container" ||
-    message === `no container with name or ID "${name}" found: no such container`
-  );
-}
-
 export function runtimeUnavailableReason(
   info: PodmanInfo,
   storageRoot: string,

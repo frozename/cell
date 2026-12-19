@@ -1,181 +1,33 @@
 import type { Stats } from "node:fs";
 
 import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { connect, Server } from "node:net";
 import { join } from "node:path";
-import { getuid } from "node:process";
 
 import {
-  type CommandRequest,
   type CommandResult,
   fetchBunfig,
   fetchDriverSource,
-  type FetchLease,
-  FetchUnit,
   podmanFetchArgv,
-  removeDependencyFetchContainer,
+  runPodmanProcess,
 } from "#linux-backend";
 
-import { encoder, inputs, registry, signal, tuple } from "./dependency-fixtures.js";
-import { image, limits, rejectionReason } from "./harness.js";
-
-const leaseId = "fixture";
-const name = "cell.fetch-fixture";
-const request = { leaseId, image, limits, tuple, inputs, signal, staging: "/state/stage" };
-const state = {
-  Status: "exited",
-  ExitCode: 0,
-  OOMKilled: false,
-  Error: "",
-  StartedAt: "2026-01-01T00:00:00Z",
-};
-
-interface Script {
-  readonly names?: string;
-  readonly state?: Partial<typeof state>;
-  readonly createCode?: number;
-  readonly inspectCode?: number;
-  readonly onRemove?: () => Partial<CommandResult>;
-  readonly onStart?: (request: CommandRequest) => Promise<Partial<CommandResult>>;
-  readonly onCreate?: (control: string) => Promise<void>;
-  readonly onExists?: () => Partial<CommandResult>;
-}
-
-function result(patch: Partial<CommandResult> = {}): CommandResult {
-  return {
-    code: 0,
-    stdout: encoder.encode(""),
-    stderr: encoder.encode(""),
-    timedOut: false,
-    outputLimitReached: false,
-    streamsClosedByBound: false,
-    cpuS: 0,
-    peakRssKiB: 0,
-    ...patch,
-  };
-}
-
-interface FakeFetch {
-  readonly calls: CommandRequest[];
-  readonly controlRoot: string;
-  readonly lease: FetchLease;
-  readonly lifecycle: string[];
-  readonly retired: string[];
-  readonly scenarios: {
-    open: boolean;
-    psFails: boolean;
-    psTruncated: boolean;
-    stagingSweeps: number;
-  };
-  readonly unit: FetchUnit;
-  /** The `podman volume` commands, kept apart from the unit lifecycle verbs. */
-  readonly volumes: (readonly string[])[];
-  clean(): Promise<void>;
-}
-
-async function fake(script: Script = {}): Promise<FakeFetch> {
-  const controlRoot = await mkdtemp("/tmp/cfu-");
-  const uid = getuid?.();
-  if (uid === undefined) throw new Error("missing uid");
-  const scenarios = { open: true, psFails: false, psTruncated: false, stagingSweeps: 0 };
-  const calls: CommandRequest[] = [];
-  const lifecycle: string[] = [];
-  const volumes: (readonly string[])[] = [];
-  const retired: string[] = [];
-  const run = async (command: CommandRequest): Promise<CommandResult> => {
-    if (command.argv[0] === "volume") {
-      volumes.push(command.argv);
-      return result();
-    }
-    calls.push(command);
-    const verb = command.argv[0];
-    if (verb !== undefined) lifecycle.push(verb);
-    switch (verb ?? "") {
-      case "ps":
-        return result({
-          code: scenarios.psFails ? 125 : 0,
-          outputLimitReached: scenarios.psTruncated,
-          stdout: encoder.encode(script.names ?? ""),
-        });
-      case "rm":
-        return result(script.onRemove?.());
-      case "container":
-        return result({ code: 1, ...script.onExists?.() });
-      case "create": {
-        const [control] = await readdir(controlRoot);
-        if (control === undefined) throw new Error("control directory missing");
-        await script.onCreate?.(join(controlRoot, control));
-        return result({ code: script.createCode ?? 0 });
-      }
-      case "start":
-        return result(await script.onStart?.(command));
-      case "inspect":
-        return result({
-          code: script.inspectCode ?? 0,
-          stdout: encoder.encode(JSON.stringify({ ...state, ...script.state })),
-        });
-      default:
-        throw new Error("unexpected command");
-    }
-  };
-  const removeFetchUnit = async (): Promise<void> => {
-    await run({ argv: ["rm", "--force", "--volumes", "--time", "0", name], env: {} });
-  };
-  const commands = {
-    base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest => ({
-      argv,
-      env: {},
-      ...extras,
-    }),
-    run,
-  };
-  const lease: FetchLease = {
-    beginFetch(id): string {
-      expect(id).toBe(leaseId);
-      lifecycle.push("begin");
-      return name;
-    },
-    fetchOpen: (): boolean => scenarios.open,
-    removeFetchUnit,
-    removeOrphanFetchUnit: (unit): Promise<boolean> =>
-      removeDependencyFetchContainer(commands, unit),
-    createFetchUnit: (_id, create): Promise<CommandResult> => create(),
-    async endFetch(): Promise<void> {
-      lifecycle.push("end");
-      await removeFetchUnit();
-    },
-    retireDependencyLease(id): void {
-      retired.push(id);
-    },
-  };
-  const unit = new FetchUnit({
-    commands,
-    registry,
-    origins: ["https://registry.example"],
-    controlRoot,
-    cgroupParent: "fixture.slice",
-    serviceUid: uid,
-    timeoutMs: 12345,
-    removeStage: (): Promise<void> => Promise.reject(new Error("unexpected staging removal")),
-    sweepStaging: (): Promise<void> => {
-      scenarios.stagingSweeps += 1;
-      return Promise.resolve();
-    },
-  });
-  return {
-    calls,
-    controlRoot,
-    lease,
-    lifecycle,
-    retired,
-    scenarios,
-    unit,
-    volumes,
-    clean: (): Promise<void> => rm(controlRoot, { recursive: true, force: true }),
-  };
-}
+import { encoder, registry, signal } from "./dependency-fixtures.js";
+import { fake, leaseId, name, request, storeMarker } from "./fetch-unit-fixture.js";
+import { limits, rejectionReason } from "./harness.js";
 
 const mode = ({ mode: bits }: Stats): number => bits & 0o7777;
 
@@ -189,6 +41,7 @@ test("fetch creates one isolated unit with live per-fill proxy files", async () 
         "driver.js",
         "proxy.sock",
         "scratch.json",
+        storeMarker,
       ]);
       for (const [name, expected] of [
         ["driver.js", fetchDriverSource()],
@@ -289,6 +142,32 @@ test("a driver that cannot prove its scratch mounts retires the lease", async ()
     await f.clean();
   }
 });
+
+// Kills: classifying cancellation or timeout before inspecting a scratch-unproven exit.
+test.each(["abort", "abort rejection", "deadline"])(
+  "scratch retirement wins over a concurrent %s",
+  async (race) => {
+    const abort = new AbortController();
+    const f = await fake({
+      state: { ExitCode: 87 },
+      onStart: (): Promise<Partial<CommandResult>> => {
+        if (race === "deadline") return Promise.resolve({ code: 124, timedOut: true });
+        abort.abort();
+        if (race === "abort rejection") return Promise.reject(new Error("attachment stopped"));
+        return Promise.resolve({ code: 87 });
+      },
+    });
+    try {
+      expect(
+        await rejectionReason(f.unit.fetch({ ...request, signal: abort.signal }, f.lease)),
+      ).toContain("slot must be retired: dependency fetch scratch mounts could not be proven");
+      expect(f.retired).toEqual([leaseId]);
+      expect(f.lifecycle).toContain("inspect");
+    } finally {
+      await f.clean();
+    }
+  },
+);
 
 // Kills: a driver that checks caps other than the volumes the fetch unit was created with.
 test("the driver's scratch expectations are the fetch unit's volume caps", async () => {
@@ -490,7 +369,11 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
   try {
     const stale = join(f.controlRoot, "1".repeat(16));
     const foreign = join(f.controlRoot, "not-ours");
-    await mkdir(stale);
+    await mkdir(join(stale, storeMarker), { recursive: true });
+    const otherStore = join(f.controlRoot, "2".repeat(16));
+    const foreignMarker = createHash("sha256").update("/another/podman/root").digest("hex");
+    await mkdir(join(otherStore, `store-${foreignMarker}`), { recursive: true });
+    await mkdir(join(f.controlRoot, "3".repeat(16)));
     await writeFile(foreign, "foreign");
     f.scenarios.psFails = true;
     expect(await rejectionReason(f.unit.ready(f.lease))).toContain(
@@ -509,7 +392,11 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
     // The orphan's tmpfs volumes go with it.
     expect(f.volumes).toEqual([["volume", "remove", "cell.fetch-old-tmp", "cell.fetch-old-home"]]);
     expect(f.scenarios.stagingSweeps).toBe(1);
-    expect(await readdir(f.controlRoot)).toEqual(["not-ours"]);
+    expect((await readdir(f.controlRoot)).sort()).toEqual([
+      "2".repeat(16),
+      "3".repeat(16),
+      "not-ours",
+    ]);
     expect(await readFile(foreign, "utf8")).toBe("foreign");
   } finally {
     await f.clean();
@@ -522,18 +409,18 @@ test.each([
   "no such container",
   'Error: no container with name or ID "cell.fetch-stale" found: no such container\n',
 ])("startup sweep requires trustworthy removal before cleanup (%j)", async (missing) => {
-  let removal: Partial<CommandResult> = { code: 1, stderr: encoder.encode("permission denied") };
+  let existsCode = 0;
   const f = await fake({
     names: "cell.fetch-stale\n",
-    onRemove: () => removal,
-    onExists: () => ({ code: 125 }),
+    onRemove: () => ({ code: 125, stderr: encoder.encode(missing) }),
+    onExists: () => ({ code: existsCode }),
   });
   try {
     const stale = join(f.controlRoot, "a".repeat(16));
     const foreign = join(f.controlRoot, "foreign");
     const link = join(f.controlRoot, "b".repeat(16));
     const file = join(f.controlRoot, "c".repeat(16));
-    await mkdir(stale);
+    await mkdir(join(stale, storeMarker), { recursive: true });
     await mkdir(foreign);
     await symlink(foreign, link);
     await writeFile(file, "keep");
@@ -541,19 +428,21 @@ test.each([
     expect(await rejectionReason(f.unit.ready(f.lease))).toContain(
       "Dependency fetch sweep unavailable",
     );
-    expect(f.calls.map(({ argv }) => argv[0])).toEqual(["ps"]);
     f.scenarios.psTruncated = false;
+    f.scenarios.psDrainBounded = true;
+    expect(await rejectionReason(f.unit.ready(f.lease))).toContain(
+      "Dependency fetch sweep unavailable",
+    );
+    expect(f.calls.map(({ argv }) => argv[0])).toEqual(["ps", "ps"]);
+    f.scenarios.psDrainBounded = false;
     expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
-    removal = { timedOut: true };
-    expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
-    removal = { code: 1, stderr: encoder.encode("no such container"), outputLimitReached: true };
-    expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
+    expect(f.calls.at(-1)?.argv).toEqual(["container", "exists", "cell.fetch-stale"]);
     expect(f.scenarios.stagingSweeps).toBe(0);
     expect((await lstat(stale)).isDirectory()).toBe(true);
 
-    removal = { code: 1, stderr: encoder.encode(missing) };
+    existsCode = 1;
     await f.unit.ready(f.lease);
-    expect(f.calls.at(-1)?.argv[0]).toBe("rm");
+    expect(f.calls.at(-1)?.argv[0]).toBe("container");
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect((await readdir(f.controlRoot)).sort()).toEqual([
       "b".repeat(16),
@@ -572,12 +461,30 @@ test.each([
 test.each([
   { label: "rm success, still present", rm: {}, exists: { code: 0 }, absent: false },
   { label: "rm error, now absent", rm: { code: 125 }, exists: { code: 1 }, absent: true },
+  {
+    label: "rm timeout, now absent",
+    rm: { code: 124, timedOut: true },
+    exists: { code: 1 },
+    absent: true,
+  },
   { label: "exists error", rm: {}, exists: { code: 125 }, absent: false },
   { label: "exists timeout", rm: {}, exists: { code: 1, timedOut: true }, absent: false },
   {
     label: "exists truncation",
     rm: {},
     exists: { code: 1, outputLimitReached: true },
+    absent: false,
+  },
+  {
+    label: "exists output cut off by drain bound",
+    rm: {},
+    exists: { code: 1, streamsClosedByBound: true },
+    absent: false,
+  },
+  {
+    label: "exists exit 1 with stdout",
+    rm: {},
+    exists: { code: 1, stdout: encoder.encode("unexpected") },
     absent: false,
   },
   {
@@ -610,8 +517,145 @@ test.each([
   }
 });
 
-// Kills: letting a proxy stop failure skip the removal proof or control cleanup, or masking a
-// pending retirement sentinel with the stop error.
+// Kills: treating a synthetic timeout as process exit and proving absence before a late create.
+test("a create that survives termination retains its binds until exit and removal", async () => {
+  const directory = await mkdtemp("/tmp/cfu-create-");
+  const binary = join(directory, "create");
+  const release = join(directory, "release");
+  const committed = join(directory, "committed");
+  const signalled = join(directory, "signalled");
+  const staging = join(directory, "staging");
+  const child: { exit?: Promise<number> } = {};
+  let probes = 0;
+  const f = await fake({
+    onExists: async (): Promise<Partial<CommandResult>> => {
+      probes += 1;
+      if (probes === 1) return { code: 1 };
+      // The successful proof must happen after the child performed its last mutation.
+      return { code: (await Bun.file(committed).exists()) ? 1 : 0 };
+    },
+    runCreate: (command): Promise<CommandResult> =>
+      runPodmanProcess({
+        ...command,
+        argv: [binary, release, committed, signalled],
+        timeoutMs: 500,
+        trackExit: (exit): void => {
+          child.exit = exit;
+          command.trackExit?.(exit);
+        },
+      }),
+    removeStage: (path): Promise<void> => rm(path, { recursive: true }),
+  });
+  try {
+    await mkdir(staging);
+    await writeFile(
+      binary,
+      `#!/bin/sh
+trap ': > "$3"' TERM
+while [ ! -e "$1" ]; do /bin/sleep 0.02; done
+: > "$2"
+`,
+    );
+    await chmod(binary, 0o700);
+    const rejected = await rejectionReason(f.unit.fetch({ ...request, staging }, f.realLease));
+    expect(rejected).toContain("slot must be retired");
+    expect(await Bun.file(signalled).exists()).toBe(true);
+    expect(f.lifecycle).toEqual(["rm", "container", "create"]);
+    expect(f.realLease.fetchOpen(leaseId)).toBe(false);
+    expect(await readdir(f.controlRoot)).toHaveLength(1);
+    expect((await lstat(staging)).isDirectory()).toBe(true);
+    await writeFile(release, "");
+    expect(await f.realLease.removeOrphanFetchUnit(name)).toBe(true);
+    expect(await Bun.file(committed).exists()).toBe(true);
+    expect(f.lifecycle.slice(-2)).toEqual(["rm", "container"]);
+    expect(await readdir(f.controlRoot)).toEqual([]);
+    expect(await readdir(directory)).not.toContain("staging");
+  } finally {
+    await writeFile(release, "");
+    if (child.exit !== undefined) await child.exit;
+    await f.clean();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+// Kills: waiting for proxy close before removing, or reclaiming binds without absence proof.
+test("stuck proxy close does not prevent a real removal attempt or release its binds", async () => {
+  const entered = Promise.withResolvers<true>();
+  const exists = Promise.withResolvers<Partial<CommandResult>>();
+  const stageRemoved = Promise.withResolvers<true>();
+  let probes = 0;
+  const staging = await mkdtemp("/tmp/cfu-stage-");
+  const tree = join(staging, "tree");
+  const cache = join(staging, "cache");
+  await mkdir(tree);
+  await mkdir(cache);
+  const f = await fake({
+    onExists: (): Partial<CommandResult> | Promise<Partial<CommandResult>> => {
+      probes += 1;
+      if (probes !== 2) return { code: 1 };
+      entered.resolve(true);
+      return exists.promise;
+    },
+    removeStage: async (path): Promise<void> => {
+      await rm(path, { recursive: true, force: true });
+      stageRemoved.resolve(true);
+    },
+  });
+  const listener: { finishClose?: () => void } = {};
+  const close = spyOn(Server.prototype, "close").mockImplementationOnce(function (
+    this: Server,
+    callback?: (error?: Error) => void,
+  ): Server {
+    listener.finishClose = (): void => {
+      delete listener.finishClose;
+      Server.prototype.close.call(this, callback);
+    };
+    return this;
+  });
+  const result = rejectionReason(f.unit.fetch({ ...request, staging }, f.realLease));
+  try {
+    expect(
+      await Promise.race([entered.promise.then(() => true), Bun.sleep(1_500).then(() => false)]),
+    ).toBe(true);
+    expect(listener.finishClose).toBeDefined();
+    expect(f.lifecycle.slice(-2)).toEqual(["rm", "container"]);
+    const [control] = await readdir(f.controlRoot);
+    if (control === undefined) throw new Error("control bind missing");
+    const driver = join(f.controlRoot, control, "driver.js");
+    expect(await Bun.file(driver).exists()).toBe(true);
+    expect((await lstat(tree)).isDirectory()).toBe(true);
+    expect((await lstat(cache)).isDirectory()).toBe(true);
+    exists.resolve({ code: 125 });
+    expect(await result).toContain("slot must be retired");
+    expect(await Bun.file(driver).exists()).toBe(true);
+    expect((await lstat(tree)).isDirectory()).toBe(true);
+    expect((await lstat(cache)).isDirectory()).toBe(true);
+    const retry = f.realLease.removeOrphanFetchUnit(name);
+    try {
+      expect(
+        await Promise.race([
+          stageRemoved.promise.then(() => true),
+          Bun.sleep(750).then(() => false),
+        ]),
+      ).toBe(true);
+      expect(await Bun.file(driver).exists()).toBe(true);
+    } finally {
+      listener.finishClose?.();
+      expect(await retry).toBe(true);
+    }
+    expect(await readdir(f.controlRoot)).toEqual([]);
+  } finally {
+    exists.resolve({ code: 125 });
+    close.mockRestore();
+    listener.finishClose?.();
+    await result;
+    await f.clean();
+    await rm(staging, { recursive: true, force: true });
+  }
+});
+
+// Kills: deleting control files after a rejected close, memoizing the rejection, or masking
+// a pending retirement sentinel with the stop error.
 test.each([
   { label: "no retirement", state: {}, expected: "Error: fixture stop failure" },
   {
@@ -625,14 +669,23 @@ test.each([
   const close = spyOn(Server.prototype, "close").mockImplementationOnce(function (
     this: Server,
     callback?: (error?: Error) => void,
-  ) {
+  ): Server {
     listening.push(this);
     callback?.(new Error("fixture stop failure"));
     return this;
   });
   try {
-    expect(await rejectionReason(f.unit.fetch(request, f.lease))).toBe(expected);
-    expect(f.lifecycle.slice(-2)).toEqual(["end", "rm"]);
+    await f.unit.ready(f.realLease);
+    expect(await rejectionReason(f.unit.fetch(request, f.realLease))).toBe(expected);
+    expect(f.lifecycle.slice(-2)).toEqual(["rm", "container"]);
+    expect(await readdir(f.controlRoot)).toHaveLength(1);
+    const [server] = listening;
+    if (server === undefined) throw new Error("fixture close did not run");
+    const closed = once(server, "close").then(() => true);
+    await f.unit.ready(f.realLease);
+    expect(await Promise.race([closed, Bun.sleep(1_000).then(() => false)])).toBe(true);
+    const deadline = Date.now() + 1_000;
+    while ((await readdir(f.controlRoot)).length > 0 && Date.now() < deadline) await Bun.sleep(10);
     expect(await readdir(f.controlRoot)).toEqual([]);
   } finally {
     close.mockRestore();

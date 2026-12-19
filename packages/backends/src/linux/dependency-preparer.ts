@@ -90,7 +90,12 @@ export class LinuxDependencies {
   private readonly commands: DependencyHelperCommands;
   private readonly architectures = new Map<string, Promise<string>>();
 
-  constructor(root: string, options: LinuxBackendOptions, commands: DependencyHelperCommands) {
+  constructor(
+    root: string,
+    options: LinuxBackendOptions,
+    storeIdentity: string,
+    commands: DependencyHelperCommands,
+  ) {
     const cache = configuredCacheRoot(root, options);
     this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
     this.registry = configuredRegistry(options.registry);
@@ -99,6 +104,7 @@ export class LinuxDependencies {
     if (this.fetcher === undefined && this.registry !== undefined && options.registry !== undefined)
       this.fetchUnit = new FetchUnit({
         ...settings,
+        storeIdentity,
         commands,
         registry: options.registry,
         origins: this.registry.registryOrigins,

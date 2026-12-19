@@ -1,8 +1,11 @@
+// Startup recovery assumes exclusive ownership of a Podman store. Another backend starting
+// against the same store can race a live fetch, including between its create and the listing.
+// Unmarked control directories are left alone: their owning store cannot be proven.
 import type { RegistryConfig } from "@cell/executor";
 import type { Dirent, Stats } from "node:fs";
 
 import { Buffer } from "node:buffer";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -21,13 +24,14 @@ import {
   fetchDriverSource,
   fetchScratchExpectations,
 } from "./fetch-driver.js";
+import { waitWithin } from "./process.js";
 import { type RegistryProxy, startRegistryProxy } from "./registry-proxy.js";
 import {
   createSandboxTmpfsVolumes,
   removeSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
-import { isMissingContainer, isSafeId, text } from "./validation.js";
+import { isSafeId, text } from "./validation.js";
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal. */
@@ -35,7 +39,10 @@ export interface FetchLease {
   fetchOpen(leaseId: string): boolean;
   removeFetchUnit(leaseId: string): Promise<void>;
   removeOrphanFetchUnit(name: string): Promise<boolean>;
-  createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult>;
+  createFetchUnit(
+    leaseId: string,
+    create: (trackExit: NonNullable<CommandRequest["trackExit"]>) => Promise<CommandResult>,
+  ): Promise<CommandResult>;
   /** Takes ownership of the fill's bind sources if removal cannot be proven. */
   endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void>;
   /** Retires the lease whose fetch unit could not prove its scratch mounts. */
@@ -48,6 +55,7 @@ interface FetchOptions {
   readonly origins: readonly string[];
   readonly cgroupParent: string | undefined;
   readonly controlRoot: string;
+  readonly storeIdentity: string;
   readonly serviceUid: number;
   readonly timeoutMs: number;
   readonly sweepStaging: () => Promise<void>;
@@ -85,12 +93,13 @@ async function fetchContainerAbsent(commands: DependencyCommands, name: string):
   const result = await commands.run(
     commands.base(["container", "exists", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
-  // Podman uses 1 for absence, printing nothing, and 125 when it could not check storage. Exit 1
-  // with any stderr is a failure of another kind and proves nothing.
+  // Podman uses 1 for absence, printing nothing, and 125 when it could not check storage.
   return (
     result.code === 1 &&
     !result.timedOut &&
     !result.outputLimitReached &&
+    !result.streamsClosedByBound &&
+    result.stdout.length === 0 &&
     result.stderr.length === 0
   );
 }
@@ -100,18 +109,13 @@ export async function removeDependencyFetchContainer(
   name: string,
 ): Promise<boolean> {
   try {
-    const result = await commands.run(
+    await commands.run(
       commands.base(["rm", "--force", "--volumes", "--time", "0", name], {
         timeoutMs: 10_000,
         outputMaxBytes: 4096,
       }),
     );
-    const missing =
-      result.code !== 0 &&
-      !result.timedOut &&
-      !result.outputLimitReached &&
-      isMissingContainer(result.stderr, name);
-    if (!missing && !(await fetchContainerAbsent(commands, name))) return false;
+    if (!(await fetchContainerAbsent(commands, name))) return false;
     return (await removeSandboxTmpfsVolumes(commands, name)) === undefined;
   } catch {
     return false;
@@ -164,7 +168,9 @@ function failure(detail: string, stderr?: Uint8Array): DependencyFetchOutcome {
 }
 
 function commandFailed(result: CommandResult): boolean {
-  return result.code !== 0 || result.timedOut || result.outputLimitReached;
+  return (
+    result.code !== 0 || result.timedOut || result.outputLimitReached || result.streamsClosedByBound
+  );
 }
 
 /** Whether the stopped fetch unit's driver exited because its scratch mounts were not proven. */
@@ -172,7 +178,11 @@ function scratchUnproven(result: CommandResult): boolean {
   if (commandFailed(result)) return false;
   try {
     const state: unknown = JSON.parse(text(result.stdout));
-    return record(state) && state["ExitCode"] === FETCH_DRIVER_SCRATCH_UNPROVEN;
+    return (
+      record(state) &&
+      (state["Status"] === "exited" || state["Status"] === "stopped") &&
+      state["ExitCode"] === FETCH_DRIVER_SCRATCH_UNPROVEN
+    );
   } catch {
     return false;
   }
@@ -225,17 +235,24 @@ async function cleanup(
   if (errors.length > 0) throw errors[0];
 }
 
+const PROXY_STOP_WAIT_MS = 1_000;
+
 export class FetchUnit {
   private readiness?: Promise<void>;
+  private readonly pendingControls = new Set<() => Promise<void>>();
   private readonly options: FetchOptions;
   private readonly bunfig: string;
+  private readonly storeMarker: string;
 
   constructor(options: FetchOptions) {
     this.options = options;
     this.bunfig = fetchBunfig(options.registry);
+    // A marker scopes recovery without spending more of the Unix socket path budget.
+    this.storeMarker = `store-${createHash("sha256").update(options.storeIdentity).digest("hex")}`;
   }
 
   ready(lease: FetchLease): Promise<void> {
+    for (const remove of this.pendingControls) void remove().catch(() => undefined);
     this.readiness ??= this.sweep(lease).catch((error: unknown) => {
       delete this.readiness;
       throw error;
@@ -260,6 +277,7 @@ export class FetchUnit {
       await this.ensureControlRoot();
       await confinedIO(controlRoot, path, mkdir, { mode: 0o755, recursive: false });
       control = path;
+      await confinedIO(controlRoot, join(control, this.storeMarker), mkdir, { mode: 0o700 });
       await this.writeControlFiles(control, request);
       proxy = await startRegistryProxy({ socketPath, origins });
       await confinedIO(controlRoot, socketPath, chmod, 0o666);
@@ -281,21 +299,41 @@ export class FetchUnit {
     proxy: RegistryProxy | undefined,
     retirement: Error | undefined,
   ): Promise<void> {
-    const removeControl = async (): Promise<void> => {
-      if (control !== undefined) await this.removeControl(control);
+    // Start closing immediately, but never gate the Podman removal attempt on the listener.
+    let stopping = proxy?.stop();
+    void stopping?.catch(() => undefined);
+    let reclaiming: Promise<void> | undefined;
+    const finishControl = async (): Promise<void> => {
+      if (control === undefined) return;
+      const closing = stopping ?? proxy?.stop();
+      stopping = undefined;
+      if (closing !== undefined && !(await waitWithin(closing, PROXY_STOP_WAIT_MS)))
+        throw new Error("Dependency fetch proxy stop could not be proven");
+      await this.removeControl(control);
     };
-    let stopError: Error | undefined;
-    try {
-      await proxy?.stop();
-    } catch (error) {
-      stopError = error instanceof Error ? error : new Error("Dependency fetch proxy stop failed");
-    }
-    // Only a failed removal transfers ownership of staging to the registration.
+    const reclaimControl = (): Promise<void> => {
+      reclaiming ??= finishControl().then(
+        () => {
+          this.pendingControls.delete(reclaimControl);
+          reclaiming = undefined;
+        },
+        (error: unknown) => {
+          reclaiming = undefined;
+          throw error;
+        },
+      );
+      return reclaiming;
+    };
+    const removeControl = (): Promise<void> => {
+      if (control === undefined) return Promise.resolve();
+      this.pendingControls.add(reclaimControl);
+      return reclaimControl();
+    };
+    // Only a failed container removal transfers ownership of staging to the registration.
     await requireFetchRemoval(lease, leaseId, () =>
-      cleanup([removeControl, (): Promise<void> => this.options.removeStage(staging)], undefined),
+      cleanup([(): Promise<void> => this.options.removeStage(staging), removeControl], undefined),
     );
-    // A pending retirement sentinel must never be masked by the stop failure.
-    await cleanup([removeControl], retirement ?? stopError);
+    await cleanup([removeControl], retirement);
   }
 
   private async runUnit(
@@ -309,7 +347,7 @@ export class FetchUnit {
     const { signal } = request;
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
-    const created = await lease.createFetchUnit(request.leaseId, async () => {
+    const created = await lease.createFetchUnit(request.leaseId, async (trackExit) => {
       const volumes = await createSandboxTmpfsVolumes(this.options.commands, name, request.limits, {
         signal,
       });
@@ -317,30 +355,44 @@ export class FetchUnit {
       return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
         outputMaxBytes: 4096,
         signal,
+        trackExit,
       });
     });
     const afterCreate = termination(request, lease);
     if (afterCreate !== undefined) return afterCreate;
     if (created.code !== 0 || created.timedOut) return unavailable;
-    const started = await this.run(["start", "--attach", name], {
-      timeoutMs,
-      outputMaxBytes: 65_536,
-      signal,
-    });
+    let started: CommandResult;
+    let state: CommandResult | undefined;
+    try {
+      started = await this.run(["start", "--attach", name], {
+        timeoutMs,
+        outputMaxBytes: 65_536,
+        signal,
+      });
+    } finally {
+      state = await this.inspectStartedUnit(lease, request.leaseId, name);
+    }
     const afterStart = termination(request, lease);
     if (afterStart !== undefined) return afterStart;
     if (started.timedOut) return failure("Dependency fetch timed out");
+    return state === undefined ? unavailable : classify(state, proxy, started.stderr);
+  }
+
+  private async inspectStartedUnit(
+    lease: FetchLease,
+    leaseId: string,
+    name: string,
+  ): Promise<CommandResult | undefined> {
+    // Inspect without the fill's abort signal: the driver may have exited as attachment ended.
     const state = await this.run(
       ["inspect", "--type", "container", "--format", "{{json .State}}", name],
       { outputMaxBytes: 65_536 },
-    );
-    if (scratchUnproven(state)) {
-      // The driver found /tmp or /home/sandbox other than the bounded tmpfs it was given, and
-      // exited before the install: the unit's volumes did not mount as created.
-      lease.retireDependencyLease(request.leaseId);
+    ).catch(() => undefined);
+    if (state !== undefined && scratchUnproven(state)) {
+      lease.retireDependencyLease(leaseId);
       throw new Error("slot must be retired: dependency fetch scratch mounts could not be proven");
     }
-    return classify(state, proxy, started.stderr);
+    return state;
   }
 
   private run(argv: readonly string[], extras: Partial<CommandRequest>): Promise<CommandResult> {
@@ -412,8 +464,20 @@ export class FetchUnit {
       { withFileTypes: true },
     );
     for (const child of children) {
-      if (child.isDirectory() && /^[0-9a-f]{16}$/u.test(child.name))
-        await this.removeControl(join(controlRoot, child.name));
+      if (!child.isDirectory() || !/^[0-9a-f]{16}$/u.test(child.name)) continue;
+      const path = join(controlRoot, child.name);
+      if (await this.ownsControl(path)) await this.removeControl(path);
     }
+  }
+
+  private async ownsControl(path: string): Promise<boolean> {
+    const marker = join(path, this.storeMarker);
+    const info = await confinedIO<Promise<Stats>, [{ bigint: false }]>(path, marker, lstat, {
+      bigint: false,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    return info?.isDirectory() === true && info.uid === this.options.serviceUid;
   }
 }

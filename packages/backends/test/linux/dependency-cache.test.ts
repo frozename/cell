@@ -1,5 +1,14 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 
 import { type CommandRequest, LinuxContainerBackend } from "#linux-backend";
@@ -137,40 +146,49 @@ test("discard moves only the addressed cache entry to trash", async () => {
   }
 });
 
-// Kills: sending a relative, traversing, out-of-tree, prefix-sibling or nested staging path to
-// privileged rm.
-test.each(["relative", "traversal", "outside", "prefix-sibling", "nested"] as const)(
-  "stage cleanup refuses %s paths",
-  async (kind) => {
-    const f = await dependencyHarness();
-    try {
-      const root = await realpath(f.root);
-      const options = fixtureOptions(root);
-      const cacheRoot = join(root, "dependency-cache");
-      const cache = new DependencyCache(root, cacheRoot, options.serviceUid, {
-        base: (argv): CommandRequest => ({ argv, env: {} }),
-        run: async ({ argv }): Promise<never> => {
-          await writeFile(join(root, "unexpected-rm"), argv.join("\n"));
-          throw new Error("must not dispatch rm");
+// Kills: sending an unconfined staging path to privileged rm, including through a replaced parent.
+test.each([
+  "relative",
+  "traversal",
+  "outside",
+  "prefix-sibling",
+  "nested",
+  "symlink-parent",
+] as const)("stage cleanup refuses %s paths", async (kind) => {
+  const f = await dependencyHarness();
+  try {
+    const root = await realpath(f.root);
+    const options = fixtureOptions(root);
+    const cacheRoot = join(root, "dependency-cache");
+    const cache = new DependencyCache(root, cacheRoot, options.serviceUid, {
+      base: (argv): CommandRequest => ({ argv, env: {} }),
+      run: async ({ argv }): Promise<never> => {
+        await writeFile(join(root, "unexpected-rm"), argv.join("\n"));
+        throw new Error("must not dispatch rm");
+      },
+      launcher: {
+        argv: (): never => {
+          throw new Error("unexpected helper");
         },
-        launcher: {
-          argv: (): never => {
-            throw new Error("unexpected helper");
-          },
-        },
-      });
-      const stage = await cache.stage();
-      const paths = {
-        relative: "dependency-cache/staging/fixture",
-        traversal: `${stage}/../fixture`,
-        outside: join(cacheRoot, "entries", "fixture"),
-        "prefix-sibling": join(cacheRoot, "staging-evil", "fixture"),
-        nested: join(stage, "inner"),
-      };
-      await cache.cleanupStage(paths[kind]);
-      expect(await Bun.file(join(root, "unexpected-rm")).exists()).toBe(false);
-    } finally {
-      await cleanup(f.root);
+      },
+    });
+    const stage = await cache.stage();
+    const paths = {
+      relative: "dependency-cache/staging/fixture",
+      traversal: `${stage}/../fixture`,
+      outside: join(cacheRoot, "entries", "fixture"),
+      "prefix-sibling": join(cacheRoot, "staging-evil", "fixture"),
+      nested: join(stage, "inner"),
+      "symlink-parent": stage,
+    };
+    if (kind === "symlink-parent") {
+      const foreign = join(root, "foreign");
+      await rename(cacheRoot, foreign);
+      await symlink(foreign, cacheRoot);
     }
-  },
-);
+    await cache.cleanupStage(paths[kind]);
+    expect(await Bun.file(join(root, "unexpected-rm")).exists()).toBe(false);
+  } finally {
+    await cleanup(f.root);
+  }
+});
