@@ -1,10 +1,11 @@
+import type { Database } from "bun:sqlite";
+
 import {
   isKindPreemptibility,
   type ManifestEntry,
   type NodeSandboxRefusal,
   type SandboxExecClaimsV1,
 } from "@cell/contract";
-import { Database } from "bun:sqlite";
 
 import type { WorkspaceState } from "./workspace-state.js";
 
@@ -16,11 +17,11 @@ import {
   isInteger,
   isText,
   type LeaseEvent,
-  migrate,
   parseEvent,
   parseLease,
   type StoredLease,
 } from "./lease-schema.js";
+import { openLeaseDatabase } from "./lease-store-open.js";
 import {
   activeLeaseCount,
   activePoolUsage,
@@ -58,7 +59,7 @@ import {
   type Transitions,
   validateGrant,
 } from "./lease-store-types.js";
-import { immediate, retryBusy } from "./lease-transactions.js";
+import { immediate } from "./lease-transactions.js";
 import { LeaseWorkspaceStore, type ResolveBackend } from "./lease-workspace-store.js";
 import { WorkspaceGcStore } from "./workspace-gc-store.js";
 import { WorkspaceReuseStore } from "./workspace-reuse-store.js";
@@ -75,30 +76,25 @@ export class LeaseStore {
 
   constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
     this.clock = clock;
-    this.db = new Database(path, { create: true, strict: true });
-    this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
-    this.dependencyCache = new SqliteDependencyCacheStore(this.db);
-    this.workspaces = new LeaseWorkspaceStore(
-      this.db,
-      () => this.now(),
-      this.mutate.bind(this),
-      (id, now, reason, events) => {
-        const lease = this.end(id, null, "expired", now, reason);
-        if (lease !== null) events.push(this.emit(lease, "expire", now, lease.reason));
-      },
-    );
-    this.activity = new LeaseActivityStore(
-      this.db,
-      this.mutate.bind(this),
-      this.lookupLease.bind(this),
-      this.loadWorkspace.bind(this),
-    );
+    this.db = openLeaseDatabase(path);
     try {
-      this.db.run("PRAGMA busy_timeout = 100");
-      this.db.run("PRAGMA foreign_keys = ON");
-      migrate(this.db);
-      retryBusy(() => this.db.run("PRAGMA journal_mode = WAL"));
-      this.db.run("PRAGMA synchronous = FULL");
+      this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+      this.dependencyCache = new SqliteDependencyCacheStore(this.db);
+      this.workspaces = new LeaseWorkspaceStore(
+        this.db,
+        () => this.now(),
+        this.mutate.bind(this),
+        (id, now, reason, events) => {
+          const lease = this.end(id, null, "expired", now, reason);
+          if (lease !== null) events.push(this.emit(lease, "expire", now, lease.reason));
+        },
+      );
+      this.activity = new LeaseActivityStore(
+        this.db,
+        this.mutate.bind(this),
+        this.lookupLease.bind(this),
+        this.loadWorkspace.bind(this),
+      );
       this.restart(liveLeaseIds);
     } catch (error) {
       this.db.close();

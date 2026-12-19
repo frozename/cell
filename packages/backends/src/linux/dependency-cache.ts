@@ -9,7 +9,7 @@ import type {
 import { createHash, randomBytes } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, parse, relative, resolve } from "node:path";
 
 import type { LinuxBackendOptions } from "./types.js";
 
@@ -66,6 +66,16 @@ function inspect(root: string, path: string): Promise<Stats> {
 }
 
 class UnsafeCacheDirectory extends Error {}
+
+async function assertDirectoryChain(path: string): Promise<void> {
+  const root = parse(path).root;
+  let current = root;
+  for (const part of relative(root, path).split("/")) {
+    current = join(current, part);
+    if (!(await inspect(root, current)).isDirectory())
+      throw new UnsafeCacheDirectory("Dependency staging parent is not a real directory");
+  }
+}
 
 async function privateDirectory(
   root: string,
@@ -263,14 +273,19 @@ export class DependencyCache {
     }
   }
 
-  private async removeStage(staging: string): Promise<void> {
+  async removeStage(staging: string): Promise<void> {
+    const { staging: stagingRoot } = await this.layout();
+    if (!confinedPath(staging, stagingRoot) || dirname(staging) !== stagingRoot)
+      throw new Error("Invalid dependency staging path");
+    await assertDirectoryChain(stagingRoot);
     const result = await this.commands.run(
       this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", staging], {
         outputMaxBytes: 4096,
         timeoutMs: 60_000,
       }),
     );
-    if (result.code !== 0 || result.timedOut) throw new Error("Dependency staging removal failed");
+    if (result.code !== 0 || result.timedOut || result.outputLimitReached)
+      throw new Error("Dependency staging removal failed");
   }
 
   async publish(

@@ -54,26 +54,44 @@ function commandResult(stdout: string): CommandResult {
   };
 }
 
+interface OrphanReclaim {
+  orphanPresent: boolean;
+  readonly removals: string[];
+  readonly absenceProofs: string[];
+}
+
+function orphanInventory(orphanPresent: boolean): CommandResult {
+  const names = orphanPresent ? ["cell.fetch-orphan", "cell-main"] : ["cell-main"];
+  return commandResult(JSON.stringify(names.map((name) => ({ Names: [name] }))));
+}
+
+function removeOrphan(argv: readonly string[], reclaim: OrphanReclaim): CommandResult {
+  const name = argv.at(-1);
+  if (name !== undefined) reclaim.removals.push(name);
+  if (name === "cell.fetch-orphan") reclaim.orphanPresent = false;
+  return commandResult("");
+}
+
+function proveOrphanAbsent(argv: readonly string[], reclaim: OrphanReclaim): CommandResult {
+  const name = argv.at(-1);
+  if (name !== undefined) reclaim.absenceProofs.push(name);
+  return { ...commandResult(""), code: reclaim.orphanPresent ? 0 : 1 };
+}
+
 // Kills: leaving a crashed fetch unit in place at startup, so inventory reports its lease live
-// forever even though no main unit exists.
+// forever even though no main unit exists, or treating rm success as proof that it is gone.
 test("orphan reclamation removes fetch units before inventory", async () => {
-  const removals: string[] = [];
-  let orphanPresent = true;
+  const reclaim: OrphanReclaim = { orphanPresent: true, removals: [], absenceProofs: [] };
   const state = await dependencyHarness({
     internals: {
       run: async (request): Promise<CommandResult> => {
         const argv = request.argv.slice(5);
-        if (argv[0] === "ps" && argv.includes("json")) {
-          const names = orphanPresent ? ["cell.fetch-orphan", "cell-main"] : ["cell-main"];
-          return commandResult(JSON.stringify(names.map((name) => ({ Names: [name] }))));
-        }
+        if (argv[0] === "ps" && argv.includes("json"))
+          return orphanInventory(reclaim.orphanPresent);
         if (argv[0] === "ps") return commandResult("cell.fetch-orphan\ncell-main\n");
-        if (argv[0] === "rm") {
-          const name = argv.at(-1);
-          if (name !== undefined) removals.push(name);
-          if (name === "cell.fetch-orphan") orphanPresent = false;
-          return commandResult("");
-        }
+        if (argv[0] === "rm") return removeOrphan(argv, reclaim);
+        if (argv[0] === "container" && argv[1] === "exists")
+          return proveOrphanAbsent(argv, reclaim);
         if (argv[0] === "volume") return commandResult("");
         return await runPodmanProcess(request);
       },
@@ -81,7 +99,8 @@ test("orphan reclamation removes fetch units before inventory", async () => {
   });
   try {
     await state.backend.reclaimOrphanedUnits();
-    expect(removals).toEqual(["cell.fetch-orphan"]);
+    expect(reclaim.removals).toEqual(["cell.fetch-orphan"]);
+    expect(reclaim.absenceProofs).toEqual(["cell.fetch-orphan"]);
     expect(await state.backend.listLiveLeaseIds()).toEqual(new Set(["main"]));
   } finally {
     await cleanup(state.root);

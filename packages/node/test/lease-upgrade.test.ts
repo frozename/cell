@@ -194,6 +194,8 @@ function describeCode(code: LeaseStoreErrorCode): string {
       return "newer";
     case "schema-version-invalid":
       return "invalid";
+    case "LEASE_STORE_EMPTY":
+      return "empty";
     default: {
       const exhaustive: never = code;
       return exhaustive;
