@@ -192,7 +192,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
-    this.dependencies = new LinuxDependencies(this.root, options, {
+    this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
       base: this.base.bind(this),
       run: this.run,
       launcher: this.helperLauncher,

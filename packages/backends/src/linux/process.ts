@@ -16,6 +16,8 @@ export interface CommandRequest {
   readonly onHostDrainBound?: () => Promise<void>;
   readonly onBackendDeadline?: () => Promise<void>;
   readonly onExit?: () => void;
+  /** Receives the actual child exit, even if the command returns an earlier synthetic timeout. */
+  readonly trackExit?: (exit: Promise<number>) => void;
 }
 
 export type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
@@ -29,8 +31,8 @@ export interface CommandResult {
   readonly timedOut: boolean;
   readonly outputLimitReached: boolean;
   /**
-   * Diagnostic only: output from descendants after the relay grace may be dropped. The wrapper
-   * marker can be forged by sandboxed code, so this flag must not drive protocol decisions.
+   * Output may have been dropped after a drain bound. With a wrapper marker this is diagnostic
+   * only (sandboxed code can forge the marker); host management commands do not use a marker.
    */
   readonly streamsClosedByBound: boolean;
   /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
@@ -312,21 +314,23 @@ function enqueueCapped(
   }
 }
 
-async function waitWithin<T>(promise: Promise<T>, durationMs: number): Promise<boolean> {
+export async function waitWithin<T>(promise: Promise<T>, durationMs: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const completed = await Promise.race([
-    promise.then(() => true),
-    new Promise<boolean>((resolve) => {
-      timer = setTimeout(
-        () => {
-          resolve(false);
-        },
-        Math.max(durationMs, 0),
-      );
-    }),
-  ]);
-  if (timer !== undefined) clearTimeout(timer);
-  return completed;
+  try {
+    return await Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(
+          () => {
+            resolve(false);
+          },
+          Math.max(durationMs, 0),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: number): Promise<void> {
@@ -372,6 +376,7 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
 
 export function streamPodmanProcess(request: StreamCommandRequest): StreamingCommandResult {
   const child = launchRequest(request);
+  request.trackExit?.(child.exited);
   void child.exited.then(() => request.onExit?.());
   const cap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
   const readers: [ProcessReader, ProcessReader] = [
