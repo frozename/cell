@@ -18,7 +18,7 @@ import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
-import { fetchSettings, FetchUnit } from "./fetch-unit.js";
+import { FetchRemovalUnproven, fetchSettings, FetchUnit } from "./fetch-unit.js";
 import { text } from "./validation.js";
 
 export interface DependencyFetchRequest {
@@ -70,6 +70,12 @@ function configuredRegistry(
     registryIdentity: registryIdentity(config),
     registryOrigins: Object.freeze([...new Set(origins)].sort()),
   };
+}
+
+function fillFailure(error: unknown, signal: AbortSignal): FillOutcome {
+  if (signal.aborted) return stopped();
+  if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
+  return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
 }
 
 function stopped(): FillOutcome {
@@ -205,7 +211,7 @@ export class LinuxDependencies {
     const fetcher = this.fetcher ?? this.defaultFetcher(lifecycle);
     if (fetcher === undefined) return fetchUnavailable;
     let staging: string | undefined;
-    let published = false;
+    let cleanupStage = true;
     try {
       signal.throwIfAborted();
       const ready = await this.fetchUnit?.ready().then(
@@ -227,14 +233,13 @@ export class LinuxDependencies {
         inputs.members.map(({ path }) => path),
         signal,
       );
-      published = result.ok;
+      cleanupStage = !result.ok;
       return result;
     } catch (error) {
-      if (signal.aborted) return stopped();
-      if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
-      return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
+      cleanupStage = !(error instanceof FetchRemovalUnproven);
+      return fillFailure(error, signal);
     } finally {
-      if (!published && staging !== undefined) await this.cache.cleanupStage(staging);
+      if (cleanupStage && staging !== undefined) await this.cache.cleanupStage(staging);
     }
   }
 

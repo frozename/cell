@@ -58,6 +58,7 @@ const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 const SCRATCH_CHECK_RETRY_MS = 50;
 
 interface FetchRegistration {
+  readonly onRemoval: (() => void) | undefined;
   creating?: Promise<void>;
   removing?: Promise<void>;
 }
@@ -307,12 +308,12 @@ export class ContainerLifecycle implements FetchLease {
     );
   }
 
-  beginFetch(leaseId: string): string {
+  beginFetch(leaseId: string, onRemoval?: () => void): string {
     if (!this.fetchEligible(leaseId) || this.dependencies.teardown.busy(leaseId))
       throw new Error("isolation lease is closed");
     const name = fetchUnitName(leaseId);
     if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
-    this.fetchUnits.set(leaseId, {});
+    this.fetchUnits.set(leaseId, { onRemoval });
     return name;
   }
 
@@ -349,6 +350,7 @@ export class ContainerLifecycle implements FetchLease {
     await unit.creating;
     await this.removeFetchUnit(leaseId);
     this.fetchUnits.delete(leaseId);
+    unit.onRemoval?.();
   }
 
   get dependencyExposureControls(): {

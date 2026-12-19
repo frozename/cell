@@ -27,11 +27,11 @@ import {
   removeSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
-import { isSafeId, safeToRemove, text } from "./validation.js";
+import { isMissingContainer, isSafeId, text } from "./validation.js";
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal. */
-  beginFetch(leaseId: string): string;
+  beginFetch(leaseId: string, onRemoval?: () => void): string;
   fetchOpen(leaseId: string): boolean;
   removeFetchUnit(leaseId: string): Promise<void>;
   createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult>;
@@ -78,6 +78,14 @@ export function fetchSettings(options: {
   return { controlRoot, timeoutMs };
 }
 
+async function fetchContainerAbsent(commands: DependencyCommands, name: string): Promise<boolean> {
+  const result = await commands.run(
+    commands.base(["container", "exists", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  // Podman uses 1 for absence and 125 when it could not check storage.
+  return result.code === 1 && !result.timedOut && !result.outputLimitReached;
+}
+
 export async function removeDependencyFetchContainer(
   commands: DependencyCommands,
   name: string,
@@ -89,14 +97,30 @@ export async function removeDependencyFetchContainer(
         outputMaxBytes: 4096,
       }),
     );
-    return (
+    const missing =
+      result.code !== 0 &&
       !result.timedOut &&
-      (result.code === 0 ||
-        (!result.outputLimitReached && safeToRemove(result.code, result.stderr))) &&
-      (await removeSandboxTmpfsVolumes(commands, name)) === undefined
-    );
+      !result.outputLimitReached &&
+      isMissingContainer(result.stderr, name);
+    if (!missing && !(await fetchContainerAbsent(commands, name))) return false;
+    return (await removeSandboxTmpfsVolumes(commands, name)) === undefined;
   } catch {
     return false;
+  }
+}
+
+export class FetchRemovalUnproven extends Error {
+  constructor(cause: unknown) {
+    super("slot must be retired: fetch unit removal could not be proven", { cause });
+  }
+}
+
+async function requireFetchRemoval(lease: FetchLease, leaseId: string): Promise<void> {
+  try {
+    await lease.endFetch(leaseId);
+  } catch (error) {
+    // Control and staging may still be mounted. Leave both for the startup sweep.
+    throw new FetchRemovalUnproven(error);
   }
 }
 
@@ -211,10 +235,13 @@ export class FetchUnit {
     const notOpen = termination(request, lease);
     if (notOpen !== undefined) return notOpen;
     const { leaseId } = request;
-    const name = lease.beginFetch(leaseId);
     const { controlRoot, origins } = this.options;
     let control: string | undefined;
     let proxy: RegistryProxy | undefined;
+    // Release can prove removal on a later retry, after this fill has already failed.
+    const name = lease.beginFetch(leaseId, () => {
+      void proxy?.stop().catch(() => undefined);
+    });
     let retirement: Error | undefined;
     let outcome: DependencyFetchOutcome = unavailable;
     try {
@@ -233,9 +260,9 @@ export class FetchUnit {
       if (isRetirement(error)) retirement = error;
       else outcome = termination(request, lease) ?? unavailable;
     } finally {
+      await requireFetchRemoval(lease, leaseId);
       await cleanup(
         [
-          (): Promise<void> => lease.endFetch(leaseId),
           async (): Promise<void> => {
             await proxy?.stop();
           },

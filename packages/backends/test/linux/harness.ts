@@ -425,9 +425,17 @@ function createCommand(settings: HarnessSettings, root: string): string {
 }
 
 function removeCommand(settings: HarnessSettings, root: string): string {
-  return `case "$*" in *cell.fetch-*) if [ -f '${root}/fetch-rm-fail' ]; then exit 125; fi ;; esac
+  return `case "$*" in *cell.fetch-*) if [ -f '${root}/fetch-rm-fail' ] && [ -f '${root}/fetch-started' ]; then
+      /usr/bin/printf '%s\\n' 'runtime error: container monitor not found during removal' >&2; exit 125
+    fi ;; esac
     case "$6" in cell-dependency-lease) ${dependencyBarrier(root, "lease-rm")} ;; esac
     ${removalResponse(settings, join(root, "removed"))}`;
+}
+
+function fetchExistsCommand(root: string): string {
+  return `[ "$2" = exists ] || exit 125
+    if [ -f '${root}/fetch-rm-fail' ] && [ -f '${root}/fetch-started' ]; then exit 0; fi
+    exit 1`;
 }
 
 function timeoutOptions(
@@ -586,13 +594,14 @@ case "$1" in
   create) ${createCommand(settings, root)} ;;
   start)
     case "$*" in
-      *cell.fetch-*) if [ -f '${root}/fetch-start-block' ]; then
-        /usr/bin/touch '${root}/fetch-started'
+      *cell.fetch-*) /usr/bin/touch '${root}/fetch-started'
+      if [ -f '${root}/fetch-start-block' ]; then
         while [ ! -f '${root}/fetch-start-release' ]; do /bin/sleep 0.05; done
       fi ;;
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removeCommand(settings, root)} ;; volume) ${volumeCommand(root)} ;;
+  container) ${fetchExistsCommand(root)} ;;
   stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
   unshare) ${unshareResponse(settings)} ;;

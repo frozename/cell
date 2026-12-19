@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { join } from "node:path";
 
 import { ContainerLifecycle, LeaseTeardown } from "#linux-backend";
@@ -49,7 +51,8 @@ test("lease cleanup removes the registered fetch unit before the lease container
   }
 });
 
-// Kills: forgetting an unproven fetch unit, or releasing a slot whose fetch unit may still run.
+// Kills: accepting incidental "container ... not found" stderr, forgetting an unproven fetch
+// unit, or cleaning its proxy or bind sources before removal is proven.
 test("unproven fetch removal retires the lease and is retried by release", async () => {
   const control = await mkdtemp("/tmp/cfu-");
   const f = await dependencyHarness({ dependencyOptions: { dependencyFetchControlRoot: control } });
@@ -60,15 +63,41 @@ test("unproven fetch removal retires the lease and is retried by release", async
     expect(await rejectionReason(dependencies.fill(tuple, inputs, signal))).toMatch(
       /^Error: slot must be retired:/u,
     );
-    expect(await readdir(control)).toEqual([]);
+    expect(await rejectionReason(dependencies.fill(tuple, inputs, signal))).toContain(
+      "slot must be retired:",
+    );
+    const controls = await readdir(control);
+    expect(controls).toHaveLength(1);
+    const [leaf] = controls;
+    if (leaf === undefined) throw new Error("retired fetch control directory missing");
+    const staging = join(f.root, "dependency-cache", "staging");
+    const stages = await readdir(staging);
+    expect(stages).toHaveLength(1);
     const before = (await readFile(f.argvLog, "utf8")).length;
     expect(await rejectionReason(f.backend.releaseUnit("dependency-lease"))).toMatch(
       /^Error: slot must be retired:/u,
     );
     const release = (await readFile(f.argvLog, "utf8")).slice(before);
     expect(release).toContain("rm\n--force\n--volumes\n--time\n0\ncell.fetch-dependency-lease");
+    expect(release).toContain("container\nexists\ncell.fetch-dependency-lease");
     expect(release).not.toContain("\ncell-dependency-lease\n");
+    const client = connect(join(control, leaf, "proxy.sock"));
+    try {
+      await once(client, "connect");
+      client.resume();
+      const closed = once(client, "close");
+      await rm(join(f.root, "fetch-rm-fail"));
+      await f.backend.releaseUnit("dependency-lease");
+      await closed;
+      expect(client.destroyed).toBe(true);
+      expect(await readdir(control)).toEqual(controls);
+      expect(await readdir(staging)).toEqual(stages);
+    } finally {
+      client.destroy();
+    }
   } finally {
+    await rm(join(f.root, "fetch-rm-fail"), { force: true });
+    await f.backend.releaseUnit("dependency-lease");
     await cleanup(control);
     await cleanup(f.root);
   }

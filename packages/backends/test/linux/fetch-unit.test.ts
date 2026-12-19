@@ -1,5 +1,4 @@
 import type { Stats } from "node:fs";
-import type { Socket } from "node:net";
 
 import { expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
@@ -40,7 +39,7 @@ interface Script {
   readonly onRemove?: () => Partial<CommandResult>;
   readonly onStart?: (request: CommandRequest) => Promise<Partial<CommandResult>>;
   readonly onCreate?: (control: string) => Promise<void>;
-  readonly endError?: Error;
+  readonly onExists?: () => Partial<CommandResult>;
 }
 
 function result(patch: Partial<CommandResult> = {}): CommandResult {
@@ -101,6 +100,8 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
         });
       case "rm":
         return result(script.onRemove?.());
+      case "container":
+        return result({ code: 1, ...script.onExists?.() });
       case "create": {
         const [control] = await readdir(controlRoot);
         if (control === undefined) throw new Error("control directory missing");
@@ -130,10 +131,9 @@ async function fake(script: Script = {}): Promise<FakeFetch> {
     fetchOpen: () => scenarios.open,
     removeFetchUnit,
     createFetchUnit: (_id, create) => create(),
-    async endFetch() {
+    async endFetch(): Promise<void> {
       lifecycle.push("end");
       await removeFetchUnit();
-      if (script.endError !== undefined) throw script.endError;
     },
     retireDependencyLease(id) {
       retired.push(id);
@@ -470,31 +470,6 @@ test("closing during create prevents start and still removes the unit", async ()
   }
 });
 
-// Kills: swallowing an unprovable fetch-unit removal.
-test("unproven removal propagates after shutting down the live proxy", async () => {
-  const connected = Promise.withResolvers<Socket>();
-  const f = await fake({
-    endError: new Error("slot must be retired: fixture"),
-    async onCreate(control) {
-      const client = connect(join(control, "proxy.sock"));
-      await once(client, "connect");
-      client.resume();
-      connected.resolve(client);
-    },
-  });
-  try {
-    const fetching = f.unit.fetch(request, f.lease);
-    const client = await connected.promise;
-    const closed = once(client, "close");
-    expect(await rejectionReason(fetching)).toContain("slot must be retired: fixture");
-    await closed;
-    expect(client.destroyed).toBe(true);
-    expect(await readdir(f.controlRoot)).toEqual([]);
-  } finally {
-    await f.clean();
-  }
-});
-
 // Kills: sweeping lease containers whose id starts with fetch-, or never recovering from a failed sweep.
 test("startup sweep is narrowly scoped, memoized, and retried after failure", async () => {
   const f = await fake({
@@ -515,6 +490,7 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
       ["ps", "--all", "--format", "{{.Names}}"],
       ["ps", "--all", "--format", "{{.Names}}"],
       ["rm", "--force", "--volumes", "--time", "0", "cell.fetch-old"],
+      ["container", "exists", "cell.fetch-old"],
     ]);
     // The orphan's tmpfs volumes go with it.
     expect(f.volumes).toEqual([["volume", "remove", "cell.fetch-old-tmp", "cell.fetch-old-home"]]);
@@ -528,9 +504,16 @@ test("startup sweep is narrowly scoped, memoized, and retried after failure", as
 
 // Kills: sweeping directories before orphan removal is proven, trusting truncated Podman output,
 // or following a control entry that merely has a fetch-shaped name.
-test("startup sweep requires trustworthy removal before touching the control or staging roots", async () => {
+test.each([
+  "no such container",
+  'Error: no container with name or ID "cell.fetch-stale" found: no such container\n',
+])("startup sweep requires trustworthy removal before cleanup (%j)", async (missing) => {
   let removal: Partial<CommandResult> = { code: 1, stderr: encoder.encode("permission denied") };
-  const f = await fake({ names: "cell.fetch-stale\n", onRemove: () => removal });
+  const f = await fake({
+    names: "cell.fetch-stale\n",
+    onRemove: () => removal,
+    onExists: () => ({ code: 125 }),
+  });
   try {
     const stale = join(f.controlRoot, "a".repeat(16));
     const foreign = join(f.controlRoot, "foreign");
@@ -552,8 +535,9 @@ test("startup sweep requires trustworthy removal before touching the control or 
     expect(f.scenarios.stagingSweeps).toBe(0);
     expect((await lstat(stale)).isDirectory()).toBe(true);
 
-    removal = { code: 1, stderr: encoder.encode("no such container") };
+    removal = { code: 1, stderr: encoder.encode(missing) };
     await f.unit.ready();
+    expect(f.calls.at(-1)?.argv[0]).toBe("rm");
     expect(f.scenarios.stagingSweeps).toBe(1);
     expect((await readdir(f.controlRoot)).sort()).toEqual([
       "b".repeat(16),
@@ -562,6 +546,42 @@ test("startup sweep requires trustworthy removal before touching the control or 
     ]);
     expect((await lstat(link)).isSymbolicLink()).toBe(true);
     expect(await readFile(file, "utf8")).toBe("keep");
+  } finally {
+    await f.clean();
+  }
+});
+
+// Kills: inferring absence from rm success, trusting a partial stderr match, or accepting an
+// inconclusive exists result as absence.
+test.each([
+  { label: "rm success, still present", rm: {}, exists: { code: 0 }, absent: false },
+  { label: "rm error, now absent", rm: { code: 125 }, exists: { code: 1 }, absent: true },
+  { label: "exists error", rm: {}, exists: { code: 125 }, absent: false },
+  { label: "exists timeout", rm: {}, exists: { code: 1, timedOut: true }, absent: false },
+  {
+    label: "exists truncation",
+    rm: {},
+    exists: { code: 1, outputLimitReached: true },
+    absent: false,
+  },
+  {
+    label: "multiline rm error",
+    rm: { code: 1, stderr: encoder.encode("no such container\nother error\n") },
+    exists: { code: 0 },
+    absent: false,
+  },
+])("startup sweep checks absence: $label", async ({ rm: removal, exists, absent }) => {
+  const f = await fake({
+    names: "cell.fetch-stale\n",
+    onRemove: () => removal,
+    onExists: () => exists,
+  });
+  try {
+    if (absent) await f.unit.ready();
+    else expect(await rejectionReason(f.unit.ready())).toContain("removal could not be proven");
+    expect(f.calls.at(-1)?.argv).toEqual(["container", "exists", "cell.fetch-stale"]);
+    expect(f.scenarios.stagingSweeps).toBe(absent ? 1 : 0);
+    expect(f.volumes).toHaveLength(absent ? 1 : 0);
   } finally {
     await f.clean();
   }
