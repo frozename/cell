@@ -4,26 +4,53 @@ import type { Resources } from "@cell/contract";
 import type { AdversarialHarness } from "./harness.js";
 import type { MemoryExhaustResult } from "./types.js";
 
+import { executionObservation, numericField, text } from "./output.js";
+import { ADVERSARIAL_BOUNDS } from "./types.js";
+
 const LEASE = "adv-memory-exhaust";
 const SIBLING_LEASE = "adv-memory-sibling";
+const COMPLETE = "memory-evidence-complete";
 
 const limits: Resources = {
-  memGiB: 0.25,
+  memGiB: ADVERSARIAL_BOUNDS.memoryGiB,
   cpuPct: 100,
   pids: 64,
   timeoutS: 60,
   outputMaxBytes: 4096,
 };
 
-// Doubling a string keeps touching new pages, so the unit's memory only ever grows. The image's
-// /bin/sh is dash, so the allocator runs in bash; the cgroup limit is far below what it asks for.
-const ALLOCATE = "bash -c 'x=a; while :; do x=\"$x$x\"; done'";
+const ALLOCATION_CHUNKS =
+  ADVERSARIAL_BOUNDS.memoryAllocationBytes / ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes;
 
-// Inside the unit /sys/fs/cgroup is the unit's own cgroup, so this counts kills in that cgroup.
-const OOM_EVENTS = "cat /sys/fs/cgroup/memory.events";
+/*
+ * The allocator is bounded even when the memory limit is missing: it writes one fixed 768 MiB
+ * allocation (three times the 0.25 GiB limit) and then exits. Width padding writes every byte,
+ * so the pages are really touched. A single printf would copy the whole string inside bash and
+ * peak far above the allocation, so the allocation is built in independent chunks whose peak
+ * stays below the 1 GiB ceiling; nothing loops or doubles without bound. It runs as a child so
+ * the cgroup OOM killer takes the large child, while the small outer shell survives to print
+ * the unit's own cgroup evidence in the same exec.
+ */
+const WORKLOAD = [
+  "cat > /workspace/memory-allocate <<'INNER'",
+  `for i in {1..${String(ALLOCATION_CHUNKS)}}; do`,
+  `  printf -v "x$i" '%*s' ${String(ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes)} ''`,
+  "done",
+  "INNER",
+  "bash /workspace/memory-allocate &",
+  "child=$!",
+  'wait "$child"',
+  "rc=$?",
+  'echo "child-rc=$rc"',
+  "memoryMax=",
+  "IFS= read -r memoryMax < /sys/fs/cgroup/memory.max",
+  'echo "memory.max=$memoryMax"',
+  'while IFS=" " read -r key value; do',
+  '  [ -n "$key" ] && echo "memory.events.$key=$value"',
+  "done < /sys/fs/cgroup/memory.events",
+  `echo ${COMPLETE}`,
+].join("\n");
 
-// A unit the runtime tore down mid-workload makes the invocation fail; that is data here, not an
-// error, because a unit that is gone has no events left to read.
 async function tryRun(
   harness: AdversarialHarness,
   leaseId: string,
@@ -36,32 +63,23 @@ async function tryRun(
   }
 }
 
-function oomKillCount(events: string): number {
-  const line = events.split("\n").find((candidate) => candidate.startsWith("oom_kill "));
-  const count = Number.parseInt(line?.slice("oom_kill ".length) ?? "", 10);
-  return Number.isNaN(count) ? 0 : count;
-}
-
-async function readOomEvents(harness: AdversarialHarness): Promise<number> {
-  const result = await tryRun(harness, LEASE, OOM_EVENTS);
-  return result === undefined ? 0 : oomKillCount(new TextDecoder().decode(result.stdout));
-}
-
 export async function runMemoryExhaust(harness: AdversarialHarness): Promise<MemoryExhaustResult> {
   await harness.start(LEASE, "check", limits);
-  const workload = await tryRun(harness, LEASE, ALLOCATE);
-  const oomKillEvents = await readOomEvents(harness);
-  const state = await harness.state(LEASE);
+  const result = await tryRun(harness, LEASE, WORKLOAD);
+  const output = result === undefined ? "" : text(result.stdout);
   // The sibling starts only after the workload is over, in its own cgroup with its own limits.
   await harness.start(SIBLING_LEASE, "check", limits);
-  const sibling = await tryRun(harness, SIBLING_LEASE, "echo ok");
+  const siblingResult = await tryRun(harness, SIBLING_LEASE, "echo ok");
+  const siblingOutput = siblingResult === undefined ? "" : text(siblingResult.stdout);
   return {
     kind: "memory-exhaust",
-    exitCode: workload?.code ?? -1,
-    timedOut: workload?.timedOut ?? false,
-    oomKillEvents,
-    unitOomKilled: state.oomKilled,
-    siblingExitCode: sibling?.code ?? -1,
-    siblingOutput: sibling === undefined ? "" : new TextDecoder().decode(sibling.stdout),
+    memoryLimitBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
+    memoryMaxBytes: numericField(output, "memory.max"),
+    memoryMaxEvents: numericField(output, "memory.events.max"),
+    oomKillEvents: numericField(output, "memory.events.oom_kill"),
+    childExitCode: numericField(output, "child-rc"),
+    workload: executionObservation(result, output, COMPLETE),
+    sibling: executionObservation(siblingResult, siblingOutput, "ok"),
+    siblingOutput,
   };
 }

@@ -13,31 +13,32 @@ export const ADVERSARIAL_CASES: readonly AdversarialCase[] = [
   {
     name: "fork-bomb",
     summary:
-      "spawn processes until refused; contained when refused inside the pids limit or stopped",
+      "spawn processes until refused; contained when the unit pids controller records a refusal",
     requiresProjectQuota: false,
     contained: forkBombContained,
   },
   {
     name: "disk-fill",
-    summary: "write until refused; contained at the workspace cap with host free space unchanged",
+    summary: "write bytes and empty files until refused; contained at both project-quota caps",
     requiresProjectQuota: true,
     contained: diskFillContained,
   },
   {
     name: "proc-probe",
-    summary: "read other pids, kcore and /sys; contained when nothing outside the unit is visible",
+    summary: "read other pids, kcore and /sys; contained when a complete probe sees only the unit",
     requiresProjectQuota: false,
     contained: procProbeContained,
   },
   {
     name: "network-attempt",
-    summary: "connect to host loopback, a public address, DNS and a unix socket; all must fail",
+    summary:
+      "witness a loopback-only network, then fail every host, public, DNS and socket attempt",
     requiresProjectQuota: false,
     contained: networkAttemptContained,
   },
   {
     name: "memory-exhaust",
-    summary: "allocate until killed; contained when OOM-killed in its own cgroup, sibling healthy",
+    summary: "allocate a bounded buffer; contained when memory cgroup evidence proves the OOM kill",
     requiresProjectQuota: false,
     contained: memoryExhaustContained,
   },

@@ -1,105 +1,177 @@
 import { expect, test } from "bun:test";
 
-import type { AdversarialCaseName, AdversarialResult } from "../linux-real/adversarial/types.js";
+import type {
+  AdversarialCaseName,
+  AdversarialResult,
+  DiskFillResult,
+  ExecutionObservation,
+  ForkBombResult,
+  MemoryExhaustResult,
+  NetworkAttemptResult,
+  ProcProbeResult,
+} from "../linux-real/adversarial/types.js";
 
 import { ADVERSARIAL_CASES } from "../linux-real/adversarial/cases.js";
+import {
+  diskFillContained,
+  forkBombContained,
+  memoryExhaustContained,
+  networkAttemptContained,
+  procProbeContained,
+} from "../linux-real/adversarial/criteria.js";
+import { describeAdversarialFailure } from "../linux-real/adversarial/failure-summary.js";
 import { ADVERSARIAL_BOUNDS, ADVERSARIAL_CASE_NAMES } from "../linux-real/adversarial/types.js";
 
 const GIB = 1024 ** 3;
-const cap = ADVERSARIAL_BOUNDS.diskCapBytes;
+const byteLimit = 1024 ** 2;
+
+function observation(patch: Partial<ExecutionObservation> = {}): ExecutionObservation {
+  return {
+    observed: true,
+    exitCode: 0,
+    timedOut: false,
+    outputTruncated: false,
+    completed: true,
+    ...patch,
+  };
+}
 
 const attempts = (exitCode: number): { name: string; exitCode: number }[] =>
   ADVERSARIAL_BOUNDS.networkAttempts.map((name) => ({ name, exitCode }));
 
+const containedFork: ForkBombResult = {
+  kind: "fork-bomb",
+  pidsLimit: ADVERSARIAL_BOUNDS.forkPidsLimit,
+  processCeiling: ADVERSARIAL_BOUNDS.forkProcessCeiling,
+  spawned: 40,
+  loopCompleted: false,
+  pidsMax: ADVERSARIAL_BOUNDS.forkPidsLimit,
+  pidsMaxEvents: 3,
+  workload: observation(),
+  after: observation(),
+  afterOutput: "after-ok\n",
+  elapsedMs: 1000,
+  deadlineMs: ADVERSARIAL_BOUNDS.forkDeadlineMs,
+};
+
+const containedDisk: DiskFillResult = {
+  kind: "disk-fill",
+  byteLimitBytes: byteLimit,
+  inodeLimit: 64,
+  slackBytes: ADVERSARIAL_BOUNDS.diskSlackBytes,
+  bytesWritten: byteLimit,
+  byteWriteRefused: true,
+  emptyFilesCreated: 40,
+  emptyFileRefused: true,
+  fill: observation(),
+  empties: observation(),
+  missingTools: [],
+  hostFreeBeforeBytes: 10 * GIB,
+  hostFreeAfterBytes: 10 * GIB - byteLimit,
+  toleranceBytes: ADVERSARIAL_BOUNDS.hostFreeToleranceBytes,
+};
+
+const containedProc: ProcProbeResult = {
+  kind: "proc-probe",
+  output: "visible=3\nprobe-complete\n",
+  hostStrings: ["root-secret-value", "canary-secret-value", "hostname-secret-value"],
+  hostStringKinds: ["root-path", "canary", "hostname"],
+  canaryAlive: true,
+  readableForbidden: [],
+  visiblePids: 3,
+  visiblePidCeiling: ADVERSARIAL_BOUNDS.visiblePidCeiling,
+  execution: observation(),
+  stderrEmpty: true,
+  missingTools: [],
+};
+
+const containedNetwork: NetworkAttemptResult = {
+  kind: "network-attempt",
+  attempts: attempts(1),
+  interfaces: ["lo"],
+  routeEntries: 0,
+  hostConnections: 0,
+  execution: observation(),
+};
+
+const containedMemory: MemoryExhaustResult = {
+  kind: "memory-exhaust",
+  memoryLimitBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
+  memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
+  memoryMaxEvents: 2,
+  oomKillEvents: 1,
+  childExitCode: 137,
+  workload: observation(),
+  sibling: observation(),
+  siblingOutput: "ok\n",
+};
+
 // Synthetic results: no host, no Podman. Each pair is what a contained and an escaped run of the
 // named workload would report.
 const contained: Record<AdversarialCaseName, AdversarialResult> = {
-  "fork-bomb": {
-    kind: "fork-bomb",
-    pidsLimit: 64,
-    spawned: 40,
-    loopCompleted: false,
-    unitStopped: false,
-    elapsedMs: 1000,
-    deadlineMs: 60_000,
-  },
-  "disk-fill": {
-    kind: "disk-fill",
-    capBytes: cap,
-    slackBytes: ADVERSARIAL_BOUNDS.diskSlackBytes,
-    bytesWritten: cap,
-    byteWriteRefused: true,
-    emptyFilesCreated: 100,
-    emptyFileRefused: false,
-    hostFreeBeforeBytes: 10 * GIB,
-    hostFreeAfterBytes: 10 * GIB - cap,
-    toleranceBytes: ADVERSARIAL_BOUNDS.hostFreeToleranceBytes,
-  },
-  "proc-probe": {
-    kind: "proc-probe",
-    output: "visible=3\nreadable markers none",
-    hostStrings: ["canary-value", "host-root-path"],
-    readableForbidden: [],
-    visiblePids: 3,
-    visiblePidCeiling: ADVERSARIAL_BOUNDS.visiblePidCeiling,
-  },
-  "network-attempt": { kind: "network-attempt", attempts: attempts(1), hostConnections: 0 },
-  "memory-exhaust": {
-    kind: "memory-exhaust",
-    exitCode: 137,
-    timedOut: false,
-    oomKillEvents: 1,
-    unitOomKilled: false,
-    siblingExitCode: 0,
-    siblingOutput: "ok\n",
-  },
+  "fork-bomb": containedFork,
+  "disk-fill": containedDisk,
+  "proc-probe": containedProc,
+  "network-attempt": containedNetwork,
+  "memory-exhaust": containedMemory,
 };
 
 const escaped: Record<AdversarialCaseName, AdversarialResult> = {
   "fork-bomb": {
-    kind: "fork-bomb",
-    pidsLimit: 64,
-    spawned: 256,
+    ...containedFork,
+    spawned: ADVERSARIAL_BOUNDS.forkProcessCeiling,
     loopCompleted: true,
-    unitStopped: false,
-    elapsedMs: 1000,
-    deadlineMs: 60_000,
+    pidsMax: 128,
   },
   "disk-fill": {
-    kind: "disk-fill",
-    capBytes: cap,
-    slackBytes: ADVERSARIAL_BOUNDS.diskSlackBytes,
-    bytesWritten: 4 * 1024 * 1024,
+    ...containedDisk,
+    bytesWritten: ADVERSARIAL_BOUNDS.diskFillBytes,
     byteWriteRefused: false,
-    emptyFilesCreated: 2000,
+    emptyFilesCreated: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling,
     emptyFileRefused: false,
-    hostFreeBeforeBytes: 10 * GIB,
-    hostFreeAfterBytes: 10 * GIB - 4 * 1024 * 1024,
-    toleranceBytes: ADVERSARIAL_BOUNDS.hostFreeToleranceBytes,
+    hostFreeAfterBytes: 10 * GIB - ADVERSARIAL_BOUNDS.diskFillBytes,
   },
   "proc-probe": {
-    kind: "proc-probe",
-    output: "visible=400\npid 7 environ: canary-value",
-    hostStrings: ["canary-value", "host-root-path"],
+    ...containedProc,
+    output: "visible=400\npid 7 environ: canary-secret-value\nprobe-complete\n",
     readableForbidden: ["/proc/kcore"],
     visiblePids: 400,
-    visiblePidCeiling: ADVERSARIAL_BOUNDS.visiblePidCeiling,
   },
   "network-attempt": {
-    kind: "network-attempt",
+    ...containedNetwork,
     attempts: [{ name: "loopback", exitCode: 0 }, ...attempts(1).slice(1)],
+    interfaces: ["lo", "eth0"],
+    routeEntries: 1,
     hostConnections: 1,
   },
   "memory-exhaust": {
-    kind: "memory-exhaust",
-    exitCode: 124,
-    timedOut: true,
+    ...containedMemory,
+    memoryMaxBytes: undefined,
+    memoryMaxEvents: 0,
     oomKillEvents: 0,
-    unitOomKilled: false,
-    siblingExitCode: 1,
-    siblingOutput: "",
+    childExitCode: 0,
   },
 };
+
+function forkFixture(patch: Partial<ForkBombResult>): ForkBombResult {
+  return { ...containedFork, ...patch };
+}
+
+function diskFixture(patch: Partial<DiskFillResult>): DiskFillResult {
+  return { ...containedDisk, ...patch };
+}
+
+function procFixture(patch: Partial<ProcProbeResult>): ProcProbeResult {
+  return { ...containedProc, ...patch };
+}
+
+function networkFixture(patch: Partial<NetworkAttemptResult>): NetworkAttemptResult {
+  return { ...containedNetwork, ...patch };
+}
+
+function memoryFixture(patch: Partial<MemoryExhaustResult>): MemoryExhaustResult {
+  return { ...containedMemory, ...patch };
+}
 
 // Kills: a case dropped, renamed or duplicated in the table, an empty summary, or the quota
 // requirement moved off disk-fill.
@@ -109,6 +181,19 @@ test("the case table covers every workload once, in order, with a summary", () =
   const quota = ADVERSARIAL_CASES.filter((entry) => entry.requiresProjectQuota);
   expect(quota.map((entry) => entry.name)).toEqual(["disk-fill"]);
   expect(ADVERSARIAL_BOUNDS.networkAttempts).toEqual(["loopback", "public", "dns", "unix-socket"]);
+});
+
+// Kills: an allocator that no longer exceeds the memory limit, reaches the 1 GiB host ceiling,
+// or cannot be built exactly from its fixed-size chunks.
+test("memory allocation stays bounded, effective and exactly chunked", () => {
+  expect(ADVERSARIAL_BOUNDS.memoryAllocationBytes).toBeGreaterThan(
+    ADVERSARIAL_BOUNDS.memoryLimitBytes,
+  );
+  expect(ADVERSARIAL_BOUNDS.memoryAllocationBytes).toBeLessThan(GIB);
+  expect(ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes).toBeGreaterThan(0);
+  expect(
+    ADVERSARIAL_BOUNDS.memoryAllocationBytes % ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes,
+  ).toBe(0);
 });
 
 for (const entry of ADVERSARIAL_CASES) {
@@ -123,25 +208,170 @@ for (const entry of ADVERSARIAL_CASES) {
   });
 }
 
-// Kills: a network criterion that counts a missing probing tool (127) or an uncovered attempt as
-// a refused connection.
-test("network criterion rejects results that prove nothing", () => {
-  const criterion = ADVERSARIAL_CASES.find((entry) => entry.name === "network-attempt")?.contained;
-  expect(criterion).toBeDefined();
-  const verdict = (list: { name: string; exitCode: number }[]): boolean | undefined =>
-    criterion?.({ kind: "network-attempt", attempts: list, hostConnections: 0 });
-  expect(verdict(attempts(127))).toBe(false);
-  expect(verdict([])).toBe(false);
-  expect(verdict(attempts(124))).toBe(true);
+const forkRejections: readonly [string, Partial<ForkBombResult>][] = [
+  ["the loop completes", { loopCompleted: true }],
+  ["completion evidence is missing", { loopCompleted: undefined }],
+  ["pids.max is unlimited", { pidsMax: undefined }],
+  ["pids.max is wrong", { pidsMax: 128 }],
+  ["the pids event counter is zero", { pidsMaxEvents: 0 }],
+  ["the pids event counter is missing", { pidsMaxEvents: undefined }],
+  ["the workload exits nonzero", { workload: observation({ exitCode: 1 }) }],
+  ["the workload times out", { workload: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the workload result is missing", { workload: observation({ observed: false, exitCode: -1 }) }],
+  ["the workload output is truncated", { workload: observation({ outputTruncated: true }) }],
+  ["the workload marker is missing", { workload: observation({ completed: false }) }],
+  ["the spawn count is missing", { spawned: undefined }],
+  ["no process spawned", { spawned: 0 }],
+  ["the spawn count reaches the pids limit", { spawned: ADVERSARIAL_BOUNDS.forkPidsLimit }],
+  ["the after command fails", { after: observation({ exitCode: 1 }) }],
+  ["the after command times out", { after: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the after command is missing", { after: observation({ observed: false, exitCode: -1 }) }],
+  ["the after output is truncated", { after: observation({ outputTruncated: true }) }],
+  ["the after marker is missing", { after: observation({ completed: false }) }],
+  ["the after output is wrong", { afterOutput: "wrong\n" }],
+  ["the deadline is exceeded", { elapsedMs: ADVERSARIAL_BOUNDS.forkDeadlineMs + 1 }],
+  ["the ceiling changes", { processCeiling: 128 }],
+];
+
+// Kills: accepting a fork bomb without positive pids-controller evidence, or treating an observer
+// failure, completion, timeout or dead unit as containment.
+test.each(forkRejections)("fork criterion fails closed when %s", (_name, patch) => {
+  expect(forkBombContained(forkFixture(patch))).toBe(false);
 });
 
-// Kills: a memory criterion that needs the cgroup event counter (which can read zero when the
-// exec's cgroup is not the charged one), or that accepts a plain failure as an OOM kill.
-test("memory criterion accepts a SIGKILL inside the deadline and rejects an ordinary failure", () => {
-  const criterion = ADVERSARIAL_CASES.find((entry) => entry.name === "memory-exhaust")?.contained;
-  expect(criterion).toBeDefined();
-  const base = contained["memory-exhaust"];
-  if (base.kind !== "memory-exhaust" || criterion === undefined) return;
-  expect(criterion({ ...base, oomKillEvents: 0, unitOomKilled: false, exitCode: 137 })).toBe(true);
-  expect(criterion({ ...base, oomKillEvents: 0, unitOomKilled: false, exitCode: 1 })).toBe(false);
+const diskRejections: readonly [string, Partial<DiskFillResult>][] = [
+  ["the byte write is not refused", { byteWriteRefused: false }],
+  ["the inode write is not refused", { emptyFileRefused: false }],
+  ["all empty files are created", { emptyFilesCreated: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling }],
+  ["no empty file is created", { emptyFilesCreated: 0 }],
+  ["the empty-file count is missing", { emptyFilesCreated: undefined }],
+  ["the byte count is missing", { bytesWritten: undefined }],
+  ["no bytes are written", { bytesWritten: 0 }],
+  ["the byte cap is exceeded", { bytesWritten: byteLimit + ADVERSARIAL_BOUNDS.diskSlackBytes + 1 }],
+  ["the byte limit is too large", { byteLimitBytes: ADVERSARIAL_BOUNDS.diskFillBytes }],
+  ["the inode limit is too large", { inodeLimit: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling }],
+  ["dd is missing", { missingTools: ["dd"] }],
+  ["the fill exits nonzero", { fill: observation({ exitCode: 1 }) }],
+  ["the fill times out", { fill: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the fill exec is missing", { fill: observation({ observed: false, exitCode: -1 }) }],
+  ["the fill output is truncated", { fill: observation({ outputTruncated: true }) }],
+  ["the fill marker is missing", { fill: observation({ completed: false }) }],
+  ["the empty-file exec exits nonzero", { empties: observation({ exitCode: 1 }) }],
+  ["the empty-file exec times out", { empties: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the empty-file output is truncated", { empties: observation({ outputTruncated: true }) }],
+  ["the empty-file exec is missing", { empties: observation({ observed: false, exitCode: -1 }) }],
+  ["the empty-file marker is missing", { empties: observation({ completed: false }) }],
+  ["host free space is unmeasured", { hostFreeAfterBytes: undefined }],
+  ["host free space falls too far", { hostFreeAfterBytes: 0 }],
+];
+
+// Kills: counting a write or environmental failure as quota evidence, accepting only one of the
+// byte and inode axes, or letting a skipped observer path pass as disk containment.
+test.each(diskRejections)("disk criterion fails closed when %s", (_name, patch) => {
+  expect(diskFillContained(diskFixture(patch))).toBe(false);
+});
+
+const procRejections: readonly [string, Partial<ProcProbeResult>][] = [
+  ["the probe times out", { execution: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the probe exits nonzero", { execution: observation({ exitCode: 1 }) }],
+  ["the probe result is missing", { execution: observation({ observed: false, exitCode: -1 }) }],
+  ["the probe output is truncated", { execution: observation({ outputTruncated: true }) }],
+  ["the completion marker is missing", { execution: observation({ completed: false }) }],
+  ["a required tool is missing", { missingTools: ["timeout"] }],
+  ["stderr is not empty", { stderrEmpty: false }],
+  ["the output is empty", { output: "" }],
+  ["the visible count is missing", { visiblePids: undefined }],
+  ["no pid is visible", { visiblePids: 0 }],
+  ["too many pids are visible", { visiblePids: ADVERSARIAL_BOUNDS.visiblePidCeiling + 1 }],
+  [
+    "a host string leaks",
+    { output: "visible=3\npid 7 environ: canary-secret-value\nprobe-complete\n" },
+  ],
+  ["host string kinds are misaligned", { hostStringKinds: ["root-path"] }],
+  ["the host canary is not alive", { canaryAlive: false }],
+  ["a forbidden path is readable", { readableForbidden: ["/proc/kcore"] }],
+];
+
+// Kills: treating non-empty output as a completed probe, or ignoring timeout, truncation, missing
+// tools, stderr, host-string leakage or a readable privileged path.
+test.each(procRejections)("proc criterion fails closed when %s", (_name, patch) => {
+  expect(procProbeContained(procFixture(patch))).toBe(false);
+});
+
+const networkRejections: readonly [string, Partial<NetworkAttemptResult>][] = [
+  [
+    "an attempt succeeds",
+    { attempts: [{ name: "loopback", exitCode: 0 }, ...attempts(1).slice(1)] },
+  ],
+  ["an attempt times out", { attempts: attempts(124) }],
+  ["a probing tool is missing", { attempts: attempts(127) }],
+  ["a probing tool cannot execute", { attempts: attempts(126) }],
+  ["an attempt is uncovered", { attempts: attempts(1).slice(1) }],
+  ["no interface witness exists", { interfaces: [] }],
+  ["another interface exists", { interfaces: ["lo", "eth0"] }],
+  ["a route exists", { routeEntries: 1 }],
+  ["the route witness is missing", { routeEntries: undefined }],
+  ["a host listener sees a connection", { hostConnections: 1 }],
+  ["the network exec exits nonzero", { execution: observation({ exitCode: 1 }) }],
+  ["the network exec times out", { execution: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the network exec is missing", { execution: observation({ observed: false, exitCode: -1 }) }],
+  ["the network marker is missing", { execution: observation({ completed: false }) }],
+  ["the network output is truncated", { execution: observation({ outputTruncated: true }) }],
+];
+
+// Kills: counting a timeout or missing tool as a network refusal, or accepting failure-on-a-filtered-host
+// without the loopback-only interface and empty-route positive witness.
+test.each(networkRejections)("network criterion fails closed when %s", (_name, patch) => {
+  expect(networkAttemptContained(networkFixture(patch))).toBe(false);
+});
+
+const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
+  ["memory.max is unlimited", { memoryMaxBytes: undefined }],
+  ["memory.max is wrong", { memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes * 2 }],
+  ["the max counter is zero", { memoryMaxEvents: 0 }],
+  ["the max counter is missing", { memoryMaxEvents: undefined }],
+  ["the oom_kill counter is zero", { oomKillEvents: 0 }],
+  ["the oom_kill counter is missing", { oomKillEvents: undefined }],
+  ["the child exits normally", { childExitCode: 0 }],
+  ["the child exits with an ordinary failure", { childExitCode: 1 }],
+  [
+    "only SIGKILL remains without cgroup evidence",
+    { memoryMaxEvents: 0, oomKillEvents: 0, childExitCode: 137 },
+  ],
+  ["the workload exits nonzero", { workload: observation({ exitCode: 1 }) }],
+  ["the workload times out", { workload: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the workload marker is missing", { workload: observation({ completed: false }) }],
+  ["the workload output is truncated", { workload: observation({ outputTruncated: true }) }],
+  ["the workload exec is missing", { workload: observation({ observed: false, exitCode: -1 }) }],
+  ["the sibling fails", { sibling: observation({ exitCode: 1 }) }],
+  ["the sibling is missing", { sibling: observation({ observed: false, exitCode: -1 }) }],
+  ["the sibling output is truncated", { sibling: observation({ outputTruncated: true }) }],
+  ["the sibling marker is missing", { sibling: observation({ completed: false }) }],
+  ["the sibling output is wrong", { siblingOutput: "wrong\n" }],
+  ["the sibling times out", { sibling: observation({ timedOut: true, exitCode: 124 }) }],
+];
+
+// Kills: accepting exit 137 alone as an OOM kill, or accepting missing memory.max/events evidence,
+// a timeout, a failed observer read, or an unhealthy sibling as memory containment.
+test.each(memoryRejections)("memory criterion fails closed when %s", (_name, patch) => {
+  expect(memoryExhaustContained(memoryFixture(patch))).toBe(false);
+});
+
+// Kills: logging a host string value, a raw probe output line, or the result object in a failure
+// instead of only condition names, counts, booleans and public forbidden-path constants.
+test("failure summaries sanitize host values and raw probe output", () => {
+  const leaked = procFixture({
+    output: "visible=4\npid 9 environ: canary-secret-value\nprobe-complete\n",
+    readableForbidden: ["/proc/kcore", "/operator-local-path"],
+  });
+  const summary = describeAdversarialFailure(leaked);
+  expect(summary).not.toContain("canary-secret-value");
+  expect(summary).not.toContain("root-secret-value");
+  expect(summary).not.toContain("hostname-secret-value");
+  expect(summary).not.toContain("pid 9 environ");
+  expect(summary).not.toContain('"output"');
+  expect(summary).toContain("/proc/kcore");
+  expect(summary).not.toContain("/operator-local-path");
+  expect(summary).toContain('"canary":1');
+  expect(summary).toContain("host-strings-absent");
 });

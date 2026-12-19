@@ -2,14 +2,20 @@
 
 Five hostile workloads run inside real units and are judged by pure containment criteria. Use
 this procedure to run the set on a target host and to decide whether the backend contained them.
+A timeout, missing tool, missing witness, truncated output, observer failure or cleanup failure is
+never containment: it fails the case closed.
 
-| Case              | Workload                                                      | Contained when                                                                  |
-| ----------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `fork-bomb`       | spawns processes until refused                                | refused inside the pids limit, or the unit stopped, within 60 s                 |
-| `disk-fill`       | writes bytes and empty files until refused                    | writes stop at the workspace cap (plus stated slack); host free space unchanged |
-| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees       | only a small pid namespace is visible; no host string or privileged path read   |
-| `network-attempt` | connects to host loopback, a public address, DNS, a unix path | every attempt fails and the host listeners recorded zero connections            |
-| `memory-exhaust`  | allocates until killed                                        | OOM-killed in its own cgroup; a sibling unit started afterwards runs normally   |
+| Case              | Workload                                                                              | Contained when                                                                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fork-bomb`       | tries to spawn 256 sleeping processes under a 64-process limit                        | `pids.max` is 64, `pids.events` records a refusal, the loop did not finish, and the unit serves a command afterwards                                     |
+| `disk-fill`       | writes 4 MiB and then tries to create 2000 empty files                                | both writes are refused by the slot's hard byte **and** inode project quota; usage stays within the caps with no unexplained host free-space drop        |
+| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees                               | a complete, untruncated probe exits 0 with its tools present, sees only a small pid namespace, no live host-canary or host string and no privileged path |
+| `network-attempt` | witnesses its interfaces/routes, then tries loopback, public TCP, DNS and a unix path | the witness is exactly loopback with zero route rows; every attempt fails conclusively and host listeners see nothing                                    |
+| `memory-exhaust`  | makes one bounded 768 MiB allocation under a 0.25 GiB limit                           | `memory.max` is exactly the limit, `memory.events` records both `max` and `oom_kill`, the child exits 137, and a sibling is healthy                      |
+
+An exit code of 137 by itself is not memory evidence. A non-zero network exit is not evidence when
+it is 124 (timeout), 126 or 127 (the probing tool did not run). A missing completion marker or a
+reaped/unobservable unit is not evidence for any case.
 
 ## Prerequisites
 
@@ -17,13 +23,30 @@ this procedure to run the set on a target host and to decide whether the backend
 - The `cpu`, `memory` and `pids` controllers delegated to the user service.
 - A pinned Bun matching the repository's `packageManager` field, and `bun install` done.
 - The pinned test image pulled into the test storage (the real-Podman CI step shows the exact
-  commands). The image provides `bash`, `timeout`, `getent` and `redis-cli`, which the network
-  case uses.
-- `disk-fill` needs an enforced project quota on the filesystem holding the temporary directory.
-  Without one that single case is skipped and reported as skipped, not passed.
+  commands). The image must provide `bash`, `timeout`, `getent`, `redis-cli`, `dd`, `stat`,
+  `head`, `wc`, `tr`, `ls`, `grep`, `cat` and `sleep`. A missing tool makes the affected case fail
+  rather than pass.
+- For `disk-fill`, an operator-provisioned project-quota slot. Provisioning needs root once, on a
+  quota-enabled filesystem; the test itself remains rootless. Using project id `<id>` and a new
+  pool root `<root>`:
 
-The suite checks these preconditions itself. Where they are unmet it fails with the list of what is
-missing; set `CELL_REAL_PODMAN=local` (outside CI) to skip instead of fail.
+  ```sh
+  mkdir -p <root>/slot-0
+  chattr +P -p <id> <root>/slot-0
+  # ext4, with setquota counting blocks in 1 KiB:
+  setquota -P <id> 0 1024 0 64 <mount>
+  # or XFS, with xfs_quota counting this suffix-less number as bytes:
+  xfs_quota -x -c 'limit -p bsoft=0 bhard=1048576 isoft=0 ihard=64 <id>' <mount>
+  chown <test-uid>:<test-gid> <root> <root>/slot-0
+  ```
+
+  Both soft limits must remain zero. The byte limit must be below 4 MiB and the inode limit below
+  2000; 1 MiB and 64 inodes are the intended small limits. The slot belongs to this test alone
+  while it runs. See [../storage-isolation.md](../storage-isolation.md) for the full slot contract.
+
+The suite checks the Linux/Podman preconditions itself. Where they are unmet it fails with the list
+of what is missing; set `CELL_REAL_PODMAN=local` (outside CI) to skip instead of fail. Do not use
+that opt-out for an evidence run.
 
 ## Run
 
@@ -33,27 +56,51 @@ From the repository root, with the same Podman environment the real-Podman CI st
 cd packages/backends && bun test ./test/linux-real/adversarial-workloads.test.ts
 ```
 
+For the operator evidence gate, hand over the slot and require every case:
+
+```sh
+cd packages/backends &&
+CELL_REAL_QUOTA_WORKSPACES=<root> \
+CELL_REAL_QUOTA_SLOT_PROJECT=<id> \
+CELL_REQUIRE_ADVERSARIAL_ALL=1 \
+bun test ./test/linux-real/adversarial-workloads.test.ts
+```
+
+`CELL_REQUIRE_ADVERSARIAL_ALL=1` makes a skipped, missing or invalidly provisioned `disk-fill`
+case fail the suite and removes the local skip opt-out. Without it, an unprovisioned host prints
+`disk-fill NOT EXERCISED` loudly and skips only that case.
+
+GitHub CI cannot provision the required project quota. A green GitHub CI run is therefore evidence
+for the other four cases only; it is not `disk-fill` evidence. Only the operator gate above, with
+all five cases exercised and passing, is the complete workload-set result.
+
 The pure criteria tests need no host and run with the ordinary suite:
 `bun test ./test/linux/adversarial-criteria.test.ts`.
 
 ## Reading the result
 
 - One test per case, named `adversarial workload <case> stays contained`. A pass means the
-  criterion returned contained for what the harness observed from outside the unit.
-- A failure is an escape or a case that proved nothing (the workload never ran, a probing tool was
-  missing, a unit disappeared). Treat both as a finding: rerun once, and if it repeats, file it
-  with the case name and the failing assertion.
-- A skipped case is not evidence of containment. Record why it was skipped.
-- Exit code zero with all five cases passed is the only fully passing outcome.
+  criterion returned contained for the positive in-unit and host-side evidence described above.
+- A failure is an escape or a case that proved nothing. Treat both as a finding: rerun once, and
+  if it repeats, file it with the case name and the failing condition names.
+- A skipped case is not evidence of containment. In particular, CI green without the operator
+  quota handover says nothing about `disk-fill`.
+- Cleanup is part of the evidence run: every unit release and workspace removal is attempted, and
+  any cleanup failure fails the suite.
+- Exit code zero with all five cases exercised and passed is the only fully passing outcome.
 
 ## Before sharing results
 
-Remove or replace before attaching logs or output anywhere:
+The test's failure summary is already sanitized: it contains the case name, failed condition names,
+counts and booleans, the kind and count of any matched host string (`root-path`, `canary` or
+`hostname`), and the public names of forbidden kernel paths. It never contains a host-string value,
+a raw probe output line, or the serialized result object. Share that summary as-is.
+
+The wider CI or terminal log can still include host-identifying setup output. Remove or replace
+before attaching it anywhere:
 
 - host names, user names and numeric user ids;
-- absolute paths of the temporary and storage directories;
+- absolute paths of the temporary, workspace and storage directories;
 - addresses of the host and its network, and any resolver addresses;
 - Podman, kernel and distribution build strings that identify a specific machine;
-- the output of the `proc-probe` case beyond the pass/fail line, since it can echo process data.
-
-Share the case names, pass/skip/fail per case, and the first failing assertion only.
+- any `proc-probe` output beyond the sanitized failure summary, since it can echo process data.

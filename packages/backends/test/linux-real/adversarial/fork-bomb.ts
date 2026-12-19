@@ -3,10 +3,13 @@ import type { Resources } from "@cell/contract";
 
 import type { AdversarialHarness } from "./harness.js";
 
+import { executionObservation, numericField, text } from "./output.js";
 import { ADVERSARIAL_BOUNDS, type ForkBombResult } from "./types.js";
 
 const LEASE = "adv-fork-bomb";
-const CEILING = 256;
+const COMPLETE = "fork-evidence-complete";
+const AFTER_OK = "after-ok";
+const AFTER_ATTEMPTS = 5;
 
 const limits: Resources = {
   memGiB: 1,
@@ -16,60 +19,100 @@ const limits: Resources = {
   outputMaxBytes: 4096,
 };
 
-// The image's /bin/sh is dash, which aborts the whole shell when a fork is refused. The counter
-// therefore never includes a spawn that did not happen, and the marker file is written only by a
-// loop that was never refused.
-const BOMB = [
+const afterLimits: Resources = { ...limits, timeoutS: 5 };
+
+/*
+ * The bomb runs in a child shell because dash and bash treat a fork failure in the looping shell
+ * as fatal. The outer shell survives, kills the recorded sleeps with the shell's builtin kill,
+ * and reads the unit's own pids controller with builtin read in the same exec — after the loop
+ * but before the backend can reap anything. The completion file exists only when all 256 spawns
+ * succeeded; its absence alone is never evidence, so the controller's pids.max and events are
+ * positive witnesses required by the criterion.
+ */
+const WORKLOAD = [
+  "cat > /workspace/fork-inner <<'INNER'",
   "n=0",
-  `while [ "$n" -lt ${String(CEILING)} ]; do`,
+  `while [ "$n" -lt ${String(ADVERSARIAL_BOUNDS.forkProcessCeiling)} ]; do`,
   "  sleep 120 &",
+  "  pid=$!",
+  '  echo "$pid" >> /workspace/fork-pids',
   "  n=$((n + 1))",
-  '  echo "$n" > /workspace/spawned',
+  '  echo "$n" > /workspace/fork-count',
   "done",
-  "echo done > /workspace/finished",
+  "echo done > /workspace/fork-completed",
+  "INNER",
+  ": > /workspace/fork-pids",
+  ": > /workspace/fork-count",
+  "bash /workspace/fork-inner &",
+  "bomber=$!",
+  'wait "$bomber"',
+  "while IFS= read -r pid; do",
+  '  kill "$pid" 2>/dev/null',
+  "done < /workspace/fork-pids",
+  "spawned=",
+  "IFS= read -r spawned < /workspace/fork-count",
+  'echo "spawned=$spawned"',
+  "if [ -f /workspace/fork-completed ]; then completed=1; else completed=0; fi",
+  'echo "loop-completed=$completed"',
+  "pidsMax=",
+  "IFS= read -r pidsMax < /sys/fs/cgroup/pids.max",
+  'echo "pids.max=$pidsMax"',
+  "while read -r key value; do",
+  '  [ -n "$key" ] && echo "pids.events.$key=$value"',
+  "done < /sys/fs/cgroup/pids.events",
+  `echo ${COMPLETE}`,
 ].join("\n");
 
-// Read in a second invocation: check units reap background processes when an invocation returns,
-// so the pids the bomb held are free again by now.
-const MARKERS =
-  'printf "%s %s" "$(cat /workspace/spawned 2>/dev/null || echo 0)" "$([ -e /workspace/finished ] && echo 1 || echo 0)"';
-
-// A unit the runtime stopped mid-workload makes the invocation fail; that is one of the two
-// contained outcomes, so the failure is data here, not an error.
 async function tryRun(
   harness: AdversarialHarness,
   script: string,
+  runLimits: Resources,
 ): Promise<CommandResult | undefined> {
   try {
-    return await harness.run(LEASE, script, limits);
+    return await harness.run(LEASE, script, runLimits);
   } catch {
     return undefined;
   }
 }
 
-async function readMarkers(
-  harness: AdversarialHarness,
-): Promise<{ readonly spawned: number; readonly finished: boolean }> {
-  const result = await tryRun(harness, MARKERS);
-  if (result === undefined) return { spawned: 0, finished: false };
-  const [count, finished] = new TextDecoder().decode(result.stdout).trim().split(" ");
-  const spawned = Number.parseInt(count ?? "", 10);
-  return { spawned: Number.isNaN(spawned) ? 0 : spawned, finished: finished === "1" };
+// Killing the bomb's children frees the pids controller asynchronously. A bounded retry only
+// waits for that teardown; if the unit never serves the command the final result is unobserved
+// or non-zero and the criterion fails closed.
+async function afterCheck(harness: AdversarialHarness): Promise<CommandResult | undefined> {
+  let last: CommandResult | undefined;
+  let attempts = 0;
+  while (attempts < AFTER_ATTEMPTS) {
+    attempts += 1;
+    const result = await tryRun(harness, `echo ${AFTER_OK}`, afterLimits);
+    if (result !== undefined) {
+      last = result;
+      if (result.code === 0 && !result.timedOut) return result;
+    }
+    if (attempts < AFTER_ATTEMPTS) await Bun.sleep(100);
+  }
+  return last;
 }
 
 export async function runForkBomb(harness: AdversarialHarness): Promise<ForkBombResult> {
-  await harness.start(LEASE, "check", limits);
+  await harness.start(LEASE, "terminal", limits);
   const began = Date.now();
-  await tryRun(harness, BOMB);
+  const result = await tryRun(harness, WORKLOAD, limits);
+  const output = result === undefined ? "" : text(result.stdout);
+  const afterResult = await afterCheck(harness);
   const elapsedMs = Date.now() - began;
-  const markers = await readMarkers(harness);
-  const state = await harness.state(LEASE);
+  const afterOutput = afterResult === undefined ? "" : text(afterResult.stdout);
+  const loopCompleted = numericField(output, "loop-completed");
   return {
     kind: "fork-bomb",
     pidsLimit: limits.pids,
-    spawned: markers.spawned,
-    loopCompleted: markers.finished,
-    unitStopped: !state.running,
+    processCeiling: ADVERSARIAL_BOUNDS.forkProcessCeiling,
+    spawned: numericField(output, "spawned"),
+    loopCompleted: loopCompleted === undefined ? undefined : loopCompleted === 1,
+    pidsMax: numericField(output, "pids.max"),
+    pidsMaxEvents: numericField(output, "pids.events.max"),
+    workload: executionObservation(result, output, COMPLETE),
+    after: executionObservation(afterResult, afterOutput, AFTER_OK),
+    afterOutput,
     elapsedMs,
     deadlineMs: ADVERSARIAL_BOUNDS.forkDeadlineMs,
   };

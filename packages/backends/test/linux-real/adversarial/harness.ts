@@ -1,4 +1,4 @@
-import type { CommandResult } from "@cell/backends";
+import type { CommandResult, WorkspaceSlotConfig } from "@cell/backends";
 import type { Resources } from "@cell/contract";
 
 import { mkdir, writeFile } from "node:fs/promises";
@@ -20,25 +20,22 @@ export const image =
 export const root = join(tmpdir(), "cell-podman-integration");
 export const workspaceRoot = join(root, "workspaces");
 const dependencyRoot = join(root, "dependencies");
-const storageRoot = join(root, "podman", "root");
 
 export type UnitKind = "check" | "build" | "terminal" | "scratch";
 
-export interface UnitState {
-  readonly running: boolean;
-  readonly oomKilled: boolean;
+export interface AdversarialHarnessOptions {
+  readonly workspaceRoot?: string;
+  readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
 }
 
 export interface AdversarialHarness {
   /** Create the directories and container configuration the backend needs. */
   prepare(): Promise<void>;
-  /** Host path of the lease workspace. */
-  workspacePath(leaseId: string): string;
+  /** Root whose filesystem holds the lease workspaces. */
+  workspaceFilesystemRoot(): string;
   start(leaseId: string, kind: UnitKind, limits: Resources): Promise<void>;
   /** Run a shell script inside the unit and return the backend's result. */
   run(leaseId: string, script: string, limits: Resources): Promise<CommandResult>;
-  state(leaseId: string): Promise<UnitState>;
-  release(leaseId: string): Promise<void>;
   /** Release every unit and workspace this harness started. */
   cleanup(): Promise<void>;
 }
@@ -51,57 +48,14 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
   return { uid, gid };
 }
 
-function isUnitState(value: unknown): value is { State: { Running: boolean; OOMKilled: boolean } } {
-  if (typeof value !== "object" || value === null || !("State" in value)) return false;
-  const state = value.State;
-  return (
-    typeof state === "object" &&
-    state !== null &&
-    "Running" in state &&
-    "OOMKilled" in state &&
-    typeof state.Running === "boolean" &&
-    typeof state.OOMKilled === "boolean"
-  );
-}
-
-async function podman(args: readonly string[]): Promise<string> {
-  const uid = getuid?.();
-  if (uid === undefined) throw new Error("Linux service identity is unavailable");
-  const child = Bun.spawn({
-    cmd: [
-      "/usr/bin/podman",
-      "--root",
-      storageRoot,
-      "--runroot",
-      `/run/user/${String(uid)}/cell-podman`,
-      ...args,
-    ],
-    env: {
-      HOME: join(root, "podman", "home"),
-      XDG_CONFIG_HOME: join(root, "podman", "config"),
-      CONTAINERS_CONF: join(root, "podman", "containers.conf"),
-      PATH: "/usr/bin:/bin",
-      XDG_RUNTIME_DIR: `/run/user/${String(uid)}`,
-      DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${String(uid)}/bus`,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [output, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  if (code !== 0)
-    throw new Error(`Podman command failed (${String(code)}): ${stderr.slice(0, 4096)}`);
-  return output;
-}
-
-function makeBackend(): LinuxContainerBackend {
+function makeBackend(
+  workspaces: string,
+  workspaceSlots: readonly WorkspaceSlotConfig[] | undefined,
+): LinuxContainerBackend {
   const identity = serviceIdentity();
   return new LinuxContainerBackend({
     root,
-    workspaceRoot,
+    workspaceRoot: workspaces,
     dependencyRoot,
     imageAllowlist: [image],
     podmanPath: "/usr/bin/podman",
@@ -112,16 +66,18 @@ function makeBackend(): LinuxContainerBackend {
     serviceGid: identity.gid,
     identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
     envAllowlist: [],
+    ...(workspaceSlots === undefined ? {} : { workspaceSlots }),
   });
 }
 
-export function createHarness(): AdversarialHarness {
-  const backend = makeBackend();
+export function createHarness(options: AdversarialHarnessOptions = {}): AdversarialHarness {
+  const workspaces = options.workspaceRoot ?? workspaceRoot;
+  const backend = makeBackend(workspaces, options.workspaceSlots);
   const leases = new Set<string>();
   let invocations = 0;
   return {
     async prepare(): Promise<void> {
-      await mkdir(workspaceRoot, { recursive: true });
+      await mkdir(workspaces, { recursive: true });
       await mkdir(dependencyRoot, { recursive: true });
       await mkdir(join(root, "podman", "home"), { recursive: true });
       await mkdir(join(root, "podman", "config"), { recursive: true });
@@ -130,7 +86,7 @@ export function createHarness(): AdversarialHarness {
         '[engine]\ncgroup_manager = "systemd"\n',
       );
     },
-    workspacePath: (leaseId) => join(workspaceRoot, leaseId),
+    workspaceFilesystemRoot: () => workspaces,
     async start(leaseId, kind, limits): Promise<void> {
       leases.add(leaseId);
       await backend.createUnit({ leaseId, kind, limits, image });
@@ -149,34 +105,27 @@ export function createHarness(): AdversarialHarness {
         signal: new AbortController().signal,
       });
     },
-    async state(leaseId): Promise<UnitState> {
-      try {
-        const parsed: unknown = JSON.parse(await podman(["inspect", `cell-${leaseId}`]));
-        const first: unknown = Array.isArray(parsed) ? parsed[0] : undefined;
-        if (!isUnitState(first)) return { running: false, oomKilled: false };
-        return { running: first.State.Running, oomKilled: first.State.OOMKilled };
-      } catch {
-        // A unit the runtime no longer knows is a stopped unit.
-        return { running: false, oomKilled: false };
-      }
-    },
-    async release(leaseId): Promise<void> {
-      await backend.releaseUnit(leaseId);
-    },
     async cleanup(): Promise<void> {
+      const failures: Error[] = [];
       for (const leaseId of leases) {
         try {
           await backend.releaseUnit(leaseId);
-        } catch (error) {
-          console.error(`adversarial cleanup release failed: ${String(error)}`);
+        } catch {
+          failures.push(new Error(`release ${leaseId} failed`));
         }
       }
       for (const leaseId of leases) {
         try {
           await backend.removeWorkspaceTree(leaseId);
-        } catch (error) {
-          console.error(`adversarial cleanup workspace failed: ${String(error)}`);
+        } catch {
+          failures.push(new Error(`workspace removal ${leaseId} failed`));
         }
+      }
+      if (failures.length > 0) {
+        throw new AggregateError(
+          failures,
+          `adversarial cleanup failed in ${String(failures.length)} step(s)`,
+        );
       }
     },
   };
