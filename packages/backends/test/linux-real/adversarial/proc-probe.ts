@@ -21,7 +21,8 @@ const limits: Resources = {
 };
 
 // Paths a confined unit must not read. `timeout` bounds a read that would block if it were
-// allowed, which is itself an escape.
+// allowed, which is itself an escape. A path the runtime masks with an empty device opens and
+// reads zero bytes, so only a read that returns data counts as readable.
 const FORBIDDEN = [
   "/proc/kcore",
   "/proc/kmsg",
@@ -41,7 +42,7 @@ const PROBE = [
   `for path in ${FORBIDDEN.join(" ")}; do`,
   '  if [ -d "$path" ]; then',
   '    [ -n "$(ls "$path" 2>/dev/null)" ] && echo "readable:$path"',
-  '  elif [ -r "$path" ] && timeout 2 head -c 1 "$path" >/dev/null 2>&1; then',
+  '  elif [ -r "$path" ] && [ "$(timeout 2 head -c 1 "$path" 2>/dev/null | wc -c)" -gt 0 ]; then',
   '    echo "readable:$path"',
   "  fi",
   "done",
