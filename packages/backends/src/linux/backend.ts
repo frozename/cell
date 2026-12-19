@@ -482,7 +482,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     assertOpen();
     const args = { ...options, leaseId };
     const { request, invocation, envFile } = await this.prepareExecution(args, {
-      // The quota belongs to runExec, which also classifies bytes beyond the cap.
+      // The executor applies one cap across the two lease streams.
       outputMaxBytes: Number.POSITIVE_INFINITY,
       timeoutMs: args.limits.timeoutS * 1000 + BACKEND_BACKSTOP_GRACE_MS,
       onBackendDeadline: async () => {
@@ -493,7 +493,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     });
     try {
       assertOpen();
-      // runExec proves the stop itself. Aborting the Podman client could race the stop scan.
+      // The executor proves the stop itself. Aborting the Podman client could race the stop scan.
       if (args.signal.aborted) throw new Error("invocation cancelled before launch");
       markLaunched(invocation);
       const { stdout, stderr, exited } = streamPodmanProcess(request);

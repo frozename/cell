@@ -1,13 +1,13 @@
 import type { SandboxKind } from "@cell/contract";
-import type {
-  ExecResult,
-  IsolationBackend,
-  IsolationLeaseOptions,
-  IsolationSpawnOptions,
-  IsolationUnit,
-} from "@cell/executor";
 
-import { runExec } from "@cell/executor";
+import {
+  type IsolationBackend,
+  type IsolationLeaseOptions,
+  type IsolationSpawnOptions,
+  type IsolationUnit,
+  runStructuredExec,
+  type StructuredExecResult,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
@@ -214,8 +214,8 @@ function run(
     onStderr?: (bytes: Uint8Array) => void;
     outputMaxBytes?: number;
   } = {},
-): Promise<ExecResult> {
-  return runExec({
+): Promise<StructuredExecResult> {
+  return runStructuredExec({
     unit,
     kind,
     limits,
@@ -238,8 +238,22 @@ function run(
   });
 }
 
-// Kills: the backend clips payload before runExec can classify a reserved stderr prefix at the cap.
-test("runExec owns the output quota and reserved-prefix classification", async () => {
+// Kills: clipping lease-path stderr inside the backend before the executor applies its shared cap.
+test("lease spawn leaves stderr uncapped for the executor", async () => {
+  const stderr = "@@SANDBOX-RC fake@@";
+  const state = await harness({ output: "", stderr });
+  try {
+    const unit = await createLease(state, "terminal");
+    const child = await unit.spawn(spawnOptions({ limits: { ...limits, outputMaxBytes: 4 } }));
+    expect(await new Response(child.stderr).text()).toBe(stderr);
+    expect((await child.exited).rc).toBe(0);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: losing the cap flag at the backend boundary or transforming the retained stderr bytes.
+test("structured exec caps raw backend stderr without adding protocol lines", async () => {
   const state = await harness({ output: "", stderr: "@@SANDBOX-RC fake@@" });
   try {
     const unit = await createLease(state, "terminal");
@@ -252,8 +266,13 @@ test("runExec owns the output quota and reserved-prefix classification", async (
           stderr.push(decoder.decode(bytes));
         },
       }),
-    ).toEqual({ sshExit: 0, retireSlot: false });
-    expect(stderr.join("")).toStartWith("\\@@SA\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 0 ");
+    ).toMatchObject({
+      ok: true,
+      result: { rc: 0, timedOut: false },
+      outputLimited: true,
+      retireSlot: false,
+    });
+    expect(stderr.join("")).toBe("@@SA");
   } finally {
     await cleanup(state.root);
   }
@@ -539,24 +558,34 @@ test("a long lease deadline does not fire the watchdog immediately", async () =>
   }
 });
 
-// Kills: both the raw stream and runExec restart a check after normal foreground exit.
-test("runExec reaps a completed check once", async () => {
+// Kills: both the raw stream and structured exec reap a check after normal foreground exit.
+test("structured exec reaps a completed check once", async () => {
   const state = await harness();
   try {
     const unit = await createLease(state, "check");
-    expect(await run(unit, "check")).toEqual({ sshExit: 0, retireSlot: false });
+    expect(await run(unit, "check")).toMatchObject({
+      ok: true,
+      result: { rc: 0, timedOut: false },
+      outputLimited: false,
+      retireSlot: false,
+    });
     expect((await podmanArgs(state)).match(/\nstop\n/g)).toHaveLength(1);
   } finally {
     await cleanup(state.root);
   }
 });
 
-// Kills: a rejected reap is treated as a successful unit kill by runExec.
-test("runExec retires a slot when the check reap fails", async () => {
+// Kills: structured exec treats a rejected reap as a successful unit kill.
+test("structured exec retires a slot when the check reap fails", async () => {
   const state = await harness({ reapFailure: true });
   try {
     const unit = await createLease(state, "check");
-    expect(await run(unit, "check")).toEqual({ sshExit: 69, retireSlot: true });
+    expect(await run(unit, "check")).toEqual({
+      ok: false,
+      error: { code: "unavailable", sshExit: 69, message: "Execution unavailable" },
+      outputLimited: false,
+      retireSlot: true,
+    });
     expect((await podmanArgs(state)).match(/\nstop\n/g)).toHaveLength(1);
   } finally {
     await cleanup(state.root);
@@ -564,7 +593,7 @@ test("runExec retires a slot when the check reap fails", async () => {
 });
 
 // Kills: a rejected terminal invocation stop is swallowed instead of retiring the slot.
-test("runExec retires a slot when a terminal stop fails", async () => {
+test("structured exec retires a slot when a terminal stop fails", async () => {
   const state = await harness({ cleanupToolMissing: true });
   try {
     const unit = await createLease(state, "terminal");
@@ -576,7 +605,12 @@ test("runExec retires a slot when a terminal stop fails", async () => {
           aborted.abort();
         },
       }),
-    ).toEqual({ sshExit: 69, retireSlot: true });
+    ).toEqual({
+      ok: false,
+      error: { code: "unavailable", sshExit: 69, message: "Execution unavailable" },
+      outputLimited: false,
+      retireSlot: true,
+    });
     expect(await podmanArgs(state)).toContain("\ncell-reap\n");
   } finally {
     await cleanup(state.root);
@@ -584,14 +618,16 @@ test("runExec retires a slot when a terminal stop fails", async () => {
 });
 
 // Kills: killUnit returning false is treated as a successful lease-wide stop.
-test("runExec retires a slot when terminal whole-unit removal fails", async () => {
+test("structured exec retires a slot when terminal whole-unit removal fails", async () => {
   const state = await harness({ removeFailure: true });
   try {
     const unit = await createLease(state, "terminal");
     const aborted = new AbortController();
     aborted.abort("lease_invalid");
     expect(await run(unit, "terminal", { signal: aborted.signal })).toEqual({
-      sshExit: 65,
+      ok: false,
+      error: { code: "lease_invalid", sshExit: 65, message: "Invalid lease" },
+      outputLimited: false,
       retireSlot: true,
     });
     expect(await podmanArgs(state)).toContain("\nrm\n");

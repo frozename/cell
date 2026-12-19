@@ -242,11 +242,12 @@ function refused(output: ExecOutput, code: ErrorCode, retireSlot = false): Struc
   return { ok: false, error: execErrors[code], outputLimited: output.outputLimited, retireSlot };
 }
 
-export async function execute(
+/** Stream capped raw bytes. An optional disconnect cannot override the lease signal. */
+export async function runStructuredExec(
   options: ExecOptions,
-  output: ExecOutput,
   disconnect?: AbortSignal,
 ): Promise<StructuredExecResult> {
+  const output = new ExecOutput(options);
   const rejection =
     options.signal.aborted || disconnect?.aborted === true ? undefined : rejected(options);
   if (options.signal.aborted || disconnect?.aborted === true) {
@@ -256,12 +257,4 @@ export async function execute(
   }
   if (rejection !== undefined) return refused(output, rejection);
   return await supervise(options, output, options.clock ?? systemClock, disconnect);
-}
-
-/** Stream capped raw bytes. An optional disconnect cannot override the lease signal. */
-export async function runStructuredExec(
-  options: ExecOptions,
-  disconnect?: AbortSignal,
-): Promise<StructuredExecResult> {
-  return await execute(options, new ExecOutput(options), disconnect);
 }

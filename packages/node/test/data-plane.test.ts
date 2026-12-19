@@ -1,3 +1,5 @@
+import type { DataPlaneVerbHandlers } from "@cell/node";
+
 import { type DataPlaneErrorCode, decodeDataPlaneError } from "@cell/contract";
 import { expect, test } from "bun:test";
 
@@ -233,13 +235,15 @@ test("a terminal lease overrides the handler completion and seals streamed outpu
         return Promise.resolve({
           ok: true,
           reply: { rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0, timedOut: false },
-          outputLimited: false,
+          outputLimited: true,
         });
       },
     },
   });
   late?.();
-  expect(result.stderr).toBe("prior output\n@@SANDBOX-ERR preempted Lease preempted@@\n");
+  expect(result.stderr).toBe(
+    "prior output\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-ERR preempted Lease preempted@@\n",
+  );
   expect(codeOf(result)).toBe("preempted");
   expect(result.stdout).toBe("");
 });
@@ -375,3 +379,81 @@ test("the handler sees every validated environment map entry", async () => {
   expect(result.sshExit).toBe(3);
   expect(result.stderr).toBe("@@SANDBOX-RC 3 0.25 0.1 128@@\n");
 });
+
+// Kills: deriving the timeout marker from rc 124 or moving it away from the RC line.
+test.each([false, true])("frames exit 124 with timedOut=%s", async (timedOut) => {
+  const result = await exchange({
+    command: "exec",
+    chunks: [encode(line("exec", { ...execArgs, argv: ["bun", "tools/task"], timeoutS: 5 }))],
+    handlers: {
+      exec(_request, output): ReturnType<DataPlaneVerbHandlers["exec"]> {
+        output.stderr(encode("partial"));
+        return Promise.resolve({
+          ok: true,
+          reply: { rc: 124, secs: 5, cpuS: 0, peakRssKiB: 0, timedOut },
+          outputLimited: true,
+        });
+      },
+    },
+  });
+  const marker = timedOut ? "sandbox-exec: task timed out after 5s\n" : "";
+  expect(result.sshExit).toBe(124);
+  expect(result.stderr).toBe(
+    `partial\n@@SANDBOX-OUTPUT-LIMIT@@\n${marker}@@SANDBOX-RC 124 5 0 0@@\n`,
+  );
+});
+
+// Kills: writing negative zero or exponent notation into the RC line.
+test.each([
+  { cpuS: -0, decimal: "0" },
+  { cpuS: 1e22, decimal: "10000000000000000000000" },
+])("frames CPU usage %j as unsigned decimal seconds", async ({ cpuS, decimal }) => {
+  const result = await exchange({
+    command: "exec",
+    chunks: [encode(line("exec", execArgs))],
+    handlers: {
+      exec(): ReturnType<DataPlaneVerbHandlers["exec"]> {
+        return Promise.resolve({
+          ok: true,
+          reply: { rc: 0, secs: 0, cpuS, peakRssKiB: 1, timedOut: false },
+          outputLimited: false,
+        });
+      },
+    },
+  });
+  expect(result.sshExit).toBe(0);
+  expect(result.stderr).toBe(`@@SANDBOX-RC 0 0 ${decimal} 1@@\n`);
+});
+
+// Kills: matching SSH stderr controls per chunk, escaping incomplete prefixes, or applying CLI neutralization.
+test.each(["\\", "@@SANDBOX-", "sandbox-exec: "])(
+  "frames stderr control %j at every chunk split",
+  async (prefix) => {
+    const plain = "llamactl sandbox: one\ntesthost-run: two\ntesthost-exec: three\n";
+    const result = await exchange({
+      command: "exec",
+      chunks: [encode(line("exec", execArgs))],
+      handlers: {
+        exec(_request, output): ReturnType<DataPlaneVerbHandlers["exec"]> {
+          output.stderr(encode(plain));
+          for (let split = 0; split < prefix.length; split += 1) {
+            output.stderr(encode(prefix.slice(0, split)));
+            output.stderr(encode(prefix.slice(split)));
+            output.stderr(encode("body\n"));
+          }
+          output.stderr(encode("@@SA"));
+          return Promise.resolve({
+            ok: true,
+            reply: { rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0, timedOut: false },
+            outputLimited: true,
+          });
+        },
+      },
+    });
+    const escaped = `\\${prefix}body\n`.repeat(prefix.length);
+    expect(result.sshExit).toBe(0);
+    expect(result.stderr).toBe(
+      `${plain}${escaped}@@SA\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-RC 0 0 0 0@@\n`,
+    );
+  },
+);
