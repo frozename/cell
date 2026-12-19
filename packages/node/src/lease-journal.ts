@@ -10,14 +10,21 @@ const taintReasons = [
   "hardlink",
   "special-file",
   "setuid",
-];
+] as const;
 const unprovenReasons = [
   "inspector-failed",
   "inspector-timeout",
   "budget-exceeded",
   "manifest-unreadable",
   "publish-pending",
-];
+] as const;
+function prefixedReasons<Prefix extends string, Reason extends string>(
+  prefix: Prefix,
+  reasons: readonly Reason[],
+): readonly `${Prefix}${Reason}`[] {
+  return reasons.map((reason) => `${prefix}${reason}` as const);
+}
+
 const header = { node: SandboxOfferSchema.shape.node, atS: z.int() };
 const lifecycle = { ...header, leaseId: LeaseIdSchema };
 
@@ -51,14 +58,15 @@ export const NodeLogSchema = z.discriminatedUnion("kind", [
       "skipped:revalidate-only",
       "skipped:storage-isolation",
       "skipped:unsupported",
-      ...[...taintReasons, ...unprovenReasons].map((reason) => `rejected:${reason}`),
+      ...prefixedReasons("rejected:", taintReasons),
+      ...prefixedReasons("rejected:", unprovenReasons),
     ]),
     verdict: z
       .literal([
         "clean",
         "drift",
-        ...taintReasons.map((reason) => `tainted:${reason}`),
-        ...unprovenReasons.map((reason) => `unproven:${reason}`),
+        ...prefixedReasons("tainted:", taintReasons),
+        ...prefixedReasons("unproven:", unprovenReasons),
       ])
       .optional(),
   }),

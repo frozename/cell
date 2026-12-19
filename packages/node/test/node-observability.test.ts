@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 
 import { createNodeService, type NodeServiceDependencies } from "../src/index.js";
-import { createNodeLogger, NodeLogSchema } from "../src/lease-journal.js";
+import { createNodeLogger, type NodeLog, NodeLogSchema } from "../src/lease-journal.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { createHealth } from "../src/node-service/health.js";
 import { createObservations } from "../src/node-service/observations.js";
@@ -378,6 +378,16 @@ test("initial sync authorization counts a grant rejection but not a preempted or
   } finally {
     await service.close();
   }
+});
+
+type WorkspaceAdoptLog = Extract<NodeLog, { kind: "workspace-adopt" }>;
+type WorkspaceAdoptText = WorkspaceAdoptLog["outcome"] | NonNullable<WorkspaceAdoptLog["verdict"]>;
+type WorkspaceAdoptTextStaysLiteral = string extends WorkspaceAdoptText ? false : true;
+
+// Kills: widening workspace adoption outcomes or verdicts from literal unions to string in the parsed node log type.
+test("workspace adoption log outcomes and verdicts keep literal types", () => {
+  const textStaysLiteral: WorkspaceAdoptTextStaysLiteral = true;
+  expect(textStaysLiteral).toBe(true);
 });
 
 // Kills: omitting quota rejection or counting terminal lease state during the activity recheck.

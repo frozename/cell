@@ -67,6 +67,18 @@ function expireAll(deadlines: ReadonlySet<() => void>): void {
   for (const expire of [...deadlines]) expire();
 }
 
+function countingNeverProbe(): { promise: Promise<BackendProbe>; thenCalls: () => number } {
+  let calls = 0;
+  const pending = new Promise<never>(() => undefined);
+  const thenable = {
+    then: (): Promise<never> => {
+      calls += 1;
+      return pending;
+    },
+  };
+  return { promise: thenable as unknown as Promise<BackendProbe>, thenCalls: () => calls };
+}
+
 const available = { available: true, detail: "available" } as const;
 const unavailable = { available: false, detail: "unavailable" } as const;
 const notReady = { live: true, ready: false, reason: "backend-unavailable" } as const;
@@ -309,4 +321,103 @@ test("a wedged backend neither delays another backend nor piles up probes", asyn
   expireAll(deadlines);
   expect(await Promise.all(scrapes)).toEqual([probeRunning, probeRunning, probeRunning]);
   expect({ linuxProbes, darwinProbes }).toEqual({ linuxProbes: 1, darwinProbes: 2 });
+});
+
+// Kills: attaching one waiter per scrape to a never-settling probe, or replacing that probe outside its bounded generation age.
+test("a wedged probe generation does not collect scrape waiters and is replaced at its age bound", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const probes: ReturnType<typeof countingNeverProbe>[] = [];
+  const { deadlines, schedule } = manualDeadlines(100);
+  let now = 0;
+  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    const probe = countingNeverProbe();
+    probes.push(probe);
+    return probe.promise;
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      now: () => now,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  async function scrape(): Promise<void> {
+    const pending = health();
+    expireAll(deadlines);
+    expect(await pending).toEqual(probeRunning);
+  }
+  async function immediateScrape(): Promise<void> {
+    const pending = health();
+    const outcome = await Promise.race([
+      pending.then((): "settled" => "settled"),
+      Bun.sleep(1).then((): "blocked" => "blocked"),
+    ]);
+    expireAll(deadlines);
+    expect(outcome).toBe("settled");
+    expect(await pending).toEqual(probeRunning);
+  }
+  await scrape();
+  for (const _scrape of Array.from({ length: 20 })) {
+    await immediateScrape();
+  }
+  expect(probes).toHaveLength(1);
+  expect(probes.map((probe) => probe.thenCalls())).toEqual([1]);
+  now = 499;
+  await immediateScrape();
+  expect(probes).toHaveLength(1);
+  now = 500;
+  await scrape();
+  expect(probes).toHaveLength(2);
+  now = 600;
+  for (const _scrape of Array.from({ length: 20 })) {
+    await immediateScrape();
+  }
+  expect(probes).toHaveLength(2);
+  expect(probes.map((probe) => probe.thenCalls())).toEqual([1, 1]);
+});
+
+// Kills: letting a wedged probe that was abandoned for age overwrite its replacement generation when it settles late.
+test("a late abandoned probe verdict cannot overwrite its replacement", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const probes: ReturnType<typeof Promise.withResolvers<BackendProbe>>[] = [];
+  const { deadlines, schedule } = manualDeadlines(100);
+  let now = 0;
+  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    const probe = Promise.withResolvers<BackendProbe>();
+    probes.push(probe);
+    return probe.promise;
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      now: () => now,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  const wedged = health();
+  expireAll(deadlines);
+  expect(await wedged).toEqual(probeRunning);
+  now = 500;
+  const replacement = health();
+  expect(probes).toHaveLength(2);
+  const replacementProbe = probes[1];
+  if (replacementProbe === undefined) throw new Error("Expected the replacement probe");
+  replacementProbe.resolve(unavailable);
+  expect(await replacement).toEqual(notReady);
+  const abandonedProbe = probes[0];
+  if (abandonedProbe === undefined) throw new Error("Expected the abandoned probe");
+  abandonedProbe.resolve(available);
+  await Bun.sleep(0);
+  expect(await health()).toEqual(notReady);
+  expect(probes).toHaveLength(2);
 });

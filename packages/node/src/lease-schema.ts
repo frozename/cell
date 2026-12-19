@@ -1,3 +1,5 @@
+import type { Database } from "bun:sqlite";
+
 import {
   type AcquireRequest,
   type Flavour,
@@ -13,7 +15,6 @@ import {
   type SandboxKind,
   SandboxKindSchema,
 } from "@cell/contract";
-import { Database } from "bun:sqlite";
 
 import { MIGRATE_OUTBOX_CURSORS } from "./lease-events-sql.js";
 import { LeaseStoreError } from "./lease-store-error.js";
@@ -172,64 +173,6 @@ const MIGRATIONS = [
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;
-
-function tableColumns(db: Database): Set<string> {
-  const columns = db.query<{ tableName: string; columnName: string }, []>(`
-    SELECT tables.name AS tableName, columns.name AS columnName
-    FROM pragma_table_list AS tables
-    CROSS JOIN pragma_table_xinfo(tables.name, 'main') AS columns
-    WHERE tables.schema = 'main' AND tables.type = 'table'
-  `);
-  return new Set(
-    columns.all().map(({ tableName, columnName }) => JSON.stringify([tableName, columnName])),
-  );
-}
-
-function schemaObjects(db: Database): Set<string> {
-  const objects = db.query<{ objectType: string; objectName: string; tableName: string }, []>(`
-    SELECT type AS objectType, name AS objectName, tbl_name AS tableName
-    FROM sqlite_master
-    WHERE type IN ('table', 'index', 'trigger')
-      AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-      AND name NOT LIKE 'sqlite\\_autoindex\\_%' ESCAPE '\\'
-  `);
-  return new Set(
-    objects
-      .all()
-      .map(({ objectType, objectName, tableName }) =>
-        JSON.stringify([objectType, objectName, tableName]),
-      ),
-  );
-}
-
-type ExpectedSchema = {
-  readonly columns: ReadonlySet<string>;
-  readonly objects: ReadonlySet<string>;
-};
-
-let requiredSchema: ExpectedSchema | undefined;
-
-function expectedSchema(): ExpectedSchema {
-  // Let SQLite apply renames and rebuilds rather than duplicating the final schema.
-  using reference = new Database(":memory:", { strict: true });
-  reference.run("PRAGMA foreign_keys = ON");
-  migrate(reference);
-  return { columns: tableColumns(reference), objects: schemaObjects(reference) };
-}
-
-export function hasLeaseSchema(db: Database): boolean {
-  if (schemaVersion(db) !== LEASE_SCHEMA_VERSION) return false;
-  requiredSchema ??= expectedSchema();
-  const actualColumns = tableColumns(db);
-  for (const column of requiredSchema.columns) {
-    if (!actualColumns.has(column)) return false;
-  }
-  const actualObjects = schemaObjects(db);
-  for (const object of requiredSchema.objects) {
-    if (!actualObjects.has(object)) return false;
-  }
-  return true;
-}
 
 type LeaseState = "active" | "released" | "expired" | "preempted";
 const EXPIRY_REASONS = [
@@ -508,7 +451,7 @@ export function parseEvent(row: unknown): LeaseEvent {
   return { ...position, kind, leaseId, reason, expiresAtS: parseEventExpiry(kind, expiresAtS) };
 }
 
-function schemaVersion(db: Database): number {
+export function schemaVersion(db: Database): number {
   const row: unknown = db.query("PRAGMA user_version").get();
   if (!isRecord(row) || !isInteger(row["user_version"]) || row["user_version"] < 0) {
     throw new LeaseStoreError(
