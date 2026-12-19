@@ -12,7 +12,7 @@ import type { CommandRequest, CommandResult } from "./process.js";
 
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
-import { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
+import { fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
 import {
   FETCH_DRIVER_SCRATCH_UNPROVEN,
   FETCH_DRIVER_START_FAILED,
@@ -27,7 +27,7 @@ import {
   removeSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
-import { isSafeId, safeToRemove, text } from "./validation.js";
+import { leaseIdFromFetchUnitName, safeToRemove, text } from "./validation.js";
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal. */
@@ -129,6 +129,25 @@ function failure(detail: string, stderr?: Uint8Array): DependencyFetchOutcome {
 
 function commandFailed(result: CommandResult): boolean {
   return result.code !== 0 || result.timedOut || result.outputLimitReached;
+}
+
+/** Removes fetch units that this process does not have registered as in flight. */
+export async function sweepDependencyFetchContainers(
+  commands: DependencyCommands,
+  inFlight: (leaseId: string) => boolean = () => false,
+): Promise<void> {
+  const listed = await commands.run(
+    commands.base(["ps", "--all", "--format", "{{.Names}}"], {
+      outputMaxBytes: 1024 * 1024,
+    }),
+  );
+  if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
+  for (const name of text(listed.stdout).split(/\r?\n/u)) {
+    const leaseId = leaseIdFromFetchUnitName(name);
+    if (leaseId === undefined || inFlight(leaseId)) continue;
+    if (!(await removeDependencyFetchContainer(commands, name)))
+      throw new Error("Orphan dependency fetch removal could not be proven");
+  }
 }
 
 /** Whether the stopped fetch unit's driver exited because its scratch mounts were not proven. */
@@ -339,16 +358,9 @@ export class FetchUnit {
   }
 
   private async sweep(): Promise<void> {
-    const listed = await this.run(["ps", "--all", "--format", "{{.Names}}"], {
-      outputMaxBytes: 1024 * 1024,
-    });
-    if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
-    for (const name of text(listed.stdout).split(/\r?\n/u)) {
-      if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(name.slice(FETCH_UNIT_PREFIX.length)))
-        continue;
-      if (!(await removeDependencyFetchContainer(this.options.commands, name)))
-        throw new Error("Orphan dependency fetch removal could not be proven");
-    }
+    // The first fill reaches this sweep before this process registers any fetch, so every
+    // listed fetch unit belongs to a dead process.
+    await sweepDependencyFetchContainers(this.options.commands);
     await this.options.sweepStaging();
     await this.sweepControl();
   }

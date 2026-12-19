@@ -166,6 +166,14 @@ export class LeaseStore {
     );
   }
 
+  markUnitReplacement(id: string): void {
+    const changed = this.db.run(
+      "UPDATE leases SET unitReplacementAtS = ? WHERE id = ? AND state = 'active'",
+      [this.now(), id],
+    );
+    if (changed.changes !== 1) throw new Error("Cannot record a unit replacement");
+  }
+
   private end(
     id: string,
     client: string | null,

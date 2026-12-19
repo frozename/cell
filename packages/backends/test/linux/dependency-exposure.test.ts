@@ -1,5 +1,11 @@
-import { PrepareInputError, SyncReject, SyncUnavailable } from "@cell/executor";
+import {
+  type IsolationLeaseOptions,
+  PrepareInputError,
+  SyncReject,
+  SyncUnavailable,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -51,8 +57,9 @@ async function exposureFixture(): Promise<Awaited<ReturnType<typeof dependencyHa
 
 async function stagedLease(
   state: Awaited<ReturnType<typeof exposureFixture>>,
+  options: Pick<IsolationLeaseOptions, "beforeUnitReplacement"> = {},
 ): ReturnType<typeof openLease> {
-  const lease = await openLease(state);
+  const lease = await openLease(state, "dependency-lease", options);
   for (const member of members) await mkdir(join(lease.workspace, member), { recursive: true });
   await lease.dependencies.suspend();
   const result = await lease.dependencies.fill(tuple, memberInputs, signal);
@@ -122,6 +129,31 @@ test("exposure orders removal, mountpoint reconciliation and replacement", async
     );
     expect(await readFile(state.argvLog, "utf8")).toBe(released);
     expect(dependencies.currentViews()).toBeNull();
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: invoking the replacement fence after detaching the old unit, or never invoking it.
+test("dependency replacement records its fence before detaching the old unit", async () => {
+  const state = await exposureFixture();
+  try {
+    let marks = 0;
+    let removalSeenAtMark: boolean | undefined;
+    const { dependencies } = await stagedLease(state, {
+      beforeUnitReplacement: (): void => {
+        marks++;
+        if (marks === 2)
+          removalSeenAtMark = readFileSync(state.argvLog, "utf8").includes("rm\n--force");
+      },
+    });
+    expect(marks).toBe(1);
+    await writeFile(state.argvLog, "");
+    await dependencies.expose(views);
+    expect(marks).toBe(2);
+    expect(removalSeenAtMark).toBe(false);
+    expect(await readFile(state.argvLog, "utf8")).toContain("rm\n--force");
   } finally {
     await relax(join(state.root, "dependency-cache"));
     await cleanup(state.root);

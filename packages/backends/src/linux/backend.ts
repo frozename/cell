@@ -224,9 +224,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     };
   }
 
-  listLiveLeaseIds(): Promise<ReadonlySet<string>> {
-    return listLiveLeaseIds(this.run, this.base.bind(this));
-  }
+  readonly listLiveLeaseIds = (): Promise<ReadonlySet<string>> =>
+    listLiveLeaseIds(this.run, this.base.bind(this));
+
+  readonly reclaimOrphanedUnits = (): Promise<void> =>
+    this.dependencies.reclaimOrphanedUnits(this.lifecycle.fetchRegistered);
 
   async probe(): Promise<LinuxBackendProbe> {
     return await new LinuxProbe({
@@ -258,18 +260,17 @@ export class LinuxContainerBackend implements IsolationBackend {
    */
   async createWorkspace(leaseId: string, slot?: string): Promise<string> {
     safeLeaseName(leaseId);
-    if (this.slots === undefined) {
-      const workspace = join(this.workspaceRoot, leaseId);
-      await makeWorkspaceDirectory(workspace);
-      return workspace;
-    }
-    return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
+    if (this.slots !== undefined)
+      return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
+    const workspace = join(this.workspaceRoot, leaseId);
+    await makeWorkspaceDirectory(workspace);
+    return workspace;
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
     const { leaseId, kind, limits, workspaceRoot } = options;
     const image = options.image ?? this.defaultLeaseImage();
-    const args = { leaseId, kind, limits, image };
+    const args = { ...options, image };
     this.validateUnit(args);
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);

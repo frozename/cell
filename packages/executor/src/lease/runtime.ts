@@ -181,8 +181,16 @@ export class LeaseRuntime {
   }
 
   private async acquire(): Promise<LeaseRuntimeResult<undefined>> {
-    const { backend, leaseId, workspaceRoot, kind, limits, image, workspaceStorageRemaining } =
-      this.options;
+    const {
+      backend,
+      leaseId,
+      workspaceRoot,
+      kind,
+      limits,
+      image,
+      workspaceStorageRemaining,
+      beforeUnitReplacement,
+    } = this.options;
     const refusal = this.inactive();
     if (refusal !== undefined) return failed(refusal);
     if (!permitsSync(kind)) {
@@ -202,6 +210,7 @@ export class LeaseRuntime {
         limits,
         ...(image === undefined ? {} : { image }),
         ...(workspaceStorageRemaining === undefined ? {} : { workspaceStorageRemaining }),
+        ...(beforeUnitReplacement === undefined ? {} : { beforeUnitReplacement }),
       });
     } catch (error) {
       if (needsRetirement(error)) {

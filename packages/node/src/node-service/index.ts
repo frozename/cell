@@ -69,11 +69,23 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
   const admission = serviceAdmission(deps);
   const now = deps.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
   const createSettleS = deps.unconfirmedGraceS ?? 60;
-  if (!Number.isSafeInteger(createSettleS) || createSettleS <= 0)
+  const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
+  if (
+    !Number.isSafeInteger(createSettleS) ||
+    createSettleS <= 0 ||
+    !Number.isSafeInteger(inventoryTimeoutMs) ||
+    inventoryTimeoutMs <= 0
+  )
     throw new TypeError("Invalid control-plane interval or page size");
   const store = new LeaseStore(deps.databasePath, now);
   try {
-    const inventory = unitInventory({ ...deps, admission }, store, now, createSettleS);
+    const inventory = unitInventory(
+      { ...deps, admission },
+      store,
+      now,
+      createSettleS,
+      inventoryTimeoutMs,
+    );
     await inventory.reconcile(true);
     const collection = createDependencyCollection(
       store.dependencyCache.retention,

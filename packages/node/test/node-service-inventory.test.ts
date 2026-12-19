@@ -9,19 +9,24 @@ import {
   type NodeServiceDependencies,
 } from "../src/index.js";
 import { selectedClass } from "./admission-fixtures.js";
-import { acquireInput, data } from "./control-fixtures.js";
+import { acquireInput } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, lease, ready, setup } from "./node-service-fixture.js";
 
 function inventoryDeps(
   deps: NodeServiceDependencies,
-  list: () => Promise<ReadonlySet<string>>,
+  list: () => Promise<ReadonlySet<string> | "unsupported">,
   other?: NonNullable<IsolationBackend["listLiveLeaseIds"]>,
+  reclaim?: () => Promise<void>,
 ): NodeServiceDependencies {
   const { liveLeaseIds: _lister, ...defaults } = deps;
   const backend = deps.resolveBackend("linux-container", selectedClass.id);
   if (backend === undefined) throw new Error("Missing fake backend");
-  const primary = { ...backend, listLiveLeaseIds: list };
+  const primary = {
+    ...backend,
+    listLiveLeaseIds: list,
+    ...(reclaim === undefined ? {} : { reclaimOrphanedUnits: reclaim }),
+  };
   const secondary: IsolationBackend | undefined =
     other === undefined ? undefined : { ...backend, listLiveLeaseIds: other };
   return {
@@ -77,38 +82,27 @@ test("sweep frees an orphan slot when the backend no longer lists its unit", asy
   }
 });
 
-// Kills: taking only one backend's inventory or applying a partial union when another backend rejects.
-test("only a complete union can free orphan slots", async () => {
+// Kills: letting an unrelated backend's failed inventory make the lease owner's complete
+// inventory inconclusive.
+test("an unrelated backend failure does not block a complete owner inventory", async () => {
   await using f = await setup();
   const original = await lease(f.service, f);
   await ready(f.service, original);
-  const { leaseId } = original;
-  let broken = true;
   const node = await createNodeService(
     inventoryDeps(
       f.deps,
       () => Promise.resolve(new Set<string>()),
-      () =>
-        broken
-          ? Promise.reject(new Error("inventory failed"))
-          : Promise.resolve(new Set([leaseId])),
+      () => Promise.reject(new Error("inventory failed")),
     ),
   );
   try {
-    let failure: unknown;
-    try {
-      await node.control.sweep();
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toMatchObject({ message: "inventory failed" });
-    const other = { ...acquireInput, client: "other" };
-    const acquire = async (): Promise<unknown> =>
-      data(await node.control.acquire(f.base.auth(other, { client: other.client })));
-    expect(await acquire()).toMatchObject({ ok: false, reason: "ConcurrencyCap" });
-    broken = false;
     await node.control.sweep();
-    expect(await acquire()).toMatchObject({ ok: false, reason: "ConcurrencyCap" });
+    using db = new Database(f.path);
+    expect(
+      db
+        .query("SELECT state, reason, cleanupPending FROM leases WHERE id = ?")
+        .get(original.leaseId),
+    ).toEqual({ state: "expired", reason: "unit_missing", cleanupPending: 0 });
   } finally {
     await node.close();
   }
@@ -121,11 +115,7 @@ test.each([false, true])(
     await using f = await setup();
     const original = await lease(f.service, f);
     await ready(f.service, original);
-    const deps = inventoryDeps(
-      f.deps,
-      () => Promise.resolve(new Set()),
-      () => Promise.resolve("unsupported"),
-    );
+    const deps = inventoryDeps(f.deps, () => Promise.resolve("unsupported"));
     if (override) deps.liveLeaseIds = (): ReadonlySet<string> => new Set();
     const node = await createNodeService(deps);
     try {
@@ -139,6 +129,89 @@ test.each([false, true])(
     }
   },
 );
+
+// Kills: reporting backend inventory before startup reclamation, so a fetch-only leftover keeps
+// the lease live and blocks the slot needed to reach the lazy dependency sweep.
+test("startup orphan reclamation runs before backend inventory is applied", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  let reclaimed = false;
+  const node = await createNodeService(
+    inventoryDeps(
+      f.deps,
+      () => Promise.resolve(reclaimed ? new Set<string>() : new Set([original.leaseId])),
+      undefined,
+      () => {
+        reclaimed = true;
+        return Promise.resolve();
+      },
+    ),
+  );
+  try {
+    expect(reclaimed).toBe(true);
+    using db = new Database(f.path);
+    expect(
+      db
+        .query("SELECT state, reason, cleanupPending FROM leases WHERE id = ?")
+        .get(original.leaseId),
+    ).toEqual({ state: "expired", reason: "unit_missing", cleanupPending: 0 });
+  } finally {
+    await node.close();
+  }
+});
+
+// Kills: accepting inventory evidence from a backend whose startup orphan reclamation failed.
+test("startup orphan reclamation failure keeps the owner inventory inconclusive", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  const node = await createNodeService(
+    inventoryDeps(
+      f.deps,
+      () => Promise.resolve(new Set<string>()),
+      undefined,
+      () => Promise.reject(new Error("orphan removal failed")),
+    ),
+  );
+  try {
+    using db = new Database(f.path);
+    expect(
+      db.query("SELECT state, cleanupPending FROM leases WHERE id = ?").get(original.leaseId),
+    ).toEqual({ state: "active", cleanupPending: 0 });
+  } finally {
+    await node.close();
+  }
+});
+
+// Kills: awaiting a backend listing without a bound, so a stuck inventory wedges node startup
+// and the serial sweep loop.
+test("backend inventory discovery is bounded during startup", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  const gate = Promise.withResolvers<ReadonlySet<string>>();
+  const deps = inventoryDeps(f.deps, () => gate.promise);
+  const starting = createNodeService({ ...deps, inventoryTimeoutMs: 20 });
+  const outcome = await Promise.race([
+    starting.then(
+      () => "started",
+      () => "failed",
+    ),
+    Bun.sleep(500).then(() => "stuck"),
+  ]);
+  gate.resolve(new Set([original.leaseId]));
+  const node = await starting;
+  try {
+    expect(outcome).toBe("started");
+    using db = new Database(f.path);
+    expect(
+      db.query("SELECT state, cleanupPending FROM leases WHERE id = ?").get(original.leaseId),
+    ).toEqual({ state: "active", cleanupPending: 0 });
+  } finally {
+    await node.close();
+  }
+});
 
 type TwoSlotNode = ReturnType<typeof configure> & {
   service: Awaited<ReturnType<typeof createNodeService>>;
@@ -193,6 +266,89 @@ test("an unconfirmed create stays reserved until its settle window ends", async 
   } finally {
     await node.close();
   }
+});
+
+// Kills: checking the settle window when the listing returns instead of when the absence was
+// observed, so an in-flight create can publish after a stale empty snapshot.
+test("an in-flight unconfirmed create is fenced at the observation time", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  using db = new Database(f.path);
+  db.run("UPDATE leases SET execVerbs = NULL WHERE id = ?", [original.leaseId]);
+  f.deps.unconfirmedGraceS = 3;
+  const gate = Promise.withResolvers<ReadonlySet<string>>();
+  const started = Promise.withResolvers<undefined>();
+  let listings = 0;
+  const node = await createNodeService(
+    inventoryDeps(f.deps, (): Promise<ReadonlySet<string>> => {
+      listings++;
+      if (listings === 1) return Promise.resolve(new Set([original.leaseId]));
+      started.resolve(undefined);
+      return gate.promise;
+    }),
+  );
+  try {
+    const sweeping = node.control.sweep();
+    await started.promise;
+    f.base.state.now += 3;
+    gate.resolve(new Set<string>());
+    await sweeping;
+    const row = db.query("SELECT state, cleanupPending FROM leases WHERE id = ?");
+    expect(row.get(original.leaseId)).toEqual({ state: "active", cleanupPending: 0 });
+    await node.control.sweep();
+    expect(row.get(original.leaseId)).toEqual({ state: "released", cleanupPending: 0 });
+  } finally {
+    gate.resolve(new Set([original.leaseId]));
+    await node.close();
+  }
+});
+
+// Kills: fencing only a lease's first create, so a dependency-exposure replacement can publish
+// after its slot has been freed.
+test("a recently replaced unit stays fenced until its settle window ends", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  f.deps.unconfirmedGraceS = 5;
+  f.base.state.now += 3;
+  using db = new Database(f.path);
+  db.run("UPDATE leases SET unitReplacementAtS = ? WHERE id = ?", [
+    f.base.state.now,
+    original.leaseId,
+  ]);
+  const node = await createNodeService(
+    inventoryDeps(f.deps, () => Promise.resolve(new Set<string>())),
+  );
+  try {
+    const row = db.query("SELECT state, cleanupPending FROM leases WHERE id = ?");
+    expect(row.get(original.leaseId)).toEqual({ state: "active", cleanupPending: 0 });
+    f.base.state.now += 4;
+    await node.control.sweep();
+    expect(row.get(original.leaseId)).toEqual({ state: "active", cleanupPending: 0 });
+    f.base.state.now += 1;
+    await node.control.sweep();
+    expect(row.get(original.leaseId)).toEqual({ state: "expired", cleanupPending: 0 });
+  } finally {
+    await node.close();
+  }
+});
+
+// Kills: dropping the durable replacement fence while threading it from the runtime registry
+// through LeaseRuntime to the backend.
+test("lease runtime gives the backend a durable replacement fence", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  const [options] = f.controls.leaseOptions;
+  expect(options).toBeDefined();
+  if (options === undefined) throw new Error("missing create lease options");
+  expect(typeof options.beforeUnitReplacement).toBe("function");
+  if (options.beforeUnitReplacement === undefined) throw new Error("missing replacement fence");
+  options.beforeUnitReplacement();
+  using db = new Database(f.path);
+  expect(
+    db.query("SELECT unitReplacementAtS FROM leases WHERE id = ?").get(original.leaseId),
+  ).toEqual({ unitReplacementAtS: f.base.state.now });
 });
 
 // Kills: inventorying the raw catalogue rather than the provisionable catalogue, so a pending

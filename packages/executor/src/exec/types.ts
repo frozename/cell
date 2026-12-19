@@ -24,6 +24,11 @@ export interface IsolationLeaseOptions {
   readonly image?: string;
   readonly kind: SandboxKind;
   readonly limits: Readonly<Resources>;
+  /**
+   * Durable fence committed synchronously before dependency exposure replaces the unit.
+   * Throwing aborts the replacement before the old unit is detached.
+   */
+  readonly beforeUnitReplacement?: () => void;
 }
 
 export interface IsolationSpawnOptions {

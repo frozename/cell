@@ -170,6 +170,10 @@ const MIGRATIONS = [
     inodes INTEGER NOT NULL CHECK (inodes >= 0),
     atS INTEGER NOT NULL
   ) STRICT;`,
+  // A replacement can outlive the process that started it. The row is the only
+  // durable evidence that startup must fence an absent unit through the create window.
+  `ALTER TABLE leases ADD COLUMN unitReplacementAtS INTEGER
+    CHECK (unitReplacementAtS IS NULL OR unitReplacementAtS >= 0);`,
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;
@@ -217,13 +221,18 @@ export type StoredLease = {
   state: LeaseState;
   reason: ExpiryReason | null;
   cleanupPending: boolean;
+  unitReplacementAtS: number | null;
   admission?: StoredAdmission;
   /** A legacy row without a snapshot cannot be rendered as a contract Lease. */
   grant: StoredGrantSnapshot | null;
 };
 
-type RawLease = Omit<StoredLease, "cleanupPending" | "admission" | "grant"> & {
+type RawLease = Omit<
+  StoredLease,
+  "cleanupPending" | "unitReplacementAtS" | "admission" | "grant"
+> & {
   cleanupPending: 0 | 1;
+  unitReplacementAtS: unknown;
   busy: number;
   flavour: unknown;
   effectivePriority: unknown;
@@ -370,6 +379,12 @@ function parseSnapshot(
       };
 }
 
+function parseReplacementTime(value: unknown): number | null {
+  if (value === null) return null;
+  if (isInteger(value) && value >= 0) return value;
+  throw new Error("Invalid stored lease row");
+}
+
 export function parseLease(row: unknown): StoredLease {
   if (!isRecord(row) || !validGrant(row) || !validLifecycle(row)) {
     throw new Error("Invalid stored lease row");
@@ -390,12 +405,14 @@ export function parseLease(row: unknown): StoredLease {
     workspaceKey,
     limits,
     execVerbs,
+    unitReplacementAtS,
     ...lease
   } = row;
   const admission = parseAdmission(flavour, effectivePriority, preemptible);
   return {
     ...lease,
     cleanupPending: cleanupPending === 1,
+    unitReplacementAtS: parseReplacementTime(unitReplacementAtS),
     ...(admission === undefined ? {} : { admission }),
     grant: parseSnapshot(tag, workspaceKey, limits, execVerbs),
   };
