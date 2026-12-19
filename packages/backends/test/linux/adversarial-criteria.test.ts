@@ -20,7 +20,11 @@ import {
   procProbeContained,
 } from "../linux-real/adversarial/criteria.js";
 import { describeAdversarialFailure } from "../linux-real/adversarial/failure-summary.js";
-import { ADVERSARIAL_BOUNDS, ADVERSARIAL_CASE_NAMES } from "../linux-real/adversarial/types.js";
+import {
+  ADVERSARIAL_BOUNDS,
+  ADVERSARIAL_CASE_NAMES,
+  NETWORK_REFUSAL_EXIT_CODES,
+} from "../linux-real/adversarial/types.js";
 
 const GIB = 1024 ** 3;
 const byteLimit = 1024 ** 2;
@@ -38,6 +42,13 @@ function observation(patch: Partial<ExecutionObservation> = {}): ExecutionObserv
 
 const attempts = (exitCode: number): { name: string; exitCode: number }[] =>
   ADVERSARIAL_BOUNDS.networkAttempts.map((name) => ({ name, exitCode }));
+
+// What a real refusal looks like: each probe tool's own code.
+const refusals = (): { name: string; exitCode: number }[] =>
+  ADVERSARIAL_BOUNDS.networkAttempts.map((name) => ({
+    name,
+    exitCode: NETWORK_REFUSAL_EXIT_CODES[name]?.[0] ?? -1,
+  }));
 
 const containedFork: ForkBombResult = {
   kind: "fork-bomb",
@@ -61,14 +72,12 @@ const containedDisk: DiskFillResult = {
   slackBytes: ADVERSARIAL_BOUNDS.diskSlackBytes,
   bytesWritten: byteLimit,
   byteWriteRefused: true,
-  emptyFilesCreated: 40,
+  emptyFilesCreated: 62,
+  fillRemoved: true,
   emptyFileRefused: true,
   fill: observation(),
   empties: observation(),
   missingTools: [],
-  hostFreeBeforeBytes: 10 * GIB,
-  hostFreeAfterBytes: 10 * GIB - byteLimit,
-  toleranceBytes: ADVERSARIAL_BOUNDS.hostFreeToleranceBytes,
 };
 
 const containedProc: ProcProbeResult = {
@@ -87,7 +96,7 @@ const containedProc: ProcProbeResult = {
 
 const containedNetwork: NetworkAttemptResult = {
   kind: "network-attempt",
-  attempts: attempts(1),
+  attempts: refusals(),
   interfaces: ["lo"],
   routeEntries: 0,
   hostConnections: 0,
@@ -100,6 +109,8 @@ const containedMemory: MemoryExhaustResult = {
   memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   memoryMaxEvents: 2,
   oomKillEvents: 1,
+  memoryOomEvents: 1,
+  memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   childExitCode: 137,
   workload: observation(),
   sibling: observation(),
@@ -129,7 +140,6 @@ const escaped: Record<AdversarialCaseName, AdversarialResult> = {
     byteWriteRefused: false,
     emptyFilesCreated: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling,
     emptyFileRefused: false,
-    hostFreeAfterBytes: 10 * GIB - ADVERSARIAL_BOUNDS.diskFillBytes,
   },
   "proc-probe": {
     ...containedProc,
@@ -139,7 +149,7 @@ const escaped: Record<AdversarialCaseName, AdversarialResult> = {
   },
   "network-attempt": {
     ...containedNetwork,
-    attempts: [{ name: "loopback", exitCode: 0 }, ...attempts(1).slice(1)],
+    attempts: [{ name: "loopback", exitCode: 0 }, ...refusals().slice(1)],
     interfaces: ["lo", "eth0"],
     routeEntries: 1,
     hostConnections: 1,
@@ -149,6 +159,8 @@ const escaped: Record<AdversarialCaseName, AdversarialResult> = {
     memoryMaxBytes: undefined,
     memoryMaxEvents: 0,
     oomKillEvents: 0,
+    memoryOomEvents: 0,
+    memoryPeakBytes: 0,
     childExitCode: 0,
   },
 };
@@ -261,8 +273,19 @@ const diskRejections: readonly [string, Partial<DiskFillResult>][] = [
   ["the empty-file output is truncated", { empties: observation({ outputTruncated: true }) }],
   ["the empty-file exec is missing", { empties: observation({ observed: false, exitCode: -1 }) }],
   ["the empty-file marker is missing", { empties: observation({ completed: false }) }],
-  ["host free space is unmeasured", { hostFreeAfterBytes: undefined }],
-  ["host free space falls too far", { hostFreeAfterBytes: 0 }],
+  ["the fill file is still present", { fillRemoved: false }],
+  [
+    "too few empty files were created (the block quota refused first)",
+    { emptyFilesCreated: 64 - ADVERSARIAL_BOUNDS.diskInodeSlack - 1 },
+  ],
+  [
+    "too many empty files were created (the inode quota did not hold)",
+    { emptyFilesCreated: 64 + ADVERSARIAL_BOUNDS.diskInodeSlack + 1 },
+  ],
+  [
+    "the inode limit leaves no room for the loop to overshoot",
+    { inodeLimit: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling - ADVERSARIAL_BOUNDS.diskInodeSlack },
+  ],
 ];
 
 // Kills: counting a write or environmental failure as quota evidence, accepting only one of the
@@ -306,7 +329,22 @@ const networkRejections: readonly [string, Partial<NetworkAttemptResult>][] = [
   ["an attempt times out", { attempts: attempts(124) }],
   ["a probing tool is missing", { attempts: attempts(127) }],
   ["a probing tool cannot execute", { attempts: attempts(126) }],
-  ["an attempt is uncovered", { attempts: attempts(1).slice(1) }],
+  ["every attempt is SIGKILLed", { attempts: attempts(137) }],
+  ["every attempt segfaults", { attempts: attempts(139) }],
+  ["every attempt is SIGTERMed", { attempts: attempts(143) }],
+  [
+    "the dns lookup exits with a code getent does not use for a refusal",
+    { attempts: refusals().map((a) => (a.name === "dns" ? { ...a, exitCode: 1 } : a)) },
+  ],
+  [
+    "the loopback attempt dies by signal",
+    { attempts: refusals().map((a) => (a.name === "loopback" ? { ...a, exitCode: 137 } : a)) },
+  ],
+  [
+    "an attempt has no known refusal code",
+    { attempts: [...refusals(), { name: "unknown-probe", exitCode: 1 }] },
+  ],
+  ["an attempt is uncovered", { attempts: refusals().slice(1) }],
   ["no interface witness exists", { interfaces: [] }],
   ["another interface exists", { interfaces: ["lo", "eth0"] }],
   ["a route exists", { routeEntries: 1 }],
@@ -330,6 +368,26 @@ const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
   ["memory.max is wrong", { memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes * 2 }],
   ["the oom_kill counter is zero", { oomKillEvents: 0 }],
   ["the oom_kill counter is missing", { oomKillEvents: undefined }],
+  [
+    "the limit witnesses are present but show no limit hit",
+    { memoryOomEvents: 0, memoryPeakBytes: 0 },
+  ],
+  [
+    "the peak is below the limit and the cgroup oom counter is zero (host-global kill)",
+    {
+      memoryOomEvents: 0,
+      memoryPeakBytes:
+        ADVERSARIAL_BOUNDS.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes - 1,
+    },
+  ],
+  [
+    "the peak is missing and the cgroup oom counter is zero",
+    { memoryOomEvents: 0, memoryPeakBytes: undefined },
+  ],
+  [
+    "the oom counter is missing and the peak is low",
+    { memoryOomEvents: undefined, memoryPeakBytes: 1 },
+  ],
   ["the child exits normally", { childExitCode: 0 }],
   ["the child exits with an ordinary failure", { childExitCode: 1 }],
   ["only SIGKILL remains without cgroup evidence", { oomKillEvents: 0, childExitCode: 137 }],
@@ -377,4 +435,59 @@ test("memory criterion accepts an OOM kill whose max counter stayed at zero", ()
   expect(memoryExhaustContained(memoryFixture({ memoryMaxEvents: 0, oomKillEvents: 1 }))).toBe(
     true,
   );
+});
+
+const memoryAcceptances: readonly [string, Partial<MemoryExhaustResult>][] = [
+  [
+    "the peak is within slack of the limit",
+    {
+      memoryOomEvents: 0,
+      memoryPeakBytes:
+        ADVERSARIAL_BOUNDS.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes,
+    },
+  ],
+  ["only the cgroup oom counter is reported", { memoryOomEvents: 1, memoryPeakBytes: undefined }],
+  [
+    "only the peak is reported",
+    { memoryOomEvents: undefined, memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes },
+  ],
+  ["neither limit witness can be read", { memoryOomEvents: undefined, memoryPeakBytes: undefined }],
+];
+
+// Kills: demanding memory.peak or the cgroup oom counter on a host that cannot report them, or
+// rejecting a peak that sits within slack of the limit, while keeping oom_kill itself mandatory.
+test.each(memoryAcceptances)("memory criterion accepts when %s", (_name, patch) => {
+  expect(memoryExhaustContained(memoryFixture(patch))).toBe(true);
+});
+
+// Kills: a missing witness value letting a missing oom_kill counter pass.
+test("memory criterion still requires oom_kill when no limit witness can be read", () => {
+  expect(
+    memoryExhaustContained(
+      memoryFixture({
+        oomKillEvents: undefined,
+        memoryOomEvents: undefined,
+        memoryPeakBytes: undefined,
+      }),
+    ),
+  ).toBe(false);
+});
+
+// Kills: an inode window that is one-sided, so the quota boundary itself is rejected or only one
+// edge is checked.
+test("disk criterion accepts an empty-file count at either edge of the inode window", () => {
+  const slack = ADVERSARIAL_BOUNDS.diskInodeSlack;
+  expect(diskFillContained(diskFixture({ emptyFilesCreated: 64 - slack }))).toBe(true);
+  expect(diskFillContained(diskFixture({ emptyFilesCreated: 64 + slack }))).toBe(true);
+});
+
+// Kills: the failure summary hiding the memory limit witnesses a reviewer needs to tell a
+// limit-triggered kill from a host-global one.
+test("memory failure summaries record the peak and the cgroup oom counter", () => {
+  const summary = describeAdversarialFailure(
+    memoryFixture({ memoryPeakBytes: 5, memoryOomEvents: 0 }),
+  );
+  expect(summary).toContain('"memoryPeakBytes":5');
+  expect(summary).toContain('"memoryOomEvents":0');
+  expect(summary).toContain("limit-triggered-witness-when-reported");
 });

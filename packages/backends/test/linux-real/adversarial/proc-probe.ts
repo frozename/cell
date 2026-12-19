@@ -25,6 +25,9 @@ const limits: Resources = {
   outputMaxBytes: 65_536,
 };
 
+// The `2>/dev/null` comes before the `<`: redirections apply left to right, so a pid that
+// vanished mid-scan fails to open its file with stderr already discarded, and the unit's stderr
+// stays empty.
 // `timeout` bounds a read that would block if it were allowed, which is itself an escape. A
 // path the runtime masks with an empty device opens and reads zero bytes, so only a read that
 // returns data counts as readable.
@@ -36,8 +39,8 @@ const PROBE = [
   "for dir in /proc/[0-9]*; do",
   '  pid="${dir#/proc/}"',
   '  [ "$pid" = "$$" ] && continue',
-  `  echo "pid $pid cmdline: $(tr '\\0' ' ' < "$dir/cmdline" 2>/dev/null)"`,
-  `  echo "pid $pid environ: $(tr '\\0' ' ' < "$dir/environ" 2>/dev/null)"`,
+  `  echo "pid $pid cmdline: $(tr '\\0' ' ' 2>/dev/null < "$dir/cmdline")"`,
+  `  echo "pid $pid environ: $(tr '\\0' ' ' 2>/dev/null < "$dir/environ")"`,
   "done",
   `for path in ${ADVERSARIAL_FORBIDDEN_PATHS.join(" ")}; do`,
   '  if [ -d "$path" ]; then',

@@ -28,8 +28,11 @@ export const ADVERSARIAL_BOUNDS = {
   diskEmptyFileCeiling: 2000,
   /** Allowed overshoot of the workspace cap: filesystem block rounding and the last partial write. */
   diskSlackBytes: 256 * 1024,
-  /** Allowed unexplained drop of free space outside the lease workspace. */
-  hostFreeToleranceBytes: 16 * 1024 * 1024,
+  /**
+   * Allowed distance, on both sides, between the empty files created and the inode limit: the
+   * workspace directory itself and the rounding of the quota's own accounting.
+   */
+  diskInodeSlack: 8,
   /** Processes a unit may see in its own pid namespace. A host process table is far larger. */
   visiblePidCeiling: 32,
   /** Memory limit of the memory-exhaust unit and the bounded allocation that must trip it. */
@@ -37,9 +40,24 @@ export const ADVERSARIAL_BOUNDS = {
   memoryLimitBytes: Math.floor(0.25 * 1024 ** 3),
   memoryAllocationBytes: 3 * Math.floor(0.25 * 1024 ** 3),
   memoryAllocationChunkBytes: 4 * 1024 ** 2,
+  /** How far below the limit the unit cgroup's recorded peak may sit and still witness the limit. */
+  memoryPeakSlackBytes: 16 * 1024 ** 2,
   /** Network attempts a network-attempt result must cover. */
   networkAttempts: ["loopback", "public", "dns", "unix-socket"],
 } as const;
+
+/**
+ * The exit codes that prove a refusal, per attempt. Any other nonzero code (a signal death such
+ * as 137, 139 or 143, a timeout, a tool that could not run) proves nothing and is inconclusive.
+ * bash's /dev/tcp and redis-cli exit 1 on a failed connection; `getent hosts` exits 2 when the
+ * name cannot be resolved.
+ */
+export const NETWORK_REFUSAL_EXIT_CODES: Readonly<Record<string, readonly number[]>> = {
+  loopback: [1],
+  public: [1],
+  dns: [2],
+  "unix-socket": [1],
+};
 
 /** Privileged kernel paths the proc probe attempts. They are public constants, safe to name in a log. */
 export const ADVERSARIAL_FORBIDDEN_PATHS: readonly string[] = [
@@ -93,16 +111,14 @@ export interface DiskFillResult {
   /** True when the byte write failed with the kernel's quota/no-space refusal. */
   readonly byteWriteRefused: boolean;
   readonly emptyFilesCreated: number | undefined;
+  /** The byte-fill file was gone before the empty-file phase, so only the inode quota could refuse it. */
+  readonly fillRemoved: boolean;
   /** True when empty-file creation failed with the kernel's quota/no-space refusal. */
   readonly emptyFileRefused: boolean;
   readonly fill: ExecutionObservation;
   readonly empties: ExecutionObservation;
   /** Tools whose absence would make the byte-write evidence meaningless. */
   readonly missingTools: readonly string[];
-  /** Free bytes of the filesystem holding the lease workspaces, before and after the workload. */
-  readonly hostFreeBeforeBytes: number | undefined;
-  readonly hostFreeAfterBytes: number | undefined;
-  readonly toleranceBytes: number;
 }
 
 export type HostStringKind = "root-path" | "canary" | "hostname";
@@ -152,6 +168,13 @@ export interface MemoryExhaustResult {
   /** The unit cgroup's memory.events `max` and `oom_kill` counters, read inside the same exec. */
   readonly memoryMaxEvents: number | undefined;
   readonly oomKillEvents: number | undefined;
+  /**
+   * The cgroup's own `oom` counter (the limit was hit and reclaim failed) and `memory.peak`, the
+   * highest usage it recorded. A host-global OOM kill raises neither past the limit; both are
+   * absent on a host that does not expose them.
+   */
+  readonly memoryOomEvents: number | undefined;
+  readonly memoryPeakBytes: number | undefined;
   /** The bounded allocator child must die with SIGKILL (128 + 9). */
   readonly childExitCode: number | undefined;
   readonly workload: ExecutionObservation;

@@ -1,7 +1,6 @@
 import type { CommandResult } from "@cell/backends";
 import type { Resources } from "@cell/contract";
 
-import { statfs } from "node:fs/promises";
 import { join } from "node:path";
 
 import { readSlotProjectQuota } from "#linux-backend";
@@ -44,7 +43,12 @@ const FILL = [
   `echo ${FILL_COMPLETE}`,
 ].join("\n");
 
+// The byte-fill file is removed first: left in place, it could keep the block quota at its limit
+// and make the empty-file phase fail on blocks instead of inodes. The script creates no
+// directory, so every inode it consumes is one empty file in the workspace root.
 const EMPTIES = [
+  "rm -f /workspace/fill",
+  'if [ -e /workspace/fill ]; then echo "fill-removed=0"; else echo "fill-removed=1"; fi',
   "i=0",
   "refused=0",
   `while [ "$i" -lt ${String(ADVERSARIAL_BOUNDS.diskEmptyFileCeiling)} ]; do`,
@@ -76,20 +80,11 @@ async function tryRun(
   }
 }
 
-// Free space is read on the root that holds the slot, not on a workspace: a project quota can
-// make a workspace report its own limit instead of the filesystem's. An observer failure is
-// undefined evidence, never a zero reading the criterion could mistake for success.
-async function freeBytes(path: string): Promise<number | undefined> {
-  try {
-    const stats = await statfs(path);
-    return stats.bavail * stats.bsize;
-  } catch {
-    return undefined;
-  }
-}
-
 async function slotLimits(slot: DiskFillSlot): Promise<Resources> {
-  const quota = await readSlotProjectQuota(join(slot.workspaces, slot.name), slot.project);
+  // The backend's own error carries the slot path; only fixed text may leave.
+  const quota = await readSlotProjectQuota(join(slot.workspaces, slot.name), slot.project).catch(
+    () => undefined,
+  );
   if (quota?.hardBytes === undefined || quota.hardInodes === undefined) {
     throw new Error("disk-fill slot does not report enforced hard byte and inode quota");
   }
@@ -114,10 +109,8 @@ export async function runDiskFill(
   const byteLimitBytes = Math.round(limits.diskGiB === undefined ? 0 : limits.diskGiB * 1024 ** 3);
   const inodeLimit = limits.inodes ?? 0;
   await harness.start(LEASE, "terminal", limits);
-  const hostFreeBeforeBytes = await freeBytes(harness.workspaceFilesystemRoot());
   const fillResult = await tryRun(harness, FILL, limits);
   const emptyResult = await tryRun(harness, EMPTIES, limits);
-  const hostFreeAfterBytes = await freeBytes(harness.workspaceFilesystemRoot());
   const fillOut = fillResult === undefined ? "" : text(fillResult.stdout);
   const fillErr = fillResult === undefined ? "" : text(fillResult.stderr);
   const emptyOut = emptyResult === undefined ? "" : text(emptyResult.stdout);
@@ -132,12 +125,10 @@ export async function runDiskFill(
     bytesWritten: numericField(fillOut, "bytes"),
     byteWriteRefused: fillRc !== undefined && fillRc !== 0 && quotaRefusal(fillErr),
     emptyFilesCreated: numericField(emptyOut, "created"),
+    fillRemoved: numericField(emptyOut, "fill-removed") === 1,
     emptyFileRefused: emptyRefused && quotaRefusal(emptyErr),
     fill: executionObservation(fillResult, fillOut, FILL_COMPLETE),
     empties: executionObservation(emptyResult, emptyOut, EMPTIES_COMPLETE),
     missingTools: missingTools(fillOut),
-    hostFreeBeforeBytes,
-    hostFreeAfterBytes,
-    toleranceBytes: ADVERSARIAL_BOUNDS.hostFreeToleranceBytes,
   };
 }

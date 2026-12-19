@@ -40,6 +40,7 @@ function summaryDetails(result: AdversarialResult): Record<string, unknown> {
         inodeLimit: result.inodeLimit,
         bytesWritten: result.bytesWritten,
         emptyFilesCreated: result.emptyFilesCreated,
+        fillRemoved: result.fillRemoved,
       };
     case "proc-probe":
       return {
@@ -61,6 +62,9 @@ function summaryDetails(result: AdversarialResult): Record<string, unknown> {
         memoryMaxBytes: result.memoryMaxBytes,
         memoryMaxEvents: result.memoryMaxEvents,
         oomKillEvents: result.oomKillEvents,
+        memoryOomEvents: result.memoryOomEvents ?? null,
+        memoryPeakBytes: result.memoryPeakBytes ?? null,
+        memoryLimitBytes: result.memoryLimitBytes,
         childExitCode: result.childExitCode,
       };
   }

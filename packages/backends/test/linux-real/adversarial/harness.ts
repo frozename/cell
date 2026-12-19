@@ -26,13 +26,13 @@ export type UnitKind = "check" | "build" | "terminal" | "scratch";
 export interface AdversarialHarnessOptions {
   readonly workspaceRoot?: string;
   readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
+  /** Fixed, path-free name of the harness, the only identifier its failures may carry. */
+  readonly label?: string;
 }
 
 export interface AdversarialHarness {
   /** Create the directories and container configuration the backend needs. */
   prepare(): Promise<void>;
-  /** Root whose filesystem holds the lease workspaces. */
-  workspaceFilesystemRoot(): string;
   start(leaseId: string, kind: UnitKind, limits: Resources): Promise<void>;
   /** Run a shell script inside the unit and return the backend's result. */
   run(leaseId: string, script: string, limits: Resources): Promise<CommandResult>;
@@ -70,27 +70,37 @@ function makeBackend(
   });
 }
 
+// Errors thrown here escape the failure summary and reach test output verbatim, and the
+// underlying ones carry workspace roots, uids and podman stderr. Only fixed text leaves.
 export function createHarness(options: AdversarialHarnessOptions = {}): AdversarialHarness {
   const workspaces = options.workspaceRoot ?? workspaceRoot;
   const backend = makeBackend(workspaces, options.workspaceSlots);
+  const label = options.label ?? "default";
   const leases = new Set<string>();
   let invocations = 0;
   return {
     async prepare(): Promise<void> {
-      await mkdir(workspaces, { recursive: true });
-      await mkdir(dependencyRoot, { recursive: true });
-      await mkdir(join(root, "podman", "home"), { recursive: true });
-      await mkdir(join(root, "podman", "config"), { recursive: true });
-      await writeFile(
-        join(root, "podman", "containers.conf"),
-        '[engine]\ncgroup_manager = "systemd"\n',
-      );
+      try {
+        await mkdir(workspaces, { recursive: true });
+        await mkdir(dependencyRoot, { recursive: true });
+        await mkdir(join(root, "podman", "home"), { recursive: true });
+        await mkdir(join(root, "podman", "config"), { recursive: true });
+        await writeFile(
+          join(root, "podman", "containers.conf"),
+          '[engine]\ncgroup_manager = "systemd"\n',
+        );
+      } catch {
+        throw new Error(`workspace prepare failed (${label})`);
+      }
     },
-    workspaceFilesystemRoot: () => workspaces,
     async start(leaseId, kind, limits): Promise<void> {
       leases.add(leaseId);
-      await backend.createUnit({ leaseId, kind, limits, image });
-      await backend.startUnit(leaseId);
+      try {
+        await backend.createUnit({ leaseId, kind, limits, image });
+        await backend.startUnit(leaseId);
+      } catch {
+        throw new Error(`unit start failed (${leaseId})`);
+      }
     },
     async run(leaseId, script, limits): Promise<CommandResult> {
       invocations += 1;

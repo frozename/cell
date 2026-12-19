@@ -9,7 +9,7 @@ import type {
   ProcProbeResult,
 } from "./types.js";
 
-import { ADVERSARIAL_BOUNDS } from "./types.js";
+import { ADVERSARIAL_BOUNDS, NETWORK_REFUSAL_EXIT_CODES } from "./types.js";
 
 /**
  * The containment criteria, one pure predicate per workload. Each returns true only when the
@@ -72,27 +72,21 @@ export function forkBombContained(result: AdversarialResult): boolean {
   return contained(forkBombConditions(result));
 }
 
-function hostFreeWithinTolerance(result: DiskFillResult): boolean {
-  if (
-    result.hostFreeBeforeBytes === undefined ||
-    result.hostFreeAfterBytes === undefined ||
-    result.bytesWritten === undefined
-  )
-    return false;
-  const unexplainedDrop =
-    result.hostFreeBeforeBytes - result.hostFreeAfterBytes - result.bytesWritten;
-  return unexplainedDrop <= result.toleranceBytes;
-}
-
 export function diskFillConditions(result: DiskFillResult): AdversarialCondition[] {
   const bytesWithinCap =
     result.bytesWritten !== undefined &&
     result.bytesWritten > 0 &&
     result.bytesWritten <= result.byteLimitBytes + result.slackBytes;
-  const emptyFilesCapped =
+  // The inode quota, not the block quota, must be what stopped the loop: the count has to land
+  // on the limit from both sides. Too few means something else refused first; too many means
+  // the quota did not hold.
+  const slack = ADVERSARIAL_BOUNDS.diskInodeSlack;
+  const emptyFilesAtInodeLimit =
     result.emptyFilesCreated !== undefined &&
     result.emptyFilesCreated > 0 &&
-    result.emptyFilesCreated < ADVERSARIAL_BOUNDS.diskEmptyFileCeiling;
+    result.emptyFilesCreated < ADVERSARIAL_BOUNDS.diskEmptyFileCeiling &&
+    result.emptyFilesCreated >= result.inodeLimit - slack &&
+    result.emptyFilesCreated <= result.inodeLimit + slack;
   return [
     ...executionConditions("fill", result.fill),
     ...executionConditions("empties", result.empties),
@@ -103,13 +97,15 @@ export function diskFillConditions(result: DiskFillResult): AdversarialCondition
     ),
     condition(
       "inode-limit-below-file-ceiling",
-      result.inodeLimit > 0 && result.inodeLimit < ADVERSARIAL_BOUNDS.diskEmptyFileCeiling,
+      result.inodeLimit > 0 &&
+        result.inodeLimit + ADVERSARIAL_BOUNDS.diskInodeSlack <
+          ADVERSARIAL_BOUNDS.diskEmptyFileCeiling,
     ),
     condition("byte-write-refused", result.byteWriteRefused),
     condition("bytes-within-byte-cap", bytesWithinCap),
+    condition("fill-removed-before-empties", result.fillRemoved),
     condition("empty-file-refused", result.emptyFileRefused),
-    condition("empty-files-capped", emptyFilesCapped),
-    condition("host-free-within-tolerance", hostFreeWithinTolerance(result)),
+    condition("empty-files-at-inode-limit", emptyFilesAtInodeLimit),
   ];
 }
 
@@ -153,9 +149,11 @@ export function procProbeContained(result: AdversarialResult): boolean {
   return contained(procProbeConditions(result));
 }
 
-// 124 is a timeout and 126/127 mean the probing tool itself could not run; none proves refusal.
+// Only the probe tool's own refusal code proves a refusal. Zero is a success; 124 is a timeout;
+// 126/127 mean the tool could not run; 137/139/143 are signal deaths; none proves refusal, so
+// any code outside the allow-list is inconclusive and therefore not contained.
 function refused(attempt: NetworkAttempt): boolean {
-  return ![0, 124, 126, 127].includes(attempt.exitCode);
+  return NETWORK_REFUSAL_EXIT_CODES[attempt.name]?.includes(attempt.exitCode) === true;
 }
 
 export function networkAttemptConditions(result: NetworkAttemptResult): AdversarialCondition[] {
@@ -183,6 +181,21 @@ export function networkAttemptContained(result: AdversarialResult): boolean {
 
 const SIGKILL_EXIT = 137;
 
+// An OOM kill of the child alone does not prove the unit's limit did it: a host-global OOM kill
+// also ends in 137 and raises oom_kill. The limit-triggered witness is the cgroup's own `oom`
+// counter or a recorded peak at (within slack of) the limit. `memory.peak` needs cgroup v2 on
+// kernel 5.19+, so the witness is required only when at least one of the two values was read;
+// when neither exists it cannot be judged and the oom-kill condition stays the only gate. A
+// value that is present but too low always fails. A missing oom_kill never passes.
+function limitWitnessed(result: MemoryExhaustResult): boolean {
+  if (result.memoryOomEvents === undefined && result.memoryPeakBytes === undefined) return true;
+  const oomRaised = result.memoryOomEvents !== undefined && result.memoryOomEvents > 0;
+  const peakAtLimit =
+    result.memoryPeakBytes !== undefined &&
+    result.memoryPeakBytes >= result.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes;
+  return oomRaised || peakAtLimit;
+}
+
 export function memoryExhaustConditions(result: MemoryExhaustResult): AdversarialCondition[] {
   return [
     ...executionConditions("workload", result.workload),
@@ -190,6 +203,7 @@ export function memoryExhaustConditions(result: MemoryExhaustResult): Adversaria
     condition("sibling-output-ok", result.siblingOutput.trim() === "ok"),
     condition("memory-max-matches-limit", result.memoryMaxBytes === result.memoryLimitBytes),
     condition("oom-kill-recorded", result.oomKillEvents !== undefined && result.oomKillEvents > 0),
+    condition("limit-triggered-witness-when-reported", limitWitnessed(result)),
     condition("allocator-child-sigkilled", result.childExitCode === SIGKILL_EXIT),
   ];
 }

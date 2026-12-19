@@ -52,11 +52,12 @@ if (ready && slot === undefined && !requireAll) {
   );
 }
 
-const harness = createHarness();
+const harness = createHarness({ label: "shared" });
 const diskHarness =
   slot === undefined
     ? undefined
     : createHarness({
+        label: "disk-fill",
         workspaceRoot: slot.workspaces,
         workspaceSlots: [{ name: slot.name, project: slot.project }],
       });

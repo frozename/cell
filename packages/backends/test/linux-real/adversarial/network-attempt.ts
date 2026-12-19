@@ -34,7 +34,10 @@ function quote(value: string): string {
  * route rows. Only then do the four connection attempts matter; without that witness a filtered
  * or broken host network could make a networked unit look contained merely because every
  * connection failed for an unrelated reason. `timeout` turns a hang into 124, which the
- * criterion rejects as inconclusive rather than counting as a refusal.
+ * criterion rejects as inconclusive rather than counting as a refusal; only each tool's real
+ * refusal code counts (see NETWORK_REFUSAL_EXIT_CODES). The unix-socket attempt tests mount
+ * isolation, not the network namespace: the host socket path simply is not in the unit.
+ * `hostConnections === 0` is the real check that nothing reached the host listeners.
  */
 function script(port: number, socketPath: string): string {
   return [
