@@ -1,4 +1,4 @@
-import { encodeDataPlaneError, formatTimeoutMarker } from "@cell/contract";
+import { encodeDataPlaneError, encodeRcTrailer, formatTimeoutMarker } from "@cell/contract";
 
 import type { ExecOptions, ExecResult } from "./types.js";
 
@@ -7,7 +7,6 @@ import { ExecOutput } from "./output.js";
 import { StderrLines } from "./stderr.js";
 
 const encoder = new TextEncoder();
-const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
 
 /** Run one admitted exec and frame the output for the legacy SSH consumer. */
 export async function runExec(options: ExecOptions): Promise<ExecResult> {
@@ -35,8 +34,6 @@ export async function runExec(options: ExecOptions): Promise<ExecResult> {
   }
   const { rc, secs, cpuS, peakRssKiB, timedOut } = completion.result;
   if (timedOut) protocol(`${formatTimeoutMarker(options.args.argv, options.args.timeoutS)}\n`);
-  protocol(
-    `@@SANDBOX-RC ${String(rc)} ${seconds.format(secs)} ${seconds.format(Math.max(0, cpuS))} ${String(peakRssKiB)}@@\n`,
-  );
+  protocol(encodeRcTrailer({ rc, secs, cpuS: Math.max(0, cpuS), peakRssKiB }));
   return { sshExit: rc, retireSlot };
 }
