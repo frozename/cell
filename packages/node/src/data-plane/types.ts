@@ -15,7 +15,7 @@ import type {
   SyncPlanResponse,
   Toolchains,
 } from "@cell/contract";
-import type { ArchiveEntry } from "@cell/executor";
+import type { ArchiveEntry, ExecOptions } from "@cell/executor";
 
 import type { ExecLeaseBinding } from "../credentials.js";
 
@@ -89,11 +89,11 @@ export interface DataPlaneVerbHandlers {
     request: DataPlaneStructuredRequest,
     context: Context,
   ): Promise<Result<StructuredReply>>;
-  // Stream raw child output only, with the granted output cap applied. The dispatcher owns stderr
-  // escaping, authoritative protocol trailers and SSH exit status.
+  // Stream capped child output and pass any discarded stderr suffix separately for classification.
+  // The dispatcher owns stderr escaping, authoritative protocol trailers and SSH exit status.
   exec(
     request: DataPlaneExecRequest,
-    context: Context & { stdout: Sink; stderr: Sink },
+    context: Context & Pick<ExecOptions, "stdout" | "stderr">,
   ): Promise<Result<StreamResult> & { readonly outputLimited: boolean }>;
 }
 
