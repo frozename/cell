@@ -10,31 +10,31 @@ import { encode, exchange, execArgs, line } from "./data-plane-fixtures.js";
 
 type ExecContext = Parameters<DataPlaneVerbHandlers["exec"]>[1];
 
+async function beforeDeadline(pending: Promise<void>, message: string): Promise<void> {
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    deadline.reject(new Error(message));
+  }, 1000);
+  try {
+    await Promise.race([pending, deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function childPipe(): {
   stream: ReadableStream<Uint8Array>;
-  push: (text: string, settled?: () => boolean) => Promise<void>;
+  push: (text: string) => Promise<void>;
   close: () => Promise<void>;
 } {
-  const ready = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
   return {
-    stream: new ReadableStream<Uint8Array>({
-      start(controller): void {
-        ready.resolve(controller);
-      },
-    }),
-    async push(text, settled): Promise<void> {
-      const controller = await ready.promise;
-      controller.enqueue(encode(text));
-      // Poll an observable condition, never more than 100 turns: the sink when the caller names
-      // one, otherwise the reader draining the queued chunk.
-      for (let turn = 0; turn < 100; turn += 1) {
-        await Bun.sleep(0);
-        if (settled === undefined ? (controller.desiredSize ?? 0) > 0 : settled()) return;
-      }
+    stream: readable,
+    async push(text): Promise<void> {
+      await beforeDeadline(writer.write(encode(text)), "Exec did not consume child output");
     },
-    async close(): Promise<void> {
-      (await ready.promise).close();
-    },
+    close: (): Promise<void> => writer.close(),
   };
 }
 
@@ -144,10 +144,26 @@ test.each([
 test("streams ordinary partial stderr but waits for a possible control prefix", async () => {
   const fake = fakeChild();
   let stderr = "";
+  let onWrite: (() => void) | undefined;
+  async function pushAndWaitForStderr(text: string, length: number): Promise<void> {
+    const written = Promise.withResolvers<undefined>();
+    onWrite = (): void => {
+      if (stderr.length >= length) written.resolve(undefined);
+    };
+    try {
+      await Promise.all([
+        fake.stderr.push(text),
+        beforeDeadline(written.promise, "Expected more bytes in the stderr sink"),
+      ]);
+    } finally {
+      onWrite = undefined;
+    }
+  }
   const output = new ReplyPipe({
     stdout: (): undefined => undefined,
     stderr: (bytes): void => {
       stderr += Buffer.from(bytes).toString();
+      onWrite?.();
     },
   });
   const pending = execute(
@@ -156,12 +172,12 @@ test("streams ordinary partial stderr but waits for a possible control prefix", 
     { ...output.stream, signal: new AbortController().signal },
   );
   try {
-    await fake.stderr.push("ok", () => stderr.length >= 2);
+    await pushAndWaitForStderr("ok", 2);
     expect(stderr).toBe("ok");
-    await fake.stderr.push("\n", () => stderr.length >= 3);
+    await pushAndWaitForStderr("\n", 3);
     await fake.stderr.push("@@SA");
     expect(stderr).toBe("ok\n");
-    await fake.stderr.push("NDBOX-", () => stderr.length >= 14);
+    await pushAndWaitForStderr("NDBOX-", 14);
     expect(stderr).toBe("ok\n\\@@SANDBOX-");
   } finally {
     await fake.finish();

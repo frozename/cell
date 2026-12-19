@@ -43,7 +43,7 @@ const encoder = new TextEncoder();
 
 function unsignedZero(value: number): number {
   // A negative duration below half a millisecond in magnitude would round to -0 on the wire.
-  return typeof value === "number" && value <= 0 && value > -0.0005 ? 0 : value;
+  return value <= 0 && value > -0.0005 ? 0 : value;
 }
 
 // Second guard behind the cpuS clamp in packages/executor/src/exec/core.ts.

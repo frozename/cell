@@ -1,7 +1,7 @@
-import type { DataPlaneVerbHandlers } from "@cell/node";
-
 import { type DataPlaneErrorCode, decodeDataPlaneError } from "@cell/contract";
 import { expect, test } from "bun:test";
+
+import type { DataPlaneVerbHandlers } from "../src/index.js";
 
 import {
   claims,
@@ -272,8 +272,8 @@ test("a failed exec with capped output frames child output, the limit line, then
   expect(codeOf(result)).toBe("preempted");
 });
 
-// Kills: nothing today; pins CURRENT behaviour so a future change is deliberate: when the exec handler throws, the dispatcher never learns outputLimited, so the reply is child output then an "unavailable" operation ERR with no OUTPUT-LIMIT line.
-test("an exec handler that throws after capped output yields an operation ERR without a limit line", async () => {
+// Kills: emitting an RC trailer, dropping child stderr, or changing the operation ERR when the handler throws.
+test("an exec handler that throws after streaming output yields an operation ERR", async () => {
   const result = await exchange({
     command: "exec",
     chunks: [encode(line("exec", execArgs))],
