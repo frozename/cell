@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,6 +28,44 @@ async function damageLeaseRoot(path: string): Promise<void> {
   const pageSize = encodedSize === 1 ? 65536 : encodedSize;
   expect(bytes[pageSize]).toBe(0x05);
   bytes.fill(0xff, pageSize, pageSize + 32);
+  await writeFile(path, bytes);
+}
+
+const MANY_ROWS = 600;
+
+// Leaves a main file whose last page belongs to a non-root b-tree page of the leases table or its
+// indexes, plus a valid uncheckpointed WAL that only touches the small `retired` table.
+async function stageWalDatabase(source: string, target: string): Promise<void> {
+  new LeaseStore(source, () => 100).close();
+  const db = new Database(source, { strict: true });
+  try {
+    db.run("PRAGMA wal_autocheckpoint = 0");
+    const insert = db.query(
+      `INSERT INTO leases (
+         id, client, kind, class, pool, slot, memGiB, cpuPct, createdAtS, expiresAtS,
+         maxTtlS, lastActivityS, state, workspaceOwned
+       ) VALUES (?1, 'client', 'check', 'x', 'pool', ?2, 1, 100, 0, 1, 1, 0, 'released', 1)`,
+    );
+    db.transaction((): void => {
+      for (let i = 0; i < MANY_ROWS; i += 1) insert.run(`seed-${String(i)}`, "s".repeat(200));
+    })();
+    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.run("INSERT INTO retired (pool, slot, reason, atS) VALUES ('pool', 'retired', 'test', 0)");
+    await copyFile(source, target);
+    await copyFile(`${source}-wal`, `${target}-wal`);
+  } finally {
+    db.close();
+  }
+  expect((await readFile(`${target}-wal`)).length).toBeGreaterThan(32);
+}
+
+async function damageLastPage(path: string): Promise<void> {
+  const bytes = await readFile(path);
+  const encodedSize = bytes.readUInt16BE(16);
+  const pageSize = encodedSize === 1 ? 65536 : encodedSize;
+  const pages = bytes.length / pageSize;
+  expect(pages).toBeGreaterThan(20);
+  bytes.fill(0xff, (pages - 1) * pageSize, pages * pageSize);
   await writeFile(path, bytes);
 }
 
@@ -83,6 +122,38 @@ test("a healthy crashed lease database recovers the lease from its WAL", async (
     } finally {
       store.close();
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: validating only that the root pages and a trivial query work, so damage in a non-root
+// b-tree page slips past to a writable open that checkpoints the WAL.
+test("a lease database damaged below its b-tree roots is refused without changing its files", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-lease-leaf-damage-"));
+  try {
+    const source = join(dir, "source");
+    const target = join(dir, "target");
+    await mkdir(source);
+    await mkdir(target);
+    const path = join(target, "leases.sqlite");
+    await stageWalDatabase(join(source, "leases.sqlite"), path);
+    await damageLastPage(path);
+    {
+      using reader = new Database(path, { readonly: true, strict: true });
+      expect(reader.query("SELECT * FROM leases LIMIT 0").all()).toEqual([]);
+    }
+    const before = await snapshot(target);
+
+    let failure: unknown;
+    try {
+      new LeaseStore(path, () => 100).close();
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toMatchObject({ code: "SQLITE_CORRUPT" });
+    expect(await snapshot(target)).toEqual(before);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

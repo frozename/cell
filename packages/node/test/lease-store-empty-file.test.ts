@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,6 +30,34 @@ test("refuses an empty lease database without changing its files", async (): Pro
     expect(failure.message).toContain("stay fenced until the lease state is verified");
     expect((await stat(path)).size).toBe(0);
     expect(await readdir(dir)).toEqual([DATABASE_FILE]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: letting a stale WAL sidecar make a zero-byte lease database look provisioned, or
+// deleting or rewriting that sidecar while refusing it.
+test("refuses an empty lease database with a stale WAL without changing either file", async (): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-lease-empty-wal-"));
+  try {
+    const path = join(dir, DATABASE_FILE);
+    const wal = `${path}-wal`;
+    const staleWal = Buffer.alloc(96, 0x5a);
+    await writeFile(path, "");
+    await writeFile(wal, staleWal);
+    let failure: unknown;
+    try {
+      new LeaseStore(path, () => 100).close();
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({ code: "LEASE_STORE_EMPTY" });
+    expect((await readFile(path)).length).toBe(0);
+    expect(await readFile(wal)).toEqual(staleWal);
+    expect((await readdir(dir)).filter((name) => !name.endsWith("-shm")).sort()).toEqual([
+      DATABASE_FILE,
+      `${DATABASE_FILE}-wal`,
+    ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

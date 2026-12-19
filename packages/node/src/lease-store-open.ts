@@ -7,11 +7,11 @@ import { retryBusy } from "./lease-transactions.js";
 const SQLITE_CORRUPT = 11;
 const SQLITE_CANTOPEN = 14;
 
-// A file that exists but holds no pages is a truncated or stray store, not a first provisioning:
-// an absent path is the only case that may create one.
-function refuseEmptyFile(db: Database): void {
-  const pages = retryBusy(() => db.query<{ page_count: number }, []>("PRAGMA page_count").get());
-  if (pages?.page_count === 0) {
+// A file that exists but holds no bytes is a truncated or stray store, not a first provisioning:
+// an absent path is the only case that may create one. The size is read from the filesystem
+// because SQLite deletes a stale -wal sidecar the first time it reads a zero-length database.
+function refuseEmptyFile(path: string): void {
+  if (Bun.file(path).size === 0) {
     throw new LeaseStoreError(
       "LEASE_STORE_EMPTY",
       "The lease database file is empty. The node must stay fenced until the lease state is verified.",
@@ -38,8 +38,8 @@ function validateExistingDatabase(path: string): void {
   // SQLite's readonly WAL reader may create or update the shared-memory index
   // (-shm), but cannot checkpoint or change the database, WAL, or journal.
   using db = reader;
+  refuseEmptyFile(path);
   db.run("PRAGMA busy_timeout = 100");
-  refuseEmptyFile(db);
   retryBusy((): void => {
     if (schemaVersion(db) === LEASE_SCHEMA_VERSION) {
       db.query("SELECT * FROM leases LIMIT 0").all();
@@ -57,6 +57,17 @@ function validateExistingDatabase(path: string): void {
   }
 }
 
+/**
+ * Opens the lease database, creating it only when the path does not exist.
+ *
+ * Structural corruption and a zero-byte file are refused before any writable open, so a refused
+ * file and its `-wal` sidecar are left byte-identical. A failure after validation, such as a
+ * migration error, closes a writable handle and may checkpoint the WAL.
+ *
+ * Recovery from `LEASE_STORE_EMPTY`: quarantine the file together with its sidecars (`-wal`,
+ * `-shm`, `-journal`) and verify the lease state before restarting; see
+ * docs/runbooks/rollback-and-dr.md.
+ */
 export function openLeaseDatabase(path: string): Database {
   validateExistingDatabase(path);
   const db = new Database(path, { create: true, strict: true });

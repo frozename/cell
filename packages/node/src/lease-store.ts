@@ -78,24 +78,24 @@ export class LeaseStore {
   constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
     this.clock = clock;
     this.db = openLeaseDatabase(path);
-    this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
-    this.dependencyCache = new SqliteDependencyCacheStore(this.db);
-    this.workspaces = new LeaseWorkspaceStore(
-      this.db,
-      () => this.now(),
-      this.mutate.bind(this),
-      (id, now, reason, events) => {
-        const lease = this.end(id, null, "expired", now, reason);
-        if (lease !== null) events.push(this.emit(lease, "expire", now, lease.reason));
-      },
-    );
-    this.activity = new LeaseActivityStore(
-      this.db,
-      this.mutate.bind(this),
-      this.lookupLease.bind(this),
-      this.loadWorkspace.bind(this),
-    );
     try {
+      this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+      this.dependencyCache = new SqliteDependencyCacheStore(this.db);
+      this.workspaces = new LeaseWorkspaceStore(
+        this.db,
+        () => this.now(),
+        this.mutate.bind(this),
+        (id, now, reason, events) => {
+          const lease = this.end(id, null, "expired", now, reason);
+          if (lease !== null) events.push(this.emit(lease, "expire", now, lease.reason));
+        },
+      );
+      this.activity = new LeaseActivityStore(
+        this.db,
+        this.mutate.bind(this),
+        this.lookupLease.bind(this),
+        this.loadWorkspace.bind(this),
+      );
       this.restart(liveLeaseIds);
     } catch (error) {
       this.db.close();
