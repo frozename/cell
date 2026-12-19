@@ -8,10 +8,10 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { invocationCleanupScript } from "./cleanup.js";
 import { invocationMarker } from "./execution.js";
-import { fetchUnitName } from "./fetch-argv.js";
+import { FETCH_UNIT_PREFIX, fetchUnitName } from "./fetch-argv.js";
 import { type FetchLease, removeDependencyFetchContainer } from "./fetch-unit.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
-import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import { type CommandRequest, type CommandResult, podmanFailure, waitWithin } from "./process.js";
 import { scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
 import {
   createSandboxTmpfsVolumes,
@@ -19,7 +19,7 @@ import {
   sweepOrphanSandboxVolumes,
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
-import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
+import { assertValidExecId, isSafeId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
 export interface InvocationState {
   state: "pending" | "launched" | "exited" | "cancelled";
@@ -44,6 +44,7 @@ interface ContainerLifecycleDependencies {
 }
 
 const CLEANUP_TIMEOUT_MS = 2_000;
+const FETCH_CREATE_EXIT_WAIT_MS = 1_000;
 /**
  * A reap's podman start has its own deadline rather than what podman stop leaves of the cleanup
  * deadline: a stop that took nearly all of it would otherwise leave start about a millisecond, and
@@ -58,13 +59,17 @@ const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 const SCRATCH_CHECK_RETRY_MS = 50;
 
 interface FetchRegistration {
+  reclaim?: () => Promise<void>;
   creating?: Promise<void>;
+  createExit?: Promise<number>;
+  createExitUntracked?: boolean;
   removing?: Promise<void>;
 }
 
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchUnits = new Map<string, FetchRegistration>();
+  private readonly pendingFetchReclaims = new Set<() => Promise<void>>();
   private readonly closing = new Set<string>();
   /** Each lease's resource limits, for the scratch check after every start. */
   private readonly limits = new Map<string, Resources>();
@@ -215,6 +220,7 @@ export class ContainerLifecycle implements FetchLease {
    * creating or holds and those of a dependency fetch in flight.
    */
   async sweepOrphanVolumes(): Promise<VolumeSweepResult> {
+    await this.sweepFetchResidue();
     return await sweepOrphanSandboxVolumes(
       this.dependencies,
       (unit) => this.ownedUnits.has(unit) || this.fetchUnitInFlight(unit),
@@ -323,32 +329,91 @@ export class ContainerLifecycle implements FetchLease {
     throw new Error("slot must be retired: fetch unit removal could not be proven");
   }
 
-  createFetchUnit(leaseId: string, create: () => Promise<CommandResult>): Promise<CommandResult> {
+  createFetchUnit(
+    leaseId: string,
+    create: (trackExit: NonNullable<CommandRequest["trackExit"]>) => Promise<CommandResult>,
+  ): Promise<CommandResult> {
     const unit = this.fetchUnits.get(leaseId);
-    if (unit === undefined) throw new Error("dependency fetch is not registered");
-    const created = create();
+    if (unit === undefined || unit.removing !== undefined)
+      throw new Error("dependency fetch is not open for create");
+    const created = create((exit) => {
+      unit.createExit = exit;
+    });
     unit.creating = created.then(
-      () => undefined,
+      (result) => {
+        if (result.timedOut && unit.createExit === undefined) unit.createExitUntracked = true;
+      },
       () => undefined,
     );
     return created;
   }
 
-  async endFetch(leaseId: string): Promise<void> {
+  async endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void> {
     const unit = this.fetchUnits.get(leaseId);
     if (unit === undefined) return;
-    unit.removing ??= this.finishFetchRemoval(leaseId, unit).catch((error: unknown) => {
-      delete unit.removing;
+    const removing = (unit.removing ??= this.finishFetchRemoval(leaseId, unit));
+    try {
+      await removing;
+    } catch (error) {
+      // Record the skipped cleanup before allowing another removal attempt.
+      if (reclaimIfUnproven !== undefined) unit.reclaim = reclaimIfUnproven;
+      if (unit.removing === removing) delete unit.removing;
       throw error;
-    });
-    await unit.removing;
+    }
+  }
+
+  async removeOrphanFetchUnit(name: string): Promise<boolean> {
+    const leaseId = name.slice(FETCH_UNIT_PREFIX.length);
+    if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(leaseId)) return false;
+    const unit = this.fetchUnits.get(leaseId);
+    if (unit === undefined) return await removeDependencyFetchContainer(this.dependencies, name);
+    if (unit.reclaim === undefined) return false;
+    return await this.endFetch(leaseId).then(
+      () => true,
+      () => false,
+    );
   }
 
   private async finishFetchRemoval(leaseId: string, unit: FetchRegistration): Promise<void> {
-    // A missing-container response cannot prove removal until the create has settled.
+    // The management deadline can settle the create request before the child stops mutating storage.
     await unit.creating;
+    if (!(await this.fetchCreateExited(unit))) {
+      this.retireDependencyLease(leaseId);
+      throw new Error("slot must be retired: fetch unit create process exit could not be proven");
+    }
     await this.removeFetchUnit(leaseId);
+    if (unit.reclaim !== undefined) await this.reclaimFetchResidue(unit.reclaim);
     this.fetchUnits.delete(leaseId);
+  }
+
+  private async fetchCreateExited(unit: FetchRegistration): Promise<boolean> {
+    if (unit.createExitUntracked === true) return false;
+    if (unit.createExit === undefined) return true;
+    return await waitWithin(unit.createExit, FETCH_CREATE_EXIT_WAIT_MS).catch(() => false);
+  }
+
+  private async sweepFetchResidue(): Promise<void> {
+    for (const reclaim of [...this.pendingFetchReclaims]) {
+      if (this.pendingFetchReclaims.delete(reclaim)) await this.reclaimFetchResidue(reclaim);
+    }
+    // Unlike startup, the probe can run alongside fills. Only retry abandoned units.
+    for (const [leaseId, unit] of [...this.fetchUnits]) {
+      if (unit.reclaim === undefined || this.fetchUnits.get(leaseId) !== unit) continue;
+      if (!(await this.removeOrphanFetchUnit(fetchUnitName(leaseId))))
+        console.error("Orphan dependency fetch removal could not be proven");
+    }
+  }
+
+  private async reclaimFetchResidue(reclaim: () => Promise<void>): Promise<void> {
+    try {
+      await reclaim();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "unknown failure";
+      console.error(
+        "Dependency fetch residue removal failed; will retry on orphan volume sweep: " + detail,
+      );
+      this.pendingFetchReclaims.add(reclaim);
+    }
   }
 
   get dependencyExposureControls(): {

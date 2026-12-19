@@ -11,6 +11,7 @@
   },
   "imports": {
     "#linux-backend": "./src/linux/index.ts",
+    "#linux-dependency-cache": "./src/linux/dependency-cache.ts",
     "#linux-workspace-*": "./src/linux/workspace-*.ts"
   },
   "scripts": {
