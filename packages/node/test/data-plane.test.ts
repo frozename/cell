@@ -223,7 +223,7 @@ test("a terminal lease overrides the handler completion and seals streamed outpu
     chunks: [encode(line("exec", { ...execArgs, stdin: "eA==" }))],
     begin: () => ({ ok: true, signal: controller.signal, finish: (): "preempted" => "preempted" }),
     handlers: {
-      exec(request, context) {
+      exec(request, context): ReturnType<DataPlaneVerbHandlers["exec"]> {
         expect(request).not.toHaveProperty("execToken");
         expect(request.args.stdin).toEqual(Uint8Array.of(120));
         context.stderr(encode("prior output"));
@@ -246,6 +246,48 @@ test("a terminal lease overrides the handler completion and seals streamed outpu
   );
   expect(codeOf(result)).toBe("preempted");
   expect(result.stdout).toBe("");
+});
+
+// Kills: dropping the output-limit line when exec fails with outputLimited, emitting it after the ERR, or emitting more than one ERR.
+test("a failed exec with capped output frames child output, the limit line, then one ERR", async () => {
+  const result = await exchange({
+    command: "exec",
+    chunks: [encode(line("exec", execArgs))],
+    handlers: {
+      exec(_request, output): ReturnType<DataPlaneVerbHandlers["exec"]> {
+        output.stderr(encode("child output"));
+        return Promise.resolve({
+          ok: false,
+          error: { code: "preempted", sshExit: 69, message: "Lease preempted" },
+          outputLimited: true,
+        });
+      },
+    },
+  });
+  expect(result.stderr).toBe(
+    "child output\n@@SANDBOX-OUTPUT-LIMIT@@\n@@SANDBOX-ERR preempted Lease preempted@@\n",
+  );
+  expect(result.stderr.split("@@SANDBOX-ERR").length - 1).toBe(1);
+  expect(result.sshExit).toBe(69);
+  expect(codeOf(result)).toBe("preempted");
+});
+
+// Kills: nothing today; pins CURRENT behaviour so a future change is deliberate: when the exec handler throws, the dispatcher never learns outputLimited, so the reply is child output then an "unavailable" operation ERR with no OUTPUT-LIMIT line.
+test("an exec handler that throws after capped output yields an operation ERR without a limit line", async () => {
+  const result = await exchange({
+    command: "exec",
+    chunks: [encode(line("exec", execArgs))],
+    handlers: {
+      exec(_request, output): ReturnType<DataPlaneVerbHandlers["exec"]> {
+        output.stderr(encode("child output"));
+        return Promise.reject(new Error("handler failed"));
+      },
+    },
+  });
+  expect(result.stderr).toBe("child output\n@@SANDBOX-ERR unavailable Operation unavailable@@\n");
+  expect(result.stderr).not.toContain("@@SANDBOX-OUTPUT-LIMIT@@");
+  expect(result.sshExit).toBe(69);
+  expect(codeOf(result)).toBe("unavailable");
 });
 
 // Kills: admitting a call after its token expires or its live grant is revoked while the body is read.

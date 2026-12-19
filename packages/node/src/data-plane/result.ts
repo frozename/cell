@@ -46,6 +46,7 @@ function unsignedZero(value: number): number {
   return typeof value === "number" && value <= 0 && value > -0.0005 ? 0 : value;
 }
 
+// Second guard behind the cpuS clamp in packages/executor/src/exec/core.ts.
 function cpuSeconds(value: number): number {
   return value < 0 || Number.isNaN(value) ? 0 : unsignedZero(value);
 }

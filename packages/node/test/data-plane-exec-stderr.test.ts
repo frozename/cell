@@ -12,7 +12,7 @@ type ExecContext = Parameters<DataPlaneVerbHandlers["exec"]>[1];
 
 function childPipe(): {
   stream: ReadableStream<Uint8Array>;
-  push: (text: string) => Promise<void>;
+  push: (text: string, settled?: () => boolean) => Promise<void>;
   close: () => Promise<void>;
 } {
   const ready = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
@@ -22,9 +22,15 @@ function childPipe(): {
         ready.resolve(controller);
       },
     }),
-    async push(text): Promise<void> {
-      (await ready.promise).enqueue(encode(text));
-      await Bun.sleep(0);
+    async push(text, settled): Promise<void> {
+      const controller = await ready.promise;
+      controller.enqueue(encode(text));
+      // Poll an observable condition, never more than 100 turns: the sink when the caller names
+      // one, otherwise the reader draining the queued chunk.
+      for (let turn = 0; turn < 100; turn += 1) {
+        await Bun.sleep(0);
+        if (settled === undefined ? (controller.desiredSize ?? 0) > 0 : settled()) return;
+      }
     },
     async close(): Promise<void> {
       (await ready.promise).close();
@@ -150,12 +156,12 @@ test("streams ordinary partial stderr but waits for a possible control prefix", 
     { ...output.stream, signal: new AbortController().signal },
   );
   try {
-    await fake.stderr.push("ok");
+    await fake.stderr.push("ok", () => stderr.length >= 2);
     expect(stderr).toBe("ok");
-    await fake.stderr.push("\n");
+    await fake.stderr.push("\n", () => stderr.length >= 3);
     await fake.stderr.push("@@SA");
     expect(stderr).toBe("ok\n");
-    await fake.stderr.push("NDBOX-");
+    await fake.stderr.push("NDBOX-", () => stderr.length >= 14);
     expect(stderr).toBe("ok\n\\@@SANDBOX-");
   } finally {
     await fake.finish();
