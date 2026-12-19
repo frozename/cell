@@ -1,6 +1,6 @@
 import type { CommandRequest, CommandResult } from "./process.js";
 
-import { leaseIdFromUnitName } from "./validation.js";
+import { leaseIdFromFetchUnitName, leaseIdFromUnitName } from "./validation.js";
 
 function inventoryNames(row: unknown): readonly unknown[] {
   if (
@@ -46,7 +46,7 @@ export async function listLiveLeaseIds(
     for (const name of inventoryNames(row)) {
       if (typeof name !== "string" || name === "")
         throw new Error("Invalid Podman lease inventory");
-      const id = leaseIdFromUnitName(name);
+      const id = leaseIdFromUnitName(name) ?? leaseIdFromFetchUnitName(name);
       if (id !== undefined) live.add(id);
     }
   }

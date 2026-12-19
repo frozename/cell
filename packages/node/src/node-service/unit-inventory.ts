@@ -41,6 +41,8 @@ async function liveLeaseIds(
 export function unitInventory(
   deps: NodeServiceDependencies,
   store: LeaseStore,
+  now: () => number,
+  createSettleS: number,
 ): {
   unconfirmed: ReadonlySet<string>;
   reconcile(startup?: boolean): Promise<boolean>;
@@ -48,6 +50,13 @@ export function unitInventory(
   // Capture before async discovery so a lease created by this process never becomes an orphan.
   const orphans = new Map(store.unconfirmedUnits().map((lease) => [lease.id, lease]));
   const unconfirmed = new Set(orphans.keys());
+
+  function settling(lease: StoredLease): boolean {
+    // Binding exec verbs is the persisted proof that createLease returned. Before the same
+    // grace deadline that retires an unbound grant, an inventory that cannot see the unit may
+    // merely have raced a Podman create orphaned by the previous daemon.
+    return lease.grant?.execVerbs === undefined && lease.createdAtS + createSettleS > now();
+  }
 
   async function reconcile(startup = false): Promise<boolean> {
     if (orphans.size === 0 && (!startup || deps.liveLeaseIds === undefined)) return false;
@@ -60,7 +69,9 @@ export function unitInventory(
       throw error;
     }
     if (live === undefined) return false;
-    const missing = [...orphans.keys()].filter((id) => !live.has(id));
+    const missing = [...orphans.values()]
+      .filter((lease) => !live.has(lease.id) && !settling(lease))
+      .map(({ id }) => id);
     store.recordStoppedUnits(missing.map((id) => ({ id, cleaned: true })));
     for (const id of missing) {
       orphans.delete(id);

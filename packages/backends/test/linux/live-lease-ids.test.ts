@@ -29,16 +29,23 @@ async function withInventory(
   }
 }
 
-// Kills: listing only running containers, returning names instead of IDs, or including fetch, probe or foreign names.
-test("inventory lists only lease IDs, even for stopped containers", async () => {
+// Kills: listing only running containers, returning names instead of IDs, ignoring lease-owned
+// fetch units, or treating a current probe as a lease while missing an ambiguous legacy probe name.
+test("inventory lists lease IDs for lease and fetch units, even for stopped containers", async () => {
   const rows = [
     { Names: [safeLeaseName("First_1")], State: "running" },
     { Names: [safeLeaseName("second-2")], State: "exited" },
-    { Names: ["cell.fetch-third", "other-third", "cell-", "cell-invalid.id", "cell-probe-check"] },
+    { Names: ["cell.fetch-third", "cell-probe-legacy"] },
+    { Names: ["other-third", "cell-", "cell-invalid.id", "cell.probe-check", "cell.fetch-"] },
   ];
   await withInventory(`printf '%s' '${JSON.stringify(rows)}'`, async (list) => {
-    expect(await list()).toEqual(new Set(["First_1", "second-2"]));
+    expect(await list()).toEqual(new Set(["First_1", "second-2", "third", "probe-legacy"]));
   });
+});
+
+// Kills: rejecting a pre-existing lease id merely because it starts with the legacy probe prefix.
+test("legacy probe-prefixed lease IDs keep their lookup and teardown name", () => {
+  expect(safeLeaseName("probe-smoke")).toBe("cell-probe-smoke");
 });
 
 // Kills: treating a legitimate empty inventory as an error.

@@ -161,13 +161,14 @@ export function createControlPlaneWithStore(
     () => accounting().pool,
   );
   async function sweep(): Promise<void> {
-    try {
-      if (reconcile !== undefined && (await reconcile())) eventOptions.wake.wake();
-    } finally {
-      const swept = lifecycle.sweep();
-      wake();
-      await swept;
-    }
+    const discovered =
+      reconcile === undefined ? Promise.resolve(false) : Promise.resolve().then(reconcile);
+    const swept = lifecycle.sweep();
+    wake();
+    const [discovery, ordinary] = await Promise.allSettled([discovered, swept]);
+    if (ordinary.status === "rejected") throw ordinary.reason;
+    if (discovery.status === "rejected") throw discovery.reason;
+    if (discovery.value) eventOptions.wake.wake();
   }
   const { renew, release, list } = leaseHandlers(auth, store, deps.node, lifecycle, issuer);
   const plane: ControlPlane = {
