@@ -579,6 +579,16 @@ test.each([-0, 1e22])("returns backend CPU usage %j as a number", async (cpuS) =
   expect(stderr).toEqual([]);
 });
 
+// Kills: turning a successful command into a failure because the backend reported negative or NaN CPU time.
+test.each([-0.0004, Number.NaN])("clamps backend CPU usage %j to zero", async (cpuS) => {
+  const { options, unit, stderr } = fixture();
+  const result = runStructuredExec(options);
+  unit.closePipes();
+  unit.nextExit.resolve({ rc: 0, cpuS, peakRssKiB: 1 });
+  expect(await result).toEqual(completed({ cpuS: 0, peakRssKiB: 1 }));
+  expect(stderr).toEqual([]);
+});
+
 // Kills: checking lease cancellation only before consulting the environment policy.
 test("termination during environment validation wins before spawn", async () => {
   const { options, unit, abort, stdout, stderr } = fixture({ env: { MODE: "sample" } });

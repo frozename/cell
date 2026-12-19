@@ -47,11 +47,15 @@ function unsignedZero(value: number): number {
     : value;
 }
 
+function cpuSeconds(value: number): number {
+  return value < 0 || Number.isNaN(value) ? 0 : unsignedZero(value);
+}
+
 export function executionResult(request: DataPlaneExecRequest, value: StreamResult): Outcome {
   const parsed = StreamResultSchema.safeParse({
     ...value,
     secs: unsignedZero(value.secs),
-    cpuS: unsignedZero(value.cpuS),
+    cpuS: cpuSeconds(value.cpuS),
   });
   if (!parsed.success) return failure(errors.operation);
   const { rc, secs, cpuS, peakRssKiB, timedOut } = parsed.data;

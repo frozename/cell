@@ -102,7 +102,10 @@ async function waitForExit(
   try {
     const child = await options.unit.spawn(childOptions(options, signal));
     output.attach(child);
-    const exit = await child.exited;
+    const reported = await child.exited;
+    // Backends can report slightly negative or NaN CPU time; treat it as no usage, not a failure.
+    const cpuS = reported.cpuS < 0 || Number.isNaN(reported.cpuS) ? 0 : reported.cpuS;
+    const exit = { ...reported, cpuS };
     if (StreamResultSchema.safeParse({ ...exit, secs: 0, timedOut: false }).success) {
       observed(exit);
       return { kind: "exit", exit };

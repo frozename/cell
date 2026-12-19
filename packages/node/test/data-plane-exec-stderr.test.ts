@@ -76,7 +76,7 @@ async function execute(
     : { ok: false, error: result.error, outputLimited: result.outputLimited };
 }
 
-// Kills: classifying only retained bytes, emitting discarded bytes, or treating a partial prefix at EOF as a match.
+// Kills: classifying only retained bytes, emitting discarded bytes, treating a partial prefix at EOF as a match, or adding a newline/escape when the cap lands exactly on an LF.
 test.each([
   { chunks: ["@@SANDBOX-RC 0 0 0 0@@\n"], cap: 4, expected: "\\@@SA" },
   { chunks: ["@@SA", "NDB", "OX-RC 0 0 0 0@@\n"], cap: 4, expected: "\\@@SA" },
@@ -86,6 +86,7 @@ test.each([
   { chunks: ["@@SA"], cap: 4, expected: "@@SA" },
   { chunks: ["@@SA", "NDB"], cap: 4, expected: "@@SA" },
   { chunks: ["@@SA", "ND", "Y\n@@SANDBOX-"], cap: 4, expected: "@@SA" },
+  { chunks: ["ok\n", "@@SANDBOX-RC 0 0 0 0@@\n"], cap: 3, expected: "ok" },
 ])("classifies capped child stderr $chunks at cap $cap", async ({ chunks, cap, expected }) => {
   const fake = fakeChild();
   const result = await exchange({

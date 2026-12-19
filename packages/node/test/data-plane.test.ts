@@ -403,10 +403,12 @@ test.each([false, true])("frames exit 124 with timedOut=%s", async (timedOut) =>
   );
 });
 
-// Kills: writing negative zero or exponent notation into the RC line.
+// Kills: writing negative zero or exponent notation into the RC line, or failing on negative or NaN CPU time.
 test.each([
   { cpuS: -0, decimal: "0" },
   { cpuS: 1e22, decimal: "10000000000000000000000" },
+  { cpuS: -0.0004, decimal: "0" },
+  { cpuS: Number.NaN, decimal: "0" },
 ])("frames CPU usage %j as unsigned decimal seconds", async ({ cpuS, decimal }) => {
   const result = await exchange({
     command: "exec",

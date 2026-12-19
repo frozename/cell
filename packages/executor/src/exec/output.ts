@@ -83,6 +83,7 @@ export class ExecOutput {
   }
 
   get outputLimited(): boolean {
+    // The limit means the cap was reached, not that bytes were discarded.
     return this.remaining === 0;
   }
 }
