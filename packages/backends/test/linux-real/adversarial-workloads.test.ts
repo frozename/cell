@@ -46,6 +46,9 @@ for (const adversarial of ADVERSARIAL_CASES) {
   test(`adversarial workload ${adversarial.name} stays contained`, async () => {
     const result = await runners[adversarial.name](harness);
     expect(result.kind).toBe(adversarial.name);
-    expect(adversarial.contained(result)).toBe(true);
+    // On failure the received value is the (truncated) result object, so a CI log shows what escaped.
+    expect(
+      adversarial.contained(result) ? "contained" : JSON.stringify(result).slice(0, 4000),
+    ).toBe("contained");
   }, 180_000);
 }
