@@ -1,6 +1,7 @@
 import { SQLiteError } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 
 import { createNodeService } from "../src/index.js";
 import { temporaryDatabase } from "./fixtures.js";
@@ -11,6 +12,8 @@ test("a corrupt lease database rejects node startup with a typed SQLite error", 
   using db = temporaryDatabase();
   const corrupt = new Uint8Array(4096).fill(1);
   await writeFile(db.path, corrupt);
+  const listing = async (): Promise<string[]> => (await readdir(dirname(db.path))).sort();
+  const before = await listing();
   const { deps } = configure(db.path);
   let inventories = 0;
   deps.liveLeaseIds = (): ReadonlySet<string> => {
@@ -29,4 +32,6 @@ test("a corrupt lease database rejects node startup with a typed SQLite error", 
   expect(failure).toMatchObject({ code: "SQLITE_NOTADB" });
   expect(inventories).toBe(0);
   expect(new Uint8Array(await readFile(db.path))).toEqual(corrupt);
+  // A failed start must not leave a -wal or -shm sidecar next to the file it rejected.
+  expect(await listing()).toEqual(before);
 });
