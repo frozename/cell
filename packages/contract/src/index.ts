@@ -22,6 +22,7 @@ export function isFlavour(value: string): value is Flavour {
 }
 
 export * from "./markers.js";
+export * from "./rc-trailer.js";
 export * from "./schemas/index.js";
 
 export const EXIT_TABLE = Object.freeze(
