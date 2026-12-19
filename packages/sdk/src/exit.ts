@@ -1,4 +1,4 @@
-import { formatTimeoutMarker, parseMarkers } from "@cell/contract";
+import { formatTimeoutMarker, parseMarkers, parseRcTrailer } from "@cell/contract";
 
 export type CheckClass = "test" | "typecheck" | "lint" | "build";
 export type Verdict =
@@ -27,34 +27,6 @@ export type NodeTimeoutResult =
   | { readonly kind: "not-timeout" }
   | { readonly kind: "transport-error"; readonly reason: string };
 
-function validSeconds(value: string): boolean {
-  const parts = value.split(".");
-  return (
-    parts.length <= 2 &&
-    /^(?:0|[1-9][0-9]*)$/.test(parts[0] ?? "") &&
-    (parts.length === 1 || /^[0-9]{1,3}$/.test(parts[1] ?? ""))
-  );
-}
-
-function validTrailer(line: string, rc: number): boolean {
-  const parts = line.split(" ");
-  const uint = /^(?:0|[1-9][0-9]*)$/;
-  const tail = parts[4] ?? "";
-  const peak = tail.slice(0, -2);
-  return (
-    parts.length === 5 &&
-    parts[0] === "@@SANDBOX-RC" &&
-    uint.test(parts[1] ?? "") &&
-    Number(parts[1]) === rc &&
-    rc <= 255 &&
-    validSeconds(parts[2] ?? "") &&
-    validSeconds(parts[3] ?? "") &&
-    tail.endsWith("@@") &&
-    uint.test(peak) &&
-    Number.isSafeInteger(Number(peak))
-  );
-}
-
 /** Validate protocol framing and the node's timeout line. */
 export function isNodeTimeout(
   rc: number,
@@ -63,7 +35,8 @@ export function isNodeTimeout(
   seconds: number,
 ): NodeTimeoutResult {
   const lines = stderr.split("\n");
-  if (lines.at(-1) !== "" || !validTrailer(lines.at(-2) ?? "", rc)) {
+  const trailer = parseRcTrailer(lines.slice(-2).join("\n"));
+  if (trailer?.rc !== rc) {
     return { kind: "transport-error", reason: "invalid RC trailer" };
   }
   const body = lines.slice(0, -2);

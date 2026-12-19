@@ -1,6 +1,6 @@
 import type { CheckClass, NodeTimeoutResult, RunnerCase, Verdict } from "@cell/sdk";
 
-import { EXIT_TABLE } from "@cell/contract";
+import { encodeRcTrailer, EXIT_TABLE } from "@cell/contract";
 
 import type { ConformanceViolation } from "./types.js";
 
@@ -33,11 +33,13 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
   const violations: ConformanceViolation[] = [];
   const argv: [string, ...string[]] = ["bun", "test"];
   const marker = "sandbox-exec: bun timed out after 300s\n";
-  const trailer = "@@SANDBOX-RC 124 0 0 0@@\n";
+  const trailer = encodeRcTrailer({ rc: 124, secs: 0, cpuS: 0, peakRssKiB: 0 });
+  const success = encodeRcTrailer({ rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0 });
+  const usage = encodeRcTrailer({ rc: 124, secs: 300.125, cpuS: 2, peakRssKiB: 4096 });
   const limit = "@@SANDBOX-OUTPUT-LIMIT@@\n";
   const cases = [
     ["valid", 124, marker + trailer, argv, 300, "timeout"],
-    ["non-124", 0, marker + "@@SANDBOX-RC 0 0 0 0@@\n", argv, 300, "transport-error"],
+    ["non-124", 0, marker + success, argv, 300, "transport-error"],
     ["mismatch", 0, marker + trailer, argv, 300, "transport-error"],
     ["no-marker", 124, trailer, argv, 300, "not-timeout"],
     ["no-marker-mismatch", 0, trailer, argv, 300, "transport-error"],
@@ -45,16 +47,10 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
     ["child-before-limit", 124, "child\n" + limit + marker + trailer, argv, 300, "timeout"],
     ["limit-no-marker", 124, limit + trailer, argv, 300, "not-timeout"],
     ["child-before-timeout", 124, "child\n" + marker + trailer, argv, 300, "timeout"],
+    // The parser accepts trailing decimal zeros even though the encoder omits them.
     ["limit-rc-zero", 0, limit + "@@SANDBOX-RC 0 1.250 0.5 2048@@\n", argv, 300, "not-timeout"],
     ["escaped-timeout", 124, "\\" + marker + trailer, argv, 300, "not-timeout"],
-    [
-      "escaped-protocol",
-      124,
-      "\\@@SANDBOX-OTHER@@\n" + marker + "@@SANDBOX-RC 124 300.125 2 4096@@\n",
-      argv,
-      300,
-      "timeout",
-    ],
+    ["escaped-protocol", 124, "\\@@SANDBOX-OTHER@@\n" + marker + usage, argv, 300, "timeout"],
     ["unknown-protocol", 124, "@@SANDBOX-OTHER@@\n" + trailer, argv, 300, "transport-error"],
     ["limit-after-marker", 124, marker + limit + trailer, argv, 300, "transport-error"],
     ["limit-duplicate", 124, limit + limit + trailer, argv, 300, "transport-error"],
