@@ -21,11 +21,9 @@ export {
 } from "./env.js";
 export { scheduleDeadline, systemClock } from "./exec/clock.js";
 export { needsWholeUnit, runStructuredExec } from "./exec/core.js";
-export { runExec } from "./exec/run.js";
 export type {
   ExecClock,
   ExecOptions,
-  ExecResult,
   IsolationChild,
   IsolationExit,
   IsolationLeaseOptions,

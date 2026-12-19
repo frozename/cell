@@ -77,22 +77,18 @@ export interface ExecOptions {
   readonly args: Readonly<ExecRequest["args"]>;
   readonly allowedEnv: ReadonlySet<string>;
   readonly isCredentialValue: (value: string) => boolean;
-  /** Abort with "preempted" or "lease_invalid" on lease termination, or without a code on disconnect. */
+  /** Lease lifetime signal. Abort with "preempted" or "lease_invalid" on lease termination. */
   readonly signal: AbortSignal;
   readonly stdout: (bytes: Uint8Array) => void;
-  readonly stderr: (bytes: Uint8Array) => void;
+  /** Discarded suffix bytes are for classification only and must never be forwarded. Retained bytes may be empty. */
+  readonly stderr: (retained: Uint8Array, discarded?: Uint8Array) => void;
   readonly clock?: ExecClock;
-}
-
-export interface ExecResult {
-  readonly sshExit: number;
-  /** A required stop failed. The lease owner must retire the slot rather than re-use it. */
-  readonly retireSlot: boolean;
 }
 
 export type StructuredExecResult = Readonly<
   ({ ok: true; result: StreamResult } | { ok: false; error: DataPlaneError }) & {
     outputLimited: boolean;
+    /** A required stop failed. The lease owner must retire the slot rather than re-use it. */
     retireSlot: boolean;
   }
 >;
