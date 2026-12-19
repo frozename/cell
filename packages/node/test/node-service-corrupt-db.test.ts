@@ -3,9 +3,21 @@ import { expect, test } from "bun:test";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { createNodeService } from "../src/index.js";
+import { createNodeService, type NodeService } from "../src/index.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
+
+type OpenOutcome =
+  | { readonly kind: "opened"; readonly service: NodeService }
+  | { readonly kind: "failed"; readonly error: unknown };
+
+async function openOutcome(deps: Parameters<typeof createNodeService>[0]): Promise<OpenOutcome> {
+  try {
+    return { kind: "opened", service: await createNodeService(deps) };
+  } catch (error: unknown) {
+    return { kind: "failed", error };
+  }
+}
 
 // Kills: replacing an unreadable lease database with an empty store or continuing to backend reconciliation.
 test("a corrupt lease database rejects node startup with a typed SQLite error", async () => {
@@ -21,13 +33,12 @@ test("a corrupt lease database rejects node startup with a typed SQLite error", 
     return new Set();
   };
 
-  let failure: unknown;
-  try {
-    const service = await createNodeService(deps);
-    await service.close();
-  } catch (error) {
-    failure = error;
+  const opened = await openOutcome(deps);
+  if (opened.kind === "opened") {
+    await opened.service.close();
+    throw new Error("Expected corrupt lease database to reject startup");
   }
+  const failure = opened.error;
   expect(failure).toBeInstanceOf(SQLiteError);
   expect(failure).toMatchObject({ code: "SQLITE_NOTADB" });
   expect(inventories).toBe(0);
