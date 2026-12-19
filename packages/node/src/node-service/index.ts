@@ -11,6 +11,7 @@ import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
 import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
+import { unitInventory } from "./unit-inventory.js";
 import { parseWorkspaceReuse } from "./workspace-provision.js";
 
 function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependencies["admission"] {
@@ -67,41 +68,29 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
   const activities = new Activities();
   const admission = serviceAdmission(deps);
   const now = deps.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
-  const observed: { live?: ReadonlySet<string> } = {};
-  const list = deps.liveLeaseIds?.bind(deps);
-  const store = new LeaseStore(
-    deps.databasePath,
-    now,
-    list === undefined
-      ? undefined
-      : (): ReadonlySet<string> => {
-          observed.live = list();
-          return observed.live;
-        },
-  );
+  const store = new LeaseStore(deps.databasePath, now);
   try {
+    const inventory = unitInventory(deps, store);
+    await inventory.reconcile(true);
     const collection = createDependencyCollection(
       store.dependencyCache.retention,
       deps.dependencyRetention,
       now,
       closing.signal,
     );
-    // A previous process's absent registry entry is not proof an isolation unit is gone.
-    // Without a backend lister, production crash orphans keep their slots reserved.
-    const unconfirmed = new Set(
-      store.unconfirmedUnitIds().filter((id) => observed.live?.has(id) ?? true),
-    );
     const registry = new RuntimeRegistry(
       deps,
       store,
-      unconfirmed,
+      inventory.unconfirmed,
       (id, reason) => {
         activities.abort(id, reason);
       },
       workspaceReuse,
     );
     const controlDeps = { ...deps, admission, units: registry.units };
-    const { plane, transitions } = createControlPlaneWithStore(controlDeps, store);
+    const { plane, transitions } = createControlPlaneWithStore(controlDeps, store, undefined, () =>
+      inventory.reconcile(),
+    );
     const data: DataPlaneDependencies = {
       node: deps.node,
       execTokenKey: new Uint8Array(deps.execTokenKey),

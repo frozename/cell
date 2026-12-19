@@ -50,11 +50,15 @@ well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandb
 `root`, verified `toolchains`, `implementedVerbs` and, if applicable, `prepareNetwork` and
 `transferMaxBytes`. Configure retention with `retainS` and `minRetainS`.
 
-Production embedders must supply `liveLeaseIds()` from an authoritative backend inventory at
-startup. Without it, crash-orphaned units that cannot be confirmed stopped keep their slots
-reserved. Do not use an empty set to hide an inventory failure. Call `service.control.wake()`
-whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
-leases and retry unconfirmed cleanup.
+At startup and on sweeps, the node uses `IsolationBackend.listLiveLeaseIds()` to reconcile
+crash-orphaned slots. Linux lists all lease containers in the configured Podman store, including
+stopped containers that have not been removed. The node unions listings across the offered
+backends and the original backends of persisted orphans. If a backend does not support listing,
+the node keeps unconfirmed slots reserved. Embedders can supply an authoritative
+`liveLeaseIds()` to override backend listing. Never use an empty set to hide an inventory
+failure: a failed backend listing leaves reservations intact, and a sweep reports the failure.
+Call `service.control.wake()` whenever enabled, draining or gate inputs change. Schedule
+`service.control.sweep()` to expire leases and retry unconfirmed cleanup.
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
 the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
