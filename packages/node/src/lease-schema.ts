@@ -451,7 +451,7 @@ export function parseEvent(row: unknown): LeaseEvent {
   return { ...position, kind, leaseId, reason, expiresAtS: parseEventExpiry(kind, expiresAtS) };
 }
 
-function schemaVersion(db: Database): number {
+export function schemaVersion(db: Database): number {
   const row: unknown = db.query("PRAGMA user_version").get();
   if (!isRecord(row) || !isInteger(row["user_version"]) || row["user_version"] < 0) {
     throw new LeaseStoreError(
