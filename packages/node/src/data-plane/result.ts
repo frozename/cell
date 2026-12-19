@@ -1,6 +1,7 @@
 import {
   type DataPlaneError,
   encodeDataPlaneError,
+  encodeRcTrailer,
   formatTimeoutMarker,
   type StreamResult,
   StreamResultSchema,
@@ -39,12 +40,10 @@ export function failure(error: DataPlaneError): Outcome {
 }
 
 const encoder = new TextEncoder();
-const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
 
 function unsignedZero(value: number): number {
-  return value === 0 || (typeof value === "number" && value < 0 && seconds.format(value) === "-0")
-    ? 0
-    : value;
+  // A negative duration below half a millisecond in magnitude would round to -0 on the wire.
+  return typeof value === "number" && value <= 0 && value > -0.0005 ? 0 : value;
 }
 
 export function executionResult(request: DataPlaneExecRequest, value: StreamResult): Outcome {
@@ -54,11 +53,11 @@ export function executionResult(request: DataPlaneExecRequest, value: StreamResu
     cpuS: unsignedZero(value.cpuS),
   });
   if (!parsed.success) return failure(errors.operation);
-  const { rc, secs, cpuS, peakRssKiB, timedOut } = parsed.data;
+  const { rc, timedOut } = parsed.data;
   const timeout = timedOut
     ? `${formatTimeoutMarker(request.args.argv, request.args.timeoutS)}\n`
     : "";
-  const trailer = `${timeout}@@SANDBOX-RC ${String(rc)} ${seconds.format(secs)} ${seconds.format(cpuS)} ${String(peakRssKiB)}@@\n`;
+  const trailer = timeout + encodeRcTrailer(parsed.data);
   return { ok: true, trailer, rc };
 }
 
