@@ -13,9 +13,9 @@ import { LeaseActivityStore } from "./lease-activity.js";
 import { INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
   type ExpiryReason,
+  hasLeaseSchema,
   isInteger,
   isText,
-  LEASE_SCHEMA_VERSION,
   type LeaseEvent,
   migrate,
   parseEvent,
@@ -475,13 +475,28 @@ export class LeaseStore {
   }
 
   probeState(): boolean {
-    // A version read alone can still succeed after the lease table is lost.
-    const row = this.db
-      .query<{ version: unknown; leaseId: unknown }, []>(
-        "SELECT user_version AS version, (SELECT id FROM leases LIMIT 1) AS leaseId FROM pragma_user_version",
-      )
-      .get();
-    return row?.version === LEASE_SCHEMA_VERSION && (row.leaseId === null || isText(row.leaseId));
+    this.db.run("BEGIN IMMEDIATE");
+    let usable = false;
+    try {
+      if (hasLeaseSchema(this.db)) {
+        // Exercise the journal write without publishing an event or advancing its sequence.
+        this.db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
+        usable = true;
+      }
+    } finally {
+      this.rollbackProbe();
+    }
+    return usable;
+  }
+
+  private rollbackProbe(): void {
+    if (!this.db.inTransaction) return;
+    try {
+      this.db.run("ROLLBACK");
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   lookupLease(id: string): StoredLease | null {

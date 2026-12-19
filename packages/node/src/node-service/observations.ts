@@ -24,7 +24,8 @@ export function createObservations(): {
   snapshot(): NodeSnapshot;
   increment(counter: keyof NodeCounters, by?: number): void;
   start(phase: Phase): () => void;
-  cleanup(pool: string, slot: string, leaked: boolean): void;
+  cleanup(pool: string, slot: string, stopped: { cleaned: boolean; retire?: string }): void;
+  unresolvedCleanupCount(): number;
 } {
   const counters = { orphanUnits: 0, leakedSlots: 0, syncRejects: 0, decodeGuardTrips: 0 };
   const phases = {
@@ -34,7 +35,7 @@ export function createObservations(): {
     sweep: emptyTiming(),
     shutdown: emptyTiming(),
   };
-  const leaks = new Set<string>();
+  const unresolved = new Set<string>();
 
   return {
     snapshot: (): NodeSnapshot => ({ counters: { ...counters }, phases: structuredClone(phases) }),
@@ -53,13 +54,12 @@ export function createObservations(): {
         };
       };
     },
-    cleanup: (pool, slot, leaked): void => {
+    cleanup: (pool, slot, { cleaned, retire }): void => {
       const key = JSON.stringify([pool, slot]);
-      if (!leaked) leaks.delete(key);
-      else if (!leaks.has(key)) {
-        leaks.add(key);
-        counters.leakedSlots += 1;
-      }
+      if ((!cleaned || retire !== undefined) && !unresolved.has(key)) counters.leakedSlots += 1;
+      if (cleaned) unresolved.delete(key);
+      else unresolved.add(key);
     },
+    unresolvedCleanupCount: (): number => unresolved.size,
   };
 }

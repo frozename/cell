@@ -27,45 +27,121 @@ function offeredClasses(catalogue: AdmissionCatalogue): AdmissionCatalogue["clas
   );
 }
 
-async function available(
-  offered: AdmissionCatalogue["classes"],
-  resolve: NodeServiceDependencies["resolveBackend"],
-): Promise<boolean> {
-  const backends = new Set(
-    offered.flatMap(({ id, flavours }) => flavours.map((flavour) => resolve(flavour, id))),
+type ResolveBackend = NodeServiceDependencies["resolveBackend"];
+type BackendArgs = Parameters<ResolveBackend>;
+type OfferedBackends = ReadonlyMap<string, BackendArgs>;
+
+function backendKeys(catalogue: AdmissionCatalogue): OfferedBackends {
+  const enabledFlavours = new Set(catalogue.flavours.map(({ flavour }) => flavour));
+  const backends = offeredClasses(catalogue).flatMap(({ id, flavours }) =>
+    flavours
+      .filter((flavour) => enabledFlavours.has(flavour))
+      .map((flavour): [string, BackendArgs] => [JSON.stringify([flavour, id]), [flavour, id]]),
   );
-  const probes = await Promise.allSettled(
-    [...backends].filter(provisionableBackend).map(async (backend) => await backend.probe()),
-  );
-  return probes.some((probe) => probe.status === "fulfilled" && probe.value.available);
+  return new Map(backends);
 }
 
 const DEFAULT_PROBE_TTL_MS = 60_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 
-type ProbeOptions = { readonly probeTtlMs?: number; readonly now?: () => number };
+type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
+type ProbeOptions = {
+  readonly probeTtlMs?: number;
+  readonly probeTimeoutMs?: number;
+  readonly scheduleProbeDeadline?: ScheduleDeadline;
+  readonly now?: () => number;
+};
 
-function cacheAvailability(
-  resolve: NodeServiceDependencies["resolveBackend"],
-  { probeTtlMs = DEFAULT_PROBE_TTL_MS, now = (): number => performance.now() }: ProbeOptions,
-): (offered: AdmissionCatalogue["classes"]) => Promise<boolean> {
-  let pending: Promise<boolean> | undefined;
-  let cached: { ready: boolean; expiresAt: number } | undefined;
-  return (offered): Promise<boolean> => {
-    if (pending !== undefined) return pending;
-    if (cached !== undefined && now() < cached.expiresAt) return Promise.resolve(cached.ready);
-    // Publish the pending refresh before calling into the backend or its resolver.
-    pending = Promise.resolve()
-      .then(() => available(offered, resolve))
-      .catch(() => false)
-      .then((ready) => {
-        cached = { ready, expiresAt: now() + probeTtlMs };
-        return ready;
-      })
-      .finally(() => {
-        pending = undefined;
-      });
-    return pending;
+type ProbeEntry = { pending: Promise<boolean> } | { ready: boolean; expiresAt: number };
+
+function scheduleDeadline(expire: () => void, ms: number): () => void {
+  const timer = setTimeout(expire, ms);
+  return (): void => {
+    clearTimeout(timer);
   };
+}
+
+async function probeWithDeadline(
+  resolve: ResolveBackend,
+  args: BackendArgs,
+  schedule: ScheduleDeadline,
+  timeoutMs: number,
+): Promise<boolean | undefined> {
+  // A timeout is not a backend verdict: later scrapes must be able to retry it.
+  const deadline = Promise.withResolvers<undefined>();
+  const cancel = schedule((): void => {
+    deadline.resolve(undefined);
+  }, timeoutMs);
+  const probe = Promise.resolve().then(async () => {
+    const backend = resolve(...args);
+    return provisionableBackend(backend) && (await backend.probe()).available;
+  });
+  try {
+    return await Promise.race([deadline.promise, probe]);
+  } finally {
+    cancel();
+  }
+}
+
+function cacheProbes(
+  resolve: ResolveBackend,
+  stillOffered: (key: string) => boolean,
+  {
+    probeTtlMs = DEFAULT_PROBE_TTL_MS,
+    probeTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+    scheduleProbeDeadline = scheduleDeadline,
+    now = (): number => performance.now(),
+  }: ProbeOptions,
+): (offered: OfferedBackends) => ReadonlyMap<string, Promise<boolean>> {
+  const entries = new Map<string, ProbeEntry>();
+  function getProbe(key: string, args: BackendArgs): Promise<boolean> {
+    const cached = entries.get(key);
+    if (cached !== undefined) {
+      if ("pending" in cached) return cached.pending;
+      if (now() < cached.expiresAt) return Promise.resolve(cached.ready);
+    }
+    const entry: ProbeEntry = {
+      pending: Promise.resolve()
+        .then(() => probeWithDeadline(resolve, args, scheduleProbeDeadline, probeTimeoutMs))
+        .catch((): false => false)
+        .then((ready): boolean => {
+          if (entries.get(key) !== entry) return false;
+          entries.delete(key);
+          if (ready === undefined || !stillOffered(key)) return false;
+          entries.set(key, { ready, expiresAt: now() + probeTtlMs });
+          return ready;
+        })
+        .catch((): false => false),
+    };
+    entries.set(key, entry);
+    return entry.pending;
+  }
+
+  return (offered): ReadonlyMap<string, Promise<boolean>> => {
+    for (const key of entries.keys()) {
+      if (!offered.has(key)) entries.delete(key);
+    }
+    return new Map(
+      [...offered].map(([key, args]): [string, Promise<boolean>] => [key, getProbe(key, args)]),
+    );
+  };
+}
+
+function firstAvailable(
+  probes: ReadonlyMap<string, Promise<boolean>>,
+  stillOffered: (key: string) => boolean,
+): Promise<string | undefined> {
+  const result = Promise.withResolvers<string | undefined>();
+  let remaining = probes.size;
+  if (remaining === 0) result.resolve(undefined);
+  for (const [key, probe] of probes) {
+    void probe.then((ready) => {
+      if (ready && stillOffered(key)) result.resolve(key);
+      remaining -= 1;
+      if (remaining === 0) result.resolve(undefined);
+    });
+  }
+  return result.promise;
 }
 
 function stateAvailable(probe: () => boolean): boolean {
@@ -83,8 +159,16 @@ export function createHealth(
   probeState: () => boolean,
   options: ProbeOptions = {},
 ): () => Promise<NodeHealth> {
-  const backendAvailable = cacheAvailability(resolve, options);
-  function status(): AdmissionCatalogue["classes"] | Exclude<NodeHealth, { ready: true }> {
+  const probes = cacheProbes(resolve, stillOffered, options);
+  function stillOffered(key: string): boolean {
+    try {
+      const current = catalogue();
+      return current.enabled && !current.draining && backendKeys(current).has(key);
+    } catch {
+      return false;
+    }
+  }
+  function status(): OfferedBackends | Exclude<NodeHealth, { ready: true }> {
     if (closed.aborted) return { live: false, ready: false, reason: "closed" };
     if (!stateAvailable(probeState)) {
       return { live: true, ready: false, reason: "state-unavailable" };
@@ -92,19 +176,16 @@ export function createHealth(
     const current = catalogue();
     if (!current.enabled) return { live: true, ready: false, reason: "disabled" };
     if (current.draining) return { live: true, ready: false, reason: "draining" };
-    const offered = offeredClasses(current);
-    return offered.length === 0
-      ? { live: true, ready: false, reason: "backend-unavailable" }
-      : offered;
+    return backendKeys(current);
   }
-  return async () => {
+  return async (): Promise<NodeHealth> => {
     try {
       const current = status();
       if ("ready" in current) return current;
-      const ready = await backendAvailable(current);
+      const ready = await firstAvailable(probes(current), stillOffered);
       const latest = status();
       if ("ready" in latest) return latest;
-      if (ready) return { live: true, ready: true };
+      if (ready !== undefined && latest.has(ready)) return { live: true, ready: true };
     } catch {
       // Provider failures are availability failures; never surface arbitrary probe detail.
       if (closed.aborted) return { live: false, ready: false, reason: "closed" };

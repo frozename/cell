@@ -7,6 +7,7 @@ import { createNodeService, type NodeServiceDependencies } from "../src/index.js
 import { createNodeLogger, NodeLogSchema } from "../src/lease-journal.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { createHealth } from "../src/node-service/health.js";
+import { createObservations } from "../src/node-service/observations.js";
 import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, refused } from "./node-service-fixture.js";
@@ -61,6 +62,24 @@ test("scrapes independent incident counters and phase timings without resetting 
   } finally {
     await service.close();
   }
+});
+
+// Kills: retaining clean retirements in the retry dedup set, or counting the same unresolved stop twice.
+test("retirements are counted without keeping dedup entries for clean stops", () => {
+  const observations = createObservations();
+  const slots = Array.from({ length: 100 }, (_, index) => `slot-${String(index)}`);
+  for (const slot of slots) {
+    observations.cleanup("pool", slot, { cleaned: true, retire: "prepare" });
+  }
+  expect(observations.snapshot().counters.leakedSlots).toBe(100);
+  expect(observations.unresolvedCleanupCount()).toBe(0);
+
+  observations.cleanup("pool", "retry", { cleaned: false });
+  observations.cleanup("pool", "retry", { cleaned: false, retire: "prepare" });
+  expect(observations.unresolvedCleanupCount()).toBe(1);
+  observations.cleanup("pool", "retry", { cleaned: true, retire: "prepare" });
+  expect(observations.snapshot().counters.leakedSlots).toBe(101);
+  expect(observations.unresolvedCleanupCount()).toBe(0);
 });
 
 // Kills: omitting committed transitions, emitting an untyped preempt reason, or logging duplicate preemptions.
@@ -144,36 +163,63 @@ test("concurrent readiness checks share a backend probe and refresh only after t
   expect(await health()).toEqual({ live: false, ready: false, reason: "closed" });
 });
 
-// Kills: relying on cached backend success when the lease read throws or the schema version is invalid.
-test.each(["DROP TABLE leases", "PRAGMA user_version = 0"])(
-  "readiness fails closed after %s",
-  async (sql) => {
-    using file = temporaryDatabase();
-    const f = configure(file.path);
-    const service = await createNodeService({
-      ...f.deps,
-      resolveBackend(flavour, classId): ReturnType<typeof f.deps.resolveBackend> {
-        const backend = f.deps.resolveBackend(flavour, classId);
-        return backend === undefined
-          ? undefined
-          : { ...backend, probe: () => Promise.resolve({ available: true, detail: "available" }) };
-      },
+// Kills: relying on cached backend success when a required table or column is missing, the schema version is invalid, or the journal cannot be written.
+test.each([
+  "DROP TABLE leases",
+  "DROP TABLE events",
+  "DROP TABLE dependency_quarantine",
+  "ALTER TABLE workspaces DROP COLUMN manifest",
+  "PRAGMA user_version = 0",
+  "CREATE TRIGGER block_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+])("readiness fails closed after %s", async (sql) => {
+  using file = temporaryDatabase();
+  const f = configure(file.path);
+  const service = await createNodeService({
+    ...f.deps,
+    resolveBackend(flavour, classId): ReturnType<typeof f.deps.resolveBackend> {
+      const backend = f.deps.resolveBackend(flavour, classId);
+      return backend === undefined
+        ? undefined
+        : { ...backend, probe: () => Promise.resolve({ available: true, detail: "available" }) };
+    },
+  });
+  try {
+    expect(await service.health()).toEqual({ live: true, ready: true });
+    using db = new Database(file.path);
+    db.run("PRAGMA foreign_keys = OFF");
+    db.run(sql);
+    expect(await service.health()).toEqual({
+      live: true,
+      ready: false,
+      reason: "state-unavailable",
     });
-    try {
-      expect(await service.health()).toEqual({ live: true, ready: true });
-      using db = new Database(file.path);
-      db.run("PRAGMA foreign_keys = OFF");
-      db.run(sql);
-      expect(await service.health()).toEqual({
-        live: true,
-        ready: false,
-        reason: "state-unavailable",
-      });
-    } finally {
-      await service.close();
-    }
-  },
-);
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: committing the state probe's journal write or publishing it as a lease event.
+test("the state probe leaves the journal and its sequence untouched", () => {
+  using file = temporaryDatabase();
+  const observed: unknown[] = [];
+  const store = new LeaseStore(
+    file.path,
+    () => 0,
+    undefined,
+    (event) => {
+      observed.push(event);
+    },
+  );
+  try {
+    expect(store.probeState()).toBe(true);
+    expect(store.eventTail()).toBe(0);
+    expect(observed).toEqual([]);
+    using db = new Database(file.path);
+    expect(db.query("SELECT id FROM events").all()).toEqual([]);
+  } finally {
+    store.close();
+  }
+});
 
 // Kills: requiring a successful metadata lookup before stopping an existing isolation unit.
 test("shutdown still terminates the unit when the observation lookup throws", async () => {

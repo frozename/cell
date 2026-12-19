@@ -144,11 +144,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       },
       workspaceReuse,
       (lease, stopped) => {
-        observations.cleanup(
-          lease.pool,
-          lease.slot,
-          !stopped.cleaned || stopped.retire !== undefined,
-        );
+        observations.cleanup(lease.pool, lease.slot, stopped);
       },
       (event) => {
         logger.workspaceAdopt(event, now());
