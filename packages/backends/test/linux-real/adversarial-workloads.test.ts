@@ -42,7 +42,11 @@ function describeFailure(result: AdversarialResult): string {
   const text = JSON.stringify(result, (key, value: unknown) =>
     key === "output" && typeof value === "string" ? value.slice(0, 600) : value,
   );
-  return JSON.stringify({ leaked, result: text.slice(0, 3000) });
+  const probe =
+    result.kind === "proc-probe"
+      ? { visiblePids: result.visiblePids, readableForbidden: result.readableForbidden }
+      : {};
+  return JSON.stringify({ ...probe, leaked, result: text.slice(0, 3000) });
 }
 
 const harness = createHarness();
