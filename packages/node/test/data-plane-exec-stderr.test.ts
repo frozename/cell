@@ -126,7 +126,9 @@ test.each([
       async exec({ args }, context): ReturnType<DataPlaneVerbHandlers["exec"]> {
         const pending = execute(fake.child, { ...args, stdin: null }, context);
         await fake.stderr.push(head);
+        await Bun.sleep(0);
         await fake.stdout.push("abcdef");
+        await Bun.sleep(0);
         await fake.stderr.push(tail);
         await fake.finish();
         return await pending;
@@ -176,6 +178,7 @@ test("streams ordinary partial stderr but waits for a possible control prefix", 
     expect(stderr).toBe("ok");
     await pushAndWaitForStderr("\n", 3);
     await fake.stderr.push("@@SA");
+    await Bun.sleep(0);
     expect(stderr).toBe("ok\n");
     await pushAndWaitForStderr("NDBOX-", 14);
     expect(stderr).toBe("ok\n\\@@SANDBOX-");
