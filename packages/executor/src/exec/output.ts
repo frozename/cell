@@ -33,6 +33,16 @@ export class ExecOutput {
     ]).then(() => undefined);
   }
 
+  private forward(bytes: Uint8Array, channel: "stdout" | "stderr"): void {
+    const count = Math.min(bytes.length, this.remaining);
+    this.remaining -= count;
+    if (channel === "stderr" && count < bytes.length) {
+      this.options.stderr(bytes.subarray(0, count), bytes.subarray(count));
+    } else if (count > 0) {
+      this.options[channel](bytes.subarray(0, count));
+    }
+  }
+
   private async read(
     stream: ReadableStream<Uint8Array>,
     channel: "stdout" | "stderr",
@@ -44,11 +54,7 @@ export class ExecOutput {
       });
       let chunks = 0;
       for (let item = await reader.read(); !item.done && !this.sealed; item = await reader.read()) {
-        const count = Math.min(item.value.length, this.remaining);
-        this.remaining -= count;
-        if (count > 0) {
-          this.options[channel](item.value.subarray(0, count));
-        }
+        this.forward(item.value, channel);
         chunks += 1;
         if (chunks % 32 === 0) {
           // An always-readable pipe must not monopolize the event loop past a deadline.

@@ -17,18 +17,21 @@ function fixture(
   abort: AbortController;
   stdout: Uint8Array[];
   stderr: Uint8Array[];
+  discardedStderr: Uint8Array[];
 } {
   const unit = new FakeBackend().unit;
   const clock = new FakeClock();
   const abort = new AbortController();
   const stdout: Uint8Array[] = [];
   const stderr: Uint8Array[] = [];
+  const discardedStderr: Uint8Array[] = [];
   return {
     unit,
     clock,
     abort,
     stdout,
     stderr,
+    discardedStderr,
     options: {
       unit,
       kind,
@@ -50,8 +53,9 @@ function fixture(
       stdout: (bytes): void => {
         stdout.push(bytes);
       },
-      stderr: (bytes): void => {
-        stderr.push(bytes);
+      stderr: (bytes, discarded?: Uint8Array): void => {
+        if (discarded === undefined || bytes.length > 0) stderr.push(bytes);
+        if (discarded !== undefined) discardedStderr.push(discarded);
       },
     },
   };
@@ -251,29 +255,34 @@ test.each(["ok", "\\", "@@SANDBOX-", "sandbox-exec: "])(
   },
 );
 
-// Kills: forwarding discarded bytes or delaying retained bytes until the stderr prefix is resolved.
+// Kills: losing classification bytes, sending them as retained, or delaying delivery pending a prefix match.
 test.each([
-  [["@@SANDBOX-RC 0 0 0 0@@\n"]],
-  [["@@SA", "NDB", "OX-RC 0 0 0 0@@\n"]],
-  [["@@SA", "ND", "Y\n@@SANDBOX-"]],
-  [["@@SANDB"]],
-])("forwards only the retained stderr prefix from %j", async (chunks) => {
-  const { options, unit, stderr } = fixture({ outputMaxBytes: 4 });
-  const result = runStructuredExec(options);
-  for (const chunk of chunks) {
-    write(unit.stderr, chunk);
-    await Bun.sleep(0);
+  { chunks: ["@@SANDBOX-RC 0 0 0 0@@\n"], discarded: ["NDBOX-RC 0 0 0 0@@\n"] },
+  { chunks: ["@@SA", "NDB", "OX-RC 0 0 0 0@@\n"], discarded: ["NDB", "OX-RC 0 0 0 0@@\n"] },
+  { chunks: ["@@SA", "ND", "Y\n@@SANDBOX-"], discarded: ["ND", "Y\n@@SANDBOX-"] },
+  { chunks: ["@@SANDB"], discarded: ["NDB"] },
+  { chunks: ["@@SA"], discarded: [] },
+])(
+  "separates retained stderr and classification bytes for $chunks",
+  async ({ chunks, discarded }) => {
+    const { options, unit, stderr, discardedStderr } = fixture({ outputMaxBytes: 4 });
+    const result = runStructuredExec(options);
+    for (const chunk of chunks) {
+      write(unit.stderr, chunk);
+      await Bun.sleep(0);
+      expect(payload(stderr)).toBe("@@SA");
+    }
+    unit.closePipes();
+    unit.exit();
+    expect(await result).toEqual(completed({}, true));
     expect(payload(stderr)).toBe("@@SA");
-  }
-  unit.closePipes();
-  unit.exit();
-  expect(await result).toEqual(completed({}, true));
-  expect(payload(stderr)).toBe("@@SA");
-});
+    expect(discardedStderr.map((bytes) => payload([bytes]))).toEqual([...discarded]);
+  },
+);
 
-// Kills: giving stdout its own cap or forwarding a discarded stderr suffix after stdout reaches the cap.
+// Kills: giving stdout its own cap or dropping the stderr classification suffix after stdout reaches the cap.
 test("stdout can fill the shared cap after a partial stderr line", async () => {
-  const { options, unit, stdout, stderr } = fixture({ outputMaxBytes: 5 });
+  const { options, unit, stdout, stderr, discardedStderr } = fixture({ outputMaxBytes: 5 });
   const result = runStructuredExec(options);
   write(unit.stderr, "@@SA");
   await Bun.sleep(0);
@@ -286,6 +295,7 @@ test("stdout can fill the shared cap after a partial stderr line", async () => {
   unit.exit();
   expect(await result).toEqual(completed({}, true));
   expect(payload(stderr)).toBe("@@SA");
+  expect(payload(discardedStderr)).toBe("NDBOX-RC 0 0 0 0@@\n");
 });
 
 // Kills: dropping the cap flag on error or writing protocol bytes into structured stderr.
@@ -375,9 +385,8 @@ test("a pre-aborted lease stops the entire terminal unit without spawning", asyn
 
 // Kills: killing a nonexistent invocation or stopping unrelated terminal processes on pre-spawn disconnect.
 test("a pre-spawn terminal disconnect does not spawn or kill", async () => {
-  const { options, unit, abort, stderr } = fixture({}, "terminal");
-  abort.abort();
-  expect(await runStructuredExec(options)).toEqual(refused(unavailable));
+  const { options, unit, stderr } = fixture({}, "terminal");
+  expect(await runStructuredExec(options, AbortSignal.abort())).toEqual(refused(unavailable));
   expect(unit.spawns).toEqual([]);
   expect(unit.kills).toEqual([]);
   expect(stderr).toEqual([]);

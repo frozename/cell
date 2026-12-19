@@ -84,8 +84,8 @@ export class ReplyPipe {
     stdout: (bytes: Uint8Array): void => {
       if (!this.sealed) this.stdout(bytes);
     },
-    stderr: (bytes: Uint8Array): void => {
-      if (!this.sealed) this.childStderr.push(bytes);
+    stderr: (retained: Uint8Array, discarded?: Uint8Array): void => {
+      if (!this.sealed) this.childStderr.push(retained, discarded);
     },
   };
 

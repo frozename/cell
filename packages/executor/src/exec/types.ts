@@ -80,7 +80,8 @@ export interface ExecOptions {
   /** Lease lifetime signal. Abort with "preempted" or "lease_invalid" on lease termination. */
   readonly signal: AbortSignal;
   readonly stdout: (bytes: Uint8Array) => void;
-  readonly stderr: (bytes: Uint8Array) => void;
+  /** Discarded suffix bytes are for classification only and must never be forwarded. Retained bytes may be empty. */
+  readonly stderr: (retained: Uint8Array, discarded?: Uint8Array) => void;
   readonly clock?: ExecClock;
 }
 

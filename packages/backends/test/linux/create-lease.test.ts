@@ -210,32 +210,36 @@ function run(
   kind: SandboxKind,
   options: {
     signal?: AbortSignal;
+    disconnect?: AbortSignal;
     onStdout?: () => void;
     onStderr?: (bytes: Uint8Array) => void;
     outputMaxBytes?: number;
   } = {},
 ): Promise<StructuredExecResult> {
-  return runStructuredExec({
-    unit,
-    kind,
-    limits,
-    args: {
-      execId,
-      argv: ["tool"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      timeoutS: 1,
-      outputMaxBytes: options.outputMaxBytes ?? 16,
+  return runStructuredExec(
+    {
+      unit,
+      kind,
+      limits,
+      args: {
+        execId,
+        argv: ["tool"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        timeoutS: 1,
+        outputMaxBytes: options.outputMaxBytes ?? 16,
+      },
+      allowedEnv: new Set(),
+      isCredentialValue: () => false,
+      signal: options.signal ?? new AbortController().signal,
+      stdout: () => {
+        options.onStdout?.();
+      },
+      stderr: options.onStderr ?? ((): void => undefined),
     },
-    allowedEnv: new Set(),
-    isCredentialValue: () => false,
-    signal: options.signal ?? new AbortController().signal,
-    stdout: () => {
-      options.onStdout?.();
-    },
-    stderr: options.onStderr ?? ((): void => undefined),
-  });
+    options.disconnect,
+  );
 }
 
 // Kills: clipping lease-path stderr inside the backend before the executor applies its shared cap.
@@ -600,7 +604,7 @@ test("structured exec retires a slot when a terminal stop fails", async () => {
     const aborted = new AbortController();
     expect(
       await run(unit, "terminal", {
-        signal: aborted.signal,
+        disconnect: aborted.signal,
         onStdout: () => {
           aborted.abort();
         },
