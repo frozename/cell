@@ -152,7 +152,7 @@ The `run` command maps `test`, `typecheck`, and `lint` to kind `check`, class `c
 | `64`                 | Usage error.                                                                                                                                   |
 | `124`                | Ran and timed out; stderr contains `sandbox-exec: <argv0> timed out after <s>s`. This is final.                                                |
 
-The client can be disabled by a `remote-heavy.disabled` file in its state directory or by `PENUMBRA_REMOTE_HEAVY=0`. Both produce exit code `75` and `DEFER disabled`. An informational `llamactl sandbox: CACHE_HIT 1|0` line may also be emitted.
+The client can be disabled by a `remote-heavy.disabled` file in its state directory or by `PENUMBRA_REMOTE_HEAVY=0`. Both produce exit code `75` and `DEFER disabled`. The SDK never reads environment variables, so the embedder must wire `PENUMBRA_REMOTE_HEAVY=0` itself; see [`docs/embedding.md`](./docs/embedding.md). An informational `llamactl sandbox: CACHE_HIT 1|0` line may also be emitted.
 
 `penumbra` reads the CLI exit code: `75` falls back locally under its heavy-job gate; check results `0`, `1`, and `2` are final and never retried. At first cutover, `tsc -b` stays on the local fallback.
 
@@ -289,6 +289,7 @@ These items are planned, not built:
 - [`docs/contracts/README.md`](./docs/contracts/README.md) — contract versioning policy.
 - [`docs/embedding.md`](./docs/embedding.md) — node and client wiring, credentials, garbage collection, and vendoring.
 - [`docs/embedders/llamactl-placement-v1.md`](./docs/embedders/llamactl-placement-v1.md) — non-normative `llamactl` placement profile.
+- [`docs/runbooks/rollback-and-dr.md`](./docs/runbooks/rollback-and-dr.md) — rollback and disaster-recovery drill and incident procedures.
 - [`docs/storage-isolation.md`](./docs/storage-isolation.md) — Linux backend storage layout and project quotas.
 - [`docs/adr/`](./docs/adr/) — architecture decision records.
 - [`packages/backends/README.md`](./packages/backends/README.md) — rootless Podman setup.
