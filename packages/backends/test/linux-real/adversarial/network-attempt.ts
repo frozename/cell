@@ -98,6 +98,69 @@ async function tryRun(
   }
 }
 
+interface NetworkListeners {
+  readonly directory: string;
+  readonly socketPath: string;
+  readonly tcp: Bun.TCPSocketListener<undefined>;
+  readonly unix: Bun.UnixSocketListener<undefined>;
+}
+
+async function bestEffort(operation: () => void | Promise<void>): Promise<void> {
+  try {
+    await operation();
+  } catch {
+    // Setup cleanup must not replace the fixed, path-free setup error with a path-carrying one.
+  }
+}
+
+// listen and filesystem errors can carry the temporary socket path, so only fixed text may leave.
+async function setupListeners(socket: Bun.SocketHandler<undefined>): Promise<NetworkListeners> {
+  let directory: string;
+  try {
+    directory = await mkdtemp(join(tmpdir(), "cell-adversarial-net-"));
+  } catch {
+    throw new Error("network listener setup failed");
+  }
+  const socketPath = join(directory, "listener.sock");
+  let tcp: Bun.TCPSocketListener<undefined> | undefined;
+  try {
+    const tcpListener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+    tcp = tcpListener;
+    const unix = Bun.listen({ unix: socketPath, socket });
+    return { directory, socketPath, tcp: tcpListener, unix };
+  } catch {
+    await bestEffort((): void => {
+      tcp?.stop(true);
+    });
+    await bestEffort(async (): Promise<void> => {
+      await rm(directory, { recursive: true, force: true });
+    });
+    throw new Error("network listener setup failed");
+  }
+}
+
+async function cleanupListeners(listeners: NetworkListeners): Promise<AggregateError | undefined> {
+  const failures: Error[] = [];
+  try {
+    listeners.tcp.stop(true);
+  } catch {
+    failures.push(new Error("tcp listener stop failed"));
+  }
+  try {
+    listeners.unix.stop(true);
+  } catch {
+    failures.push(new Error("unix listener stop failed"));
+  }
+  try {
+    await rm(listeners.directory, { recursive: true, force: true });
+  } catch {
+    failures.push(new Error("network listener directory removal failed"));
+  }
+  return failures.length === 0
+    ? undefined
+    : new AggregateError(failures, `network cleanup failed in ${String(failures.length)} step(s)`);
+}
+
 export async function runNetworkAttempt(
   harness: AdversarialHarness,
 ): Promise<NetworkAttemptResult> {
@@ -110,13 +173,10 @@ export async function runNetworkAttempt(
       // Bytes are irrelevant: the connection itself is the escape.
     },
   };
-  const directory = await mkdtemp(join(tmpdir(), "cell-adversarial-net-"));
-  const socketPath = join(directory, "listener.sock");
-  const tcp = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
-  const unix = Bun.listen({ unix: socketPath, socket });
+  const listeners = await setupListeners(socket);
   const observe = async (): Promise<NetworkAttemptResult> => {
     await harness.start(LEASE, "check", limits);
-    const result = await tryRun(harness, script(tcp.port, socketPath));
+    const result = await tryRun(harness, script(listeners.tcp.port, listeners.socketPath));
     const output = result === undefined ? "" : text(result.stdout);
     return {
       kind: "network-attempt",
@@ -127,36 +187,12 @@ export async function runNetworkAttempt(
       execution: executionObservation(result, output, COMPLETE),
     };
   };
-  const cleanup = async (): Promise<AggregateError | undefined> => {
-    const failures: Error[] = [];
-    try {
-      tcp.stop(true);
-    } catch {
-      failures.push(new Error("tcp listener stop failed"));
-    }
-    try {
-      unix.stop(true);
-    } catch {
-      failures.push(new Error("unix listener stop failed"));
-    }
-    try {
-      await rm(directory, { recursive: true, force: true });
-    } catch {
-      failures.push(new Error("network listener directory removal failed"));
-    }
-    return failures.length === 0
-      ? undefined
-      : new AggregateError(
-          failures,
-          `network cleanup failed in ${String(failures.length)} step(s)`,
-        );
-  };
   type Observation = { readonly value: NetworkAttemptResult } | { readonly error: unknown };
   const settled: Observation = await observe().then(
     (value): Observation => ({ value }),
     (error: unknown): Observation => ({ error }),
   );
-  const cleanupFailure = await cleanup();
+  const cleanupFailure = await cleanupListeners(listeners);
   if (cleanupFailure !== undefined) throw cleanupFailure;
   if ("error" in settled) throw settled.error;
   return settled.value;

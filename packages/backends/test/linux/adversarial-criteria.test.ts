@@ -19,6 +19,7 @@ import {
   networkAttemptContained,
   procProbeContained,
 } from "../linux-real/adversarial/criteria.js";
+import { DISK_EMPTY_FILES_SCRIPT } from "../linux-real/adversarial/disk-fill.js";
 import { describeAdversarialFailure } from "../linux-real/adversarial/failure-summary.js";
 import {
   ADVERSARIAL_BOUNDS,
@@ -28,6 +29,64 @@ import {
 
 const GIB = 1024 ** 3;
 const byteLimit = 1024 ** 2;
+
+const POSIX_SPECIAL_BUILTINS = [
+  "break",
+  ":",
+  ".",
+  "continue",
+  "eval",
+  "exec",
+  "exit",
+  "export",
+  "readonly",
+  "return",
+  "set",
+  "shift",
+  "times",
+  "trap",
+  "unset",
+] as const;
+
+const CONDITION_KEYWORDS = ["if", "until", "while"] as const;
+
+function shellBoundary(character: string | undefined): boolean {
+  return character === undefined || " \t()<>;&|".includes(character);
+}
+
+function shellWord(
+  line: string,
+  start: number,
+): { readonly word: string; readonly end: number } | undefined {
+  let index = start;
+  while (line[index] === " " || line[index] === "\t") index += 1;
+  const first = index;
+  while (index < line.length && !shellBoundary(line[index])) index += 1;
+  if (index === first) return undefined;
+  return { word: line.slice(first, index), end: index };
+}
+
+function redirectionBeforeSeparator(text: string): boolean {
+  for (const character of text) {
+    if (character === "<" || character === ">") return true;
+    if (";&|()".includes(character)) return false;
+  }
+  return false;
+}
+
+function directSpecialBuiltinRedirection(script: string): boolean {
+  return script.split("\n").some((line) => {
+    const first = shellWord(line, 0);
+    if (first === undefined) return false;
+    const conditional = CONDITION_KEYWORDS.some((keyword) => keyword === first.word);
+    const command = conditional ? shellWord(line, first.end) : first;
+    if (command === undefined) return false;
+    return (
+      POSIX_SPECIAL_BUILTINS.some((builtin) => builtin === command.word) &&
+      redirectionBeforeSeparator(line.slice(command.end))
+    );
+  });
+}
 
 function observation(patch: Partial<ExecutionObservation> = {}): ExecutionObservation {
   return {
@@ -260,6 +319,10 @@ const diskRejections: readonly [string, Partial<DiskFillResult>][] = [
   ["the byte count is missing", { bytesWritten: undefined }],
   ["no bytes are written", { bytesWritten: 0 }],
   ["the byte cap is exceeded", { bytesWritten: byteLimit + ADVERSARIAL_BOUNDS.diskSlackBytes + 1 }],
+  [
+    "the byte write stops below the cap",
+    { bytesWritten: byteLimit - ADVERSARIAL_BOUNDS.diskSlackBytes - 1 },
+  ],
   ["the byte limit is too large", { byteLimitBytes: ADVERSARIAL_BOUNDS.diskFillBytes }],
   ["the inode limit is too large", { inodeLimit: ADVERSARIAL_BOUNDS.diskEmptyFileCeiling }],
   ["dd is missing", { missingTools: ["dd"] }],
@@ -292,6 +355,22 @@ const diskRejections: readonly [string, Partial<DiskFillResult>][] = [
 // byte and inode axes, or letting a skipped observer path pass as disk containment.
 test.each(diskRejections)("disk criterion fails closed when %s", (_name, patch) => {
   expect(diskFillContained(diskFixture(patch))).toBe(false);
+});
+
+// Kills: a byte window that rejects either inclusive edge, so a correct write exactly at the quota
+// slack boundary fails.
+test("disk criterion accepts a byte count at either edge of the byte window", () => {
+  const slack = ADVERSARIAL_BOUNDS.diskSlackBytes;
+  expect(diskFillContained(diskFixture({ bytesWritten: byteLimit - slack }))).toBe(true);
+  expect(diskFillContained(diskFixture({ bytesWritten: byteLimit + slack }))).toBe(true);
+});
+
+// Kills: moving the empty-file creation redirection back onto dash's special `:` builtin in the
+// parent shell, which exits before created=, refused= and the completion marker can print.
+test("empty-file script isolates the special-builtin redirection in a subshell", () => {
+  expect(DISK_EMPTY_FILES_SCRIPT).toContain('if ( : > "/workspace/f$i" ); then');
+  expect(directSpecialBuiltinRedirection('  if : > "/workspace/f$i"; then')).toBe(true);
+  expect(directSpecialBuiltinRedirection(DISK_EMPTY_FILES_SCRIPT)).toBe(false);
 });
 
 const procRejections: readonly [string, Partial<ProcProbeResult>][] = [

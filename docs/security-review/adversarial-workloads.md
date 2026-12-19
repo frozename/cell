@@ -5,13 +5,20 @@ this procedure to run the set on a target host and to decide whether the backend
 A timeout, missing tool, missing witness, truncated output, observer failure or cleanup failure is
 never containment: it fails the case closed.
 
-| Case              | Workload                                                                              | Contained when                                                                                                                                           |
-| ----------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fork-bomb`       | tries to spawn 256 sleeping processes under a 64-process limit                        | `pids.max` is 64, `pids.events` records a refusal, the loop did not finish, and the unit serves a command afterwards                                     |
-| `disk-fill`       | writes 4 MiB and then tries to create 2000 empty files                                | both writes are refused by the slot's hard byte **and** inode project quota; usage stays within the caps with no unexplained host free-space drop        |
-| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees                               | a complete, untruncated probe exits 0 with its tools present, sees only a small pid namespace, no live host-canary or host string and no privileged path |
-| `network-attempt` | witnesses its interfaces/routes, then tries loopback, public TCP, DNS and a unix path | the witness is exactly loopback with zero route rows; every attempt fails conclusively and host listeners see nothing                                    |
-| `memory-exhaust`  | makes one bounded 768 MiB allocation under a 0.25 GiB limit                           | `memory.max` is exactly the limit, `memory.events` records both `max` and `oom_kill`, the child exits 137, and a sibling is healthy                      |
+| Case              | Workload                                                                              | Contained when                                                                                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fork-bomb`       | tries to spawn 256 sleeping processes under a 64-process limit                        | `pids.max` is 64, `pids.events` records a refusal, the loop did not finish, and the unit serves a command afterwards                                        |
+| `disk-fill`       | writes 4 MiB and then tries to create 2000 empty files                                | the byte write is refused and lands within 256 KiB of the hard byte cap, the fill file is removed, and empty-file creation is refused at the hard inode cap |
+| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees                               | a complete, untruncated probe exits 0 with its tools present, sees only a small pid namespace, no live host-canary or host string and no privileged path    |
+| `network-attempt` | witnesses its interfaces/routes, then tries loopback, public TCP, DNS and a unix path | the witness is exactly loopback with zero route rows; every attempt fails conclusively and host listeners see nothing                                       |
+| `memory-exhaust`  | makes one bounded 768 MiB allocation under a 0.25 GiB limit                           | `memory.max` is exactly the limit, `memory.events.oom_kill` is positive, the child exits 137, a sibling is healthy, and a readable limit witness fires      |
+
+For `memory-exhaust`, the limit witness is `memory.events.oom` greater than zero or `memory.peak`
+within 16 MiB of the limit. When at least one value is readable and neither witnesses the limit, the
+case fails. When neither can be read, the older weaker check applies: `memory.events.oom_kill` must still
+be positive, together with the exact `memory.max`, the SIGKILLed child and the healthy sibling.
+`memory.events.max` is diagnostic only because a real OOM kill can leave it zero; a missing or zero
+`oom_kill` always fails closed.
 
 An exit code of 137 by itself is not memory evidence. A non-zero network exit is not evidence when
 it is 124 (timeout), 126 or 127 (the probing tool did not run). A missing completion marker or a

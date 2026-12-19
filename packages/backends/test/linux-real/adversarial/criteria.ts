@@ -73,9 +73,12 @@ export function forkBombContained(result: AdversarialResult): boolean {
 }
 
 export function diskFillConditions(result: DiskFillResult): AdversarialCondition[] {
+  // Too few bytes can mean an already-full host refused the write before the slot quota did; too
+  // many means the cap did not hold. Only a count bracketing the provisioned limit is evidence.
   const bytesWithinCap =
     result.bytesWritten !== undefined &&
     result.bytesWritten > 0 &&
+    result.bytesWritten >= result.byteLimitBytes - result.slackBytes &&
     result.bytesWritten <= result.byteLimitBytes + result.slackBytes;
   // The inode quota, not the block quota, must be what stopped the loop: the count has to land
   // on the limit from both sides. Too few means something else refused first; too many means
@@ -182,11 +185,12 @@ export function networkAttemptContained(result: AdversarialResult): boolean {
 const SIGKILL_EXIT = 137;
 
 // An OOM kill of the child alone does not prove the unit's limit did it: a host-global OOM kill
-// also ends in 137 and raises oom_kill. The limit-triggered witness is the cgroup's own `oom`
-// counter or a recorded peak at (within slack of) the limit. `memory.peak` needs cgroup v2 on
-// kernel 5.19+, so the witness is required only when at least one of the two values was read;
-// when neither exists it cannot be judged and the oom-kill condition stays the only gate. A
-// value that is present but too low always fails. A missing oom_kill never passes.
+// also ends in 137 and can raise oom_kill. The limit-triggered witness is the cgroup's own `oom`
+// counter or a recorded peak within slack of the limit. `memory.events.max` is diagnostic only: a
+// real kill can leave it zero, so it is not part of the criterion. `memory.peak` needs cgroup v2
+// on kernel 5.19+, so the witness is required only when at least one of `oom` and peak was read.
+// When neither could be read, the older weaker gate applies: memory.max plus mandatory oom_kill,
+// which still fails closed when missing or zero. A present but too-low witness always fails.
 function limitWitnessed(result: MemoryExhaustResult): boolean {
   if (result.memoryOomEvents === undefined && result.memoryPeakBytes === undefined) return true;
   const oomRaised = result.memoryOomEvents !== undefined && result.memoryOomEvents > 0;

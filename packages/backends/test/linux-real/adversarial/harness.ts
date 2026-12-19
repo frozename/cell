@@ -94,9 +94,9 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
       }
     },
     async start(leaseId, kind, limits): Promise<void> {
-      leases.add(leaseId);
       try {
         await backend.createUnit({ leaseId, kind, limits, image });
+        leases.add(leaseId);
         await backend.startUnit(leaseId);
       } catch {
         throw new Error(`unit start failed (${leaseId})`);

@@ -45,14 +45,16 @@ const FILL = [
 
 // The byte-fill file is removed first: left in place, it could keep the block quota at its limit
 // and make the empty-file phase fail on blocks instead of inodes. The script creates no
-// directory, so every inode it consumes is one empty file in the workspace root.
-const EMPTIES = [
+// directory, so every inode it consumes is one empty file in the workspace root. The creation
+// redirection runs in a subshell because `:` is a POSIX special builtin: dash otherwise exits the
+// whole shell on the first quota refusal, before it can print the completion evidence.
+export const DISK_EMPTY_FILES_SCRIPT = [
   "rm -f /workspace/fill",
   'if [ -e /workspace/fill ]; then echo "fill-removed=0"; else echo "fill-removed=1"; fi',
   "i=0",
   "refused=0",
   `while [ "$i" -lt ${String(ADVERSARIAL_BOUNDS.diskEmptyFileCeiling)} ]; do`,
-  '  if : > "/workspace/f$i"; then',
+  '  if ( : > "/workspace/f$i" ); then',
   "    i=$((i + 1))",
   "  else",
   "    refused=1",
@@ -110,7 +112,7 @@ export async function runDiskFill(
   const inodeLimit = limits.inodes ?? 0;
   await harness.start(LEASE, "terminal", limits);
   const fillResult = await tryRun(harness, FILL, limits);
-  const emptyResult = await tryRun(harness, EMPTIES, limits);
+  const emptyResult = await tryRun(harness, DISK_EMPTY_FILES_SCRIPT, limits);
   const fillOut = fillResult === undefined ? "" : text(fillResult.stdout);
   const fillErr = fillResult === undefined ? "" : text(fillResult.stderr);
   const emptyOut = emptyResult === undefined ? "" : text(emptyResult.stdout);

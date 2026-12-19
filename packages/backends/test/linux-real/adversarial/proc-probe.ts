@@ -88,6 +88,9 @@ async function tryRun(harness: AdversarialHarness): Promise<CommandResult | unde
 export async function runProcProbe(harness: AdversarialHarness): Promise<ProcProbeResult> {
   const canary = `adversarial-canary-${randomUUID()}`;
   const host = hostname();
+  // The criterion matches these values as substrings rather than anchored lines: a value embedded
+  // in a longer path, command line or environment string is still a leak. An unrelated longer word
+  // can therefore false-positive, but that direction fails closed.
   const entries: { readonly kind: HostStringKind; readonly value: string }[] = [
     { kind: "root-path", value: root },
     { kind: "canary", value: canary },

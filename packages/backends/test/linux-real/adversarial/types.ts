@@ -165,13 +165,15 @@ export interface MemoryExhaustResult {
   /** The configured memory limit, and the unit's own memory.max read inside the same exec. */
   readonly memoryLimitBytes: number;
   readonly memoryMaxBytes: number | undefined;
-  /** The unit cgroup's memory.events `max` and `oom_kill` counters, read inside the same exec. */
+  /** Diagnostic only: a real OOM kill can leave the memory.events `max` counter at zero. */
   readonly memoryMaxEvents: number | undefined;
+  /** The memory.events `oom_kill` counter, which must be positive in every contained run. */
   readonly oomKillEvents: number | undefined;
   /**
    * The cgroup's own `oom` counter (the limit was hit and reclaim failed) and `memory.peak`, the
-   * highest usage it recorded. A host-global OOM kill raises neither past the limit; both are
-   * absent on a host that does not expose them.
+   * highest usage it recorded. When readable, a positive `oom` or a peak within slack of the
+   * limit distinguishes a limit-triggered kill from a host-global one; both are absent on a host
+   * that does not expose them.
    */
   readonly memoryOomEvents: number | undefined;
   readonly memoryPeakBytes: number | undefined;
