@@ -31,3 +31,46 @@ test("an unreachable node produces exit 75 and a transport DEFER verdict", async
     reason: "defer:transport",
   });
 });
+
+// Kills: removing the control deadline (a peer that accepts the connection and never answers would
+// hang the client) or retrying the acquire after it may have reached the node.
+test("a silent node is abandoned within the deadline after exactly one attempt", async () => {
+  let connections = 0;
+  const silent = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(): void {
+        connections += 1;
+      },
+      data: (): void => undefined,
+    },
+  });
+  try {
+    const output = recordOutput();
+    const deps = dependencies({
+      ...output.sinks,
+      control: createControl(
+        {
+          endpoint: `https://127.0.0.1:${String(silent.port)}`,
+          bearer: "",
+          spkiPin: `SHA256:${"A".repeat(43)}`,
+        },
+        { controlTimeoutMs: 300, acquireSlackMs: 300 },
+      ),
+    });
+    const started = performance.now();
+    const rc = await runClient(argv, deps);
+    // An acquire waits its 5000 ms request wait plus the slack, then gives up.
+    expect(performance.now() - started).toBeLessThan(9000);
+    expect(rc).toBe(75);
+    expect(output.stderr()).toBe(`${formatDeferMarker("transport")}\n`);
+    expect(interpretExit(rc, output.stderr(), "test")).toEqual({
+      ran: false,
+      reason: "defer:transport",
+    });
+    expect(connections).toBe(1);
+  } finally {
+    silent.stop(true);
+  }
+}, 20_000);
