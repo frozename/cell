@@ -29,7 +29,11 @@ export type NodeServiceDataPlaneConfig = {
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
   /** Production embedders must list live units at startup or crash-orphaned slots stay reserved. */
   liveLeaseIds?: () => ReadonlySet<string>;
-  /** Resolve the original storage owner, including for recovery and GC of older grants. */
+  /**
+   * Resolve the original storage owner, including for recovery and GC of older grants.
+   * Readiness treats object identity as backend identity: return the same object while the
+   * mechanism is unchanged; a replacement object neither shares nor inherits probe state.
+   */
   resolveBackend(flavour: Flavour, classId: string): IsolationBackend | undefined;
   describeDataPlane(flavour: Flavour, classId: string): NodeServiceDataPlaneConfig;
   hasMaintenanceGrant(clientId: string): boolean;

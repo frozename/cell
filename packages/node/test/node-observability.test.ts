@@ -1,4 +1,4 @@
-import type { BackendProbe } from "@cell/executor";
+import type { BackendProbe, IsolationBackend } from "@cell/executor";
 
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -125,18 +125,22 @@ test("concurrent readiness checks share a backend probe and refresh only after t
   const started = Promise.withResolvers<undefined>();
   let probes = 0;
   let now = 0;
+  const replacements = new WeakMap<IsolationBackend, IsolationBackend>();
   const resolve: NodeServiceDependencies["resolveBackend"] = (flavour, classId) => {
     const backend = deps.resolveBackend(flavour, classId);
-    return backend === undefined
-      ? undefined
-      : {
-          ...backend,
-          probe(): Promise<BackendProbe> {
-            probes += 1;
-            started.resolve(undefined);
-            return probes === 1 ? first.promise : Promise.reject(new Error("probe failed"));
-          },
-        };
+    if (backend === undefined) return undefined;
+    const existing = replacements.get(backend);
+    if (existing !== undefined) return existing;
+    const replacement = {
+      ...backend,
+      probe(): Promise<BackendProbe> {
+        probes += 1;
+        started.resolve(undefined);
+        return probes === 1 ? first.promise : Promise.reject(new Error("probe failed"));
+      },
+    };
+    replacements.set(backend, replacement);
+    return replacement;
   };
   const health = createHealth(
     () => deps.admission.catalogue(),
@@ -159,28 +163,40 @@ test("concurrent readiness checks share a backend probe and refresh only after t
   now = 10;
   expect(await health()).toEqual({ live: true, ready: false, reason: "backend-unavailable" });
   expect(probes).toBe(2);
+  expect(await health()).toEqual({ live: true, ready: false, reason: "backend-unavailable" });
+  expect(probes).toBe(2);
   closed.abort();
   expect(await health()).toEqual({ live: false, ready: false, reason: "closed" });
 });
 
-// Kills: relying on cached backend success when a required table or column is missing, the schema version is invalid, or the journal cannot be written.
+// Kills: relying on cached backend success when a required table, column, index or trigger is missing, the schema version is invalid, or the journal cannot be written.
 test.each([
   "DROP TABLE leases",
   "DROP TABLE events",
   "DROP TABLE dependency_quarantine",
   "ALTER TABLE workspaces DROP COLUMN manifest",
+  "DROP INDEX occupied_slots",
+  "DROP TRIGGER require_workspace_owner",
   "PRAGMA user_version = 0",
   "CREATE TRIGGER block_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'blocked'); END",
 ])("readiness fails closed after %s", async (sql) => {
   using file = temporaryDatabase();
   const f = configure(file.path);
+  const replacements = new WeakMap<IsolationBackend, IsolationBackend>();
   const service = await createNodeService({
     ...f.deps,
     resolveBackend(flavour, classId): ReturnType<typeof f.deps.resolveBackend> {
       const backend = f.deps.resolveBackend(flavour, classId);
-      return backend === undefined
-        ? undefined
-        : { ...backend, probe: () => Promise.resolve({ available: true, detail: "available" }) };
+      if (backend === undefined) return undefined;
+      const existing = replacements.get(backend);
+      if (existing !== undefined) return existing;
+      const replacement = {
+        ...backend,
+        probe: (): Promise<BackendProbe> =>
+          Promise.resolve({ available: true, detail: "available" }),
+      };
+      replacements.set(backend, replacement);
+      return replacement;
     },
   });
   try {
@@ -256,6 +272,48 @@ test("rollback diagnostics go only to configured callbacks", () => {
     expect(warn).not.toHaveBeenCalled();
   } finally {
     warn.mockRestore();
+  }
+});
+
+async function settleWithinMillisecond<T>(operation: Promise<T>): Promise<"settled" | "blocked"> {
+  return await Promise.race([
+    operation.then((): "settled" => "settled"),
+    Bun.sleep(1).then((): "blocked" => "blocked"),
+  ]);
+}
+
+// Kills: awaiting asynchronous sink delivery in a committed lease operation or surfacing its completion as the operation's failure.
+test("a slow asynchronous log sink neither blocks nor fails lease operations", async () => {
+  using db = temporaryDatabase();
+  const f = configure(db.path);
+  const gates: ReturnType<typeof Promise.withResolvers<undefined>>[] = [];
+  const releaseSinks = (): void => {
+    for (const gate of gates) gate.resolve(undefined);
+  };
+  const service = await createNodeService({
+    ...f.deps,
+    onLog(): Promise<void> {
+      const gate = Promise.withResolvers<undefined>();
+      gates.push(gate);
+      return gate.promise;
+    },
+  });
+  try {
+    const acquisition = lease(service, f);
+    const acquireOutcome = await settleWithinMillisecond(acquisition);
+    if (acquireOutcome === "blocked") releaseSinks();
+    const granted = await acquisition;
+    expect(acquireOutcome).toBe("settled");
+
+    const releasing = service.control.release(f.base.auth({ leaseId: granted.leaseId }));
+    const releaseOutcome = await settleWithinMillisecond(releasing);
+    if (releaseOutcome === "blocked") releaseSinks();
+    expect(data(await releasing)).toEqual({ released: true });
+    expect(releaseOutcome).toBe("settled");
+    expect(gates.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    releaseSinks();
+    await service.close();
   }
 });
 

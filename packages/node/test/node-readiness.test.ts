@@ -9,6 +9,8 @@ import { temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
 
 type OfferedClass = AdmissionCatalogue["classes"][number];
+type Flavour = IsolationBackend["flavour"];
+type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
 
 function backendOffers(path: string): {
   backend: IsolationBackend;
@@ -36,9 +38,39 @@ function backendOffers(path: string): {
   };
 }
 
+function wrapBackend(
+  backend: IsolationBackend,
+  flavour: Flavour,
+  probe: () => Promise<BackendProbe>,
+): IsolationBackend {
+  return { ...backend, flavour, probe };
+}
+
+function manualDeadlines(expectedMs: number): {
+  deadlines: Set<() => void>;
+  schedule: ScheduleDeadline;
+} {
+  const deadlines = new Set<() => void>();
+  return {
+    deadlines,
+    schedule(expire, ms): () => void {
+      expect(ms).toBe(expectedMs);
+      deadlines.add(expire);
+      return (): void => {
+        deadlines.delete(expire);
+      };
+    },
+  };
+}
+
+function expireAll(deadlines: ReadonlySet<() => void>): void {
+  for (const expire of [...deadlines]) expire();
+}
+
 const available = { available: true, detail: "available" } as const;
 const unavailable = { available: false, detail: "unavailable" } as const;
 const notReady = { live: true, ready: false, reason: "backend-unavailable" } as const;
+const probeRunning = { live: true, ready: false, reason: "backend-probe-running" } as const;
 
 // Kills: treating an old catalogue's pending or cached success as proof that its replacement is available.
 test.each([false, true])("readiness follows a replacement offer (overlap: %s)", async (overlap) => {
@@ -47,8 +79,23 @@ test.each([false, true])("readiness follows a replacement offer (overlap: %s)", 
   const linuxProbe = Promise.withResolvers<BackendProbe>();
   const started = Promise.withResolvers<undefined>();
   const darwinProbe = Promise.withResolvers<BackendProbe>();
+  const backends = new Map<Flavour, IsolationBackend>();
   let classes = [linux];
   let darwinProbes = 0;
+  const resolve = (flavour: Flavour): IsolationBackend => {
+    const existing = backends.get(flavour);
+    if (existing !== undefined) return existing;
+    const created = wrapBackend(backend, flavour, (): Promise<BackendProbe> => {
+      if (flavour === "linux-container") {
+        started.resolve(undefined);
+        return linuxProbe.promise;
+      }
+      darwinProbes += 1;
+      return darwinProbe.promise;
+    });
+    backends.set(flavour, created);
+    return created;
+  };
   const health = createHealth(
     (): AdmissionCatalogue => ({
       ...catalogue,
@@ -57,18 +104,7 @@ test.each([false, true])("readiness follows a replacement offer (overlap: %s)", 
         classes.some((offered) => offered.flavours.includes(flavour)),
       ),
     }),
-    (flavour): IsolationBackend => ({
-      ...backend,
-      flavour,
-      probe(): Promise<BackendProbe> {
-        if (flavour === "linux-container") {
-          started.resolve(undefined);
-          return linuxProbe.promise;
-        }
-        darwinProbes += 1;
-        return darwinProbe.promise;
-      },
-    }),
+    resolve,
     new AbortController().signal,
     () => true,
   );
@@ -85,52 +121,192 @@ test.each([false, true])("readiness follows a replacement offer (overlap: %s)", 
   expect(darwinProbes).toBe(1);
 });
 
-// Kills: waiting for every probe before reporting ready, never expiring a wedged probe, or reusing it after timeout.
-test("a wedged backend neither delays another backend's success nor poisons later scrapes", async () => {
+// Kills: starting another probe for each timed-out scrape, or discarding the probe verdict that settles later.
+test("scrape deadlines neither duplicate nor abandon an in-flight backend probe", async () => {
   using file = temporaryDatabase();
-  const { backend, linux, darwin, catalogue } = backendOffers(file.path);
-  const hung = Promise.withResolvers<BackendProbe>();
-  const deadlines = new Set<() => void>();
-  let now = 0;
-  let linuxProbes = 0;
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const probe = Promise.withResolvers<BackendProbe>();
+  const { deadlines, schedule } = manualDeadlines(100);
+  let probes = 0;
+  let inFlight = 0;
+  let mostInFlight = 0;
+  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    probes += 1;
+    inFlight += 1;
+    mostInFlight = Math.max(mostInFlight, inFlight);
+    return probe.promise.finally((): void => {
+      inFlight -= 1;
+    });
+  });
   const health = createHealth(
-    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux, darwin] }),
-    (flavour): IsolationBackend => ({
-      ...backend,
-      flavour,
-      probe(): Promise<BackendProbe> {
-        if (flavour === "darwin-native") {
-          return Promise.resolve(now === 0 ? available : unavailable);
-        }
-        linuxProbes += 1;
-        return linuxProbes === 1 ? hung.promise : Promise.resolve(available);
-      },
-    }),
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
     new AbortController().signal,
     () => true,
     {
-      now: () => now,
-      probeTtlMs: 10,
       probeTimeoutMs: 100,
-      scheduleProbeDeadline(expire, ms): () => void {
-        expect(ms).toBe(100);
-        deadlines.add(expire);
-        return (): void => {
-          deadlines.delete(expire);
-        };
-      },
+      scheduleProbeDeadline: schedule,
     },
   );
-  expect(await Promise.race([health(), Bun.sleep(1)])).toEqual({ live: true, ready: true });
-  expect(deadlines.size).toBe(1);
-  now = 10;
+  const first = health();
+  const second = health();
+  expect(deadlines.size).toBe(2);
+  expireAll(deadlines);
+  expect(await first).toEqual(probeRunning);
+  expect(await second).toEqual(probeRunning);
+  expect({ probes, mostInFlight }).toEqual({ probes: 1, mostInFlight: 1 });
+  probe.resolve(available);
+  await probe.promise;
+  await Bun.sleep(0);
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect({ probes, mostInFlight }).toEqual({ probes: 1, mostInFlight: 1 });
+});
+
+// Kills: accepting a probe from a backend object after its offering has been replaced with another object.
+test("a late verdict does not transfer to a replacement backend object", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const originalProbe = Promise.withResolvers<BackendProbe>();
+  const started = Promise.withResolvers<undefined>();
+  let replacement = false;
+  let originalProbes = 0;
+  let replacementProbes = 0;
+  const original = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    originalProbes += 1;
+    started.resolve(undefined);
+    return originalProbe.promise;
+  });
+  const replaced = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    replacementProbes += 1;
+    return Promise.resolve(unavailable);
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => (replacement ? replaced : original),
+    new AbortController().signal,
+    () => true,
+  );
   const pending = health();
-  expect(await Promise.race([pending, Bun.sleep(1)])).toBeUndefined();
-  expect(linuxProbes).toBe(1);
-  const expirations = [...deadlines];
-  for (const expire of expirations) expire();
-  expect(await Promise.race([pending, Bun.sleep(1)])).toEqual(notReady);
+  await started.promise;
+  replacement = true;
+  originalProbe.resolve(available);
+  expect(await pending).toEqual(notReady);
+  expect({ originalProbes, replacementProbes }).toEqual({
+    originalProbes: 1,
+    replacementProbes: 0,
+  });
+  expect(await health()).toEqual(notReady);
+  expect(replacementProbes).toBe(1);
+});
+
+// Kills: probing the same resolved backend object once per class instead of coalescing its probe state.
+test("classes sharing one backend object share its probe", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const second = { ...linux, id: "second" };
+  let probes = 0;
+  const shared = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    probes += 1;
+    return Promise.resolve(available);
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux, second] }),
+    (): IsolationBackend => shared,
+    new AbortController().signal,
+    () => true,
+  );
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect(probes).toBe(1);
+});
+
+// Kills: retaining a verdict after an evaluation in which its offering was absent from the catalogue.
+test("a verdict is invalidated when its offering leaves the catalogue", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  let classes: OfferedClass[] = [linux];
+  let probes = 0;
+  const shared = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    probes += 1;
+    return Promise.resolve(available);
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes }),
+    () => shared,
+    new AbortController().signal,
+    () => true,
+  );
+  expect(await health()).toEqual({ live: true, ready: true });
+  classes = [];
+  expect(await health()).toEqual(notReady);
+  classes = [linux];
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect(probes).toBe(2);
+});
+
+// Kills: letting one offering's cached verdict prove its replacement ready only because both resolve the same backend object.
+test("a cached verdict does not transfer to a replacement offering", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const replacement = { ...linux, id: "replacement" };
+  let classes = [linux];
+  let probes = 0;
+  const shared = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    probes += 1;
+    return Promise.resolve(available);
+  });
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes }),
+    () => shared,
+    new AbortController().signal,
+    () => true,
+  );
+  expect(await health()).toEqual({ live: true, ready: true });
+  classes = [replacement];
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect(probes).toBe(2);
+});
+
+// Kills: re-probing a wedged backend on every scrape, or reporting its in-flight probe as a negative verdict.
+test("a wedged backend neither delays another backend nor piles up probes", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, darwin, catalogue } = backendOffers(file.path);
+  const hung = Promise.withResolvers<BackendProbe>();
+  const { deadlines, schedule } = manualDeadlines(100);
+  let linuxProbes = 0;
+  let darwinProbes = 0;
+  let darwinAvailable = true;
+  const backends = new Map<Flavour, IsolationBackend>();
+  const resolve = (flavour: Flavour): IsolationBackend => {
+    const existing = backends.get(flavour);
+    if (existing !== undefined) return existing;
+    const created = wrapBackend(backend, flavour, (): Promise<BackendProbe> => {
+      if (flavour === "linux-container") {
+        linuxProbes += 1;
+        return hung.promise;
+      }
+      darwinProbes += 1;
+      return Promise.resolve(darwinAvailable ? available : unavailable);
+    });
+    backends.set(flavour, created);
+    return created;
+  };
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux, darwin] }),
+    resolve,
+    new AbortController().signal,
+    () => true,
+    {
+      probeTtlMs: 0,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  expect(await health()).toEqual({ live: true, ready: true });
   expect(deadlines.size).toBe(0);
-  expect(await Promise.race([health(), Bun.sleep(1)])).toEqual({ live: true, ready: true });
-  expect(linuxProbes).toBe(2);
+  darwinAvailable = false;
+  const scrapes = [health(), health(), health()];
+  expect(deadlines.size).toBe(3);
+  expireAll(deadlines);
+  expect(await Promise.all(scrapes)).toEqual([probeRunning, probeRunning, probeRunning]);
+  expect({ linuxProbes, darwinProbes }).toEqual({ linuxProbes: 1, darwinProbes: 2 });
 });

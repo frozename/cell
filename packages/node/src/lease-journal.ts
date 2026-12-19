@@ -97,6 +97,11 @@ function deliver(action: () => unknown): void {
   }
 }
 
+/**
+ * @param sink Delivery is fire-and-forget: asynchronous deliveries run concurrently and may
+ * complete out of order. A sink that needs ordering must serialise writes itself; every line
+ * carries its own `atS` timestamp. Sink failures are isolated from lease operations.
+ */
 export function createNodeLogger(
   node: string,
   sink?: (line: string) => void | PromiseLike<void>,

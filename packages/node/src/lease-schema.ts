@@ -185,22 +185,48 @@ function tableColumns(db: Database): Set<string> {
   );
 }
 
-let requiredColumns: ReadonlySet<string> | undefined;
+function schemaObjects(db: Database): Set<string> {
+  const objects = db.query<{ objectType: string; objectName: string; tableName: string }, []>(`
+    SELECT type AS objectType, name AS objectName, tbl_name AS tableName
+    FROM sqlite_master
+    WHERE type IN ('table', 'index', 'trigger')
+      AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+      AND name NOT LIKE 'sqlite\\_autoindex\\_%' ESCAPE '\\'
+  `);
+  return new Set(
+    objects
+      .all()
+      .map(({ objectType, objectName, tableName }) =>
+        JSON.stringify([objectType, objectName, tableName]),
+      ),
+  );
+}
 
-function expectedColumns(): ReadonlySet<string> {
+type ExpectedSchema = {
+  readonly columns: ReadonlySet<string>;
+  readonly objects: ReadonlySet<string>;
+};
+
+let requiredSchema: ExpectedSchema | undefined;
+
+function expectedSchema(): ExpectedSchema {
   // Let SQLite apply renames and rebuilds rather than duplicating the final schema.
   using reference = new Database(":memory:", { strict: true });
   reference.run("PRAGMA foreign_keys = ON");
   migrate(reference);
-  return tableColumns(reference);
+  return { columns: tableColumns(reference), objects: schemaObjects(reference) };
 }
 
 export function hasLeaseSchema(db: Database): boolean {
   if (schemaVersion(db) !== LEASE_SCHEMA_VERSION) return false;
-  requiredColumns ??= expectedColumns();
-  const actual = tableColumns(db);
-  for (const column of requiredColumns) {
-    if (!actual.has(column)) return false;
+  requiredSchema ??= expectedSchema();
+  const actualColumns = tableColumns(db);
+  for (const column of requiredSchema.columns) {
+    if (!actualColumns.has(column)) return false;
+  }
+  const actualObjects = schemaObjects(db);
+  for (const object of requiredSchema.objects) {
+    if (!actualObjects.has(object)) return false;
   }
   return true;
 }
