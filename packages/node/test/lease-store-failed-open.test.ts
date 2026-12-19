@@ -36,7 +36,7 @@ const MANY_ROWS = 600;
 // Leaves a main file whose last page belongs to a non-root b-tree page of the leases table or its
 // indexes, plus a valid uncheckpointed WAL that only touches the small `retired` table.
 async function stageWalDatabase(source: string, target: string): Promise<void> {
-  new LeaseStore(source, () => 100).close();
+  new LeaseStore(source, (): number => 100).close();
   const db = new Database(source, { strict: true });
   try {
     db.run("PRAGMA wal_autocheckpoint = 0");
@@ -46,9 +46,13 @@ async function stageWalDatabase(source: string, target: string): Promise<void> {
          maxTtlS, lastActivityS, state, workspaceOwned
        ) VALUES (?1, 'client', 'check', 'x', 'pool', ?2, 1, 100, 0, 1, 1, 0, 'released', 1)`,
     );
-    db.transaction((): void => {
-      for (let i = 0; i < MANY_ROWS; i += 1) insert.run(`seed-${String(i)}`, "s".repeat(200));
-    })();
+    try {
+      db.transaction((): void => {
+        for (let i = 0; i < MANY_ROWS; i += 1) insert.run(`seed-${String(i)}`, "s".repeat(200));
+      })();
+    } finally {
+      insert.finalize();
+    }
     db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     db.run("INSERT INTO retired (pool, slot, reason, atS) VALUES ('pool', 'retired', 'test', 0)");
     await copyFile(source, target);
@@ -71,14 +75,17 @@ async function damageLastPage(path: string): Promise<void> {
 
 async function snapshot(dir: string): Promise<{ name: string; bytes: Buffer }[]> {
   // Even a readonly WAL reader can update or recreate SQLite's shared-memory index.
-  const names = (await readdir(dir)).filter((name) => !name.endsWith("-shm")).sort();
+  const names = (await readdir(dir)).filter((name): boolean => !name.endsWith("-shm")).sort();
   return await Promise.all(
-    names.map(async (name) => ({ name, bytes: await readFile(join(dir, name)) })),
+    names.map(async (name): Promise<{ name: string; bytes: Buffer }> => ({
+      name,
+      bytes: await readFile(join(dir, name)),
+    })),
   );
 }
 
 // Kills: opening writable or checkpointing the crashed WAL before rejecting a damaged database.
-test("a failed lease database open preserves the crash files", async () => {
+test("a failed lease database open preserves the crash files", async (): Promise<void> => {
   const dir = await mkdtemp(join(tmpdir(), "cell-lease-failed-open-"));
   try {
     const path = join(dir, "leases.sqlite");
@@ -90,8 +97,8 @@ test("a failed lease database open preserves the crash files", async () => {
     try {
       new LeaseStore(
         path,
-        () => 100,
-        () => new Set(["crashed-lease"]),
+        (): number => 100,
+        (): ReadonlySet<string> => new Set(["crashed-lease"]),
       ).close();
     } catch (error) {
       failure = error;
@@ -108,12 +115,12 @@ test("a failed lease database open preserves the crash files", async () => {
 });
 
 // Kills: refusing an intact crashed WAL database or dropping its committed lease frames.
-test("a healthy crashed lease database recovers the lease from its WAL", async () => {
+test("a healthy crashed lease database recovers the lease from its WAL", async (): Promise<void> => {
   const dir = await mkdtemp(join(tmpdir(), "cell-lease-crash-recovery-"));
   try {
     const path = join(dir, "leases.sqlite");
     await crashWithLease(path);
-    const store = new LeaseStore(path, () => 100);
+    const store = new LeaseStore(path, (): number => 100);
     try {
       expect(store.lookupLease("crashed-lease")).toMatchObject({
         state: "active",
@@ -129,7 +136,7 @@ test("a healthy crashed lease database recovers the lease from its WAL", async (
 
 // Kills: validating only that the root pages and a trivial query work, so damage in a non-root
 // b-tree page slips past to a writable open that checkpoints the WAL.
-test("a lease database damaged below its b-tree roots is refused without changing its files", async () => {
+test("a lease database damaged below its b-tree roots is refused without changing its files", async (): Promise<void> => {
   const dir = await mkdtemp(join(tmpdir(), "cell-lease-leaf-damage-"));
   try {
     const source = join(dir, "source");
@@ -141,19 +148,68 @@ test("a lease database damaged below its b-tree roots is refused without changin
     await damageLastPage(path);
     {
       using reader = new Database(path, { readonly: true, strict: true });
-      expect(reader.query("SELECT * FROM leases LIMIT 0").all()).toEqual([]);
+      const probe = reader.query("SELECT * FROM leases LIMIT 0");
+      try {
+        expect(probe.all()).toEqual([]);
+      } finally {
+        probe.finalize();
+      }
     }
     const before = await snapshot(target);
 
     let failure: unknown;
     try {
-      new LeaseStore(path, () => 100).close();
+      new LeaseStore(path, (): number => 100).close();
     } catch (error) {
       failure = error;
     }
     expect(failure).toBeInstanceOf(Error);
     expect(failure).toMatchObject({ code: "SQLITE_CORRUPT" });
     expect(await snapshot(target)).toEqual(before);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: leaking the writable handle when a failure after validation, here the live lease listing,
+// aborts the LeaseStore constructor, or losing the committed WAL frames on that path. The close
+// checkpoints the crashed WAL into the main file (a drained -wal is the proof that the last
+// connection closed), so the files are not byte-identical: only refused databases are.
+test("a failure after validation closes the handle and keeps the committed lease state", async (): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-lease-post-validation-"));
+  try {
+    const path = join(dir, "leases.sqlite");
+    await crashWithLease(path);
+
+    let failure: unknown;
+    try {
+      new LeaseStore(
+        path,
+        (): number => 100,
+        (): ReadonlySet<string> => {
+          throw new Error("backend listing failed");
+        },
+      ).close();
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toMatchObject({ message: "backend listing failed" });
+    const walSize = (await readdir(dir)).includes("leases.sqlite-wal")
+      ? (await readFile(`${path}-wal`)).length
+      : 0;
+    expect(walSize).toBe(0);
+
+    {
+      using reader = new Database(path, { readonly: true, strict: true });
+      const query = reader.query<{ state: string }, [string]>(
+        "SELECT state FROM leases WHERE id = ?",
+      );
+      try {
+        expect(query.get("crashed-lease")).toEqual({ state: "active" });
+      } finally {
+        query.finalize();
+      }
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

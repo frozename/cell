@@ -6,7 +6,19 @@ import { retryBusy } from "./lease-transactions.js";
 
 const SQLITE_CORRUPT = 11;
 const SQLITE_CANTOPEN = 14;
-const SQLITE_READONLY = 8;
+// SQLITE_READONLY extended with the ROLLBACK subcode (8 | 3 << 8): a readonly connection met a hot
+// rollback journal. Every other READONLY code (a read-only file system, a lost lock, a moved
+// database) is not recoverable by a writable open and must fail closed.
+const SQLITE_READONLY_ROLLBACK = 776;
+const SQLITE_READONLY_ROLLBACK_CODE = "SQLITE_READONLY_ROLLBACK";
+
+export function isHotJournalError(error: unknown): boolean {
+  return (
+    error instanceof SQLiteError &&
+    error.errno === SQLITE_READONLY_ROLLBACK &&
+    error.code === SQLITE_READONLY_ROLLBACK_CODE
+  );
+}
 
 // A file that exists but holds no bytes is a truncated or stray store, not a first provisioning:
 // an absent path is the only case that may create one. The size is read from the filesystem
@@ -22,9 +34,10 @@ function refuseEmptyFile(path: string): void {
   }
 }
 
-function validateExistingDatabase(path: string): void {
+// Returns true when a hot rollback journal kept the readonly reader from validating the file.
+function validateExistingDatabase(path: string): boolean {
   if (path === ":memory:" || path === "") {
-    return;
+    return false;
   }
   let reader: Database;
   try {
@@ -32,7 +45,7 @@ function validateExistingDatabase(path: string): void {
   } catch (error) {
     // A readonly open cannot create a database. Let the normal create path
     // handle CANTOPEN, including its usual error on inaccessible paths.
-    if (error instanceof SQLiteError && (error.errno & 0xff) === SQLITE_CANTOPEN) return;
+    if (error instanceof SQLiteError && (error.errno & 0xff) === SQLITE_CANTOPEN) return false;
     throw error;
   }
   // A writable close can checkpoint the WAL even after initialization fails.
@@ -41,11 +54,12 @@ function validateExistingDatabase(path: string): void {
   using db = reader;
   try {
     validateOpenedDatabase(db, path);
+    return false;
   } catch (error) {
     // A hot rollback journal makes the readonly reader fail with SQLITE_READONLY_ROLLBACK:
     // it cannot validate until a writable open rolls the journal back, which is recovery, not
     // corruption. Every other error propagates.
-    if (error instanceof SQLiteError && (error.errno & 0xff) === SQLITE_READONLY) return;
+    if (isHotJournalError(error)) return true;
     throw error;
   }
 }
@@ -58,15 +72,23 @@ function validateOpenedDatabase(db: Database, path: string): void {
       db.query("SELECT * FROM leases LIMIT 0").all();
     }
   });
+  assertQuickCheck(db);
+}
+
+function assertQuickCheck(db: Database): void {
   const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check(1)");
-  const result = retryBusy(() => check.get());
-  if (result?.quick_check !== "ok") {
-    // quick_check can report corruption in a result row instead of raising it.
-    // bun:sqlite does not let callers construct its own error class, so mirror its shape.
-    throw Object.assign(new Error("database disk image is malformed"), {
-      code: "SQLITE_CORRUPT",
-      errno: SQLITE_CORRUPT,
-    });
+  try {
+    const result = retryBusy(() => check.get());
+    if (result?.quick_check !== "ok") {
+      // quick_check can report corruption in a result row instead of raising it.
+      // bun:sqlite does not let callers construct its own error class, so mirror its shape.
+      throw Object.assign(new Error("database disk image is malformed"), {
+        code: "SQLITE_CORRUPT",
+        errno: SQLITE_CORRUPT,
+      });
+    }
+  } finally {
+    check.finalize();
   }
 }
 
@@ -79,9 +101,13 @@ function validateOpenedDatabase(db: Database, path: string): void {
  * `LeaseStore` constructor after this function returns (for example `restart()` throwing): the
  * constructor closes the writable handle, which may checkpoint the WAL.
  *
- * A hot rollback journal cannot be validated read-only (SQLite reports `SQLITE_READONLY_ROLLBACK`,
- * errno low byte 8). That is crash recovery, not corruption, so the open falls through to the
- * writable open, which rolls the journal back. Every other validation error propagates.
+ * A hot rollback journal cannot be validated read-only (SQLite reports exactly
+ * `SQLITE_READONLY_ROLLBACK`, errno 776). That is crash recovery, not corruption, so the open
+ * falls through to the writable open, which rolls the journal back. The rolled-back file is then
+ * re-validated with `quick_check` before `migrate` writes to it; a file that is corrupt beyond
+ * what the journal restores is refused with `SQLITE_CORRUPT`, but the rollback itself has already
+ * happened. Every other validation error, including every other `SQLITE_READONLY` extended code,
+ * propagates.
  *
  * Concurrent first starts are unsupported. The writable open creates the zero-byte file before
  * `migrate` writes page 1, so a second process that starts in that window sees an empty file and
@@ -95,10 +121,11 @@ function validateOpenedDatabase(db: Database, path: string): void {
  * 3. Restart the node, which provisions a fresh store.
  */
 export function openLeaseDatabase(path: string): Database {
-  validateExistingDatabase(path);
+  const recovering = validateExistingDatabase(path);
   const db = new Database(path, { create: true, strict: true });
   try {
     db.run("PRAGMA busy_timeout = 100");
+    if (recovering) assertQuickCheck(db);
     db.run("PRAGMA foreign_keys = ON");
     migrate(db);
     retryBusy(() => db.run("PRAGMA journal_mode = WAL"));
