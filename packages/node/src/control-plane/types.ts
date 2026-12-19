@@ -84,6 +84,8 @@ export type ControlPlaneDependencies = {
   maxStreamS?: number;
   /** Sweep releases a grant that has not bound exec verbs by this age. Defaults to 60 seconds. */
   unconfirmedGraceS?: number;
+  /** Optional sink for schema-validated JSON logs; asynchronous delivery is not awaited. */
+  onLog?(line: string): void | PromiseLike<void>;
   onDiagnostic?(diagnostic: { kind: "acquire-rollback-failed"; leaseId: string }): void;
 };
 

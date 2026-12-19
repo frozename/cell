@@ -12,6 +12,8 @@ import type {
   DependencyRetentionOwner,
 } from "../dependency-collection.js";
 import type { WorkspaceRetentionPolicy } from "../workspace-gc.js";
+import type { NodeHealth } from "./health.js";
+import type { NodeSnapshot } from "./observations.js";
 import type { WorkspaceAdoptEvent, WorkspaceReuseStorageGate } from "./workspace-adopt.js";
 import type { WorkspaceReuse } from "./workspace-provision.js";
 
@@ -27,7 +29,11 @@ export type NodeServiceDataPlaneConfig = {
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
   /** Production embedders must list live units at startup or crash-orphaned slots stay reserved. */
   liveLeaseIds?: () => ReadonlySet<string>;
-  /** Resolve the original storage owner, including for recovery and GC of older grants. */
+  /**
+   * Resolve the original storage owner, including for recovery and GC of older grants.
+   * Readiness treats object identity as backend identity: return the same object while the
+   * mechanism is unchanged; a replacement object neither shares nor inherits probe state.
+   */
   resolveBackend(flavour: Flavour, classId: string): IsolationBackend | undefined;
   describeDataPlane(flavour: Flavour, classId: string): NodeServiceDataPlaneConfig;
   hasMaintenanceGrant(clientId: string): boolean;
@@ -59,6 +65,10 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
 
 export type NodeService = {
   readonly control: ControlPlane;
+  /** Process-local, cumulative observations. Scraping does not probe or reset them. */
+  snapshot(): NodeSnapshot;
+  /** Advisory readiness and liveness; this does not gate requests. */
+  health(): Promise<NodeHealth>;
   /** Until runtime rehydration lands, a restored workspace alone cannot serve probe or workspace operations. */
   handle(input: Omit<HandleDataPlaneInput, "deps">): Promise<number>;
   readonly collectDependencies?: (minimumAgeS: number) => Promise<DependencyCollectionResult>;
