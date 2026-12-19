@@ -186,6 +186,7 @@ test.each([
   "DROP TRIGGER require_workspace_owner",
   "PRAGMA user_version = 0",
   "CREATE TRIGGER block_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+  "CREATE TRIGGER ignore_events BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END",
 ])("readiness fails closed after %s", async (sql) => {
   using file = temporaryDatabase();
   const f = configure(file.path);

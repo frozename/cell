@@ -119,6 +119,12 @@ const incompatibleShapes = [
       ) STRICT;
     `,
   },
+  {
+    kind: "an unexpected events trigger",
+    sql: `
+      CREATE TRIGGER ignore_events BEFORE INSERT ON events BEGIN SELECT RAISE(IGNORE); END;
+    `,
+  },
 ] as const;
 
 // Kills: comparing only object and column names, so semantic index, trigger or column drift still passes the schema probe.
@@ -177,6 +183,15 @@ test("the lease write probe reuses a fresh verdict while the schema is unchanged
   } finally {
     locker.run("ROLLBACK");
   }
+});
+
+// Kills: treating an events trigger that suppresses the probe row as a writable schema.
+test("the lease write probe requires the row it inserts", () => {
+  using db = schemaDatabase();
+  db.run(`CREATE TRIGGER ignore_health_probe BEFORE INSERT ON events WHEN NEW.client = 'health'
+    BEGIN SELECT RAISE(IGNORE); END`);
+  const probe = createLeaseStateProbe({ now: () => 0 });
+  expect(outcome(() => probe(db))).toBe(false);
 });
 
 // Kills: keying the schema-fingerprint cache only by user_version, so a schema change at head passes stale metadata.

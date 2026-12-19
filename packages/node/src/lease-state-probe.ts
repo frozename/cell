@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 
 import { INSERT_LEASE_EVENT } from "./lease-events-sql.js";
-import { LEASE_SCHEMA_VERSION, migrate, schemaVersion } from "./lease-schema.js";
+import { LEASE_SCHEMA_VERSION, migrate, parseEvent, schemaVersion } from "./lease-schema.js";
 
 const SQL_WHITESPACE = /\s/;
 const SQL_SINGLE_CHARACTER_TOKENS = new Set([
@@ -326,19 +326,27 @@ function objectFingerprint(db: Database, object: ObjectRow): string {
   return JSON.stringify([...identity, normalizedSql(object.sql ?? "")]);
 }
 
-function schemaObjects(db: Database): Set<string> {
-  const objects = db.query<ObjectRow, []>(`
-    SELECT type AS objectType, name AS objectName, tbl_name AS tableName, sql
-    FROM sqlite_master
-    WHERE type IN ('table', 'index', 'trigger')
-      AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-  `);
-  return new Set(objects.all().map((object) => objectFingerprint(db, object)));
+function schemaObjectRows(db: Database): ObjectRow[] {
+  return db
+    .query<ObjectRow, []>(
+      `
+      SELECT type AS objectType, name AS objectName, tbl_name AS tableName, sql
+      FROM sqlite_master
+      WHERE type IN ('table', 'index', 'trigger')
+        AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+    `,
+    )
+    .all();
+}
+
+function fingerprintedObjects(db: Database, rows: readonly ObjectRow[]): Set<string> {
+  return new Set(rows.map((object) => objectFingerprint(db, object)));
 }
 
 type ExpectedSchema = {
   readonly columns: ReadonlySet<string>;
   readonly objects: ReadonlySet<string>;
+  readonly tables: ReadonlySet<string>;
 };
 
 let requiredSchema: ExpectedSchema | undefined;
@@ -348,7 +356,29 @@ function expectedSchema(): ExpectedSchema {
   using reference = new Database(":memory:", { strict: true });
   reference.run("PRAGMA foreign_keys = ON");
   migrate(reference);
-  return { columns: tableColumns(reference), objects: schemaObjects(reference) };
+  const objects = schemaObjectRows(reference);
+  return {
+    columns: tableColumns(reference),
+    objects: fingerprintedObjects(reference, objects),
+    tables: new Set(
+      objects
+        .filter(({ objectType }) => objectType === "table")
+        .map(({ objectName }) => objectName.toLowerCase()),
+    ),
+  };
+}
+
+function hasUnexpectedTrigger(
+  db: Database,
+  rows: readonly ObjectRow[],
+  expected: ExpectedSchema,
+): boolean {
+  return rows.some(
+    (object) =>
+      object.objectType === "trigger" &&
+      expected.tables.has(object.tableName.toLowerCase()) &&
+      !expected.objects.has(objectFingerprint(db, object)),
+  );
 }
 
 export function hasLeaseSchema(db: Database): boolean {
@@ -358,11 +388,12 @@ export function hasLeaseSchema(db: Database): boolean {
   for (const column of requiredSchema.columns) {
     if (!actualColumns.has(column)) return false;
   }
-  const actualObjects = schemaObjects(db);
+  const rows = schemaObjectRows(db);
+  const actualObjects = fingerprintedObjects(db, rows);
   for (const object of requiredSchema.objects) {
     if (!actualObjects.has(object)) return false;
   }
-  return true;
+  return !hasUnexpectedTrigger(db, rows, requiredSchema);
 }
 
 function rollbackProbe(db: Database): void {
@@ -418,7 +449,16 @@ function probeJournalWrite(db: Database): void {
   db.run("BEGIN IMMEDIATE");
   try {
     // Exercise the journal write without publishing an event or advancing its sequence.
-    db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
+    const row = db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
+    const event = parseEvent(row);
+    if (
+      event.kind !== "refuse" ||
+      event.client !== "health" ||
+      event.reason !== "Draining" ||
+      event.atS !== 0
+    ) {
+      throw new Error("Unexpected lease write probe row");
+    }
   } finally {
     rollbackProbe(db);
   }

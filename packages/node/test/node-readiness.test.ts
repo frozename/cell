@@ -420,6 +420,48 @@ test("a late abandoned probe verdict cannot overwrite its replacement", async ()
   expect(probes).toHaveLength(2);
 });
 
+// Kills: applying a late verdict to replacement offerings that the abandoned generation never tracked.
+test("a late abandoned verdict does not validate a replacement offering", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const replacementClass = { ...linux, id: "replacement" };
+  const { probed, probes } = probeSequenceBackend(backend);
+  const { deadlines, schedule } = manualDeadlines(100);
+  let classes = [linux];
+  let now = 0;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      now: () => now,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  const wedged = health();
+  expireAll(deadlines);
+  expect(await wedged).toEqual(probeRunning);
+  now = 500;
+  classes = [replacementClass];
+  const replacement = health();
+  expect(probes).toHaveLength(2);
+  const abandonedProbe = probes[0];
+  const replacementProbe = probes[1];
+  if (abandonedProbe === undefined || replacementProbe === undefined) {
+    throw new Error("Expected both probe generations");
+  }
+  abandonedProbe.resolve(available);
+  await Bun.sleep(0);
+  expireAll(deadlines);
+  expect(await replacement).toEqual(probeRunning);
+  replacementProbe.resolve(unavailable);
+  await Bun.sleep(0);
+  expect(await health()).toEqual(notReady);
+  expect(probes).toHaveLength(2);
+});
+
 // Kills: probing the lease state again when rechecking the catalogue after a backend probe.
 test("one readiness scrape probes lease state once", async () => {
   using file = temporaryDatabase();
@@ -439,8 +481,65 @@ test("one readiness scrape probes lease state once", async () => {
   expect(stateProbes).toBe(1);
 });
 
-// Kills: replacing a wedged generation when two abandoned generations are still in flight.
-test("wedged probe replacement stops with two abandoned probes in flight", async () => {
+// Kills: letting an older scrape publish readiness after a newer scrape observed unavailable lease state.
+test("a newer lease-state failure supersedes an older scrape", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  let stateReady = true;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => stateReady,
+  );
+  const older = health();
+  expect(probes).toHaveLength(1);
+  stateReady = false;
+  expect(await health()).toEqual({ live: true, ready: false, reason: "state-unavailable" });
+  const probe = probes[0];
+  if (probe === undefined) throw new Error("Expected the backend probe");
+  probe.resolve(available);
+  expect(await older).toEqual({ live: true, ready: false, reason: "state-unavailable" });
+});
+
+// Kills: retaining every churned offering in a wedged generation, or letting wedged probes prevent all later replacements.
+test("catalogue churn neither grows a wedged generation nor pins it forever", async () => {
+  using file = temporaryDatabase();
+  const { backend } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  let now = 0;
+  let currentKey = "seed";
+  const cache = createBackendProbeCache((key) => key === currentKey, {
+    now: () => now,
+    probeTimeoutMs: 100,
+  });
+  function scrape(key: string): void {
+    currentKey = key;
+    const [probe] = cache(new Map([[key, probed]]));
+    if (probe === undefined) throw new Error("Expected one offering probe");
+    expect(probe.verdict()).toBeUndefined();
+  }
+  scrape(currentKey);
+  now = 500;
+  scrape(currentKey);
+  now = 1000;
+  scrape(currentKey);
+  expect(probes).toHaveLength(3);
+  for (let index = 0; index < 140; index += 1) scrape(`churn-${String(index)}`);
+  const wedged = probes[2];
+  if (wedged === undefined) throw new Error("Expected the wedged probe");
+  wedged.resolve(available);
+  await Bun.sleep(0);
+  scrape(currentKey);
+  expect(probes).toHaveLength(4);
+  now = 1500;
+  scrape(currentKey);
+  expect(probes).toHaveLength(5);
+});
+
+// Kills: letting retained wedged generations prevent replacement or accepting a verdict from one already forgotten.
+test("wedged probe replacement continues and forgets the oldest generation", async () => {
   using file = temporaryDatabase();
   const { backend, linux, catalogue } = backendOffers(file.path);
   const { probed, probes } = probeSequenceBackend(backend);
@@ -463,19 +562,26 @@ test("wedged probe replacement stops with two abandoned probes in flight", async
     expect(await pending).toEqual(probeRunning);
   }
   await scrape();
-  expect(probes).toHaveLength(1);
   now = 500;
   await scrape();
-  expect(probes).toHaveLength(2);
   now = 1000;
   await scrape();
   expect(probes).toHaveLength(3);
   now = 1500;
-  await scrape();
-  expect(probes).toHaveLength(3);
-  now = 2000;
-  await scrape();
-  expect(probes).toHaveLength(3);
+  const replacement = health();
+  expect(probes).toHaveLength(4);
+  const forgotten = probes[0];
+  const retained = probes[1];
+  if (forgotten === undefined || retained === undefined) {
+    throw new Error("Expected the first two probe generations");
+  }
+  forgotten.resolve(available);
+  await Bun.sleep(0);
+  expireAll(deadlines);
+  expect(await replacement).toEqual(probeRunning);
+  retained.resolve(available);
+  await Bun.sleep(0);
+  expect(await health()).toEqual({ live: true, ready: true });
 });
 
 // Kills: discarding a completed probe verdict only because its generation was abandoned while the replacement is pending.
@@ -549,3 +655,35 @@ test("probe timeouts are clamped to one millisecond", async () => {
   expect(await pending).toEqual(probeRunning);
   expect(scheduled).toEqual([1]);
 });
+
+// Kills: carrying NaN or infinity into the scrape deadline and disabling generation replacement.
+test.each([Number.NaN, Number.POSITIVE_INFINITY])(
+  "a non-finite probe timeout falls back to the default",
+  async (probeTimeoutMs) => {
+    using file = temporaryDatabase();
+    const { backend, linux, catalogue } = backendOffers(file.path);
+    const { probed, probes } = probeSequenceBackend(backend);
+    const scheduled: number[] = [];
+    const schedule: ScheduleDeadline = (expire, ms): (() => void) => {
+      scheduled.push(ms);
+      expire();
+      return (): void => undefined;
+    };
+    let now = 0;
+    const health = createHealth(
+      (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+      () => probed,
+      new AbortController().signal,
+      () => true,
+      { now: () => now, probeTimeoutMs, scheduleProbeDeadline: schedule },
+    );
+    expect(await health()).toEqual(probeRunning);
+    now = 14_999;
+    expect(await health()).toEqual(probeRunning);
+    expect(probes).toHaveLength(1);
+    now = 15_000;
+    expect(await health()).toEqual(probeRunning);
+    expect(probes).toHaveLength(2);
+    expect(scheduled).toEqual([3_000, 3_000, 3_000]);
+  },
+);

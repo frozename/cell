@@ -62,6 +62,7 @@ const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 const MIN_PROBE_TIMEOUT_MS = 1;
 const PROBE_GENERATION_DEADLINES = 5;
 const MAX_ABANDONED_PROBES = 2;
+const MAX_INVALIDATED_OFFERINGS = 64;
 
 type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
 type ProbeOptions = {
@@ -84,6 +85,7 @@ type PendingProbe = {
   readonly startedAt: number;
   probeSettled: boolean;
   verdictConsumed: boolean;
+  invalidationOverflow: boolean;
   settlement: ProbeVerdict | undefined;
   deadlineConsumed: boolean;
 };
@@ -119,7 +121,8 @@ function scheduleDeadline(expire: () => void, ms: number): () => void {
 }
 
 function clampedProbeTimeout(ms: number | undefined): number {
-  return Math.max(MIN_PROBE_TIMEOUT_MS, ms ?? DEFAULT_PROBE_TIMEOUT_MS);
+  if (ms === undefined || !Number.isFinite(ms)) return DEFAULT_PROBE_TIMEOUT_MS;
+  return Math.max(MIN_PROBE_TIMEOUT_MS, ms);
 }
 
 async function runProbe(backend: IsolationBackend): Promise<boolean> {
@@ -144,12 +147,11 @@ function adoptVerdict(
   record: BackendProbeRecord,
   state: PendingProbe,
   ready: boolean,
-  stillOffered: StillOffered,
+  offerings: Set<string>,
   probeTtlMs: number,
   now: () => number,
 ): void {
   state.verdictConsumed = true;
-  const offerings = verdictOfferings(state, stillOffered);
   state.settlement = { ready, offerings };
   record.current =
     offerings.size === 0
@@ -162,6 +164,23 @@ function adoptVerdict(
         };
 }
 
+function sharedOfferings(left: ReadonlySet<string>, right: ReadonlySet<string>): Set<string> {
+  return new Set([...left].filter((offering) => right.has(offering)));
+}
+
+function abandonProbe(record: BackendProbeRecord, state: PendingProbe): void {
+  if (state.probeSettled) return;
+  record.abandoned.add(state);
+  while (record.abandoned.size > MAX_ABANDONED_PROBES) {
+    const oldest = record.abandoned.values().next().value;
+    if (oldest === undefined) return;
+    record.abandoned.delete(oldest);
+    oldest.offerings.clear();
+    oldest.invalidated.clear();
+    oldest.invalidationOverflow = true;
+  }
+}
+
 function acceptAbandonedVerdict(
   record: BackendProbeRecord,
   state: PendingProbe,
@@ -171,11 +190,14 @@ function acceptAbandonedVerdict(
   now: () => number,
 ): void {
   if (!record.abandoned.delete(state) || state.verdictConsumed) return;
+  const offerings = verdictOfferings(state, stillOffered);
+  state.settlement = { ready, offerings };
   const current = record.current;
   if (current?.status !== "pending") return;
-  if (!current.probeSettled) record.abandoned.add(current);
-  adoptVerdict(record, current, ready, stillOffered, probeTtlMs, now);
-  state.settlement = { ready, offerings: verdictOfferings(state, stillOffered) };
+  const applicable = sharedOfferings(verdictOfferings(current, stillOffered), offerings);
+  if (applicable.size === 0) return;
+  abandonProbe(record, current);
+  adoptVerdict(record, current, ready, applicable, probeTtlMs, now);
 }
 
 function settleProbe(
@@ -188,7 +210,7 @@ function settleProbe(
 ): void {
   state.probeSettled = true;
   if (record.current === state) {
-    adoptVerdict(record, state, ready, stillOffered, probeTtlMs, now);
+    adoptVerdict(record, state, ready, verdictOfferings(state, stillOffered), probeTtlMs, now);
   } else {
     acceptAbandonedVerdict(record, state, ready, stillOffered, probeTtlMs, now);
   }
@@ -225,6 +247,7 @@ function beginProbe(
     startedAt: now(),
     probeSettled: false,
     verdictConsumed: false,
+    invalidationOverflow: false,
     settlement: undefined,
     deadlineConsumed: false,
   };
@@ -261,7 +284,12 @@ function invalidateOffering(
 ): void {
   const current = states.get(backend)?.current;
   if (current?.status === "pending") {
-    if (current.offerings.delete(key)) current.invalidated.add(key);
+    if (!current.offerings.delete(key)) return;
+    if (current.invalidated.size < MAX_INVALIDATED_OFFERINGS) {
+      current.invalidated.add(key);
+    } else {
+      current.invalidationOverflow = true;
+    }
   } else if (current !== undefined) {
     current.offerings.delete(key);
   }
@@ -290,7 +318,7 @@ function subscribeProbe(record: BackendProbeRecord, listener: () => void): () =>
 }
 
 function trackOffering(state: PendingProbe, key: string): void {
-  if (!state.invalidated.has(key)) state.offerings.add(key);
+  if (!state.invalidationOverflow && !state.invalidated.has(key)) state.offerings.add(key);
 }
 
 function probeVerdict(
@@ -357,13 +385,10 @@ function probeView(
   const record = backendRecord(states, backend);
   const current = record.current;
   if (current?.status === "pending") {
-    if (
-      !generationExpired(current, now(), probeTimeoutMs) ||
-      record.abandoned.size >= MAX_ABANDONED_PROBES
-    ) {
+    if (!generationExpired(current, now(), probeTimeoutMs)) {
       return backendProbeView(key, backend, record, now, current);
     }
-    if (!current.probeSettled) record.abandoned.add(current);
+    abandonProbe(record, current);
     const replacement = beginProbe(record, backend, key, stillOffered, probeTtlMs, now);
     return backendProbeView(key, backend, record, now, replacement);
   }
@@ -514,6 +539,8 @@ export function createHealth(
   const probeTimeoutMs = clampedProbeTimeout(options.probeTimeoutMs);
   const probes = createBackendProbeCache(stillOffered, { ...options, probeTimeoutMs });
   const { scheduleProbeDeadline = scheduleDeadline } = options;
+  let scrapeSequence = 0;
+  let stateFailureSequence = 0;
   function status(stateReady: boolean): OfferedBackends | Exclude<NodeHealth, { ready: true }> {
     if (closed.aborted) return { live: false, ready: false, reason: "closed" };
     if (!stateReady) {
@@ -524,9 +551,16 @@ export function createHealth(
     if (current.draining) return { live: true, ready: false, reason: "draining" };
     return backendKeys(current);
   }
+  function observeState(): { readonly sequence: number; readonly ready: boolean } {
+    scrapeSequence += 1;
+    const sequence = scrapeSequence;
+    const ready = stateAvailable(probeState);
+    if (!ready) stateFailureSequence = sequence;
+    return { sequence, ready };
+  }
   return async (): Promise<NodeHealth> => {
     try {
-      const stateReady = stateAvailable(probeState);
+      const { sequence, ready: stateReady } = observeState();
       const current = status(stateReady);
       if ("ready" in current) return current;
       const outcome = await waitForProbeOutcome(
@@ -534,7 +568,7 @@ export function createHealth(
         scheduleProbeDeadline,
         probeTimeoutMs,
       );
-      const latest = status(stateReady);
+      const latest = status(stateReady && stateFailureSequence <= sequence);
       if ("ready" in latest) return latest;
       if (outcome.kind === "ready") {
         const args = latest.get(outcome.key);
