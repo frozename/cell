@@ -82,7 +82,7 @@ export type ControlPlaneDependencies = {
   eventPageSize?: number;
   pollMs?: number;
   maxStreamS?: number;
-  /** Sweep releases a grant that has not bound exec verbs by this age. Defaults to 60 seconds. */
+  /** Releases an unbound grant and bounds create-inventory doubt at this age. Defaults to 60 seconds. */
   unconfirmedGraceS?: number;
   onDiagnostic?(diagnostic: { kind: "acquire-rollback-failed"; leaseId: string }): void;
 };

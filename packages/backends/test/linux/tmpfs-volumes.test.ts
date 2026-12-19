@@ -161,6 +161,7 @@ test.each([
   ["cell-lease-1-home", "cell-lease-1"],
   ["cell.fetch-lease_2-home", "cell.fetch-lease_2"],
   ["cell-probe-abc-tmp", "cell-probe-abc"],
+  ["cell.probe-abc-tmp", "cell.probe-abc"],
   ["cell--tmp", undefined],
   ["cell-x-data", undefined],
   ["cell-a/b-tmp", undefined],

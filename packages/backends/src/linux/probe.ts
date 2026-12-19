@@ -40,9 +40,9 @@ import {
   makeWorkspaceDirectory,
   type PodmanInfo,
   probeStaticInspectionReason,
+  probeUnitName,
   realPath,
   runtimeUnavailableReason,
-  safeLeaseName,
   text,
 } from "./validation.js";
 
@@ -215,7 +215,7 @@ export class LinuxProbe {
 
   private async probeUnit(image: string, probeId: string): Promise<LinuxBackendProbe> {
     const leaseId = `probe-${probeId}`;
-    const unit = safeLeaseName(leaseId);
+    const unit = probeUnitName(probeId);
     const workspace = join(this.options.workspaceRoot, leaseId);
     const limits: Resources = {
       memGiB: 1,

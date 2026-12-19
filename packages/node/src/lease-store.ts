@@ -29,7 +29,7 @@ import {
   pendingCleanup,
   readEvents,
   resolveCursor,
-  unconfirmedUnitIds,
+  unconfirmedUnits,
 } from "./lease-store-reader.js";
 import {
   ACQUIRE,
@@ -73,7 +73,6 @@ export class LeaseStore {
   private readonly clock: () => number;
   private readonly workspaces: LeaseWorkspaceStore;
 
-  /** Backend listing is optional until the node reconciler sweep supplies live lease IDs. */
   constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
     this.clock = clock;
     this.db = new Database(path, { create: true, strict: true });
@@ -448,8 +447,8 @@ export class LeaseStore {
     return lookupLease(this.db, id);
   }
 
-  unconfirmedUnitIds(): string[] {
-    return unconfirmedUnitIds(this.db);
+  unconfirmedUnits(): StoredLease[] {
+    return unconfirmedUnits(this.db);
   }
 
   pendingCleanup(): StoredLease[] {

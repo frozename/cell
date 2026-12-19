@@ -20,6 +20,9 @@ export interface WorkspaceTreeUsage {
 export interface IsolationBackend {
   readonly flavour: Flavour;
   probe(): Promise<BackendProbe>;
+  /** Complete inventory of lease units not yet removed. Rejects if completeness is unproven.
+   * An omitted method or an `"unsupported"` result supplies no evidence of absence. */
+  listLiveLeaseIds?(): Promise<ReadonlySet<string> | "unsupported">;
   /** Creates exactly one new empty directory for the lease exclusively and returns the path
    * accepted by createLease. A backend with a provisioned workspace slot pool takes the admitted
    * slot as `slot` and places the directory inside it. Fails if the directory already exists. */

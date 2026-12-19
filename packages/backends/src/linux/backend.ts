@@ -25,7 +25,7 @@ import type {
 } from "./types.js";
 
 import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
-import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
+import { ContainerLifecycle, type InvocationState } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
 import {
@@ -40,6 +40,7 @@ import {
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
+import { listLiveLeaseIds } from "./live-lease-ids.js";
 import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
@@ -223,6 +224,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     };
   }
 
+  listLiveLeaseIds(): Promise<ReadonlySet<string>> {
+    return listLiveLeaseIds(this.run, this.base.bind(this));
+  }
+
   async probe(): Promise<LinuxBackendProbe> {
     return await new LinuxProbe({
       images: this.images,
@@ -385,7 +390,7 @@ export class LinuxContainerBackend implements IsolationBackend {
         created = true;
         await this.lifecycle.create(args, workspace);
       } catch (error) {
-        if (created) await this.removeProbeWorkspace(workspace);
+        if (created) await this.lifecycle.removeProbeWorkspace(workspace);
         throw error;
       }
       return;
@@ -399,7 +404,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
-      const removed = await this.removeProbeWorkspace(binding.workspace);
+      const removed = await this.lifecycle.removeProbeWorkspace(binding.workspace);
       // A binding this call created is released with the workspace it created. When the removal
       // failed the tree is still there and the binding stays with it: a direct createUnit lease
       // has no GC row that would ever retry the removal, so the binding now holds the slot —
@@ -796,8 +801,5 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
-  }
-  private async removeProbeWorkspace(path: string): Promise<RemovalResult> {
-    return await this.lifecycle.removeProbeWorkspace(path);
   }
 }
