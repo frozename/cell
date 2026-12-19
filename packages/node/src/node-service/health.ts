@@ -59,7 +59,9 @@ function resolveBackends(offered: OfferedBackends, resolve: ResolveBackend): Res
 
 const DEFAULT_PROBE_TTL_MS = 60_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
+const MIN_PROBE_TIMEOUT_MS = 1;
 const PROBE_GENERATION_DEADLINES = 5;
+const MAX_ABANDONED_PROBES = 2;
 
 type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
 type ProbeOptions = {
@@ -79,8 +81,9 @@ type PendingProbe = {
   readonly status: "pending";
   readonly offerings: Set<string>;
   readonly invalidated: Set<string>;
-  readonly listeners: Set<() => void>;
   readonly startedAt: number;
+  probeSettled: boolean;
+  verdictConsumed: boolean;
   settlement: ProbeVerdict | undefined;
   deadlineConsumed: boolean;
 };
@@ -91,8 +94,13 @@ type CachedProbe = {
   readonly offerings: Set<string>;
 };
 type ProbeState = PendingProbe | CachedProbe;
+type BackendProbeRecord = {
+  current: ProbeState | undefined;
+  readonly abandoned: Set<PendingProbe>;
+  readonly listeners: Set<() => void>;
+};
 
-type OfferingProbe = {
+export type OfferingProbe = {
   readonly key: string;
   readonly backend: IsolationBackend | undefined;
   readonly verdict: () => boolean | undefined;
@@ -100,6 +108,7 @@ type OfferingProbe = {
   readonly deadlineConsumed: () => boolean;
   readonly consumeDeadline: () => void;
   readonly subscribe: (listener: () => void) => () => void;
+  readonly waiterCount: () => number;
 };
 
 function scheduleDeadline(expire: () => void, ms: number): () => void {
@@ -109,52 +118,100 @@ function scheduleDeadline(expire: () => void, ms: number): () => void {
   };
 }
 
+function clampedProbeTimeout(ms: number | undefined): number {
+  return Math.max(MIN_PROBE_TIMEOUT_MS, ms ?? DEFAULT_PROBE_TIMEOUT_MS);
+}
+
 async function runProbe(backend: IsolationBackend): Promise<boolean> {
   return provisionableBackend(backend) && (await backend.probe()).available;
 }
 
-function settleProbe(
-  states: WeakMap<IsolationBackend, ProbeState>,
-  backend: IsolationBackend,
-  state: PendingProbe,
-  ready: boolean,
-  stillOffered: StillOffered,
-  probeTtlMs: number,
-  now: () => number,
-): ReadonlySet<string> {
-  if (states.get(backend) !== state) return new Set<string>();
-  const current = new Set([...state.offerings].filter((offering) => stillOffered(offering)));
-  if (current.size > 0) {
-    states.set(backend, {
-      status: "cached",
-      ready,
-      expiresAt: now() + probeTtlMs,
-      offerings: new Set(current),
-    });
-  } else {
-    states.delete(backend);
-  }
-  return current;
+function wakeListeners(record: BackendProbeRecord): void {
+  const listeners = [...record.listeners];
+  record.listeners.clear();
+  for (const listener of listeners) listener();
 }
 
-function finishProbe(
-  states: WeakMap<IsolationBackend, ProbeState>,
-  backend: IsolationBackend,
+function verdictOfferings(state: PendingProbe, stillOffered: StillOffered): Set<string> {
+  return new Set(
+    [...state.offerings].filter(
+      (offering) => !state.invalidated.has(offering) && stillOffered(offering),
+    ),
+  );
+}
+
+function adoptVerdict(
+  record: BackendProbeRecord,
   state: PendingProbe,
   ready: boolean,
   stillOffered: StillOffered,
   probeTtlMs: number,
   now: () => number,
 ): void {
-  const offerings = settleProbe(states, backend, state, ready, stillOffered, probeTtlMs, now);
+  state.verdictConsumed = true;
+  const offerings = verdictOfferings(state, stillOffered);
   state.settlement = { ready, offerings };
-  const listeners = [...state.listeners];
-  state.listeners.clear();
-  for (const listener of listeners) listener();
+  record.current =
+    offerings.size === 0
+      ? undefined
+      : {
+          status: "cached",
+          ready,
+          expiresAt: now() + probeTtlMs,
+          offerings,
+        };
+}
+
+function acceptAbandonedVerdict(
+  record: BackendProbeRecord,
+  state: PendingProbe,
+  ready: boolean,
+  stillOffered: StillOffered,
+  probeTtlMs: number,
+  now: () => number,
+): void {
+  if (!record.abandoned.delete(state) || state.verdictConsumed) return;
+  const current = record.current;
+  if (current?.status !== "pending") return;
+  if (!current.probeSettled) record.abandoned.add(current);
+  adoptVerdict(record, current, ready, stillOffered, probeTtlMs, now);
+  state.settlement = { ready, offerings: verdictOfferings(state, stillOffered) };
+}
+
+function settleProbe(
+  record: BackendProbeRecord,
+  state: PendingProbe,
+  ready: boolean,
+  stillOffered: StillOffered,
+  probeTtlMs: number,
+  now: () => number,
+): void {
+  state.probeSettled = true;
+  if (record.current === state) {
+    adoptVerdict(record, state, ready, stillOffered, probeTtlMs, now);
+  } else {
+    acceptAbandonedVerdict(record, state, ready, stillOffered, probeTtlMs, now);
+  }
+  wakeListeners(record);
+}
+
+function backendRecord(
+  states: WeakMap<IsolationBackend, BackendProbeRecord>,
+  backend: IsolationBackend,
+): BackendProbeRecord {
+  const existing = states.get(backend);
+  if (existing !== undefined) return existing;
+  const record: BackendProbeRecord = {
+    current: undefined,
+    abandoned: new Set(),
+    listeners: new Set(),
+  };
+  states.set(backend, record);
+  return record;
 }
 
 function beginProbe(
-  states: WeakMap<IsolationBackend, ProbeState>,
+  record: BackendProbeRecord,
   backend: IsolationBackend,
   key: string,
   stillOffered: StillOffered,
@@ -165,16 +222,17 @@ function beginProbe(
     status: "pending",
     offerings: new Set([key]),
     invalidated: new Set(),
-    listeners: new Set(),
     startedAt: now(),
+    probeSettled: false,
+    verdictConsumed: false,
     settlement: undefined,
     deadlineConsumed: false,
   };
-  states.set(backend, state);
+  record.current = state;
   void runProbe(backend)
     .catch((): boolean => false)
     .then((ready): void => {
-      finishProbe(states, backend, state, ready, stillOffered, probeTtlMs, now);
+      settleProbe(record, state, ready, stillOffered, probeTtlMs, now);
     });
   return state;
 }
@@ -192,24 +250,25 @@ function immediateProbe(
     deadlineConsumed: () => false,
     consumeDeadline: () => undefined,
     subscribe: () => () => undefined,
+    waiterCount: () => 0,
   };
 }
 
 function invalidateOffering(
-  states: WeakMap<IsolationBackend, ProbeState>,
+  states: WeakMap<IsolationBackend, BackendProbeRecord>,
   backend: IsolationBackend,
   key: string,
 ): void {
-  const state = states.get(backend);
-  if (state?.status === "pending") {
-    if (state.offerings.delete(key)) state.invalidated.add(key);
-  } else if (state !== undefined) {
-    state.offerings.delete(key);
+  const current = states.get(backend)?.current;
+  if (current?.status === "pending") {
+    if (current.offerings.delete(key)) current.invalidated.add(key);
+  } else if (current !== undefined) {
+    current.offerings.delete(key);
   }
 }
 
 function reconcileOfferings(
-  states: WeakMap<IsolationBackend, ProbeState>,
+  states: WeakMap<IsolationBackend, BackendProbeRecord>,
   seen: Map<string, IsolationBackend>,
   offered: ResolvedBackends,
 ): void {
@@ -223,41 +282,70 @@ function reconcileOfferings(
   }
 }
 
-function pendingVerdict(state: PendingProbe, key: string): boolean | undefined {
+function subscribeProbe(record: BackendProbeRecord, listener: () => void): () => void {
+  record.listeners.add(listener);
+  return (): void => {
+    record.listeners.delete(listener);
+  };
+}
+
+function trackOffering(state: PendingProbe, key: string): void {
   if (!state.invalidated.has(key)) state.offerings.add(key);
-  const settlement = state.settlement;
-  if (settlement === undefined) return undefined;
+}
+
+function probeVerdict(
+  record: BackendProbeRecord,
+  key: string,
+  now: () => number,
+): boolean | undefined {
+  const current = record.current;
+  if (current === undefined) return false;
+  if (current.status === "cached") {
+    return now() < current.expiresAt && current.offerings.has(key) ? current.ready : false;
+  }
+  trackOffering(current, key);
+  return undefined;
+}
+
+function currentPending(record: BackendProbeRecord): PendingProbe | undefined {
+  return record.current?.status === "pending" ? record.current : undefined;
+}
+
+function generationVerdict(state: PendingProbe | undefined, key: string): boolean | undefined {
+  const settlement = state?.settlement;
+  if (state === undefined || settlement === undefined) return undefined;
   if (state.invalidated.has(key)) return false;
   return settlement.ready && settlement.offerings.has(key);
 }
 
-function subscribeProbe(state: PendingProbe, listener: () => void): () => void {
-  state.listeners.add(listener);
-  return (): void => {
-    state.listeners.delete(listener);
-  };
-}
-
-function pendingProbeView(
+function backendProbeView(
   key: string,
   backend: IsolationBackend,
-  state: PendingProbe,
+  record: BackendProbeRecord,
+  now: () => number,
+  generation?: PendingProbe,
 ): OfferingProbe {
   return {
     key,
     backend,
-    verdict: () => pendingVerdict(state, key),
-    inFlight: () => state.settlement === undefined,
-    deadlineConsumed: () => state.deadlineConsumed,
+    verdict: () => generationVerdict(generation, key) ?? probeVerdict(record, key, now),
+    inFlight: () => currentPending(record) !== undefined,
+    deadlineConsumed: () => currentPending(record)?.deadlineConsumed === true,
     consumeDeadline: (): void => {
-      if (state.settlement === undefined) state.deadlineConsumed = true;
+      const current = currentPending(record);
+      if (current !== undefined) current.deadlineConsumed = true;
     },
-    subscribe: (listener): (() => void) => subscribeProbe(state, listener),
+    subscribe: (listener): (() => void) => subscribeProbe(record, listener),
+    waiterCount: () => record.listeners.size,
   };
 }
 
+function generationExpired(state: PendingProbe, at: number, probeTimeoutMs: number): boolean {
+  return at - state.startedAt >= probeTimeoutMs * PROBE_GENERATION_DEADLINES;
+}
+
 function probeView(
-  states: WeakMap<IsolationBackend, ProbeState>,
+  states: WeakMap<IsolationBackend, BackendProbeRecord>,
   key: string,
   backend: IsolationBackend | undefined,
   stillOffered: StillOffered,
@@ -266,23 +354,27 @@ function probeView(
   now: () => number,
 ): OfferingProbe {
   if (!provisionableBackend(backend)) return immediateProbe(key, backend, false);
-  const at = now();
-  const existing = states.get(backend);
-  if (existing?.status === "pending") {
-    if (at - existing.startedAt < probeTimeoutMs * PROBE_GENERATION_DEADLINES) {
-      return pendingProbeView(key, backend, existing);
+  const record = backendRecord(states, backend);
+  const current = record.current;
+  if (current?.status === "pending") {
+    if (
+      !generationExpired(current, now(), probeTimeoutMs) ||
+      record.abandoned.size >= MAX_ABANDONED_PROBES
+    ) {
+      return backendProbeView(key, backend, record, now, current);
     }
-    const replacement = beginProbe(states, backend, key, stillOffered, probeTtlMs, now);
-    return pendingProbeView(key, backend, replacement);
+    if (!current.probeSettled) record.abandoned.add(current);
+    const replacement = beginProbe(record, backend, key, stillOffered, probeTtlMs, now);
+    return backendProbeView(key, backend, record, now, replacement);
   }
-  if (existing !== undefined && at < existing.expiresAt && existing.offerings.has(key)) {
-    return immediateProbe(key, backend, existing.ready);
+  if (current !== undefined && now() < current.expiresAt && current.offerings.has(key)) {
+    return backendProbeView(key, backend, record, now);
   }
-  const pending = beginProbe(states, backend, key, stillOffered, probeTtlMs, now);
-  return pendingProbeView(key, backend, pending);
+  const pending = beginProbe(record, backend, key, stillOffered, probeTtlMs, now);
+  return backendProbeView(key, backend, record, now, pending);
 }
 
-function cacheProbes(
+export function createBackendProbeCache(
   stillOffered: StillOffered,
   {
     probeTtlMs = DEFAULT_PROBE_TTL_MS,
@@ -290,12 +382,13 @@ function cacheProbes(
     now = (): number => performance.now(),
   }: Pick<ProbeOptions, "probeTtlMs" | "probeTimeoutMs" | "now">,
 ): (offered: ResolvedBackends) => OfferingProbe[] {
-  const states = new WeakMap<IsolationBackend, ProbeState>();
+  const timeoutMs = clampedProbeTimeout(probeTimeoutMs);
+  const states = new WeakMap<IsolationBackend, BackendProbeRecord>();
   const seen = new Map<string, IsolationBackend>();
   return (offered): OfferingProbe[] => {
     reconcileOfferings(states, seen, offered);
     return [...offered].map(([key, backend]) =>
-      probeView(states, key, backend, stillOffered, probeTtlMs, probeTimeoutMs, now),
+      probeView(states, key, backend, stillOffered, probeTtlMs, timeoutMs, now),
     );
   };
 }
@@ -365,7 +458,7 @@ function consumeProbeDeadlines(probes: readonly OfferingProbe[]): ScrapeOutcome 
   return { kind: "deadline", inFlight: probes.some((probe) => probe.inFlight()) };
 }
 
-async function waitForOutcome(
+export function waitForProbeOutcome(
   probes: readonly OfferingProbe[],
   schedule: ScheduleDeadline,
   timeoutMs: number,
@@ -374,11 +467,19 @@ async function waitForOutcome(
   const cancel = schedule((): void => {
     deadline.resolve("deadline");
   }, timeoutMs);
+  return waitForOutcome(probes, deadline.promise, cancel);
+}
+
+async function waitForOutcome(
+  probes: readonly OfferingProbe[],
+  deadline: Promise<"deadline">,
+  cancel: () => void,
+): Promise<ScrapeOutcome> {
   try {
     for (;;) {
       const settled = settledOutcome(scanProbes(probes), probes);
       if (settled !== undefined) return settled;
-      if ((await waitForWake(probes, deadline.promise)) === "deadline") {
+      if ((await waitForWake(probes, deadline)) === "deadline") {
         return consumeProbeDeadlines(probes);
       }
     }
@@ -410,12 +511,12 @@ export function createHealth(
       return false;
     }
   }
-  const probes = cacheProbes(stillOffered, options);
-  const { probeTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS, scheduleProbeDeadline = scheduleDeadline } =
-    options;
-  function status(): OfferedBackends | Exclude<NodeHealth, { ready: true }> {
+  const probeTimeoutMs = clampedProbeTimeout(options.probeTimeoutMs);
+  const probes = createBackendProbeCache(stillOffered, { ...options, probeTimeoutMs });
+  const { scheduleProbeDeadline = scheduleDeadline } = options;
+  function status(stateReady: boolean): OfferedBackends | Exclude<NodeHealth, { ready: true }> {
     if (closed.aborted) return { live: false, ready: false, reason: "closed" };
-    if (!stateAvailable(probeState)) {
+    if (!stateReady) {
       return { live: true, ready: false, reason: "state-unavailable" };
     }
     const current = catalogue();
@@ -425,14 +526,15 @@ export function createHealth(
   }
   return async (): Promise<NodeHealth> => {
     try {
-      const current = status();
+      const stateReady = stateAvailable(probeState);
+      const current = status(stateReady);
       if ("ready" in current) return current;
-      const outcome = await waitForOutcome(
+      const outcome = await waitForProbeOutcome(
         probes(resolveBackends(current, resolve)),
         scheduleProbeDeadline,
         probeTimeoutMs,
       );
-      const latest = status();
+      const latest = status(stateReady);
       if ("ready" in latest) return latest;
       if (outcome.kind === "ready") {
         const args = latest.get(outcome.key);

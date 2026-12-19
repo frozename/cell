@@ -1,13 +1,20 @@
-import type { BackendProbe, IsolationBackend } from "@cell/executor";
+import type { BackendProbe, IsolationBackend, WorkspaceRevalidation } from "@cell/executor";
 
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+
+import type { WorkspaceReuseStore } from "../src/workspace-reuse-store.js";
 
 import { createNodeService, type NodeServiceDependencies } from "../src/index.js";
 import { createNodeLogger, type NodeLog, NodeLogSchema } from "../src/lease-journal.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { createHealth } from "../src/node-service/health.js";
 import { createObservations } from "../src/node-service/observations.js";
+import {
+  provisionWithReuse,
+  type WorkspaceAdoptDeps,
+  type WorkspaceAdoptEvent,
+} from "../src/node-service/workspace-adopt.js";
 import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, refused } from "./node-service-fixture.js";
@@ -381,13 +388,175 @@ test("initial sync authorization counts a grant rejection but not a preempted or
 });
 
 type WorkspaceAdoptLog = Extract<NodeLog, { kind: "workspace-adopt" }>;
-type WorkspaceAdoptText = WorkspaceAdoptLog["outcome"] | NonNullable<WorkspaceAdoptLog["verdict"]>;
-type WorkspaceAdoptTextStaysLiteral = string extends WorkspaceAdoptText ? false : true;
 
-// Kills: widening workspace adoption outcomes or verdicts from literal unions to string in the parsed node log type.
-test("workspace adoption log outcomes and verdicts keep literal types", () => {
-  const textStaysLiteral: WorkspaceAdoptTextStaysLiteral = true;
-  expect(textStaysLiteral).toBe(true);
+const adoptionLease = {
+  leaseId: "a".repeat(32),
+  client: "client",
+  kind: "check",
+  workspaceKey: "key",
+  flavour: "linux-container",
+  class: "default",
+} as const;
+const adoptionDonor = "b".repeat(32);
+const clean: WorkspaceRevalidation = { verdict: "clean", manifest: [] };
+const drift: WorkspaceRevalidation = { verdict: "drift", manifest: [], stale: ["stale"] };
+const taintReasons = [
+  "protected-component",
+  "escaping-symlink",
+  "hardlink",
+  "special-file",
+  "setuid",
+] as const;
+const unprovenReasons = [
+  "inspector-failed",
+  "inspector-timeout",
+  "budget-exceeded",
+  "manifest-unreadable",
+  "publish-pending",
+] as const;
+
+function reuseStoreDouble(): WorkspaceReuseStore {
+  const claim = {
+    donorId: adoptionDonor,
+    donorState: "released",
+    endedAtS: 1,
+    needsRevalidation: false,
+  };
+  return {
+    claimForReuse: () => claim,
+    beginMove: () => undefined,
+    endMove: () => undefined,
+    recordDonorUsage: () => undefined,
+    recentDonorUsage: () => undefined,
+    donorManifest: () => [],
+    donorViews: () => [],
+    markQuarantined: () => undefined,
+    releaseClaim: () => undefined,
+    markLeaseQuarantined: () => undefined,
+    markAdopted: () => undefined,
+    taintClaim: () => undefined,
+  } as unknown as WorkspaceReuseStore;
+}
+
+function adoptionDeps(
+  events: WorkspaceAdoptEvent[],
+  verdict: WorkspaceRevalidation,
+): WorkspaceAdoptDeps {
+  return {
+    createWorkspace: (id) => Promise.resolve(`/workspace/${id}`),
+    setOwned: () => undefined,
+    reuse: "on",
+    backend: {
+      measureWorkspaceTree: () => Promise.resolve({ bytes: 1, inodes: 1 }),
+      revalidateWorkspace: () => Promise.resolve(verdict),
+      adoptWorkspaceTree: () => Promise.resolve(`/workspace/${adoptionLease.leaseId}`),
+      quarantineWorkspaceTree: () => Promise.resolve(),
+      measureQuarantinedTree: () => Promise.resolve(undefined),
+      removeQuarantinedTree: () => Promise.resolve(),
+      sweepWorkspaceStage: () => Promise.resolve(),
+    },
+    reuseStore: reuseStoreDouble(),
+    workspaces: {
+      markWorkspaceUnready: () => 1,
+      commitWorkspace: () => true,
+    },
+    onWorkspaceAdopt: (event): void => {
+      events.push(event);
+    },
+  };
+}
+
+async function adoptionEvents(
+  verdict: WorkspaceRevalidation = clean,
+  overrides: Partial<WorkspaceAdoptDeps> = {},
+  lease: Parameters<typeof provisionWithReuse>[1] = adoptionLease,
+): Promise<WorkspaceAdoptEvent[]> {
+  const events: WorkspaceAdoptEvent[] = [];
+  await provisionWithReuse({ ...adoptionDeps(events, verdict), ...overrides }, lease);
+  return events;
+}
+
+function tainted(reason: (typeof taintReasons)[number]): WorkspaceRevalidation {
+  return { verdict: "tainted", reason, path: "tree" };
+}
+
+function unproven(reason: (typeof unprovenReasons)[number]): WorkspaceRevalidation {
+  return { verdict: "unproven", reason };
+}
+
+async function verdictEvents(): Promise<WorkspaceAdoptEvent[]> {
+  const events: WorkspaceAdoptEvent[] = [];
+  for (const reason of taintReasons) events.push(...(await adoptionEvents(tainted(reason))));
+  for (const reason of unprovenReasons) events.push(...(await adoptionEvents(unproven(reason))));
+  for (const verdict of [clean, drift]) {
+    events.push(...(await adoptionEvents(verdict)));
+    events.push(...(await adoptionEvents(verdict, { reuse: "revalidate-only" })));
+  }
+  return events;
+}
+
+async function outcomeEvents(): Promise<WorkspaceAdoptEvent[]> {
+  const events = await verdictEvents();
+  const failingFence = {
+    markWorkspaceUnready: (): number => {
+      throw new Error("fence unavailable");
+    },
+    commitWorkspace: (): boolean => true,
+  };
+  events.push(...(await adoptionEvents(clean, { workspaces: failingFence })));
+  events.push(
+    ...(await adoptionEvents(clean, {
+      workspaces: { markWorkspaceUnready: () => 1, commitWorkspace: () => false },
+    })),
+  );
+  events.push(...(await adoptionEvents(clean, { reuseStore: undefined })));
+  events.push(...(await adoptionEvents(clean, { backend: undefined })));
+  events.push(
+    ...(await adoptionEvents(clean, {
+      reuseStorage: () => ({ required: true, limit: "unenforced" }),
+    })),
+  );
+  events.push(...(await adoptionEvents(clean, {}, { leaseId: adoptionLease.leaseId })));
+  events.push(
+    ...(await adoptionEvents(clean, {
+      workspaceStorageRemaining: () => ({ bytes: 0, entries: 0 }),
+    })),
+  );
+  return events;
+}
+
+// Kills: emitting an adoption outcome or verdict missing from NodeLogSchema, which the node logger silently drops.
+test("every emitted workspace adoption outcome and verdict parses as a node log", async () => {
+  const events = await outcomeEvents();
+  for (const event of events) {
+    const parsed = NodeLogSchema.safeParse({ ...event, node: "node", atS: 1 });
+    expect(parsed.success).toBe(true);
+  }
+  const outcomes = events.map(({ outcome }) => outcome);
+  const verdicts = events.flatMap(({ verdict }) => (verdict === undefined ? [] : [verdict]));
+  const expectedOutcomes: WorkspaceAdoptLog["outcome"][] = [
+    "adopted",
+    "fallback-fresh",
+    "rejected:fence",
+    "skipped:backend-unsupported",
+    "skipped:no-donor",
+    "skipped:over-quota",
+    "skipped:revalidate-only",
+    "skipped:storage-isolation",
+    "skipped:unsupported",
+    ...taintReasons.map((reason): WorkspaceAdoptLog["outcome"] => `rejected:${reason}`),
+    ...unprovenReasons.map((reason): WorkspaceAdoptLog["outcome"] => `rejected:${reason}`),
+  ];
+  const expectedVerdicts: NonNullable<WorkspaceAdoptLog["verdict"]>[] = [
+    "clean",
+    "drift",
+    ...taintReasons.map((reason): NonNullable<WorkspaceAdoptLog["verdict"]> => `tainted:${reason}`),
+    ...unprovenReasons.map(
+      (reason): NonNullable<WorkspaceAdoptLog["verdict"]> => `unproven:${reason}`,
+    ),
+  ];
+  expect([...new Set(outcomes)].sort()).toEqual(expectedOutcomes.sort());
+  expect([...new Set(verdicts)].sort()).toEqual(expectedVerdicts.sort());
 });
 
 // Kills: omitting quota rejection or counting terminal lease state during the activity recheck.

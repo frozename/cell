@@ -375,21 +375,97 @@ function rollbackProbe(db: Database): void {
   }
 }
 
-/**
- * Readiness probe for the lease store: the schema the store needs is present and the journal can
- * be written. The write happens inside a transaction that is always rolled back.
- */
-export function probeLeaseState(db: Database): boolean {
+const DEFAULT_WRITE_PROBE_TTL_MS = 1_000;
+
+type SchemaKey = {
+  readonly schema: number;
+  readonly user: number;
+};
+type SchemaCacheEntry = {
+  readonly key: SchemaKey;
+  readonly matches: boolean;
+};
+type WriteCacheEntry = {
+  readonly key: SchemaKey;
+  readonly writable: boolean;
+  readonly expiresAt: number;
+};
+export type LeaseStateProbeOptions = {
+  readonly writeTtlMs?: number;
+  readonly now?: () => number;
+};
+
+function sqliteSchemaVersion(db: Database): number {
+  const row: { readonly schema_version: unknown } | null | undefined = db
+    .query<{ schema_version: unknown }, []>("PRAGMA schema_version")
+    .get();
+  const version: unknown = row?.schema_version;
+  if (typeof version !== "number" || !Number.isSafeInteger(version)) {
+    throw new Error("Invalid SQLite schema version");
+  }
+  return version;
+}
+
+function schemaKey(db: Database): SchemaKey {
+  return { schema: sqliteSchemaVersion(db), user: schemaVersion(db) };
+}
+
+function sameSchemaKey(left: SchemaKey, right: SchemaKey): boolean {
+  return left.schema === right.schema && left.user === right.user;
+}
+
+function probeJournalWrite(db: Database): void {
   db.run("BEGIN IMMEDIATE");
-  let usable = false;
   try {
-    if (hasLeaseSchema(db)) {
-      // Exercise the journal write without publishing an event or advancing its sequence.
-      db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
-      usable = true;
-    }
+    // Exercise the journal write without publishing an event or advancing its sequence.
+    db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
   } finally {
     rollbackProbe(db);
   }
-  return usable;
+}
+
+/**
+ * Readiness probe for one lease store connection. The comparatively expensive schema fingerprint
+ * is cached by SQLite's schema and user versions; the write check is cached for a short TTL because
+ * it must take the writer lock even though its journal insert is always rolled back.
+ */
+export function createLeaseStateProbe({
+  writeTtlMs = DEFAULT_WRITE_PROBE_TTL_MS,
+  now = (): number => performance.now(),
+}: LeaseStateProbeOptions = {}): (db: Database) => boolean {
+  const schemaCache = new WeakMap<Database, SchemaCacheEntry>();
+  const writeCache = new WeakMap<Database, WriteCacheEntry>();
+  function schemaState(db: Database): SchemaCacheEntry {
+    const key = schemaKey(db);
+    const cached = schemaCache.get(db);
+    if (cached !== undefined && sameSchemaKey(cached.key, key)) return cached;
+    const entry = { key, matches: hasLeaseSchema(db) };
+    schemaCache.set(db, entry);
+    return entry;
+  }
+  function writeMatches(db: Database, key: SchemaKey): boolean {
+    const at = now();
+    const cached = writeCache.get(db);
+    if (cached !== undefined && at < cached.expiresAt && sameSchemaKey(cached.key, key)) {
+      return cached.writable;
+    }
+    try {
+      probeJournalWrite(db);
+      writeCache.set(db, { key, writable: true, expiresAt: at + writeTtlMs });
+      return true;
+    } catch (error) {
+      writeCache.set(db, { key, writable: false, expiresAt: at + writeTtlMs });
+      throw error;
+    }
+  }
+  return (db): boolean => {
+    const schema = schemaState(db);
+    return schema.matches && writeMatches(db, schema.key);
+  };
+}
+
+const defaultLeaseStateProbe = createLeaseStateProbe();
+
+export function probeLeaseState(db: Database): boolean {
+  return defaultLeaseStateProbe(db);
 }

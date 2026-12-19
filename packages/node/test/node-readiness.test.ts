@@ -4,7 +4,12 @@ import { expect, test } from "bun:test";
 
 import type { AdmissionCatalogue } from "../src/admission-catalogue.js";
 
-import { createHealth } from "../src/node-service/health.js";
+import {
+  createBackendProbeCache,
+  createHealth,
+  type OfferingProbe,
+  waitForProbeOutcome,
+} from "../src/node-service/health.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
 
@@ -46,6 +51,19 @@ function wrapBackend(
   return { ...backend, flavour, probe };
 }
 
+function probeSequenceBackend(backend: IsolationBackend): {
+  probed: IsolationBackend;
+  probes: ReturnType<typeof Promise.withResolvers<BackendProbe>>[];
+} {
+  const probes: ReturnType<typeof Promise.withResolvers<BackendProbe>>[] = [];
+  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
+    const probe = Promise.withResolvers<BackendProbe>();
+    probes.push(probe);
+    return probe.promise;
+  });
+  return { probed, probes };
+}
+
 function manualDeadlines(expectedMs: number): {
   deadlines: Set<() => void>;
   schedule: ScheduleDeadline;
@@ -65,18 +83,6 @@ function manualDeadlines(expectedMs: number): {
 
 function expireAll(deadlines: ReadonlySet<() => void>): void {
   for (const expire of [...deadlines]) expire();
-}
-
-function countingNeverProbe(): { promise: Promise<BackendProbe>; thenCalls: () => number } {
-  let calls = 0;
-  const pending = new Promise<never>(() => undefined);
-  const thenable = {
-    then: (): Promise<never> => {
-      calls += 1;
-      return pending;
-    },
-  };
-  return { promise: thenable as unknown as Promise<BackendProbe>, thenCalls: () => calls };
 }
 
 const available = { available: true, detail: "available" } as const;
@@ -323,50 +329,43 @@ test("a wedged backend neither delays another backend nor piles up probes", asyn
   expect({ linuxProbes, darwinProbes }).toEqual({ linuxProbes: 1, darwinProbes: 2 });
 });
 
-// Kills: attaching one waiter per scrape to a never-settling probe, or replacing that probe outside its bounded generation age.
-test("a wedged probe generation does not collect scrape waiters and is replaced at its age bound", async () => {
+// Kills: leaving scrape waiters subscribed after a deadline, or replacing a wedged probe outside its bounded generation age.
+test("a wedged probe generation releases scrape waiters and is replaced at its age bound", async () => {
   using file = temporaryDatabase();
-  const { backend, linux, catalogue } = backendOffers(file.path);
-  const probes: ReturnType<typeof countingNeverProbe>[] = [];
+  const { backend } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
   const { deadlines, schedule } = manualDeadlines(100);
   let now = 0;
-  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
-    const probe = countingNeverProbe();
-    probes.push(probe);
-    return probe.promise;
+  const cache = createBackendProbeCache(() => true, {
+    now: () => now,
+    probeTimeoutMs: 100,
   });
-  const health = createHealth(
-    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
-    () => probed,
-    new AbortController().signal,
-    () => true,
-    {
-      now: () => now,
-      probeTimeoutMs: 100,
-      scheduleProbeDeadline: schedule,
-    },
-  );
+  const offered = (): ReadonlyMap<string, IsolationBackend> => new Map([["offering", probed]]);
+  function soleProbe(views: readonly OfferingProbe[]): OfferingProbe {
+    const [probe] = views;
+    if (probe === undefined) throw new Error("Expected one offering probe");
+    return probe;
+  }
   async function scrape(): Promise<void> {
-    const pending = health();
+    const view = soleProbe(cache(offered()));
+    const outcome = waitForProbeOutcome([view], schedule, 100);
+    expect(view.waiterCount()).toBe(1);
     expireAll(deadlines);
-    expect(await pending).toEqual(probeRunning);
+    expect(await outcome).toEqual({ kind: "deadline", inFlight: true });
+    expect(view.waiterCount()).toBe(0);
   }
   async function immediateScrape(): Promise<void> {
-    const pending = health();
-    const outcome = await Promise.race([
-      pending.then((): "settled" => "settled"),
-      Bun.sleep(1).then((): "blocked" => "blocked"),
-    ]);
-    expireAll(deadlines);
-    expect(outcome).toBe("settled");
-    expect(await pending).toEqual(probeRunning);
+    const view = soleProbe(cache(offered()));
+    const outcome = waitForProbeOutcome([view], schedule, 100);
+    expect(view.waiterCount()).toBe(0);
+    expect(await outcome).toEqual({ kind: "deadline", inFlight: true });
+    expect(view.waiterCount()).toBe(0);
   }
   await scrape();
   for (const _scrape of Array.from({ length: 20 })) {
     await immediateScrape();
   }
   expect(probes).toHaveLength(1);
-  expect(probes.map((probe) => probe.thenCalls())).toEqual([1]);
   now = 499;
   await immediateScrape();
   expect(probes).toHaveLength(1);
@@ -378,7 +377,6 @@ test("a wedged probe generation does not collect scrape waiters and is replaced 
     await immediateScrape();
   }
   expect(probes).toHaveLength(2);
-  expect(probes.map((probe) => probe.thenCalls())).toEqual([1, 1]);
 });
 
 // Kills: letting a wedged probe that was abandoned for age overwrite its replacement generation when it settles late.
@@ -420,4 +418,134 @@ test("a late abandoned probe verdict cannot overwrite its replacement", async ()
   await Bun.sleep(0);
   expect(await health()).toEqual(notReady);
   expect(probes).toHaveLength(2);
+});
+
+// Kills: probing the lease state again when rechecking the catalogue after a backend probe.
+test("one readiness scrape probes lease state once", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const probed = wrapBackend(backend, "linux-container", () => Promise.resolve(available));
+  let stateProbes = 0;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    (): boolean => {
+      stateProbes += 1;
+      return true;
+    },
+  );
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect(stateProbes).toBe(1);
+});
+
+// Kills: replacing a wedged generation when two abandoned generations are still in flight.
+test("wedged probe replacement stops with two abandoned probes in flight", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  const { deadlines, schedule } = manualDeadlines(100);
+  let now = 0;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      now: () => now,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  async function scrape(): Promise<void> {
+    const pending = health();
+    expireAll(deadlines);
+    expect(await pending).toEqual(probeRunning);
+  }
+  await scrape();
+  expect(probes).toHaveLength(1);
+  now = 500;
+  await scrape();
+  expect(probes).toHaveLength(2);
+  now = 1000;
+  await scrape();
+  expect(probes).toHaveLength(3);
+  now = 1500;
+  await scrape();
+  expect(probes).toHaveLength(3);
+  now = 2000;
+  await scrape();
+  expect(probes).toHaveLength(3);
+});
+
+// Kills: discarding a completed probe verdict only because its generation was abandoned while the replacement is pending.
+test("an abandoned probe verdict is accepted while its replacement is pending", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  const { deadlines, schedule } = manualDeadlines(100);
+  let now = 0;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      now: () => now,
+      probeTimeoutMs: 100,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  const wedged = health();
+  expireAll(deadlines);
+  expect(await wedged).toEqual(probeRunning);
+  now = 500;
+  const replacement = health();
+  expect(probes).toHaveLength(2);
+  const abandonedProbe = probes[0];
+  const replacementProbe = probes[1];
+  if (abandonedProbe === undefined || replacementProbe === undefined) {
+    throw new Error("Expected both probe generations");
+  }
+  abandonedProbe.resolve(available);
+  const early = await Promise.race([
+    replacement.then((): "settled" => "settled"),
+    Bun.sleep(1).then((): "blocked" => "blocked"),
+  ]);
+  expireAll(deadlines);
+  expect(early).toBe("settled");
+  expect(await replacement).toEqual({ live: true, ready: true });
+  replacementProbe.resolve(unavailable);
+  await Bun.sleep(0);
+  expect(await health()).toEqual({ live: true, ready: true });
+});
+
+// Kills: a zero probe timeout scheduling zero-ms scrape deadlines and expiring every generation immediately.
+test("probe timeouts are clamped to one millisecond", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const { probed } = probeSequenceBackend(backend);
+  const deadlines = new Set<() => void>();
+  const scheduled: number[] = [];
+  const schedule: ScheduleDeadline = (expire, ms): (() => void) => {
+    scheduled.push(ms);
+    deadlines.add(expire);
+    return (): void => {
+      deadlines.delete(expire);
+    };
+  };
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    {
+      probeTimeoutMs: 0,
+      scheduleProbeDeadline: schedule,
+    },
+  );
+  const pending = health();
+  expireAll(deadlines);
+  expect(await pending).toEqual(probeRunning);
+  expect(scheduled).toEqual([1]);
 });

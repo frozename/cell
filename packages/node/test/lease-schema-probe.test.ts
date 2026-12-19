@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { migrate } from "../src/lease-schema.js";
-import { hasLeaseSchema } from "../src/lease-state-probe.js";
+import { createLeaseStateProbe, hasLeaseSchema } from "../src/lease-state-probe.js";
+import { temporaryDatabase } from "./fixtures.js";
 
 function schemaDatabase(): Database {
   const db = new Database(":memory:", { strict: true });
@@ -146,4 +147,63 @@ test("the schema probe accepts whitespace and case representation differences", 
       atS INTEGER NOT NULL,primary key(pool,slot)) strict;
   `);
   expect(hasLeaseSchema(db)).toBe(true);
+});
+
+function migratedFileDatabase(path: string): Database {
+  const db = new Database(path, { create: true, strict: true });
+  db.run("PRAGMA foreign_keys = ON");
+  migrate(db);
+  return db;
+}
+
+function outcome(probe: () => boolean): boolean {
+  try {
+    return probe();
+  } catch {
+    return false;
+  }
+}
+
+// Kills: taking the lease writer lock on every readiness scrape instead of reusing a fresh write-probe verdict.
+test("the lease write probe reuses a fresh verdict while the schema is unchanged", () => {
+  using file = temporaryDatabase();
+  using db = migratedFileDatabase(file.path);
+  const probe = createLeaseStateProbe({ now: () => 0, writeTtlMs: 10 });
+  expect(probe(db)).toBe(true);
+  using locker = new Database(file.path);
+  locker.run("BEGIN IMMEDIATE");
+  try {
+    expect(outcome(() => probe(db))).toBe(true);
+  } finally {
+    locker.run("ROLLBACK");
+  }
+});
+
+// Kills: keying the schema-fingerprint cache only by user_version, so a schema change at head passes stale metadata.
+test("a schema change at the same user version invalidates the cached fingerprint", () => {
+  using db = schemaDatabase();
+  const probe = createLeaseStateProbe({ now: () => 0 });
+  expect(probe(db)).toBe(true);
+  db.run("DROP INDEX occupied_slots");
+  expect(probe(db)).toBe(false);
+});
+
+// Kills: retrying a failed journal write on every scrape, or keeping a negative verdict after its TTL expires.
+test("the lease write probe caches failure and retries it after the TTL", () => {
+  using file = temporaryDatabase();
+  using db = migratedFileDatabase(file.path);
+  let now = 0;
+  const probe = createLeaseStateProbe({ now: () => now, writeTtlMs: 10 });
+  expect(probe(db)).toBe(true);
+  using locker = new Database(file.path);
+  locker.run("BEGIN IMMEDIATE");
+  now = 10;
+  try {
+    expect(outcome(() => probe(db))).toBe(false);
+  } finally {
+    locker.run("ROLLBACK");
+  }
+  expect(outcome(() => probe(db))).toBe(false);
+  now = 20;
+  expect(probe(db)).toBe(true);
 });
