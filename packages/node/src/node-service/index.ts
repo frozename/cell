@@ -98,13 +98,31 @@ function openObservedStore(
   return { logger, observations, observed, stateOpened, store };
 }
 
-/** Owns restart, workspace recovery and shutdown for one node database. */
+function countOrphanUnits(
+  live: ReadonlySet<string> | undefined,
+  store: LeaseStore,
+  observations: ReturnType<typeof createObservations>,
+): void {
+  for (const id of live ?? []) {
+    if (store.lookupLease(id)?.state !== "active") observations.increment("orphanUnits");
+  }
+}
+
+function currentEpochSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+/**
+ * An absent registry entry is no proof an isolation unit is gone: without a backend lister,
+ * production crash orphans keep their slots reserved.
+ *
+ * Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
   const closing = new AbortController();
   const activities = new Activities();
   const admission = serviceAdmission(deps);
-  const now = deps.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
+  const now = deps.epochSeconds ?? currentEpochSeconds;
   const { logger, observations, observed, stateOpened, store } = openObservedStore(deps, now);
   try {
     stateOpened();
@@ -114,8 +132,6 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       now,
       closing.signal,
     );
-    // A previous process's absent registry entry is not proof an isolation unit is gone.
-    // Without a backend lister, production crash orphans keep their slots reserved.
     const unconfirmed = new Set(
       store.unconfirmedUnitIds().filter((id) => observed.live?.has(id) ?? true),
     );
@@ -170,9 +186,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     const recovered = observations.start("workspaceRecovery");
     await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
     recovered();
-    for (const id of observed.live ?? []) {
-      if (store.lookupLease(id)?.state !== "active") observations.increment("orphanUnits");
-    }
+    countOrphanUnits(observed.live, store, observations);
     let closed: Promise<void> | undefined;
     async function close(): Promise<void> {
       const stopped = observations.start("shutdown");
@@ -200,7 +214,12 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         },
       },
       snapshot: () => observations.snapshot(),
-      health: createHealth(() => catalogue.get(), deps.resolveBackend.bind(deps), controlClosed),
+      health: createHealth(
+        () => catalogue.get(),
+        deps.resolveBackend.bind(deps),
+        controlClosed,
+        store.probeState.bind(store),
+      ),
       async handle(input): Promise<number> {
         const done = observations.start("request");
         try {

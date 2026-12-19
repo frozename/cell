@@ -88,9 +88,10 @@ function fields(event: LeaseEvent): object {
   }
 }
 
-function deliver(action: () => void): void {
+function deliver(action: () => unknown): void {
   try {
-    action();
+    const result = action();
+    if (result !== undefined) void Promise.resolve(result).catch(() => undefined);
   } catch {
     // Telemetry sinks must not affect committed operations or other sinks.
   }
@@ -98,7 +99,7 @@ function deliver(action: () => void): void {
 
 export function createNodeLogger(
   node: string,
-  sink?: (line: string) => void,
+  sink?: (line: string) => void | PromiseLike<void>,
   diagnostic?: (event: Diagnostic) => void,
   adoption?: (event: WorkspaceAdoptEvent) => void,
 ): {
@@ -110,19 +111,12 @@ export function createNodeLogger(
     const parsed = NodeLogSchema.safeParse({ ...candidate, node });
     if (!parsed.success) return;
     const entry = parsed.data;
-    if (sink !== undefined)
-      deliver(() => {
-        sink(JSON.stringify(entry));
-      });
+    if (sink !== undefined) deliver(() => sink(JSON.stringify(entry)));
     const { kind } = entry;
-    if (kind === "acquire-rollback-failed") {
-      if (diagnostic !== undefined) {
-        deliver(() => {
-          diagnostic({ kind, leaseId: entry.leaseId });
-        });
-      } else if (sink === undefined) {
-        console.warn(JSON.stringify(entry));
-      }
+    if (kind === "acquire-rollback-failed" && diagnostic !== undefined) {
+      deliver(() => {
+        diagnostic({ kind, leaseId: entry.leaseId });
+      });
     }
     if (kind === "workspace-adopt" && adoption !== undefined) {
       const { leaseId, donorId, outcome, verdict } = entry;

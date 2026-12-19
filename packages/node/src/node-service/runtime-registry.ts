@@ -184,16 +184,24 @@ export class RuntimeRegistry {
     return { cleaned, ...(entry.retire === undefined ? {} : { retire: entry.retire }) };
   }
 
+  private observeTermination(id: string, stopped: Stopped): void {
+    try {
+      const lease = this.store.lookupLease(id);
+      if (lease !== null) this.observeStop(lease, stopped);
+    } catch {
+      // Neither unreadable lease metadata nor telemetry failures can undo termination.
+    }
+  }
+
   readonly units: ControlUnits = {
     start: (lease) => this.start(lease),
     terminate: async (id, reason) => {
-      const lease = this.store.lookupLease(id);
       let stopped: Stopped = { cleaned: false };
       try {
         stopped = await this.terminate(id, reason);
         return stopped;
       } finally {
-        if (lease !== null) this.observeStop(lease, stopped);
+        this.observeTermination(id, stopped);
       }
     },
   };

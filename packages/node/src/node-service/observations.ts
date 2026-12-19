@@ -3,7 +3,7 @@ export type NodeCounters = Readonly<{
   orphanUnits: number;
   /** Distinct pool/slot incidents of unproven termination or retirement; retries count once. */
   leakedSlots: number;
-  /** Decoded sync requests rejected by validation, authorization, policy or quota. */
+  /** Decoded sync requests with a reject or quota outcome; excludes terminal lease states. */
   syncRejects: number;
   /** Requests refused by header, duplicate-key, body framing or archive decode guards. */
   decodeGuardTrips: number;

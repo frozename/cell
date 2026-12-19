@@ -1,7 +1,12 @@
-import { expect, test } from "bun:test";
+import type { BackendProbe } from "@cell/executor";
 
-import { createNodeService } from "../src/index.js";
-import { NodeLogSchema } from "../src/lease-journal.js";
+import { Database } from "bun:sqlite";
+import { expect, spyOn, test } from "bun:test";
+
+import { createNodeService, type NodeServiceDependencies } from "../src/index.js";
+import { createNodeLogger, NodeLogSchema } from "../src/lease-journal.js";
+import { LeaseStore } from "../src/lease-store.js";
+import { createHealth } from "../src/node-service/health.js";
 import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, refused } from "./node-service-fixture.js";
@@ -92,33 +97,224 @@ test("every line in a lease lifecycle matches the structured log schema", async 
   expect(logs.find(({ kind }) => kind === "refuse")).toMatchObject({ code: "KindNotOffered" });
 });
 
-// Kills: caching readiness across probe failures or treating backend failure as process death.
-test("readiness follows the fake backend while liveness survives its failure", async () => {
+// Kills: probing per scrape, failing to coalesce in-flight probes, or serving stale success after a failed refresh.
+test("concurrent readiness checks share a backend probe and refresh only after the TTL", async () => {
+  using db = temporaryDatabase();
+  const { deps } = configure(db.path);
+  const closed = new AbortController();
+  const first = Promise.withResolvers<BackendProbe>();
+  const started = Promise.withResolvers<undefined>();
+  let probes = 0;
+  let now = 0;
+  const resolve: NodeServiceDependencies["resolveBackend"] = (flavour, classId) => {
+    const backend = deps.resolveBackend(flavour, classId);
+    return backend === undefined
+      ? undefined
+      : {
+          ...backend,
+          probe(): Promise<BackendProbe> {
+            probes += 1;
+            started.resolve(undefined);
+            return probes === 1 ? first.promise : Promise.reject(new Error("probe failed"));
+          },
+        };
+  };
+  const health = createHealth(
+    () => deps.admission.catalogue(),
+    resolve,
+    closed.signal,
+    () => true,
+    {
+      probeTtlMs: 10,
+      now: () => now,
+    },
+  );
+  const replies = Promise.all(Array.from({ length: 8 }, () => health()));
+  expect(await Promise.race([started.promise, replies])).toBeUndefined();
+  first.resolve({ available: true, detail: "available" });
+  expect(await replies).toEqual(Array.from({ length: 8 }, () => ({ live: true, ready: true })));
+  expect(probes).toBe(1);
+  now = 9;
+  expect(await health()).toEqual({ live: true, ready: true });
+  expect(probes).toBe(1);
+  now = 10;
+  expect(await health()).toEqual({ live: true, ready: false, reason: "backend-unavailable" });
+  expect(probes).toBe(2);
+  closed.abort();
+  expect(await health()).toEqual({ live: false, ready: false, reason: "closed" });
+});
+
+// Kills: relying on cached backend success when the lease read throws or the schema version is invalid.
+test.each(["DROP TABLE leases", "PRAGMA user_version = 0"])(
+  "readiness fails closed after %s",
+  async (sql) => {
+    using file = temporaryDatabase();
+    const f = configure(file.path);
+    const service = await createNodeService({
+      ...f.deps,
+      resolveBackend(flavour, classId): ReturnType<typeof f.deps.resolveBackend> {
+        const backend = f.deps.resolveBackend(flavour, classId);
+        return backend === undefined
+          ? undefined
+          : { ...backend, probe: () => Promise.resolve({ available: true, detail: "available" }) };
+      },
+    });
+    try {
+      expect(await service.health()).toEqual({ live: true, ready: true });
+      using db = new Database(file.path);
+      db.run("PRAGMA foreign_keys = OFF");
+      db.run(sql);
+      expect(await service.health()).toEqual({
+        live: true,
+        ready: false,
+        reason: "state-unavailable",
+      });
+    } finally {
+      await service.close();
+    }
+  },
+);
+
+// Kills: requiring a successful metadata lookup before stopping an existing isolation unit.
+test("shutdown still terminates the unit when the observation lookup throws", async () => {
   using db = temporaryDatabase();
   const f = configure(db.path);
-  let available = true;
-  const deps: Parameters<typeof createNodeService>[0] = {
-    ...f.deps,
-    resolveBackend(flavour, classId) {
-      const backend = f.deps.resolveBackend(flavour, classId);
-      return backend === undefined
-        ? undefined
-        : { ...backend, probe: () => Promise.resolve({ available, detail: "fake probe" }) };
-    },
-  };
-  const service = await createNodeService(deps);
+  const service = await createNodeService(f.deps);
   try {
-    expect(await service.health()).toEqual({ live: true, ready: true });
-    available = false;
-    expect(await service.health()).toEqual({
-      live: true,
-      ready: false,
-      reason: "backend-unavailable",
+    const granted = await lease(service, f);
+    const lookup = spyOn(LeaseStore.prototype, "lookupLease").mockImplementation((): never => {
+      throw new Error("lookup failed");
     });
-    available = true;
-    expect(await service.health()).toEqual({ live: true, ready: true });
+    try {
+      await service.close();
+      expect(f.controls.cleanups).toEqual([granted.leaseId]);
+    } finally {
+      lookup.mockRestore();
+    }
   } finally {
     await service.close();
   }
-  expect(await service.health()).toEqual({ live: false, ready: false, reason: "closed" });
+});
+
+// Kills: logging a rollback fallback directly to the console when no callback is configured.
+test("rollback diagnostics go only to configured callbacks", () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const id = "a".repeat(32);
+    createNodeLogger("node").rollbackFailed(id, 1);
+    const observed: unknown[] = [];
+    createNodeLogger("node", undefined, (event) => {
+      observed.push(event);
+    }).rollbackFailed(id, 1);
+    expect(observed).toEqual([{ kind: "acquire-rollback-failed", leaseId: id }]);
+    expect(warn).not.toHaveBeenCalled();
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+const failingSinks = {
+  throwing(): never {
+    throw new Error("sink failed");
+  },
+  async rejecting(): Promise<void> {
+    await Promise.resolve();
+    throw new Error("sink failed");
+  },
+};
+
+// Kills: letting a throwing sink interrupt committed work or leaving a rejecting sink unhandled.
+test.each(Object.entries(failingSinks))(
+  "lease operations survive a %s log sink",
+  async (_kind, onLog) => {
+    using db = temporaryDatabase();
+    const f = configure(db.path);
+    let delivered = 0;
+    const service = await createNodeService({
+      ...f.deps,
+      onLog(): Promise<void> {
+        delivered += 1;
+        return onLog();
+      },
+    });
+    try {
+      const granted = await lease(service, f);
+      const released = await service.control.release(f.base.auth({ leaseId: granted.leaseId }));
+      expect(data(released)).toEqual({ released: true });
+      // Give the test runner an event-loop turn to report unhandled rejections.
+      await Bun.sleep(0);
+      expect(delivered).toBe(3);
+      expect(f.controls.cleanups).toEqual([granted.leaseId]);
+    } finally {
+      await service.close();
+    }
+  },
+);
+
+// Kills: counting terminal initial authorization outcomes or ignoring a revoked sync grant.
+test("initial sync authorization counts a grant rejection but not a preempted or expired lease", async () => {
+  using file = temporaryDatabase();
+  const f = configure(file.path);
+  const service = await createNodeService(f.deps);
+  try {
+    const live = await lease(service, f);
+    using db = new Database(file.path);
+    db.run("UPDATE leases SET execVerbs = ? WHERE id = ?", [
+      JSON.stringify(["probe"]),
+      live.leaseId,
+    ]);
+    const args = { manifest: [] };
+    refused(await exchange(service, live, "sync-plan", args), "reject");
+    expect(service.snapshot().counters.syncRejects).toBe(1);
+    expect(data(await service.control.preempt(live.leaseId)).preempted).toBe(true);
+    refused(await exchange(service, live, "sync-plan", args), "preempted");
+    f.base.state.now = live.expiresAt;
+    refused(await exchange(service, live, "sync-plan", args), "lease_invalid");
+    expect(service.snapshot().counters.syncRejects).toBe(1);
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: omitting quota rejection or counting terminal lease state during the activity recheck.
+test.each([
+  { code: "quota", counters: { syncRejects: 1, decodeGuardTrips: 0 } },
+  { code: "lease_invalid", counters: { syncRejects: 0, decodeGuardTrips: 1 } },
+] as const)("classifies $code during the sync activity recheck", async ({ code, counters }) => {
+  using db = temporaryDatabase();
+  const f = configure(db.path);
+  let descriptions = 0;
+  let expiresAt = 0;
+  const service = await createNodeService({
+    ...f.deps,
+    describeDataPlane(flavour, classId) {
+      const config = f.deps.describeDataPlane(flavour, classId);
+      if (expiresAt === 0) return config;
+      descriptions += 1;
+      if (code === "lease_invalid" && descriptions === 1) f.base.state.now = expiresAt;
+      return { ...config, transferMaxBytes: descriptions === 1 ? 1 : 0 };
+    },
+  });
+  try {
+    const granted = await lease(service, f);
+    expiresAt = granted.expiresAt;
+    const manifest = [
+      { path: "source", type: "file", size: 1, mtime: 0, mode: 0o644, sha256: "a".repeat(64) },
+    ];
+    const result =
+      code === "quota"
+        ? await exchange(service, granted, "sync-plan", { manifest })
+        : await exchange(
+            service,
+            granted,
+            "sync-apply",
+            { planId: "plan", bytes: 1 },
+            Uint8Array.of(0),
+          );
+    refused(result, code);
+    expect(descriptions).toBe(2);
+    expect(service.snapshot().counters).toMatchObject(counters);
+  } finally {
+    await service.close();
+  }
 });

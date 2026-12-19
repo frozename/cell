@@ -15,6 +15,7 @@ import {
   type ExpiryReason,
   isInteger,
   isText,
+  LEASE_SCHEMA_VERSION,
   type LeaseEvent,
   migrate,
   parseEvent,
@@ -471,6 +472,16 @@ export class LeaseStore {
         .all(client)
         .map(parseLease),
     }));
+  }
+
+  probeState(): boolean {
+    // A version read alone can still succeed after the lease table is lost.
+    const row = this.db
+      .query<{ version: unknown; leaseId: unknown }, []>(
+        "SELECT user_version AS version, (SELECT id FROM leases LIMIT 1) AS leaseId FROM pragma_user_version",
+      )
+      .get();
+    return row?.version === LEASE_SCHEMA_VERSION && (row.leaseId === null || isText(row.leaseId));
   }
 
   lookupLease(id: string): StoredLease | null {

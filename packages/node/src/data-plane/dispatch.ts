@@ -139,19 +139,19 @@ async function dispatch(
     return failure(errors.header);
   }
   const sync = parsed.header.verb === "sync-plan" || parsed.header.verb === "sync-apply";
-  function refused(error: Outcome): Outcome {
-    if (sync) observe(input, "syncRejects");
-    return error;
+  function observed(outcome: Outcome): Outcome {
+    if (sync && isRejection(outcome)) observe(input, "syncRejects");
+    return outcome;
   }
   const auth = authorize(input, parsed.header);
-  if (typeof auth === "string") return refused(failure(errors[auth]));
+  if (typeof auth === "string") return observed(failure(errors[auth]));
   if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
   const args = validateArguments(parsed.json, parsed.header, auth.lease);
   if (args === "duplicateKeys") {
     observe(input, "decodeGuardTrips");
-    return refused(failure(errors.reject));
+    return observed(failure(errors.reject));
   }
-  if (typeof args === "string") return refused(failure(errors[args]));
+  if (typeof args === "string") return observed(failure(errors[args]));
   const release =
     args.verb === "sync-apply"
       ? reserveSyncBody(
@@ -165,14 +165,9 @@ async function dispatch(
   if (args.verb === "sync-apply" && release === undefined) return failure(errors.bodyBudget);
   try {
     const validated = await validateBody(pipe, args, auth.lease);
-    if (typeof validated === "string") return refused(bodyFailure(input, validated));
-    if (archiveRejected(validated)) {
-      observe(input, "decodeGuardTrips");
-      observe(input, "syncRejects");
-      return await operate(input, parsed.header, validated, auth, output);
-    }
-    const outcome = await operate(input, parsed.header, validated, auth, output);
-    return isRejection(outcome) ? refused(outcome) : outcome;
+    if (typeof validated === "string") return observed(bodyFailure(input, validated));
+    if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
+    return observed(await operate(input, parsed.header, validated, auth, output));
   } finally {
     release?.();
   }
