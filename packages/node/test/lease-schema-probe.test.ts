@@ -185,11 +185,12 @@ test("the lease write probe reuses a fresh verdict while the schema is unchanged
   }
 });
 
-// Kills: treating an events trigger that suppresses the probe row as a writable schema.
-test("the lease write probe requires the row it inserts", () => {
+// Kills: treating the insert-write probe as successful without validating the row it returns.
+test("the lease write probe validates a row suppressed by a temporary trigger", () => {
   using db = schemaDatabase();
-  db.run(`CREATE TRIGGER ignore_health_probe BEFORE INSERT ON events WHEN NEW.client = 'health'
-    BEGIN SELECT RAISE(IGNORE); END`);
+  db.run(`CREATE TEMP TRIGGER ignore_health_probe BEFORE INSERT ON main.events
+    WHEN NEW.client = 'health' BEGIN SELECT RAISE(IGNORE); END`);
+  expect(hasLeaseSchema(db)).toBe(true);
   const probe = createLeaseStateProbe({ now: () => 0 });
   expect(outcome(() => probe(db))).toBe(false);
 });

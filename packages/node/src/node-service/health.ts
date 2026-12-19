@@ -60,8 +60,9 @@ function resolveBackends(offered: OfferedBackends, resolve: ResolveBackend): Res
 const DEFAULT_PROBE_TTL_MS = 60_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 const MIN_PROBE_TIMEOUT_MS = 1;
+const MAX_PROBE_TIMEOUT_MS = 600_000;
 const PROBE_GENERATION_DEADLINES = 5;
-const MAX_ABANDONED_PROBES = 2;
+const MAX_IN_FLIGHT_PROBES = 3;
 const MAX_INVALIDATED_OFFERINGS = 64;
 
 type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
@@ -99,6 +100,7 @@ type ProbeState = PendingProbe | CachedProbe;
 type BackendProbeRecord = {
   current: ProbeState | undefined;
   readonly abandoned: Set<PendingProbe>;
+  readonly inFlight: Set<PendingProbe>;
   readonly listeners: Set<() => void>;
 };
 
@@ -122,7 +124,7 @@ function scheduleDeadline(expire: () => void, ms: number): () => void {
 
 function clampedProbeTimeout(ms: number | undefined): number {
   if (ms === undefined || !Number.isFinite(ms)) return DEFAULT_PROBE_TIMEOUT_MS;
-  return Math.max(MIN_PROBE_TIMEOUT_MS, ms);
+  return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(MIN_PROBE_TIMEOUT_MS, ms));
 }
 
 async function runProbe(backend: IsolationBackend): Promise<boolean> {
@@ -171,14 +173,6 @@ function sharedOfferings(left: ReadonlySet<string>, right: ReadonlySet<string>):
 function abandonProbe(record: BackendProbeRecord, state: PendingProbe): void {
   if (state.probeSettled) return;
   record.abandoned.add(state);
-  while (record.abandoned.size > MAX_ABANDONED_PROBES) {
-    const oldest = record.abandoned.values().next().value;
-    if (oldest === undefined) return;
-    record.abandoned.delete(oldest);
-    oldest.offerings.clear();
-    oldest.invalidated.clear();
-    oldest.invalidationOverflow = true;
-  }
 }
 
 function acceptAbandonedVerdict(
@@ -209,6 +203,7 @@ function settleProbe(
   now: () => number,
 ): void {
   state.probeSettled = true;
+  record.inFlight.delete(state);
   if (record.current === state) {
     adoptVerdict(record, state, ready, verdictOfferings(state, stillOffered), probeTtlMs, now);
   } else {
@@ -226,6 +221,7 @@ function backendRecord(
   const record: BackendProbeRecord = {
     current: undefined,
     abandoned: new Set(),
+    inFlight: new Set(),
     listeners: new Set(),
   };
   states.set(backend, record);
@@ -252,6 +248,7 @@ function beginProbe(
     deadlineConsumed: false,
   };
   record.current = state;
+  record.inFlight.add(state);
   void runProbe(backend)
     .catch((): boolean => false)
     .then((ready): void => {
@@ -277,22 +274,29 @@ function immediateProbe(
   };
 }
 
+function invalidatePendingOffering(state: PendingProbe, key: string): void {
+  if (!state.offerings.delete(key)) return;
+  if (state.invalidated.size < MAX_INVALIDATED_OFFERINGS) {
+    state.invalidated.add(key);
+  } else {
+    state.invalidationOverflow = true;
+  }
+}
+
 function invalidateOffering(
   states: WeakMap<IsolationBackend, BackendProbeRecord>,
   backend: IsolationBackend,
   key: string,
 ): void {
-  const current = states.get(backend)?.current;
+  const record = states.get(backend);
+  if (record === undefined) return;
+  const current = record.current;
   if (current?.status === "pending") {
-    if (!current.offerings.delete(key)) return;
-    if (current.invalidated.size < MAX_INVALIDATED_OFFERINGS) {
-      current.invalidated.add(key);
-    } else {
-      current.invalidationOverflow = true;
-    }
+    invalidatePendingOffering(current, key);
   } else if (current !== undefined) {
     current.offerings.delete(key);
   }
+  for (const abandoned of record.abandoned) invalidatePendingOffering(abandoned, key);
 }
 
 function reconcileOfferings(
@@ -337,6 +341,10 @@ function probeVerdict(
 
 function currentPending(record: BackendProbeRecord): PendingProbe | undefined {
   return record.current?.status === "pending" ? record.current : undefined;
+}
+
+function inFlightProbeCount(record: BackendProbeRecord): number {
+  return record.inFlight.size;
 }
 
 function generationVerdict(state: PendingProbe | undefined, key: string): boolean | undefined {
@@ -385,7 +393,10 @@ function probeView(
   const record = backendRecord(states, backend);
   const current = record.current;
   if (current?.status === "pending") {
-    if (!generationExpired(current, now(), probeTimeoutMs)) {
+    if (
+      !generationExpired(current, now(), probeTimeoutMs) ||
+      inFlightProbeCount(record) >= MAX_IN_FLIGHT_PROBES
+    ) {
       return backendProbeView(key, backend, record, now, current);
     }
     abandonProbe(record, current);
@@ -393,6 +404,9 @@ function probeView(
     return backendProbeView(key, backend, record, now, replacement);
   }
   if (current !== undefined && now() < current.expiresAt && current.offerings.has(key)) {
+    return backendProbeView(key, backend, record, now);
+  }
+  if (inFlightProbeCount(record) >= MAX_IN_FLIGHT_PROBES) {
     return backendProbeView(key, backend, record, now);
   }
   const pending = beginProbe(record, backend, key, stillOffered, probeTtlMs, now);

@@ -11,84 +11,20 @@ import {
   waitForProbeOutcome,
 } from "../src/node-service/health.js";
 import { temporaryDatabase } from "./fixtures.js";
-import { configure } from "./node-service-fixture.js";
-
-type OfferedClass = AdmissionCatalogue["classes"][number];
-type Flavour = IsolationBackend["flavour"];
-type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
-
-function backendOffers(path: string): {
-  backend: IsolationBackend;
-  linux: OfferedClass;
-  darwin: OfferedClass;
-  catalogue: AdmissionCatalogue;
-} {
-  const { deps } = configure(path);
-  const catalogue = deps.admission.catalogue();
-  const source = catalogue.classes.find(({ kind }) => kind === "check" || kind === "build");
-  if (source === undefined) throw new Error("Expected a fixture class");
-  const backend = deps.resolveBackend(source.flavours[0], source.id);
-  if (backend === undefined) throw new Error("Expected a fixture backend");
-  return {
-    backend,
-    linux: { ...source, id: "linux", flavours: ["linux-container"] },
-    darwin: { ...source, id: "darwin", flavours: ["darwin-native"] },
-    catalogue: {
-      ...catalogue,
-      flavours: [
-        { flavour: "linux-container", bun: [] },
-        { flavour: "darwin-native", bun: [] },
-      ],
-    },
-  };
-}
-
-function wrapBackend(
-  backend: IsolationBackend,
-  flavour: Flavour,
-  probe: () => Promise<BackendProbe>,
-): IsolationBackend {
-  return { ...backend, flavour, probe };
-}
-
-function probeSequenceBackend(backend: IsolationBackend): {
-  probed: IsolationBackend;
-  probes: ReturnType<typeof Promise.withResolvers<BackendProbe>>[];
-} {
-  const probes: ReturnType<typeof Promise.withResolvers<BackendProbe>>[] = [];
-  const probed = wrapBackend(backend, "linux-container", (): Promise<BackendProbe> => {
-    const probe = Promise.withResolvers<BackendProbe>();
-    probes.push(probe);
-    return probe.promise;
-  });
-  return { probed, probes };
-}
-
-function manualDeadlines(expectedMs: number): {
-  deadlines: Set<() => void>;
-  schedule: ScheduleDeadline;
-} {
-  const deadlines = new Set<() => void>();
-  return {
-    deadlines,
-    schedule(expire, ms): () => void {
-      expect(ms).toBe(expectedMs);
-      deadlines.add(expire);
-      return (): void => {
-        deadlines.delete(expire);
-      };
-    },
-  };
-}
-
-function expireAll(deadlines: ReadonlySet<() => void>): void {
-  for (const expire of [...deadlines]) expire();
-}
-
-const available = { available: true, detail: "available" } as const;
-const unavailable = { available: false, detail: "unavailable" } as const;
-const notReady = { live: true, ready: false, reason: "backend-unavailable" } as const;
-const probeRunning = { live: true, ready: false, reason: "backend-probe-running" } as const;
+import {
+  available,
+  backendOffers,
+  expireAll,
+  type Flavour,
+  manualDeadlines,
+  notReady,
+  type OfferedClass,
+  probeRunning,
+  probeSequenceBackend,
+  type ScheduleDeadline,
+  unavailable,
+  wrapBackend,
+} from "./node-readiness-fixture.js";
 
 // Kills: treating an old catalogue's pending or cached success as proof that its replacement is available.
 test.each([false, true])("readiness follows a replacement offer (overlap: %s)", async (overlap) => {
@@ -462,6 +398,40 @@ test("a late abandoned verdict does not validate a replacement offering", async 
   expect(probes).toHaveLength(2);
 });
 
+// Kills: invalidating only the current generation when an offering disappears, so a stale abandoned verdict covers its re-addition.
+test("an abandoned verdict does not cover an offering re-added after a gap", async () => {
+  using file = temporaryDatabase();
+  const { backend } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  let now = 0;
+  let present = true;
+  const cache = createBackendProbeCache(() => present, {
+    now: () => now,
+    probeTimeoutMs: 100,
+  });
+  const none: ReadonlyMap<string, IsolationBackend> = new Map();
+  const one: ReadonlyMap<string, IsolationBackend> = new Map([["offering", probed]]);
+  cache(one);
+  now = 500;
+  cache(one);
+  const replacement = probes[1];
+  if (replacement === undefined) throw new Error("Expected the replacement probe");
+  replacement.resolve(unavailable);
+  await Bun.sleep(0);
+  present = false;
+  cache(none);
+  present = true;
+  cache(one);
+  expect(probes).toHaveLength(3);
+  const abandoned = probes[0];
+  if (abandoned === undefined) throw new Error("Expected the abandoned probe");
+  abandoned.resolve(available);
+  await Bun.sleep(0);
+  const [probe] = cache(one);
+  if (probe === undefined) throw new Error("Expected the re-added offering probe");
+  expect(probe.verdict()).toBeUndefined();
+});
+
 // Kills: probing the lease state again when rechecking the catalogue after a backend probe.
 test("one readiness scrape probes lease state once", async () => {
   using file = temporaryDatabase();
@@ -535,11 +505,40 @@ test("catalogue churn neither grows a wedged generation nor pins it forever", as
   expect(probes).toHaveLength(4);
   now = 1500;
   scrape(currentKey);
-  expect(probes).toHaveLength(5);
+  expect(probes).toHaveLength(4);
 });
 
-// Kills: letting retained wedged generations prevent replacement or accepting a verdict from one already forgotten.
-test("wedged probe replacement continues and forgets the oldest generation", async () => {
+// Kills: forgetting an unresolved wedged probe instead of counting it toward the in-flight cap until it settles.
+test("wedged probe replacement waits for a capped probe to settle", async () => {
+  using file = temporaryDatabase();
+  const { backend } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  let now = 0;
+  const cache = createBackendProbeCache(() => true, {
+    now: () => now,
+    probeTtlMs: 0,
+    probeTimeoutMs: 100,
+  });
+  const one: ReadonlyMap<string, IsolationBackend> = new Map([["offering", probed]]);
+  cache(one);
+  now = 500;
+  cache(one);
+  now = 1000;
+  cache(one);
+  expect(probes).toHaveLength(3);
+  now = 1500;
+  cache(one);
+  expect(probes).toHaveLength(3);
+  const oldest = probes[0];
+  if (oldest === undefined) throw new Error("Expected the oldest probe generation");
+  oldest.resolve(available);
+  await Bun.sleep(0);
+  cache(one);
+  expect(probes).toHaveLength(4);
+});
+
+// Kills: forgetting unresolved generations in the in-flight accounting, so every wedged generation age-out starts another probe.
+test("repeated scrapes against a never-settling probe stay below the in-flight cap", async () => {
   using file = temporaryDatabase();
   const { backend, linux, catalogue } = backendOffers(file.path);
   const { probed, probes } = probeSequenceBackend(backend);
@@ -556,32 +555,13 @@ test("wedged probe replacement continues and forgets the oldest generation", asy
       scheduleProbeDeadline: schedule,
     },
   );
-  async function scrape(): Promise<void> {
+  for (const _scrape of Array.from({ length: 100 })) {
     const pending = health();
     expireAll(deadlines);
     expect(await pending).toEqual(probeRunning);
+    now += 500;
   }
-  await scrape();
-  now = 500;
-  await scrape();
-  now = 1000;
-  await scrape();
   expect(probes).toHaveLength(3);
-  now = 1500;
-  const replacement = health();
-  expect(probes).toHaveLength(4);
-  const forgotten = probes[0];
-  const retained = probes[1];
-  if (forgotten === undefined || retained === undefined) {
-    throw new Error("Expected the first two probe generations");
-  }
-  forgotten.resolve(available);
-  await Bun.sleep(0);
-  expireAll(deadlines);
-  expect(await replacement).toEqual(probeRunning);
-  retained.resolve(available);
-  await Bun.sleep(0);
-  expect(await health()).toEqual({ live: true, ready: true });
 });
 
 // Kills: discarding a completed probe verdict only because its generation was abandoned while the replacement is pending.
@@ -624,6 +604,35 @@ test("an abandoned probe verdict is accepted while its replacement is pending", 
   replacementProbe.resolve(unavailable);
   await Bun.sleep(0);
   expect(await health()).toEqual({ live: true, ready: true });
+});
+
+// Kills: leaving huge finite timeouts unclamped, so multiplying one for the generation bound overflows to infinity.
+test("a finite probe timeout is clamped to ten minutes", async () => {
+  using file = temporaryDatabase();
+  const { backend, linux, catalogue } = backendOffers(file.path);
+  const { probed, probes } = probeSequenceBackend(backend);
+  const scheduled: number[] = [];
+  const schedule: ScheduleDeadline = (expire, ms): (() => void) => {
+    scheduled.push(ms);
+    expire();
+    return (): void => undefined;
+  };
+  let now = 0;
+  const health = createHealth(
+    (): AdmissionCatalogue => ({ ...catalogue, classes: [linux] }),
+    () => probed,
+    new AbortController().signal,
+    () => true,
+    { now: () => now, probeTimeoutMs: Number.MAX_VALUE, scheduleProbeDeadline: schedule },
+  );
+  expect(await health()).toEqual(probeRunning);
+  now = 2_999_999;
+  expect(await health()).toEqual(probeRunning);
+  expect(probes).toHaveLength(1);
+  now = 3_000_000;
+  expect(await health()).toEqual(probeRunning);
+  expect(probes).toHaveLength(2);
+  expect(scheduled).toEqual([600_000, 600_000, 600_000]);
 });
 
 // Kills: a zero probe timeout scheduling zero-ms scrape deadlines and expiring every generation immediately.
