@@ -32,6 +32,11 @@ export const ENV = {
       "Project id carried by the operator-provisioned slot named by CELL_REAL_QUOTA_WORKSPACES. The real-host slot quota test skips without it.",
     sensitive: false,
   },
+  CELL_REQUIRE_ADVERSARIAL_ALL: {
+    description:
+      'Set to "1" for the operator adversarial-evidence gate: a skipped or unprovisioned disk-fill case fails instead of skipping.',
+    sensitive: false,
+  },
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",
