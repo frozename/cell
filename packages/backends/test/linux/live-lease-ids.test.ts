@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -9,8 +9,8 @@ import {
   safeLeaseName,
 } from "#linux-backend";
 
-import { dependencyHarness } from "./dependency-fixtures.js";
-import { cleanup, harness } from "./harness.js";
+import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
+import { cleanup, harness, rejectionReason } from "./harness.js";
 
 async function withInventory(
   script: string,
@@ -52,6 +52,10 @@ function commandResult(stdout: string): CommandResult {
     cpuS: 0,
     peakRssKiB: 0,
   };
+}
+
+function podmanVerb(request: CommandRequest): readonly string[] {
+  return request.argv.slice(5);
 }
 
 interface OrphanReclaim {
@@ -104,6 +108,93 @@ test("orphan reclamation removes fetch units before inventory", async () => {
     expect(await state.backend.listLiveLeaseIds()).toEqual(new Set(["main"]));
   } finally {
     await cleanup(state.root);
+  }
+});
+
+// Kills: deleting the fail-closed throw after an unproven orphan removal, so a surviving fetch
+// unit is treated as reclaimed and its lease can be retired while the unit still owns storage.
+test("orphan reclamation fails closed when removal remains unproven", async () => {
+  const state = await dependencyHarness({
+    internals: {
+      run: async (request): Promise<CommandResult> => {
+        const argv = podmanVerb(request);
+        if (argv[0] === "ps") return commandResult("cell.fetch-orphan\n");
+        if (argv[0] === "rm") return commandResult("");
+        if (argv[0] === "container" && argv[1] === "exists") return commandResult("");
+        if (argv[0] === "volume") return commandResult("");
+        return await runPodmanProcess(request);
+      },
+    },
+  });
+  try {
+    expect(await rejectionReason(state.backend.reclaimOrphanedUnits())).toContain(
+      "removal could not be proven",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: accepting a failed container listing as an empty sweep inventory and reporting success
+// while unknown fetch units remain behind.
+test("orphan reclamation rejects a failed container listing", async () => {
+  const state = await dependencyHarness({
+    internals: {
+      run: async (request): Promise<CommandResult> => {
+        if (podmanVerb(request)[0] === "ps") return { ...commandResult(""), code: 125 };
+        return await runPodmanProcess(request);
+      },
+    },
+  });
+  try {
+    expect(await rejectionReason(state.backend.reclaimOrphanedUnits())).toContain(
+      "Dependency fetch sweep unavailable",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: dropping the in-flight registration guard, so startup-style reclamation removes the
+// fetch unit belonging to a fill this process is still tracking.
+test("orphan reclamation skips a registered in-flight fetch unit", async () => {
+  const control = await mkdtemp("/tmp/cfu-");
+  let listInFlight = false;
+  const management: string[][] = [];
+  const state = await dependencyHarness({
+    dependencyOptions: { dependencyFetchControlRoot: control },
+    internals: {
+      run: async (request): Promise<CommandResult> => {
+        const argv = podmanVerb(request);
+        if (argv[0] === "ps") {
+          management.push([...argv]);
+          return commandResult(listInFlight ? "cell.fetch-dependency-lease\n" : "");
+        }
+        if (argv[0] === "rm" || (argv[0] === "container" && argv[1] === "exists"))
+          management.push([...argv]);
+        return await runPodmanProcess(request);
+      },
+    },
+  });
+  let filling: Promise<unknown> | undefined;
+  try {
+    const lease = await openLease(state);
+    await lease.dependencies.suspend();
+    await writeFile(join(state.root, "fetch-create-block"), "");
+    filling = lease.dependencies.fill(tuple, inputs, signal);
+    const entered = join(state.root, "fetch-create-entered");
+    for (let attempt = 0; attempt < 400 && !(await Bun.file(entered).exists()); attempt++)
+      await Bun.sleep(5);
+    expect(await Bun.file(entered).exists()).toBe(true);
+    listInFlight = true;
+    const before = management.length;
+    await state.backend.reclaimOrphanedUnits();
+    expect(management.slice(before).map((argv) => argv[0])).toEqual(["ps"]);
+  } finally {
+    await writeFile(join(state.root, "fetch-create-release"), "").catch(() => undefined);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    await cleanup(state.root);
+    await cleanup(control);
   }
 });
 

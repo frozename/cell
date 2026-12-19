@@ -135,25 +135,31 @@ test("exposure orders removal, mountpoint reconciliation and replacement", async
   }
 });
 
-// Kills: invoking the replacement fence after detaching the old unit, or never invoking it.
-test("dependency replacement records its fence before detaching the old unit", async () => {
+// Kills: invoking the replacement fence before the old unit is detached or after the replacement
+// create starts, leaving a crash window the startup inventory cannot fence.
+test("dependency replacement records its fence between detachment and create", async () => {
   const state = await exposureFixture();
   try {
     let marks = 0;
     let removalSeenAtMark: boolean | undefined;
+    let createSeenAtMark: boolean | undefined;
     const { dependencies } = await stagedLease(state, {
       beforeUnitReplacement: (): void => {
         marks++;
-        if (marks === 2)
-          removalSeenAtMark = readFileSync(state.argvLog, "utf8").includes("rm\n--force");
+        if (marks === 2) {
+          const argv = readFileSync(state.argvLog, "utf8");
+          removalSeenAtMark = argv.includes("rm\n--force");
+          createSeenAtMark = argv.includes("\ncreate\n");
+        }
       },
     });
     expect(marks).toBe(1);
     await writeFile(state.argvLog, "");
     await dependencies.expose(views);
     expect(marks).toBe(2);
-    expect(removalSeenAtMark).toBe(false);
-    expect(await readFile(state.argvLog, "utf8")).toContain("rm\n--force");
+    expect(removalSeenAtMark).toBe(true);
+    expect(createSeenAtMark).toBe(false);
+    expect(await readFile(state.argvLog, "utf8")).toContain("\ncreate\n");
   } finally {
     await relax(join(state.root, "dependency-cache"));
     await cleanup(state.root);

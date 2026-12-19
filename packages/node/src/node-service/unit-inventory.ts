@@ -9,15 +9,26 @@ import { resolveLeaseBackend } from "./runtime-registry.js";
 type Evidence =
   | { readonly complete: true; readonly live: ReadonlySet<string> }
   | { readonly complete: false; readonly error?: unknown };
+type Owner = { readonly backend: IsolationBackend } | { readonly error: unknown };
+type Reclaim = "none" | "failed" | "succeeded";
+type Discovery = {
+  readonly evidence: Evidence;
+  readonly reclaim: Reclaim;
+};
+type ReclaimProgress = { reclaim: Reclaim };
 
 function inventoryOwners(
   deps: NodeServiceDependencies,
   orphans: readonly StoredLease[],
-): ReadonlyMap<string, IsolationBackend> {
-  const owners = new Map<string, IsolationBackend>();
+): ReadonlyMap<string, Owner> {
+  const owners = new Map<string, Owner>();
   for (const lease of orphans) {
-    const backend = resolveLeaseBackend(deps, lease);
-    if (backend !== undefined) owners.set(lease.id, backend);
+    try {
+      const backend = resolveLeaseBackend(deps, lease);
+      if (backend !== undefined) owners.set(lease.id, { backend });
+    } catch (error) {
+      owners.set(lease.id, { error });
+    }
   }
   return owners;
 }
@@ -39,24 +50,49 @@ async function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T | unde
   }
 }
 
-async function discoverBackend(backend: IsolationBackend, startup: boolean): Promise<Evidence> {
-  if (backend.listLiveLeaseIds === undefined) return { complete: false };
-  if (startup) await backend.reclaimOrphanedUnits?.();
-  const listing = await backend.listLiveLeaseIds();
-  if (listing === "unsupported") return { complete: false };
-  return { complete: true, live: listing };
+async function discoverBackend(
+  backend: IsolationBackend,
+  reclaim: boolean,
+  progress: ReclaimProgress,
+): Promise<Discovery> {
+  if (backend.listLiveLeaseIds === undefined)
+    return { evidence: { complete: false }, reclaim: "none" };
+  try {
+    if (reclaim && backend.reclaimOrphanedUnits !== undefined) {
+      progress.reclaim = "failed";
+      await backend.reclaimOrphanedUnits();
+      progress.reclaim = "succeeded";
+    }
+    const listing = await backend.listLiveLeaseIds();
+    if (listing === "unsupported")
+      return { evidence: { complete: false }, reclaim: progress.reclaim };
+    return { evidence: { complete: true, live: listing }, reclaim: progress.reclaim };
+  } catch (error) {
+    return { evidence: { complete: false, error }, reclaim: progress.reclaim };
+  }
 }
 
 async function backendEvidence(
   backend: IsolationBackend,
   timeoutMs: number,
-  startup: boolean,
-): Promise<Evidence> {
+  reclaim: boolean,
+): Promise<Discovery> {
+  const progress: ReclaimProgress = { reclaim: "none" };
   try {
-    return (await bounded(discoverBackend(backend, startup), timeoutMs)) ?? { complete: false };
+    const discovered = await bounded(discoverBackend(backend, reclaim, progress), timeoutMs);
+    return discovered ?? { evidence: { complete: false }, reclaim: progress.reclaim };
   } catch (error) {
-    return { complete: false, error };
+    return { evidence: { complete: false, error }, reclaim: progress.reclaim };
   }
+}
+
+function ownerEvidence(
+  owner: Owner | undefined,
+  inventories: ReadonlyMap<IsolationBackend, Discovery>,
+): Evidence {
+  if (owner === undefined) return { complete: false };
+  if ("error" in owner) return { complete: false, error: owner.error };
+  return inventories.get(owner.backend)?.evidence ?? { complete: false };
 }
 
 async function backendInventories(
@@ -64,21 +100,29 @@ async function backendInventories(
   orphans: readonly StoredLease[],
   timeoutMs: number,
   startup: boolean,
+  reclaimRetries: Set<IsolationBackend>,
 ): Promise<ReadonlyMap<string, Evidence>> {
   const owners = inventoryOwners(deps, orphans);
-  const backends = [...new Set(owners.values())];
-  const entries = await Promise.all(
-    backends.map(
-      async (backend) => [backend, await backendEvidence(backend, timeoutMs, startup)] as const,
+  const backends = [
+    ...new Set(
+      [...owners.values()].flatMap((owner) => ("backend" in owner ? [owner.backend] : [])),
     ),
+  ];
+  const entries = await Promise.all(
+    backends.map(async (backend) => {
+      const reclaim = startup || reclaimRetries.has(backend);
+      return [backend, await backendEvidence(backend, timeoutMs, reclaim)] as const;
+    }),
   );
+  for (const [backend, discovery] of entries) {
+    if (discovery.reclaim === "succeeded") reclaimRetries.delete(backend);
+    if (discovery.reclaim === "failed") reclaimRetries.add(backend);
+  }
   const inventories = new Map(entries);
   return new Map(
     orphans.map((lease) => {
-      const backend = owners.get(lease.id);
-      const evidence =
-        backend === undefined ? undefined : (inventories.get(backend) ?? { complete: false });
-      return [lease.id, evidence ?? { complete: false }] as const;
+      const evidence = ownerEvidence(owners.get(lease.id), inventories);
+      return [lease.id, evidence] as const;
     }),
   );
 }
@@ -106,10 +150,11 @@ export function unitInventory(
   // Capture before async discovery so a lease created by this process never becomes an orphan.
   const orphans = new Map(store.unconfirmedUnits().map((lease) => [lease.id, lease]));
   const unconfirmed = new Set(orphans.keys());
+  const reclaimRetries = new Set<IsolationBackend>();
 
   function settling(lease: StoredLease, observedAtS: number): boolean {
     // Binding exec verbs proves the first createLease returned. A replacement instead writes
-    // unitReplacementAtS before detaching the old unit. Until either window expires, an empty
+    // unitReplacementAtS before the replacement create. Until either window expires, an empty
     // inventory may merely have raced a Podman create orphaned by the previous daemon.
     return (
       (lease.grant?.execVerbs === undefined && lease.createdAtS + createSettleS > observedAtS) ||
@@ -139,6 +184,7 @@ export function unitInventory(
       [...orphans.values()],
       inventoryTimeoutMs,
       startup,
+      reclaimRetries,
     );
     const missing: string[] = [];
     let failure: unknown;

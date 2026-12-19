@@ -184,6 +184,94 @@ test("startup orphan reclamation failure keeps the owner inventory inconclusive"
   }
 });
 
+// Kills: retrying a failed startup orphan reclamation only after a process restart, leaving a
+// fetch-only leftover counted as live and its slot reserved forever.
+test("a later sweep retries failed startup orphan reclamation", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  let reclaims = 0;
+  let cleared = false;
+  let postReclaimListings = 0;
+  const node = await createNodeService(
+    inventoryDeps(
+      f.deps,
+      () => {
+        if (!cleared) return Promise.resolve(new Set([original.leaseId]));
+        postReclaimListings++;
+        return Promise.resolve(
+          postReclaimListings === 1 ? new Set([original.leaseId]) : new Set<string>(),
+        );
+      },
+      undefined,
+      () => {
+        reclaims++;
+        if (reclaims === 1) return Promise.reject(new Error("orphan removal timed out"));
+        cleared = true;
+        return Promise.resolve();
+      },
+    ),
+  );
+  try {
+    expect(reclaims).toBe(1);
+    using db = new Database(f.path);
+    const row = db.query("SELECT state, reason, cleanupPending FROM leases WHERE id = ?");
+    expect(row.get(original.leaseId)).toEqual({ state: "active", reason: null, cleanupPending: 0 });
+    await node.control.sweep();
+    expect(reclaims).toBe(2);
+    expect(row.get(original.leaseId)).toEqual({ state: "active", reason: null, cleanupPending: 0 });
+    await node.control.sweep();
+    expect(reclaims).toBe(2);
+    expect(row.get(original.leaseId)).toEqual({
+      state: "expired",
+      reason: "unit_missing",
+      cleanupPending: 0,
+    });
+    const replacement = await lease(node, f);
+    expect(row.get(replacement.leaseId)).toEqual({
+      state: "active",
+      reason: null,
+      cleanupPending: 0,
+    });
+  } finally {
+    await node.close();
+  }
+});
+
+// Kills: letting one orphan's backend resolution error escape startup reconciliation instead
+// of making only that lease's evidence inconclusive.
+test("a backend resolution failure keeps the orphan reserved at startup", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  using db = new Database(f.path);
+  db.run("UPDATE leases SET class = ? WHERE id = ?", ["retired", original.leaseId]);
+  const deps = inventoryDeps(f.deps, () => Promise.resolve(new Set<string>()));
+  const beforeResolution = { ...deps };
+  let resolutionFailed = false;
+  deps.resolveBackend = (flavour, classId): IsolationBackend | undefined => {
+    if (classId === "retired" && !resolutionFailed) {
+      resolutionFailed = true;
+      throw new Error("retired isolation class");
+    }
+    return beforeResolution.resolveBackend(flavour, classId);
+  };
+  const started = await createNodeService(deps).then(
+    (service) => ({ ok: true as const, service }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+  expect(started.ok).toBe(true);
+  if (!started.ok) throw started.error;
+  const node = started.service;
+  try {
+    expect(
+      db.query("SELECT state, cleanupPending FROM leases WHERE id = ?").get(original.leaseId),
+    ).toEqual({ state: "active", cleanupPending: 0 });
+  } finally {
+    await node.close();
+  }
+});
+
 // Kills: awaiting a backend listing without a bound, so a stuck inventory wedges node startup
 // and the serial sweep loop.
 test("backend inventory discovery is bounded during startup", async () => {

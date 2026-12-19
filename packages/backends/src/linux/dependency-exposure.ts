@@ -77,6 +77,7 @@ export function dependencyExposure(
     next: readonly string[],
   ): Promise<void> => {
     try {
+      args.beforeUnitReplacement?.();
       await ctx.lifecycle.create(args, workspace, sources);
       await ctx.lifecycle.start(leaseId);
     } catch (error) {
@@ -104,7 +105,6 @@ export function dependencyExposure(
   };
   const mount = async (views: DependencyViews | null): Promise<void> => {
     if (!ctx.suspended.has(leaseId) && sameView(mounted, views)) return;
-    args.beforeUnitReplacement?.();
     let sources: ViewSources;
     try {
       sources = await resolveSources(views);

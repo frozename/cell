@@ -53,12 +53,17 @@ well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandb
 At startup and on sweeps, the node uses `IsolationBackend.listLiveLeaseIds()` to reconcile
 crash-orphaned slots. Linux lists all lease and lease-owned dependency-fetch containers in the
 configured Podman store, including created, paused and exited containers that have not been
-removed; either container is evidence that the lease still owns its unit. The node unions
-listings across the provisionable backends it offers and the original backends of persisted
-orphans. If a backend does not support listing, the node keeps unconfirmed slots reserved.
-Embedders can supply an authoritative `liveLeaseIds()` to override backend listing. Never use an
-empty set to hide an inventory failure: a failed backend listing leaves reservations intact, and
-a sweep reports the failure.
+removed; either container is evidence that the lease still owns its unit. Inventory evidence is
+per lease owner: the node resolves each persisted orphan's original backend from its stored
+flavour and class, deduplicating shared backend objects, rather than unioning listings across
+every provisionable backend. Another backend's containers or failure therefore neither prove nor
+refute this lease's unit. If resolution or listing fails, listing is unsupported, or discovery
+exceeds `inventoryTimeoutMs` (default 35,000 milliseconds), that lease's evidence is inconclusive
+and its slot stays reserved. The timeout bounds the backend's orphan reclaim and listing together.
+At startup the node invokes `reclaimOrphanedUnits()` before listing; if removal fails or times
+out, later sweeps retry the reclaim until it succeeds. Embedders can supply an authoritative
+`liveLeaseIds()` to override backend listing. Never use an empty set to hide an inventory failure:
+a failed backend listing leaves reservations intact, and a sweep reports the failure.
 
 A persisted grant does not prove its first unit creation returned until the node binds its exec
 verbs. When a restart inventory cannot see such a grant's unit, the node keeps the slot reserved
@@ -70,7 +75,10 @@ cross-process fence: the residual risk is that an orphaned Podman process can ha
 window and publish afterwards, after the slot has been retired. Do not shorten the grace below the
 backend's management timeout. This settle rule also applies to an embedder-supplied lister: even
 a snapshot authoritative at invocation time cannot prove that a create spawned before the crash
-had not yet published. After the window, only a complete inventory that shows neither the lease
+had not yet published. Dependency exposure uses the same window for replacement creates: the
+backend records the durable `unitReplacementAtS` fence immediately before creating the
+replacement, so a restart does not free the slot while an orphaned replacement create can still
+publish. After the window, only a complete inventory that shows neither the lease
 container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
 leases and retry unconfirmed cleanup.
