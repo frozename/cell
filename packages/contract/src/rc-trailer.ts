@@ -9,9 +9,14 @@ const prefix = "@@SANDBOX-RC";
 const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
 const uint = /^(?:0|[1-9][0-9]*)$/;
 
+// Intl prints -0 as "-0", which the unsigned grammar rejects; adding 0 turns -0 into 0.
+function formatSeconds(value: number): string {
+  return seconds.format(value + 0);
+}
+
 /** Encode a completion trailer, including its terminating LF. */
 export function encodeRcTrailer({ rc, secs, cpuS, peakRssKiB }: RcTrailer): string {
-  return `${prefix} ${String(rc)} ${seconds.format(secs)} ${seconds.format(cpuS)} ${String(peakRssKiB)}@@\n`;
+  return `${prefix} ${String(rc)} ${formatSeconds(secs)} ${formatSeconds(cpuS)} ${String(peakRssKiB)}@@\n`;
 }
 
 function validSeconds(value: string): boolean {

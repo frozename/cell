@@ -32,3 +32,11 @@ test("parses exactly one LF-terminated trailer with a valid RC", () => {
     expect(parseRcTrailer(line)).toBeUndefined();
   }
 });
+
+// Kills: encoding a negative-zero duration as "-0", which the unsigned grammar then rejects.
+test("encodes a negative-zero duration as plain zero that parses back", () => {
+  const value = { rc: 0, secs: -0, cpuS: -0, peakRssKiB: 0 };
+  const line = encodeRcTrailer(value);
+  expect(line).toBe("@@SANDBOX-RC 0 0 0 0@@\n");
+  expect(parseRcTrailer(line)).toEqual({ rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0 });
+});
