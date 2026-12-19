@@ -43,14 +43,19 @@ const encoder = new TextEncoder();
 
 function unsignedZero(value: number): number {
   // A negative duration below half a millisecond in magnitude would round to -0 on the wire.
-  return typeof value === "number" && value <= 0 && value > -0.0005 ? 0 : value;
+  return value <= 0 && value > -0.0005 ? 0 : value;
+}
+
+// Second guard behind the cpuS clamp in packages/executor/src/exec/core.ts.
+function cpuSeconds(value: number): number {
+  return value < 0 || Number.isNaN(value) ? 0 : unsignedZero(value);
 }
 
 export function executionResult(request: DataPlaneExecRequest, value: StreamResult): Outcome {
   const parsed = StreamResultSchema.safeParse({
     ...value,
     secs: unsignedZero(value.secs),
-    cpuS: unsignedZero(value.cpuS),
+    cpuS: cpuSeconds(value.cpuS),
   });
   if (!parsed.success) return failure(errors.operation);
   const { rc, timedOut } = parsed.data;
@@ -83,8 +88,8 @@ export class ReplyPipe {
     stdout: (bytes: Uint8Array): void => {
       if (!this.sealed) this.stdout(bytes);
     },
-    stderr: (bytes: Uint8Array): void => {
-      if (!this.sealed) this.childStderr.push(bytes);
+    stderr: (retained: Uint8Array, discarded?: Uint8Array): void => {
+      if (!this.sealed) this.childStderr.push(retained, discarded);
     },
   };
 
