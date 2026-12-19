@@ -13,7 +13,6 @@ import { LeaseActivityStore } from "./lease-activity.js";
 import { INSERT_LEASE_EVENT } from "./lease-events-sql.js";
 import {
   type ExpiryReason,
-  hasLeaseSchema,
   isInteger,
   isText,
   type LeaseEvent,
@@ -22,6 +21,7 @@ import {
   parseLease,
   type StoredLease,
 } from "./lease-schema.js";
+import { probeLeaseState } from "./lease-state-probe.js";
 import {
   activeLeaseCount,
   activePoolUsage,
@@ -475,28 +475,7 @@ export class LeaseStore {
   }
 
   probeState(): boolean {
-    this.db.run("BEGIN IMMEDIATE");
-    let usable = false;
-    try {
-      if (hasLeaseSchema(this.db)) {
-        // Exercise the journal write without publishing an event or advancing its sequence.
-        this.db.query(INSERT_LEASE_EVENT).get(null, "health", "refuse", "Draining", 0, null);
-        usable = true;
-      }
-    } finally {
-      this.rollbackProbe();
-    }
-    return usable;
-  }
-
-  private rollbackProbe(): void {
-    if (!this.db.inTransaction) return;
-    try {
-      this.db.run("ROLLBACK");
-    } catch (error) {
-      this.db.close();
-      throw error;
-    }
+    return probeLeaseState(this.db);
   }
 
   lookupLease(id: string): StoredLease | null {
