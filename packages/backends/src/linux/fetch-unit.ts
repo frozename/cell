@@ -85,8 +85,14 @@ async function fetchContainerAbsent(commands: DependencyCommands, name: string):
   const result = await commands.run(
     commands.base(["container", "exists", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
-  // Podman uses 1 for absence and 125 when it could not check storage.
-  return result.code === 1 && !result.timedOut && !result.outputLimitReached;
+  // Podman uses 1 for absence, printing nothing, and 125 when it could not check storage. Exit 1
+  // with any stderr is a failure of another kind and proves nothing.
+  return (
+    result.code === 1 &&
+    !result.timedOut &&
+    !result.outputLimitReached &&
+    result.stderr.length === 0
+  );
 }
 
 export async function removeDependencyFetchContainer(
@@ -278,15 +284,18 @@ export class FetchUnit {
     const removeControl = async (): Promise<void> => {
       if (control !== undefined) await this.removeControl(control);
     };
+    let stopError: Error | undefined;
     try {
       await proxy?.stop();
-    } finally {
-      // Only a failed removal transfers ownership of staging to the registration.
-      await requireFetchRemoval(lease, leaseId, () =>
-        cleanup([removeControl, (): Promise<void> => this.options.removeStage(staging)], undefined),
-      );
-      await cleanup([removeControl], retirement);
+    } catch (error) {
+      stopError = error instanceof Error ? error : new Error("Dependency fetch proxy stop failed");
     }
+    // Only a failed removal transfers ownership of staging to the registration.
+    await requireFetchRemoval(lease, leaseId, () =>
+      cleanup([removeControl, (): Promise<void> => this.options.removeStage(staging)], undefined),
+    );
+    // A pending retirement sentinel must never be masked by the stop failure.
+    await cleanup([removeControl], retirement ?? stopError);
   }
 
   private async runUnit(

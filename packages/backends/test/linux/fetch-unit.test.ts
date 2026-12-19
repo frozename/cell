@@ -3,7 +3,7 @@ import type { Stats } from "node:fs";
 import { expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { connect } from "node:net";
+import { connect, Server } from "node:net";
 import { join } from "node:path";
 import { getuid } from "node:process";
 
@@ -567,8 +567,8 @@ test.each([
   }
 });
 
-// Kills: inferring absence from rm success, trusting a partial stderr match, or accepting an
-// inconclusive exists result as absence.
+// Kills: inferring absence from rm success, trusting a partial stderr match, accepting an
+// inconclusive exists result as absence, or treating exit 1 with stderr as absence.
 test.each([
   { label: "rm success, still present", rm: {}, exists: { code: 0 }, absent: false },
   { label: "rm error, now absent", rm: { code: 125 }, exists: { code: 1 }, absent: true },
@@ -578,6 +578,12 @@ test.each([
     label: "exists truncation",
     rm: {},
     exists: { code: 1, outputLimitReached: true },
+    absent: false,
+  },
+  {
+    label: "exists exit 1 with stderr",
+    rm: { code: 125 },
+    exists: { code: 1, stderr: encoder.encode("Error: storage unavailable\n") },
     absent: false,
   },
   {
@@ -600,6 +606,37 @@ test.each([
     expect(f.scenarios.stagingSweeps).toBe(absent ? 1 : 0);
     expect(f.volumes).toHaveLength(absent ? 1 : 0);
   } finally {
+    await f.clean();
+  }
+});
+
+// Kills: letting a proxy stop failure skip the removal proof or control cleanup, or masking a
+// pending retirement sentinel with the stop error.
+test.each([
+  { label: "no retirement", state: {}, expected: "Error: fixture stop failure" },
+  {
+    label: "pending retirement",
+    state: { ExitCode: 87 },
+    expected: "Error: slot must be retired: dependency fetch scratch mounts could not be proven",
+  },
+])("a proxy stop failure still proves removal ($label)", async ({ state, expected }) => {
+  const f = await fake({ state });
+  const listening: Server[] = [];
+  const close = spyOn(Server.prototype, "close").mockImplementationOnce(function (
+    this: Server,
+    callback?: (error?: Error) => void,
+  ) {
+    listening.push(this);
+    callback?.(new Error("fixture stop failure"));
+    return this;
+  });
+  try {
+    expect(await rejectionReason(f.unit.fetch(request, f.lease))).toBe(expected);
+    expect(f.lifecycle.slice(-2)).toEqual(["end", "rm"]);
+    expect(await readdir(f.controlRoot)).toEqual([]);
+  } finally {
+    close.mockRestore();
+    for (const server of listening) server.close();
     await f.clean();
   }
 });

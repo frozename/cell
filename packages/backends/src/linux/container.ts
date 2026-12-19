@@ -386,8 +386,11 @@ export class ContainerLifecycle implements FetchLease {
   private async reclaimFetchResidue(reclaim: () => Promise<void>): Promise<void> {
     try {
       await reclaim();
-    } catch {
-      console.error("Dependency fetch residue removal failed; will retry on orphan volume sweep");
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "unknown failure";
+      console.error(
+        "Dependency fetch residue removal failed; will retry on orphan volume sweep: " + detail,
+      );
       this.pendingFetchReclaims.add(reclaim);
     }
   }

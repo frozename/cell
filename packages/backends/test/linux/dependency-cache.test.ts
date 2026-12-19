@@ -137,8 +137,9 @@ test("discard moves only the addressed cache entry to trash", async () => {
   }
 });
 
-// Kills: sending a relative, traversing or out-of-tree staging path to privileged rm.
-test.each(["relative", "traversal", "outside"] as const)(
+// Kills: sending a relative, traversing, out-of-tree, prefix-sibling or nested staging path to
+// privileged rm.
+test.each(["relative", "traversal", "outside", "prefix-sibling", "nested"] as const)(
   "stage cleanup refuses %s paths",
   async (kind) => {
     const f = await dependencyHarness();
@@ -163,6 +164,8 @@ test.each(["relative", "traversal", "outside"] as const)(
         relative: "dependency-cache/staging/fixture",
         traversal: `${stage}/../fixture`,
         outside: join(cacheRoot, "entries", "fixture"),
+        "prefix-sibling": join(cacheRoot, "staging-evil", "fixture"),
+        nested: join(stage, "inner"),
       };
       await cache.cleanupStage(paths[kind]);
       expect(await Bun.file(join(root, "unexpected-rm")).exists()).toBe(false);

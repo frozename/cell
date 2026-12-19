@@ -264,7 +264,8 @@ export class DependencyCache {
   }
 
   async removeStage(staging: string): Promise<void> {
-    if (!confinedPath(staging, (await this.layout()).staging))
+    const { staging: stagingRoot } = await this.layout();
+    if (!confinedPath(staging, stagingRoot) || dirname(staging) !== stagingRoot)
       throw new Error("Invalid dependency staging path");
     const result = await this.commands.run(
       this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", staging], {
