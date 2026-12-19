@@ -1,13 +1,30 @@
 import { Database, SQLiteError } from "bun:sqlite";
 
 import { LEASE_SCHEMA_VERSION, migrate, schemaVersion } from "./lease-schema.js";
+import { LeaseStoreError } from "./lease-store-error.js";
 import { retryBusy } from "./lease-transactions.js";
 
 const SQLITE_CORRUPT = 11;
 const SQLITE_CANTOPEN = 14;
 
+// A file that exists but holds no pages is a truncated or stray store, not a first provisioning:
+// an absent path is the only case that may create one.
+function refuseEmptyFile(db: Database): void {
+  const pages = retryBusy(() => db.query<{ page_count: number }, []>("PRAGMA page_count").get());
+  if (pages?.page_count === 0) {
+    throw new LeaseStoreError(
+      "LEASE_STORE_EMPTY",
+      "The lease database file is empty. The node must stay fenced until the lease state is verified.",
+      undefined,
+      LEASE_SCHEMA_VERSION,
+    );
+  }
+}
+
 function validateExistingDatabase(path: string): void {
-  if (path === ":memory:" || path === "") return;
+  if (path === ":memory:" || path === "") {
+    return;
+  }
   let reader: Database;
   try {
     reader = new Database(path, { readonly: true, strict: true });
@@ -22,6 +39,7 @@ function validateExistingDatabase(path: string): void {
   // (-shm), but cannot checkpoint or change the database, WAL, or journal.
   using db = reader;
   db.run("PRAGMA busy_timeout = 100");
+  refuseEmptyFile(db);
   retryBusy((): void => {
     if (schemaVersion(db) === LEASE_SCHEMA_VERSION) {
       db.query("SELECT * FROM leases LIMIT 0").all();
