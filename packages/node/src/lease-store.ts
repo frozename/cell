@@ -12,6 +12,7 @@ import type { WorkspaceState } from "./workspace-state.js";
 import { SqliteDependencyCacheStore } from "./dependency-cache-store.js";
 import { LeaseActivityStore } from "./lease-activity.js";
 import { INSERT_LEASE_EVENT } from "./lease-events-sql.js";
+import { forgetEndedExecIds, forgetExecIds, recordRefusalEvent } from "./lease-retention.js";
 import {
   type ExpiryReason,
   isInteger,
@@ -127,6 +128,7 @@ export class LeaseStore {
           this.db.run("UPDATE leases SET busy = 0 WHERE id = ? AND state = 'active'", [id]);
         }
       }
+      forgetEndedExecIds(this.db);
       this.expire(now, null);
       for (const { id } of missing) {
         this.endMissingUnit(id, now);
@@ -155,11 +157,7 @@ export class LeaseStore {
   }
 
   recordRefusal(client: string, reason: NodeSandboxRefusal): LeaseEvent {
-    return immediate(this.db, () =>
-      parseEvent(
-        this.db.query(INSERT_LEASE_EVENT).get(null, client, "refuse", reason, this.now(), null),
-      ),
-    );
+    return recordRefusalEvent(this.db, client, reason, this.now());
   }
 
   markUnitReplacement(id: string): void {
@@ -187,6 +185,7 @@ export class LeaseStore {
     this.db.query(END_WORKSPACE).run({ id });
     this.db.query(RETAIN_VIEWS).run({ id });
     this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [id]);
+    forgetExecIds(this.db, id);
   }
 
   private endMissingUnit(id: string, now: number): void {
@@ -304,7 +303,8 @@ export class LeaseStore {
       if (verbs !== undefined && lease.grant?.execVerbs === undefined) {
         this.bindExecVerbs(id, verbs, now);
       }
-      events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
+      if (expiresAtS !== lease.expiresAtS)
+        events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
       return { kind: "renewed", expiresAtS };
     });
   }
