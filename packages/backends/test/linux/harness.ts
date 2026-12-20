@@ -713,10 +713,17 @@ export async function scratchChecksLogged(path: string, count: number): Promise<
 /**
  * Waits up to five seconds for the fake podman to record `argument` as one argv line, proving the
  * call that carries it has been launched. Rejects with the bound's own message, never a hang.
+ * Returns without error as soon as `cancel` aborts, so a caller that no longer needs the answer
+ * leaves no poll running.
  */
-export async function argumentLogged(path: string, argument: string): Promise<void> {
+export async function argumentLogged(
+  path: string,
+  argument: string,
+  cancel?: AbortSignal,
+): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
+    if (cancel?.aborted === true) return;
     if ((await readOptional(path)).split("\n").includes(argument)) return;
     await Bun.sleep(10);
   }

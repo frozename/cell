@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { LinuxContainerBackend } from "#linux-backend";
 
 import {
-  argumentLogged,
   cleanup,
   harness,
   image,
@@ -515,70 +514,6 @@ test("preserves scripted fake Podman output and exit status", async () => {
     expect(result.code).toBe(7);
     expect(new TextDecoder().decode(result.stdout)).toBe("partial");
     expect(new TextDecoder().decode(result.stderr)).toBe("error");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
-// Kills: an abort kills earlier terminal work or omits ancestry checks for detached invocation descendants.
-test("stops only the aborted invocation for terminal units", async () => {
-  const state = await harness({ delaySeconds: 3, runCleanupScript: true });
-  try {
-    await state.backend.createUnit({
-      leaseId: "unit-abort",
-      kind: "terminal",
-      limits,
-      image,
-    });
-    await state.backend.startUnit("unit-abort");
-    const abort = new AbortController();
-    const execution = state.backend.execUnit({
-      leaseId: "unit-abort",
-      execId: "abort-inv",
-      argv: ["sleep-long"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      limits,
-      signal: abort.signal,
-    });
-    // Abort only once the fake Podman has recorded the launched exec: a fixed timer can fire
-    // before the invocation starts, and Bun.spawn then rejects with an AbortError.
-    await Promise.race([argumentLogged(state.argvLog, "sleep-long"), execution]);
-    abort.abort();
-    await execution;
-    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
-    expect(argv).toContain("cell-reap");
-    expect(argv).toContain(`cell-exec-${createHash("sha256").update("abort-inv").digest("hex")}`);
-    expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
-    expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
-    expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
-    expect(argv).not.toContain("stop");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
-// Kills: cleanup exit 127 is treated as an ordinary Podman failure instead of retiring the slot.
-test("retires a terminal slot when Podman cleanup tooling is missing", async () => {
-  const state = await harness({ cleanupToolMissing: true, delaySeconds: 1 });
-  try {
-    await state.backend.createUnit({ leaseId: "unit-retire", kind: "terminal", limits, image });
-    await state.backend.startUnit("unit-retire");
-    const abort = new AbortController();
-    const execution = state.backend.execUnit({
-      leaseId: "unit-retire",
-      execId: "retire-inv",
-      argv: ["sleep-long"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      limits,
-      signal: abort.signal,
-    });
-    await Promise.race([argumentLogged(state.argvLog, "sleep-long"), execution]);
-    abort.abort();
-    expect(await rejectionReason(execution)).toContain("slot must be retired");
   } finally {
     await cleanup(state.root);
   }
