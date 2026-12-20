@@ -299,7 +299,7 @@ For an eligible request, `@cell/node` owns the acquire queue, priority-pending s
 
 1. `PoolMemoryExhausted` when `pool.usedGiB` plus the proposed grant's `memGiB` exceeds `pool.memGiB`.
 2. `CpuQuotaExhausted` when the sum of active leases' granted `cpuPct` plus the proposed grant's `cpuPct` exceeds `pool.cpuQuotaPct`. Zero means no CPU quota is offered and no positive CPU grant fits. It does not mean unlimited CPU.
-3. `ConcurrencyCap` when `pool.slots.used` plus one would exceed `pool.slots.total`, or a higher-effective-priority acquire is pending. While it is pending, no lower-effective-priority acquire can be granted.
+3. `ConcurrencyCap` when `pool.slots.used` plus one would exceed `pool.slots.total`, or a higher-effective-priority acquire is pending. While it is pending, no lower-effective-priority acquire can be granted. A pending acquire whose client is already at its active-lease limit cannot be granted and does not count.
 4. `HostMemoryHeadroomLow` when host memory available for a new grant, less the proposed grant's `memGiB`, would fall below the configured host memory reserve. The reserve protects the host and its other workloads independently of the sandbox pool budget. Determine available memory from the node's host-memory accounting, including commitments not yet reflected in measured use.
 5. Host gates: `LoadHigh`, `SwapHigh`, `DiskLow`, `InodesLow`, `OnBattery`, `ThermalHigh`, in that order.
 6. Inference guard: `InferenceGuardClosed` when closed, or when throttled and effective priority is below 2.

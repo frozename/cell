@@ -60,7 +60,8 @@ type ControlAdmission = Omit<
 
 /**
  * The embedder transport must rate-limit acquire and cap concurrent sandbox.events streams per
- * client. Refusal events and wake fan-out are otherwise unbounded. Refusal-event retention
+ * client. The node bounds only how many acquires may queue (`maxPending`, `maxPendingPerClient`);
+ * refusal events and wake fan-out are otherwise unbounded. Refusal-event retention
  * pruning is a follow-up.
  */
 export type ControlPlaneDependencies = {

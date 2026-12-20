@@ -104,3 +104,19 @@ test("configured host gates fail closed without facts", () => {
   const { hostFacts: _, ...b } = baseline();
   expect(evaluate(b)).toBe("DiskLow");
 });
+
+// Kills: running the pending-priority lookup before the pool memory and CPU gates, or ignoring its result.
+test("a pending-priority lookup runs only after the earlier pool gates pass", () => {
+  let calls = 0;
+  const lookup = (): boolean => {
+    calls++;
+    return true;
+  };
+  const b = baseline();
+  expect(evaluate({ ...b, grantedCpuPct: 51, higherPriorityPending: lookup })).toBe(
+    "CpuQuotaExhausted",
+  );
+  expect(calls).toBe(0);
+  expect(evaluate({ ...b, higherPriorityPending: lookup })).toBe("ConcurrencyCap");
+  expect(calls).toBe(1);
+});

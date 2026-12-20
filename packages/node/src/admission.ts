@@ -27,7 +27,9 @@ import {
   isCount,
   isNonnegative,
   validateThresholds,
+  withinClientLimit,
 } from "./admission-gates.js";
+import { PendingBook } from "./admission-pending.js";
 import { type AdmissionScheduler, createScheduler } from "./admission-scheduler.js";
 
 export { type AdmissionCatalogue, eligibility } from "./admission-catalogue.js";
@@ -46,13 +48,27 @@ export type AdmissionOptions = {
   activeLeaseLimit: number;
   hostFacts?: () => unknown;
   onMeasurementError?: () => void;
+  /** Most acquires queued at once across all clients. Defaults to 1024. */
+  maxPending?: number;
+  /** Most acquires one client may have queued at once. Defaults to 64. */
+  maxPendingPerClient?: number;
 };
+
+const DEFAULT_MAX_PENDING = 1024;
+const DEFAULT_MAX_PENDING_PER_CLIENT = 64;
+
+function queueLimit(value: number | undefined, fallback: number, name: string): number {
+  const limit = value ?? fallback;
+  if (!isCount(limit)) throw new TypeError(`Invalid admission ${name}`);
+  return limit;
+}
 
 type Failure = { kind: "failed"; failure: "provider" | "commit" | "deadline" };
 export type AdmissionResult =
   | { kind: "invalid-request" }
   | { reason: NodeSandboxRefusal }
   | (AdmissionGrant & { kind: "granted"; lease: StoredLease })
+  | { kind: "queue-full"; scope: "node" | "client" }
   | Failure;
 
 export type CommitOutcome =
@@ -70,15 +86,21 @@ export type AdmissionCommit = (
 type Decision = AdmissionResult | { wait: NodeSandboxRefusal } | "retry";
 
 export type AdmissionSuspension = "Draining" | "SandboxDisabled";
-type Pending = { priority: AdmissionPriority; refusal?: AdmissionSuspension };
+type Pending = {
+  priority: AdmissionPriority;
+  client: string;
+  refusal?: AdmissionSuspension;
+};
 
 export class AdmissionQueue {
-  private readonly pending = new Set<Pending>();
+  private readonly pending = new PendingBook<Pending>();
   private readonly scheduler: AdmissionScheduler;
   private readonly thresholds: AdmissionThresholds;
   private readonly options: AdmissionOptions;
   private readonly commit: AdmissionCommit;
   private readonly activeLeaseLimit: number;
+  private readonly maxPending: number;
+  private readonly maxPendingPerClient: number;
 
   constructor(options: AdmissionOptions, commit: AdmissionCommit) {
     this.options = options;
@@ -91,6 +113,12 @@ export class AdmissionQueue {
     if (!isCount(options.activeLeaseLimit))
       throw new TypeError("Invalid admission activeLeaseLimit");
     this.activeLeaseLimit = options.activeLeaseLimit;
+    this.maxPending = queueLimit(options.maxPending, DEFAULT_MAX_PENDING, "maxPending");
+    this.maxPendingPerClient = queueLimit(
+      options.maxPendingPerClient,
+      DEFAULT_MAX_PENDING_PER_CLIENT,
+      "maxPendingPerClient",
+    );
     validateCatalogue(options.catalogue());
     this.scheduler = options.scheduler ?? createScheduler();
   }
@@ -100,7 +128,7 @@ export class AdmissionQueue {
   }
 
   refuseQueued(reason: AdmissionSuspension): void {
-    for (const entry of this.pending) entry.refusal ??= reason;
+    for (const entry of this.pending.values()) entry.refusal ??= reason;
     this.wake();
   }
 
@@ -139,9 +167,10 @@ export class AdmissionQueue {
     return evaluate({
       ...snapshot,
       requestedResources: grant.selectedClass.limits,
-      higherPriorityPending: [...this.pending].some(
-        ({ priority }) => priority > grant.effectivePriority,
-      ),
+      higherPriorityPending: () =>
+        this.pending.anyAbove(grant.effectivePriority, (client) =>
+          withinClientLimit(() => this.options.activeLeaseCount(client), this.activeLeaseLimit),
+        ),
       effectivePriority: grant.effectivePriority,
       measurements,
       thresholds: this.thresholds,
@@ -193,6 +222,30 @@ export class AdmissionQueue {
     }
   }
 
+  private enqueue(entry: Pending): AdmissionResult | null {
+    if (this.pending.has(entry)) return null;
+    if (this.pending.clientSize(entry.client) >= this.maxPendingPerClient) {
+      return { kind: "queue-full", scope: "client" };
+    }
+    if (this.pending.size >= this.maxPending) return { kind: "queue-full", scope: "node" };
+    this.pending.add(entry);
+    return null;
+  }
+
+  /** A result ends the request; a number is how many ms to wait, 0 meaning re-evaluate now. */
+  private route(
+    decision: Decision,
+    request: AcquireRequest,
+    entry: Pending,
+    deadline: number,
+  ): AdmissionResult | number {
+    if (decision === "retry") return 0;
+    if (!("wait" in decision)) return decision;
+    const remaining = deadline - this.scheduler.now();
+    if (request.waitMs === 0 || remaining <= 0) return { reason: decision.wait };
+    return this.enqueue(entry) ?? remaining;
+  }
+
   private async run(
     request: AcquireRequest,
     initial: Pick<AdmissionGrant, "selectedClass" | "flavour">,
@@ -200,19 +253,19 @@ export class AdmissionQueue {
     deadline: number,
   ): Promise<AdmissionResult> {
     const withinDeadline = (): boolean => request.waitMs === 0 || this.scheduler.now() < deadline;
-    const entry = { priority };
-    this.pending.add(entry);
+    const entry: Pending = { priority, client: request.client };
     let selection = initial;
     try {
       for (;;) {
         const grant = normalizeGrant(selection, request, priority);
-        const decision = this.decide(request, grant, withinDeadline);
-        if (decision !== "retry") {
-          if (!("wait" in decision)) return decision;
-          const remaining = deadline - this.scheduler.now();
-          if (request.waitMs === 0 || remaining <= 0) return { reason: decision.wait };
-          await this.scheduler.wait(remaining);
-        }
+        const routed = this.route(
+          this.decide(request, grant, withinDeadline),
+          request,
+          entry,
+          deadline,
+        );
+        if (typeof routed !== "number") return routed;
+        if (routed > 0) await this.scheduler.wait(routed);
         const next = this.readEligibility(request, entry);
         if ("reason" in next) return next;
         selection = next;

@@ -4,6 +4,7 @@ import {
   type AcquireResponse,
   AcquireResponseSchema,
   isOfferedKind,
+  type NodeSandboxRefusal,
   type SandboxClientClaimsV1,
   type SandboxExecClaimsV1,
   SandboxExecClaimsV1Schema,
@@ -12,6 +13,7 @@ import {
 
 import type { AdmissionCatalogue } from "../admission-catalogue.js";
 import type { AdmissionService } from "../admission-service.js";
+import type { AdmissionResult } from "../admission.js";
 import type { StoredLease } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
 import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./types.js";
@@ -175,6 +177,18 @@ async function finishGrant(
   }
 }
 
+type Refusal = { reason: NodeSandboxRefusal; detail: string };
+
+function refusalOf(result: AdmissionResult): Refusal | undefined {
+  if ("reason" in result) return { reason: result.reason, detail: result.reason };
+  // The v1 refusal set is closed, so a full queue is reported as the nearest capacity reason.
+  if (result.kind !== "queue-full") return undefined;
+  return {
+    reason: "ConcurrencyCap",
+    detail: result.scope === "client" ? "ClientAcquireQueueFull" : "AcquireQueueFull",
+  };
+}
+
 export function acquireHandler(
   auth: ControlAuth,
   context: AcquireContext,
@@ -186,14 +200,15 @@ export function acquireHandler(
       // §3.2: "`acquire.client` and an explicit `list.client` must equal the authenticated client".
       if (input.client !== claims.client) return forbidden();
       const result = await context.admission.acquire(input);
-      if ("reason" in result) {
-        context.store.recordRefusal(input.client, result.reason);
+      const refusal = refusalOf(result);
+      if (refusal !== undefined) {
+        context.store.recordRefusal(input.client, refusal.reason);
         context.notify();
-        return reply(
-          AcquireResponseSchema.parse({ ok: false, reason: result.reason, detail: result.reason }),
-        );
+        return reply(AcquireResponseSchema.parse({ ok: false, ...refusal }));
       }
-      return result.kind === "granted" ? await finishGrant(context, result.lease) : internalError();
+      return "kind" in result && result.kind === "granted"
+        ? await finishGrant(context, result.lease)
+        : internalError();
     },
   );
 }
