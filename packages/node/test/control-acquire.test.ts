@@ -121,6 +121,27 @@ test.each(refusalCases)(
   },
 );
 
+// Kills: reporting a full acquire queue as an internal error, or losing the node versus client scope in the detail.
+test.each([
+  { option: "maxPending", detail: "AcquireQueueFull" },
+  { option: "maxPendingPerClient", detail: "ClientAcquireQueueFull" },
+] as const)(
+  "a full acquire queue ($option) is a ConcurrencyCap refusal",
+  async ({ option, detail }) => {
+    await using f = setup((config) => {
+      measurements({ load1: 2 })(config);
+      config.deps.admission[option] = 0;
+    });
+    const reply = data(await f.plane.acquire(f.auth({ ...acquireInput, waitMs: 10 })));
+    expect(AcquireResponseSchema.parse(reply)).toMatchObject({
+      ok: false,
+      reason: "ConcurrencyCap",
+      detail,
+    });
+    expect(f.started).toEqual([]);
+  },
+);
+
 // Kills: opening a second independently restarted store, skipping unit start, or minting for the entire lease lifetime.
 test("acquire starts the durable grant and caps the exec token", async () => {
   await using f = setup(({ deps }) => {
