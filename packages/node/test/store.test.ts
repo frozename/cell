@@ -266,6 +266,7 @@ test("grants persist bounded integer seconds and resource fields", () => {
       state: "active",
       reason: null,
       cleanupPending: false,
+      unitReplacementAtS: null,
       grant: grantSnapshot,
     },
   ]);

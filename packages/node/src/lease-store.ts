@@ -30,7 +30,7 @@ import {
   pendingCleanup,
   readEvents,
   resolveCursor,
-  unconfirmedUnitIds,
+  unconfirmedUnits,
 } from "./lease-store-reader.js";
 import {
   ACQUIRE,
@@ -74,7 +74,6 @@ export class LeaseStore {
   private readonly clock: () => number;
   private readonly workspaces: LeaseWorkspaceStore;
 
-  /** Backend listing is optional until the node reconciler sweep supplies live lease IDs. */
   constructor(path: string, clock: () => number, liveLeaseIds?: () => ReadonlySet<string>) {
     this.clock = clock;
     this.db = openLeaseDatabase(path);
@@ -161,6 +160,14 @@ export class LeaseStore {
         this.db.query(INSERT_LEASE_EVENT).get(null, client, "refuse", reason, this.now(), null),
       ),
     );
+  }
+
+  markUnitReplacement(id: string): void {
+    const changed = this.db.run(
+      "UPDATE leases SET unitReplacementAtS = ? WHERE id = ? AND state = 'active'",
+      [this.now(), id],
+    );
+    if (changed.changes !== 1) throw new Error("Cannot record a unit replacement");
   }
 
   private end(
@@ -444,8 +451,8 @@ export class LeaseStore {
     return lookupLease(this.db, id);
   }
 
-  unconfirmedUnitIds(): string[] {
-    return unconfirmedUnitIds(this.db);
+  unconfirmedUnits(): StoredLease[] {
+    return unconfirmedUnits(this.db);
   }
 
   pendingCleanup(): StoredLease[] {

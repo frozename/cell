@@ -180,13 +180,13 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           ["/home/sandbox", "home"],
         ].map(([destination, suffix]) => ({
           Type: "volume",
-          Name: `cell-probe-fake-probe-${String(suffix)}`,
+          Name: `cell.probe-fake-probe-${String(suffix)}`,
           Source: join(
             root,
             "podman",
             "root",
             "volumes",
-            `cell-probe-fake-probe-${String(suffix)}`,
+            `cell.probe-fake-probe-${String(suffix)}`,
             "_data",
           ),
           Destination: destination,
@@ -211,8 +211,8 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-          "cell-probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
-          "cell-probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell.probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell.probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
         ],
         Tmpfs: {},
         CapDrop: [

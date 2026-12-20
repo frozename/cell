@@ -25,8 +25,13 @@ export type NodeServiceDataPlaneConfig = {
 };
 
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
-  /** Production embedders must list live units at startup or crash-orphaned slots stay reserved. */
+  /** Optional authoritative inventory override for startup and sweeps. */
   liveLeaseIds?: () => ReadonlySet<string>;
+  /**
+   * Per-backend bound for live-unit discovery. The default leaves a small grace over
+   * backend management timeouts; expiry and teardown never wait beyond it.
+   */
+  readonly inventoryTimeoutMs?: number;
   /** Resolve the original storage owner, including for recovery and GC of older grants. */
   resolveBackend(flavour: Flavour, classId: string): IsolationBackend | undefined;
   describeDataPlane(flavour: Flavour, classId: string): NodeServiceDataPlaneConfig;

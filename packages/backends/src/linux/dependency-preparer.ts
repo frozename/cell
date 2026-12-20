@@ -18,7 +18,12 @@ import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
-import { FetchRemovalUnproven, fetchSettings, FetchUnit } from "./fetch-unit.js";
+import {
+  FetchRemovalUnproven,
+  fetchSettings,
+  FetchUnit,
+  sweepDependencyFetchContainers,
+} from "./fetch-unit.js";
 import { text } from "./validation.js";
 
 export interface DependencyFetchRequest {
@@ -114,6 +119,10 @@ export class LinuxDependencies {
         removeStage: (staging): Promise<void> => this.cache.removeStage(staging),
       });
     this.commands = commands;
+  }
+
+  reclaimOrphanedUnits(inFlight: (leaseId: string) => boolean): Promise<void> {
+    return sweepDependencyFetchContainers(this.commands, inFlight);
   }
 
   attach(

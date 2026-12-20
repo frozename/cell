@@ -303,6 +303,8 @@ export class ContainerLifecycle implements FetchLease {
     return this.fetchEligible(leaseId) && !this.dependencies.teardown.busy(leaseId);
   }
 
+  readonly fetchRegistered = (leaseId: string): boolean => this.fetchUnits.has(leaseId);
+
   private fetchEligible(leaseId: string): boolean {
     const { kinds, suspended, retiredLeases } = this.dependencies;
     return (

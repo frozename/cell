@@ -101,6 +101,7 @@ export function createControlPlaneWithStore(
   deps: ControlPlaneDependencies,
   store: LeaseStore,
   prepared = prepareControlPlane(deps),
+  reconcile?: () => Promise<boolean>,
 ): { plane: ControlPlane; transitions: (events: LeaseEvent[]) => void } {
   const { now, closed, unconfirmedGraceS, eventOptions, catalogue, issuer } = prepared;
   const accounting = poolAccounting(deps.admission, store);
@@ -159,6 +160,16 @@ export function createControlPlaneWithStore(
     },
     () => accounting().pool,
   );
+  async function sweep(): Promise<void> {
+    const discovered =
+      reconcile === undefined ? Promise.resolve(false) : Promise.resolve().then(reconcile);
+    const swept = lifecycle.sweep();
+    wake();
+    const [discovery, ordinary] = await Promise.allSettled([discovered, swept]);
+    if (ordinary.status === "rejected") throw ordinary.reason;
+    if (discovery.status === "rejected") throw discovery.reason;
+    if (discovery.value) eventOptions.wake.wake();
+  }
   const { renew, release, list } = leaseHandlers(auth, store, deps.node, lifecycle, issuer);
   const plane: ControlPlane = {
     offer: pending.wrap(offer),
@@ -174,9 +185,7 @@ export function createControlPlaneWithStore(
     wake,
     sweep: (): Promise<void> => {
       if (closed.signal.aborted) return Promise.resolve();
-      const swept = pending.track(lifecycle.sweep());
-      wake();
-      return swept;
+      return pending.track(sweep());
     },
     close: () => pending.close(admission.wake),
   };

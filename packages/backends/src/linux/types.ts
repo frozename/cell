@@ -72,6 +72,7 @@ export interface CreateUnitArgs {
   readonly limits: Resources;
   readonly image: string;
   readonly runtimeNetwork?: "none" | "brokered" | "lease-private" | "open";
+  readonly beforeUnitReplacement?: () => void;
 }
 
 /** Outcome of a public invocation stop. `"unproven"` means the lease's slot must be retired. */
