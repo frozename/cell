@@ -60,8 +60,9 @@ type ControlAdmission = Omit<
 };
 
 /**
- * The embedder transport must rate-limit acquire. Concurrent sandbox.events streams are capped
- * per client by `maxStreamsPerClient`. Repeated refusals coalesce into one event per client and
+ * The embedder transport must rate-limit acquire. The node bounds how many acquires may
+ * queue (`maxPending`, `maxPendingPerClient`) and caps concurrent sandbox.events streams per
+ * client (`maxStreamsPerClient`). Repeated refusals coalesce into one event per client and
  * reason between lifecycle events; pruning of ended leases' events is a follow-up.
  */
 export type ControlPlaneDependencies = {
@@ -87,6 +88,8 @@ export type ControlPlaneDependencies = {
   maxStreamsPerClient?: number;
   /** Releases an unbound grant and bounds create-inventory doubt at this age. Defaults to 60 seconds. */
   unconfirmedGraceS?: number;
+  /** Optional sink for schema-validated JSON logs; asynchronous delivery is not awaited. */
+  onLog?(line: string): void | PromiseLike<void>;
   onDiagnostic?(diagnostic: { kind: "acquire-rollback-failed"; leaseId: string }): void;
 };
 

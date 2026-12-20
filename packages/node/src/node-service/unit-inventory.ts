@@ -16,6 +16,7 @@ type Discovery = {
   readonly reclaim: Reclaim;
 };
 type ReclaimProgress = { reclaim: Reclaim };
+type ObserveLive = (live: ReadonlySet<string>) => void;
 
 function inventoryOwners(
   deps: NodeServiceDependencies,
@@ -101,6 +102,7 @@ async function backendInventories(
   timeoutMs: number,
   startup: boolean,
   reclaimRetries: Set<IsolationBackend>,
+  observeStartupLive: ObserveLive | undefined,
 ): Promise<ReadonlyMap<string, Evidence>> {
   const owners = inventoryOwners(deps, orphans);
   const backends = [
@@ -114,9 +116,10 @@ async function backendInventories(
       return [backend, await backendEvidence(backend, timeoutMs, reclaim)] as const;
     }),
   );
-  for (const [backend, discovery] of entries) {
-    if (discovery.reclaim === "succeeded") reclaimRetries.delete(backend);
-    if (discovery.reclaim === "failed") reclaimRetries.add(backend);
+  for (const [backend, { evidence, reclaim }] of entries) {
+    if (reclaim === "succeeded") reclaimRetries.delete(backend);
+    if (reclaim === "failed") reclaimRetries.add(backend);
+    if (evidence.complete) observeStartupLive?.(evidence.live);
   }
   const inventories = new Map(entries);
   return new Map(
@@ -128,7 +131,7 @@ async function backendInventories(
 }
 
 function overrideEvidence(deps: NodeServiceDependencies): Evidence {
-  const lister = deps.liveLeaseIds;
+  const lister = deps.liveLeaseIds?.bind(deps);
   if (lister === undefined) return { complete: false };
   try {
     return { complete: true, live: lister() };
@@ -145,7 +148,7 @@ export function unitInventory(
   inventoryTimeoutMs: number,
 ): {
   unconfirmed: ReadonlySet<string>;
-  reconcile(startup?: boolean): Promise<boolean>;
+  reconcile(startup?: boolean, observeStartupLive?: ObserveLive): Promise<boolean>;
 } {
   // Capture before async discovery so a lease created by this process never becomes an orphan.
   const orphans = new Map(store.unconfirmedUnits().map((lease) => [lease.id, lease]));
@@ -178,13 +181,18 @@ export function unitInventory(
       .map(({ id }) => id);
   }
 
-  async function reconcileBackends(observedAtS: number, startup: boolean): Promise<boolean> {
+  async function reconcileBackends(
+    observedAtS: number,
+    startup: boolean,
+    observeStartupLive: ObserveLive | undefined,
+  ): Promise<boolean> {
     const inventories = await backendInventories(
       deps,
       [...orphans.values()],
       inventoryTimeoutMs,
       startup,
       reclaimRetries,
+      observeStartupLive,
     );
     const missing: string[] = [];
     let failure: unknown;
@@ -205,7 +213,7 @@ export function unitInventory(
     return changed;
   }
 
-  async function reconcile(startup = false): Promise<boolean> {
+  async function reconcile(startup = false, observeStartupLive?: ObserveLive): Promise<boolean> {
     if (orphans.size === 0 && (!startup || deps.liveLeaseIds === undefined)) return false;
     // The inventory observes Podman when discovery starts, not when a slow listing returns.
     const observedAtS = now();
@@ -215,16 +223,17 @@ export function unitInventory(
         if ("error" in evidence) throw evidence.error;
         return false;
       }
+      observeStartupLive?.(evidence.live);
       return stopMissing(missingFromEvidence(evidence, observedAtS));
     }
-    return await reconcileBackends(observedAtS, startup);
+    return await reconcileBackends(observedAtS, startup, observeStartupLive);
   }
 
   let pending: Promise<boolean> | undefined;
   return {
     unconfirmed,
-    reconcile: (startup) =>
-      (pending ??= reconcile(startup).finally(() => {
+    reconcile: (startup, observeStartupLive): Promise<boolean> =>
+      (pending ??= reconcile(startup, observeStartupLive).finally(() => {
         pending = undefined;
       })),
   };
