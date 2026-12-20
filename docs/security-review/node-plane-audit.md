@@ -1,0 +1,45 @@
+# Node control-plane and data-plane security review
+
+The original review covered request framing, credentials, admission and event delivery at `61f0cd4`.
+This record tracks the disposition of those observations against `0d8d0c6`. It is a source review.
+It does not certify a deployed transport, an isolation backend or the host gate.
+
+## Resource limits
+
+| ID  | Disposition                                       | Evidence and limits                                                                                                                                                                                                                                                                                                                                      |
+| --- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N1  | Fixed in #209                                     | The request header parser bounds nesting while checking for duplicate keys.                                                                                                                                                                                                                                                                              |
+| N2  | Fixed in #209                                     | The node bounds exec token length. The header also carries arguments, so its overall size limit serves a separate purpose.                                                                                                                                                                                                                               |
+| N3  | Partly confirmed, addressed in #210               | The client share now applies from the first reservation. The adapter checks plan and workspace before reading the body and checks authorization again at execution. A rate floor and a default 60-second deadline already limited slow reads. Configure the client share explicitly for small node budgets as described in [Embedding](../embedding.md). |
+| N4  | Confirmed, pending #211                           | The proposed admission rule accounts for client eligibility when applying priority. The change still needs review.                                                                                                                                                                                                                                       |
+| N5  | Partly confirmed, pending #211                    | Queue depth and arrival rate are distinct limits. The proposal bounds waiting requests per client and per node. The transport remains responsible for rate limiting.                                                                                                                                                                                     |
+| N6  | Partly addressed in #212                          | Refusal history and exec IDs now have bounds. Lifecycle retention remains open in #213.                                                                                                                                                                                                                                                                  |
+| N7  | Concurrency fixed in #212, duration claim refuted | The node limits concurrent streams per client. Omitting `maxStreamS` does not allow indefinite streaming. Credential expiry still applies, giving at most about 930 seconds including clock skew.                                                                                                                                                        |
+| N8  | Partly verified                                   | The output callbacks in `data-plane/result.ts` return synchronously without signalling drain. Buffering and memory use under a slow reader depend on the embedding transport and remain unverified.                                                                                                                                                      |
+
+## Other observations
+
+The remaining low-severity observations are review questions. None has a verified deployment impact.
+
+| ID  | Status                         | Review topic                                                     |
+| --- | ------------------------------ | ---------------------------------------------------------------- |
+| N9  | Unverified impact              | EOF handling for requests without a body and the read deadline   |
+| N10 | Unverified impact              | Token scope within a valid lease and per-execution replay checks |
+| N11 | Unverified impact              | Key rotation and compatibility with outstanding tokens           |
+| N12 | Unverified impact              | Clock adjustments and expiry                                     |
+| N13 | Unverified impact              | Client retry semantics after a lost acquire response             |
+| N14 | Unverified impact              | Agreement between stderr escaping and marker parsing             |
+| N15 | Intentional internal interface | Operator authorization at the boundary that calls preemption     |
+| N16 | Unverified impact              | Transport and decoder limits on control credentials              |
+| N17 | Unverified impact              | Operator diagnostics for sanitized internal errors               |
+
+## Review boundaries
+
+The review traced credential verification, client scoping, lease state checks, duplicate execution
+IDs, request framing, rollback after a failed grant and event cursor scoping. These checks depend
+on trusted embedder configuration. In particular, the transport supplies the credential decoder,
+signature verifier, operator check and output sinks. The body budget is shared within a process.
+Operators should account for the number of processes when sizing the deployment.
+
+The review did not exercise a live transport, measure host resource use under load, or validate
+archive handling, backend isolation, database recovery or retention. Those require separate evidence.
