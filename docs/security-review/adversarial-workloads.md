@@ -47,13 +47,59 @@ reaped/unobservable unit is not evidence for any case.
   chown <test-uid>:<test-gid> <root> <root>/slot-0
   ```
 
-  Both soft limits must remain zero. The byte limit must be below 4 MiB and the inode limit below
-  2000; 1 MiB and 64 inodes are the intended small limits. The slot belongs to this test alone
+  Both soft limits must remain zero. The byte limit must be below 4 MiB and the inode limit must be
+  1991 or lower (the criteria require it plus the slack of 8 to stay below 2000); 1 MiB and 64
+  inodes are the intended small limits. The slot belongs to this test alone
   while it runs. See [../storage-isolation.md](../storage-isolation.md) for the full slot contract.
 
 The suite checks the Linux/Podman preconditions itself. Where they are unmet it fails with the list
 of what is missing; set `CELL_REAL_PODMAN=local` (outside CI) to skip instead of fail. Do not use
 that opt-out for an evidence run.
+
+### Inode slack in `disk-fill`
+
+The empty-file loop creates files in the workspace root and stops at the first kernel refusal. The
+script creates no directories. The operator provisions the slot directory. The backend creates the
+staging directory and the workspace directory inside it. All three are charged to the slot's
+project. By the accounting in [../storage-isolation.md](../storage-isolation.md) (the slot and
+staging directories hold project inodes, and the workspace directory counts as a name), the loop
+should stop three files below the hard inode limit. The three comes from that documented accounting. No run recorded in this
+repository has measured the landed count.
+
+`empty-files-at-inode-limit` accepts a count within 8 of the limit on either side. Three of the 8
+are derived from the accounting above. The rest of the margin is not derived from anything. In
+particular, nothing in this repository shows that inode accounting rounds: the storage-isolation
+document says the inode limit is charged per name. Treat any rounding allowance as unverified. Do
+not widen the slack to make a host pass. A count outside it means something other than the inode
+quota stopped the loop, or the quota did not hold, and is a finding.
+
+What the run measures: the number of files created, the hard inode limit the slot reports, and
+whether the kernel refused with a quota or no-space error. A failing run prints the first two
+in its sanitized summary. A passing run prints neither, so a pass does not record how close to the
+limit the count landed.
+
+What the run checks about provisioning:
+
+- The limits are readable. The workload refuses limits at or above the ceilings (4 MiB and 2000
+  inodes). The `byte-limit-below-fill-size` condition repeats the byte check. The
+  `inode-limit-below-file-ceiling` condition is stricter: it requires the inode limit plus the
+  slack of 8 to stay below the ceiling, so limits of 1992 to 1999 pass the workload's guard and
+  fail that condition.
+- The backend admits the slot only if the slot directory carries the configured project ID and the
+  project-inheritance flag, and its limits are readable. The harness starts the unit through that
+  backend.
+
+What stays with the operator:
+
+- Provisioning the slot as root. The checks above only observe its result.
+- Setting both soft limits to zero. The backend and the test read limits through `statfs`, which
+  reports a soft limit when one is set, so a non-zero soft limit is read as the limit and cannot
+  be told apart from a hard one. A non-zero soft limit can be caught by the window, but need not
+  be. It goes unnoticed when the hard limit sits within the slack of the soft limit, and also when
+  the soft limit's grace has expired, because the kernel then refuses at the soft number, which is
+  the number read as the limit. The operator's check that both soft limits are zero
+  (`bsoft=isoft=0`) is the only guarantee.
+- Knowing how the host's quota tool accounts inodes on that filesystem. Nothing here verifies it.
 
 ## Run
 
