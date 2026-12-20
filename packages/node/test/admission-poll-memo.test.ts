@@ -99,38 +99,77 @@ async function lowQueuedBehindBlockedHigh(
   };
 }
 
-// Kills: serving a stale "client is at its limit" reading after a wake, which grants a lower priority ahead of it.
-test("a wake discards the shared reading so a released client regains its priority", async () => {
-  const { race } = await lowQueuedBehindBlockedHigh();
-  race.release();
-  race.queue.wake();
+const fastPoll = 50;
+
+type StaleEligible = {
+  scheduler: PollingScheduler;
+  queue: AdmissionQueue;
+  state: ReturnType<typeof setup>["state"];
+  reads: number[];
+  waiting: Promise<AdmissionResult>[];
+};
+
+async function staleEligibleHigh(): Promise<StaleEligible> {
+  const scheduler = new PollingScheduler(fastPoll);
+  const reads: number[] = [];
+  let active = 0;
+  const { queue, state } = setup({
+    scheduler,
+    activeLeaseCount: (client): number => {
+      if (client !== "hi") return 0;
+      reads.push(active);
+      return active;
+    },
+  });
+  const base = { ...request, waitMs: longWait };
+  const waiting = [
+    queue.acquire({ ...base, client: "low", priority: 1 }),
+    queue.acquire({ ...base, client: "hi", priority: 3 }),
+  ];
+  scheduler.advance(fastPoll);
   await settle();
-  expect(race.order).toEqual(["hi", "low"]);
-  await race.finish();
+  expect(reads).toEqual([0]);
+  active = 1;
+  return { scheduler, queue, state, reads, waiting };
+}
+
+// Kills: keeping a stale eligible reading on wake, which blocks a grant without reaching confirmation.
+test("a wake rereads a now-capped higher-priority client without advancing time", async (): Promise<void> => {
+  const { scheduler, queue, state, reads, waiting } = await staleEligibleHigh();
+  state.load = 0;
+  queue.wake();
+  await settle();
+  expect(reads).toEqual([0, 1, 1, 1]);
+  expect(state.commits).toBe(1);
+  scheduler.advance(2 * longWait);
+  await Promise.all(waiting);
 });
 
-// Kills: a shared reading with no expiry, so a count that changed without a wake is never read again.
-test("a shared reading expires with scheduler time", async () => {
-  const { scheduler, race } = await lowQueuedBehindBlockedHigh();
-  race.release();
-  scheduler.advance(2 * pollMs);
+// Kills: keeping an eligible reading past its TTL, so the poll still blocks on a now-capped client.
+test("a shared eligible reading expires with scheduler time", async (): Promise<void> => {
+  const { scheduler, state, reads, waiting } = await staleEligibleHigh();
+  scheduler.advance(2 * fastPoll);
   await settle();
-  expect(race.order).toEqual(["hi", "low"]);
-  await race.finish();
+  expect(reads).toEqual([0]);
+  expect(scheduler.wakes).toBe(0);
+  state.load = 0;
+  scheduler.advance(3 * fastPoll);
+  await settle();
+  expect(reads).toEqual([0, 1, 1, 1]);
+  expect(state.commits).toBe(1);
+  scheduler.advance(2 * longWait);
+  await Promise.all(waiting);
 });
 
-// Kills: letting a fresh direct acquire read a shared reading that a queued waiter's poll built.
-test("a fresh acquire ignores a shared reading and sees a client that became eligible", async () => {
-  const { scheduler, race } = await lowQueuedBehindBlockedHigh();
-  race.release();
-  const wakes = scheduler.wakes;
-  const fresh = await race.queue.acquire({ ...request, client: "other", priority: 1, waitMs: 0 });
-  expect(fresh).toEqual({ reason: "ConcurrencyCap" });
-  expect(scheduler.wakes).toBe(wakes);
-  scheduler.advance(2 * pollMs);
-  await settle();
-  expect(race.order).toEqual(["hi", "low"]);
-  await race.finish();
+// Kills: letting a fresh direct acquire reuse a queued poll's stale eligible reading.
+test("a fresh acquire rereads a now-capped higher-priority client", async (): Promise<void> => {
+  const { scheduler, queue, reads, waiting } = await staleEligibleHigh();
+  const fresh = await queue.acquire({ ...request, client: "other", priority: 1, waitMs: 0 });
+  expect(reads).toEqual([0, 1]);
+  expect(fresh).toEqual({ reason: "LoadHigh" });
+  expect(scheduler.wakes).toBe(0);
+  scheduler.advance(2 * longWait);
+  await Promise.all(waiting);
 });
 
 // Kills: letting a queued poll grant on a cached "client is at its limit" reading after the lease count dropped without a wake, inside the reading's lifetime.
@@ -180,11 +219,13 @@ test("a batch of expiring waiters reads each blocked client once", async () => {
       return client.startsWith("hi") ? 1 : 0;
     },
   });
-  const waiting: Promise<AdmissionResult>[] = [];
+  const highResults: Promise<AdmissionResult>[] = [];
+  const settledHighs: string[] = [];
   for (let i = 0; i < highs; i++) {
-    waiting.push(
-      queue.acquire({ ...request, waitMs: 2 * longWait, client: "hi" + String(i), priority: 3 }),
-    );
+    const client = "hi" + String(i);
+    const result = queue.acquire({ ...request, waitMs: longWait, client, priority: 3 });
+    void result.then(() => settledHighs.push(client));
+    highResults.push(result);
   }
   const lowResults: Promise<AdmissionResult>[] = [];
   for (let i = 0; i < lows; i++) {
@@ -195,12 +236,34 @@ test("a batch of expiring waiters reads each blocked client once", async () => {
   reads.clear();
   scheduler.advance(1000);
   await settle();
-  const total = [...reads.values()].reduce((sum, n) => sum + n, 0);
-  expect(total).toBeLessThanOrEqual(highs);
   for (const result of await Promise.all(lowResults))
     expect(result).toEqual({ reason: "LoadHigh" });
-  scheduler.advance(4 * longWait);
-  await Promise.all(waiting);
+  expect(settledHighs).toEqual([]);
+  for (let i = 0; i < highs; i++) expect(reads.get("hi" + String(i))).toBe(1);
+  expect(reads.size).toBe(highs);
+  scheduler.advance(2 * longWait);
+  for (const result of await Promise.all(highResults))
+    expect(result).toEqual({ reason: "LoadHigh" });
+});
+
+// Kills: leaving the queue without a grant (a timeout) without waking waiters, so a lower priority held back by the departed entry sleeps until its own deadline.
+test("a queued acquire that times out wakes the waiters it was holding back", async () => {
+  const { queue, scheduler, state } = setup();
+  const high = queue.acquire({ ...request, client: "hi", priority: 3, waitMs: 1000 });
+  const low = queue.acquire({ ...request, client: "low", priority: 1, waitMs: longWait });
+  const lowSettled: AdmissionResult[] = [];
+  void low.then((result) => lowSettled.push(result));
+  state.load = 0;
+  scheduler.advance(999);
+  await settle();
+  expect(lowSettled).toEqual([]);
+  expect(state.commits).toBe(0);
+  scheduler.advance(1000);
+  await settle();
+  expect(await high).toEqual({ kind: "failed", failure: "deadline" });
+  expect(lowSettled).toHaveLength(1);
+  expect(lowSettled[0]).toMatchObject({ kind: "granted" });
+  expect(state.commits).toBe(1);
 });
 
 // Kills: waking queued waiters or discarding their shared readings for an acquire that was refused without ever queueing.
@@ -233,25 +296,55 @@ test("a refusal that never queued leaves waiters and their readings alone", asyn
   await Promise.all(waiting);
 });
 
-// Kills: keeping a shared "client is eligible" reading after that client took a lease, which holds lower priorities back until it expires.
-test("a grant discards shared readings so a client that took its lease stops blocking", async () => {
-  const scheduler = new PollingScheduler(50);
+// Kills: keeping a shared eligible reading after a grant, or failing to wake when a queued acquire expires without a grant.
+test("a grant clears shared readings and a queued refusal wakes the queue", async (): Promise<void> => {
+  const scheduler = new PollingScheduler(fastPoll);
+  let readEligibleHigh = false;
   const { queue, state } = setup({
     scheduler,
-    activeLeaseCount: (client) => (client === "hi" && state.commits > 0 ? 1 : 0),
+    activeLeaseCount: (client): number => {
+      if (client !== "hi") return 0;
+      if (state.commits > 0) return 1;
+      readEligibleHigh = true;
+      return 0;
+    },
   });
-  const order: string[] = [];
+  const settled: { waiter: string; result: AdmissionResult }[] = [];
   const base = { ...request, waitMs: longWait };
   const low = queue.acquire({ ...base, client: "low", priority: 1 });
-  const hi = queue.acquire({ ...base, client: "hi", priority: 3 });
-  void low.then(() => order.push("low"));
-  void hi.then(() => order.push("hi"));
-  scheduler.advance(50);
+  const highRequest = { ...base, client: "hi", priority: 3 };
+  const hi = queue.acquire(highRequest);
+  const secondHi = queue.acquire(highRequest);
+  void low.then((result): void => {
+    settled.push({ waiter: "low", result });
+  });
+  void hi.then((result): void => {
+    settled.push({ waiter: "hi", result });
+  });
+  void secondHi.then((result): void => {
+    settled.push({ waiter: "secondHi", result });
+  });
+
+  scheduler.advance(fastPoll);
   await settle();
+  expect(readEligibleHigh).toBe(true);
+  expect(settled).toHaveLength(0);
+
   state.load = 0;
-  scheduler.advance(100);
+  // The cached eligible reading is still live at the next tick unless the grant invalidates it.
+  scheduler.advance(2 * fastPoll);
   await settle();
-  expect(order).toEqual(["hi", "low"]);
-  scheduler.advance(2 * longWait);
-  await Promise.all([low, hi]);
+  expect(settled).toMatchObject([
+    { waiter: "hi", result: { kind: "granted" } },
+    { waiter: "low", result: { kind: "granted" } },
+  ]);
+
+  scheduler.advance(longWait - 1);
+  await settle();
+  expect(settled).toHaveLength(2);
+  const wakes = scheduler.wakes;
+  scheduler.advance(longWait);
+  await settle();
+  expect(settled[2]).toEqual({ waiter: "secondHi", result: { reason: "ClientQuotaExceeded" } });
+  expect(scheduler.wakes).toBe(wakes + 1);
 });
