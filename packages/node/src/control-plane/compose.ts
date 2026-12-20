@@ -5,6 +5,7 @@ import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./ty
 
 import { createScheduler } from "../admission-scheduler.js";
 import { createAdmissionWithStore } from "../admission-service.js";
+import { createNodeLogger } from "../lease-journal.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
 import { createAuth, internalError } from "./auth.js";
 import { createEventSlots, createEventWake, eventsHandler } from "./events.js";
@@ -101,9 +102,15 @@ export function prepareControlPlane(deps: ControlPlaneDependencies): Prepared {
 export function createControlPlaneWithStore(
   deps: ControlPlaneDependencies,
   store: LeaseStore,
+  logger = createNodeLogger(deps.node, deps.onLog?.bind(deps), deps.onDiagnostic?.bind(deps)),
   prepared = prepareControlPlane(deps),
   reconcile?: () => Promise<boolean>,
-): { plane: ControlPlane; transitions: (events: LeaseEvent[]) => void } {
+): {
+  plane: ControlPlane;
+  transitions: (events: LeaseEvent[]) => void;
+  catalogue: Prepared["catalogue"];
+  closed: AbortSignal;
+} {
   const { now, closed, unconfirmedGraceS, eventOptions, catalogue, issuer } = prepared;
   const accounting = poolAccounting(deps.admission, store);
   const pending = operations(closed);
@@ -175,7 +182,18 @@ export function createControlPlaneWithStore(
   const plane: ControlPlane = {
     offer: pending.wrap(offer),
     acquire: pending.wrap(
-      acquireHandler(auth, { deps, admission, store, lifecycle, issuer, now, notify }),
+      acquireHandler(auth, {
+        deps,
+        admission,
+        store,
+        lifecycle,
+        issuer,
+        now,
+        notifyEvents: (): void => {
+          eventOptions.wake.wake();
+        },
+        logger,
+      }),
     ),
     renew: pending.wrap(renew),
     release: pending.wrap(release),
@@ -190,5 +208,5 @@ export function createControlPlaneWithStore(
     },
     close: () => pending.close(admission.wake),
   };
-  return { plane, transitions };
+  return { plane, transitions, catalogue, closed: closed.signal };
 }
