@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { LinuxContainerBackend } from "#linux-backend";
 
 import {
+  argumentLogged,
   cleanup,
   harness,
   image,
@@ -541,9 +542,10 @@ test("stops only the aborted invocation for terminal units", async () => {
       limits,
       signal: abort.signal,
     });
-    setTimeout(() => {
-      abort.abort();
-    }, 100);
+    // Abort only once the fake Podman has recorded the launched exec: a fixed timer can fire
+    // before the invocation starts, and Bun.spawn then rejects with an AbortError.
+    await Promise.race([argumentLogged(state.argvLog, "sleep-long"), execution]);
+    abort.abort();
     await execution;
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).toContain("cell-reap");
@@ -574,9 +576,8 @@ test("retires a terminal slot when Podman cleanup tooling is missing", async () 
       limits,
       signal: abort.signal,
     });
-    setTimeout((): void => {
-      abort.abort();
-    }, 100);
+    await Promise.race([argumentLogged(state.argvLog, "sleep-long"), execution]);
+    abort.abort();
     expect(await rejectionReason(execution)).toContain("slot must be retired");
   } finally {
     await cleanup(state.root);
