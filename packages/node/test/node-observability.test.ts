@@ -128,6 +128,49 @@ test("every line in a lease lifecycle matches the structured log schema", async 
   expect(logs.find(({ kind }) => kind === "refuse")).toMatchObject({ code: "KindNotOffered" });
 });
 
+// Kills: inserting a row per refusal, logging only the inserted row, or reusing its timestamp.
+test("repeated refusals share one outbox row but log each attempt at its own time", async (): Promise<void> => {
+  using file = temporaryDatabase();
+  const f = configure(file.path);
+  const lines: string[] = [];
+  const service = await createNodeService({
+    ...f.deps,
+    onLog(line): void {
+      lines.push(line);
+    },
+  });
+  try {
+    const firstAttemptAtS = f.base.state.now;
+    const attempts = [firstAttemptAtS, firstAttemptAtS + 5];
+    const input = { ...acquireInput, kind: "terminal", class: "terminal" };
+    for (const atS of attempts) {
+      f.base.state.now = atS;
+      expect(data(await service.control.acquire(f.base.auth(input)))).toMatchObject({
+        ok: false,
+        reason: "KindNotOffered",
+      });
+    }
+    using db = new Database(file.path);
+    expect(db.query("SELECT client, kind, reason, atS FROM events").all()).toEqual([
+      { client: input.client, kind: "refuse", reason: "KindNotOffered", atS: firstAttemptAtS },
+    ]);
+    const logs = lines.map((line): NodeLog => {
+      const decoded: unknown = JSON.parse(line);
+      return NodeLogSchema.parse(decoded);
+    });
+    expect(logs).toEqual(
+      attempts.map((atS): NodeLog => ({
+        node: f.deps.node,
+        kind: "refuse",
+        code: "KindNotOffered",
+        atS,
+      })),
+    );
+  } finally {
+    await service.close();
+  }
+});
+
 // Kills: probing per scrape, failing to coalesce in-flight probes, or serving stale success after a failed refresh.
 test("concurrent readiness checks share a backend probe and refresh only after the TTL", async () => {
   using db = temporaryDatabase();
