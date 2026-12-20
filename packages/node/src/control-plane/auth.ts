@@ -22,6 +22,8 @@ function reject(code: ControlError["code"], message: string): Rejected {
 // tRPC `UNAUTHORIZED` with the fixed message `Unauthorized`."
 const unauthorized = (): Rejected => reject("UNAUTHORIZED", "Unauthorized");
 export const forbidden = (): Rejected => reject("FORBIDDEN", "Forbidden");
+export const tooManyRequests = (): Rejected =>
+  reject("TOO_MANY_REQUESTS", "Too many event streams");
 export const badRequest = (): Rejected => reject("BAD_REQUEST", "Bad request");
 // §4.7: "Nodes must not use `NOT_FOUND` for an application-level absence in a supported procedure."
 export const internalError = (): Rejected => reject("INTERNAL_SERVER_ERROR", "Internal error");

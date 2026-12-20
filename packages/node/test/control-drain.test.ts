@@ -13,7 +13,8 @@ import {
   stream,
 } from "./control-fixtures.js";
 
-// Kills: not waking queued requests, issuing grants during drain, or ending an active lease on drain.
+// Kills: not waking queued requests, issuing grants during drain, ending an active lease on drain,
+// or publishing one refusal event per refused attempt.
 test("drain immediately refuses queued and new requests without preempting active leases", async () => {
   await using f = setup();
   const first = await acquire(f);
@@ -36,13 +37,14 @@ test("drain immediately refuses queued and new requests without preempting activ
     { leaseId: first.leaseId, state: "active" },
   ]);
   expect(f.terminated).toEqual([]);
-  for (const _ of [1, 2]) {
-    expect((await tail.next()).value).toMatchObject({
-      data: { type: "refuse", reason: "Draining" },
-    });
-  }
+  expect((await tail.next()).value).toMatchObject({
+    data: { type: "refuse", reason: "Draining" },
+  });
   data(await f.plane.drain({ bearer: operator, input: { draining: false } }));
   data(await f.plane.release(f.auth({ leaseId: first.leaseId })));
+  expect((await tail.next()).value).toMatchObject({
+    data: { type: "release", leaseId: first.leaseId },
+  });
   expect((await acquire(f)).leaseId).not.toBe(first.leaseId);
   await tail.return?.();
 });
