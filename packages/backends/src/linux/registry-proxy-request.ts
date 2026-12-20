@@ -15,6 +15,18 @@ function hasControl(value: string, allowTab = false): boolean {
   }
   return false;
 }
+function isOws(code: number): boolean {
+  return code === 32 || code === 9;
+}
+
+function trimOws(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isOws(value.charCodeAt(start))) start += 1;
+  while (end > start && isOws(value.charCodeAt(end - 1))) end -= 1;
+  return value.slice(start, end);
+}
+
 const hopHeaders = new Set([
   "authorization",
   "connection",
@@ -34,7 +46,7 @@ function parseHeaders(lines: readonly string[]): [string, string][] | undefined 
     const key = line.slice(0, colon);
     const value = line.slice(colon + 1);
     if (colon < 1 || !token.test(key) || hasControl(value, true)) return undefined;
-    headers.push([key.toLowerCase(), value.replaceAll(/^[ \t]+|[ \t]+$/gu, "")]);
+    headers.push([key.toLowerCase(), trimOws(value)]);
   }
   return headers;
 }

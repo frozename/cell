@@ -69,6 +69,35 @@ test.each(["slots", "memory", "cpu"])(
   },
 );
 
+const REFUSALS = [
+  ["slots", "ConcurrencyCap"],
+  ["memory", "PoolMemoryExhausted"],
+  ["cpu", "CpuQuotaExhausted"],
+] as const;
+
+// Kills: skipping an atomic pool dimension, or admitting a second lease past it, when the writers do not overlap.
+test.each(REFUSALS)("sequential acquires cannot over-admit %s", (dimension, reason) => {
+  using database = temporaryDatabase();
+  const caps = {
+    ...limits,
+    ...(dimension === "slots" && { slots: 1 }),
+    ...(dimension === "memory" && { memGiB: grant.memGiB }),
+    ...(dimension === "cpu" && { cpuQuotaPct: grant.cpuPct }),
+  };
+  const first = new LeaseStore(database.path, clock);
+  const second = new LeaseStore(database.path, clock);
+  expect(first.acquire({ ...grant, id: "first", slot: "first" }, caps).granted).toBe(true);
+  const refused = second.acquire({ ...grant, id: "second", slot: "second" }, caps);
+  expect(refused.granted).toBe(false);
+  expect(refused).toMatchObject({ reason });
+  first.close();
+  second.close();
+  const reopened = new LeaseStore(database.path, clock);
+  expect(reopened.list("c").leases.map(({ id }) => id)).toEqual(["first"]);
+  expect(reopened.readEvents("c", 0, 10)).toHaveLength(1);
+  reopened.close();
+});
+
 // Kills: running write-body reads before taking the immediate lock or retrying SQLITE_BUSY indefinitely.
 test("a busy writer is bounded and never enters the write body without a lock", () => {
   using database = temporaryDatabase();

@@ -25,7 +25,7 @@ import {
   tuple,
   writeModules,
 } from "./dependency-fixtures.js";
-import { cleanup } from "./harness.js";
+import { cleanup, rejectionReason } from "./harness.js";
 
 // Kills: trusting tampered trees or running full verification on every warm hit.
 test("first check is full, later fast checks verify the entry and manifest", async () => {
@@ -188,6 +188,48 @@ test.each([
     }
     await cache.cleanupStage(paths[kind]);
     expect(await Bun.file(join(root, "unexpected-rm")).exists()).toBe(false);
+  } finally {
+    await cleanup(f.root);
+  }
+});
+
+// Kills: dropping or loosening the hex-digest address check (unanchored pattern, uppercase or traversal accepted), which would hand an unchecked entry path to the privileged verify, discard and publish helpers.
+test.each([
+  ["traversal namespace", { namespace: "..", cacheKey: tuple.cacheKey }],
+  ["traversal cache key", { namespace: tuple.namespace, cacheKey: "../".repeat(21) + "a" }],
+  ["uppercase cache key", { namespace: tuple.namespace, cacheKey: "A".repeat(64) }],
+  ["short namespace", { namespace: "b".repeat(63), cacheKey: tuple.cacheKey }],
+  ["trailing path", { namespace: tuple.namespace, cacheKey: `${"a".repeat(64)}/..` }],
+  ["leading path", { namespace: `../${"b".repeat(64)}`, cacheKey: tuple.cacheKey }],
+] as const)("a %s address is refused before any helper or view access", async (_name, address) => {
+  const f = await dependencyHarness();
+  try {
+    const root = await realpath(f.root);
+    const options = fixtureOptions(root);
+    const dispatched: string[] = [];
+    const cache = new DependencyCache(root, join(root, "dependency-cache"), options.serviceUid, {
+      base: (argv): CommandRequest => ({ argv, env: {} }),
+      run: ({ argv }): Promise<never> => {
+        dispatched.push(...argv);
+        return Promise.reject(new Error("must not dispatch"));
+      },
+      launcher: {
+        argv: (kind, action, args): string[] => {
+          dispatched.push(kind, action, ...args);
+          throw new Error("must not launch helper");
+        },
+      },
+    });
+    const bad = { ...tuple, ...address };
+    const refused = "Invalid dependency cache address";
+    const stage = await cache.stage();
+    expect(await rejectionReason(cache.checkEntry(bad, "0".repeat(64), "full"))).toContain(refused);
+    expect(await rejectionReason(cache.discard(bad))).toContain(refused);
+    expect(await rejectionReason(cache.publish(bad, stage, [], [], signal))).toContain(refused);
+    expect(await rejectionReason(cache.viewSources({ ...address, members: [] }))).toContain(
+      refused,
+    );
+    expect(dispatched).toEqual([]);
   } finally {
     await cleanup(f.root);
   }
