@@ -104,6 +104,30 @@ async function operate(
   return activity.signal.aborted ? failure(errors.lease_invalid) : result;
 }
 
+function observe(input: HandleDataPlaneInput, counter: "syncRejects" | "decodeGuardTrips"): void {
+  try {
+    input.deps.observeRejection?.(counter);
+  } catch {
+    // Instrumentation must not change the request outcome.
+  }
+}
+
+function bodyFailure(
+  input: HandleDataPlaneInput,
+  code: Exclude<Awaited<ReturnType<typeof validateBody>>, ParsedArgs>,
+): Outcome {
+  if (code !== "quota") observe(input, "decodeGuardTrips");
+  return failure(errors[code === "archiveQuota" ? "quota" : code]);
+}
+
+function archiveRejected(args: ParsedArgs): boolean {
+  return args.verb === "sync-apply" && args.entries === undefined;
+}
+
+function isRejection(outcome: Outcome): boolean {
+  return !outcome.ok && (outcome.error.code === "reject" || outcome.error.code === "quota");
+}
+
 type Reservation = { readonly release: () => void } | { readonly refused: Outcome };
 
 // Refuse on cheap local state before any body byte is buffered or any budget is held.
@@ -136,18 +160,31 @@ async function dispatch(
   output: ReplyPipe,
 ): Promise<Outcome> {
   const parsed = await readHeader(pipe, input.originalCommand);
-  if (parsed === undefined) return failure(errors.header);
+  if (parsed === undefined) {
+    observe(input, "decodeGuardTrips");
+    return failure(errors.header);
+  }
+  const sync = parsed.header.verb === "sync-plan" || parsed.header.verb === "sync-apply";
+  function observed(outcome: Outcome): Outcome {
+    if (sync && isRejection(outcome)) observe(input, "syncRejects");
+    return outcome;
+  }
   const auth = authorize(input, parsed.header);
-  if (typeof auth === "string") return failure(errors[auth]);
+  if (typeof auth === "string") return observed(failure(errors[auth]));
   if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
   const args = validateArguments(parsed.json, parsed.header, auth.lease);
-  if (typeof args === "string") return failure(errors[args]);
+  if (args === "duplicateKeys") {
+    observe(input, "decodeGuardTrips");
+    return observed(failure(errors.reject));
+  }
+  if (typeof args === "string") return observed(failure(errors[args]));
   const reservation = reserveBody(input, args, auth);
-  if ("refused" in reservation) return reservation.refused;
+  if ("refused" in reservation) return observed(reservation.refused);
   try {
     const validated = await validateBody(pipe, args, auth.lease);
-    if (typeof validated === "string") return failure(errors[validated]);
-    return await operate(input, parsed.header, validated, auth, output);
+    if (typeof validated === "string") return observed(bodyFailure(input, validated));
+    if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
+    return observed(await operate(input, parsed.header, validated, auth, output));
   } finally {
     reservation.release();
   }

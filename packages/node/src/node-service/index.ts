@@ -6,10 +6,13 @@ import type { NodeService, NodeServiceDependencies } from "./types.js";
 import { createControlPlaneWithStore } from "../control-plane/compose.js";
 import { handleDataPlane } from "../data-plane/index.js";
 import { createDependencyCollection } from "../dependency-collection.js";
+import { createNodeLogger } from "../lease-journal.js";
 import { LeaseStore } from "../lease-store.js";
 import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
+import { createHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
+import { createObservations } from "./observations.js";
 import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
 import { unitInventory } from "./unit-inventory.js";
 import { parseWorkspaceReuse } from "./workspace-provision.js";
@@ -21,10 +24,9 @@ function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependenci
       const catalogue = deps.admission.catalogue();
       const classes = catalogue.classes.flatMap<AdmissionCatalogue["classes"][number]>((item) => {
         if (!canProvision(item.kind)) return [];
-        const [first, ...rest] = item.flavours.filter((flavour) => {
-          const backend = deps.resolveBackend(flavour, item.id);
-          return backend?.createWorkspace !== undefined && backend.createLease !== undefined;
-        });
+        const [first, ...rest] = item.flavours.filter((flavour) =>
+          provisionableBackend(deps.resolveBackend(flavour, item.id)),
+        );
         return first === undefined ? [] : [{ ...item, flavours: [first, ...rest] }];
       });
       return {
@@ -61,13 +63,47 @@ function dataPlaneFlowLimits(
   };
 }
 
-/** Owns restart, workspace recovery and shutdown for one node database. */
-export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
-  const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
-  const closing = new AbortController();
-  const activities = new Activities();
-  const admission = serviceAdmission(deps);
-  const now = deps.epochSeconds ?? ((): number => Math.floor(Date.now() / 1000));
+function openObservedStore(
+  deps: NodeServiceDependencies,
+  now: () => number,
+): {
+  logger: ReturnType<typeof createNodeLogger>;
+  observations: ReturnType<typeof createObservations>;
+  stateOpened: () => void;
+  store: LeaseStore;
+} {
+  const observations = createObservations();
+  const logger = createNodeLogger(
+    deps.node,
+    deps.onLog?.bind(deps),
+    deps.onDiagnostic?.bind(deps),
+    deps.onWorkspaceAdopt?.bind(deps),
+  );
+  const stateOpened = observations.start("stateOpen");
+  const store = new LeaseStore(deps.databasePath, now, undefined, (event) => {
+    logger.event(event);
+  });
+  return { logger, observations, stateOpened, store };
+}
+
+function countOrphanUnits(
+  live: ReadonlySet<string>,
+  store: LeaseStore,
+  observations: ReturnType<typeof createObservations>,
+): void {
+  for (const id of live) {
+    if (store.lookupLease(id)?.state !== "active") observations.increment("orphanUnits");
+  }
+}
+
+function currentEpochSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function inventoryLimits(deps: NodeServiceDependencies): {
+  createSettleS: number;
+  inventoryTimeoutMs: number;
+} {
   const createSettleS = deps.unconfirmedGraceS ?? 60;
   const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
   if (
@@ -77,16 +113,32 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     inventoryTimeoutMs <= 0
   )
     throw new TypeError("Invalid control-plane interval or page size");
-  const store = new LeaseStore(deps.databasePath, now);
+  return { createSettleS, inventoryTimeoutMs };
+}
+
+async function reconcileStartup(
+  inventory: ReturnType<typeof unitInventory>,
+): Promise<ReadonlySet<string>> {
+  const startupLive = new Set<string>();
+  await inventory.reconcile(true, (live): void => {
+    for (const id of live) startupLive.add(id);
+  });
+  return startupLive;
+}
+
+/** Owns restart, workspace recovery and shutdown for one node database. */
+export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
+  const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
+  const closing = new AbortController();
+  const activities = new Activities();
+  const admission = serviceAdmission(deps);
+  const now = deps.epochSeconds ?? currentEpochSeconds;
+  const { createSettleS, inventoryTimeoutMs } = inventoryLimits(deps);
+  const { logger, observations, stateOpened, store } = openObservedStore(deps, now);
   try {
-    const inventory = unitInventory(
-      { ...deps, admission },
-      store,
-      now,
-      createSettleS,
-      inventoryTimeoutMs,
-    );
-    await inventory.reconcile(true);
+    stateOpened();
+    const inventory = unitInventory(deps, store, now, createSettleS, inventoryTimeoutMs);
+    const startupLive = await reconcileStartup(inventory);
     const collection = createDependencyCollection(
       store.dependencyCache.retention,
       deps.dependencyRetention,
@@ -101,9 +153,20 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         activities.abort(id, reason);
       },
       workspaceReuse,
+      (lease, stopped) => {
+        observations.cleanup(lease.pool, lease.slot, stopped);
+      },
+      (event) => {
+        logger.workspaceAdopt(event, now());
+      },
     );
     const controlDeps = { ...deps, admission, units: registry.units };
-    const { plane, transitions } = createControlPlaneWithStore(controlDeps, store, undefined, () =>
+    const {
+      plane,
+      transitions,
+      catalogue,
+      closed: controlClosed,
+    } = createControlPlaneWithStore(controlDeps, store, logger, undefined, () =>
       inventory.reconcile(),
     );
     const data: DataPlaneDependencies = {
@@ -112,8 +175,12 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       now,
       hasMaintenanceGrant: deps.hasMaintenanceGrant.bind(deps),
       handlers: createHandlers(deps, store, registry, (event) => {
+        logger.event(event);
         transitions([event]);
       }),
+      observeRejection: (counter) => {
+        observations.increment(counter);
+      },
       leaseStore: createLeaseStoreAdapter(
         deps,
         store,
@@ -124,24 +191,53 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       ),
       ...dataPlaneFlowLimits(deps),
     };
+    const recovered = observations.start("workspaceRecovery");
     await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
+    recovered();
+    countOrphanUnits(startupLive, store, observations);
     let closed: Promise<void> | undefined;
     async function close(): Promise<void> {
+      const stopped = observations.start("shutdown");
       closing.abort();
       try {
         await plane.close();
-        const [stopped] = await Promise.all([registry.close(), activities.close()]);
-        store.recordStoppedUnits(stopped);
+        const [units] = await Promise.all([registry.close(), activities.close()]);
+        store.recordStoppedUnits(units);
       } finally {
         await collection?.settled();
         store.close();
+        stopped();
       }
     }
     return {
-      control: plane,
-      handle: (input) => handleDataPlane({ ...input, deps: data }),
+      control: {
+        ...plane,
+        async sweep(): Promise<void> {
+          const done = observations.start("sweep");
+          try {
+            await plane.sweep();
+          } finally {
+            done();
+          }
+        },
+      },
+      snapshot: () => observations.snapshot(),
+      health: createHealth(
+        () => catalogue.get(),
+        deps.resolveBackend.bind(deps),
+        controlClosed,
+        store.probeState.bind(store),
+      ),
+      async handle(input): Promise<number> {
+        const done = observations.start("request");
+        try {
+          return await handleDataPlane({ ...input, deps: data });
+        } finally {
+          done();
+        }
+      },
       ...(collection === undefined ? {} : { collectDependencies: collection.collect }),
-      close: () => (closed ??= close()),
+      close: (): Promise<void> => (closed ??= close()),
     };
   } catch (error) {
     store.close();

@@ -82,6 +82,28 @@ test("sweep frees an orphan slot when the backend no longer lists its unit", asy
   }
 });
 
+// Kills: dropping complete backend listings from startup telemetry or counting a listed active lease as unmatched.
+test("startup counts only unmatched units from a complete backend listing", async (): Promise<void> => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  const unmatched = "b".repeat(32);
+  const node = await createNodeService(
+    inventoryDeps(f.deps, (): Promise<ReadonlySet<string>> =>
+      Promise.resolve(new Set([original.leaseId, unmatched])),
+    ),
+  );
+  try {
+    using db = new Database(f.path);
+    expect(db.query("SELECT state FROM leases WHERE id = ?").get(original.leaseId)).toEqual({
+      state: "active",
+    });
+    expect(node.snapshot().counters.orphanUnits).toBe(1);
+  } finally {
+    await node.close();
+  }
+});
+
 // Kills: letting an unrelated backend's failed inventory make the lease owner's complete
 // inventory inconclusive.
 test("an unrelated backend failure does not block a complete owner inventory", async () => {
