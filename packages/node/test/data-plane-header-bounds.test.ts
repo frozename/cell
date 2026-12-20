@@ -168,3 +168,11 @@ test("verification refuses a long token whose MAC is valid and accepts the same 
   expect(verify(fits)).toEqual({ ok: true, claims });
   expect(verify(tooLong)).toEqual({ ok: false, code: "lease_invalid", message: "Invalid lease" });
 });
+
+// Kills: tightening the node's token length guard to refuse a valid token of exactly the documented maximum.
+test("verification accepts a valid token whose length equals the documented maximum", () => {
+  const macLength = 43;
+  const atBound = paddedToken(((maxExecTokenLength - macLength - 1) * 3) / 4);
+  expect(atBound).toHaveLength(maxExecTokenLength);
+  expect(verify(atBound)).toEqual({ ok: true, claims });
+});
