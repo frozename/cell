@@ -38,6 +38,7 @@ test("linux backend export surface is unchanged", () => {
     "readSlotProjectAttrs",
     "readSlotProjectQuota",
     "registryProxyPlan",
+    "removeDependencyFetchContainer",
     "removeSandboxTmpfsVolumes",
     "runDependencyHelper",
     "runPodmanProcess",

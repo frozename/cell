@@ -20,7 +20,7 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
     expect(argv).toContain("/proc/self/gid_map");
     expect(argv).toContain("/proc/self/status");
     expect(argv).toContain("/proc/1/comm");
-    expect(argv).toContain("cell-probe-fake-probe");
+    expect(argv).toContain("cell.probe-fake-probe");
   } finally {
     await cleanup(state.root);
   }
