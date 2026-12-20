@@ -1,5 +1,6 @@
 import {
   CONTRACT_VERSION,
+  DATA_PLANE_PROTOCOL,
   type DataPlaneVerb,
   GcResponseSchema,
   hasNoCredentialContent,
@@ -105,7 +106,7 @@ function hello(
   );
   return checked(
     HelloResponseSchema.safeParse({
-      protocol: 3,
+      protocol: DATA_PLANE_PROTOCOL,
       contract: CONTRACT_VERSION,
       flavour: lease.flavour,
       toolchains: lease.toolchains,
