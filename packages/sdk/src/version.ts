@@ -1,9 +1,13 @@
 import { CONTRACT_VERSION, type ContractVersion, isContractVersion } from "@cell/contract";
 
+/** "version" is a contract version mismatch; "shape" is a data-plane protocol number mismatch. */
+export type ContractMismatchKind = "version" | "shape";
+
 export class ContractMismatchError extends Error {
   override readonly name = "ContractMismatchError";
   readonly expected: ContractVersion | number;
   readonly received: string | number;
+  readonly kind: ContractMismatchKind;
 
   constructor(received: string | number, expected: ContractVersion | number = CONTRACT_VERSION) {
     super(
@@ -11,6 +15,7 @@ export class ContractMismatchError extends Error {
     );
     this.expected = expected;
     this.received = received;
+    this.kind = typeof expected === "number" ? "shape" : "version";
   }
 }
 
