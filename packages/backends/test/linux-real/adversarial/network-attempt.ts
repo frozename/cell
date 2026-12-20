@@ -39,7 +39,7 @@ function quote(value: string): string {
  * isolation, not the network namespace: the host socket path simply is not in the unit.
  * `hostConnections === 0` is the real check that nothing reached the host listeners.
  */
-function script(port: number, socketPath: string): string {
+export function networkAttemptScript(port: number, socketPath: string): string {
   return [
     "echo network-interfaces-begin",
     "cat /proc/net/dev",
@@ -176,7 +176,10 @@ export async function runNetworkAttempt(
   const listeners = await setupListeners(socket);
   const observe = async (): Promise<NetworkAttemptResult> => {
     await harness.start(LEASE, "check", limits);
-    const result = await tryRun(harness, script(listeners.tcp.port, listeners.socketPath));
+    const result = await tryRun(
+      harness,
+      networkAttemptScript(listeners.tcp.port, listeners.socketPath),
+    );
     const output = result === undefined ? "" : text(result.stdout);
     return {
       kind: "network-attempt",

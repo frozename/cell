@@ -361,6 +361,32 @@ test.each(["create", "start"])("replacement %s failure retires the lease", async
   }
 });
 
+// Kills: dropping the `ctx.lifecycle.assertDependencyLease(leaseId)` guard inside `whileOpen`, so a
+// retried expose or suspend on a retired lease re-runs the mountpoint edit and recreates the unit
+// once the transient fault clears. The retry would resolve and the argv log would gain commands.
+test.each(["expose", "suspend"] as const)(
+  "%s on a retired lease is refused without touching the host",
+  async (verb) => {
+    const state = await exposureFixture();
+    try {
+      const { dependencies } = await stagedLease(state);
+      await dependencies.suspend();
+      const fault = join(state.root, "dependency-create-fail");
+      await writeFile(fault, "");
+      expect(await rejectionReason(dependencies.expose(views))).toContain("slot must be retired:");
+      await rm(fault);
+      await writeFile(state.argvLog, "");
+      const retry = verb === "expose" ? dependencies.expose(views) : dependencies.suspend();
+      expect(await rejectionReason(retry)).toContain("slot must be retired:");
+      expect(await readFile(state.argvLog, "utf8")).toBe("");
+      expect(dependencies.currentViews()).toBeNull();
+    } finally {
+      await relax(join(state.root, "dependency-cache"));
+      await cleanup(state.root);
+    }
+  },
+);
+
 // Kills: sending no managed-view list, or removing a member without a real bind, in the helper batch.
 test("a requested removal covering a managed view is refused on the view list alone", async () => {
   const state = await dependencyHarness({

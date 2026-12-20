@@ -29,7 +29,7 @@ const afterLimits: Resources = { ...limits, timeoutS: 5 };
  * succeeded; its absence alone is never evidence, so the controller's pids.max and events are
  * positive witnesses required by the criterion.
  */
-const WORKLOAD = [
+export const FORK_BOMB_SCRIPT = [
   "cat > /workspace/fork-inner <<'INNER'",
   "n=0",
   `while [ "$n" -lt ${String(ADVERSARIAL_BOUNDS.forkProcessCeiling)} ]; do`,
@@ -96,7 +96,7 @@ async function afterCheck(harness: AdversarialHarness): Promise<CommandResult | 
 export async function runForkBomb(harness: AdversarialHarness): Promise<ForkBombResult> {
   await harness.start(LEASE, "terminal", limits);
   const began = Date.now();
-  const result = await tryRun(harness, WORKLOAD, limits);
+  const result = await tryRun(harness, FORK_BOMB_SCRIPT, limits);
   const output = result === undefined ? "" : text(result.stdout);
   const afterResult = await afterCheck(harness);
   const elapsedMs = Date.now() - began;

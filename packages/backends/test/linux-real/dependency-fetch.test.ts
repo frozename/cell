@@ -19,6 +19,7 @@ import {
   slowTarPath,
   writeWorkspace,
 } from "./registry-fixture.js";
+import { scratchBarrier } from "./scratch-barrier.js";
 
 const ready = await realPodmanGate();
 const test = realPodmanTest(ready);
@@ -34,6 +35,7 @@ const containersConfig = join(root, "podman/containers.conf");
 const imageName = "localhost/cell-linux-sandbox";
 const limits = { memGiB: 2, cpuPct: 200, pids: 200, timeoutS: 60, outputMaxBytes: 65_536 };
 const leaseTimeout = 120_000;
+const scratch = scratchBarrier(root, "dependency-fetch", "/usr/bin/podman");
 
 function identity(): { uid: number; gid: number } {
   const uid = getuid?.();
@@ -101,6 +103,7 @@ beforeAll(async () => {
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
+  await scratch.install();
   const image = await resolveImage();
   fixture = await openRegistry();
   closeFixture = fixture.close;
@@ -114,7 +117,7 @@ beforeAll(async () => {
     configHome,
     containersConfig,
     imageAllowlist: [image],
-    podmanPath: "/usr/bin/podman",
+    podmanPath: scratch.podmanPath,
     envAllowlist: [],
     serviceUid,
     serviceGid,
@@ -265,11 +268,14 @@ test(
   async () => {
     const lease = await start("1");
     const name = "cell-" + lease.id;
+    // Each start of the unit runs a scratch check in it; a process listing must not race its exit.
+    await scratch.settle(name, 1);
     await podman(["exec", "-d", name, "sleep", "127"]);
     expect(await podman(["top", name, "args"])).toContain("sleep 127");
     const result = await runPrepare(lease.context);
     expect(result).toMatchObject({ ok: true, reply: { hit: false } });
     if (!result.ok) throw new Error("prepare did not publish");
+    await scratch.settle(name, 2);
     expect(await podman(["top", name, "args"])).not.toContain("sleep 127");
     for (const [index, path] of members.entries()) {
       const checked = await exec(lease.id, path, ["bun", "test"], "member-" + String(index));
