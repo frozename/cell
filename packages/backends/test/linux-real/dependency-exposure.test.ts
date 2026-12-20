@@ -12,6 +12,7 @@ import { leaseMountsReason, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, encoder, registry, signal, store } from "../linux/dependency-fixtures.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
+import { scratchBarrier } from "./scratch-barrier.js";
 
 const ready = await realPodmanGate();
 const test = realPodmanTest(ready);
@@ -53,6 +54,8 @@ async function fetchFixture({ staging }: DependencyFetchRequest): Promise<{ ok: 
   return { ok: true };
 }
 
+const scratch = scratchBarrier(root, "dependency-exposure", "/usr/bin/podman");
+
 const backend = new LinuxContainerBackend({
   root,
   workspaceRoot,
@@ -62,7 +65,7 @@ const backend = new LinuxContainerBackend({
   configHome,
   containersConfig,
   imageAllowlist: [image],
-  podmanPath: "/usr/bin/podman",
+  podmanPath: scratch.podmanPath,
   envAllowlist: [],
   serviceUid: identity().uid,
   serviceGid: identity().gid,
@@ -109,6 +112,7 @@ beforeAll(async () => {
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
+  await scratch.install();
 });
 
 afterAll(async () => {
@@ -281,12 +285,17 @@ test("prepare terminates previous lease processes and resets tmpfs", async () =>
   const leaseId = "dependency-processes";
   const { context } = await start(leaseId, "c");
   const name = `cell-${leaseId}`;
-  // Backend check executions reap their processes before returning.
+  // The unit's scratch check runs in the container after every start (the lease's, then the
+  // recreation prepare makes). A process listing taken while it runs can lose the vanishing
+  // process, so each listing waits for the wrapped Podman call of that check to return. A check
+  // lease cannot join it through spawnIn: that reaps the unit and starts another check.
+  await scratch.settle(name, 1);
   await podman(["exec", name, "touch", "/tmp/dependency-state"]);
   await podman(["exec", "-d", name, "sleep", "127"]);
   await podman(["exec", name, "test", "-f", "/tmp/dependency-state"]);
   expect(await podman(["top", name, "args"])).toContain("sleep 127");
   await prepare(context);
+  await scratch.settle(name, 2);
   expect(await podman(["top", name, "args"])).not.toContain("sleep 127");
   expect((await run(leaseId, "check-tmp", "test ! -e /tmp/dependency-state")).code).toBe(0);
 }, 60_000);
