@@ -39,7 +39,7 @@ test("PendingBook ignores deleting an entry it does not hold", () => {
   expect(book.anyAbove(0, always)).toBe(true);
 });
 
-// Kills: leaving a deleted entry's priority counted, or counting an equal or lower priority as above.
+// Kills: counting an equal or lower priority as above, or ignoring a deleted client's entries.
 test("PendingBook anyAbove counts only live entries strictly above the priority", () => {
   const book = new PendingBook<Entry>();
   const high: Entry = { client: "a", priority: 3 };
@@ -49,6 +49,19 @@ test("PendingBook anyAbove counts only live entries strictly above the priority"
   expect(book.anyAbove(3, always)).toBe(false);
   expect(book.anyAbove(1, always)).toBe(true);
   book.delete(high);
+  expect(book.anyAbove(1, always)).toBe(false);
+  expect(book.anyAbove(0, always)).toBe(true);
+});
+
+// Kills: leaving a deleted entry's priority counted while the client still has another entry.
+test("PendingBook anyAbove forgets a deleted priority of a client that keeps a lower entry", () => {
+  const book = new PendingBook<Entry>();
+  const high: Entry = { client: "a", priority: 3 };
+  book.add(high);
+  book.add({ client: "a", priority: 1 });
+  expect(book.anyAbove(1, always)).toBe(true);
+  book.delete(high);
+  expect(book.clientSize("a")).toBe(1);
   expect(book.anyAbove(1, always)).toBe(false);
   expect(book.anyAbove(0, always)).toBe(true);
 });

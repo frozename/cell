@@ -56,6 +56,8 @@ export type AdmissionOptions = {
 
 const DEFAULT_MAX_PENDING = 1024;
 const DEFAULT_MAX_PENDING_PER_CLIENT = 64;
+/** How long a queued acquire's re-evaluation may reuse a client's lease-count reading. */
+const SHARED_READING_TTL_MS = 100;
 
 function queueLimit(value: number | undefined, fallback: number, name: string): number {
   const limit = value ?? fallback;
@@ -101,7 +103,7 @@ export class AdmissionQueue {
   private readonly activeLeaseLimit: number;
   private readonly maxPending: number;
   private readonly maxPendingPerClient: number;
-  private eligibleClients: Map<string, boolean> | null = null;
+  private shared: { at: number; eligible: Map<string, boolean> } | null = null;
 
   constructor(options: AdmissionOptions, commit: AdmissionCommit) {
     this.options = options;
@@ -125,6 +127,7 @@ export class AdmissionQueue {
   }
 
   wake(): void {
+    this.shared = null;
     this.scheduler.wake();
   }
 
@@ -163,13 +166,16 @@ export class AdmissionQueue {
     grant: AdmissionGrant,
     snapshot: AdmissionPoolAccounting,
     measurements: AdmissionGateInputs | null,
+    polling: boolean,
   ): NodeSandboxRefusal | null {
     const { hostFacts } = this.options;
     return evaluate({
       ...snapshot,
       requestedResources: grant.selectedClass.limits,
       higherPriorityPending: () =>
-        this.pending.anyAbove(grant.effectivePriority, (client) => this.clientEligible(client)),
+        this.pending.anyAbove(grant.effectivePriority, (client) =>
+          polling ? this.sharedEligible(client) : this.readEligible(client),
+        ),
       effectivePriority: grant.effectivePriority,
       measurements,
       thresholds: this.thresholds,
@@ -179,25 +185,26 @@ export class AdmissionQueue {
     });
   }
 
+  private readEligible(client: string): boolean {
+    return withinClientLimit(() => this.options.activeLeaseCount(client), this.activeLeaseLimit);
+  }
+
   /**
-   * Each count is a store query, so one wake would cost one scan of every queued client per waiter.
-   * The memo spans the microtask burst in which a wake resumes every waiter, then expires. Only a
-   * grant raises a count, and a grant wakes the queue again, so a stale answer can only delay.
+   * Each count is a store query, so a poll tick would otherwise cost one read of every queued
+   * client per waiter. Re-evaluations of queued acquires share one reading per client for at most
+   * SHARED_READING_TTL_MS of scheduler time, and wake() discards it, because a grant, a release
+   * and a suspension all wake the queue. A request's first evaluation never reads the memo, so a
+   * fresh acquire cannot be admitted past a client that became eligible a moment ago.
    */
-  private clientEligible(client: string): boolean {
-    if (this.eligibleClients === null) {
-      this.eligibleClients = new Map();
-      queueMicrotask(() => {
-        this.eligibleClients = null;
-      });
+  private sharedEligible(client: string): boolean {
+    const now = this.scheduler.now();
+    if (this.shared === null || now - this.shared.at >= SHARED_READING_TTL_MS) {
+      this.shared = { at: now, eligible: new Map() };
     }
-    const known = this.eligibleClients.get(client);
+    const known = this.shared.eligible.get(client);
     if (known !== undefined) return known;
-    const eligible = withinClientLimit(
-      () => this.options.activeLeaseCount(client),
-      this.activeLeaseLimit,
-    );
-    this.eligibleClients.set(client, eligible);
+    const eligible = this.readEligible(client);
+    this.shared.eligible.set(client, eligible);
     return eligible;
   }
 
@@ -214,10 +221,11 @@ export class AdmissionQueue {
     request: AcquireRequest,
     grant: AdmissionGrant,
     withinDeadline: () => boolean,
+    polling: boolean,
   ): Decision {
     const measurements = this.measurements();
     const snapshot = this.snapshot();
-    const reason = this.check(request, grant, snapshot, measurements);
+    const reason = this.check(request, grant, snapshot, measurements, polling);
     if (reason !== null) return { wait: reason };
     const fresh = this.readEligibility(request);
     if ("reason" in fresh) return fresh;
@@ -276,16 +284,18 @@ export class AdmissionQueue {
     const withinDeadline = (): boolean => request.waitMs === 0 || this.scheduler.now() < deadline;
     const entry: Pending = { priority, client: request.client };
     let selection = initial;
+    let polling = false;
     try {
       for (;;) {
         const grant = normalizeGrant(selection, request, priority);
         const routed = this.route(
-          this.decide(request, grant, withinDeadline),
+          this.decide(request, grant, withinDeadline, polling),
           request,
           entry,
           deadline,
         );
         if (typeof routed !== "number") return routed;
+        polling = true;
         if (routed > 0) await this.scheduler.wait(routed);
         const next = this.readEligibility(request, entry);
         if ("reason" in next) return next;
@@ -295,7 +305,7 @@ export class AdmissionQueue {
       return { kind: "failed", failure: "provider" };
     } finally {
       this.pending.delete(entry);
-      this.scheduler.wake();
+      this.wake();
     }
   }
 
