@@ -323,6 +323,58 @@ test("backend inventory discovery is bounded during startup", async () => {
   }
 });
 
+// Kills: treating a timed-out backend listing as an empty inventory, or awaiting it without a
+// bound, so a stuck sweep either retires a lease whose unit may still exist or wedges the loop.
+test("a timed-out sweep listing fails closed and deletes nothing", async () => {
+  await using f = await setup();
+  const original = await lease(f.service, f);
+  await ready(f.service, original);
+  const hung = Promise.withResolvers<ReadonlySet<string>>();
+  const listings: (() => Promise<ReadonlySet<string>>)[] = [
+    (): Promise<ReadonlySet<string>> => Promise.resolve(new Set([original.leaseId])),
+    (): Promise<ReadonlySet<string>> => hung.promise,
+    (): Promise<ReadonlySet<string>> => Promise.resolve(new Set<string>()),
+  ];
+  let calls = 0;
+  const node = await createNodeService({
+    ...inventoryDeps(f.deps, (): Promise<ReadonlySet<string>> => {
+      const listing = listings[Math.min(calls++, listings.length - 1)];
+      if (listing === undefined) throw new Error("missing fake listing");
+      return listing();
+    }),
+    inventoryTimeoutMs: 20,
+  });
+  try {
+    using db = new Database(f.path);
+    const row = db.query("SELECT state, reason, cleanupPending FROM leases WHERE id = ?");
+    const active = { state: "active", reason: null, cleanupPending: 0 };
+    expect(row.get(original.leaseId)).toEqual(active);
+    const outcome = await Promise.race([
+      node.control.sweep().then(
+        () => "settled",
+        () => "settled",
+      ),
+      Bun.sleep(500).then(() => "stuck"),
+    ]);
+    expect(outcome).toBe("settled");
+    expect(calls).toBe(2);
+    expect(row.get(original.leaseId)).toEqual(active);
+    hung.resolve(new Set<string>());
+    await Bun.sleep(0);
+    expect(row.get(original.leaseId)).toEqual(active);
+    await node.control.sweep();
+    expect(calls).toBe(3);
+    expect(row.get(original.leaseId)).toEqual({
+      state: "expired",
+      reason: "unit_missing",
+      cleanupPending: 0,
+    });
+  } finally {
+    hung.resolve(new Set<string>());
+    await node.close();
+  }
+});
+
 type TwoSlotNode = ReturnType<typeof configure> & {
   service: Awaited<ReturnType<typeof createNodeService>>;
   path: string;
