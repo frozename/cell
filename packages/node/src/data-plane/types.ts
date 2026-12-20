@@ -108,6 +108,8 @@ export type DataPlaneDependencies = {
   readonly leaseStore: DataPlaneLeaseStore;
   readonly hasMaintenanceGrant: (clientId: string) => boolean;
   readonly handlers: DataPlaneVerbHandlers;
+  /** Internal request-boundary observations; never part of the protocol reply. */
+  readonly observeRejection?: (counter: "syncRejects" | "decodeGuardTrips") => void;
   /** Node-wide limit on reserved sync-apply wire bytes, held through dispatch. Defaults to 1 GiB. */
   readonly bodyBudgetBytes?: number;
   /** Reserved sync-body bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */

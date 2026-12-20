@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { LEASE_SCHEMA_VERSION, parseEvent, parseLease } from "../src/lease-schema.js";
+import { hasLeaseSchema } from "../src/lease-state-probe.js";
 import { LeaseStoreError, type LeaseStoreErrorCode } from "../src/lease-store-error.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { clock, temporaryDatabase, thrownBy } from "./fixtures.js";
@@ -45,8 +46,8 @@ function eventHighWater(db: Database): number {
 }
 
 // Kills: dropping the recorded pin from the manifest, skipping a fixture, rewriting
-// lease or event rows during open, losing columns a later migration adds, or
-// lowering the events sequence high-water mark.
+// lease or event rows during open, losing columns a later migration adds, rejecting
+// the migrated schema as unready, or lowering the events sequence high-water mark.
 test("every vendored-pin fixture migrates to head preserving leases and events", () => {
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.pin)).toContain("8948fb2503e180f7d06bd9081a3acaa8cf98dabf");
@@ -72,6 +73,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
     expect(check.query("PRAGMA user_version").get()).toEqual({
       user_version: LEASE_SCHEMA_VERSION,
     });
+    expect(hasLeaseSchema(check)).toBe(true);
     const afterLeases = tableRows(check, "leases");
     const afterEvents = tableRows(check, "events");
     expect(afterLeases.length).toBe(beforeLeases.length);
