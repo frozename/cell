@@ -50,6 +50,7 @@ type BackendState = {
   quarantineRemovals: string[];
   sweeps: string[];
   adoptions: [string, string][];
+  leaseOptions: IsolationLeaseOptions[];
   /** The slot each adoption was asked to place the reused tree in, in call order. */
   adoptSlots: (string | undefined)[];
   /** The class limits each adoption was asked to budget-check, in call order. */
@@ -128,7 +129,9 @@ function fakeBackend(state: BackendState): IsolationBackend {
       state.workspaces.add(id);
       return await Promise.resolve(`/workspace/${id}`);
     },
-    createLease({ leaseId, workspaceRoot }: IsolationLeaseOptions): Promise<IsolationUnit> {
+    createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
+      const { leaseId, workspaceRoot } = options;
+      state.leaseOptions.push(options);
       state.roots.push(workspaceRoot);
       if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
       const exited = Promise.withResolvers<IsolationExit>();
@@ -251,6 +254,7 @@ export function configure(databasePath: string): {
     quarantineRemovals: [],
     sweeps: [],
     adoptions: [],
+    leaseOptions: [],
     adoptSlots: [],
     adoptLimits: [],
     lateMoves: [],
@@ -400,9 +404,11 @@ export function run(
 
 export function refused(
   reply: Reply,
-  code: "lease_invalid" | "preempted" | "reject" | "unavailable",
+  code: "lease_invalid" | "preempted" | "quota" | "reject" | "unavailable",
 ): void {
-  expect(reply.sshExit).toBe(code === "lease_invalid" || code === "reject" ? 65 : 69);
+  expect(reply.sshExit).toBe(
+    code === "lease_invalid" || code === "reject" || code === "quota" ? 65 : 69,
+  );
   expect(decodeDataPlaneError(reply.stderr, reply.sshExit)).toMatchObject({ code });
   expect(reply.stderr).not.toContain("@@SANDBOX-RC");
 }

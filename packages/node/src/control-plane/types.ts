@@ -20,7 +20,8 @@ export type ControlRequest = { bearer: string | undefined; input: unknown };
 export type ControlEventsRequest = ControlRequest & { signal: AbortSignal };
 export type ControlEvent = { id: string; data: SandboxEvent };
 export type ControlError = {
-  code: "UNAUTHORIZED" | "FORBIDDEN" | "BAD_REQUEST" | "INTERNAL_SERVER_ERROR";
+  code:
+    "UNAUTHORIZED" | "FORBIDDEN" | "BAD_REQUEST" | "TOO_MANY_REQUESTS" | "INTERNAL_SERVER_ERROR";
   message: string;
 };
 export type ControlResult<T> = { ok: true; data: T } | { ok: false; error: ControlError };
@@ -59,9 +60,9 @@ type ControlAdmission = Omit<
 };
 
 /**
- * The embedder transport must rate-limit acquire and cap concurrent sandbox.events streams per
- * client. Refusal events and wake fan-out are otherwise unbounded. Refusal-event retention
- * pruning is a follow-up.
+ * The embedder transport must rate-limit acquire. Concurrent sandbox.events streams are capped
+ * per client by `maxStreamsPerClient`. Repeated refusals coalesce into one event per client and
+ * reason between lifecycle events; pruning of ended leases' events is a follow-up.
  */
 export type ControlPlaneDependencies = {
   node: string;
@@ -82,8 +83,12 @@ export type ControlPlaneDependencies = {
   eventPageSize?: number;
   pollMs?: number;
   maxStreamS?: number;
-  /** Sweep releases a grant that has not bound exec verbs by this age. Defaults to 60 seconds. */
+  /** Concurrent sandbox.events streams per client before `TOO_MANY_REQUESTS`. Defaults to 8. */
+  maxStreamsPerClient?: number;
+  /** Releases an unbound grant and bounds create-inventory doubt at this age. Defaults to 60 seconds. */
   unconfirmedGraceS?: number;
+  /** Optional sink for schema-validated JSON logs; asynchronous delivery is not awaited. */
+  onLog?(line: string): void | PromiseLike<void>;
   onDiagnostic?(diagnostic: { kind: "acquire-rollback-failed"; leaseId: string }): void;
 };
 

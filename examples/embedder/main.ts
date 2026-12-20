@@ -54,10 +54,18 @@ async function prepareClient(
   return { stateDir, worktree, gitBinary };
 }
 
-async function sweep(service: NodeService, signal: AbortSignal): Promise<void> {
+export async function sweepEmbedder(
+  service: { readonly control: Pick<NodeService["control"], "sweep"> },
+  signal: AbortSignal,
+  intervalMs = 1000,
+): Promise<void> {
   try {
-    for await (const _tick of setInterval(1000, undefined, { ref: false, signal })) {
-      await service.control.sweep();
+    for await (const _tick of setInterval(intervalMs, undefined, { ref: false, signal })) {
+      try {
+        await service.control.sweep();
+      } catch {
+        if (!signal.aborted) console.error("Demo node sweep failed");
+      }
     }
   } catch {
     if (!signal.aborted) console.error("Demo node sweep stopped");
@@ -96,7 +104,7 @@ async function main(args: readonly string[]): Promise<number> {
     const { bearer, nodeCredentials } = issueDemoCredential();
     const service = await openNode(config, nodeCredentials);
     const stop = new AbortController();
-    const sweeping = sweep(service, stop.signal);
+    const sweeping = sweepEmbedder(service, stop.signal);
     try {
       return await runDemo(service, bearer, local);
     } finally {

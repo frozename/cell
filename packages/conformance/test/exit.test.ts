@@ -1,5 +1,5 @@
 import { type CandidateAdapter, checkExitTable } from "@cell/conformance";
-import { EXIT_TABLE } from "@cell/contract";
+import { encodeRcTrailer, EXIT_TABLE, parseRcTrailer } from "@cell/contract";
 import { interpretExit, interpretRunner, isNodeTimeout } from "@cell/sdk";
 import { expect, test } from "bun:test";
 
@@ -84,6 +84,19 @@ test("detects broken output-limit and trailer handling", () => {
 // Kills: omitting or misinterpreting any exit-table row or valid timeout marker.
 test("replays every exit-table row against the reference", () => {
   expect(checkExitTable(reference)).toEqual([]);
+});
+
+// Kills: changing the trailer bytes, dropping a resource field, or failing to decode a corpus exit code.
+test("round-trips an RC trailer for every exit-table row", () => {
+  for (const row of EXIT_TABLE) {
+    const rc = row.rc ?? 0;
+    const trailer = encodeRcTrailer({ rc, secs: 1.2346, cpuS: 0.5, peakRssKiB: 2048 });
+    expect({ id: row.id, trailer, parsed: parseRcTrailer(trailer) }).toEqual({
+      id: row.id,
+      trailer: `@@SANDBOX-RC ${String(rc)} 1.235 0.5 2048@@\n`,
+      parsed: { rc, secs: 1.235, cpuS: 0.5, peakRssKiB: 2048 },
+    });
+  }
 });
 
 // Kills: accepting the Bun crash code as a completed check.

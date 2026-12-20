@@ -12,6 +12,7 @@ import {
 
 import type { AdmissionCatalogue } from "../admission-catalogue.js";
 import type { AdmissionService } from "../admission-service.js";
+import type { createNodeLogger } from "../lease-journal.js";
 import type { StoredLease } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
 import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./types.js";
@@ -102,6 +103,7 @@ type AcquireContext = {
   issuer: ExecIssuer;
   now: () => number;
   notify: () => void;
+  logger: Pick<ReturnType<typeof createNodeLogger>, "rollbackFailed">;
 };
 
 async function rollbackGrant(context: AcquireContext, { id, client }: StoredLease): Promise<void> {
@@ -109,13 +111,11 @@ async function rollbackGrant(context: AcquireContext, { id, client }: StoredLeas
   try {
     released = retryBusy(() => context.store.release(id, client));
   } catch {
-    const { deps } = context;
+    const { deps, logger, now } = context;
     try {
-      const diagnostic = { kind: "acquire-rollback-failed", leaseId: id } as const;
-      if (deps.onDiagnostic === undefined) console.warn(diagnostic);
-      else deps.onDiagnostic(diagnostic);
+      logger.rollbackFailed(id, now());
     } catch {
-      // A diagnostic sink must not prevent termination.
+      // A diagnostic sink or clock failure must not prevent termination.
     }
     // Keep the slot occupied until a later sweep can commit the release and confirm cleanup.
     await Promise.resolve()

@@ -3,6 +3,7 @@ import type {
   CacheTuple,
   DependencyCacheStore,
   DependencyPreparer,
+  IsolationLeaseOptions,
   IsolationUnit,
   ValidatedInputs,
 } from "@cell/executor";
@@ -68,6 +69,7 @@ export function fixtureOptions(root: string): LinuxBackendOptions {
 export async function openLease(
   { backend }: Fixture,
   leaseId = "dependency-lease",
+  options: Pick<IsolationLeaseOptions, "beforeUnitReplacement"> = {},
 ): Promise<{ unit: IsolationUnit; dependencies: DependencyPreparer; workspace: string }> {
   const workspace = await backend.createWorkspace(leaseId);
   const unit = await backend.createLease({
@@ -75,6 +77,7 @@ export async function openLease(
     kind: "check",
     limits,
     workspaceRoot: workspace,
+    ...options,
   });
   const { dependencies } = unit;
   if (dependencies === undefined) throw new Error("missing dependency preparer");

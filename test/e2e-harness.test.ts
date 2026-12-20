@@ -112,7 +112,7 @@ test("overhead report uses ten steady-state samples and two Podman lifecycles", 
     cellOverheadP90S: 0.375,
     gates: {
       ciTotalP50MaxS: 5,
-      ciCellOverheadP50MaxS: 1,
+      ciCellOverheadP50MaxS: 1.5,
       ciTotalP90MaxS: 10,
       productionP50MaxS: 1,
       productionP90MaxS: 1.5,

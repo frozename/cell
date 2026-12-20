@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { ExecTokenSchema } from "./claims.js";
+import { ExecTokenSchema, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 import {
   BunVersion,
@@ -15,7 +15,7 @@ import { type DataPlaneVerb, DataPlaneVerbSchema } from "./verbs.js";
 
 export const RequestHeaderSchema = z.strictObject({
   verb: DataPlaneVerbSchema,
-  execToken: z.string(),
+  execToken: z.string().max(maxExecTokenLength),
   args: z.unknown().refine((value) => value !== undefined, "Missing arguments"),
 });
 

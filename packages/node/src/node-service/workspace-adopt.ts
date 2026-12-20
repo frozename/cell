@@ -4,7 +4,9 @@ import type {
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceStorageBudget,
+  WorkspaceTaintReason,
   WorkspaceTreeUsage,
+  WorkspaceUnprovenReason,
 } from "@cell/executor";
 
 import { isAdoptionPreChange, isMoveUnsettled } from "@cell/executor";
@@ -23,12 +25,25 @@ export type Provisioned =
       readonly ready: boolean;
     };
 
+export type WorkspaceAdoptOutcome =
+  | "adopted"
+  | "fallback-fresh"
+  | "rejected:fence"
+  | `rejected:${WorkspaceTaintReason | WorkspaceUnprovenReason}`
+  | "skipped:backend-unsupported"
+  | "skipped:no-donor"
+  | "skipped:over-quota"
+  | "skipped:revalidate-only"
+  | "skipped:storage-isolation"
+  | "skipped:unsupported";
+export type WorkspaceAdoptVerdict =
+  "clean" | "drift" | `tainted:${WorkspaceTaintReason}` | `unproven:${WorkspaceUnprovenReason}`;
 export type WorkspaceAdoptEvent = {
   readonly kind: "workspace-adopt";
   readonly leaseId: string;
   readonly donorId?: string;
-  readonly outcome: string;
-  readonly verdict?: string;
+  readonly outcome: WorkspaceAdoptOutcome;
+  readonly verdict?: WorkspaceAdoptVerdict;
 };
 
 export type WorkspaceReuseStorageGate = (
@@ -94,7 +109,11 @@ type AdoptionBackend = Required<
 >;
 type WorkspaceCommitter = NonNullable<WorkspaceAdoptDeps["workspaces"]>;
 type ReuseClaim = NonNullable<ReturnType<WorkspaceReuseStore["claimForReuse"]>>;
-type EmitAdoption = (outcome: string, donorId?: string, verdict?: string) => void;
+type EmitAdoption = (
+  outcome: WorkspaceAdoptOutcome,
+  donorId?: string,
+  verdict?: WorkspaceAdoptVerdict,
+) => void;
 type ReusableVerdict = Extract<
   WorkspaceRevalidation,
   { readonly verdict: "clean" } | { readonly verdict: "drift" }
@@ -149,14 +168,15 @@ export async function provisionFresh(
   return { workspaceRoot, origin: "fresh" };
 }
 
-function verdictLabel(verdict: WorkspaceRevalidation): string {
+function verdictLabel(verdict: WorkspaceRevalidation): WorkspaceAdoptVerdict {
   switch (verdict.verdict) {
     case "clean":
     case "drift":
       return verdict.verdict;
     case "tainted":
+      return `tainted:${verdict.reason}`;
     case "unproven":
-      return `${verdict.verdict}:${verdict.reason}`;
+      return `unproven:${verdict.reason}`;
   }
 }
 
@@ -478,7 +498,11 @@ async function adoptValidatedDonor(
 type DonorEvidence = { suspect: boolean };
 
 type Prepared =
-  | { readonly kind: "done"; readonly outcome: string; readonly verdict?: WorkspaceRevalidation }
+  | {
+      readonly kind: "done";
+      readonly outcome: WorkspaceAdoptOutcome;
+      readonly verdict?: WorkspaceRevalidation;
+    }
   | { readonly kind: "suspect"; readonly verdict: SuspectVerdict }
   | { readonly kind: "adopt"; readonly verdict: ReusableVerdict; readonly fence: number };
 

@@ -18,7 +18,12 @@ import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
-import { fetchSettings, FetchUnit } from "./fetch-unit.js";
+import {
+  FetchRemovalUnproven,
+  fetchSettings,
+  FetchUnit,
+  sweepDependencyFetchContainers,
+} from "./fetch-unit.js";
 import { text } from "./validation.js";
 
 export interface DependencyFetchRequest {
@@ -72,6 +77,12 @@ function configuredRegistry(
   };
 }
 
+function fillFailure(error: unknown, signal: AbortSignal): FillOutcome {
+  if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
+  if (signal.aborted) return stopped();
+  return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
+}
+
 function stopped(): FillOutcome {
   return { ok: false, reason: "aborted", detail: "Dependency fill was aborted" };
 }
@@ -84,7 +95,12 @@ export class LinuxDependencies {
   private readonly commands: DependencyHelperCommands;
   private readonly architectures = new Map<string, Promise<string>>();
 
-  constructor(root: string, options: LinuxBackendOptions, commands: DependencyHelperCommands) {
+  constructor(
+    root: string,
+    options: LinuxBackendOptions,
+    storeIdentity: string,
+    commands: DependencyHelperCommands,
+  ) {
     const cache = configuredCacheRoot(root, options);
     this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
     this.registry = configuredRegistry(options.registry);
@@ -93,14 +109,20 @@ export class LinuxDependencies {
     if (this.fetcher === undefined && this.registry !== undefined && options.registry !== undefined)
       this.fetchUnit = new FetchUnit({
         ...settings,
+        storeIdentity,
         commands,
         registry: options.registry,
         origins: this.registry.registryOrigins,
         cgroupParent: options.cgroupParentSlice,
         serviceUid: options.serviceUid,
         sweepStaging: (): Promise<void> => this.cache.sweepStaging(),
+        removeStage: (staging): Promise<void> => this.cache.removeStage(staging),
       });
     this.commands = commands;
+  }
+
+  reclaimOrphanedUnits(inFlight: (leaseId: string) => boolean): Promise<void> {
+    return sweepDependencyFetchContainers(this.commands, inFlight);
   }
 
   attach(
@@ -205,10 +227,10 @@ export class LinuxDependencies {
     const fetcher = this.fetcher ?? this.defaultFetcher(lifecycle);
     if (fetcher === undefined) return fetchUnavailable;
     let staging: string | undefined;
-    let published = false;
+    let cleanupStage = true;
     try {
       signal.throwIfAborted();
-      const ready = await this.fetchUnit?.ready().then(
+      const ready = await this.fetchUnit?.ready(lifecycle).then(
         () => true,
         () => false,
       );
@@ -227,14 +249,13 @@ export class LinuxDependencies {
         inputs.members.map(({ path }) => path),
         signal,
       );
-      published = result.ok;
+      cleanupStage = !result.ok;
       return result;
     } catch (error) {
-      if (signal.aborted) return stopped();
-      if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
-      return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
+      cleanupStage = !(error instanceof FetchRemovalUnproven);
+      return fillFailure(error, signal);
     } finally {
-      if (!published && staging !== undefined) await this.cache.cleanupStage(staging);
+      if (cleanupStage && staging !== undefined) await this.cache.cleanupStage(staging);
     }
   }
 

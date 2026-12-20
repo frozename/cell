@@ -1,4 +1,5 @@
-export type LeaseStoreErrorCode = "schema-newer-than-build" | "schema-version-invalid";
+export type LeaseStoreErrorCode =
+  "schema-newer-than-build" | "schema-version-invalid" | "LEASE_STORE_EMPTY";
 
 export class LeaseStoreError extends Error {
   readonly code: LeaseStoreErrorCode;

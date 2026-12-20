@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { LEASE_SCHEMA_VERSION, parseEvent, parseLease } from "../src/lease-schema.js";
+import { hasLeaseSchema } from "../src/lease-state-probe.js";
 import { LeaseStoreError, type LeaseStoreErrorCode } from "../src/lease-store-error.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { clock, temporaryDatabase, thrownBy } from "./fixtures.js";
@@ -45,8 +46,8 @@ function eventHighWater(db: Database): number {
 }
 
 // Kills: dropping the recorded pin from the manifest, skipping a fixture, rewriting
-// lease or event rows during open, losing columns a later migration adds, or
-// lowering the events sequence high-water mark.
+// lease or event rows during open, losing columns a later migration adds, rejecting
+// the migrated schema as unready, or lowering the events sequence high-water mark.
 test("every vendored-pin fixture migrates to head preserving leases and events", () => {
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.pin)).toContain("8948fb2503e180f7d06bd9081a3acaa8cf98dabf");
@@ -72,6 +73,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
     expect(check.query("PRAGMA user_version").get()).toEqual({
       user_version: LEASE_SCHEMA_VERSION,
     });
+    expect(hasLeaseSchema(check)).toBe(true);
     const afterLeases = tableRows(check, "leases");
     const afterEvents = tableRows(check, "events");
     expect(afterLeases.length).toBe(beforeLeases.length);
@@ -81,7 +83,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
     expect(projectRows(afterLeases, leaseColumns)).toEqual(projectRows(beforeLeases, leaseColumns));
     expect(projectRows(afterEvents, eventColumns)).toEqual(projectRows(beforeEvents, eventColumns));
     expect(afterLeases.map((row) => parseLease(row).id)).toEqual(
-      beforeLeases.map((row) => parseLease(row).id),
+      beforeLeases.map((row) => String(row["id"])),
     );
     expect(afterEvents.map((row) => parseEvent(row).id)).toEqual(
       beforeEvents.map((row) => parseEvent(row).id),
@@ -94,7 +96,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 // the leases table instead of adding columns, or losing the ownership trigger and
 // the reuse index on the way; the v11 purge backoff table is additive too.
 test("the reuse columns and purge backoff table arrive additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(11);
+  expect(LEASE_SCHEMA_VERSION).toBe(12);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -106,9 +108,15 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
     const columns = columnNames(check, "leases");
-    for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
+    for (const column of [
+      "movedTo",
+      "adoptedAtS",
+      "tainted",
+      "needsRevalidation",
+      "unitReplacementAtS",
+    ]) {
       expect(columns).toContain(column);
     }
     for (const row of tableRows(check, "leases")) {
@@ -120,6 +128,7 @@ test("the reuse columns and purge backoff table arrive additively", () => {
       expect(row["movedTo"]).toBeNull();
       expect(row["adoptedAtS"]).toBeNull();
       expect(row["needsRevalidation"]).toBeNull();
+      expect(row["unitReplacementAtS"]).toBeNull();
     }
     expect(
       check
@@ -187,6 +196,8 @@ function describeCode(code: LeaseStoreErrorCode): string {
       return "newer";
     case "schema-version-invalid":
       return "invalid";
+    case "LEASE_STORE_EMPTY":
+      return "empty";
     default: {
       const exhaustive: never = code;
       return exhaustive;

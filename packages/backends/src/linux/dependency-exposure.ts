@@ -77,6 +77,7 @@ export function dependencyExposure(
     next: readonly string[],
   ): Promise<void> => {
     try {
+      args.beforeUnitReplacement?.();
       await ctx.lifecycle.create(args, workspace, sources);
       await ctx.lifecycle.start(leaseId);
     } catch (error) {
