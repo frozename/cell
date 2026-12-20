@@ -101,6 +101,7 @@ export class AdmissionQueue {
   private readonly activeLeaseLimit: number;
   private readonly maxPending: number;
   private readonly maxPendingPerClient: number;
+  private eligibleClients: Map<string, boolean> | null = null;
 
   constructor(options: AdmissionOptions, commit: AdmissionCommit) {
     this.options = options;
@@ -168,9 +169,7 @@ export class AdmissionQueue {
       ...snapshot,
       requestedResources: grant.selectedClass.limits,
       higherPriorityPending: () =>
-        this.pending.anyAbove(grant.effectivePriority, (client) =>
-          withinClientLimit(() => this.options.activeLeaseCount(client), this.activeLeaseLimit),
-        ),
+        this.pending.anyAbove(grant.effectivePriority, (client) => this.clientEligible(client)),
       effectivePriority: grant.effectivePriority,
       measurements,
       thresholds: this.thresholds,
@@ -178,6 +177,28 @@ export class AdmissionQueue {
       activeLeaseCount: () => this.options.activeLeaseCount(request.client),
       activeLeaseLimit: this.activeLeaseLimit,
     });
+  }
+
+  /**
+   * Each count is a store query, so one wake would cost one scan of every queued client per waiter.
+   * The memo spans the microtask burst in which a wake resumes every waiter, then expires. Only a
+   * grant raises a count, and a grant wakes the queue again, so a stale answer can only delay.
+   */
+  private clientEligible(client: string): boolean {
+    if (this.eligibleClients === null) {
+      this.eligibleClients = new Map();
+      queueMicrotask(() => {
+        this.eligibleClients = null;
+      });
+    }
+    const known = this.eligibleClients.get(client);
+    if (known !== undefined) return known;
+    const eligible = withinClientLimit(
+      () => this.options.activeLeaseCount(client),
+      this.activeLeaseLimit,
+    );
+    this.eligibleClients.set(client, eligible);
+    return eligible;
   }
 
   private readEligibility(

@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 
+import type { AdmissionResult, AdmissionScheduler } from "../src/admission.js";
+
 import { request, setup } from "./admission-fixtures.js";
 
 const longWait = 30_000;
@@ -85,4 +87,82 @@ test("invalid queue bounds are rejected at construction", () => {
     expect(() => setup({ maxPending: bad })).toThrow(TypeError);
     expect(() => setup({ maxPendingPerClient: bad })).toThrow(TypeError);
   }
+});
+
+// Kills: a delete that skips the per-client total decrement, which locks a client out after its entries time out.
+test("a client can queue again after its earlier entries timed out", async () => {
+  const { queue, scheduler } = setup({ maxPendingPerClient: 1 });
+  const first = queue.acquire(request);
+  scheduler.advance(request.waitMs);
+  expect(await first).toEqual({ reason: "LoadHigh" });
+  const second = queue.acquire(request);
+  scheduler.advance(scheduler.time + request.waitMs);
+  expect(await second).toEqual({ reason: "LoadHigh" });
+});
+
+// Kills: checking the node-wide bound before the per-client bound, which misreports the refusal scope.
+test("with both bounds full the refusal scope is the client", async () => {
+  const { queue, scheduler } = setup({ maxPending: 1, maxPendingPerClient: 1 });
+  const first = queue.acquire(request);
+  expect(await queue.acquire(request)).toEqual({ kind: "queue-full", scope: "client" });
+  expect(await queue.acquire({ ...request, client: "other" })).toEqual({
+    kind: "queue-full",
+    scope: "node",
+  });
+  scheduler.advance(request.waitMs);
+  expect(await first).toEqual({ reason: "LoadHigh" });
+});
+
+// Kills: leaving a queued entry counted when it exits through refuseQueued.
+test("a queued acquire refused as Draining releases its queue slot", async () => {
+  const { queue, scheduler } = setup({ maxPending: 1, maxPendingPerClient: 1 });
+  const first = queue.acquire({ ...request, waitMs: longWait });
+  queue.refuseQueued("Draining");
+  expect(await first).toEqual({ reason: "Draining" });
+  const second = queue.acquire(request);
+  scheduler.advance(scheduler.time + request.waitMs);
+  expect(await second).toEqual({ reason: "LoadHigh" });
+});
+
+// Kills: releasing the queue slot only on a normal wait, so a throwing scheduler leaks it.
+test("a scheduler wait that throws still releases the queue slot", async () => {
+  const failing: AdmissionScheduler = {
+    now: () => 0,
+    wait: () => Promise.reject(new Error("scheduler failed")),
+    wake: () => undefined,
+  };
+  const { queue } = setup({ maxPending: 1, maxPendingPerClient: 1, scheduler: failing });
+  expect(await queue.acquire(request)).toEqual({ kind: "failed", failure: "provider" });
+  expect(await queue.acquire(request)).toEqual({ kind: "failed", failure: "provider" });
+  expect(await queue.acquire({ ...request, client: "other" })).toEqual({
+    kind: "failed",
+    failure: "provider",
+  });
+});
+
+// Kills: asking the store for every blocked client once per waiter instead of once per wake.
+test("one wake reads each queued client's lease count once, not once per waiter", async () => {
+  const clients = 20;
+  const reads = new Map<string, number>();
+  const { queue, scheduler } = setup({
+    activeLeaseCount: (client) => {
+      reads.set(client, (reads.get(client) ?? 0) + 1);
+      return client.startsWith("blocked") ? 1 : 0;
+    },
+  });
+  const waiting: Promise<AdmissionResult>[] = [];
+  for (let i = 0; i < clients; i++) {
+    const base = { ...request, waitMs: longWait };
+    waiting.push(queue.acquire({ ...base, client: "blocked" + String(i), priority: 3 }));
+    waiting.push(queue.acquire({ ...base, client: "low" + String(i), priority: 1 }));
+  }
+  reads.clear();
+  scheduler.wake();
+  await Bun.sleep(0);
+  const total = [...reads.values()].reduce((sum, n) => sum + n, 0);
+  expect([...reads.keys()].every((client) => client.startsWith("blocked"))).toBe(true);
+  expect(reads.size).toBe(clients);
+  expect(total).toBeLessThanOrEqual(clients);
+  scheduler.advance(longWait);
+  for (const result of await Promise.all(waiting)) expect(result).toEqual({ reason: "LoadHigh" });
 });
