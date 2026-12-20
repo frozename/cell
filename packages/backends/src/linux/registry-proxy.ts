@@ -96,6 +96,10 @@ class ProxyConnections {
   }
 
   accept(client: Socket): void {
+    if (this.stopping) {
+      client.destroy();
+      return;
+    }
     this.sockets.track(client);
     client.on("error", () => client.destroy());
     if (this.clients >= (this.options.maxConnections ?? 128)) {
@@ -239,20 +243,31 @@ export async function startRegistryProxy(options: RegistryProxyOptions): Promise
   server.on("error", () => {
     connections.internalError();
   });
+  let listenerClosed: Promise<void> | undefined;
   let stopped: Promise<void> | undefined;
+  const closeListener = (): Promise<void> => {
+    listenerClosed ??= new Promise<void>((resolve, reject) => {
+      server.close((error) => {
+        if (error === undefined) resolve();
+        else reject(error);
+      });
+    }).catch((error: unknown) => {
+      listenerClosed = undefined;
+      throw error;
+    });
+    return listenerClosed;
+  };
   return {
     socketPath: options.socketPath,
     stats: () => connections.stats(),
     stop: (): Promise<void> => {
-      stopped ??= Promise.all([
-        new Promise<void>((resolve, reject) => {
-          server.close((error) => {
-            if (error === undefined) resolve();
-            else reject(error);
-          });
-        }),
-        connections.stop(),
-      ]).then(() => undefined);
+      stopped ??= Promise.all([closeListener(), connections.stop()]).then(
+        () => undefined,
+        (error: unknown) => {
+          stopped = undefined;
+          throw error;
+        },
+      );
       return stopped;
     },
   };

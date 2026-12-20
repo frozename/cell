@@ -5,8 +5,6 @@ import type { ExecClock, ExecOptions, IsolationChild } from "./types.js";
 const DRAIN_MS = 100;
 export class ExecOutput {
   private readonly options: ExecOptions;
-  private readonly writeStderr: (bytes: Uint8Array, count: number) => void;
-  private readonly flushStderr: () => void;
   private readonly failed = Promise.withResolvers<undefined>();
   private readonly cancelReads: (() => void)[] = [];
   private draining = Promise.resolve();
@@ -14,17 +12,9 @@ export class ExecOutput {
   private sealed = false;
   private broken = false;
 
-  constructor(
-    options: ExecOptions,
-    writeStderr = (bytes: Uint8Array, count: number): void => {
-      if (count > 0) options.stderr(bytes.subarray(0, count));
-    },
-    flushStderr = (): void => undefined,
-  ) {
+  constructor(options: ExecOptions) {
     this.options = options;
     this.remaining = options.args.outputMaxBytes;
-    this.writeStderr = writeStderr;
-    this.flushStderr = flushStderr;
   }
 
   get failure(): Promise<void> {
@@ -38,19 +28,24 @@ export class ExecOutput {
       return;
     }
     this.draining = Promise.all([
-      this.read(child.stdout, (bytes, count) => {
-        if (count > 0) {
-          this.options.stdout(bytes.subarray(0, count));
-        }
-      }),
-      this.read(child.stderr, this.writeStderr, this.flushStderr),
+      this.read(child.stdout, "stdout"),
+      this.read(child.stderr, "stderr"),
     ]).then(() => undefined);
+  }
+
+  private forward(bytes: Uint8Array, channel: "stdout" | "stderr"): void {
+    const count = Math.min(bytes.length, this.remaining);
+    this.remaining -= count;
+    if (channel === "stderr" && count < bytes.length) {
+      this.options.stderr(bytes.subarray(0, count), bytes.subarray(count));
+    } else if (count > 0) {
+      this.options[channel](bytes.subarray(0, count));
+    }
   }
 
   private async read(
     stream: ReadableStream<Uint8Array>,
-    write: (bytes: Uint8Array, count: number) => void,
-    onEnd?: () => void,
+    channel: "stdout" | "stderr",
   ): Promise<void> {
     try {
       const reader = stream.getReader();
@@ -59,17 +54,12 @@ export class ExecOutput {
       });
       let chunks = 0;
       for (let item = await reader.read(); !item.done && !this.sealed; item = await reader.read()) {
-        const count = Math.min(item.value.length, this.remaining);
-        this.remaining -= count;
-        write(item.value, count);
+        this.forward(item.value, channel);
         chunks += 1;
         if (chunks % 32 === 0) {
           // An always-readable pipe must not monopolize the event loop past a deadline.
           await setImmediate();
         }
-      }
-      if (!this.sealed) {
-        onEnd?.();
       }
     } catch {
       this.broken = true;
@@ -89,11 +79,11 @@ export class ExecOutput {
     for (const stop of this.cancelReads) {
       stop();
     }
-    this.flushStderr();
     return !this.broken;
   }
 
   get outputLimited(): boolean {
+    // The limit means the cap was reached, not that bytes were discarded.
     return this.remaining === 0;
   }
 }

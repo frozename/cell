@@ -18,6 +18,10 @@ type PublicSurface = (
     deps: DataPlaneDependencies & {
       leaseStore: {
         lookup(id: string): DataPlaneLease | undefined;
+        precheck(
+          operation: DataPlaneOperation,
+          planId: string,
+        ): "unavailable" | "reject" | undefined;
         begin(
           operation: DataPlaneOperation,
           check: Parameters<DataPlaneLeaseStore["begin"]>[1],

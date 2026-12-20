@@ -128,6 +128,10 @@ export class LeaseRuntime {
     return this.operation !== undefined || (this.closing !== undefined && this.unit !== undefined);
   }
 
+  hasSyncPlan(planId: string): boolean {
+    return this.sync?.hasPlan(this.options.leaseId, planId) === true;
+  }
+
   isRetired(): boolean {
     return this.retired;
   }
@@ -181,8 +185,16 @@ export class LeaseRuntime {
   }
 
   private async acquire(): Promise<LeaseRuntimeResult<undefined>> {
-    const { backend, leaseId, workspaceRoot, kind, limits, image, workspaceStorageRemaining } =
-      this.options;
+    const {
+      backend,
+      leaseId,
+      workspaceRoot,
+      kind,
+      limits,
+      image,
+      workspaceStorageRemaining,
+      beforeUnitReplacement,
+    } = this.options;
     const refusal = this.inactive();
     if (refusal !== undefined) return failed(refusal);
     if (!permitsSync(kind)) {
@@ -202,6 +214,7 @@ export class LeaseRuntime {
         limits,
         ...(image === undefined ? {} : { image }),
         ...(workspaceStorageRemaining === undefined ? {} : { workspaceStorageRemaining }),
+        ...(beforeUnitReplacement === undefined ? {} : { beforeUnitReplacement }),
       });
     } catch (error) {
       if (needsRetirement(error)) {

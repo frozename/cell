@@ -4,6 +4,7 @@ import { mintExecToken } from "../src/credentials.js";
 import {
   type DataPlaneDependencies,
   type DataPlaneLease,
+  type DataPlaneOperation,
   type DataPlaneVerbHandlers,
   handleDataPlane,
 } from "../src/data-plane/index.js";
@@ -85,6 +86,7 @@ type Options = {
   maintenance?: boolean;
   ready?: boolean;
   busy?: boolean;
+  plans?: readonly string[];
   execIds?: Map<string, Set<string>>;
   bodyBudgetBytes?: number;
   bodyBudgetPerClientBytes?: number;
@@ -105,6 +107,13 @@ export type ExchangeResult = {
   calls: string[];
   pulls: number;
 };
+
+function conflicts(options: Options, operation: DataPlaneOperation): boolean {
+  return (
+    (operation.requiresReadyWorkspace && options.ready === false) ||
+    (operation.exclusive && options.busy === true)
+  );
+}
 
 export async function exchange(options: Options): Promise<ExchangeResult> {
   const calls: string[] = [];
@@ -161,6 +170,11 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
         calls.push(`lookup ${id}`);
         return options.record === null ? undefined : (options.record ?? lease);
       },
+      precheck(operation, planId): ReturnType<DataPlaneDependencies["leaseStore"]["precheck"]> {
+        calls.push("precheck");
+        if (conflicts(options, operation)) return "unavailable";
+        return options.plans === undefined || options.plans.includes(planId) ? undefined : "reject";
+      },
       begin(operation, check): ReturnType<DataPlaneDependencies["leaseStore"]["begin"]> {
         admitting = true;
         calls.push(
@@ -170,12 +184,7 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
         const outcome = check(current);
         if (outcome !== undefined) return { ok: false, code: outcome };
         if (options.begin !== undefined) return options.begin(operation, check);
-        if (
-          (operation.requiresReadyWorkspace && options.ready === false) ||
-          (operation.exclusive && options.busy === true)
-        ) {
-          return { ok: false, code: "unavailable" };
-        }
+        if (conflicts(options, operation)) return { ok: false, code: "unavailable" };
         if (operation.execId !== undefined) {
           const used = execIds.get(operation.leaseId) ?? new Set<string>();
           if (used.has(operation.execId)) return { ok: false, code: "replay" };

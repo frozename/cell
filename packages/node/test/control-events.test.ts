@@ -8,7 +8,7 @@ import { acquire, acquireInput, data, setup, stream } from "./control-fixtures.j
 test("replay is strictly after an opaque cursor and continues live in order", async () => {
   await using f = setup();
   const initial = await stream(f);
-  const first = await acquire(f);
+  const first = await acquire(f, { ...acquireInput, ttlS: 10 });
   const original = (await initial.next()).value;
   if (original === undefined) throw new Error("Expected acquire event");
   expect(original.id).toMatch(/^e_[0-9a-f]{32}$/);
@@ -73,8 +73,8 @@ test("no cursor starts at establishment, even before the consumer pulls", async 
 test("a stalled consumer does not read the next page", async () => {
   await using f = setup();
   const tail = await stream(f);
-  const first = await acquire(f);
-  data(await f.plane.renew(f.auth({ leaseId: first.leaseId, ttlS: 1 })));
+  const first = await acquire(f, { ...acquireInput, ttlS: 5 });
+  data(await f.plane.renew(f.auth({ leaseId: first.leaseId, ttlS: 30 })));
   using db = new Database(f.path);
   db.run("UPDATE events SET kind = 'broken' WHERE kind = 'renew'");
   expect((await tail.next()).value).toMatchObject({ data: { type: "acquire" } });
@@ -127,8 +127,8 @@ test("expiry stops a buffered page after its first event", async () => {
       signal: new AbortController().signal,
     }),
   )[Symbol.asyncIterator]();
-  const { leaseId } = await acquire(f);
-  data(await f.plane.renew(f.auth({ leaseId, ttlS: 10 })));
+  const { leaseId } = await acquire(f, { ...acquireInput, ttlS: 5 });
+  data(await f.plane.renew(f.auth({ leaseId, ttlS: 30 })));
   expect((await events.next()).value).toMatchObject({ data: { type: "acquire", leaseId } });
   f.state.now = 101;
   expect(await events.next()).toEqual({ done: true, value: undefined });

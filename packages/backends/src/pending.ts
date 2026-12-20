@@ -5,6 +5,7 @@ import type { IsolationBackend } from "@cell/executor";
 export function pendingBackend(flavour: Flavour): IsolationBackend {
   return {
     flavour,
+    listLiveLeaseIds: (): Promise<"unsupported"> => Promise.resolve("unsupported"),
     probe: () =>
       Promise.resolve({ available: false, detail: `${flavour} backend not implemented` }),
   };

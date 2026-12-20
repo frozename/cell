@@ -4,7 +4,7 @@ import type { LeaseEvent } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
 import type { ControlEvent, ControlEventsRequest, ControlPlane } from "./types.js";
 
-import { badRequest, type ControlAuth, internalError, reply } from "./auth.js";
+import { badRequest, type ControlAuth, internalError, reply, tooManyRequests } from "./auth.js";
 
 const maxTimeoutMs = 2_147_483_647;
 
@@ -31,6 +31,39 @@ export function createEventWake(): EventWake {
     wait,
     wake: (): void => {
       for (const finish of waiting) finish();
+    },
+  };
+}
+
+type EventSlots = {
+  /** Returns the release function, or undefined when the client already holds `max` streams. */
+  take(client: string, signal: AbortSignal, holdMs: number): (() => void) | undefined;
+};
+
+export function createEventSlots(max: number): EventSlots {
+  const open = new Map<string, number>();
+  return {
+    take: (client, signal, holdMs): (() => void) | undefined => {
+      const count = open.get(client) ?? 0;
+      if (count >= max) return undefined;
+      open.set(client, count + 1);
+      let held = true;
+      // A stream that is never pulled never reaches its own cleanup, so abort and the stream
+      // deadline also give the slot back.
+      const release = (): void => {
+        if (!held) return;
+        held = false;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", release);
+        const remaining = (open.get(client) ?? 1) - 1;
+        if (remaining > 0) open.set(client, remaining);
+        else open.delete(client);
+      };
+      const timer = setTimeout(release, Math.min(Math.max(holdMs, 0), maxTimeoutMs));
+      timer.unref();
+      signal.addEventListener("abort", release, { once: true });
+      if (signal.aborted) release();
+      return release;
     },
   };
 }
@@ -66,6 +99,7 @@ type EventOptions = {
   pageSize: number;
   pollMs: number;
   maxStreamS?: number;
+  slots: EventSlots;
   wake: EventWake;
   closed: AbortSignal;
 };
@@ -75,6 +109,7 @@ type Stream = {
   after: number;
   signal: AbortSignal;
   remainingMs: () => number;
+  release: () => void;
 };
 
 async function* readStream(
@@ -82,7 +117,7 @@ async function* readStream(
   options: EventOptions,
   stream: Stream,
 ): AsyncGenerator<ControlEvent, void, unknown> {
-  const { client, signal, remainingMs } = stream;
+  const { client, signal, remainingMs, release } = stream;
   const live = (): boolean => !signal.aborted && remainingMs() > 0;
   let after = stream.after;
   try {
@@ -103,6 +138,8 @@ async function* readStream(
   } catch {
     const { error } = internalError();
     throw Object.assign(new Error(error.message), error);
+  } finally {
+    release();
   }
 }
 
@@ -127,8 +164,10 @@ export function eventsHandler(
       const deadline = now + Math.min(max, (claims.exp - options.clock()) * 1000);
       const remainingMs = (): number =>
         Math.min(deadline - performance.now(), (claims.exp - options.clock()) * 1000);
+      const release = options.slots.take(claims.client, signal, remainingMs());
+      if (release === undefined) return tooManyRequests();
       return reply(
-        readStream(store, options, { client: claims.client, after, signal, remainingMs }),
+        readStream(store, options, { client: claims.client, after, signal, remainingMs, release }),
       );
     },
   );

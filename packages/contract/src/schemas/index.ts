@@ -2,6 +2,7 @@ export {
   decodeExecToken,
   ExecTokenSchema,
   matchesCappedExecExpiry,
+  maxExecTokenLength,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
   type SandboxClientProcedure,

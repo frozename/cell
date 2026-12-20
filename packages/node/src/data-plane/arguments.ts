@@ -164,13 +164,13 @@ async function inspectArchive(
   args: Extract<ParsedArgs, { verb: "sync-apply" }>,
   body: Uint8Array,
   lease: DataPlaneLease,
-): Promise<ParsedArgs | Failure> {
+): Promise<ParsedArgs | Failure | "archiveQuota"> {
   try {
     const { entries } = await new TarArchiveReader(archiveSource(body)).read();
     const expanded = entries.reduce((sum, entry) => sum + entry.size, 0);
     return expanded > transferLimit(lease) ? "quota" : { ...args, entries };
   } catch (error) {
-    if (error instanceof SyncQuota) return "quota";
+    if (error instanceof SyncQuota) return "archiveQuota";
     // Archive policy runs after workspace admission, unlike byte framing and quota checks.
     if (error instanceof SyncReject) return args;
     throw error;
@@ -181,8 +181,8 @@ export function validateArguments(
   json: string,
   header: RequestHeader,
   lease: DataPlaneLease,
-): ParsedArgs | Failure {
-  if (!uniqueJsonKeys(json, false)) return "reject";
+): ParsedArgs | Failure | "duplicateKeys" {
+  if (!uniqueJsonKeys(json, false)) return "duplicateKeys";
   return parse(header, lease);
 }
 
@@ -190,7 +190,7 @@ export async function validateBody(
   pipe: RequestPipe,
   args: ParsedArgs,
   lease: DataPlaneLease,
-): Promise<ParsedArgs | Failure | "bodyTimeout"> {
+): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota"> {
   let body: Uint8Array | undefined;
   try {
     body = await pipe.body(args.verb === "sync-apply" ? args.args.bytes : 0);
