@@ -125,8 +125,13 @@ export function decodeExecToken(value: string): SandboxExecClaimsV1 | undefined 
   return decodeExecClaims(payload);
 }
 
+// Claims are at most 5 identifiers of 128 characters (each possibly escaped), 14 verb names and
+// two integers, which encodes to under 2.5 KiB; the bound leaves headroom for additive claims.
+export const maxExecTokenLength = 4096;
+
 export const ExecTokenSchema = z
   .string()
+  .max(maxExecTokenLength)
   .refine(
     (value) => decodeExecToken(value) !== undefined,
     "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
