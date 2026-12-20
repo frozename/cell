@@ -128,6 +128,10 @@ export class LeaseRuntime {
     return this.operation !== undefined || (this.closing !== undefined && this.unit !== undefined);
   }
 
+  hasSyncPlan(planId: string): boolean {
+    return this.sync?.hasPlan(this.options.leaseId, planId) === true;
+  }
+
   isRetired(): boolean {
     return this.retired;
   }

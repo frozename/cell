@@ -104,6 +104,32 @@ async function operate(
   return activity.signal.aborted ? failure(errors.lease_invalid) : result;
 }
 
+type Reservation = { readonly release: () => void } | { readonly refused: Outcome };
+
+// Refuse on cheap local state before any body byte is buffered or any budget is held.
+function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Authorized): Reservation {
+  if (args.verb !== "sync-apply") return { release: () => undefined };
+  const { exclusive, requiresReady } = workspacePolicy["sync-apply"];
+  const early = input.deps.leaseStore.precheck(
+    {
+      leaseId: auth.lease.id,
+      clientId: input.clientId,
+      exclusive,
+      requiresReadyWorkspace: requiresReady,
+    },
+    args.args.planId,
+  );
+  if (early !== undefined) return { refused: failure(errors[early]) };
+  const release = reserveSyncBody(
+    auth.lease.id,
+    input.clientId,
+    args.args.bytes,
+    input.deps.bodyBudgetBytes,
+    input.deps.bodyBudgetPerClientBytes,
+  );
+  return release === undefined ? { refused: failure(errors.bodyBudget) } : { release };
+}
+
 async function dispatch(
   input: HandleDataPlaneInput,
   pipe: RequestPipe,
@@ -116,23 +142,14 @@ async function dispatch(
   if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
   const args = validateArguments(parsed.json, parsed.header, auth.lease);
   if (typeof args === "string") return failure(errors[args]);
-  const release =
-    args.verb === "sync-apply"
-      ? reserveSyncBody(
-          auth.lease.id,
-          input.clientId,
-          args.args.bytes,
-          input.deps.bodyBudgetBytes,
-          input.deps.bodyBudgetPerClientBytes,
-        )
-      : undefined;
-  if (args.verb === "sync-apply" && release === undefined) return failure(errors.bodyBudget);
+  const reservation = reserveBody(input, args, auth);
+  if ("refused" in reservation) return reservation.refused;
   try {
     const validated = await validateBody(pipe, args, auth.lease);
     if (typeof validated === "string") return failure(errors[validated]);
     return await operate(input, parsed.header, validated, auth, output);
   } finally {
-    release?.();
+    reservation.release();
   }
 }
 
