@@ -92,3 +92,17 @@ test("PendingBook anyAbove stops at the first eligible client", () => {
   expect(result).toBe(true);
   expect(asked).toEqual(["a"]);
 });
+
+// Kills: clearing a priority bucket on delete instead of decrementing it, which forgets a sibling entry of the same client and priority.
+test("PendingBook keeps counting a second entry of the same client and priority", () => {
+  const book = new PendingBook<Entry>();
+  const first: Entry = { client: "a", priority: 3 };
+  const second: Entry = { client: "a", priority: 3 };
+  book.add(first);
+  book.add(second);
+  book.delete(first);
+  expect(book.clientSize("a")).toBe(1);
+  expect(book.anyAbove(2, always)).toBe(true);
+  book.delete(second);
+  expect(book.anyAbove(2, always)).toBe(false);
+});

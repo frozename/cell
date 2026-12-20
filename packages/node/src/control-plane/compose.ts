@@ -175,7 +175,17 @@ export function createControlPlaneWithStore(
   const plane: ControlPlane = {
     offer: pending.wrap(offer),
     acquire: pending.wrap(
-      acquireHandler(auth, { deps, admission, store, lifecycle, issuer, now, notify }),
+      acquireHandler(auth, {
+        deps,
+        admission,
+        store,
+        lifecycle,
+        issuer,
+        now,
+        notifyEvents: () => {
+          eventOptions.wake.wake();
+        },
+      }),
     ),
     renew: pending.wrap(renew),
     release: pending.wrap(release),

@@ -117,6 +117,10 @@ test("a pending-priority lookup runs only after the earlier pool gates pass", ()
     "CpuQuotaExhausted",
   );
   expect(calls).toBe(0);
+  expect(evaluate({ ...b, pool: { ...b.pool, usedGiB: 4 }, higherPriorityPending: lookup })).toBe(
+    "PoolMemoryExhausted",
+  );
+  expect(calls).toBe(0);
   expect(evaluate({ ...b, higherPriorityPending: lookup })).toBe("ConcurrencyCap");
   expect(calls).toBe(1);
 });

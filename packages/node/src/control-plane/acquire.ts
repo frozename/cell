@@ -103,7 +103,8 @@ type AcquireContext = {
   admission: Pick<AdmissionService, "acquire">;
   issuer: ExecIssuer;
   now: () => number;
-  notify: () => void;
+  /** Wakes event streams only: a refusal changes no lease and no queue place. */
+  notifyEvents: () => void;
 };
 
 async function rollbackGrant(context: AcquireContext, { id, client }: StoredLease): Promise<void> {
@@ -203,7 +204,7 @@ export function acquireHandler(
       const refusal = refusalOf(result);
       if (refusal !== undefined) {
         context.store.recordRefusal(input.client, refusal.reason);
-        context.notify();
+        context.notifyEvents();
         return reply(AcquireResponseSchema.parse({ ok: false, ...refusal }));
       }
       return "kind" in result && result.kind === "granted"

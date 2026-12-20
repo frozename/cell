@@ -190,10 +190,29 @@ export class AdmissionQueue {
   }
 
   /**
+   * A queued grant may rest on a shared reading only if a fresh one agrees. A lease can expire
+   * without waking the queue, so a cached "at its limit" client may have regained eligibility
+   * and must keep its priority. The memo is dropped when the fresh reading disagrees.
+   */
+  private gate(
+    request: AcquireRequest,
+    grant: AdmissionGrant,
+    snapshot: AdmissionPoolAccounting,
+    measurements: AdmissionGateInputs | null,
+    polling: boolean,
+  ): NodeSandboxRefusal | null {
+    const reason = this.check(request, grant, snapshot, measurements, polling);
+    if (reason !== null || !polling) return reason;
+    const confirmed = this.check(request, grant, snapshot, measurements, false);
+    if (confirmed !== null) this.shared = null;
+    return confirmed;
+  }
+
+  /**
    * Each count is a store query, so a poll tick would otherwise cost one read of every queued
    * client per waiter. Re-evaluations of queued acquires share one reading per client for at most
-   * SHARED_READING_TTL_MS of scheduler time, and wake() discards it, because a grant, a release
-   * and a suspension all wake the queue. A request's first evaluation never reads the memo, so a
+   * SHARED_READING_TTL_MS of scheduler time, and wake() and a grant discard it, because a release and a
+   * suspension wake the queue and a grant changes a lease count. A request's first evaluation never reads the memo, so a
    * fresh acquire cannot be admitted past a client that became eligible a moment ago.
    */
   private sharedEligible(client: string): boolean {
@@ -225,7 +244,7 @@ export class AdmissionQueue {
   ): Decision {
     const measurements = this.measurements();
     const snapshot = this.snapshot();
-    const reason = this.check(request, grant, snapshot, measurements, polling);
+    const reason = this.gate(request, grant, snapshot, measurements, polling);
     if (reason !== null) return { wait: reason };
     const fresh = this.readEligibility(request);
     if ("reason" in fresh) return fresh;
@@ -275,6 +294,11 @@ export class AdmissionQueue {
     return this.enqueue(entry) ?? remaining;
   }
 
+  /**
+   * Every exit calls leave() in the same turn that decided it. Routing the result through another
+   * async function would defer the cleanup by a microtask and leave a decided entry blocking
+   * lower priorities in the meantime.
+   */
   private async run(
     request: AcquireRequest,
     initial: Pick<AdmissionGrant, "selectedClass" | "flavour">,
@@ -294,19 +318,31 @@ export class AdmissionQueue {
           entry,
           deadline,
         );
-        if (typeof routed !== "number") return routed;
+        if (typeof routed !== "number") return this.leave(entry, routed);
         polling = true;
         if (routed > 0) await this.scheduler.wait(routed);
         const next = this.readEligibility(request, entry);
-        if ("reason" in next) return next;
+        if ("reason" in next) return this.leave(entry, next);
         selection = next;
       }
     } catch {
-      return { kind: "failed", failure: "provider" };
-    } finally {
-      this.pending.delete(entry);
-      this.wake();
+      return this.leave(entry, { kind: "failed", failure: "provider" });
     }
+  }
+
+  /**
+   * Waiters are woken only when this request held a queue place or took a lease, so a refusal that
+   * never queued costs the others nothing. Lease counts change only with a grant, which is the one
+   * exit that discards the shared readings; a queue place leaving changes who is pending, not
+   * any client's lease count.
+   */
+  private leave(entry: Pending, result: AdmissionResult): AdmissionResult {
+    const queued = this.pending.has(entry);
+    this.pending.delete(entry);
+    const granted = "kind" in result && result.kind === "granted";
+    if (granted) this.shared = null;
+    if (queued || granted) this.scheduler.wake();
+    return result;
   }
 
   async acquire(input: unknown): Promise<AdmissionResult> {
