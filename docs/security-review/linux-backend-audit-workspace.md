@@ -5,9 +5,15 @@ Static code review of the workspace sync, publish and slot code. Nothing was exe
 ## Revisions
 
 - **Original review:** `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`.
-- **Checked against:** `8e3e3f266db61cbd0953ffd491a5459e999daf43` (the local `origin/main` remote-tracking ref).
+- **Checked against:** `09f8adfef883f4bdfa4aba95e4197f395dc48c30`. Every location below was re-read from that revision with `git show`. The pin applies to this document only; changes after it were not reviewed.
+- **Earlier check:** `8e3e3f266db61cbd0953ffd491a5459e999daf43`, the revision the previous version of this document cited.
 
-Locations below are repository-relative and refer to the checked revision. Between the two revisions the cited files under `packages/executor/src/workspace/` changed only in `sync.ts` (a side-effect-free plan check, so line numbers shifted), `packages/contract/src/schemas/data-plane.ts` only in the exec token length bound, and `packages/backends/src/linux/` in `dependency-cache.ts` and `validation.ts` among others. The node data plane (`packages/node/src/data-plane/`) changed in how sync bodies are admitted; that affects F1 and F2. The remaining cited files were unchanged.
+Locations below are repository-relative and refer to the checked revision. Between the original and the checked revision the cited files under `packages/executor/src/workspace/` changed only in `sync.ts` (a side-effect-free plan check, so line numbers shifted), `packages/contract/src/schemas/data-plane.ts` only in the exec token length bound, and `packages/backends/src/linux/` in `dependency-cache.ts` and `validation.ts` among others. The node data plane (`packages/node/src/data-plane/`) changed in how sync bodies are admitted; that affects F1 and F2. The remaining cited files were unchanged.
+
+Between the earlier check and the checked revision, the cited code changed only in the node data plane, and the contract changed in wording:
+
+- **#192** (readiness, structured lease logs, incident counters) changed `dispatch.ts` and `arguments.ts`. It adds rejection observation around the body reservation and maps an archive quota failure to a distinct internal code that is returned to the client as `quota`. The reservation, precheck and body read order is unchanged, so F1 and F2 are unaffected apart from line numbers. The F1 citations moved.
+- **#211** (bounded queued acquires, client eligibility) changed admission code outside the audited paths and added two lines to `docs/contracts/sandbox-v1.md` before the cited passages. The F12 and F13 contract citations moved by two lines. No finding changed.
 
 ## Scope
 
@@ -36,7 +42,7 @@ Severity is the reviewer's static rating. "Provisional" means it was not confirm
 - **Location:** `packages/executor/src/workspace/tar-stream.ts:53`; `tar-reader.ts:105-116`.
 - **Severity:** MED (provisional). **Disposition:** open, context updated.
 - **Finding:** `TarStream.take` allocates a buffer sized from the member header before the bytes are read. The only bound on that size is the cumulative payload cap (`transfer-limits.ts`), not the declared body length.
-- **Context at the checked revision:** the original text said the reader runs with no earlier admission. That is stale. The node now prechecks the plan before buffering (`dispatch.ts:110`), reserves the declared body size against a global and a per-client budget (`body-budget.ts:16`), allows one body per lease at a time, and reads exactly the declared number of bytes before the reader runs (`arguments.ts:189`). Those budgets count the declared body, not the reader's allocations, so the reader's allocation is still not covered by the reservation. The magnitude of the remaining exposure was not measured.
+- **Context at the checked revision:** the original text said the reader runs with no earlier admission. That is stale. The node now prechecks the plan before buffering (`dispatch.ts:134-147`, where `reserveBody` at `:134` calls `precheck` at `:137` and then `reserveSyncBody` at `:147`), reserves the declared body size against a global and a per-client budget (`body-budget.ts:16`, called at `dispatch.ts:147`), allows one body per lease at a time, and reads exactly the declared number of bytes before the reader runs (`arguments.ts:189-201`; the body read is at `:196`). Those budgets count the declared body, not the reader's allocations, so the reader's allocation is still not covered by the reservation. The magnitude of the remaining exposure was not measured.
 - **Suggested fix:** pass the body length to the reader and refuse a member larger than the bytes that remain; grow buffers as data arrives.
 
 ### F2: payload copies in archive validation
@@ -122,12 +128,12 @@ Severity is the reviewer's static rating. "Provisional" means it was not confirm
 
 - **Location:** `packages/backends/src/linux/workspace-slots.ts:110-135,440-452,471`; `validation.ts:44`.
 - **Severity:** LOW (latent). **Disposition:** open.
-- **Finding:** records are plain objects keyed by identifiers whose accepted character set includes names that are also object-prototype member names. Latent, because lease ids are random with at least 128 bits (`docs/contracts/sandbox-v1.md:328`). Separately, `allocate` ignores an explicit slot argument when the lease is already bound.
+- **Finding:** records are plain objects keyed by identifiers whose accepted character set includes names that are also object-prototype member names. Latent, because lease ids are random with at least 128 bits (`docs/contracts/sandbox-v1.md:330`). Separately, `allocate` ignores an explicit slot argument when the lease is already bound.
 - **Suggested fix:** use `Map` or null-prototype records with own-property checks; reject a conflicting explicit slot.
 
 ### F13: contract wording about path resolution
 
-- **Location:** `docs/contracts/sandbox-v1.md:363`; `packages/backends/src/linux/workspace-fs.ts`.
+- **Location:** `docs/contracts/sandbox-v1.md:365`; `packages/backends/src/linux/workspace-fs.ts`.
 - **Disposition:** withdrawn.
 - **Reason:** the contract names `openat2` only as an example ("for example") and requires component-by-component resolution from an open handle without following symlinks. The implementation resolves one component at a time with no-follow opens, which is consistent with that requirement. The original reported a mismatch that does not exist.
 
