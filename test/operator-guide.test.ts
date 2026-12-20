@@ -61,6 +61,8 @@ const ADMISSION_SOURCES: Readonly<Record<keyof NodeServiceDependencies["admissio
   activeLeaseLimit: ADMISSION,
   hostFacts: ADMISSION,
   onMeasurementError: ADMISSION,
+  maxPending: ADMISSION,
+  maxPendingPerClient: ADMISSION,
   pool: ADMISSION_SERVICE,
   selectSlot: ADMISSION_SERVICE,
   poolTotals: CONTROL,
@@ -93,6 +95,8 @@ const SECTIONS = [
 
 const docsDir = join(ROOT, "docs");
 const guide = await Bun.file(join(docsDir, "operator-guide.md")).text();
+const contract = await Bun.file(join(docsDir, "contracts", "sandbox-v1.md")).text();
+const admissionSource = await Bun.file(join(docsDir, ADMISSION)).text();
 
 function expectedLinks(): { label: string; key: string; target: string }[] {
   const top = Object.entries(DEPENDENCY_SOURCES).map(([key, target]) => ({
@@ -145,4 +149,43 @@ test("the guide covers each operator task and every snapshot field", () => {
       documented: true,
     });
   }
+});
+
+function row(label: string): string {
+  return guide.split("\n").find((line) => line.startsWith(`| [\`${label}\`]`)) ?? "";
+}
+
+function defaultOf(pattern: RegExp): string {
+  return pattern.exec(admissionSource)?.[1] ?? "";
+}
+
+// Kills: a documented queue-bound default that differs from the one the node applies.
+test("the guide states the node's queue bound defaults", () => {
+  const defaults = [
+    { label: "admission.maxPending", value: defaultOf(/const DEFAULT_MAX_PENDING = (\d+);/) },
+    {
+      label: "admission.maxPendingPerClient",
+      value: defaultOf(/const DEFAULT_MAX_PENDING_PER_CLIENT = (\d+);/),
+    },
+  ];
+  for (const { label, value } of defaults) {
+    expect({ label, value: value === "" }).toEqual({ label, value: false });
+    expect({ label, stated: row(label).includes(`The default is ${value}.`) }).toEqual({
+      label,
+      stated: true,
+    });
+  }
+});
+
+// Kills: dropping the immediate-refusal behaviour or the §3.4 link, or a link whose anchor no longer exists.
+test("the guide explains the immediate queue-full refusal and links §3.4", () => {
+  for (const text of [
+    "refused at once with `ConcurrencyCap`",
+    "`ClientAcquireQueueFull`",
+    "`AcquireQueueFull`",
+    "[§3.4](contracts/sandbox-v1.md#34-refusal-reasons)",
+  ]) {
+    expect({ text, present: guide.includes(text) }).toEqual({ text, present: true });
+  }
+  expect(contract).toContain("\n### 3.4 Refusal reasons\n");
 });

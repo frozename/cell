@@ -94,10 +94,14 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 | [`admission.activeLeaseLimit`](../packages/node/src/admission.ts)                   | Maximum active leases per client.                                                                         |
 | [`admission.hostFacts`](../packages/node/src/admission.ts)                          | Host facts for the configured disk, inode, power and thermal gates. Required when one is set.             |
 | [`admission.onMeasurementError`](../packages/node/src/admission.ts)                 | Called when a gate measurement fails. Alert on it.                                                        |
+| [`admission.maxPending`](../packages/node/src/admission.ts)                         | Most acquires queued at once across all clients. The default is 1024.                                     |
+| [`admission.maxPendingPerClient`](../packages/node/src/admission.ts)                | Most acquires one client may have queued at once. The default is 64.                                      |
 | [`admission.pool`](../packages/node/src/admission-service.ts)                       | The pool name that leases are accounted against.                                                          |
 | [`admission.selectSlot`](../packages/node/src/admission-service.ts)                 | Chooses the slot for a granted class and flavour.                                                         |
 | [`admission.poolTotals`](../packages/node/src/control-plane/types.ts)               | The pool's total slots, memory and CPU quota.                                                             |
 | [`admission.unmeasuredCommitmentsGiB`](../packages/node/src/control-plane/types.ts) | Optional host memory committed outside the gate measurements.                                             |
+
+A request that would have to wait is refused at once with `ConcurrencyCap` when a queue bound is full, whatever check failed first. The per-client bound is checked before the node-wide bound, and the `detail` is `ClientAcquireQueueFull` or `AcquireQueueFull`. Clients must not depend on the detail strings. Requests granted or refused without waiting do not count against either bound. Both keys must be non-negative integers, and a bound of zero refuses every request that would have to wait. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
 ## Upgrade
 
