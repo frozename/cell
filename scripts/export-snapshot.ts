@@ -43,12 +43,17 @@ const REQUIRED_FILES = [
   ...PACKAGE_PATHS.map((path) => `${path}/package.json`),
 ];
 
-interface SnapshotBlob {
+export interface SnapshotBlob {
   readonly path: string;
   readonly bytes: Uint8Array;
 }
 
-class ExportError extends Error {
+export interface SnapshotContent {
+  readonly manifest: SnapshotManifest;
+  readonly blobs: readonly SnapshotBlob[];
+}
+
+export class ExportError extends Error {
   readonly code: 1 | 2;
 
   constructor(code: 1 | 2, message: string) {
@@ -78,7 +83,7 @@ export function scanSnapshotFile(
   return findings.map((finding) => ({ ...finding, file: "[redacted-path]" }));
 }
 
-async function readDenyLiterals(root: string): Promise<string[]> {
+export async function readDenyLiterals(root: string): Promise<string[]> {
   try {
     return parseDenyLiterals(await readFile(join(root, ".private-identifiers"), "utf8"));
   } catch (error) {
@@ -186,6 +191,16 @@ function makeManifest(commit: string, blobs: readonly SnapshotBlob[]): SnapshotM
     return { name: `@cell/${name}`, version: data.version, path };
   });
   return { schema: SNAPSHOT_SCHEMA, commit, packages, files, treeDigest: treeDigest(files) };
+}
+
+// Read-only: resolves the commit and builds its manifest in memory, never touching the checkout.
+export async function readSnapshotContent(root: string, rev: string): Promise<SnapshotContent> {
+  const commit = await resolveCommit(root, rev);
+  const blobs = await readSnapshot(root, commit);
+  if (blobs.some(({ path }) => !isSnapshotPath(path))) {
+    throw new ExportError(1, "source commit contains an invalid snapshot path");
+  }
+  return { manifest: makeManifest(commit, blobs), blobs };
 }
 
 async function ensureDirectory(path: string, created: Set<string>): Promise<void> {
