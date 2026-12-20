@@ -25,7 +25,7 @@ import type {
 } from "./types.js";
 
 import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
-import { ContainerLifecycle, type InvocationState, type RemovalResult } from "./container.js";
+import { ContainerLifecycle, type InvocationState } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
 import {
@@ -40,6 +40,7 @@ import {
 import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { leaseHandle } from "./lease.js";
+import { listLiveLeaseIds } from "./live-lease-ids.js";
 import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
@@ -192,7 +193,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
-    this.dependencies = new LinuxDependencies(this.root, options, {
+    this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
       base: this.base.bind(this),
       run: this.run,
       launcher: this.helperLauncher,
@@ -222,6 +223,12 @@ export class LinuxContainerBackend implements IsolationBackend {
       ...extras,
     };
   }
+
+  readonly listLiveLeaseIds = (): Promise<ReadonlySet<string>> =>
+    listLiveLeaseIds(this.run, this.base.bind(this));
+
+  readonly reclaimOrphanedUnits = (): Promise<void> =>
+    this.dependencies.reclaimOrphanedUnits(this.lifecycle.fetchRegistered);
 
   async probe(): Promise<LinuxBackendProbe> {
     return await new LinuxProbe({
@@ -253,18 +260,17 @@ export class LinuxContainerBackend implements IsolationBackend {
    */
   async createWorkspace(leaseId: string, slot?: string): Promise<string> {
     safeLeaseName(leaseId);
-    if (this.slots === undefined) {
-      const workspace = join(this.workspaceRoot, leaseId);
-      await makeWorkspaceDirectory(workspace);
-      return workspace;
-    }
-    return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
+    if (this.slots !== undefined)
+      return (await bindLeaseSlot(this.slots, leaseId, slot)).binding.workspace;
+    const workspace = join(this.workspaceRoot, leaseId);
+    await makeWorkspaceDirectory(workspace);
+    return workspace;
   }
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
     const { leaseId, kind, limits, workspaceRoot } = options;
     const image = options.image ?? this.defaultLeaseImage();
-    const args = { leaseId, kind, limits, image };
+    const args = { ...options, image };
     this.validateUnit(args);
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);
@@ -385,7 +391,7 @@ export class LinuxContainerBackend implements IsolationBackend {
         created = true;
         await this.lifecycle.create(args, workspace);
       } catch (error) {
-        if (created) await this.removeProbeWorkspace(workspace);
+        if (created) await this.lifecycle.removeProbeWorkspace(workspace);
         throw error;
       }
       return;
@@ -399,7 +405,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
-      const removed = await this.removeProbeWorkspace(binding.workspace);
+      const removed = await this.lifecycle.removeProbeWorkspace(binding.workspace);
       // A binding this call created is released with the workspace it created. When the removal
       // failed the tree is still there and the binding stays with it: a direct createUnit lease
       // has no GC row that would ever retry the removal, so the binding now holds the slot —
@@ -482,7 +488,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     assertOpen();
     const args = { ...options, leaseId };
     const { request, invocation, envFile } = await this.prepareExecution(args, {
-      // The quota belongs to runExec, which also classifies bytes beyond the cap.
+      // The executor applies one cap across the two lease streams.
       outputMaxBytes: Number.POSITIVE_INFINITY,
       timeoutMs: args.limits.timeoutS * 1000 + BACKEND_BACKSTOP_GRACE_MS,
       onBackendDeadline: async () => {
@@ -493,7 +499,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     });
     try {
       assertOpen();
-      // runExec proves the stop itself. Aborting the Podman client could race the stop scan.
+      // The executor proves the stop itself. Aborting the Podman client could race the stop scan.
       if (args.signal.aborted) throw new Error("invocation cancelled before launch");
       markLaunched(invocation);
       const { stdout, stderr, exited } = streamPodmanProcess(request);
@@ -796,8 +802,5 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);
-  }
-  private async removeProbeWorkspace(path: string): Promise<RemovalResult> {
-    return await this.lifecycle.removeProbeWorkspace(path);
   }
 }

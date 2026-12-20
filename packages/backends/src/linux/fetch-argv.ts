@@ -3,9 +3,9 @@ import type { Resources } from "@cell/contract";
 import { isAbsolute } from "node:path";
 
 import { dependencyMemberPath, sandboxHardeningArgs } from "./paths.js";
-import { isDigestImage, isSafeId } from "./validation.js";
+import { FETCH_UNIT_PREFIX, isDigestImage, isSafeId } from "./validation.js";
 
-export const FETCH_UNIT_PREFIX = "cell.fetch-";
+export { FETCH_UNIT_PREFIX } from "./validation.js";
 
 export function fetchUnitName(leaseId: string): string {
   if (!isSafeId(leaseId)) throw new Error("invalid lease id");

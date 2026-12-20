@@ -41,11 +41,30 @@ export async function makeWorkspaceDirectory(path: string): Promise<void> {
 }
 
 // Lease and invocation ids share one rule: printable ASCII, safe for argv and /proc matching.
-const SAFE_ID = /^[A-Za-z0-9_-]+$/;
+const SAFE_ID = /^[A-Za-z0-9_-]+$/u;
+export const LEASE_UNIT_PREFIX = "cell-";
+export const FETCH_UNIT_PREFIX = "cell.fetch-";
+export const PROBE_UNIT_PREFIX = "cell.probe-";
 
 export function safeLeaseName(leaseId: string): string {
   if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-  return `cell-${leaseId}`;
+  return LEASE_UNIT_PREFIX + leaseId;
+}
+
+export function leaseIdFromUnitName(name: string): string | undefined {
+  if (!name.startsWith(LEASE_UNIT_PREFIX)) return undefined;
+  const id = name.slice(LEASE_UNIT_PREFIX.length);
+  return isSafeId(id) ? id : undefined;
+}
+
+export function leaseIdFromFetchUnitName(name: string): string | undefined {
+  if (!name.startsWith(FETCH_UNIT_PREFIX)) return undefined;
+  const id = name.slice(FETCH_UNIT_PREFIX.length);
+  return isSafeId(id) ? id : undefined;
+}
+
+export function probeUnitName(probeId: string): string {
+  return PROBE_UNIT_PREFIX + probeId;
 }
 
 export function isSafeId(id: string): boolean {

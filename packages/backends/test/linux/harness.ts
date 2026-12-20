@@ -180,13 +180,13 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           ["/home/sandbox", "home"],
         ].map(([destination, suffix]) => ({
           Type: "volume",
-          Name: `cell-probe-fake-probe-${String(suffix)}`,
+          Name: `cell.probe-fake-probe-${String(suffix)}`,
           Source: join(
             root,
             "podman",
             "root",
             "volumes",
-            `cell-probe-fake-probe-${String(suffix)}`,
+            `cell.probe-fake-probe-${String(suffix)}`,
             "_data",
           ),
           Destination: destination,
@@ -211,8 +211,8 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
           `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-          "cell-probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
-          "cell-probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell.probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          "cell.probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
         ],
         Tmpfs: {},
         CapDrop: [
@@ -367,7 +367,7 @@ function cleanupResponse(
   return ":";
 }
 
-function unshareResponse(settings: HarnessSettings): string {
+function unshareResponse(settings: HarnessSettings, root: string): string {
   if (settings.workspaceSync !== true) return `exit ${String(settings.exitCode ?? 0)}`;
   const fixture = fileURLToPath(new URL("./workspace-helper-fixture.ts", import.meta.url));
   const dependencyFixture = fileURLToPath(
@@ -376,7 +376,9 @@ function unshareResponse(settings: HarnessSettings): string {
   return `
     if [ "$2" = /bin/rm ]; then
       ${settings.probeWorkspaceRemovalFailure === true ? "exit 125;" : ""}
-      case "$6" in */dependency-cache/staging/*) /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
+      case "$6" in */dependency-cache/staging/*)
+        if [ -f '${root}/staging-rm-fail' ]; then exit 125; fi
+        /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi
     if [ "$2" = /bin/rm ]; then /bin/rm -rf -- "$6"; exit $?; fi
     if [ "$4" = __cell-helper ]; then
@@ -425,9 +427,17 @@ function createCommand(settings: HarnessSettings, root: string): string {
 }
 
 function removeCommand(settings: HarnessSettings, root: string): string {
-  return `case "$*" in *cell.fetch-*) if [ -f '${root}/fetch-rm-fail' ]; then exit 125; fi ;; esac
+  return `case "$*" in *cell.fetch-*) if [ -f '${root}/fetch-rm-fail' ] && [ -f '${root}/fetch-started' ]; then
+      /usr/bin/printf '%s\\n' 'runtime error: container monitor not found during removal' >&2; exit 125
+    fi ;; esac
     case "$6" in cell-dependency-lease) ${dependencyBarrier(root, "lease-rm")} ;; esac
     ${removalResponse(settings, join(root, "removed"))}`;
+}
+
+function fetchExistsCommand(root: string): string {
+  return `[ "$2" = exists ] || exit 125
+    if [ -f '${root}/fetch-rm-fail' ] && [ -f '${root}/fetch-started' ]; then exit 0; fi
+    exit 1`;
 }
 
 function timeoutOptions(
@@ -586,16 +596,17 @@ case "$1" in
   create) ${createCommand(settings, root)} ;;
   start)
     case "$*" in
-      *cell.fetch-*) if [ -f '${root}/fetch-start-block' ]; then
-        /usr/bin/touch '${root}/fetch-started'
+      *cell.fetch-*) /usr/bin/touch '${root}/fetch-started'
+      if [ -f '${root}/fetch-start-block' ]; then
         while [ ! -f '${root}/fetch-start-release' ]; do /bin/sleep 0.05; done
       fi ;;
     esac
     if [ -f '${root}/dependency-start-fail' ]; then exit 125; fi; exit ${String(settings.startFailure === true ? 125 : exitCode)} ;;
   rm) ${removeCommand(settings, root)} ;; volume) ${volumeCommand(root)} ;;
+  container) ${fetchExistsCommand(root)} ;;
   stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
-  unshare) ${unshareResponse(settings)} ;;
+  unshare) ${unshareResponse(settings, root)} ;;
   exec)
     ${copyExecEnvFile(envFileLog)}
     case "$*" in

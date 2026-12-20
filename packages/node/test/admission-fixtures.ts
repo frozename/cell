@@ -126,6 +126,7 @@ export function setup(
         state: "active",
         reason: null,
         cleanupPending: false,
+        unitReplacementAtS: null,
       },
     };
   });

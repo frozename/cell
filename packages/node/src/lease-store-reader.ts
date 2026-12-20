@@ -39,11 +39,11 @@ export function lookupLease(db: Database, id: string): StoredLease | null {
   return optionalLease(db.query("SELECT * FROM leases WHERE id = ?").get(id));
 }
 
-export function unconfirmedUnitIds(db: Database): string[] {
+export function unconfirmedUnits(db: Database): StoredLease[] {
   return db
-    .query<{ id: string }, []>("SELECT id FROM leases WHERE state = 'active' OR cleanupPending = 1")
+    .query("SELECT * FROM leases WHERE state = 'active' OR cleanupPending = 1")
     .all()
-    .map(({ id }) => id);
+    .map(parseLease);
 }
 
 export function pendingCleanup(db: Database): StoredLease[] {

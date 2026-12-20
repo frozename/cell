@@ -128,6 +128,16 @@ export class WorkspaceSync {
     return this.ready;
   }
 
+  /** Side-effect-free test of whether apply could still match this plan, for early refusal. */
+  hasPlan(lease: string, planId: string): boolean {
+    const plan = this.current;
+    return (
+      plan?.response.planId === planId &&
+      plan.lease === lease &&
+      plan.generation === this.generation
+    );
+  }
+
   requiresInspection(): boolean {
     return this.needsInspection || this.snapshot === undefined;
   }

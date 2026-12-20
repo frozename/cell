@@ -4,7 +4,7 @@ import type { CommandRequest, CommandResult } from "./process.js";
 
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
-import { isSafeId, text } from "./validation.js";
+import { isSafeId, LEASE_UNIT_PREFIX, PROBE_UNIT_PREFIX, text } from "./validation.js";
 
 /** The sandbox's two size- and inode-bounded mounts, the mode each root carries, and its volume suffix. */
 export const SANDBOX_TMPFS_MOUNTS = [
@@ -198,14 +198,15 @@ async function removeCreatedVolumes(commands: Commands, names: readonly string[]
 
 /**
  * The unit a sandbox tmpfs volume belongs to, or undefined when the name is not one the backend
- * creates: `cell-<id>-tmp` and `cell-<id>-home` for lease and probe units, `cell.fetch-<id>-tmp`
- * and `cell.fetch-<id>-home` for dependency fetch units.
+ * creates: `cell-<id>-tmp` and `cell-<id>-home` for lease units, `cell.probe-<id>-tmp` and
+ * `cell.probe-<id>-home` for probe units, and `cell.fetch-<id>-tmp` and `cell.fetch-<id>-home`
+ * for dependency fetch units.
  */
 export function sandboxVolumeUnit(volume: string): string | undefined {
   for (const { suffix } of SANDBOX_TMPFS_MOUNTS) {
     if (!volume.endsWith(`-${suffix}`)) continue;
     const unit = volume.slice(0, -(suffix.length + 1));
-    for (const prefix of ["cell-", FETCH_UNIT_PREFIX]) {
+    for (const prefix of [LEASE_UNIT_PREFIX, FETCH_UNIT_PREFIX, PROBE_UNIT_PREFIX]) {
       if (unit.startsWith(prefix) && isSafeId(unit.slice(prefix.length))) return unit;
     }
   }

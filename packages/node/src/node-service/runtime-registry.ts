@@ -8,6 +8,7 @@ import type { ControlUnitLease, ControlUnits } from "../control-plane/types.js";
 import type { StoredLease } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
 import type { NodeServiceDependencies } from "./types.js";
+import type { WorkspaceAdoptEvent } from "./workspace-adopt.js";
 
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
@@ -34,6 +35,7 @@ type Termination = Parameters<ControlUnits["terminate"]>[1];
 type Stopped = Awaited<ReturnType<ControlUnits["terminate"]>>;
 type Entry = { runtime: LeaseRuntime; retire?: string };
 type AbortActivities = (id: string, reason: "preempted" | "lease_invalid") => void;
+type ObserveStop = (lease: StoredLease, stopped: Stopped) => void;
 
 export function resolveLeaseBackend(
   deps: NodeServiceDependencies,
@@ -53,6 +55,8 @@ export class RuntimeRegistry {
   private readonly unconfirmed: ReadonlySet<string>;
   private readonly abort: AbortActivities;
   private readonly workspaceReuse: WorkspaceReuse;
+  private readonly observeStop: ObserveStop;
+  private readonly onWorkspaceAdopt: (event: WorkspaceAdoptEvent) => void;
 
   constructor(
     deps: NodeServiceDependencies,
@@ -60,12 +64,16 @@ export class RuntimeRegistry {
     unconfirmed: ReadonlySet<string>,
     abort: AbortActivities,
     workspaceReuse: WorkspaceReuse,
+    observeStop: ObserveStop = (): void => undefined,
+    onWorkspaceAdopt: (event: WorkspaceAdoptEvent) => void = (): void => undefined,
   ) {
     this.deps = deps;
     this.store = store;
     this.unconfirmed = unconfirmed;
     this.abort = abort;
     this.workspaceReuse = workspaceReuse;
+    this.observeStop = observeStop;
+    this.onWorkspaceAdopt = onWorkspaceAdopt;
     this.publish = createWorkspacePublisher(store);
   }
 
@@ -116,7 +124,7 @@ export class RuntimeRegistry {
         workspaces: this.store,
         reuseStorage: this.deps.workspaceReuseStorage,
         workspaceStorageRemaining: options?.workspaceStorageRemaining,
-        onWorkspaceAdopt: this.deps.onWorkspaceAdopt,
+        onWorkspaceAdopt: this.onWorkspaceAdopt,
       },
       lease,
     );
@@ -145,6 +153,7 @@ export class RuntimeRegistry {
         },
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
+        beforeUnitReplacement: this.store.markUnitReplacement.bind(this.store, leaseId),
         leaseState: () => this.state(leaseId),
         now: (): number =>
           this.deps.epochSeconds === undefined ? Date.now() : this.deps.epochSeconds() * 1000,
@@ -176,15 +185,34 @@ export class RuntimeRegistry {
     return { cleaned, ...(entry.retire === undefined ? {} : { retire: entry.retire }) };
   }
 
+  private observeTermination(id: string, stopped: Stopped): void {
+    try {
+      const lease = this.store.lookupLease(id);
+      if (lease !== null) this.observeStop(lease, stopped);
+    } catch {
+      // Neither unreadable lease metadata nor telemetry failures can undo termination.
+    }
+  }
+
   readonly units: ControlUnits = {
     start: (lease) => this.start(lease),
-    terminate: (id, reason) => this.terminate(id, reason),
+    terminate: async (id, reason) => {
+      let stopped: Stopped = { cleaned: false };
+      try {
+        stopped = await this.terminate(id, reason);
+        return stopped;
+      } finally {
+        this.observeTermination(id, stopped);
+      }
+    },
   };
 
   async close(): Promise<(Stopped & { id: string })[]> {
     return await Promise.all(
       [...this.entries.keys()].map(async (id) => {
-        const stopped = await this.terminate(id, "released").catch(() => ({ cleaned: false }));
+        const stopped = await this.units
+          .terminate(id, "released")
+          .catch(() => ({ cleaned: false }));
         return { id, ...stopped };
       }),
     );

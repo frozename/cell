@@ -1,4 +1,9 @@
-import { decodeDataPlaneError, type ExecRequest, formatTimeoutMarker } from "@cell/contract";
+import {
+  decodeDataPlaneError,
+  type ExecRequest,
+  formatTimeoutMarker,
+  parseRcTrailer,
+} from "@cell/contract";
 
 import { DeferError, type RunClientDependencies } from "./client-api.js";
 import { wireText } from "./client-state.js";
@@ -112,13 +117,14 @@ export function execReply(reply: SshReply, request: ExecRequest): ExecReply {
   const stderr = childText.decode(reply.stderr);
   readError(reply, stderr, true);
   const lines = stderr.split("\n");
-  const status = lines.at(-2)?.split(" ") ?? [];
+  const status = parseRcTrailer(lines.slice(-2).join("\n"));
   const timing = isNodeTimeout(reply.rc, stderr, request.args.argv, request.args.timeoutS);
   if (
     !reply.sent ||
     timing.kind === "transport-error" ||
-    !Number.isFinite(Number(status[2])) ||
-    !Number.isFinite(Number(status[3]))
+    status === undefined ||
+    !Number.isFinite(status.secs) ||
+    !Number.isFinite(status.cpuS)
   ) {
     throw new DeferError("transport");
   }
