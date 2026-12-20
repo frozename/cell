@@ -62,14 +62,37 @@ const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 const MIN_PROBE_TIMEOUT_MS = 1;
 const MAX_PROBE_TIMEOUT_MS = 600_000;
 const PROBE_GENERATION_DEADLINES = 5;
+// A backend probe cannot be cancelled, so every unsettled probe of one backend object (the
+// current generation plus the generations abandoned for age) counts against this cap until it
+// settles. Three probes that never settle exhaust the capacity of that backend object: no
+// further probe starts for it, and that object's offerings stay "backend-probe-running" until one
+// of the three settles or the object is replaced by a new one. An offering backed by another,
+// ready backend object still reports ready. Typically a settling probe unblocks the object, but
+// an abandoned probe that settles with no offering shared with the pending current generation
+// frees a slot without adopting a verdict, so readiness waits until that generation ages out.
+// The cap never frees by time. Probe TTL does not apply either: it ages settled verdicts only,
+// and a probe that never settles produces none. Reaching the cap takes two generation ages after
+// the first probe; with the default timeout that is 30 seconds of scrapes.
 const MAX_IN_FLIGHT_PROBES = 3;
 const MAX_INVALIDATED_OFFERINGS = 64;
 
 type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
 type ProbeOptions = {
-  /** Freshness of a settled verdict; a negative verdict is also the retry backoff. */
+  /**
+   * Freshness of a settled verdict; a negative verdict is also the retry backoff. It is neither
+   * clamped nor validated: zero, a negative value or NaN leaves every verdict stale. Each scrape
+   * that finds no pending generation starts a new probe, so a backend that settles is probed on
+   * every non-overlapping scrape; concurrent scrapes share the pending probe. Only unsettled
+   * probes are capped, and TTL never frees capacity they hold. The node service passes no
+   * options, so the defaults apply.
+   */
   readonly probeTtlMs?: number;
-  /** How long one readiness scrape waits. The backend probe itself is never cancelled. */
+  /**
+   * How long one readiness scrape waits. The backend probe itself is never cancelled. A finite
+   * value is clamped to 1 ms..10 minutes; NaN and infinities fall back to the 3 000 ms default.
+   * A wedged probe generation is replaced at five times the effective value, unless the backend
+   * object already holds the in-flight cap, in which case it is not replaced.
+   */
   readonly probeTimeoutMs?: number;
   readonly scheduleProbeDeadline?: ScheduleDeadline;
   readonly now?: () => number;

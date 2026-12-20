@@ -29,8 +29,10 @@ export const ADVERSARIAL_BOUNDS = {
   /** Allowed overshoot of the workspace cap: filesystem block rounding and the last partial write. */
   diskSlackBytes: 256 * 1024,
   /**
-   * Allowed distance, on both sides, between the empty files created and the inode limit: the
-   * workspace directory itself and the rounding of the quota's own accounting.
+   * Allowed distance, on both sides, between the empty files created and the inode limit. Three
+   * of the 8 come from the documented accounting (the slot and staging directories and the
+   * workspace directory); the rest is unverified margin, not a measured or documented rounding
+   * allowance. Do not widen it to make a host pass. See docs/security-review/adversarial-workloads.md.
    */
   diskInodeSlack: 8,
   /** Processes a unit may see in its own pid namespace. A host process table is far larger. */

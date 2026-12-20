@@ -33,6 +33,49 @@ test("a client holds at most maxStreamsPerClient streams and abort frees a slot"
   expect(await open(f)).toEqual(tooMany);
 });
 
+// Kills: taking a slot for an already-aborted signal and never releasing it, because the abort listener cannot fire.
+test("a stream opened with an aborted signal does not hold a slot", async () => {
+  await using f = setup(({ deps }) => {
+    deps.maxStreamsPerClient = 1;
+  });
+  const aborted = AbortSignal.abort();
+  const streams: AsyncIterable<unknown>[] = [];
+  for (let index = 0; index < 3; index++) {
+    const result = await open(f, aborted);
+    if (!result.ok) throw new Error("Expected a stream");
+    streams.push(result.data);
+  }
+  expect((await open(f)).ok).toBe(true);
+  expect(await open(f)).toEqual(tooMany);
+  for (const stream of streams) {
+    expect(await stream[Symbol.asyncIterator]().next()).toEqual({
+      done: true,
+      value: undefined,
+    });
+  }
+});
+
+// Kills: a release that runs twice and frees a slot held by a live stream, or counts shared across clients.
+test("releasing one client's stream twice neither frees another slot nor touches another client", async () => {
+  await using f = setup(({ deps }) => {
+    deps.maxStreamsPerClient = 2;
+  });
+  const aborting = new AbortController();
+  const first = await open(f, aborting.signal);
+  if (!first.ok) throw new Error("Expected a stream");
+  expect((await open(f)).ok).toBe(true);
+  expect((await open(f, undefined, { client: "other" })).ok).toBe(true);
+  expect((await open(f, undefined, { client: "other" })).ok).toBe(true);
+  aborting.abort();
+  expect(await first.data[Symbol.asyncIterator]().next()).toEqual({
+    done: true,
+    value: undefined,
+  });
+  expect((await open(f)).ok).toBe(true);
+  expect(await open(f)).toEqual(tooMany);
+  expect(await open(f, undefined, { client: "other" })).toEqual(tooMany);
+});
+
 // Kills: leaving the slot held after the stream ends on its own, so a client could never reconnect.
 test("a stream that ends at credential expiry frees its slot", async () => {
   await using f = setup(({ deps }) => {
