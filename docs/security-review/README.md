@@ -1,6 +1,6 @@
 # Pre-production security review record (#62, #166)
 
-**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run and their fixes #209, #210 and #212 are merged. Fix #211 and the node draft #214 are not merged. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
+**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run and their fixes #209, #210, #211 and #212 are merged. The node draft #214 is not merged. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
 
 The review covers issue #62. The Linux production gate, issue #166, supplies its adversarial evidence. Neither issue is closed by this file. Evidence is added only from repository source or from a run recorded under [Target-host results](#target-host-results).
 
@@ -8,7 +8,7 @@ The review covers issue #62. The Linux production gate, issue #166, supplies its
 
 Not recorded. The final fix round has not finished, so no commit has been reviewed as final. Record the full commit hash here only when it has.
 
-The merged fixes below are ancestors of `8e3e3f266db6`, the base of this record. That is not a review of that commit.
+The merged fixes below are ancestors of `40f51d50764389b93d80d07ceacecf10f49f0a0c`, the base of this record. That is not a review of that commit.
 
 ## Scope
 
@@ -42,10 +42,13 @@ Audit rounds have produced the fixes below. Audit reports are not part of this r
 - **#209**, commit `10deafb`: bounds request-header nesting depth and `execToken` length. Its tests: `packages/node/test/data-plane-header-bounds.test.ts` and `packages/contract/test/schemas/exec-token-length.test.ts`.
 - **#210**, commit `0d8d0c6`: enforces per-client sync body limits and prechecks uploads. Its tests: `packages/node/test/data-plane-body-admission.test.ts`, `packages/node/test/node-service-precheck.test.ts` and `packages/executor/test/workspace/sync-plan-lookup.test.ts`.
 - **#212**, commit `7036830`: bounds refusal events, exec ids and concurrent event streams. Its tests: `packages/node/test/control-event-streams.test.ts` and `packages/node/test/lease-retention.test.ts`. Lifecycle-row retention is a follow-up and is not covered.
-- **#211**: pending. No commit for it is merged at `8e3e3f266db6`.
+- **#211**, commit `40f51d5`: bounds queued acquires per client and per node, and makes the priority check count only pending acquires whose client is eligible. Queue limits: the node-wide bound defaults to 1024 and the per-client bound to 64, both configurable, and a request that would have to wait while a bound is full is refused with `ConcurrencyCap` ([section 3.4](../contracts/sandbox-v1.md#34-refusal-reasons)). Its tests:
+  - Queue limits: `packages/node/test/admission-pending.test.ts` and `packages/node/test/control-acquire.test.ts`.
+  - Priority eligibility: `packages/node/test/admission-pending.test.ts`, `packages/node/test/admission-pending-book.test.ts` and `packages/node/test/admission-poll-memo.test.ts`.
+  - Also touched: `packages/node/test/admission.test.ts`.
 - **#214** (node draft): not merged. It supplies no evidence yet.
 
-These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. They are not the final mutation pass: that pass is pending and runs over the fix code as a whole after the final fix round (see [Mutation pass over fix code](#mutation-pass-over-fix-code)).
+These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. For #211 this record also notes a local targeted check: eight mutants of the poll-memo logic were killed by `packages/node/test/admission-poll-memo.test.ts` on Bun 1.4.3 at test commit `2d34ae3`, and that file is identical in the merged tree. It was a local run of those eight mutants only, not a full mutation pass, and it is not a run on a target host. They are not the final mutation pass: that pass is pending and runs over the fix code as a whole after the final fix round (see [Mutation pass over fix code](#mutation-pass-over-fix-code)).
 
 The adversarial cases and the criterion for each are defined in [adversarial-workloads.md](adversarial-workloads.md). A skipped, timed-out or unobservable case is not containment evidence, and the hosted CI run cannot exercise `disk-fill`.
 
@@ -80,7 +83,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - Independent stop proof across all teardown races and failure paths.
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
 - The credential-policy review below.
-- Merging #211 and resolving the node draft #214.
+- Resolving the node draft #214.
 - The final fix round and the final mutation pass over fix code below.
 - Any result for a target host. None is recorded.
 
@@ -113,11 +116,11 @@ The table lists only the fixes named in [Audit rounds and fixes](#audit-rounds-a
 | #209 | Not recorded here | Fix merged; final mutation pass pending | 10deafbc214731ee17e6ef58cb0be0d653fe244b |
 | #210 | Not recorded here | Fix merged; final mutation pass pending | 0d8d0c6aa3b15ae630f78a45f2d05599b20dd263 |
 | #212 | Not recorded here | Fix merged; final mutation pass pending | 7036830f64c245a87e085700d7d83a5bc6890ef5 |
-| #211 | Not recorded here | Fix pending; not merged                 | None; no merged commit                   |
+| #211 | Not recorded here | Fix merged; final mutation pass pending | 40f51d50764389b93d80d07ceacecf10f49f0a0c |
 
 ## Mutation pass over fix code
 
-Pending. No final mutation pass has been recorded. It runs after the final fix round and records the mutations applied to the fixes and the tests that detected them. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it, and no mutant result is claimed.
+Pending. No final mutation pass has been recorded. It runs after the final fix round and records the mutations applied to the fixes and the tests that detected them. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it. The eight-mutant local check noted there covers only the #211 poll memo and is not a result of this pass.
 
 ## Statement of what is not covered
 
