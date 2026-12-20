@@ -12,7 +12,7 @@ cell has no standalone daemon and no configuration file. A node is a library, `@
 4. Provision, outside cell and before the first start: an absolute state directory for the lease database, the control credential verification keys, the per-node exec key (at least 32 bytes) and the list of environment names a sandbox may receive.
 5. In the embedder, await `createNodeService(deps)` once per node database. It resolves after startup recovery. If it rejects, publish neither transport. Schedule `service.control.sweep()` and call `service.control.wake()` as described in [embedding.md](embedding.md).
 
-Run no heavy job to verify an install. Reading the `health()` result and the snapshot (see [Reading the snapshot](#reading-the-snapshot)) is enough to confirm the node came up.
+Run no heavy job to verify an install. Reading the `health()` result and the snapshot (see [Reading health](#reading-health) and [Reading the snapshot](#reading-the-snapshot)) is enough to confirm the node came up.
 
 ## Configuration keys
 
@@ -34,29 +34,29 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 
 ### Authentication and grants
 
-| Key                                                                 | Meaning                                                                                                                     |
-| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| [`controlKeys`](../packages/node/src/control-plane/types.ts)        | Trusted issuer public keys: issuer, key ID, algorithm and the clients and nodes each key may vouch for. See rotation below. |
-| [`verifier`](../packages/node/src/control-plane/types.ts)           | Verifies a credential's signature with the configured key and returns only the signed claims bytes.                         |
-| [`decodeCredential`](../packages/node/src/control-plane/types.ts)   | Splits a bearer credential into its claims bytes and key ID without trusting it.                                            |
-| [`isOperator`](../packages/node/src/control-plane/types.ts)         | Decides whether a bearer is the operator, which alone may drain. Keep it separate from client credentials.                  |
-| [`execTokenKey`](../packages/node/src/control-plane/types.ts)       | The per-node secret that signs and verifies lease-bound exec tokens. At least 32 bytes. See rotation below.                 |
-| [`execVerbs`](../packages/node/src/control-plane/types.ts)          | Selects the data-plane verbs granted for a kind, class and client. Clients never pick their own verbs.                      |
-| [`hasMaintenanceGrant`](../packages/node/src/node-service/types.ts) | Decides whether a client holds the separate maintenance grant that `gc` requires, checked on each call.                     |
-| [`allowedEnv`](../packages/node/src/node-service/types.ts)          | The environment names a sandbox may receive. The node re-checks the list; no credential belongs in it.                      |
+| Key                                                                 | Meaning                                                                                                     |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [`controlKeys`](../packages/node/src/control-plane/types.ts)        | Trusted issuer public keys, one entry per key. See [Key shapes](#key-shapes) and rotation below.            |
+| [`verifier`](../packages/node/src/control-plane/types.ts)           | Verifies a credential's signature with the configured key and returns only the signed claims bytes.         |
+| [`decodeCredential`](../packages/node/src/control-plane/types.ts)   | Splits a bearer credential into its claims bytes and key ID without trusting it.                            |
+| [`isOperator`](../packages/node/src/control-plane/types.ts)         | Decides whether a bearer is the operator, which alone may drain. Keep it separate from client credentials.  |
+| [`execTokenKey`](../packages/node/src/control-plane/types.ts)       | The per-node secret that signs and verifies lease-bound exec tokens. At least 32 bytes. See rotation below. |
+| [`execVerbs`](../packages/node/src/control-plane/types.ts)          | Selects the data-plane verbs granted for a kind, class and client. Clients never pick their own verbs.      |
+| [`hasMaintenanceGrant`](../packages/node/src/node-service/types.ts) | Decides whether a client holds the separate maintenance grant that `gc` requires, checked on each call.     |
+| [`allowedEnv`](../packages/node/src/node-service/types.ts)          | The environment names a sandbox may receive. The node re-checks the list; no credential belongs in it.      |
 
 ### Runtime, backends and recovery
 
-| Key                                                                   | Meaning                                                                                                                                      |
-| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`resolveBackend`](../packages/node/src/node-service/types.ts)        | Returns the isolation backend that owns a flavour and class, including for recovery and GC of older grants. Return one object per mechanism. |
-| [`describeDataPlane`](../packages/node/src/node-service/types.ts)     | Supplies the sandbox root, verified toolchains and implemented verbs for a flavour and class.                                                |
-| [`runtimeOptions`](../packages/node/src/node-service/types.ts)        | Optional per-lease backend options: the image and the remaining workspace storage.                                                           |
-| [`liveLeaseIds`](../packages/node/src/node-service/types.ts)          | Optional authoritative inventory override. Never return an empty set to hide a failed listing.                                               |
-| [`inventoryTimeoutMs`](../packages/node/src/node-service/types.ts)    | Per-backend bound for live-unit discovery. The default is 35 seconds; do not lower it below the backend's management timeout.                |
-| [`unconfirmedGraceS`](../packages/node/src/control-plane/types.ts)    | Age after which an unbound grant is released and create-inventory doubt ends. The default is 60 seconds.                                     |
-| [`workspaceReuse`](../packages/node/src/node-service/types.ts)        | Cross-lease workspace reuse: `off` (default), `revalidate-only` or `on`.                                                                     |
-| [`workspaceReuseStorage`](../packages/node/src/node-service/types.ts) | Storage isolation gate for reuse. Absent means report mode, where reuse is allowed.                                                          |
+| Key                                                                   | Meaning                                                                                                                                                                                                                   |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`resolveBackend`](../packages/node/src/node-service/types.ts)        | Returns the isolation backend that owns a flavour and class, including for recovery and GC of older grants. Return one object per mechanism.                                                                              |
+| [`describeDataPlane`](../packages/node/src/node-service/types.ts)     | Supplies the sandbox root, verified toolchains, implemented verbs and two optional limits for a flavour and class. See [Key shapes](#key-shapes).                                                                         |
+| [`runtimeOptions`](../packages/node/src/node-service/types.ts)        | Optional per-lease backend options: the image and a callback for the remaining workspace storage. See [Key shapes](#key-shapes).                                                                                          |
+| [`liveLeaseIds`](../packages/node/src/node-service/types.ts)          | Optional authoritative inventory override. Never return an empty set to hide a failed listing.                                                                                                                            |
+| [`inventoryTimeoutMs`](../packages/node/src/node-service/types.ts)    | Per-backend bound for live-unit discovery. The default is 35 seconds; do not lower it below the backend's management timeout.                                                                                             |
+| [`unconfirmedGraceS`](../packages/node/src/control-plane/types.ts)    | Age after which an unbound grant is released and create-inventory doubt ends. The default is 60 seconds. Do not set it below the backend's management timeout; see [After an unclean restart](#after-an-unclean-restart). |
+| [`workspaceReuse`](../packages/node/src/node-service/types.ts)        | Cross-lease workspace reuse: `off` (default), `revalidate-only` or `on`.                                                                                                                                                  |
+| [`workspaceReuseStorage`](../packages/node/src/node-service/types.ts) | Storage isolation gate for reuse. Absent means report mode, where reuse is allowed. See [Key shapes](#key-shapes).                                                                                                        |
 
 ### Retention
 
@@ -74,8 +74,8 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 | [`bodyMinBytesPerSecond`](../packages/node/src/data-plane/types.ts)    | Minimum sustained sync-apply body rate once the grace ends. The default is 1 MiB/s.                                |
 | [`bodyRateGraceMs`](../packages/node/src/data-plane/types.ts)          | Grace before the rate floor applies. The default is 5 seconds.                                                     |
 | [`readDeadlineMs`](../packages/node/src/data-plane/types.ts)           | Time allowed separately for a request header and for body framing. The default is 60 seconds.                      |
-| [`eventPageSize`](../packages/node/src/control-plane/types.ts)         | Events returned per page of a `sandbox.events` stream.                                                             |
-| [`pollMs`](../packages/node/src/control-plane/types.ts)                | Polling interval for event streams and the admission scheduler.                                                    |
+| [`eventPageSize`](../packages/node/src/control-plane/types.ts)         | Events returned per page of a `sandbox.events` stream. The default is 64.                                          |
+| [`pollMs`](../packages/node/src/control-plane/types.ts)                | Polling interval for event streams and the default admission scheduler. The default is 250 milliseconds.           |
 | [`maxStreamS`](../packages/node/src/control-plane/types.ts)            | Optional maximum lifetime of one event stream, in seconds.                                                         |
 | [`maxStreamsPerClient`](../packages/node/src/control-plane/types.ts)   | Concurrent event streams per client before `TOO_MANY_REQUESTS`. The default is 8.                                  |
 
@@ -83,39 +83,65 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 
 `admission` is the nested object on `NodeServiceDependencies`. The node supplies `databasePath`, `epochSeconds`, `snapshot` and `activeLeaseCount` itself, so they are not configurable here. Provide measured gate inputs, not a verdict: the node owns the thresholds and the acquire queue.
 
-| Key                                                                                 | Meaning                                                                                                   |
-| ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| [`admission`](../packages/node/src/control-plane/types.ts)                          | Groups the node's admission settings, detailed in the rows below.                                         |
-| [`admission.catalogue`](../packages/node/src/admission.ts)                          | The offered kinds, classes and flavours. The node narrows it to what a backend can provision.             |
-| [`admission.gateInputs`](../packages/node/src/admission.ts)                         | Returns fresh load, host memory, swap and guard measurements on every admission evaluation.               |
-| [`admission.thresholds`](../packages/node/src/admission.ts)                         | Node-owned limits: host memory reserve, load, swap and the optional disk, inode, power and thermal gates. |
-| [`admission.scheduler`](../packages/node/src/admission.ts)                          | Optional wait and wake clock for the queue. The default polls every 250 milliseconds.                     |
-| [`admission.priorityCap`](../packages/node/src/admission.ts)                        | The highest priority a client may use. The v1 default is zero.                                            |
-| [`admission.activeLeaseLimit`](../packages/node/src/admission.ts)                   | Maximum active leases per client.                                                                         |
-| [`admission.hostFacts`](../packages/node/src/admission.ts)                          | Host facts for the configured disk, inode, power and thermal gates. Required when one is set.             |
-| [`admission.onMeasurementError`](../packages/node/src/admission.ts)                 | Called when a gate measurement fails. Alert on it.                                                        |
-| [`admission.maxPending`](../packages/node/src/admission.ts)                         | Most acquires queued at once across all clients. The default is 1024.                                     |
-| [`admission.maxPendingPerClient`](../packages/node/src/admission.ts)                | Most acquires one client may have queued at once. The default is 64.                                      |
-| [`admission.pool`](../packages/node/src/admission-service.ts)                       | The pool name that leases are accounted against.                                                          |
-| [`admission.selectSlot`](../packages/node/src/admission-service.ts)                 | Chooses the slot for a granted class and flavour.                                                         |
-| [`admission.poolTotals`](../packages/node/src/control-plane/types.ts)               | The pool's total slots, memory and CPU quota.                                                             |
-| [`admission.unmeasuredCommitmentsGiB`](../packages/node/src/control-plane/types.ts) | Optional host memory committed outside the gate measurements.                                             |
+| Key                                                                                 | Meaning                                                                                                                                                  |
+| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`admission`](../packages/node/src/control-plane/types.ts)                          | Groups the node's admission settings, detailed in the rows below.                                                                                        |
+| [`admission.catalogue`](../packages/node/src/admission.ts)                          | The offered kinds, classes and flavours. The node narrows it to what a backend can provision.                                                            |
+| [`admission.gateInputs`](../packages/node/src/admission.ts)                         | Returns fresh load, host memory, swap and guard measurements on every admission evaluation.                                                              |
+| [`admission.thresholds`](../packages/node/src/admission.ts)                         | Node-owned limits: host memory reserve, load, swap and the optional disk, inode, power and thermal gates. See [Key shapes](#key-shapes).                 |
+| [`admission.scheduler`](../packages/node/src/admission.ts)                          | Optional wait and wake clock for the queue. The default polls every `pollMs`, 250 milliseconds unless set.                                               |
+| [`admission.priorityCap`](../packages/node/src/admission.ts)                        | Required function from a client to the highest priority it may use, an integer from 0 to 3. The node supplies no default; see [Key shapes](#key-shapes). |
+| [`admission.activeLeaseLimit`](../packages/node/src/admission.ts)                   | Required maximum of active leases per client, a non-negative integer. A client at the limit is refused with `ClientQuotaExceeded`.                       |
+| [`admission.hostFacts`](../packages/node/src/admission.ts)                          | Host facts for the configured disk, inode, power and thermal gates. Required when one is set. See [Key shapes](#key-shapes).                             |
+| [`admission.onMeasurementError`](../packages/node/src/admission.ts)                 | Called when a gate measurement fails. Alert on it.                                                                                                       |
+| [`admission.maxPending`](../packages/node/src/admission.ts)                         | Most acquires queued at once across all clients. The default is 1024.                                                                                    |
+| [`admission.maxPendingPerClient`](../packages/node/src/admission.ts)                | Most acquires one client may have queued at once. The default is 64.                                                                                     |
+| [`admission.pool`](../packages/node/src/admission-service.ts)                       | The pool name that leases are accounted against.                                                                                                         |
+| [`admission.selectSlot`](../packages/node/src/admission-service.ts)                 | Chooses the slot for a granted class and flavour.                                                                                                        |
+| [`admission.poolTotals`](../packages/node/src/control-plane/types.ts)               | The pool's total slots, memory and CPU quota.                                                                                                            |
+| [`admission.unmeasuredCommitmentsGiB`](../packages/node/src/control-plane/types.ts) | Optional host memory committed outside the gate measurements.                                                                                            |
 
 A request that would have to wait is refused at once with `ConcurrencyCap` when a queue bound is full, whatever check failed first. The per-client bound is checked before the node-wide bound, and the `detail` is `ClientAcquireQueueFull` or `AcquireQueueFull`. Clients must not depend on the detail strings. Requests granted or refused without waiting do not count against either bound. Both keys must be non-negative integers, and a bound of zero refuses every request that would have to wait. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
+### Key shapes
+
+These are the nested shapes the tables above only name. The source file for each is linked, and `test/operator-guide.test.ts` checks the top-level keys, not these fields.
+
+- **`admission.thresholds`** ([`AdmissionThresholds`](../packages/node/src/admission-gates.ts)). Invalid values throw `TypeError` at construction.
+  - Required: `hostMemoryReserveGiB` (finite, at least 0), `maxLoad1` (finite, at least 0) and `maxSwapPct` (0 to 100).
+  - Optional gates: `minDiskGiB` (refuses with `DiskLow`), `minInodesPct` (0 to 100, `InodesLow`), `requireAc` (boolean, `OnBattery`) and `maxThermal` (`nominal`, `fair`, `serious` or `critical`, `ThermalHigh`). A gate that is left unset is not evaluated.
+- **`admission.hostFacts`** returns `freeDiskGiB`, `freeInodesPct`, `onAc` and `thermal`. `onAc` and `thermal` may be absent. It is required when any optional gate is set; construction throws without it. A call that throws, or returns facts that fail validation, fails closed: the request is refused with the first configured gate's reason. Absent `thermal` fails a configured `maxThermal` with `ThermalHigh`, and absent `onAc` fails `requireAc` with `OnBattery`.
+- **`admission.priorityCap(client)`** is called for every eligible acquire. The effective priority is the lower of the request's priority and the returned cap. The contract says a client with no configured cap is capped at zero ([§3.3](contracts/sandbox-v1.md#33-lease-procedures)), but the node does not supply that default: your function must return `0` for such clients. A return that is not an integer from 0 to 3, or a throw, fails the acquire as a provider failure.
+- **`controlKeys`** is a list of [`ControlCredentialKey`](../packages/node/src/credentials.ts) entries: `issuer`, `keyId`, `algorithm` (`EdDSA`, `ES256`, `ES384`, `ES512`, `PS256`, `PS384`, `PS512`, `RS256`, `RS384` or `RS512`), `clients` and `nodes`. The last two list the client and node names the key may vouch for. Give a replacement key a new `keyId`.
+- **`describeDataPlane(flavour, classId)`** returns [`NodeServiceDataPlaneConfig`](../packages/node/src/node-service/types.ts): `root` (absolute sandbox path), `toolchains`, `implementedVerbs`, and two optional fields.
+  - `prepareNetwork` is `none` or `registry`. It takes effect as `registry` only when the class's own `network.prepare` is also `registry`; otherwise the node uses `none`. Leave it unset unless dependency preparation needs the registry.
+  - `transferMaxBytes` lowers the per-transfer limit for that lease. It can never raise it above the contract maximum of 512 MiB.
+- **`runtimeOptions(lease)`** may return `image`, which must be on the backend's allowlist and can be omitted only when the allowlist has one entry, and `workspaceStorageRemaining`, a callback returning `{ bytes, entries }` that the backend reads before each workspace installation.
+- **`workspaceReuseStorage(flavour, classId)`** returns `{ required, limit }` or `undefined`. `limit` is `enforced`, `separated`, `unenforced` or `undefined`. Reuse is skipped for the lease only when `required` is true and `limit` is neither `enforced` nor `separated`; returning `undefined` allows reuse.
+
 ## Upgrade
 
-1. Drain: start no new work on the old build. Have the operator drain the node (or restart it with `initialDraining`) and let running leases finish or expire. Check `health()` and the snapshot.
+1. Drain: start no new work on the old build. Have the operator drain the node (or restart it with `initialDraining`) and let running leases finish or expire. Check `health()`, which reports `draining` once the drain has taken effect, and the snapshot.
 2. Stop every writer: the service, the sweeper and any backup job.
 3. Take an offline, byte-for-byte copy of the whole state directory, including the lease database with its `-wal`, `-shm` and journal sidecars. Verify the copy and record which build it belongs to. The new build migrates the lease database in place on its first start, and the migration is forward-only, so this copy is the only schema-downgrade path.
 4. Check out the new release and run `bun install`. Compare the new `NodeServiceDependencies` against your configuration: a new required key fails typecheck in the embedder.
-5. Start the node with its previous routing still disabled. Confirm startup recovery finished, `health()` reports `ready`, and the snapshot counters and phase timings are sane. Then enable traffic for a small cohort before the rest.
+5. Start the node with its previous routing still disabled. Confirm startup recovery finished, `health()` reports `ready: true` (see [Reading health](#reading-health)), and the snapshot counters and phase timings are sane. Then enable traffic for a small cohort before the rest.
 
 ## Rollback
 
 Switch the embedder's routing for new work back to the previous execution path first; cell never falls back to weaker isolation. Rolling back the binary is a different matter because the lease schema is forward-only. An older build refuses a migrated database with `schema-newer-than-build`, and `createNodeService` rejects, so neither transport starts.
 
 Do not delete the database to get past that refusal, and do not copy the pre-upgrade copy over current state: it is stale and can resurrect ended leases or free slots that were retired afterwards. Keep routing on the previous path, preserve the migrated state, and follow [rollback-and-dr.md](runbooks/rollback-and-dr.md) for a clean rebuild or, if sign-off makes it unavoidable, a serving downgrade. A serving downgrade requires invalidating every grant the restored image could revive, which means rotating the exec key and the control credentials as in the next sections.
+
+## After an unclean restart
+
+A node that crashed, or was stopped with leases running, can leave units behind. A started node is not a finished inventory: `createNodeService` still resolves when a backend listing fails or times out, and a sweep that returns does not prove reconciliation happened. Use this order, and take the detail from the runbook's incident procedure and its steps for reconciling from backend inventory in [rollback-and-dr.md](runbooks/rollback-and-dr.md):
+
+1. Read `health()` and the snapshot. A nonzero `orphanUnits` means startup found units with no active lease after reconciliation; a nonzero `leakedSlots` means capacity is held back.
+2. Keep calling `service.control.sweep()` on its schedule. Each sweep retries reconciliation and frees a slot only when the backend's evidence is complete and does not list the unit.
+3. Leave the old grants alone for the settle window, `unconfirmedGraceS` (60 seconds by default). A grant that had not bound its exec verbs may have a container create still in flight from the previous process, so a listing that omits the unit is not proof of absence until the window has passed. Do not shorten the window below the backend's management timeout (30 seconds for the Linux listing). The window is a time fence, not a cross-process one.
+4. Never return an empty set from `liveLeaseIds` to hide a failed listing. A unit the listing still shows keeps its capacity reserved. cell never removes a listed lease unit, so fence the scope and have a backend operator remove it.
+5. Do not start a node, even on a copy of the state, with a backend pointed at the original backend scope: startup reclaim can remove dependency-fetch containers there and end rows.
 
 ## GC retention
 
@@ -142,9 +168,30 @@ To revoke immediately, for example after a suspected leak, remove the key first 
 
 Never put a credential in `allowedEnv`, a log line or an error message.
 
+## Reading health
+
+`service.health()` resolves to `{ live, ready }`, plus a `reason` whenever `ready` is false. It is advisory: it does not gate requests. Use it as a readiness check and as the post-upgrade check. It runs these checks in order, and the first one that fails sets the reason. A drain or shutdown that begins while a backend probe is waiting is picked up on the same call.
+
+| `reason`                | `live` | Meaning and action                                                                                                                                                                                                                                            |
+| ----------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `closed`                | false  | `service.close()` has begun. Expected during shutdown. A closed service does not reopen; if this is unexpected, read `onDiagnostic` and `onLog` output, then start a new process.                                                                             |
+| `state-unavailable`     | true   | The lease database failed its probe: the schema no longer matches, or the writer lock could not be taken for a test write that is always rolled back. Check disk space, permissions and anything else holding the database. Never delete it; see the runbook. |
+| `disabled`              | true   | The embedder's `admission.catalogue()` reports `enabled: false`. This is the embedder's switch, not a node fault. Re-enable it there and call `service.control.wake()`.                                                                                       |
+| `draining`              | true   | The node is draining, from `initialDraining`, the operator's drain call or the catalogue. Expected during an upgrade. Resume with the operator's drain call; the drain flag is process-local, so a restart returns to `initialDraining`.                      |
+| `backend-unavailable`   | true   | No offered flavour and class resolves to a backend that can provision and whose probe reports available. Check the backend (rootless Podman, storage root, pinned image) and `resolveBackend`. See the note on probe timing below.                            |
+| `backend-probe-running` | true   | A backend probe did not finish inside the scrape budget. Scrape again; if it persists the backend is slow or hung, so check its management commands.                                                                                                          |
+
+Notes:
+
+- `ready: true` means the lease database passes its probe, the node is enabled and not draining, and at least one offered flavour and class has a backend that probes available. It does not mean every flavour is available, and it says nothing about inventory reconciliation; see [After an unclean restart](#after-an-unclean-restart).
+- `backend-unavailable` is also reported when no class is offered (a class whose runtime network is not `none`, or a flavour without a provisionable backend), and when `resolveBackend` or the catalogue throws. The probe error is never surfaced.
+- Probe timing is fixed and not a `NodeServiceDependencies` key. A backend verdict, positive or negative, is reused for 60 seconds, so after fixing a backend allow up to a minute before `ready` returns. One scrape waits at most 3 seconds for a probe, so give a readiness check a timeout above that. The probe itself is never cancelled; a probe stuck past five scrape deadlines is replaced, with at most three in flight per backend.
+- The database write probe is cached for one second.
+- Backend identity for probing is object identity: return the same backend object from `resolveBackend` while the mechanism is unchanged. A new object starts without probe state.
+
 ## Reading the snapshot
 
-`service.snapshot()` returns the process-local, cumulative observations of a running node. Reading it does not probe a backend and does not reset anything, so you can scrape it as often as you like. It resets only when the process restarts. Pair it with `service.health()`, which reports advisory liveness and readiness and does not gate requests.
+`service.snapshot()` returns the process-local, cumulative observations of a running node. Reading it does not probe a backend and does not reset anything, so you can scrape it as often as you like. It resets only when the process restarts. Pair it with `service.health()` (see [Reading health](#reading-health)), which reports advisory liveness and readiness and does not gate requests.
 
 The snapshot has two parts.
 

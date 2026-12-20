@@ -218,6 +218,18 @@ test("the configured deadline aborts staging before publication", async () => {
   }
 }, 4_000);
 
+// Kills: dropping the staging deadline check in resolveBackendSettings (or validating only the
+// inspection deadline), so a zero, negative, fractional or NaN staging timeout is accepted at
+// construction; the harness then resolves instead of rejecting with the staging deadline message.
+test.each([0, -1, 1.5, Number.NaN])(
+  "rejects a staging timeout of %s at construction",
+  async (timeout) => {
+    expect(await rejectionReason(harness({ workspaceStagingTimeoutMs: timeout }))).toContain(
+      "workspace staging deadline must be a positive integer",
+    );
+  },
+);
+
 // The configured staging deadline, sized so a slow hosted runner can spawn the
 // helper and reach the ready byte within it (300 ms was observed too short on a
 // hosted macOS runner).

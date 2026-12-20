@@ -31,7 +31,7 @@ const ALLOCATION_CHUNKS =
  * the cgroup OOM killer takes the large child, while the small outer shell survives to print
  * the unit's own cgroup evidence in the same exec.
  */
-const WORKLOAD = [
+export const MEMORY_EXHAUST_SCRIPT = [
   "cat > /workspace/memory-allocate <<'INNER'",
   `for i in {1..${String(ALLOCATION_CHUNKS)}}; do`,
   `  printf -v "x$i" '%*s' ${String(ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes)} ''`,
@@ -69,7 +69,7 @@ async function tryRun(
 
 export async function runMemoryExhaust(harness: AdversarialHarness): Promise<MemoryExhaustResult> {
   await harness.start(LEASE, "check", limits);
-  const result = await tryRun(harness, LEASE, WORKLOAD);
+  const result = await tryRun(harness, LEASE, MEMORY_EXHAUST_SCRIPT);
   const output = result === undefined ? "" : text(result.stdout);
   // The sibling starts only after the workload is over, in its own cgroup with its own limits.
   await harness.start(SIBLING_LEASE, "check", limits);
