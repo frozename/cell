@@ -42,8 +42,12 @@ Supply these groups of `NodeServiceDependencies`:
 | Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
 | Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
 
-Concurrent sync bodies from one client are limited to a share of the node budget, and stalled
-bodies are cut off below a minimum transfer rate.
+Concurrent sync bodies from one client are limited to a share of the node budget, first
+reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
+budget and the largest single transfer (capped at the budget), so one maximal upload always fits.
+An explicit share below a body's size refuses that body. Stalled bodies are cut off below a minimum
+transfer rate. A `sync-apply` naming an unknown plan, or arriving while the workspace could not be
+admitted, is refused before its body is read; admission is checked again after the body.
 
 `resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
 well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible
