@@ -68,6 +68,7 @@
         "@cell/backends": "workspace:*",
         "@cell/contract": "workspace:*",
         "@cell/executor": "workspace:*",
+        "zod": "4.6.6",
       },
     },
     "packages/sdk": {

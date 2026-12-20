@@ -404,9 +404,11 @@ export function run(
 
 export function refused(
   reply: Reply,
-  code: "lease_invalid" | "preempted" | "reject" | "unavailable",
+  code: "lease_invalid" | "preempted" | "quota" | "reject" | "unavailable",
 ): void {
-  expect(reply.sshExit).toBe(code === "lease_invalid" || code === "reject" ? 65 : 69);
+  expect(reply.sshExit).toBe(
+    code === "lease_invalid" || code === "reject" || code === "quota" ? 65 : 69,
+  );
   expect(decodeDataPlaneError(reply.stderr, reply.sshExit)).toMatchObject({ code });
   expect(reply.stderr).not.toContain("@@SANDBOX-RC");
 }

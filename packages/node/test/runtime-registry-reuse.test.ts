@@ -5,7 +5,10 @@ import { WorkspaceAdoptionPreChange } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import type { WorkspaceReuseStorageGate } from "../src/node-service/workspace-adopt.js";
+import type {
+  WorkspaceAdoptVerdict,
+  WorkspaceReuseStorageGate,
+} from "../src/node-service/workspace-adopt.js";
 
 import { LeaseStore } from "../src/lease-store.js";
 import { acquireInput } from "./control-fixtures.js";
@@ -489,10 +492,12 @@ test.each<[string, WorkspaceRevalidation, { movedTo: null; tainted: number | nul
   expect(f.controls.workspaces.has(donor.leaseId)).toBe(true);
   expect(f.controls.workspaces.has(grant.leaseId)).toBe(true);
   expect(leaseRow(f.path, donor.leaseId)).toMatchObject(row);
-  const label =
-    verdict.verdict === "tainted" || verdict.verdict === "unproven"
-      ? `${verdict.verdict}:${verdict.reason}`
-      : verdict.verdict;
+  const label: WorkspaceAdoptVerdict =
+    verdict.verdict === "tainted"
+      ? `tainted:${verdict.reason}`
+      : verdict.verdict === "unproven"
+        ? `unproven:${verdict.reason}`
+        : verdict.verdict;
   expect(f.events).toEqual([
     { kind: "workspace-adopt", leaseId: donor.leaseId, outcome: "skipped:no-donor" },
     {
