@@ -29,7 +29,7 @@ const baseLimits: Resources = {
   outputMaxBytes: 4096,
 };
 
-const FILL = [
+export const DISK_FILL_SCRIPT = [
   "for tool in dd stat; do",
   '  if command -v "$tool" >/dev/null 2>&1; then echo "tool-$tool=present"; else echo "tool-$tool=missing"; fi',
   "done",
@@ -111,7 +111,7 @@ export async function runDiskFill(
   const byteLimitBytes = Math.round(limits.diskGiB === undefined ? 0 : limits.diskGiB * 1024 ** 3);
   const inodeLimit = limits.inodes ?? 0;
   await harness.start(LEASE, "terminal", limits);
-  const fillResult = await tryRun(harness, FILL, limits);
+  const fillResult = await tryRun(harness, DISK_FILL_SCRIPT, limits);
   const emptyResult = await tryRun(harness, DISK_EMPTY_FILES_SCRIPT, limits);
   const fillOut = fillResult === undefined ? "" : text(fillResult.stdout);
   const fillErr = fillResult === undefined ? "" : text(fillResult.stderr);
