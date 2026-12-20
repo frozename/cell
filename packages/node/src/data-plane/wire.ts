@@ -188,33 +188,64 @@ function stringEnd(text: string, start: number, delimiter: RegExp): number {
   throw new TypeError("Invalid JSON string");
 }
 
-/** Call only after JSON.parse has checked grammar; track decoded names, not raw spellings. */
+// Legitimate headers nest at most four levels deep; the margin is for additive schema growth.
+export const maxJsonDepth = 8;
+
+type Scan = {
+  readonly json: string;
+  readonly outerOnly: boolean;
+  readonly scopes: (Set<unknown> | undefined)[];
+  readonly token: RegExp;
+  readonly delimiter: RegExp;
+};
+
+function openScope(scan: Scan, opener: string): boolean {
+  const { scopes, outerOnly } = scan;
+  if (scopes.length >= maxJsonDepth) return false;
+  scopes.push(opener === "{" && (!outerOnly || scopes.length === 0) ? new Set() : undefined);
+  return true;
+}
+
+function recordKey(scan: Scan, start: number): boolean {
+  const end = stringEnd(scan.json, start, scan.delimiter);
+  scan.token.lastIndex = end;
+  const scope = scan.scopes.at(-1);
+  if (scope === undefined || !isMember(scan.json, end)) return true;
+  const key: unknown = JSON.parse(scan.json.slice(start, end));
+  if (scope.has(key)) return false;
+  scope.add(key);
+  return true;
+}
+
+function visit(scan: Scan, match: RegExpExecArray): boolean {
+  switch (match[0]) {
+    case "{":
+    case "[":
+      return openScope(scan, match[0]);
+    case "}":
+    case "]":
+      scan.scopes.pop();
+      return true;
+    default:
+      return recordKey(scan, match.index);
+  }
+}
+
+/**
+ * Call only after JSON.parse has checked grammar; track decoded names, not raw spellings.
+ * Returns false for a duplicate name or for nesting deeper than maxJsonDepth, so the
+ * scope stack, and the key sets it holds, stay bounded whatever the input.
+ */
 export function uniqueJsonKeys(json: string, outerOnly: boolean): boolean {
-  const stack: (Set<unknown> | undefined)[] = [];
-  const token = /["{}[\]]/g;
-  const delimiter = /["\\]/g;
-  for (let match = token.exec(json); match !== null; match = token.exec(json)) {
-    switch (match[0]) {
-      case "{":
-        stack.push(!outerOnly || stack.length === 0 ? new Set() : undefined);
-        break;
-      case "[":
-        stack.push(undefined);
-        break;
-      case "}":
-      case "]":
-        stack.pop();
-        break;
-      default: {
-        const end = stringEnd(json, match.index, delimiter);
-        token.lastIndex = end;
-        const object = stack.at(-1);
-        if (object === undefined || !isMember(json, end)) break;
-        const key: unknown = JSON.parse(json.slice(match.index, end));
-        if (object.has(key)) return false;
-        object.add(key);
-      }
-    }
+  const scan: Scan = {
+    json,
+    outerOnly,
+    scopes: [],
+    token: /["{}[\]]/g,
+    delimiter: /["\\]/g,
+  };
+  for (let match = scan.token.exec(json); match !== null; match = scan.token.exec(json)) {
+    if (!visit(scan, match)) return false;
   }
   return true;
 }
