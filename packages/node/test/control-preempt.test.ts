@@ -91,7 +91,6 @@ test.each(["check", "build"] as const)(
     using db = new Database(f.path);
     expect(kinds(db, granted.leaseId)).toEqual([
       { kind: "acquire", reason: null },
-      { kind: "renew", reason: null },
       { kind: "preempt", reason: null },
       { kind: "cleaned", reason: null },
     ]);

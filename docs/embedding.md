@@ -94,8 +94,10 @@ the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain` and
 `events`. Each takes `{ bearer, input }`; `events` also takes an abort signal. Enforce the
 [§3 transport and SSE framing](contracts/sandbox-v1.md#3-control-plane), rate-limit `acquire` and
-cap concurrent SSE streams per authenticated client. Keep operator authorization for `drain`
-separate from client credentials.
+cap concurrent SSE streams per authenticated client. The node also enforces
+`maxStreamsPerClient` (default 8) and answers an over-limit `events` call with
+`TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
+authorization for `drain` separate from client credentials.
 
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
 must never be exposed to clients. It rechecks eligibility inside the same write transaction

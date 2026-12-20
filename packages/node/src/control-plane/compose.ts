@@ -7,7 +7,7 @@ import { createScheduler } from "../admission-scheduler.js";
 import { createAdmissionWithStore } from "../admission-service.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
 import { createAuth, internalError } from "./auth.js";
-import { createEventWake, eventsHandler } from "./events.js";
+import { createEventSlots, createEventWake, eventsHandler } from "./events.js";
 import { createLifecycle, leaseHandlers, preemptHandler } from "./leases.js";
 import { createCatalogue, offerDrainHandlers } from "./offer-drain.js";
 
@@ -89,6 +89,7 @@ export function prepareControlPlane(deps: ControlPlaneDependencies): Prepared {
     pageSize: positiveInt(deps.eventPageSize ?? 64),
     pollMs: positiveInt(deps.pollMs ?? 250),
     ...(deps.maxStreamS === undefined ? {} : { maxStreamS: positiveInt(deps.maxStreamS) }),
+    slots: createEventSlots(positiveInt(deps.maxStreamsPerClient ?? 8)),
     wake: createEventWake(),
     closed: closed.signal,
   };
