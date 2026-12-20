@@ -166,6 +166,22 @@ test("an aborted launch never reaches Podman", async () => {
   }
 });
 
+// Kills: spawnLease's launch-failure path stops removing the client env file, so an aborted launch leaves it in the state root.
+test("an aborted launch removes the client env file it wrote", async () => {
+  const state = await harness();
+  try {
+    const unit = await createLease(state, "terminal");
+    const abort = new AbortController();
+    const child = unit.spawn(spawnOptions({ env: { CI: "1" }, signal: abort.signal }));
+    abort.abort();
+    expect(await rejectionReason(child)).toContain("invocation cancelled before launch");
+    expect(await readdir(join(state.root, "exec-env"))).toEqual([]);
+    expect(await podmanArgs(state)).not.toContain("\nexec\n");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: check/build per-exec or whole-unit kill uses invocation stop or removal instead of reaping.
 test.each(["check", "build"] as const)(
   "%s stops at unit scope with and without an exec ID",
