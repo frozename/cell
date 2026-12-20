@@ -74,6 +74,8 @@ test("a client's reservations never exceed an explicit cap, first included", () 
 });
 
 // Kills: a default share that admits a second body from the same client, or one below a maximal single upload.
+// The 1 GiB budget (half equals MAX_TRANSFER_BYTES) pins the second-body refusal; the 600 MiB budget
+// discriminates the new default, since half of it is below MAX_TRANSFER_BYTES and only the min(budget, MAX) term admits the upload.
 test("the default share fits one maximal upload and stops a second concurrent body", () => {
   const budget = 1024 * 1024 * 1024;
   const first = reserveSyncBody("lease-1", "client", MAX_TRANSFER_BYTES, budget);
