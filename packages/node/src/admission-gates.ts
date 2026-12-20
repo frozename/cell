@@ -36,7 +36,8 @@ export type AdmissionPoolAccounting = {
 
 export type AdmissionEvaluation = AdmissionPoolAccounting & {
   requestedResources: Resources;
-  higherPriorityPending: boolean;
+  /** A function is evaluated only when the earlier pool checks pass. */
+  higherPriorityPending: boolean | (() => boolean);
   effectivePriority: AdmissionPriority;
   measurements: AdmissionGateInputs | null;
   thresholds: AdmissionThresholds;
@@ -113,12 +114,17 @@ function hostGate(input: AdmissionEvaluation): NodeSandboxRefusal | null {
   }
 }
 
+function higherPending({ higherPriorityPending }: AdmissionEvaluation): boolean {
+  return typeof higherPriorityPending === "function"
+    ? higherPriorityPending()
+    : higherPriorityPending;
+}
+
 function poolGate(input: AdmissionEvaluation): NodeSandboxRefusal | null {
   const { pool, requestedResources: r } = input;
   if (pool.usedGiB + r.memGiB > pool.memGiB) return "PoolMemoryExhausted";
   if (input.grantedCpuPct + r.cpuPct > pool.cpuQuotaPct) return "CpuQuotaExhausted";
-  if (pool.slots.used + 1 > pool.slots.total || input.higherPriorityPending)
-    return "ConcurrencyCap";
+  if (pool.slots.used + 1 > pool.slots.total || higherPending(input)) return "ConcurrencyCap";
   return null;
 }
 
@@ -138,16 +144,20 @@ function hostLoadGate(
   return hostGate(input);
 }
 
-function clientGate(input: AdmissionEvaluation): NodeSandboxRefusal | null {
+/** Fails closed: an unreadable or invalid count is over the limit. */
+export function withinClientLimit(count: number | (() => number), limit: number): boolean {
   try {
-    const count =
-      typeof input.activeLeaseCount === "function"
-        ? input.activeLeaseCount()
-        : input.activeLeaseCount;
-    return isCount(count) && count < input.activeLeaseLimit ? null : "ClientQuotaExceeded";
+    const active = typeof count === "function" ? count() : count;
+    return isCount(active) && active < limit;
   } catch {
-    return "ClientQuotaExceeded";
+    return false;
   }
+}
+
+function clientGate(input: AdmissionEvaluation): NodeSandboxRefusal | null {
+  return withinClientLimit(input.activeLeaseCount, input.activeLeaseLimit)
+    ? null
+    : "ClientQuotaExceeded";
 }
 
 /** The first refusal must follow the order in sandbox-v1 section 3.4. */

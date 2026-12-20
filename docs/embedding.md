@@ -42,6 +42,12 @@ Supply these groups of `NodeServiceDependencies`:
 | Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
 | Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
 
+Optional `admission.maxPending` (default 1024) and `admission.maxPendingPerClient` (default 64)
+bound queued acquires. An acquire that would have to queue beyond either bound is refused at once
+as `ConcurrencyCap`, with `detail` `AcquireQueueFull` or `ClientAcquireQueueFull`. Acquires that
+are granted or refused without waiting are not counted. The node bounds queue depth only: the
+transport still rate-limits acquire requests.
+
 Concurrent sync bodies from one client are limited to a share of the node budget, first
 reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
 budget and the largest single transfer (capped at the budget), so one maximal upload always fits:
