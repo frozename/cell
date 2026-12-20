@@ -140,6 +140,7 @@ test("one client's stalled bodies leave budget for another client", async () => 
     command: "sync-apply",
     chunks: [encode(line("sync-apply", { planId: "plan", bytes: tar.length }))],
     bodyBudgetBytes: 2 * tar.length,
+    bodyBudgetPerClientBytes: tar.length,
     readDeadlineMs: 5_000,
     eofAfterMs: 300,
   };
@@ -183,7 +184,7 @@ test("one client's stalled bodies leave budget for another client", async () => 
   expectStage6Refusal(stalledResult, "reject");
 });
 
-// Kills: applying the per-client share to a client's first reservation instead of the remaining budget.
+// Kills: a default per-client share below what one maximal upload needs, which would refuse a legitimate single body.
 test("a client's single body may still use the whole remaining budget", async () => {
   const result = await exchange({
     ...apply(tar),

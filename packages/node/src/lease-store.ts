@@ -12,6 +12,7 @@ import type { WorkspaceState } from "./workspace-state.js";
 import { SqliteDependencyCacheStore } from "./dependency-cache-store.js";
 import { LeaseActivityStore } from "./lease-activity.js";
 import { INSERT_LEASE_EVENT } from "./lease-events-sql.js";
+import { forgetEndedExecIds, forgetExecIds, recordRefusalEvent } from "./lease-retention.js";
 import {
   type ExpiryReason,
   isInteger,
@@ -31,7 +32,7 @@ import {
   pendingCleanup,
   readEvents,
   resolveCursor,
-  unconfirmedUnitIds,
+  unconfirmedUnits,
 } from "./lease-store-reader.js";
 import {
   ACQUIRE,
@@ -76,7 +77,6 @@ export class LeaseStore {
   private readonly workspaces: LeaseWorkspaceStore;
   private readonly onEvent: ((event: LeaseEvent) => void) | undefined;
 
-  /** Backend listing is optional until the node reconciler sweep supplies live lease IDs. */
   constructor(
     path: string,
     clock: () => number,
@@ -136,6 +136,7 @@ export class LeaseStore {
           this.db.run("UPDATE leases SET busy = 0 WHERE id = ? AND state = 'active'", [id]);
         }
       }
+      forgetEndedExecIds(this.db);
       const { transitions } = this.expire(now, null);
       for (const { id } of missing) {
         const event = this.endMissingUnit(id, now);
@@ -171,13 +172,19 @@ export class LeaseStore {
   }
 
   recordRefusal(client: string, reason: NodeSandboxRefusal): LeaseEvent {
-    const event = immediate(this.db, () =>
-      parseEvent(
-        this.db.query(INSERT_LEASE_EVENT).get(null, client, "refuse", reason, this.now(), null),
-      ),
-    );
-    this.publish([event]);
+    const now = this.now();
+    const event = recordRefusalEvent(this.db, client, reason, now);
+    // The outbox coalesces refusals, but the journal reports each attempt at its own time.
+    this.publish([{ ...event, atS: now }]);
     return event;
+  }
+
+  markUnitReplacement(id: string): void {
+    const changed = this.db.run(
+      "UPDATE leases SET unitReplacementAtS = ? WHERE id = ? AND state = 'active'",
+      [this.now(), id],
+    );
+    if (changed.changes !== 1) throw new Error("Cannot record a unit replacement");
   }
 
   private end(
@@ -197,6 +204,7 @@ export class LeaseStore {
     this.db.query(END_WORKSPACE).run({ id });
     this.db.query(RETAIN_VIEWS).run({ id });
     this.db.run("DELETE FROM dependency_views WHERE leaseId = ?", [id]);
+    forgetExecIds(this.db, id);
   }
 
   private endMissingUnit(id: string, now: number): LeaseEvent | undefined {
@@ -316,7 +324,8 @@ export class LeaseStore {
       if (verbs !== undefined && lease.grant?.execVerbs === undefined) {
         this.bindExecVerbs(id, verbs, now);
       }
-      events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
+      if (expiresAtS !== lease.expiresAtS)
+        events.push(this.emit({ ...lease, expiresAtS }, "renew", now));
       return { kind: "renewed", expiresAtS };
     });
   }
@@ -478,8 +487,8 @@ export class LeaseStore {
     return lookupLease(this.db, id);
   }
 
-  unconfirmedUnitIds(): string[] {
-    return unconfirmedUnitIds(this.db);
+  unconfirmedUnits(): StoredLease[] {
+    return unconfirmedUnits(this.db);
   }
 
   pendingCleanup(): StoredLease[] {

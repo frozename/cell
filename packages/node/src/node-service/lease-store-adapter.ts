@@ -133,6 +133,12 @@ export function createLeaseStoreAdapter(
   return {
     lookup: (id): DataPlaneLease | undefined =>
       closing.aborted ? undefined : describe(deps, store.lookupLease(id), registry),
+    precheck(operation, planId): "unavailable" | "reject" | undefined {
+      const { leaseId: id, exclusive, requiresReadyWorkspace: requiresReady } = operation;
+      if (closing.aborted || unavailable({ id, requiresReady, exclusive }, registry, activities))
+        return "unavailable";
+      return registry.get(id)?.hasSyncPlan(planId) === true ? undefined : "reject";
+    },
     begin,
   };
 }

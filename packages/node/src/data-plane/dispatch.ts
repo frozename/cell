@@ -128,6 +128,32 @@ function isRejection(outcome: Outcome): boolean {
   return !outcome.ok && (outcome.error.code === "reject" || outcome.error.code === "quota");
 }
 
+type Reservation = { readonly release: () => void } | { readonly refused: Outcome };
+
+// Refuse on cheap local state before any body byte is buffered or any budget is held.
+function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Authorized): Reservation {
+  if (args.verb !== "sync-apply") return { release: () => undefined };
+  const { exclusive, requiresReady } = workspacePolicy["sync-apply"];
+  const early = input.deps.leaseStore.precheck(
+    {
+      leaseId: auth.lease.id,
+      clientId: input.clientId,
+      exclusive,
+      requiresReadyWorkspace: requiresReady,
+    },
+    args.args.planId,
+  );
+  if (early !== undefined) return { refused: failure(errors[early]) };
+  const release = reserveSyncBody(
+    auth.lease.id,
+    input.clientId,
+    args.args.bytes,
+    input.deps.bodyBudgetBytes,
+    input.deps.bodyBudgetPerClientBytes,
+  );
+  return release === undefined ? { refused: failure(errors.bodyBudget) } : { release };
+}
+
 async function dispatch(
   input: HandleDataPlaneInput,
   pipe: RequestPipe,
@@ -152,24 +178,15 @@ async function dispatch(
     return observed(failure(errors.reject));
   }
   if (typeof args === "string") return observed(failure(errors[args]));
-  const release =
-    args.verb === "sync-apply"
-      ? reserveSyncBody(
-          auth.lease.id,
-          input.clientId,
-          args.args.bytes,
-          input.deps.bodyBudgetBytes,
-          input.deps.bodyBudgetPerClientBytes,
-        )
-      : undefined;
-  if (args.verb === "sync-apply" && release === undefined) return failure(errors.bodyBudget);
+  const reservation = reserveBody(input, args, auth);
+  if ("refused" in reservation) return observed(reservation.refused);
   try {
     const validated = await validateBody(pipe, args, auth.lease);
     if (typeof validated === "string") return observed(bodyFailure(input, validated));
     if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
     return observed(await operate(input, parsed.header, validated, auth, output));
   } finally {
-    release?.();
+    reservation.release();
   }
 }
 

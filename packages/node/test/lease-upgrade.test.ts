@@ -83,7 +83,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
     expect(projectRows(afterLeases, leaseColumns)).toEqual(projectRows(beforeLeases, leaseColumns));
     expect(projectRows(afterEvents, eventColumns)).toEqual(projectRows(beforeEvents, eventColumns));
     expect(afterLeases.map((row) => parseLease(row).id)).toEqual(
-      beforeLeases.map((row) => parseLease(row).id),
+      beforeLeases.map((row) => String(row["id"])),
     );
     expect(afterEvents.map((row) => parseEvent(row).id)).toEqual(
       beforeEvents.map((row) => parseEvent(row).id),
@@ -96,7 +96,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 // the leases table instead of adding columns, or losing the ownership trigger and
 // the reuse index on the way; the v11 purge backoff table is additive too.
 test("the reuse columns and purge backoff table arrive additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(11);
+  expect(LEASE_SCHEMA_VERSION).toBe(12);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -108,9 +108,15 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
     const columns = columnNames(check, "leases");
-    for (const column of ["movedTo", "adoptedAtS", "tainted", "needsRevalidation"]) {
+    for (const column of [
+      "movedTo",
+      "adoptedAtS",
+      "tainted",
+      "needsRevalidation",
+      "unitReplacementAtS",
+    ]) {
       expect(columns).toContain(column);
     }
     for (const row of tableRows(check, "leases")) {
@@ -122,6 +128,7 @@ test("the reuse columns and purge backoff table arrive additively", () => {
       expect(row["movedTo"]).toBeNull();
       expect(row["adoptedAtS"]).toBeNull();
       expect(row["needsRevalidation"]).toBeNull();
+      expect(row["unitReplacementAtS"]).toBeNull();
     }
     expect(
       check

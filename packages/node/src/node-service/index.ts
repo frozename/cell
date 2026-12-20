@@ -14,6 +14,7 @@ import { createHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
 import { createObservations } from "./observations.js";
 import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
+import { unitInventory } from "./unit-inventory.js";
 import { parseWorkspaceReuse } from "./workspace-provision.js";
 
 function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependencies["admission"] {
@@ -68,7 +69,6 @@ function openObservedStore(
 ): {
   logger: ReturnType<typeof createNodeLogger>;
   observations: ReturnType<typeof createObservations>;
-  observed: { live?: ReadonlySet<string> };
   stateOpened: () => void;
   store: LeaseStore;
 } {
@@ -80,30 +80,18 @@ function openObservedStore(
     deps.onWorkspaceAdopt?.bind(deps),
   );
   const stateOpened = observations.start("stateOpen");
-  const observed: { live?: ReadonlySet<string> } = {};
-  const list = deps.liveLeaseIds?.bind(deps);
-  const store = new LeaseStore(
-    deps.databasePath,
-    now,
-    list === undefined
-      ? undefined
-      : (): ReadonlySet<string> => {
-          observed.live = new Set(list());
-          return observed.live;
-        },
-    (event) => {
-      logger.event(event);
-    },
-  );
-  return { logger, observations, observed, stateOpened, store };
+  const store = new LeaseStore(deps.databasePath, now, undefined, (event) => {
+    logger.event(event);
+  });
+  return { logger, observations, stateOpened, store };
 }
 
 function countOrphanUnits(
-  live: ReadonlySet<string> | undefined,
+  live: ReadonlySet<string>,
   store: LeaseStore,
   observations: ReturnType<typeof createObservations>,
 ): void {
-  for (const id of live ?? []) {
+  for (const id of live) {
     if (store.lookupLease(id)?.state !== "active") observations.increment("orphanUnits");
   }
 }
@@ -112,33 +100,55 @@ function currentEpochSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-/**
- * An absent registry entry is no proof an isolation unit is gone: without a backend lister,
- * production crash orphans keep their slots reserved.
- *
- * Owns restart, workspace recovery and shutdown for one node database. */
+function inventoryLimits(deps: NodeServiceDependencies): {
+  createSettleS: number;
+  inventoryTimeoutMs: number;
+} {
+  const createSettleS = deps.unconfirmedGraceS ?? 60;
+  const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
+  if (
+    !Number.isSafeInteger(createSettleS) ||
+    createSettleS <= 0 ||
+    !Number.isSafeInteger(inventoryTimeoutMs) ||
+    inventoryTimeoutMs <= 0
+  )
+    throw new TypeError("Invalid control-plane interval or page size");
+  return { createSettleS, inventoryTimeoutMs };
+}
+
+async function reconcileStartup(
+  inventory: ReturnType<typeof unitInventory>,
+): Promise<ReadonlySet<string>> {
+  const startupLive = new Set<string>();
+  await inventory.reconcile(true, (live): void => {
+    for (const id of live) startupLive.add(id);
+  });
+  return startupLive;
+}
+
+/** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
   const closing = new AbortController();
   const activities = new Activities();
   const admission = serviceAdmission(deps);
   const now = deps.epochSeconds ?? currentEpochSeconds;
-  const { logger, observations, observed, stateOpened, store } = openObservedStore(deps, now);
+  const { createSettleS, inventoryTimeoutMs } = inventoryLimits(deps);
+  const { logger, observations, stateOpened, store } = openObservedStore(deps, now);
   try {
     stateOpened();
+    const inventory = unitInventory(deps, store, now, createSettleS, inventoryTimeoutMs);
+    const startupLive = await reconcileStartup(inventory);
     const collection = createDependencyCollection(
       store.dependencyCache.retention,
       deps.dependencyRetention,
       now,
       closing.signal,
     );
-    const unconfirmed = new Set(
-      store.unconfirmedUnitIds().filter((id) => observed.live?.has(id) ?? true),
-    );
     const registry = new RuntimeRegistry(
       deps,
       store,
-      unconfirmed,
+      inventory.unconfirmed,
       (id, reason) => {
         activities.abort(id, reason);
       },
@@ -156,7 +166,9 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       transitions,
       catalogue,
       closed: controlClosed,
-    } = createControlPlaneWithStore(controlDeps, store, logger);
+    } = createControlPlaneWithStore(controlDeps, store, logger, undefined, () =>
+      inventory.reconcile(),
+    );
     const data: DataPlaneDependencies = {
       node: deps.node,
       execTokenKey: new Uint8Array(deps.execTokenKey),
@@ -182,7 +194,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     const recovered = observations.start("workspaceRecovery");
     await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
     recovered();
-    countOrphanUnits(observed.live, store, observations);
+    countOrphanUnits(startupLive, store, observations);
     let closed: Promise<void> | undefined;
     async function close(): Promise<void> {
       const stopped = observations.start("shutdown");
@@ -225,7 +237,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         }
       },
       ...(collection === undefined ? {} : { collectDependencies: collection.collect }),
-      close: () => (closed ??= close()),
+      close: (): Promise<void> => (closed ??= close()),
     };
   } catch (error) {
     store.close();

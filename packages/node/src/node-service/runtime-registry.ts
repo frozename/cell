@@ -153,6 +153,7 @@ export class RuntimeRegistry {
         },
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
+        beforeUnitReplacement: this.store.markUnitReplacement.bind(this.store, leaseId),
         leaseState: () => this.state(leaseId),
         now: (): number =>
           this.deps.epochSeconds === undefined ? Date.now() : this.deps.epochSeconds() * 1000,

@@ -1,5 +1,6 @@
 import type { BackendProbe, IsolationBackend, WorkspaceRevalidation } from "@cell/executor";
 
+import { SyncPlanResponseSchema } from "@cell/contract";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 
@@ -19,7 +20,7 @@ import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, refused } from "./node-service-fixture.js";
 
-// Kills: ignoring orphan inventory or cleanup failures, double-counting sweep retries, and missing wire or sync rejection counters.
+// Kills: ignoring orphan inventory or cleanup failures, double-counting sweep retries, or missing wire, sync or early plan rejection counters.
 test("scrapes independent incident counters and phase timings without resetting them", async () => {
   using db = temporaryDatabase();
   const f = configure(db.path);
@@ -38,7 +39,11 @@ test("scrapes independent incident counters and phase timings without resetting 
       await exchange(service, granted, "sync-plan", { manifest: [{ path: "bad" }] }),
       "reject",
     );
-    expect(service.snapshot().counters).toMatchObject({ syncRejects: 1, decodeGuardTrips: 0 });
+    refused(
+      await exchange(service, granted, "sync-apply", { planId: "unknown", bytes: 1 }),
+      "reject",
+    );
+    expect(service.snapshot().counters).toMatchObject({ syncRejects: 2, decodeGuardTrips: 0 });
     const exit = await service.handle({
       clientId: "client",
       originalCommand: "hello",
@@ -58,12 +63,12 @@ test("scrapes independent incident counters and phase timings without resetting 
     expect(snapshot.counters).toEqual({
       orphanUnits: 1,
       leakedSlots: 1,
-      syncRejects: 1,
+      syncRejects: 2,
       decodeGuardTrips: 1,
     });
     expect(snapshot.phases.stateOpen.count).toBe(1);
     expect(snapshot.phases.workspaceRecovery.count).toBe(1);
-    expect(snapshot.phases.request.count).toBe(2);
+    expect(snapshot.phases.request.count).toBe(3);
     expect(snapshot.phases.request.totalMs).toBeGreaterThanOrEqual(0);
     expect(service.snapshot()).toEqual(snapshot);
   } finally {
@@ -581,6 +586,8 @@ test.each([
   });
   try {
     const granted = await lease(service, f);
+    const planned = await exchange(service, granted, "sync-plan", { manifest: [] });
+    const { planId } = SyncPlanResponseSchema.parse(JSON.parse(planned.stdout.toString()));
     expiresAt = granted.expiresAt;
     const manifest = [
       { path: "source", type: "file", size: 1, mtime: 0, mode: 0o644, sha256: "a".repeat(64) },
@@ -588,13 +595,7 @@ test.each([
     const result =
       code === "quota"
         ? await exchange(service, granted, "sync-plan", { manifest })
-        : await exchange(
-            service,
-            granted,
-            "sync-apply",
-            { planId: "plan", bytes: 1 },
-            Uint8Array.of(0),
-          );
+        : await exchange(service, granted, "sync-apply", { planId, bytes: 1 }, Uint8Array.of(0));
     refused(result, code);
     expect(descriptions).toBe(2);
     expect(service.snapshot().counters).toMatchObject(counters);
