@@ -71,7 +71,7 @@ test("initializes a lease database at a missing path", async (): Promise<void> =
     expect(await readdir(dir)).toEqual([]);
     const store = new LeaseStore(path, () => 100);
     try {
-      expect(store.unconfirmedUnitIds()).toEqual([]);
+      expect(store.unconfirmedUnits()).toEqual([]);
     } finally {
       store.close();
     }

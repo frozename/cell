@@ -15,7 +15,7 @@ import type { CommandRequest, CommandResult } from "./process.js";
 
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
-import { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
+import { fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
 import {
   FETCH_DRIVER_SCRATCH_UNPROVEN,
   FETCH_DRIVER_START_FAILED,
@@ -31,7 +31,7 @@ import {
   removeSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
-import { isSafeId, text } from "./validation.js";
+import { leaseIdFromFetchUnitName, text } from "./validation.js";
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal. */
@@ -170,6 +170,39 @@ function failure(detail: string, stderr?: Uint8Array): DependencyFetchOutcome {
 function commandFailed(result: CommandResult): boolean {
   return (
     result.code !== 0 || result.timedOut || result.outputLimitReached || result.streamsClosedByBound
+  );
+}
+
+type OrphanFetchRemoval = (name: string) => Promise<boolean>;
+
+async function sweepFetchContainers(
+  commands: DependencyCommands,
+  removeOrphan: OrphanFetchRemoval,
+  inFlight: (leaseId: string) => boolean = () => false,
+): Promise<void> {
+  const listed = await commands.run(
+    commands.base(["ps", "--all", "--format", "{{.Names}}"], {
+      outputMaxBytes: 1024 * 1024,
+    }),
+  );
+  if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
+  for (const name of text(listed.stdout).split(/\r?\n/u)) {
+    const leaseId = leaseIdFromFetchUnitName(name);
+    if (leaseId === undefined || inFlight(leaseId)) continue;
+    if (!(await removeOrphan(name)))
+      throw new Error("Orphan dependency fetch removal could not be proven");
+  }
+}
+
+/** Removes fetch units that this process does not have registered as in flight. */
+export function sweepDependencyFetchContainers(
+  commands: DependencyCommands,
+  inFlight: (leaseId: string) => boolean = () => false,
+): Promise<void> {
+  return sweepFetchContainers(
+    commands,
+    (name: string): Promise<boolean> => removeDependencyFetchContainer(commands, name),
+    inFlight,
   );
 }
 
@@ -440,16 +473,9 @@ export class FetchUnit {
   }
 
   private async sweep(lease: FetchLease): Promise<void> {
-    const listed = await this.run(["ps", "--all", "--format", "{{.Names}}"], {
-      outputMaxBytes: 1024 * 1024,
-    });
-    if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
-    for (const name of text(listed.stdout).split(/\r?\n/u)) {
-      if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(name.slice(FETCH_UNIT_PREFIX.length)))
-        continue;
-      if (!(await lease.removeOrphanFetchUnit(name)))
-        throw new Error("Orphan dependency fetch removal could not be proven");
-    }
+    await sweepFetchContainers(this.options.commands, (name: string): Promise<boolean> =>
+      lease.removeOrphanFetchUnit(name),
+    );
     await this.options.sweepStaging();
     await this.sweepControl();
   }
