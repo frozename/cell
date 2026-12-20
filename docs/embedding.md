@@ -48,8 +48,17 @@ as `ConcurrencyCap`, with `detail` `AcquireQueueFull` or `ClientAcquireQueueFull
 are granted or refused without waiting are not counted. The node bounds queue depth only: the
 transport still rate-limits acquire requests.
 
-Concurrent sync bodies from one client are limited to a share of the node budget, and stalled
-bodies are cut off below a minimum transfer rate.
+Concurrent sync bodies from one client are limited to a share of the node budget, first
+reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
+budget and the largest single transfer (capped at the budget), so one maximal upload always fits:
+`max(budget / 2, min(budget, MAX_TRANSFER_BYTES))`. Per-client fairness is therefore enforced by
+default only when the budget exceeds twice `MAX_TRANSFER_BYTES`; at smaller budgets one client may
+hold the whole budget, and setting `bodyBudgetPerClientBytes` explicitly restores fairness there.
+An explicit share below a body's size refuses that body. Stalled bodies are cut off below a minimum
+transfer rate. A `sync-apply` naming an unknown plan, or arriving while the workspace could not be
+admitted, is refused before its body is read; admission is checked again after the body. A
+`sync-apply` that races an in-flight activity on the same lease is refused (`unavailable`) before
+its body is read.
 
 `resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
 well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible
