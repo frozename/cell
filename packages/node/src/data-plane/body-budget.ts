@@ -1,4 +1,13 @@
+import { MAX_TRANSFER_BYTES } from "@cell/contract";
+
 const defaultBodyBudgetBytes = 1024 * 1024 * 1024;
+
+// The cap binds every reservation, including a client's first. Its default never falls below
+// the largest body a lease may send (or the whole budget, if smaller), so one legitimate
+// maximal upload still fits while concurrent bodies from one client stay within a share.
+function defaultClientShare(limit: number): number {
+  return Math.max(Math.floor(limit / 2), Math.min(limit, MAX_TRANSFER_BYTES));
+}
 
 const receiving = new Set<string>();
 let reservedBytes = 0;
@@ -9,14 +18,10 @@ export function reserveSyncBody(
   clientId: string,
   bytes: number,
   limit = defaultBodyBudgetBytes,
-  perClient = Math.floor(limit / 2),
+  perClient = defaultClientShare(limit),
 ): (() => void) | undefined {
   const held = reservedByClient.get(clientId) ?? 0;
-  if (
-    receiving.has(leaseId) ||
-    !(reservedBytes + bytes <= limit) ||
-    (held > 0 && !(held + bytes <= perClient))
-  )
+  if (receiving.has(leaseId) || !(reservedBytes + bytes <= limit) || !(held + bytes <= perClient))
     return undefined;
   receiving.add(leaseId);
   reservedBytes += bytes;

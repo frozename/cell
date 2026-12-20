@@ -5,6 +5,7 @@ import {
   decodeExecToken,
   hasNoCredentialContent,
   matchesCappedExecExpiry,
+  maxExecTokenLength,
   type SandboxClientClaimsV1,
   SandboxClientClaimsV1Schema,
   type SandboxExecClaimsV1,
@@ -110,6 +111,7 @@ export function verifyExecToken(
 ): ExecTokenVerification {
   const separator = input.token.indexOf(".");
   if (separator < 0 || input.key.byteLength < minExecTokenKeyBytes) return invalidLease;
+  if (input.token.length > maxExecTokenLength) return invalidLease;
   if (!validMac(input.key, input.token.slice(0, separator), input.token.slice(separator + 1))) {
     return invalidLease;
   }

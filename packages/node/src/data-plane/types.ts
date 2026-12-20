@@ -15,7 +15,7 @@ import type {
   SyncPlanResponse,
   Toolchains,
 } from "@cell/contract";
-import type { ArchiveEntry } from "@cell/executor";
+import type { ArchiveEntry, ExecOptions } from "@cell/executor";
 
 import type { ExecLeaseBinding } from "../credentials.js";
 
@@ -55,6 +55,10 @@ type Admission =
 
 export interface DataPlaneLeaseStore {
   lookup(leaseId: string): DataPlaneLease | undefined;
+  // Read-only, advisory refusal before a request body is read. It takes no activity and
+  // reserves nothing; begin() stays the authority after the body. "unavailable" reports a
+  // workspace that begin() would refuse; "reject" a planId that no apply could match.
+  precheck(operation: DataPlaneOperation, planId: string): "unavailable" | "reject" | undefined;
   // Under the same exclusion as lease transitions, pass the current record to check before
   // testing readiness/conflicts. Read live workspace readiness from the persisted row under
   // that exclusion. WorkspaceSync's cache may only be stricter. Then reject a reused execId as
@@ -89,11 +93,11 @@ export interface DataPlaneVerbHandlers {
     request: DataPlaneStructuredRequest,
     context: Context,
   ): Promise<Result<StructuredReply>>;
-  // Stream raw child output only, with the granted output cap applied. The dispatcher owns stderr
-  // escaping, authoritative protocol trailers and SSH exit status.
+  // Stream capped child output and pass any discarded stderr suffix separately for classification.
+  // The dispatcher owns stderr escaping, authoritative protocol trailers and SSH exit status.
   exec(
     request: DataPlaneExecRequest,
-    context: Context & { stdout: Sink; stderr: Sink },
+    context: Context & Pick<ExecOptions, "stdout" | "stderr">,
   ): Promise<Result<StreamResult> & { readonly outputLimited: boolean }>;
 }
 
@@ -104,9 +108,11 @@ export type DataPlaneDependencies = {
   readonly leaseStore: DataPlaneLeaseStore;
   readonly hasMaintenanceGrant: (clientId: string) => boolean;
   readonly handlers: DataPlaneVerbHandlers;
+  /** Internal request-boundary observations; never part of the protocol reply. */
+  readonly observeRejection?: (counter: "syncRejects" | "decodeGuardTrips") => void;
   /** Node-wide limit on reserved sync-apply wire bytes, held through dispatch. Defaults to 1 GiB. */
   readonly bodyBudgetBytes?: number;
-  /** Reserved sync-body bytes one client may hold across leases once it already has a reservation. Defaults to half the effective bodyBudgetBytes. */
+  /** Reserved sync-body bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
   readonly bodyBudgetPerClientBytes?: number;
   /** Minimum sustained sync-apply body rate once the grace period ends. Defaults to 1 MiB/s. */
   readonly bodyMinBytesPerSecond?: number;

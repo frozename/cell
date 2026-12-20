@@ -42,17 +42,59 @@ Supply these groups of `NodeServiceDependencies`:
 | Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
 | Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
 
-Concurrent sync bodies from one client are limited to a share of the node budget, and stalled
-bodies are cut off below a minimum transfer rate.
+Optional `admission.maxPending` (default 1024) and `admission.maxPendingPerClient` (default 64)
+bound queued acquires. An acquire that would have to queue beyond either bound is refused at once
+as `ConcurrencyCap`, with `detail` `AcquireQueueFull` or `ClientAcquireQueueFull`. Acquires that
+are granted or refused without waiting are not counted. The node bounds queue depth only: the
+transport still rate-limits acquire requests.
+
+Concurrent sync bodies from one client are limited to a share of the node budget, first
+reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
+budget and the largest single transfer (capped at the budget), so one maximal upload always fits:
+`max(budget / 2, min(budget, MAX_TRANSFER_BYTES))`. Per-client fairness is therefore enforced by
+default only when the budget exceeds twice `MAX_TRANSFER_BYTES`; at smaller budgets one client may
+hold the whole budget, and setting `bodyBudgetPerClientBytes` explicitly restores fairness there.
+An explicit share below a body's size refuses that body. Stalled bodies are cut off below a minimum
+transfer rate. A `sync-apply` naming an unknown plan, or arriving while the workspace could not be
+admitted, is refused before its body is read; admission is checked again after the body. A
+`sync-apply` that races an in-flight activity on the same lease is refused (`unavailable`) before
+its body is read.
 
 `resolveBackend(flavour, classId)` must resolve the original storage owner for recovery and GC as
 well as for new grants. `describeDataPlane(flavour, classId)` supplies the sandbox-visible
 `root`, verified `toolchains`, `implementedVerbs` and, if applicable, `prepareNetwork` and
 `transferMaxBytes`. Configure retention with `retainS` and `minRetainS`.
 
-Production embedders must supply `liveLeaseIds()` from an authoritative backend inventory at
-startup. Without it, crash-orphaned units that cannot be confirmed stopped keep their slots
-reserved. Do not use an empty set to hide an inventory failure. Call `service.control.wake()`
+At startup and on sweeps, the node uses `IsolationBackend.listLiveLeaseIds()` to reconcile
+crash-orphaned slots. Linux lists all lease and lease-owned dependency-fetch containers in the
+configured Podman store, including created, paused and exited containers that have not been
+removed; either container is evidence that the lease still owns its unit. Inventory evidence is
+per lease owner: the node resolves each persisted orphan's original backend from its stored
+flavour and class, deduplicating shared backend objects, rather than unioning listings across
+every provisionable backend. Another backend's containers or failure therefore neither prove nor
+refute this lease's unit. If resolution or listing fails, listing is unsupported, or discovery
+exceeds `inventoryTimeoutMs` (default 35,000 milliseconds), that lease's evidence is inconclusive
+and its slot stays reserved. The timeout bounds the backend's orphan reclaim and listing together.
+At startup the node invokes `reclaimOrphanedUnits()` before listing; if removal fails or times
+out, later sweeps retry the reclaim until it succeeds. Embedders can supply an authoritative
+`liveLeaseIds()` to override backend listing. Never use an empty set to hide an inventory failure:
+a failed backend listing leaves reservations intact, and a sweep reports the failure.
+
+A persisted grant does not prove its first unit creation returned until the node binds its exec
+verbs. When a restart inventory cannot see such a grant's unit, the node keeps the slot reserved
+until the unconfirmed-grant grace (`unconfirmedGraceS`, default 60 seconds) has elapsed since the
+grant committed. The window covers the normal case of a Podman create orphaned by the previous
+daemon just before the create published its container, and its cost is that capacity for such a
+grant stays reserved for the full window even when the create never completes. It is not a hard
+cross-process fence: the residual risk is that an orphaned Podman process can hang beyond the
+window and publish afterwards, after the slot has been retired. Do not shorten the grace below the
+backend's management timeout. This settle rule also applies to an embedder-supplied lister: even
+a snapshot authoritative at invocation time cannot prove that a create spawned before the crash
+had not yet published. Dependency exposure uses the same window for replacement creates: the
+backend records the durable `unitReplacementAtS` fence immediately before creating the
+replacement, so a restart does not free the slot while an orphaned replacement create can still
+publish. After the window, only a complete inventory that shows neither the lease
+container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
 leases and retry unconfirmed cleanup.
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
@@ -61,8 +103,10 @@ the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain` and
 `events`. Each takes `{ bearer, input }`; `events` also takes an abort signal. Enforce the
 [§3 transport and SSE framing](contracts/sandbox-v1.md#3-control-plane), rate-limit `acquire` and
-cap concurrent SSE streams per authenticated client. Keep operator authorization for `drain`
-separate from client credentials.
+cap concurrent SSE streams per authenticated client. The node also enforces
+`maxStreamsPerClient` (default 8) and answers an over-limit `events` call with
+`TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
+authorization for `drain` separate from client credentials.
 
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
 must never be exposed to clients. It rechecks eligibility inside the same write transaction
