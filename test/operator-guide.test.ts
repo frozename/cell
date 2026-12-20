@@ -1,7 +1,7 @@
 import type { NodeServiceDependencies, NodeSnapshot } from "@cell/node";
 
 import { expect, test } from "bun:test";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import { ROOT } from "./repo.js";
 
@@ -98,26 +98,176 @@ const guide = await Bun.file(join(docsDir, "operator-guide.md")).text();
 const contract = await Bun.file(join(docsDir, "contracts", "sandbox-v1.md")).text();
 const admissionSource = await Bun.file(join(docsDir, ADMISSION)).text();
 
-function expectedLinks(): { label: string; key: string; target: string }[] {
+// The exported type that declares each key, by the file a guide row links to. The nested
+// admission object is declared by three types, one per linked file.
+const DEPENDENCY_TYPES: Readonly<Record<string, string>> = {
+  [CONTROL]: "ControlPlaneDependencies",
+  [SERVICE]: "NodeServiceDependencies",
+  [DATA]: "DataPlaneDependencies",
+};
+const ADMISSION_TYPES: Readonly<Record<string, string>> = {
+  [ADMISSION]: "AdmissionOptions",
+  [ADMISSION_SERVICE]: "AdmissionServiceOptions",
+  [CONTROL]: "ControlAdmission",
+};
+
+type ExpectedLink = { label: string; key: string; target: string; typeName: string };
+
+function expectedLinks(): ExpectedLink[] {
   const top = Object.entries(DEPENDENCY_SOURCES).map(([key, target]) => ({
     label: key,
     key,
     target,
+    typeName: DEPENDENCY_TYPES[target] ?? "",
   }));
   const nested = Object.entries(ADMISSION_SOURCES).map(([key, target]) => ({
     label: `admission.${key}`,
     key,
     target,
+    typeName: ADMISSION_TYPES[target] ?? "",
   }));
   return [...top, ...nested];
 }
 
-function declares(source: string, key: string): boolean {
-  return source.split("\n").some((line) => {
-    const text = line.trim().replace(/^readonly /, "");
-    return text.startsWith(key) && "?(:".includes(text.charAt(key.length));
+function stripComments(source: string): string {
+  return source.replaceAll(/\/\*[\s\S]*?\*\//g, "").replaceAll(/^\s*\/\/.*$/gm, "");
+}
+
+/** The text of `type <name> = ...` up to its terminating semicolon, comments removed. */
+function typeStatement(source: string, name: string): string {
+  const text = stripComments(source);
+  const padded = `\n${text}`;
+  const found = [`\ntype ${name} =`, `\nexport type ${name} =`]
+    .map((prefix) => padded.indexOf(prefix))
+    .filter((index) => index >= 0);
+  const start = found.length === 0 ? -1 : Math.min(...found);
+  let depth = 0;
+  for (let index = Math.max(start, 0); start >= 0 && index < text.length; index++) {
+    const char = text.charAt(index);
+    if ("{([".includes(char)) depth++;
+    else if ("})]".includes(char)) depth--;
+    else if (char === ";" && depth === 0) return text.slice(start, index);
+  }
+  return "";
+}
+
+/** Members declared directly by the object literal types of a statement, nested ones excluded. */
+function ownKeys(statement: string): string[] {
+  let depth = 0;
+  let flat = "";
+  for (const char of statement) {
+    if (char === "}") {
+      depth--;
+      if (depth === 0) flat += ";";
+    }
+    if (depth === 1) flat += char;
+    if (char === "{") depth++;
+  }
+  return flat.split(";").flatMap((member) => {
+    const name = /^(\w+)\??\s*[(:]/.exec(member.trim().replace(/^readonly\s+/, ""))?.[1];
+    return name === undefined ? [] : [name];
   });
 }
+
+function outsideBraces(statement: string): string {
+  let depth = 0;
+  let flat = "";
+  for (const char of statement) {
+    if (char === "}") depth--;
+    if (depth === 0) flat += char;
+    if (char === "{") depth++;
+  }
+  return flat;
+}
+
+/** The string literal keys of a top-level `Omit<T, "a" | "b">` or `Pick<T, ...>`; member types are ignored. */
+function wrapped(statement: string, wrapper: "Omit" | "Pick"): string[] {
+  const outer = outsideBraces(statement);
+  const open = outer.indexOf(`${wrapper}<`);
+  const body = open < 0 ? "" : outer.slice(open + wrapper.length + 1);
+  const comma = body.indexOf(",");
+  const close = body.indexOf(">", comma);
+  const list = comma < 0 || close < 0 ? "" : body.slice(comma + 1, close);
+  return [...list.matchAll(/"(\w+)"/g)].map((match) => match[1] ?? "");
+}
+
+async function readTarget(target: string): Promise<string> {
+  return await Bun.file(join(docsDir, target)).text();
+}
+
+async function declaredKeys(target: string, typeName: string): Promise<string[]> {
+  return ownKeys(typeStatement(await readTarget(target), typeName));
+}
+
+function unique(keys: readonly string[]): string[] {
+  return [...new Set(keys)].sort();
+}
+
+/** The configuration surface as the exported declarations define it. */
+async function declaredSurface(): Promise<{ dependencies: string[]; admission: string[] }> {
+  const service = typeStatement(await readTarget(SERVICE), "NodeServiceDependencies");
+  const inherited = (await declaredKeys(CONTROL, "ControlPlaneDependencies")).filter(
+    (key) => !wrapped(service, "Omit").includes(key),
+  );
+  const nested = typeStatement(await readTarget(CONTROL), "ControlAdmission");
+  const admission = [
+    ...(await declaredKeys(ADMISSION, "AdmissionOptions")),
+    ...(await declaredKeys(ADMISSION_SERVICE, "AdmissionServiceOptions")),
+    ...ownKeys(nested),
+  ].filter((key) => !wrapped(nested, "Omit").includes(key));
+  return {
+    dependencies: unique([...inherited, ...ownKeys(service), ...wrapped(service, "Pick")]),
+    admission: unique(admission),
+  };
+}
+
+type GuideRow = { section: string; label: string; target: string };
+
+function guideRows(): GuideRow[] {
+  const rows: GuideRow[] = [];
+  let section = "";
+  for (const line of guide.split("\n")) {
+    if (line.startsWith("#")) section = line.replace(/^#+\s*/, "");
+    const match = /^\| \[`([\w.]+)`\]\(([^)]+)\) +\|/.exec(line);
+    if (match !== null) rows.push({ section, label: match[1] ?? "", target: match[2] ?? "" });
+  }
+  return rows;
+}
+
+// Kills: the declaration reader counting nested members, comment text or Omit/Pick arguments as keys.
+test("the declaration reader returns only the members an object type declares directly", () => {
+  const sample = `export type Sample = Omit<Base, "gone"> & {
+  /** a: not; a member { b: 1 } */
+  readonly a?: number;
+  b(x: { c: string; d: string }): void;
+  e?: () => void;
+  i(): Pick<Inner, "j">;
+} & Pick<Other, "f" | "g">;
+type Next = { h: string };`;
+  const statement = typeStatement(sample, "Sample");
+  expect(ownKeys(statement)).toEqual(["a", "b", "e", "i"]);
+  expect(wrapped(statement, "Omit")).toEqual(["gone"]);
+  expect(wrapped(statement, "Pick")).toEqual(["f", "g"]);
+  expect(typeStatement(sample, "Next")).toBe("type Next = { h: string }");
+  expect(typeStatement(sample, "Missing")).toBe("");
+});
+
+// Kills: a stale or duplicated row, a key documented in the wrong table, or a declared key with no row.
+test("each guide table lists exactly the keys its exported type declarations define", async () => {
+  const declared = await declaredSurface();
+  expect(unique(Object.keys(DEPENDENCY_SOURCES))).toEqual(declared.dependencies);
+  expect(unique(Object.keys(ADMISSION_SOURCES))).toEqual(declared.admission);
+
+  const rows = guideRows();
+  const admissionRows = rows.filter((entry) => entry.section === "Admission keys");
+  const otherRows = rows.filter((entry) => entry.section !== "Admission keys");
+  expect(admissionRows.map((entry) => entry.label).sort()).toEqual(
+    ["admission", ...declared.admission.map((key) => `admission.${key}`)].sort(),
+  );
+  expect(otherRows.map((entry) => entry.label).sort()).toEqual(
+    declared.dependencies.filter((key) => key !== "admission"),
+  );
+});
 
 // Kills: a configuration key left out of the guide, or listed without its own source link.
 test("the guide links every configuration key individually in one table row", () => {
@@ -128,15 +278,14 @@ test("the guide links every configuration key individually in one table row", ()
   }
 });
 
-// Kills: a key link that points at a file that no longer declares that key.
-test("every linked source file exists and declares its key", async () => {
-  for (const { label, key, target } of expectedLinks()) {
-    const file = Bun.file(join(dirname(join(docsDir, "x")), target));
+// Kills: a key link that points at a file whose named type no longer declares that key.
+test("every linked source file declares its key on the exported type", async () => {
+  for (const { label, key, target, typeName } of expectedLinks()) {
+    expect({ label, typeName: typeName === "" }).toEqual({ label, typeName: false });
+    const file = Bun.file(join(docsDir, target));
     expect({ label, exists: await file.exists() }).toEqual({ label, exists: true });
-    expect({ label, declared: declares(await file.text(), key) }).toEqual({
-      label,
-      declared: true,
-    });
+    const keys = ownKeys(typeStatement(await file.text(), typeName));
+    expect({ label, declared: keys.includes(key) }).toEqual({ label, declared: true });
   }
 });
 
