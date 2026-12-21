@@ -3,18 +3,21 @@ import { expect, test } from "bun:test";
 
 import { encodeToken, execClaims, execToken, mac } from "./exec-token-fixture.js";
 
-const verbs = [
-  "hello",
-  "version",
-  "probe",
-  "exec",
-  "run",
-  "signal",
-  "prepare",
-  "sync-plan",
-  "sync-apply",
-  "gc",
-];
+function widestGrant(): { kind: contract.SandboxKind; verbs: contract.DataPlaneVerb[] } {
+  let widest: { kind: contract.SandboxKind; verbs: contract.DataPlaneVerb[] } = {
+    kind: "check",
+    verbs: [],
+  };
+  for (const kind of contract.SandboxKindSchema.options) {
+    const verbs = contract.DataPlaneVerbSchema.options.filter((verb) =>
+      contract.hasKindVerbs({ kind, verbs: [verb] }),
+    );
+    if (JSON.stringify(verbs).length > JSON.stringify(widest.verbs).length) {
+      widest = { kind, verbs };
+    }
+  }
+  return widest;
+}
 
 function padded(bytes: number): string {
   const json = JSON.stringify(execClaims);
@@ -23,6 +26,7 @@ function padded(bytes: number): string {
 
 // Kills: setting the token length bound below what the largest schema-valid minted claims encode to.
 test("the widest minted claims still fit the exec token bound", () => {
+  const grant = widestGrant();
   const widest = {
     ...execClaims,
     node: '"'.repeat(128),
@@ -30,9 +34,10 @@ test("the widest minted claims still fit the exec token bound", () => {
     client: '"'.repeat(128),
     class: "\\".repeat(128),
     workspaceKey: '"'.repeat(128),
-    verbs,
-    iat: Number.MAX_SAFE_INTEGER - 900,
-    exp: Number.MAX_SAFE_INTEGER,
+    kind: grant.kind,
+    verbs: grant.verbs,
+    iat: Number.MIN_SAFE_INTEGER,
+    exp: Number.MIN_SAFE_INTEGER + 900,
   };
   expect(contract.SandboxExecClaimsV1Schema.safeParse(widest).success).toBe(true);
   const token = encodeToken(JSON.stringify(widest));
@@ -52,6 +57,24 @@ test("the exec token schema refuses a well-formed token over the bound", () => {
   expect(contract.ExecTokenSchema.safeParse(execToken).success).toBe(true);
   expect(contract.ExecTokenSchema.safeParse(fits).success).toBe(true);
   expect(contract.ExecTokenSchema.safeParse(over).success).toBe(false);
+});
+
+// Kills: arranging the schema so an over-long token is still base64-decoded before rejection.
+test("the exec token schema does not decode a token over the bound", () => {
+  const over = padded(Math.ceil((contract.maxExecTokenLength * 3) / 4));
+  const originalAtob = globalThis.atob;
+  let decodeCalls = 0;
+  globalThis.atob = (data: string): string => {
+    decodeCalls += 1;
+    return originalAtob(data);
+  };
+  try {
+    expect(over.length).toBeGreaterThan(contract.maxExecTokenLength);
+    expect(contract.ExecTokenSchema.safeParse(over).success).toBe(false);
+    expect(decodeCalls).toBe(0);
+  } finally {
+    globalThis.atob = originalAtob;
+  }
 });
 
 // Kills: leaving the request header's token field unbounded, which lets arbitrary-length text reach the MAC.
