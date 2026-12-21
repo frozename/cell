@@ -175,7 +175,13 @@ async function recoverServiceState(
   recovered();
   countOrphanUnits(startupLive, store, observations);
   if (retentionDays !== undefined) {
-    await store.lifecycleRetention.prune(retentionDays, now(), (id) => startupLive.has(id), signal);
+    await store.lifecycleRetention.prune(
+      retentionDays,
+      now(),
+      (id) => startupLive.has(id),
+      signal,
+      true,
+    );
   }
 }
 
@@ -219,6 +225,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       plane,
       transitions,
       catalogue,
+      wakeEvents,
       closed: controlClosed,
     } = createControlPlaneWithStore(controlDeps, store, logger, undefined, () =>
       inventory.reconcile(),
@@ -244,6 +251,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       await (pruning ??= store.lifecycleRetention
         .prune(retentionDays, now(), (id) => activities.has(id), closing.signal)
         .finally(() => {
+          wakeEvents();
           pruning = undefined;
         }));
     }

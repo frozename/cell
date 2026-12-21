@@ -45,7 +45,11 @@ export interface IsolationBackend {
   hasUnfinishedWorkspacePublish?(leaseId: string): Promise<boolean>;
   /** Implement together with removeWorkspaceTree. Missing directory returns undefined. */
   measureWorkspaceTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
-  /** Idempotently remove only this lease's tree and staging residue without following links. */
+  /**
+   * Idempotently remove only this lease's tree and staging residue without following links.
+   * Clear its publish marker and release its binding if the lease has no quarantined tree.
+   * Quarantined workspaces also require removeQuarantinedTree to release any quarantine hold.
+   */
   removeWorkspaceTree?(leaseId: string): Promise<void>;
   /**
    * Proves a retained workspace tree is safe to bind before a new lease adopts it.
@@ -91,7 +95,7 @@ export interface IsolationBackend {
   quarantineWorkspaceTree?(leaseId: string): Promise<void>;
   /** Same semantics as measureWorkspaceTree under `<workspaceRoot>/.quarantine`. */
   measureQuarantinedTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
-  /** Same semantics as removeWorkspaceTree under `<workspaceRoot>/.quarantine`. */
+  /** Remove the quarantined tree under `<workspaceRoot>/.quarantine` and release its slot hold. */
   removeQuarantinedTree?(leaseId: string): Promise<void>;
   /**
    * Sweeps only this lease id's staging residue and clears its publish marker,

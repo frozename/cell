@@ -108,6 +108,13 @@ cap concurrent SSE streams per authenticated client. The node also enforces
 `TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
 authorization for `drain` separate from client credentials.
 
+Lease retention removes only a prefix of the event log. The cursor floor is the first event
+at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
+comes first. Replay from a retained `lastEventId` is gap-free. Return `BAD_REQUEST` for a
+pruned cursor and surface terminal `BAD_REQUEST` if the floor overtakes an open stream;
+do not silently resume at the first retained event. Clients should reconcile with `list`
+and subscribe without a cursor for new events.
+
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
 must never be exposed to clients. It rechecks eligibility inside the same write transaction
 that records the terminal state: the lease must be active, marked preemptible, of a

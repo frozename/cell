@@ -68,18 +68,22 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 
 Set `CELL_LEASE_RETENTION_DAYS=30` in the node process environment to opt in to lease history retention.
 Use a positive integer; **30 days** is the recommended starting point. Leave it unset to disable
-pruning by default. Embedders can override the environment with the `leaseRetentionDays`
+pruning by default; an explicitly empty value is invalid. Embedders can override the environment with the `leaseRetentionDays`
 service option.
 
-The node prunes in batches at startup and each time the embedder calls `service.control.sweep()`.
-It removes old ended leases and their events only after workspace GC has confirmed reclamation
-or absence. Retention does not schedule workspace GC. Old events can age out independently
-once their lease has ended and unit cleanup has finished, even if the workspace is still retained.
-Active leases and their events are not pruned.
+Each `service.control.sweep()` prunes a bounded number of pages. Startup can also prune a bounded
+number once the optional indexes exist; the first sweep builds them. Retention does not schedule
+workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
+window has elapsed, and GC has proved that its workspace, staging residue, publish marker and
+applicable slot binding or hold are gone. A receipt that only records a missing tree is not proof.
 
-A resume cursor whose event was pruned returns `BAD_REQUEST`. Reconcile current lease state
-with `list` and subscribe without `lastEventId` to receive new events; this does not recover
-the missed history.
+Retention deletes only a prefix of the node's event log. The first event at or after the cutoff,
+or the first event belonging to a lease that is not eligible, whichever comes first, sets the
+cursor floor. Everything from that event onward stays, even older events from reclaimed leases.
+A retained cursor replays without gaps. A pruned `lastEventId` returns `BAD_REQUEST`, and an open
+stream whose position is overtaken by pruning terminates with the same code. Reconcile current
+lease state with `list` and subscribe without `lastEventId` for new events; this does not recover
+missed history.
 
 ### Transport limits and streams
 

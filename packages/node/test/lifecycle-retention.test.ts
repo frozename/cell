@@ -1,9 +1,12 @@
+import { readEnv } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { createNodeService, type NodeService } from "../src/index.js";
+import { hasLeaseSchema } from "../src/lease-state-probe.js";
+import { openLeaseDatabase } from "../src/lease-store-open.js";
 import { LeaseStore } from "../src/lease-store.js";
-import { resolveLeaseRetentionDays } from "../src/retention.js";
+import { resolveLeaseRetentionDays, RETENTION_EVENT_PAGE } from "../src/retention.js";
 import { collectWorkspaces } from "../src/workspace-gc.js";
 import { grant, limits, temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
@@ -21,7 +24,10 @@ function seed(path: string): void {
     expect(store.markCleaned(grant.id).changed).toBe(true);
     const scope = { client: grant.client, retainS: 0 };
     store.workspaceGc.claimRetained(scope, undefined);
-    store.workspaceGc.prepareRemoval(grant.id, scope, { usage: undefined });
+    store.workspaceGc.prepareRemoval(grant.id, scope, {
+      usage: { bytes: 8, inodes: 1 },
+    });
+    expect(store.workspaceGc.finishRemoval(grant.id)).toBeDefined();
   } finally {
     store.close();
   }
@@ -45,50 +51,66 @@ function open(path: string, now: number, days?: number): Promise<NodeService> {
 // Kills: ignoring env opt-in, silently accepting invalid values, or ignoring the embedder override.
 test("lease retention days are opt-in and require a positive integer", () => {
   expect(resolveLeaseRetentionDays(undefined, {})).toBeUndefined();
+  expect(readEnv("CELL_ROOT", { CELL_ROOT: "" })).toBeUndefined();
   const env = { CELL_LEASE_RETENTION_DAYS: "30" };
   expect(resolveLeaseRetentionDays(undefined, env)).toBe(30);
   expect(resolveLeaseRetentionDays(7, env)).toBe(7);
-  for (const value of ["0", "-1", "1.5", "abc", "1e2", "9007199254740992"]) {
+  for (const value of ["", "0", "-1", "1.5", "abc", "1e2", "9007199254740992"]) {
     expect(() =>
       resolveLeaseRetentionDays(undefined, { CELL_LEASE_RETENTION_DAYS: value }),
     ).toThrow(TypeError);
   }
 });
 
-// Kills: pruning on startup or sweep without operator opt-in.
+// Kills: bumping the v12 schema, adding indexes, or pruning with retention off.
 test("lifecycle retention defaults off", async () => {
   using file = temporaryDatabase();
   seed(file.path);
   using db = new Database(file.path);
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+  const schemaCookie = db.query("PRAGMA schema_version").get();
+  const schema = (): string =>
+    JSON.stringify(db.query("SELECT * FROM sqlite_schema ORDER BY name").all());
   const before = rows(db);
+  const beforeSchema = schema();
   const service = await open(file.path, expiredWindow);
   try {
     await service.control.sweep();
     expect(rows(db)).toEqual(before);
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+    expect(schema()).toBe(beforeSchema);
+    expect(db.query("PRAGMA schema_version").get()).toEqual(schemaCookie);
+    using reopened = openLeaseDatabase(file.path);
+    expect(hasLeaseSchema(reopened)).toBe(true);
   } finally {
     await service.close();
   }
 });
 
-// Kills: omitting the startup pass, retaining old ended leases, or leaving their events or receipts behind.
-test("startup removes old ended leases, all their events and terminal receipts", async () => {
+// Kills: deleting fresh events from a reclaimed lease or deleting a lease still referenced by events.
+test("the first fresh event pins the suffix even on a reclaimed lease", async () => {
   using file = temporaryDatabase();
   seed(file.path);
   using db = new Database(file.path);
   db.run("UPDATE events SET atS = ? WHERE kind = 'cleaned'", [expiredWindow]);
   const service = await open(file.path, expiredWindow, 1);
   try {
-    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
-    expect(db.query("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get()).toEqual({
-      seq: 3,
+    await service.control.sweep();
+    expect(rows(db)).toEqual({
+      leases: [{ id: grant.id }],
+      events: [{ kind: "cleaned" }, { kind: "reap" }],
+      gc: [{ state: "reaped" }],
     });
+    using reopened = openLeaseDatabase(file.path);
+    expect(hasLeaseSchema(reopened)).toBe(true);
+    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally {
     await service.close();
   }
 });
 
 // Kills: using event time as the lease cutoff, dropping refusals, or pruning a lease at the exact cutoff.
-test("only old events are pruned from a lease still inside the window", async () => {
+test("a lease at the cutoff pins even older events in the suffix", async () => {
   using file = temporaryDatabase();
   seed(file.path);
   using db = new Database(file.path);
@@ -98,11 +120,10 @@ test("only old events are pruned from a lease still inside the window", async ()
   );
   const service = await open(file.path, 100 + day, 1);
   try {
-    expect(rows(db)).toEqual({
-      leases: [{ id: grant.id }],
-      events: [{ kind: "release" }, { kind: "cleaned" }, { kind: "refuse" }],
-      gc: [{ state: "absent" }],
-    });
+    await service.control.sweep();
+    expect(rows(db).events).toEqual(
+      ["acquire", "release", "cleaned", "reap", "refuse"].map((kind) => ({ kind })),
+    );
   } finally {
     await service.close();
   }
@@ -148,7 +169,7 @@ test("unproven reclamation keeps the lease and pending cleanup also keeps its ev
     expect(rows(db)).toEqual(before);
     db.run("UPDATE leases SET cleanupPending = 0");
     await service.control.sweep();
-    expect(rows(db)).toEqual({ leases: [{ id: grant.id }], events: [], gc: [] });
+    expect(rows(db)).toEqual(before);
   } finally {
     await service.close();
   }
@@ -170,7 +191,8 @@ test("periodic retention waits for workspace GC to finish", async () => {
     expect(gc.trees.has(grant.id)).toBe(true);
     expect(await collectWorkspaces(gc.options)).toEqual({ removed: 1, bytes: 8, inodes: 1 });
     await service.control.sweep();
-    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+    expect(rows(db).events).toEqual([{ kind: "reap" }]);
+    expect(rows(db).leases).toEqual([{ id: grant.id }]);
   } finally {
     await service.close();
   }
@@ -214,20 +236,238 @@ test("an oversized lease history commits one batch before the next batch fails",
   using file = temporaryDatabase();
   seed(file.path);
   using db = new Database(file.path);
-  db.run(`WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i + 1 FROM n WHERE i < 130)
+  db.run(`WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 130)
     INSERT INTO events (leaseId, client, kind, atS, cursor)
     SELECT 'a', 'c', 'release', 100, 'example_' || i FROM n;
     CREATE TRIGGER stop_second_batch BEFORE DELETE ON events WHEN OLD.id = 65
     BEGIN SELECT RAISE(ABORT, 'second batch'); END;`);
+  const service = await open(file.path, expiredWindow, 1);
   let error: unknown;
   try {
-    const service = await open(file.path, expiredWindow, 1);
-    await service.close();
+    await service.control.sweep();
   } catch (caught) {
     error = caught;
+  } finally {
+    await service.close();
   }
   expect(error).toBeInstanceOf(Error);
   expect(error).toMatchObject({ message: "second batch" });
   expect(rows(db).events).toHaveLength(66);
-  expect(receipt(db, grant.id)).toMatchObject({ state: "absent" });
+  expect(receipt(db, grant.id)).toMatchObject({ state: "reaped" });
+});
+
+// Kills: trusting an absent-tree receipt while a non-tree artifact remains.
+test.each(["stage residue", "publish marker", "slot binding"])(
+  "an absent tree with %s keeps its lease and events",
+  async (retained) => {
+    using gc = fixture();
+    gc.acquire(grant.id);
+    gc.release(grant.id);
+    gc.advance(day + 1);
+    const artifacts = new Set([retained]);
+    expect(
+      await collectWorkspaces({
+        ...gc.options,
+        resolveBackend: () => ({
+          measureWorkspaceTree: gc.backend.measureWorkspaceTree,
+          removeWorkspaceTree: (): Promise<void> => {
+            artifacts.clear();
+            return Promise.resolve();
+          },
+        }),
+      }),
+    ).toEqual({ removed: 0, bytes: 0, inodes: 0 });
+    using db = new Database(gc.path);
+    expect(receipt(db, grant.id)).toMatchObject({ state: "absent" });
+    const before = rows(db);
+    const service = await open(gc.path, gc.now, 1);
+    try {
+      await service.control.sweep();
+      expect(artifacts.has(retained)).toBe(true);
+      expect(rows(db)).toEqual(before);
+    } finally {
+      await service.close();
+    }
+  },
+);
+
+function eventCursor(db: Database, id: number): string {
+  const row = db
+    .query<{ cursor: string }, [number]>("SELECT cursor FROM events WHERE id = ?")
+    .get(id);
+  if (row === null) throw new Error("Missing event");
+  return row.cursor;
+}
+
+function subscribe(
+  service: NodeService,
+  config: ReturnType<typeof configure>,
+  lastEventId?: string,
+): ReturnType<NodeService["control"]["events"]> {
+  const { now } = config.base.state;
+  return service.control.events({
+    ...config.base.auth(lastEventId === undefined ? {} : { lastEventId }, {
+      client: grant.client,
+      iat: now,
+      exp: now + 100,
+    }),
+    signal: new AbortController().signal,
+  });
+}
+
+// Kills: pruning past an older active lease's valid cursor while an open stream is between pages.
+test("an active lease pins later ended-lease events for gap-free replay", async () => {
+  using file = temporaryDatabase();
+  const writer = new LeaseStore(file.path, () => 100);
+  expect(
+    writer.acquire(
+      { ...grant, id: "active", slot: "other", ttlS: 2 * day, maxTtlS: 2 * day },
+      limits,
+    ).granted,
+  ).toBe(true);
+  writer.bindExecVerbs("active", ["hello"]);
+  writer.close();
+  seed(file.path);
+  using db = new Database(file.path);
+  db.run(
+    "UPDATE leases SET flavour = 'linux-container', effectivePriority = 0, preemptible = 0 WHERE id = 'active'",
+  );
+  db.run("INSERT INTO workspaces VALUES ('active', '[]', 1, 1)");
+  const config = configure(file.path);
+  config.deps.liveLeaseIds = (): ReadonlySet<string> => new Set(["active"]);
+  config.base.state.now = expiredWindow - 1;
+  const service = await createNodeService({
+    ...config.deps,
+    leaseRetentionDays: 1,
+    eventPageSize: 1,
+  });
+  try {
+    const first = eventCursor(db, 1);
+    const reply = await subscribe(service, config, first);
+    if (!reply.ok) throw new Error("Missing stream");
+    const stream = reply.data[Symbol.asyncIterator]();
+    expect(await stream.next()).toMatchObject({
+      value: { data: { type: "acquire", leaseId: grant.id } },
+    });
+    config.base.state.now = expiredWindow;
+    await service.control.sweep();
+    expect(await subscribe(service, config, first)).toMatchObject({ ok: true });
+    expect(rows(db).events).toHaveLength(5);
+    expect(await stream.next()).toMatchObject({
+      value: { data: { type: "release", leaseId: grant.id } },
+    });
+    await stream.return?.();
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: silently skipping unread history when pruning overtakes a stream between pages.
+test("an overtaken live stream terminates with BAD_REQUEST", async () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  const config = configure(file.path);
+  config.base.state.now = expiredWindow - 1;
+  const service = await createNodeService({
+    ...config.deps,
+    leaseRetentionDays: 1,
+    eventPageSize: 1,
+  });
+  try {
+    const reply = await subscribe(service, config, eventCursor(db, 1));
+    if (!reply.ok) throw new Error("Missing stream");
+    const stream = reply.data[Symbol.asyncIterator]();
+    expect(await stream.next()).toMatchObject({ value: { data: { type: "release" } } });
+    config.base.state.now = expiredWindow;
+    await service.control.sweep();
+    const fresh = await subscribe(service, config);
+    if (!fresh.ok) throw new Error("Missing stream");
+    db.run(
+      "INSERT INTO events (client, kind, atS, reason, cursor) VALUES ('c', 'refuse', ?, 'Draining', 'fresh')",
+      [expiredWindow],
+    );
+    const live = fresh.data[Symbol.asyncIterator]();
+    expect(await live.next()).toMatchObject({ value: { id: "fresh" } });
+    await live.return?.();
+    const error: unknown = await stream.next().catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "BAD_REQUEST", message: "Bad request" });
+    expect(await stream.next()).toMatchObject({ done: true });
+  } finally {
+    await service.close();
+  }
+});
+
+function appendOldEvents(db: Database, count: number): void {
+  db.run(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+    INSERT INTO events (leaseId, client, kind, atS, cursor)
+    SELECT 'a', 'c', 'release', 100, 'example_' || i FROM n`,
+    [count],
+  );
+}
+
+// Kills: unbounded startup or sweep passes, lost progress across sweeps, or chasing appends beyond the high-water mark.
+test("retention bounds each invocation and leaves concurrent appends for a later sweep", async () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  appendOldEvents(db, 1024);
+  let service = await open(file.path, expiredWindow, 1);
+  try {
+    expect(rows(db).events).toHaveLength(1028);
+    await service.control.sweep();
+    expect(rows(db).events).toHaveLength(772);
+    await service.close();
+    service = await open(file.path, expiredWindow, 1);
+    expect(rows(db).events).toHaveLength(516);
+    for (let pass = 0; pass < 16 && rows(db).events.length > 128; pass++)
+      await service.control.sweep();
+    // Leave more than one page so the append is visible before the invocation ends.
+    appendOldEvents(db, 64);
+    db.run(`CREATE TRIGGER append_on_prune AFTER DELETE ON events WHEN OLD.cursor = 'example_1024'
+      BEGIN INSERT INTO events (leaseId, client, kind, atS, cursor) VALUES ('a', 'c', 'release', 100, 'appended'); END;`);
+    await service.control.sweep();
+    expect(rows(db).events).toEqual([{ kind: "release" }]);
+    expect(rows(db).leases).toEqual([{ id: grant.id }]);
+    await service.control.sweep();
+    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: scanning by age or sorting a backlog under the write lock instead of seeking by primary key.
+test("retention pages are bounded primary-key range scans", () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  const plan = db
+    .query<{ detail: string }, [number, number, number]>(
+      `EXPLAIN QUERY PLAN ${RETENTION_EVENT_PAGE}`,
+    )
+    .all(10, 900, 64);
+  expect(plan.map(({ detail }) => detail)).toEqual([
+    "SEARCH events USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
+  ]);
+});
+
+// Kills: using a reaped quarantine receipt when the lease-name remainder was only measured absent.
+test("reaped quarantine needs a reaped lease-name remainder", async () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  db.run("UPDATE leases SET movedTo = '.quarantine', tainted = 1");
+  db.run("INSERT INTO workspace_remainder (leaseId, state, atS) VALUES ('a', 'absent', 100)");
+  const service = await open(file.path, expiredWindow, 1);
+  try {
+    await service.control.sweep();
+    expect(rows(db).leases).toEqual([{ id: grant.id }]);
+    expect(rows(db).events).toHaveLength(4);
+    db.run("UPDATE workspace_remainder SET state = 'reaped', bytes = 8, inodes = 1");
+    await service.control.sweep();
+    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+  } finally {
+    await service.close();
+  }
 });

@@ -512,8 +512,8 @@ export class LeaseStore {
   }
 
   /** Internal outbox paging includes bookkeeping events and must not be exposed as-is. */
-  readEvents(client: string, afterId: number, limit: number): LeaseEvent[] {
-    return readEvents(this.db, client, afterId, limit);
+  readEvents(client: string, afterId: number, limit: number, resume?: boolean): LeaseEvent[] {
+    return readEvents(this.db, client, afterId, limit, resume);
   }
 
   beginActivity(id: string, client: string): Changed {

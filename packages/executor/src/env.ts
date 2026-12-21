@@ -65,7 +65,7 @@ export type EnvSource = Readonly<Record<string, string | undefined>>;
 
 export function readEnv(name: EnvName, source: EnvSource = process.env): string | undefined {
   const value = source[name];
-  return value === undefined || value === "" ? undefined : value;
+  return value === "" && name !== "CELL_LEASE_RETENTION_DAYS" ? undefined : value;
 }
 
 export class InvalidRootError extends Error {

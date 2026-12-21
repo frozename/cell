@@ -3,12 +3,13 @@ import { type Database, SQLiteError } from "bun:sqlite";
 import { setImmediate } from "node:timers/promises";
 
 import { isPositiveInteger } from "./lease-schema.js";
+import { eventTail } from "./lease-store-reader.js";
 import { immediate } from "./lease-transactions.js";
 import { noInflightMove } from "./workspace-gc-store.js";
 
 const DAY_S = 86_400;
 const BATCH_SIZE = 64;
-const ENDED = `state IN ('released', 'expired', 'preempted') AND cleanupPending = 0 AND busy = 0`;
+const PAGES_PER_PASS = 4;
 
 export function resolveLeaseRetentionDays(
   configured: number | undefined,
@@ -27,108 +28,88 @@ function parseDays(raw: string | undefined): number | undefined {
   return /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
 }
 
-type LeasePosition = { endedAtS: number; id: string };
-type EventPosition = { atS: number; id: number };
-type EventCandidate = EventPosition & { leaseId: string };
-type Candidate = LeasePosition & { reclaimProven: 0 | 1 };
+const INDEXES = `CREATE INDEX IF NOT EXISTS events_by_lease ON events (leaseId, id);
+  CREATE INDEX IF NOT EXISTS leases_by_adopter ON leases (movedTo);`;
+const INDEXES_PRESENT = `SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'index'
+  AND name IN ('events_by_lease', 'leases_by_adopter')`;
 
-const LEASE_PAGE = `
-  SELECT l.endedAtS, l.id, EXISTS (
-    SELECT 1 FROM workspace_gc g WHERE g.leaseId = l.id AND g.state IN ('absent', 'reaped')
-  ) AS reclaimProven
-  FROM leases l
-  WHERE ${ENDED} AND (l.endedAtS, l.id) > (?, ?) AND l.endedAtS < ?
-  ORDER BY l.endedAtS, l.id LIMIT ?`;
-
-// An unresolved donor can still use the target's row/receipt to decide how to settle its claim.
-const QUIESCENT = `(l.state <> 'preempted' OR l.expiresAtS <= ?)
-  AND ${noInflightMove("l.id, l.movedTo")}`;
-
-const WORKSPACE_SETTLED = `SELECT 1 FROM leases l WHERE l.id = ? AND ${QUIESCENT}
+// A reaped receipt follows actual removal. An absent receipt only proves that measurement
+// found no tree; stage residue, publish markers and slot bindings can still exist.
+const PRUNABLE_LEASE = `SELECT 1 FROM leases l WHERE l.id = $id
+  AND l.state IN ('released', 'expired', 'preempted') AND l.cleanupPending = 0 AND l.busy = 0
+  AND l.endedAtS < $cutoff AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND ${noInflightMove("l.id, l.movedTo")}
+  AND EXISTS (SELECT 1 FROM workspace_gc g WHERE g.leaseId = l.id AND g.state = 'reaped')
+  AND (l.movedTo IS NOT '.quarantine' OR EXISTS (
+    SELECT 1 FROM workspace_remainder r WHERE r.leaseId = l.id AND r.state = 'reaped'
+  ))
   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.leaseId = l.id)
   AND NOT EXISTS (SELECT 1 FROM workspace_remainder r WHERE r.leaseId = l.id AND r.state = 'removing')
   AND NOT EXISTS (SELECT 1 FROM workspace_purge p WHERE p.leaseId = l.id)
   AND NOT EXISTS (
     SELECT 1 FROM leases d WHERE d.movedTo = l.id AND NOT EXISTS (
-      SELECT 1 FROM workspace_gc g WHERE g.leaseId = d.id AND g.state IN ('absent', 'reaped')
+      SELECT 1 FROM workspace_gc g WHERE g.leaseId = d.id AND g.state IN ('reaped', 'absent')
     )
   )`;
 
-const EVENT_PAGE = `SELECT atS, id, leaseId FROM events WHERE leaseId IS NOT NULL
-  AND (atS, id) > (?, ?) AND atS < ? ORDER BY atS, id LIMIT ?`;
+export const RETENTION_EVENT_PAGE = `SELECT id, leaseId, atS FROM events
+  WHERE id > ? AND id <= ? ORDER BY id LIMIT ?`;
+const DELETE_PREFIX = `DELETE FROM events WHERE id > ? AND id <= ?`;
+const LEASE_REFERENCED = `SELECT 1 FROM events WHERE leaseId = ? LIMIT 1`;
 
-const PRUNE_OLD_EVENT = `DELETE FROM events WHERE id = ? AND EXISTS (
-  SELECT 1 FROM leases l WHERE l.id = events.leaseId AND ${ENDED} AND ${QUIESCENT}
-)`;
+type EventRow = { id: number; leaseId: string | null; atS: number };
+type Pass = {
+  cutoff: number;
+  now: number;
+  tail: number;
+  inFlight: (id: string) => boolean;
+};
+
+function prunable(db: Database, { leaseId, atS }: EventRow, pass: Pass): boolean {
+  if (atS >= pass.cutoff) return false;
+  if (leaseId === null) return true;
+  return (
+    !pass.inFlight(leaseId) &&
+    db.query(PRUNABLE_LEASE).get({ id: leaseId, cutoff: pass.cutoff, now: pass.now }) !== null
+  );
+}
 
 function removeLease(db: Database, id: string): void {
-  // Removing a receipt by itself would make workspace GC or reuse rediscover the lease.
+  if (db.query(LEASE_REFERENCED).get(id) !== null) return;
   db.query("DELETE FROM workspace_donor_usage WHERE leaseId = ?").run(id);
   db.query("DELETE FROM workspace_remainder WHERE leaseId = ?").run(id);
   db.query("DELETE FROM workspace_gc WHERE leaseId = ?").run(id);
   db.query("DELETE FROM leases WHERE id = ?").run(id);
 }
 
-function pruneLeaseEvents(db: Database, id: string, limit: number): number {
-  return db
-    .query(
-      "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE leaseId = ? ORDER BY id LIMIT ?)",
-    )
-    .run(id, limit).changes;
-}
-
-function pruneLeasePage(
-  db: Database,
-  cutoff: number,
-  now: number,
-  after: LeasePosition,
-  inFlight: (id: string) => boolean,
-): LeasePosition | undefined {
-  let remaining = BATCH_SIZE;
-  let position = after;
+function prunePage(db: Database, pass: Pass, after: number): number | undefined {
   const candidates = db
-    .query<Candidate, [number, string, number, number]>(LEASE_PAGE)
-    .all(after.endedAtS, after.id, cutoff, BATCH_SIZE);
-  for (const { reclaimProven, ...row } of candidates) {
-    const { id } = row;
-    if (reclaimProven && !inFlight(id) && db.query(WORKSPACE_SETTLED).get(id, now) !== null) {
-      remaining -= pruneLeaseEvents(db, id, remaining);
-      // Resume at this same lease if its event history may need another transaction.
-      if (remaining === 0) return position;
-      removeLease(db, id);
-    }
-    position = row;
+    .query<EventRow, [number, number, number]>(RETENTION_EVENT_PAGE)
+    .all(after, pass.tail, BATCH_SIZE);
+  const leases = new Set<string>();
+  let last = after;
+  // In id order, the first fresh or non-prunable row is the retention floor. Checking only
+  // one key range at a time avoids scanning the suffix under the writer lock.
+  for (const row of candidates) {
+    if (!prunable(db, row, pass)) break;
+    if (row.leaseId !== null) leases.add(row.leaseId);
+    last = row.id;
   }
-  return candidates.length === BATCH_SIZE ? position : undefined;
+  if (last === after) return undefined;
+  db.query(DELETE_PREFIX).run(after, last);
+  for (const id of leases) removeLease(db, id);
+  return last === candidates.at(-1)?.id && candidates.length === BATCH_SIZE ? last : undefined;
 }
 
-function pruneEventPage(
-  db: Database,
-  cutoff: number,
-  now: number,
-  after: EventPosition,
-  inFlight: (id: string) => boolean,
-): EventPosition | undefined {
-  const page = db
-    .query<EventCandidate, [number, number, number, number]>(EVENT_PAGE)
-    .all(after.atS, after.id, cutoff, BATCH_SIZE);
-  for (const { id, leaseId } of page) {
-    if (!inFlight(leaseId)) db.query(PRUNE_OLD_EVENT).run(id, now);
-  }
-  return page.length === BATCH_SIZE ? page.at(-1) : undefined;
-}
-
-async function prunePages<T>(
-  db: Database,
-  first: T,
-  prune: (after: T) => T | undefined,
-  signal: AbortSignal,
-): Promise<void> {
-  let after: T | undefined = first;
-  while (after !== undefined && !signal.aborted) {
-    const position: T = after;
-    after = immediate(db, () => prune(position));
-    if (after !== undefined) await setImmediate();
+async function prunePages(db: Database, pass: Pass, signal: AbortSignal): Promise<void> {
+  // Committed prefix deletion is the durable bookmark across invocations and restarts.
+  let after = 0;
+  for (let page = 0; page < PAGES_PER_PASS; page++) {
+    if (signal.aborted) return;
+    const last = immediate(db, () => prunePage(db, pass, after));
+    if (last === undefined || last === pass.tail) return;
+    after = last;
+    await setImmediate();
   }
 }
 
@@ -144,35 +125,22 @@ export class LifecycleRetentionStore {
     now: number,
     inFlight: (id: string) => boolean,
     signal: AbortSignal,
+    startup = false,
   ): Promise<void> {
-    const cutoff = now - days * DAY_S;
-    // If the normal database busy retries are exhausted, leave the rest for the next sweep.
+    const { db } = this;
     try {
-      await this.prunePass(cutoff, now, inFlight, signal);
+      const pass = { cutoff: now - days * DAY_S, now, tail: eventTail(db), inFlight };
+      if (signal.aborted || pass.tail === 0) return;
+      if (db.query<{ count: number }, []>(INDEXES_PRESENT).get()?.count !== 2) {
+        // The one-time index build can touch the whole store. Leave it to scheduled
+        // maintenance, never to the readiness path. v12 accepts additional indexes.
+        if (startup) return;
+        immediate(db, () => db.run(INDEXES));
+      }
+      await prunePages(db, pass, signal);
     } catch (error) {
+      // If the normal database busy retries are exhausted, leave the rest for the next sweep.
       if (!(error instanceof SQLiteError) || (error.errno & 0xff) !== 5) throw error;
     }
-  }
-
-  private async prunePass(
-    cutoff: number,
-    now: number,
-    inFlight: (id: string) => boolean,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const start = Number.MIN_SAFE_INTEGER;
-    const { db } = this;
-    await prunePages(
-      db,
-      { endedAtS: start, id: "" },
-      (after) => pruneLeasePage(db, cutoff, now, after, inFlight),
-      signal,
-    );
-    await prunePages(
-      db,
-      { atS: start, id: 0 },
-      (after) => pruneEventPage(db, cutoff, now, after, inFlight),
-      signal,
-    );
   }
 }
