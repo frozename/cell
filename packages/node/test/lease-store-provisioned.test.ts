@@ -9,6 +9,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -18,7 +19,9 @@ import { join } from "node:path";
 import { createNodeService, type NodeService } from "../src/index.js";
 import { LeaseStoreError } from "../src/lease-store-error.js";
 import {
+  inspectProvisioning,
   leaseStoreMarkerPath,
+  type StoreProvisioning,
   writeAll,
   writeProvisionedMarker,
 } from "../src/lease-store-marker.js";
@@ -104,7 +107,7 @@ test("a first start persists the provisioned marker beside the database", async 
     provision(path);
     expect(leaseStoreMarkerPath(path)).toBe(join(dir, MARKER_FILE));
     expect(await readFile(join(dir, MARKER_FILE), "utf8")).toBe(MARKER_TEXT);
-    expect((await readdir(dir)).filter((name) => name.includes(".tmp-"))).toEqual([]);
+    expect((await readdir(dir)).filter((name) => name.startsWith("."))).toEqual([]);
   });
 });
 
@@ -199,8 +202,9 @@ test.each([
   },
 );
 
-// Kills: refusing an existing database that already holds the lease schema, or rewriting the
-// marker or the rows on a later start.
+// Kills: refusing an existing database that already holds the lease schema, losing its rows on a
+// later start, or replacing or rewriting the marker on restart (a replacement gets a new inode, an
+// in-place rewrite a new modification time).
 test("a lease database with a schema and a marker reopens and keeps its rows", async (): Promise<void> => {
   await withDirectory(async (dir, path) => {
     const first = new LeaseStore(path, clock);
@@ -209,14 +213,17 @@ test("a lease database with a schema and a marker reopens and keeps its rows", a
     } finally {
       first.close();
     }
-    const markerBytes = await readFile(join(dir, MARKER_FILE));
+    const markerBefore = await stat(join(dir, MARKER_FILE), { bigint: true });
     const second = new LeaseStore(path, clock);
     try {
       expect(second.lookupLease(grant.id)).toMatchObject({ state: "active" });
     } finally {
       second.close();
     }
-    expect(await readFile(join(dir, MARKER_FILE))).toEqual(markerBytes);
+    const markerAfter = await stat(join(dir, MARKER_FILE), { bigint: true });
+    expect(markerAfter.ino).toBe(markerBefore.ino);
+    expect(markerAfter.mtimeNs).toBe(markerBefore.mtimeNs);
+    expect(await readFile(join(dir, MARKER_FILE), "utf8")).toBe(MARKER_TEXT);
   });
 });
 
@@ -438,5 +445,77 @@ test("a database removed after the inspection is refused, not created again", as
     }
     expectRefusal(failure, "LEASE_STORE_UNVERIFIABLE");
     expect(await readdir(dir)).toEqual([]);
+  });
+});
+
+const LONG_BASENAME_BYTES = 230;
+
+// Kills: deriving the temporary marker name from the database basename, which adds more than 50
+// bytes and makes a healthy legacy store whose basename fits the 255-byte component limit fail
+// first startup with ENAMETOOLONG on every retry.
+test("adopts a legacy database whose basename is 230 bytes", async (): Promise<void> => {
+  await withDirectory(async (dir) => {
+    const suffix = ".sqlite";
+    const basename = "l".repeat(LONG_BASENAME_BYTES - suffix.length) + suffix;
+    expect(new TextEncoder().encode(basename).length).toBe(LONG_BASENAME_BYTES);
+    const path = join(dir, basename);
+    const seed = new LeaseStore(path, clock);
+    try {
+      expect(seed.acquire(grant, limits).granted).toBe(true);
+    } finally {
+      seed.close();
+    }
+    await rm(`${path}.provisioned`);
+    expect(openFailure(path)).toBeUndefined();
+    expect(await readFile(`${path}.provisioned`, "utf8")).toBe(MARKER_TEXT);
+    const adopted = new LeaseStore(path, clock);
+    try {
+      expect(adopted.lookupLease(grant.id)).toMatchObject({ state: "active" });
+    } finally {
+      adopted.close();
+    }
+    expect((await readdir(dir)).filter((name) => name.startsWith("."))).toEqual([]);
+  });
+});
+
+function flushFailure(): never {
+  throw Object.assign(new Error("flush failed"), { code: "EIO" });
+}
+
+function openWith(
+  path: string,
+  provisioning: StoreProvisioning,
+  flush: (directory: string) => void,
+): unknown {
+  try {
+    openWithProvisioning(path, provisioning, flush).close();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+// Kills: skipping the directory flush when the marker is already visible, so a first start whose
+// rename landed but whose flush failed serves on the retry without the durability it required.
+test("a retry after a failed directory flush still requires a successful flush", async (): Promise<void> => {
+  await withDirectory(async (dir, path) => {
+    const first = openWith(path, { databaseExists: false, marked: false }, flushFailure);
+    expectRefusal(first, "LEASE_STORE_UNVERIFIABLE");
+    expect(await readFile(join(dir, MARKER_FILE), "utf8")).toBe(MARKER_TEXT);
+    expect(existsSync(path)).toBe(true);
+
+    const retry = inspectProvisioning(path);
+    expect(retry.marked).toBe(true);
+    const stillFailing = openWith(path, retry, flushFailure);
+    expectRefusal(stillFailing, "LEASE_STORE_UNVERIFIABLE");
+    expect(stillFailing instanceof Error ? stillFailing.message : "").toContain("flush");
+
+    const flushed: string[] = [];
+    const recovered = openWith(path, inspectProvisioning(path), (directory) => {
+      flushed.push(directory);
+    });
+    expect(recovered).toBeUndefined();
+    expect(flushed).toEqual([dir]);
+    expect(openFailure(path)).toBeUndefined();
   });
 });

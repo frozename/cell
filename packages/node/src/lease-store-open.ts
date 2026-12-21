@@ -3,6 +3,8 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { LEASE_SCHEMA_VERSION, migrate, schemaVersion } from "./lease-schema.js";
 import { LeaseStoreError } from "./lease-store-error.js";
 import {
+  confirmMarkerDurable,
+  type DirectoryFlush,
   inspectProvisioning,
   type StoreProvisioning,
   writeProvisionedMarker,
@@ -81,7 +83,7 @@ function assertLeaseSchema(db: Database): void {
   }
 }
 
-// Returns true when a hot rollback journal kept the readonly reader from validating the file.
+// Returns true when the readonly reader could not validate the file and the writable open must.
 function validateExistingDatabase(path: string, observedExisting: boolean): boolean {
   if (isMemoryPath(path)) {
     return false;
@@ -108,8 +110,12 @@ function validateExistingDatabase(path: string, observedExisting: boolean): bool
   } catch (error) {
     // A hot rollback journal makes the readonly reader fail with SQLITE_READONLY_ROLLBACK:
     // it cannot validate until a writable open rolls the journal back, which is recovery, not
-    // corruption. Every other error propagates.
-    if (isHotJournalError(error)) return true;
+    // corruption. A WAL database whose last connection closed cleanly has no -wal or -shm left,
+    // and a readonly connection cannot open it (CANTOPEN on the first query); that is the state a
+    // retry finds after a first start that failed past database initialization. Both are
+    // validated after the writable open instead, which cannot lose WAL content that is not there.
+    // Every other error propagates.
+    if (isHotJournalError(error) || (observedExisting && isCantOpen(error))) return true;
     throw error;
   }
 }
@@ -168,7 +174,9 @@ function openWritable(path: string, observedExisting: boolean): Database {
  * write fails, the database is already initialized and stays in place, unmarked; the failure
  * propagates as `LEASE_STORE_UNVERIFIABLE`, the handle is closed and the node does not serve. The
  * next start finds a valid unmarked database, adopts it like a legacy store and writes the marker
- * again, so a first start whose marker write failed is never served unmarked. The marker detects
+ * again, so a first start whose marker write failed is never served unmarked. A start that finds
+ * a marker flushes the directory again before serving, so a marker made visible by a rename whose
+ * flush failed is never served without that flush either. The marker detects
  * loss of the database path only; it cannot detect loss of the whole state directory, nor
  * replacement of the database by another valid one. In-memory stores skip all of it.
  *
@@ -210,6 +218,7 @@ export function openLeaseDatabase(path: string): Database {
 export function openWithProvisioning(
   path: string,
   provisioning: StoreProvisioning | undefined,
+  flush?: DirectoryFlush,
 ): Database {
   const observedExisting = provisioning?.databaseExists === true;
   const recovering = validateExistingDatabase(path, observedExisting);
@@ -224,7 +233,10 @@ export function openWithProvisioning(
     migrate(db);
     retryBusy(() => db.run("PRAGMA journal_mode = WAL"));
     db.run("PRAGMA synchronous = FULL");
-    if (provisioning?.marked === false) writeProvisionedMarker(path);
+    if (provisioning !== undefined) {
+      if (provisioning.marked) confirmMarkerDurable(path, flush);
+      else writeProvisionedMarker(path, flush);
+    }
     return db;
   } catch (error) {
     db.close();

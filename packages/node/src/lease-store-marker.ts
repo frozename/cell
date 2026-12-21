@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   fsyncSync,
@@ -10,7 +10,7 @@ import {
   statSync,
   writeSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import { LEASE_SCHEMA_VERSION } from "./lease-schema.js";
 import { LeaseStoreError } from "./lease-store-error.js";
@@ -35,6 +35,13 @@ const MARKER_CONTENT = "cell lease store provisioned v1\n";
 const MARKER_BYTES = new TextEncoder().encode(MARKER_CONTENT);
 const MARKER_MAX_BYTES = 256;
 const SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
+// The temporary file lives in the database directory but must not extend the database basename: a
+// store whose basename fits the 255-byte component limit with its sidecars and final marker would
+// otherwise fail every first start after upgrade with ENAMETOOLONG. The name is fixed-length.
+const TEMPORARY_PREFIX = ".lsm-";
+const TEMPORARY_RANDOM_BYTES = 6;
+
+export type DirectoryFlush = (directory: string) => void;
 
 export interface StoreProvisioning {
   readonly databaseExists: boolean;
@@ -127,7 +134,7 @@ export function inspectProvisioning(databasePath: string): StoreProvisioning {
   return { databaseExists, marked };
 }
 
-function syncDirectory(directory: string): void {
+export function syncDirectory(directory: string): void {
   const fd = fs.open(directory, "r");
   try {
     fs.fsync(fd);
@@ -167,9 +174,15 @@ function discardTemporary(path: string): void {
  * initialized or adopted. Any failure leaves no temporary file behind where it can be removed and
  * throws `LEASE_STORE_UNVERIFIABLE`; the caller must then not serve.
  */
-export function writeProvisionedMarker(databasePath: string): void {
+export function writeProvisionedMarker(
+  databasePath: string,
+  flush: DirectoryFlush = syncDirectory,
+): void {
   const marker = leaseStoreMarkerPath(databasePath);
-  const temporary = `${marker}.tmp-${randomUUID()}`;
+  const temporary = join(
+    dirname(marker),
+    `${TEMPORARY_PREFIX}${randomBytes(TEMPORARY_RANDOM_BYTES).toString("hex")}`,
+  );
   try {
     const fd = fs.open(temporary, "wx", 0o600);
     try {
@@ -179,9 +192,27 @@ export function writeProvisionedMarker(databasePath: string): void {
       fs.close(fd);
     }
     fs.rename(temporary, marker);
-    syncDirectory(dirname(marker));
+    flush(dirname(marker));
   } catch (error) {
     discardTemporary(temporary);
     throw unverifiable("provisioned marker write", error);
+  }
+}
+
+/**
+ * Re-establishes the durability of a marker that is already visible. A first start whose rename
+ * succeeded but whose directory flush failed rejects with the final marker in place; the retry
+ * then finds a marker and would skip the write and the flush, serving without the durability the
+ * first start required. Every start that finds a marker therefore flushes the directory again and
+ * throws `LEASE_STORE_UNVERIFIABLE` when it cannot.
+ */
+export function confirmMarkerDurable(
+  databasePath: string,
+  flush: DirectoryFlush = syncDirectory,
+): void {
+  try {
+    flush(dirname(leaseStoreMarkerPath(databasePath)));
+  } catch (error) {
+    throw unverifiable("provisioned marker flush", error);
   }
 }
