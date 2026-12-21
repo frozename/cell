@@ -37,6 +37,8 @@ export type Collection = Observers & {
   readonly reuse: WorkspaceReuseStore;
   readonly scope: GcScope;
   readonly signal: AbortSignal;
+  /** Write artifact proof rows for lifecycle retention; retention alone reads them. */
+  readonly reclaimProofs: boolean;
   /** Resolve only the backend that owns this lease's original storage, not a fallback root. */
   readonly resolveBackend: (lease: StoredLease) => GcBackend | undefined;
 };
@@ -51,10 +53,6 @@ export function credit(total: GcResponse, usage: WorkspaceTreeUsage): GcResponse
     bytes: total.bytes + usage.bytes,
     inodes: total.inodes + usage.inodes,
   };
-}
-
-export function isEmptyUsage(usage: WorkspaceTreeUsage): boolean {
-  return usage.bytes === 0 && usage.inodes === 0;
 }
 
 export async function measureClaim(

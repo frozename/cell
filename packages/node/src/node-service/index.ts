@@ -138,6 +138,7 @@ function serviceDataPlane(
     transitions: ReturnType<typeof createControlPlaneWithStore>["transitions"];
     logger: ReturnType<typeof openObservedStore>["logger"];
     observations: ReturnType<typeof openObservedStore>["observations"];
+    reclaimProofs: boolean;
   },
 ): DataPlaneDependencies {
   const { now, activities, signal, transitions, logger, observations } = context;
@@ -146,10 +147,16 @@ function serviceDataPlane(
     execTokenKey: new Uint8Array(deps.execTokenKey),
     now,
     hasMaintenanceGrant: deps.hasMaintenanceGrant.bind(deps),
-    handlers: createHandlers(deps, store, registry, (event) => {
-      logger.event(event);
-      transitions([event]);
-    }),
+    handlers: createHandlers(
+      deps,
+      store,
+      registry,
+      (event) => {
+        logger.event(event);
+        transitions([event]);
+      },
+      context.reclaimProofs,
+    ),
     observeRejection: (counter): void => {
       observations.increment(counter);
     },
@@ -237,6 +244,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       transitions,
       logger,
       observations,
+      reclaimProofs: retentionDays !== undefined,
     });
     await recoverServiceState(deps, store, observations, {
       startupLive,

@@ -8,7 +8,6 @@ import {
   type Collection,
   credit,
   type GcBackend,
-  isEmptyUsage,
   measureClaim,
 } from "./workspace-gc-shared.js";
 
@@ -77,7 +76,7 @@ async function collectOrphan(
     input.onDiagnostic?.({ kind: "removal-failed", leaseId: id });
     return undefined;
   }
-  return input.store.finishOrphanRemoval(id);
+  return input.store.finishOrphanRemoval(id, input.reclaimProofs);
 }
 
 /** One visit per orphan per pass: the cursor skips a failure and reaches the rest. */
@@ -89,7 +88,7 @@ export async function collectOrphans(input: Collection, total: GcResponse): Prom
     if (orphan === undefined) break;
     after = orphan;
     const usage = await collectOrphan(input, orphan, sum);
-    if (usage !== undefined && !isEmptyUsage(usage)) sum = credit(sum, usage);
+    if (usage !== undefined) sum = credit(sum, usage);
   }
   return sum;
 }
@@ -110,7 +109,7 @@ async function settleClaim(input: Collection, claim: StaleClaim): Promise<void> 
   const quarantine = await locate(input, claim.id, backend?.measureQuarantinedTree?.bind(backend));
   if (quarantine === "present") input.reuse.markQuarantined(claim.id, claim.target);
   else if (quarantine === "absent" && (await sweepDonors(input, backend, [claim.id])))
-    input.store.markClaimAbsent(claim.id, claim.target);
+    input.store.markClaimAbsent(claim.id, claim.target, input.reclaimProofs);
 }
 
 /**

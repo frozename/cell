@@ -130,22 +130,26 @@ test("an in-flight measurement cannot overwrite the counts reserved by another c
   }
 });
 
-// Kills: allowing a late measurement to reopen an already-reaped receipt.
-test("a late measurement leaves a terminal reaped receipt unchanged", async () => {
-  using f = retained();
-  using db = new Database(f.path);
-  const delayed = pauseMeasurement(f);
-  const first = collectWorkspaces(delayed.options);
-  await delayed.measured;
-  expect(await collectWorkspaces(f.options)).toEqual(one);
-  const terminal = receipt(db, id);
-  expect(terminal).toMatchObject({ state: "reaped" });
-  delayed.resume(changedUsage);
-  expect(await first).toEqual(zero);
-  expect(receipt(db, id)).toEqual(terminal);
-  expect(f.removals).toEqual([id]);
-  expect(f.reap()).toHaveLength(1);
-});
+// Kills: allowing a late measurement to reopen an already-reaped or absent receipt.
+test.each(["reaped", "absent"] as const)(
+  "a late measurement leaves a terminal %s receipt unchanged",
+  async (state) => {
+    using f = retained();
+    using db = new Database(f.path);
+    const delayed = pauseMeasurement(f);
+    const first = collectWorkspaces(delayed.options);
+    await delayed.measured;
+    if (state === "absent") f.trees.delete(id);
+    expect(await collectWorkspaces(f.options)).toEqual(state === "reaped" ? one : zero);
+    const terminal = receipt(db, id);
+    expect(terminal).toMatchObject({ state });
+    delayed.resume(changedUsage);
+    expect(await first).toEqual(zero);
+    expect(receipt(db, id)).toEqual(terminal);
+    expect(f.removals).toEqual(state === "reaped" ? [id] : []);
+    expect(f.reap()).toHaveLength(state === "reaped" ? 1 : 0);
+  },
+);
 
 // Kills: treating measurement failure as absence, or discarding original usage when partial removal fails.
 test("measurement and partial removal failures are reported and retried from their durable states", async () => {

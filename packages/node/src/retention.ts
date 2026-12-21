@@ -6,6 +6,7 @@ import { isPositiveInteger } from "./lease-schema.js";
 import { eventTail } from "./lease-store-reader.js";
 import { immediate } from "./lease-transactions.js";
 import { noInflightMove } from "./workspace-gc-store.js";
+import { CREATE_RECLAIM_PROOF_TABLE, workspaceRetentionProof } from "./workspace-reclaim-proof.js";
 
 const DAY_S = 86_400;
 const BATCH_SIZE = 64;
@@ -37,6 +38,11 @@ const RETENTION_OBJECTS: readonly { type: string; name: string; sql: string }[] 
     ) STRICT`,
   },
   {
+    type: "table",
+    name: "workspace_reclaim_proof",
+    sql: CREATE_RECLAIM_PROOF_TABLE,
+  },
+  {
     type: "index",
     name: "events_by_lease",
     sql: "CREATE INDEX IF NOT EXISTS events_by_lease ON events (leaseId, id)",
@@ -49,7 +55,7 @@ const RETENTION_OBJECTS: readonly { type: string; name: string; sql: string }[] 
 ];
 const OBJECTS_PRESENT = `SELECT type, name FROM sqlite_schema
   WHERE (type = 'index' AND name IN ('events_by_lease', 'leases_by_adopter'))
-    OR (type = 'table' AND name = 'event_cursor_floor')`;
+    OR (type = 'table' AND name IN ('event_cursor_floor', 'workspace_reclaim_proof'))`;
 const RECORD_CURSOR_FLOOR = `INSERT INTO event_cursor_floor (client, id) VALUES (?, ?)
   ON CONFLICT (client) DO UPDATE SET id = MAX(id, excluded.id)`;
 
@@ -59,17 +65,15 @@ const PRUNABLE_LEASE = `SELECT 1 FROM leases l WHERE l.id = $id
   AND l.state IN ('released', 'expired', 'preempted') AND l.cleanupPending = 0 AND l.busy = 0
   AND l.endedAtS < $cutoff AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
   AND ${noInflightMove("l.id, l.movedTo")}
-  AND EXISTS (SELECT 1 FROM workspace_gc g WHERE g.leaseId = l.id AND g.state = 'reaped')
+  AND ${workspaceRetentionProof("l")}
   AND (l.movedTo IS NOT '.quarantine' OR EXISTS (
-    SELECT 1 FROM workspace_remainder r WHERE r.leaseId = l.id AND r.state = 'reaped'
+    SELECT 1 FROM workspace_remainder r WHERE r.leaseId = l.id AND r.state IN ('reaped', 'absent')
   ))
   AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.leaseId = l.id)
   AND NOT EXISTS (SELECT 1 FROM workspace_remainder r WHERE r.leaseId = l.id AND r.state = 'removing')
   AND NOT EXISTS (SELECT 1 FROM workspace_purge p WHERE p.leaseId = l.id)
   AND NOT EXISTS (
-    SELECT 1 FROM leases d WHERE d.movedTo = l.id AND NOT EXISTS (
-      SELECT 1 FROM workspace_gc g WHERE g.leaseId = d.id AND g.state = 'reaped'
-    )
+    SELECT 1 FROM leases d WHERE d.movedTo = l.id AND NOT (${workspaceRetentionProof("d")})
   )`;
 
 export const RETENTION_EVENT_PAGE = `SELECT id, leaseId, client, kind, atS FROM events
@@ -96,6 +100,7 @@ function prunable(db: Database, { leaseId, atS }: EventRow, pass: Pass): boolean
 
 function removeLease(db: Database, id: string): void {
   if (db.query(LEASE_REFERENCED).get(id) !== null) return;
+  db.query("DELETE FROM workspace_reclaim_proof WHERE leaseId = ?").run(id);
   db.query("DELETE FROM workspace_donor_usage WHERE leaseId = ?").run(id);
   db.query("DELETE FROM workspace_remainder WHERE leaseId = ?").run(id);
   db.query("DELETE FROM workspace_gc WHERE leaseId = ?").run(id);

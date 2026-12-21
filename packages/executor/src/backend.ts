@@ -106,8 +106,10 @@ export interface IsolationBackend {
   /**
    * Sweeps only this lease id's staging residue and clears its publish marker, never a
    * tree. When no binding remains to name its staging location, the sweep covers every
-   * slot the lease can have occupied. Used for a donor whose tree was renamed away by
-   * adoption, so its own removal never runs. Idempotent; resolves when nothing is left.
+   * slot the lease can have occupied. Once the tree is absent, reclaims a stale binding
+   * unless a quarantined tree still needs it. Used for a donor whose tree was renamed
+   * away by adoption, so its own removal never runs. Idempotent; resolves when nothing
+   * is left.
    */
   sweepWorkspaceStage?(leaseId: string): Promise<void>;
 }

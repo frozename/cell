@@ -8,6 +8,7 @@ import { openLeaseDatabase } from "../src/lease-store-open.js";
 import { LeaseStore } from "../src/lease-store.js";
 import { resolveLeaseRetentionDays, RETENTION_EVENT_PAGE } from "../src/retention.js";
 import { collectWorkspaces } from "../src/workspace-gc.js";
+import { CREATE_RECLAIM_PROOF_TABLE } from "../src/workspace-reclaim-proof.js";
 import { grant, limits, temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
 import { fixture, receipt, zero } from "./workspace-gc-fixture.js";
@@ -15,7 +16,7 @@ import { fixture, receipt, zero } from "./workspace-gc-fixture.js";
 const day = 86_400;
 const expiredWindow = 100 + day + 1;
 
-function seed(path: string): void {
+function seed(path: string, artifactProven = true): void {
   const store = new LeaseStore(path, () => 100);
   try {
     expect(store.acquire(grant, limits).granted).toBe(true);
@@ -30,6 +31,11 @@ function seed(path: string): void {
     expect(store.workspaceGc.finishRemoval(grant.id)).toBeDefined();
   } finally {
     store.close();
+  }
+  if (artifactProven) {
+    using db = new Database(path);
+    db.run(CREATE_RECLAIM_PROOF_TABLE);
+    db.run("INSERT INTO workspace_reclaim_proof (leaseId, atS) VALUES (?, 100)", [grant.id]);
   }
 }
 
@@ -65,7 +71,7 @@ test("lease retention days are opt-in and require a positive integer", () => {
 // Kills: bumping the v12 schema, adding indexes, or pruning with retention off.
 test("lifecycle retention defaults off", async () => {
   using file = temporaryDatabase();
-  seed(file.path);
+  seed(file.path, false);
   using db = new Database(file.path);
   expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
   const schemaCookie = db.query("PRAGMA schema_version").get();
@@ -189,7 +195,11 @@ test("periodic retention waits for workspace GC to finish", async () => {
     expect(receipt(db, grant.id)).toMatchObject({ state: "claimed" });
     expect(rows(db).leases).toEqual([{ id: grant.id }]);
     expect(gc.trees.has(grant.id)).toBe(true);
-    expect(await collectWorkspaces(gc.options)).toEqual({ removed: 1, bytes: 8, inodes: 1 });
+    expect(await collectWorkspaces({ ...gc.options, reclaimProofs: true })).toEqual({
+      removed: 1,
+      bytes: 8,
+      inodes: 1,
+    });
     await service.control.sweep();
     expect(rows(db).events).toEqual([{ kind: "reap" }]);
     expect(rows(db).leases).toEqual([{ id: grant.id }]);
@@ -256,53 +266,78 @@ test("an oversized lease history commits one batch before the next batch fails",
   expect(receipt(db, grant.id)).toMatchObject({ state: "reaped" });
 });
 
-// Kills: trusting an absent-tree receipt while a non-tree artifact remains.
+function proofs(db: Database): unknown[] {
+  return db.query("SELECT leaseId FROM workspace_reclaim_proof ORDER BY leaseId").all();
+}
+
+// Kills: trusting an absent-tree receipt while a non-tree artifact remains, removing the
+// foreign tree, or turning its measurement-only receipt into a reap.
 test.each(["stage residue", "publish marker", "slot binding"])(
-  "an absent tree with %s keeps its lease and events",
+  "an absent tree with %s keeps its lease and events until the artifact sweep succeeds",
   async (retained) => {
     using gc = fixture();
     gc.acquire(grant.id);
     gc.release(grant.id);
     gc.advance(day + 1);
     const artifacts = new Set([retained]);
-    expect(
-      await collectWorkspaces({
+    const sweeps: string[] = [];
+    const removals: string[] = [];
+    const collect = (): ReturnType<typeof collectWorkspaces> =>
+      collectWorkspaces({
         ...gc.options,
+        reclaimProofs: true,
         resolveBackend: () => ({
           measureWorkspaceTree: gc.backend.measureWorkspaceTree,
-          removeWorkspaceTree: (): Promise<void> => {
+          removeWorkspaceTree: (id: string): Promise<void> => {
+            removals.push(id);
+            return Promise.resolve();
+          },
+          sweepWorkspaceStage: (id: string): Promise<void> => {
+            sweeps.push(id);
             if (artifacts.has(retained)) return Promise.reject(new Error("artifact remains"));
-            artifacts.clear();
             return Promise.resolve();
           },
         }),
-      }),
-    ).toEqual({ removed: 0, bytes: 0, inodes: 0 });
+      });
+    expect(await collect()).toEqual(zero);
     using db = new Database(gc.path);
-    expect(receipt(db, grant.id)).toMatchObject({ state: "removing", bytes: 0, inodes: 0 });
+    expect(receipt(db, grant.id)).toEqual({ state: "absent", bytes: null, inodes: null });
+    expect(removals).toEqual([]);
+    expect(sweeps).toEqual([grant.id]);
+    expect(proofs(db)).toEqual([]);
     const before = rows(db);
     const service = await open(gc.path, gc.now, 1);
     try {
       await service.control.sweep();
       expect(artifacts.has(retained)).toBe(true);
       expect(rows(db)).toEqual(before);
+      artifacts.clear();
+      expect(await collect()).toEqual(zero);
+      expect(sweeps).toEqual([grant.id, grant.id]);
+      expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
+      expect(removals).toEqual([]);
+      await service.control.sweep();
+      expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
     } finally {
       await service.close();
     }
   },
 );
 
-// Kills: leaving an ended, modern, never-owned lease outside workspace GC, counting its empty
-// proof as a removed tree, or accepting the measurement without invoking removal.
+// Kills: leaving an ended, modern, never-owned lease outside artifact proof, counting its
+// proof as a removed tree, applying tree-retention delay to a lease with no tree, or
+// creating a workspace receipt for a tree it never owned.
 test("a never-provisioned lease is verified empty and stops pinning retention", async () => {
   using gc = fixture();
   gc.acquireUnprovisioned(grant.id);
   gc.release(grant.id);
-  gc.advance(day + 1);
-  expect(await collectWorkspaces(gc.options)).toEqual(zero);
+  expect(await collectWorkspaces({ ...gc.options, reclaimProofs: true })).toEqual(zero);
   using db = new Database(gc.path);
-  expect(gc.removals).toEqual([grant.id]);
-  expect(receipt(db, grant.id)).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
+  expect(gc.measurements).toEqual([]);
+  expect(gc.removals).toEqual([]);
+  expect(gc.sweeps).toEqual([grant.id]);
+  expect(receipt(db, grant.id)).toBeNull();
+  expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
   const service = await open(gc.path, gc.now + 2 * day, 1);
   try {
     await service.control.sweep();
@@ -312,19 +347,21 @@ test("a never-provisioned lease is verified empty and stops pinning retention", 
   }
 });
 
-// Kills: treating a pre-existing measurement-only absent receipt as terminal instead of
-// measuring again and upgrading it only after the artifact-removal port succeeds.
-test("a measurement-only absent receipt is re-proven before retention", async () => {
+// Kills: treating a measurement-only absent receipt as artifact proof, measuring or removing
+// again, or upgrading the receipt instead of recording the proof separately.
+test("a measurement-only absent receipt gains separate artifact proof before retention", async () => {
   using gc = fixture();
   gc.acquire(grant.id);
   gc.release(grant.id);
   gc.advance(day + 1);
   using db = new Database(gc.path);
   db.run("INSERT INTO workspace_gc (leaseId, state, atS) VALUES ('a', 'absent', 100)");
-  expect(await collectWorkspaces(gc.options)).toEqual(zero);
-  expect(gc.measurements).toEqual([grant.id]);
-  expect(gc.removals).toEqual([grant.id]);
-  expect(receipt(db, grant.id)).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
+  expect(await collectWorkspaces({ ...gc.options, reclaimProofs: true })).toEqual(zero);
+  expect(gc.measurements).toEqual([]);
+  expect(gc.removals).toEqual([]);
+  expect(gc.sweeps).toEqual([grant.id]);
+  expect(receipt(db, grant.id)).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
   const service = await open(gc.path, gc.now + 2 * day, 1);
   try {
     await service.control.sweep();
@@ -332,6 +369,53 @@ test("a measurement-only absent receipt is re-proven before retention", async ()
   } finally {
     await service.close();
   }
+});
+
+// Kills: trusting a legacy reaped receipt without an all-slot artifact sweep, or repeating
+// the sweep once the separate proof is durable.
+test("a legacy reaped receipt gains all-slot artifact proof before retention", async () => {
+  using gc = fixture();
+  gc.acquire(grant.id);
+  gc.release(grant.id);
+  gc.advance(day + 1);
+  using db = new Database(gc.path);
+  db.run(
+    "INSERT INTO workspace_gc (leaseId, state, bytes, inodes, atS) VALUES ('a', 'reaped', 8, 1, 100)",
+  );
+  const options = { ...gc.options, reclaimProofs: true };
+  expect(await collectWorkspaces(options)).toEqual(zero);
+  expect(gc.measurements).toEqual([]);
+  expect(gc.removals).toEqual([]);
+  expect(gc.sweeps).toEqual([grant.id]);
+  expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
+  expect(await collectWorkspaces(options)).toEqual(zero);
+  expect(gc.sweeps).toEqual([grant.id]);
+  const service = await open(gc.path, gc.now + 2 * day, 1);
+  try {
+    await service.control.sweep();
+    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: re-sweeping a tree whose removal already proved its artifacts gone, or finishing
+// that removal without making the proof durable.
+test("a successful tree removal records artifact proof without another sweep", async () => {
+  using gc = fixture();
+  gc.acquire(grant.id);
+  gc.trees.set(grant.id, { bytes: 8, inodes: 1 });
+  gc.release(grant.id);
+  gc.advance(day + 1);
+  expect(await collectWorkspaces({ ...gc.options, reclaimProofs: true })).toEqual({
+    removed: 1,
+    bytes: 8,
+    inodes: 1,
+  });
+  using db = new Database(gc.path);
+  expect(gc.removals).toEqual([grant.id]);
+  expect(gc.sweeps).toEqual([]);
+  expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
 });
 
 function insertRefusal(db: Database, client: string, cursor: string, atS: number): void {
@@ -577,10 +661,11 @@ test("retention pages are bounded primary-key range scans", () => {
   ]);
 });
 
-// Kills: using a reaped quarantine receipt when the lease-name remainder was only measured absent.
-test("reaped quarantine needs a reaped lease-name remainder", async () => {
+// Kills: treating a reaped quarantine receipt as per-slot artifact proof, or requiring the
+// lease-name remainder's measurement-only receipt to become a reap before retention.
+test("reaped quarantine with an absent remainder needs separate artifact proof", async () => {
   using file = temporaryDatabase();
-  seed(file.path);
+  seed(file.path, false);
   using db = new Database(file.path);
   db.run("UPDATE leases SET movedTo = '.quarantine', tainted = 1");
   db.run("INSERT INTO workspace_remainder (leaseId, state, atS) VALUES ('a', 'absent', 100)");
@@ -589,7 +674,7 @@ test("reaped quarantine needs a reaped lease-name remainder", async () => {
     await service.control.sweep();
     expect(rows(db).leases).toEqual([{ id: grant.id }]);
     expect(rows(db).events).toHaveLength(4);
-    db.run("UPDATE workspace_remainder SET state = 'reaped', bytes = 8, inodes = 1");
+    db.run("INSERT INTO workspace_reclaim_proof (leaseId, atS) VALUES ('a', 100)");
     await service.control.sweep();
     expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
   } finally {
