@@ -1,5 +1,22 @@
 # Isolation backends
 
+## Purpose
+
+The isolation backends: one implementation of `IsolationBackend` (defined in `@cell/executor`) per host flavour, in `src/<os>/` directories. The Linux rootless Podman backend lives in `src/linux/`. The macOS directory holds placeholders whose probes report unavailable, so they are never selected. Platform checks live only in these directories and in the dispatch in `src/index.ts`. It depends on `@cell/contract` and `@cell/executor`.
+
+## Stability
+
+Pre-alpha. The package is private and versioned `0.0.0`. Embedders use only the entry points below; everything else under `src/` is internal. The Linux backend is the only one that can run work; the macOS backends are planned.
+
+## Entry points
+
+- `@cell/backends` (`src/index.ts`) exports these runtime values: `hostBackends`, which picks the backends for the running host; `backendsForPlatform`, which does the same for a named platform; and `protectedComponent`, a path-component predicate. The Linux configuration and helper types are exported as types and erased at runtime.
+- `@cell/backends/helper-entry` (`src/linux/helper-entry.ts`) is the self-dispatch entry for compiled and bundled hosts. A host entry file imports it statically and awaits `runCellHelperIfRequested()` before anything else. Importing it binds the helper dispatch as a side effect, so it is not covered by the export lock below. The configuration is described in `docs/embedding.md` in the repository.
+
+## Export lock
+
+`test/entry-exports.test.ts` imports `@cell/backends` as a namespace and compares its runtime keys with a literal list. Adding, renaming or removing an export fails that test until the list is updated in the same change.
+
 ## Linux rootless Podman setup
 
 The backend expects a node-owned workspace root and dependency root that exist before a lease starts. The dependency root is mounted read-only. The configured state root must also contain the backend's Podman state, `HOME`, and config home directories. `HOME` and config home must be writable by the service account, and the containers configuration file must be readable by Podman.

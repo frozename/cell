@@ -1,0 +1,25 @@
+# @cell/contract
+
+## Purpose
+
+The versioned sandbox contract: the zod schemas, constants and pure helpers that clients and nodes share. It is the only coupling between a client and a node. The package is pure: it imports no `node:*` module, no `bun` module and does not read the environment, so it runs in any JavaScript runtime. The prose version of the contract is `docs/contracts/sandbox-v1.md` in the repository.
+
+## Stability
+
+Pre-alpha. The package is private and versioned `0.0.0`. The sandbox v1 contract is a draft until its schemas and conformance suites are published; before publication it may be revised without a `CONTRACT_VERSION` bump. After publication, any change to a verb, field, exit code, refusal reason or event shape is a new contract version (see `docs/contracts/README.md`). Everything reachable from the entry point below is public; everything else under `src/` is internal.
+
+## Entry points
+
+The only entry point is `@cell/contract` (`src/index.ts`). It exports runtime values in these groups:
+
+- **Version and flavours.** `CONTRACT_VERSION`, `isContractVersion`, `FLAVOURS`, `isFlavour`, `MAX_TRANSFER_BYTES`.
+- **Data-plane protocol.** `DATA_PLANE_PROTOCOL`, the protocol number a node reports in its `hello` response.
+- **Exit table.** `EXIT_TABLE`, loaded from `fixtures/sandbox-v1/exit-table.json`.
+- **Markers and trailer.** `formatTimeoutMarker`, `formatDeferMarker`, `neutralizeChildLine`, `parseMarkers`, `encodeRcTrailer`, `parseRcTrailer`.
+- **Schemas.** Control-plane, data-plane, error, export, node-service, claim, kind, class and verb schemas, named `*Schema`, with the helpers that go with them (`encodeDataPlaneError`, `decodeDataPlaneError`, `decodeExecToken`, `replaySandboxEvents`, `hasNoCredentialContent`, `isDeniedFileBasename`, and similar).
+
+Types are exported alongside the values and are erased at runtime.
+
+## Export lock
+
+`test/entry-exports.test.ts` imports the entry point as a namespace and compares its runtime keys with a literal list. Adding, renaming or removing an export fails that test until the list is updated in the same change.
