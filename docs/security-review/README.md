@@ -1,12 +1,14 @@
 # Pre-production security review record (#62, #166)
 
-**Status: in progress, not complete.** This is a working record, not a completed review. Audit fixes #209, #210, #211 and #212 are merged. The [written review index](#merged-reviews) lists the node plane, workspace, registry proxy, path-handling, fetch and exec reviews. Each review is scoped to its own revision. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
+**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run. Their fixes #209, #210, #211 and #212 are merged, and so are the written reviews #214, #206 and #227 (see [Merged reviews](#merged-reviews)). Each review is pinned to its own earlier revision. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
 
 The review covers issue #62. The Linux production gate, issue #166, supplies its adversarial evidence. Neither issue is closed by this file. Evidence is added only from repository source or from a run recorded under [Target-host results](#target-host-results).
 
 ## Reviewed revision (commit)
 
-Not recorded. The final fix round has not finished, so no commit has been reviewed as final. Record the full commit hash here only when it has.
+No final reviewed revision is recorded. The final fix round has not finished, so no commit has been reviewed as final. Record the full commit hash here only when it has.
+
+Each merged review pins the revision it read, listed under [Merged reviews](#merged-reviews). Those are reviewed revisions of individual documents. They differ from one another, none is a final revision, and a review of one revision says nothing about later changes.
 
 The merged fixes below are ancestors of `40f51d50764389b93d80d07ceacecf10f49f0a0c`, the base of this record. That is not a review of that commit.
 
@@ -37,18 +39,20 @@ Each link is scoped to what its source and tests establish. A test is evidence o
 
 ## Merged reviews
 
-These are static source reviews, not fix records. Each entry lists the revision it reviewed, not a final reviewed revision or a target-host result. Indexing a review does not close its findings.
+These written reviews are merged unless noted. They are static source reviews: each states its own method and limits and none certifies a host or the backend. Each entry gives the revision that review pins, not a final revision and not a sign-off.
 
-- [Node control-plane and data-plane review](node-plane-audit.md) (#214): dispositions checked against `40f51d50764389b93d80d07ceacecf10f49f0a0c`.
-- [Workspace sync, slots and helper audit](linux-backend-audit-workspace.md) (#206): checked against `09f8adfef883f4bdfa4aba95e4197f395dc48c30`.
-- [Registry proxy, fetch unit and process runner review](linux-backend-audit-proxy.md) (#227): checked against `c875fda7d84c98785b2aa982e46a214abcafd86b`.
-- [Path-handling audit](linux-backend-audit-paths.md) (#196): checked against `e99f5928b40da2c2f3141a18414402c89fcbe818`.
-- [Fetch-path audit](linux-backend-audit-fetch.md) (#198): checked against `8e3e3f266db61cbd0953ffd491a5459e999daf43`.
-- [Exec-path audit](linux-backend-audit-exec.md) (#204): reviewed revision `8e3e3f266db61cbd0953ffd491a5459e999daf43`; references rechecked against `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`. Covers exec input handling, cleanup and the differences between the node service and direct backend paths. Sources and tests were inspected, not run.
+- [Node control-plane and data-plane review](node-plane-audit.md): merged in #214, commit `f50c4df669f282c1442f109b3016ef194ad9b223`. Dispositions are tracked against `40f51d50764389b93d80d07ceacecf10f49f0a0c`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers request framing, credentials, admission and event delivery.
+- [Workspace sync, slots and helper audit](linux-backend-audit-workspace.md): merged in #206, commit `cbca4047bf77cd973406f4ffeb546198d33b506d`. Checked against `09f8adfef883f4bdfa4aba95e4197f395dc48c30`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers workspace sync, the publish path, slots and the helper protocol.
+- [Registry proxy, fetch unit and process runner](linux-backend-audit-proxy.md): merged in #227, commit `41ad4c961ee81ea490632c164bfefea2bad09b47`. Sources pinned at `c875fda7d84c98785b2aa982e46a214abcafd86b`. Covers request planning, the fetch unit and the Podman process runner.
+- [Path-handling audit](linux-backend-audit-paths.md): merged in #196, commit `414c5d12dd4875b85a5b9594d04bc76b5c0d52c9`. Checked against `e99f5928b40da2c2f3141a18414402c89fcbe818`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers path handling and filesystem boundaries.
+- [Fetch-path audit](linux-backend-audit-fetch.md): merged in #198, commit `70eac7db0bb943ebed85edded6e081b0d60582d3`. Checked against `8e3e3f266db61cbd0953ffd491a5459e999daf43`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers dependency fetch and cleanup.
+- [Exec-path audit](linux-backend-audit-exec.md): not yet merged (#204). Checked against `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`; the earlier check read `8e3e3f266db61cbd0953ffd491a5459e999daf43`. Covers exec input handling, cleanup and interface boundaries.
+
+Open dispositions in these reviews stay open here. Merging a review does not close its findings, and the findings table below lists fixes only.
 
 ## Audit rounds and fixes
 
-Audit rounds have produced the fixes below. The table under [Findings table](#findings-table) lists each fix with its commit.
+Audit rounds have produced the fixes below. Audit reports are not part of this repository, and this record does not restate their content. The table under [Findings table](#findings-table) lists each fix with its commit.
 
 - **#209**, commit `10deafb`: bounds request-header nesting depth and `execToken` length. Its tests: `packages/node/test/data-plane-header-bounds.test.ts` and `packages/contract/test/schemas/exec-token-length.test.ts`.
 - **#210**, commit `0d8d0c6`: enforces per-client sync body limits and prechecks uploads. Its tests: `packages/node/test/data-plane-body-admission.test.ts`, `packages/node/test/node-service-precheck.test.ts` and `packages/executor/test/workspace/sync-plan-lookup.test.ts`.
@@ -57,8 +61,9 @@ Audit rounds have produced the fixes below. The table under [Findings table](#fi
   - Queue limits: `packages/node/test/admission-pending.test.ts` and `packages/node/test/control-acquire.test.ts`.
   - Priority eligibility: `packages/node/test/admission-pending.test.ts`, `packages/node/test/admission-pending-book.test.ts` and `packages/node/test/admission-poll-memo.test.ts`.
   - Also touched: `packages/node/test/admission.test.ts`.
+- **#214** (node review) and **#206** (workspace review): merged as reviews, not fixes. They add no code change and no test. See [Merged reviews](#merged-reviews).
 
-These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. For #211 this record also notes a local targeted check: eight mutants of the poll-memo logic were killed by `packages/node/test/admission-poll-memo.test.ts` on Bun 1.4.3 at test commit `2d34ae3`, and that file is identical in the merged tree. It was a local run of those eight mutants only, not a full mutation pass, and it is not a run on a target host. They are not the final mutation pass: that pass is pending and runs over the fix code as a whole after the final fix round (see [Mutation pass over fix code](#mutation-pass-over-fix-code)).
+These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. For #211 this record also notes a local targeted check: eight mutants of the poll-memo logic were killed by `packages/node/test/admission-poll-memo.test.ts` on Bun 1.4.3 at test commit `2d34ae3`, and that file is identical in the merged tree. It was a local run of those eight mutants only, not a full mutation pass, and it is not a run on a target host. They are not the final mutation pass: that pass is pending and runs over the fix code as a whole after the final fix round. A separate partial controller check across #209 to #212 is recorded under [Mutation pass over fix code](#mutation-pass-over-fix-code).
 
 The adversarial cases and the criterion for each are defined in [adversarial-workloads.md](adversarial-workloads.md). A skipped, timed-out or unobservable case is not containment evidence, and the hosted CI run cannot exercise `disk-fill`.
 
@@ -93,7 +98,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - Independent stop proof across all teardown races and failure paths.
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
 - The credential-policy review below.
-- Remaining evidence gaps in the [node plane review](node-plane-audit.md).
+- Open dispositions in the merged reviews, listed under [Merged reviews](#merged-reviews).
 - The final fix round and the final mutation pass over fix code below.
 - Any result for a target host. None is recorded.
 
@@ -119,7 +124,7 @@ Not recorded here. The fork-bomb, disk-fill and memory-exhaust cases are defined
 
 ## Findings table
 
-The table lists only the fixes named in [Audit rounds and fixes](#audit-rounds-and-fixes). Severity is not recorded in this repository. It is not a complete list of findings, and its absence of other rows is not a statement that there are none. The node draft #214 has no row because it has no merged commit.
+The table lists only the fixes named in [Audit rounds and fixes](#audit-rounds-and-fixes). Severity is not recorded in this repository. It is not a complete list of findings, and its absence of other rows is not a statement that there are none. The merged reviews #214, #206 and #227 have no row because they are reviews, not fixes; their dispositions are in the documents linked under [Merged reviews](#merged-reviews).
 
 | ID   | Severity          | Status                                  | Fix commit                               |
 | ---- | ----------------- | --------------------------------------- | ---------------------------------------- |
@@ -130,7 +135,17 @@ The table lists only the fixes named in [Audit rounds and fixes](#audit-rounds-a
 
 ## Mutation pass over fix code
 
-Pending. No final mutation pass has been recorded. It runs after the final fix round and records the mutations applied to the fixes and the tests that detected them. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it. The eight-mutant local check noted there covers only the #211 poll memo and is not a result of this pass.
+The final mutation pass is pending. No final mutation pass has been recorded. It runs after the final fix round and records the mutations applied to the fixes and the tests that detected them. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it. The eight-mutant local check noted there covers only the #211 poll memo and is not a result of this pass.
+
+### Partial controller check
+
+A controller ran a partial, manual mutation check on the #209 to #212 fixes. It is not a full mutation pass, it is not the final pass, and it is not a run on a target host. This record lists neither the mutants nor the run output.
+
+- **At `f50c4df669f282c1442f109b3016ef194ad9b223`:** seven mutations, each making a boundary introduced by #209 to #212 stricter. The existing tests caught six. The one not caught is the inclusive token-length boundary: no test at that revision accepted a token of exactly the maximum length.
+- **Regression test:** #229 is merged in commit `73c4328e723329368a3ee7e166a5b9ada9c77955`. It adds one test in `packages/node/test/data-plane-header-bounds.test.ts` that accepts a valid token of exactly the documented maximum length.
+- **At `73c4328e723329368a3ee7e166a5b9ada9c77955`**, the merged #229 commit: the controller repeated the same seven stricter boundary mutations. All seven unmutated focused baselines passed, and each of the seven mutations was detected by an assertion failure. This result belongs to that commit.
+
+Neither result covers mutations beyond those seven, other fix code, or the final fix round, and neither carries over to later revisions. The result at `73c4328` shows the seven mutations detected there. It is not a full or final mutation pass.
 
 ## Statement of what is not covered
 
