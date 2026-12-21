@@ -3,6 +3,7 @@ import {
   AcquireRequestSchema,
   type AcquireResponse,
   AcquireResponseSchema,
+  DATA_PLANE_PROTOCOL,
   type DataPlaneRequest,
   DataPlaneRequestSchema,
   type ExecRequest,
@@ -40,8 +41,13 @@ function checkVersion(text: string, hello: boolean): void {
     throw new TypeError("Malformed protocol version");
   }
   assertContractMatch(value.contract);
-  if (hello && "protocol" in value && value.protocol !== 3 && typeof value.protocol === "number")
-    throw new ContractMismatchError(value.protocol, 3);
+  if (
+    hello &&
+    "protocol" in value &&
+    value.protocol !== DATA_PLANE_PROTOCOL &&
+    typeof value.protocol === "number"
+  )
+    throw new ContractMismatchError(value.protocol, DATA_PLANE_PROTOCOL);
 }
 
 export function buildAcquire(request: AcquireRequest): AcquireRequest {
