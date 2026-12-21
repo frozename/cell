@@ -174,6 +174,11 @@ const MIGRATIONS = [
   // durable evidence that startup must fence an absent unit through the create window.
   `ALTER TABLE leases ADD COLUMN unitReplacementAtS INTEGER
     CHECK (unitReplacementAtS IS NULL OR unitReplacementAtS >= 0);`,
+  `CREATE INDEX retention_leases ON leases (endedAtS, id)
+    WHERE state IN ('released', 'expired', 'preempted') AND cleanupPending = 0 AND busy = 0;
+  CREATE INDEX retention_event_age ON events (atS, id) WHERE leaseId IS NOT NULL;
+  CREATE INDEX events_by_lease ON events (leaseId, id);
+  CREATE INDEX leases_by_adopter ON leases (movedTo);`,
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;

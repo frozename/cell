@@ -96,7 +96,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 // the leases table instead of adding columns, or losing the ownership trigger and
 // the reuse index on the way; the v11 purge backoff table is additive too.
 test("the reuse columns and purge backoff table arrive additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(12);
+  expect(LEASE_SCHEMA_VERSION).toBe(13);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -108,7 +108,7 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
     const columns = columnNames(check, "leases");
     for (const column of [
       "movedTo",

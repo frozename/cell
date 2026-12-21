@@ -37,6 +37,11 @@ export const ENV = {
       'Set to "1" for the operator adversarial-evidence gate: a skipped or unprovisioned disk-fill case fails instead of skipping.',
     sensitive: false,
   },
+  CELL_LEASE_RETENTION_DAYS: {
+    description:
+      "Positive integer days to retain ended lease history; unset disables pruning. Recommended: 30.",
+    sensitive: false,
+  },
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",

@@ -40,6 +40,7 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   hasMaintenanceGrant: SERVICE,
   allowedEnv: SERVICE,
   workspaceRetention: SERVICE,
+  leaseRetentionDays: SERVICE,
   dependencyRetention: SERVICE,
   runtimeOptions: SERVICE,
   workspaceReuse: SERVICE,

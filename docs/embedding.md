@@ -96,7 +96,7 @@ replacement, so a restart does not free the slot while an orphaned replacement c
 publish. After the window, only a complete inventory that shows neither the lease
 container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
-leases and retry unconfirmed cleanup.
+leases, retry unconfirmed cleanup and apply [opt-in lease history retention](operator-guide.md#retention).
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
 the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
