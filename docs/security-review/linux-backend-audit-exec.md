@@ -1,196 +1,79 @@
 # Linux rootless Podman backend: exec path audit
 
 - Original review: `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`.
-- Re-checked against `origin/main`: `8e3e3f266db61cbd0953ffd491a5459e999daf43`.
+- Earlier check: `8e3e3f266db61cbd0953ffd491a5459e999daf43`.
+- Checked revision for this record: `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`. All source and test line references are at this revision.
 
-Method: static reading only. Nothing was executed, and no Podman, container or test run backs any
-claim below. Paths are relative to `packages/backends/src/linux/` unless prefixed. Between the two
-revisions the exec path files (`exec-wrapper.ts`, `exec-env-file.ts`, `execution.ts`,
-`environment.ts`, `cleanup.ts`, `teardown.ts`) did not change, and the changes in `backend.ts`,
-`container.ts` and `process.ts` touch no finding. The re-check corrected severity and reach for
-findings 1 to 4 and the stdin remark in finding 16. Finding IDs are unchanged.
-
-Files read: `exec-wrapper.ts`, `exec-env-file.ts`, `execution.ts`, `container.ts` (lifecycle, reap,
-stop and scan), `backend.ts` (`spawnLease`, `spawnIn`, `spawnInStream`, `prepareExecution`,
-`directProcessControls`), `lease.ts`, `process.ts`, `cleanup.ts`, `environment.ts`, `metrics.ts`,
-`teardown.ts`, the exec schema in `packages/contract/src/schemas/data-plane.ts`, and
-`needsWholeUnit` and `runStructuredExec` in `packages/executor/src/exec/core.ts`.
+Method: static inspection of the Linux backend exec path, its node and executor call sites, and the cited test assertions. No tests, probes or Podman commands were run for this review. These are code observations, not target-host evidence or sign-off.
 
 ## Terms
 
-- Whole-unit kinds are `check` and `build` (`needsWholeUnit`). The unit is reaped by Podman stop
-  and start after every exec.
-- Marker-scan kinds are `terminal` and `scratch`. One invocation is stopped by the marker scan in
-  `cleanup.ts`.
-- The lease path is the node service path: `runStructuredExec` calls `spawnLease` through the lease
-  handle (`lease.ts`). The executor owns the timeout, the output cap and the stop on this path.
-- The direct path is `spawnIn` and `spawnInStream` on the backend, which enforce their own deadline,
-  output cap and abort handling. The node service does not call them; embedders and tests can.
+- **Whole-unit kinds:** `check` and `build`. Exec cleanup requests a unit reap, which uses Podman stop and start rather than `restart`; see [`core.ts:121–137`](../../packages/executor/src/exec/core.ts#L121-L137) and [`container.ts:466–513`](../../packages/backends/src/linux/container.ts#L466-L513).
+- **Marker-scan kinds:** `terminal` and `scratch`. The backend has an invocation-scoped stop for these kinds; see [`container.ts:515–535`](../../packages/backends/src/linux/container.ts#L515-L535).
+- **Node service path:** `LeaseRuntime` calls `runStructuredExec` through the lease handle. The executor owns the timeout, output cap and stop on this path; the backend has a separate watchdog. See [`runtime.ts:275–305`](../../packages/executor/src/lease/runtime.ts#L275-L305) and [`backend.ts:482–505`](../../packages/backends/src/linux/backend.ts#L482-L505).
+- **Direct backend path:** embedders can call `spawnIn` and `spawnInStream` without the node lease runtime or request parser. These calls use the backend's deadline, output cap and abort handling; see [`backend.ts:440–480`](../../packages/backends/src/linux/backend.ts#L440-L480) and [`backend.ts:576–595`](../../packages/backends/src/linux/backend.ts#L576-L595).
 
 ## Summary
 
-No HIGH finding was confirmed by reading. Every finding below needs a runtime test before it is
-treated as proven. The input and argv/env injection surface was tight (see "Looked fine").
+Static inspection did not confirm a HIGH finding. Podman command results inform cleanup and slot retirement decisions, but do not independently establish process liveness. Exec exclusivity, replay retention and input limits depend on which interface admits the request.
 
-| ID  | Severity      | Reach                                                  | Status               |
-| --- | ------------- | ------------------------------------------------------ | -------------------- |
-| 1   | MED           | Lease and direct paths, marker-scan kinds              | Open                 |
-| 2   | MED           | Direct path only, marker-scan kinds                    | Open, reach narrowed |
-| 3   | MED           | Direct path; backend-level release with lease-id reuse | Open, reach narrowed |
-| 4   | LOW (was MED) | Concurrent execs on a whole-unit lease                 | Open, downgraded     |
-| 5   | LOW           | Lease and direct paths                                 | Open                 |
-| 6   | LOW           | Lease and direct paths                                 | Open                 |
-| 7   | LOW           | Direct path; lease path on client exit                 | Open                 |
-| 8   | LOW           | Lease and direct paths                                 | Open                 |
-| 9   | LOW           | Lease and direct paths                                 | Accepted limitation  |
-| 10  | LOW           | Lease and direct paths                                 | Open                 |
-| 11  | LOW           | Lease and direct paths                                 | Open                 |
-| 12  | LOW           | Direct path only                                       | Open                 |
-| 13  | LOW           | Lease and direct paths                                 | Open                 |
-| 14  | LOW           | Lease and direct paths                                 | Open                 |
-| 15  | LOW           | Lease and direct paths                                 | Open, hardening      |
-| 16  | LOW           | Wire schema and direct path                            | Open, partly bounded |
-| 17  | LOW           | Operator allowlist                                     | Open, documentation  |
+## Public dispositions
 
-## Dispositions
+Finding IDs are unchanged. For open items, this record gives only the affected guarantee, status and evidence gap. Report reproduction details privately and coordinate disclosure under [SECURITY.md](../../SECURITY.md#reporting-a-vulnerability).
 
-Reproduction detail for open findings is deliberately not recorded here. The fix owner reconstructs
-it from the cited code.
+| ID  | Affected guarantee                           | Status                     | Evidence gap                                                                              |
+| --- | -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------- |
+| 1   | Invocation cleanup completeness              | MED, open                  | No comprehensive process-liveness evidence for invocation stops.                          |
+| 2   | Invocation cleanup result integrity          | MED, open                  | No runtime evidence covering cleanup ordering on all relevant paths.                      |
+| 3   | Exec and lease lifecycle isolation           | MED, open                  | No end-to-end evidence for exec/release ordering across backend entry points.             |
+| 4   | Scratch mount validation before exec         | LOW, open (downgraded)     | No runtime evidence establishing the guarantee across lifecycle races.                    |
+| 5   | Environment file lifetime                    | LOW, open                  | No evidence of cleanup across abnormal exits and recovery.                                |
+| 6   | Environment directory permissions            | LOW, open                  | No evidence that the directory permission invariant holds across its lifecycle.           |
+| 7   | Workspace sync exclusion during exec cleanup | LOW, open                  | No runtime evidence tying workspace admission to confirmed cleanup across all exit paths. |
+| 8   | Workload file descriptor isolation           | LOW, open                  | No in-unit evidence establishing the descriptor boundary.                                 |
+| 9   | Integrity of workload-reported results       | LOW, accepted limitation   | The results are not independent containment evidence; see below.                          |
+| 10  | Host-side client termination                 | LOW, open                  | No complete liveness evidence for client termination.                                     |
+| 11  | Output reader cleanup                        | LOW, open                  | No evidence of reader finalization across cleanup failures.                               |
+| 12  | Output-limit reporting and enforcement       | LOW, open                  | No complete evidence for boundary cases or workload termination at the limit.             |
+| 13  | Bounded invocation bookkeeping               | LOW, open                  | No demonstrated bound across the backend lifecycle.                                       |
+| 14  | Invocation identity isolation                | LOW, open                  | No runtime evidence establishing marker isolation.                                        |
+| 15  | Podman argument boundary                     | LOW, open (hardening)      | Podman's own parsing was not verified.                                                    |
+| 16  | Exec input size bounds                       | LOW, open (partly bounded) | Node and schema bounds are scoped below; no uniform guarantee across interfaces.          |
+| 17  | Command environment allowlist guidance       | LOW, open (documentation)  | No complete documented policy for allowlisted workload variables.                         |
 
-1. **Marker-scan stop can miss processes (MED, open).** The scan in `cleanup.ts` finds an
-   invocation's processes by its marker and then walks their children. A process that has left that
-   tree and carries no marker is not found, yet the scan can report the stop as proven. The first
-   write-up cited the direct-path controls (`directProcessControls`); the service path is the lease
-   path, where the executor calls the lease handle's stop on timeout, abort and failure, reaching
-   `stopExecution`, `stopInvocation` and `scanInvocation`. The scan is the same on both paths and the
-   gap applies to both. A normal exit runs no scan for these kinds. Limitation: a survivor stays in
-   the unit until reap or release, which kill everything, so exposure is bounded by the lease
-   lifetime, the unit's confinement and its resource limits. Whole-unit kinds and release are not
-   affected. Direction: do not report "proven" unless the unit has no non-init process outside the
-   management group, or stop the whole unit for every kind. Needs a runtime test.
-2. **Early client exit can weaken the scan (MED, open, reach narrowed).** `onExit` moves the
-   invocation to `exited` before `afterExit` runs, and `stopInvocation` requires the marker only
-   while the state is `launched`. That matters only on the direct path with an abort signal, because
-   only there does an abort kill the Podman client. `spawnLease` passes no signal or `afterExit` to
-   the client, and the executor stop runs while the client is alive, so the lease path keeps
-   `launched` and the required-marker mode. It also needs a marker-scan kind and an abort in the
-   short window before the in-container process appears. Direction: derive "require" from "was
-   launched", not from the current state.
-3. **Exec and release race (MED, open, reach narrowed).** `prepareExecution` does not check that the
-   lease is known, closing or being torn down, and `release` does not cancel pending invocations. On
-   the lease path the lease handle's closed flag is set before release starts and `spawnLease` checks
-   it before `markLaunched`, so an exec pending during a handle-initiated release is refused. The
-   remaining exposure is a release issued directly on the backend (`killUnit`, `releaseUnit`), and
-   the direct path, which has no such check. Harm needs a lease id to be re-created while the stale
-   exec is pending; this review found no id reuse. The retirement of the new lease described in the
-   first write-up applies to the direct path only: on the lease path the handle ignores a stop for an
-   unknown exec id. Direction: refuse in `prepareExecution` for unknown or closing leases, and cancel
-   pending invocations at the start of `release`.
-4. **Scratch proof gap (LOW, was MED, open).** An exec awaits `assertScratchProven` and then writes
-   its env file before launch. Reap calls `cancelInvocations` on entry, so an exec already pending
-   when a reap begins is cancelled and `markLaunched` refuses it. What remains is an exec that
-   registers after the reap begins but before the reap installs its new proof, then launches after
-   the restart and before the new check settles. It needs concurrent execs on one whole-unit lease and
-   a narrow timing window. A reap also stops a concurrent exec on the same unit, by design. Direction:
-   re-await the proof immediately before launch, or serialize execs per lease.
-5. **Env file lifetime (LOW, open).** Env values stay on disk, in a 0600 file in a 0700 directory,
-   until the Podman client exits. A host crash leaves files behind and nothing sweeps the directory
-   at startup. Credential-looking values are already rejected. Direction: sweep at startup, remove
-   once the exec has started, and log removal failures by path only.
-6. **Directory mode not enforced (LOW, open).** `mkdir` applies its mode only to a directory it
-   creates, so a pre-existing `exec-env` directory keeps its mode. Contents stay protected by the
-   file mode; names may be listable. Direction: check or set the mode after `mkdir`.
-7. **`exited` before the stop is proven (LOW, open).** The state moves to `exited` when the client
-   exits or the launch fails, while the in-container process may live on. Workspace sync counts only
-   `pending` and `launched`, so it can start in that window. Marker-scan kinds do not stop on
-   non-abort errors. Direction: move to `exited` only after the stop is proven or the unit released.
-8. **Inherited cgroup file descriptor (LOW, open).** The wrapper opens `memory.peak` on fd 4 and the
-   workload inherits it; only fd 3 is closed for the workload. Whether the open succeeds depends on
-   cgroup delegation. The metric is diagnostic. Direction: close fd 4 for the workload.
-9. **Wrapper shares the workload's user (LOW, accepted limitation).** Metrics, the streams-closed
-   flag and the exit code come from a shell the workload can influence. They are documented as
-   diagnostic and must not drive a decision. Direction: keep a test that no decision depends on them.
-10. **Client kill is a single SIGTERM (LOW, open).** There is no escalation and no wait for exit, so a
-    stuck client can hold the env file and its pipes. The in-container stop is separate. Direction:
-    escalate after a grace period and wait for exit.
-11. **Readers not cancelled on a retire error (LOW, open).** When cleanup reports "slot must be
-    retired", `finishStream` rejects before outputs are closed and readers cancelled. Direction:
-    close and cancel in `finally`.
-12. **Output cap flag and direct-path kill (LOW, open).** The cap flag is also set when output is
-    exactly the cap, and on the direct path the process is not stopped at the cap; output is drained
-    and discarded in bounded memory until exit or timeout. The lease path sets the cap to infinity and
-    leaves counting and cancellation to the executor, which was not reviewed here. Direction: flag
-    only on excess and stop the exec at the cap on the direct path.
-13. **Unbounded bookkeeping (LOW, open).** Settled `invocations` entries live until release, and
-    `retiredLeases` has no removal under `packages/backends/src`. An `invocations` map can also be
-    created for a lease with no unit. Growth is per exec and per retired lease. Direction: prune
-    settled entries and clean up on failed preparation.
-14. **Deterministic invocation marker (LOW, open).** The marker is derived from the exec id alone, so
-    anyone who can choose or learn another exec id on the same lease can predict it. Same user, same
-    lease, so the value is low. It matters more if ids are reused across leases. Direction: derive it
-    from a per-launch random value held in `InvocationState`.
-15. **Flag parsing before the container name (LOW, open, hardening).** The Podman `exec` argv puts
-    client argv after the container name and wrapper. Safety against option-shaped client elements
-    relies on Podman not parsing options after the first positional. That was not verified here.
-    Direction: add `--` before the container name and a test with an option-shaped first element.
-16. **Size bounds (LOW, open, partly bounded).** The wire schema bounds `stdin` by the inline limit
-    (`inlineBase64`). It sets no bound on argv length, env count or env value length, so a large env
-    value writes a large host file per exec. Any transport-level request limit belongs to the
-    embedder and was not reviewed. Direct-path stdin streams are bounded only by backpressure.
-    Direction: cap env bytes, count and value length in `ExecArgsSchema`, and cap direct-path stdin.
-17. **Shell-behaviour variables (LOW, open, documentation).** The reserved list protects the Podman
-    client. If an operator allowlists variables that change shell or runtime behaviour inside the
-    sandbox, the wrapper and the workload are both affected. The effect stays inside the sandbox.
-    Direction: document that the allowlist must not include such names, or reserve them.
+**Workload-reported results (9).** The wrapper's metrics, streams-closed marker and exit code are workload-influenced; they are not independent proof of containment. The backend does use the exit code when classifying some quota failures: a measured lease-budget overage is enough on its own, while the slot-saturation case uses a nonzero exit code together with measured workspace usage. See [`backend.ts:509–513`](../../packages/backends/src/linux/backend.ts#L509-L513) and [`backend.ts:558–574`](../../packages/backends/src/linux/backend.ts#L558-L574). The [portable quota test](../../packages/backends/test/linux/disk-quota.test.ts#L622-L652) supplies a failing exit and simulated usage at the slot limit and expects `quota`; it does not exercise kernel quota enforcement.
 
 ## Answers to the five questions
 
-1. Injection. No path found that alters the Podman command line, adds options or breaks quoting.
-   Podman is spawned as an argv array with no host shell. The only shell is the fixed wrapper, whose
-   variable parts are quoted positional parameters. Env names match `^[A-Za-z_][A-Za-z0-9_]*$`, exec
-   ids are validated, `cwd` passes `containerCwd`, and argv and values reject NUL. Values also reject
-   line breaks (`isAllowedCommandEnvironment`), so an env-file line cannot be split or turned into a
-   bare-name import. Residual: finding 15, and finding 16 for size.
-2. Secrets. Client env values never go in Podman argv; only the env-file path does. The invocation
-   marker is a hash, not a secret. The Podman client environment is the fixed base plus that hash.
-   Credential content in argv, cwd and env values is rejected by `ExecArgsSchema`, and validation
-   errors do not echo values. Env files are 0600, created exclusively, and removed on the failure
-   paths and on client exit. Weak points: findings 5 and 6. Command argv is visible in host process
-   listings by design, after credential screening.
-3. Containment. Release and the whole-unit reap kill every process in the unit. Marker-scan kinds do
-   not give that guarantee (findings 1, 2, 7). When a scan or restart cannot be proven the lease is
-   retired, which is fail-closed. Host-side client kill is weak (findings 10, 11).
-4. Output and stdin. Output is capped across stdout and stderr together and drained after the cap, so
-   host memory stays bounded on the direct path; the lease path delegates to the executor. Wire stdin
-   is bounded by the inline limit. Findings 11, 12 and 16 apply.
-5. Concurrency. Duplicate exec ids are rejected synchronously before any await, and ids stay burned
-   until release. Workspace sync is blocked while an invocation is `pending` or `launched`. Races
-   remain between exec and release or reap: findings 3, 4 and 7.
+1. **Injection.** No host-shell interpretation was found: the backend builds an argv array, and the fixed in-unit wrapper invokes the workload with quoted positional arguments. The backend validates the exec ID, cwd and command data, and rejects line breaks in environment values. This does not verify Podman's own option or env-file parsing.
+2. **Secrets.** The backend passes the env-file reference, not the client environment values, in Podman argv. The Podman client receives a configured base environment plus an invocation marker. The backend applies the `ExecArgsSchema` credential-content checks to argv, cwd and env values and returns a generic validation error. Command argv is visible in host process listings. Env files are created exclusively with mode 0600. Removal is best effort, not guaranteed. The streaming client exit callback does not await removal. See [`backend.ts:440–480`](../../packages/backends/src/linux/backend.ts#L440-L480), [`backend.ts:516–519`](../../packages/backends/src/linux/backend.ts#L516-L519), [`backend.ts:649–652`](../../packages/backends/src/linux/backend.ts#L649-L652) and [`exec-env-file.ts:7–38`](../../packages/backends/src/linux/exec-env-file.ts#L7-L38).
+3. **Containment.** Whole-unit reap checks the exit codes of separately bounded Podman stop and start calls, then schedules a scratch mount check after start ([`container.ts:466–513`](../../packages/backends/src/linux/container.ts#L466-L513)). Lease release accepts a non-timed-out forced removal if it exits zero or, with untruncated output, reports that the container was not found. It also requires successful tmpfs volume cleanup ([`container.ts:588–618`](../../packages/backends/src/linux/container.ts#L588-L618), [`validation.ts:149–151`](../../packages/backends/src/linux/validation.ts#L149-L151)). An exec stop that rejects through the cleanup guard, or a release whose removal result is not accepted, marks the lease retired and reports that its slot must be retired ([`backend.ts:675–687`](../../packages/backends/src/linux/backend.ts#L675-L687), [`container.ts:524–548`](../../packages/backends/src/linux/container.ts#L524-L548), [`container.ts:281–299`](../../packages/backends/src/linux/container.ts#L281-L299)). That is a decision not to trust the slot for reuse, not evidence that processes are gone. Unlike the fetch path's separate Podman container-absence query described in the [fetch](linux-backend-audit-fetch.md) and [path-handling](linux-backend-audit-paths.md) audits, the lease removal rule uses the removal command's result. Neither the reap nor lease release independently checks process liveness, and the invocation scan is not a whole-unit liveness check.
+4. **Output and stdin.** The direct backend applies a combined stdout/stderr output cap and keeps draining after the cap; the node path delegates output accounting to the executor. For stdin, distinguish three interfaces:
+   - **Node framing:** [`wire.ts:5–10`](../../packages/node/src/data-plane/wire.ts#L5-L10) and [`wire.ts:62–81`](../../packages/node/src/data-plane/wire.ts#L62-L81) limit the request-header line to 16 MiB before JSON parsing. The [node header test](../../packages/node/test/data-plane.test.ts#L64-L82) includes an oversized header rejected before lease lookup. This is an aggregate header limit, not an argv or env field limit.
+   - **Node inline stdin:** for `exec` and `run`, [`arguments.ts:28–64`](../../packages/node/src/data-plane/arguments.ts#L28-L64) validates canonical base64 and enforces a 1 MiB decoded limit before decoding. The [node argument test](../../packages/node/test/data-plane.test.ts#L150-L176) checks rejection of noncanonical base64 and a `quota` response for decoded input beyond that limit. Separately, the contract's `ExecRequestSchema` checks encoded length and caps decoded inline stdin at 1 MiB ([`data-plane.ts:39`](../../packages/contract/src/schemas/data-plane.ts#L39), [`data-plane.ts:97–107`](../../packages/contract/src/schemas/data-plane.ts#L97-L107), [`data-plane.ts:379–384`](../../packages/contract/src/schemas/data-plane.ts#L379-L384)). The [schema tests](../../packages/contract/test/schemas/data-plane.test.ts#L104-L124) cover accepted inline input and rejection cases; these are not tests of node framing.
+   - **Direct-backend streaming stdin:** the runner consumes chunks using backpressure, awaiting writes between reads. Node framing and inline stdin limits do not apply to this interface ([`backend.ts:644–652`](../../packages/backends/src/linux/backend.ts#L644-L652), [`process.ts:187–224`](../../packages/backends/src/linux/process.ts#L187-L224)).
+5. **Concurrency and replay.** The node service's `LeaseRuntime` reserves per-lease operation exclusivity before invoking the backend. Its [runtime test](../../packages/executor/test/lease/runtime.test.ts#L189-L215) asserts that another exec, sync plan and sync apply are refused while exec owns the workspace ([`runtime.ts:159–177`](../../packages/executor/src/lease/runtime.ts#L159-L177), [`runtime.ts:275–305`](../../packages/executor/src/lease/runtime.ts#L275-L305)). Direct backend callers do not inherit that exclusivity. Backend preparation reserves an exec ID before its first await and rejects duplicates already in the map. A preparation failure can discard a still-pending ID; successful backend release clears the map. The backend's workspace gate rejects sync while an invocation is pending or launched ([`backend.ts:348–355`](../../packages/backends/src/linux/backend.ts#L348-L355), [`backend.ts:620–639`](../../packages/backends/src/linux/backend.ts#L620-L639), [`container.ts:281–299`](../../packages/backends/src/linux/container.ts#L281-L299)). Node replay retention is separate: the node records admitted IDs in its lease store and drops them when the lease ends ([`lease-activity.ts:49–79`](../../packages/node/src/lease-activity.ts#L49-L79), [`lease-store.ts:190–223`](../../packages/node/src/lease-store.ts#L190-L223), [`lease-retention.ts:31–38`](../../packages/node/src/lease-retention.ts#L31-L38)). The [node retention test](../../packages/node/test/lease-retention.test.ts#L73-L92) asserts duplicate refusal and per-lease deletion on release and expiry.
 
-## Looked fine
+## Checked by inspection
 
-- Podman exec argv is built as an array; user data follows `--workdir`, `--env-file`, or the
-  container name and the quoted wrapper positionals.
-- `--user=1000:1000` is fixed. The invocation variable is reserved and cannot be set by the client.
-- The allowlist is validated at construction: names must match the env regex and not be
-  host-affecting.
-- Env file: random name, exclusive create, mode 0600, confined I/O, sorted, newline and NUL rejected.
-- The wrapper removes its temp directory on exit; failed `mktemp` or `mkfifo` exits 125.
-- `invocationCleanupScript` handles `pid 1`, the management process group and zombies, escalates
-  TERM then KILL, and re-checks afterwards.
-- Failed cleanup retires the lease instead of reporting success.
-- Podman failure text is truncated, and backstop log lines contain no command data.
+Sources and test assertions below and above were **inspected, not run**. References are pinned to the checked revision at the top of this record. Fake-Podman tests describe runner or lifecycle decisions, not Podman's actual enforcement.
+
+| Property                                                                                                                         | Source inspected                                                                                                                                                                                                                                         | Test inspected (not run)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Literal argv, fixed exec user and separate env-file delivery                                                                     | [`execution.ts:20–69`](../../packages/backends/src/linux/execution.ts#L20-L69), [`process.ts:138–152`](../../packages/backends/src/linux/process.ts#L138-L152)                                                                                           | The [unit settings test](../../packages/backends/test/linux/backend.test.ts#L105-L118) checks the fixed user. The [fake-Podman argv test](../../packages/backends/test/linux/backend.test.ts#L140-L184) checks literal arguments, env-file delivery and the exact client environment. It does not test Podman option parsing.                                                                                                                                                                                                                                                                                        |
+| Environment allowlist and reserved keys, including the invocation key                                                            | [`backend-options.ts:101–107`](../../packages/backends/src/linux/backend-options.ts#L101-L107), [`environment.ts:50–97`](../../packages/backends/src/linux/environment.ts#L50-L97)                                                                       | [Backend policy tests](../../packages/backends/test/linux/backend.test.ts#L449-L498) assert rejection of host-affecting allowlist entries and unlisted command environment keys.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Env-file creation and input validation                                                                                           | [`backend.ts:606–619`](../../packages/backends/src/linux/backend.ts#L606-L619), [`exec-env-file.ts:7–38`](../../packages/backends/src/linux/exec-env-file.ts#L7-L38), [`environment.ts:78–92`](../../packages/backends/src/linux/environment.ts#L78-L92) | The [delivery test](../../packages/backends/test/linux/backend.test.ts#L140-L184) checks delivered contents and normal-path removal; [abort](../../packages/backends/test/linux/create-lease.test.ts#L169-L183), [line-break](../../packages/backends/test/linux/environment.test.ts#L23-L30) and [NUL](../../packages/contract/test/schemas/adr-0006-inline.test.ts#L27-L32) tests cover those specific cases. These do not guarantee removal.                                                                                                                                                                      |
+| Fixed wrapper invokes the workload with quoted arguments, installs a temp-directory exit trap and forwards stdin to the workload | [`exec-wrapper.ts:7–17`](../../packages/backends/src/linux/exec-wrapper.ts#L7-L17)                                                                                                                                                                       | The [wrapper stdin test](../../packages/backends/test/linux/backend.test.ts#L186-L220) asserts stdin delivery and exit status; it does not exercise temp-directory or FIFO setup failures.                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Invocation cleanup filters protected process IDs and groups, escalates signals and checks again                                  | [`cleanup.ts:7–20`](../../packages/backends/src/linux/cleanup.ts#L7-L20)                                                                                                                                                                                 | The [cleanup source test](../../packages/backends/test/linux/backend.test.ts#L569-L575) asserts filter text, not process-liveness behavior.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Exec stop/reap and release failures report retirement                                                                            | [`backend.ts:675–687`](../../packages/backends/src/linux/backend.ts#L675-L687), [`container.ts:281–299`](../../packages/backends/src/linux/container.ts#L281-L299), [`container.ts:515–548`](../../packages/backends/src/linux/container.ts#L515-L548)   | [Fake-Podman tests](../../packages/backends/test/linux/backend.test.ts#L346-L447) assert stop/start ordering and retirement on cleanup timeout. The [structured exec tests](../../packages/backends/test/linux/create-lease.test.ts#L598-L657) assert `retireSlot: true` after failed cleanup. The [volume removal test](../../packages/backends/test/linux/scratch-check.test.ts#L323-L344) asserts retirement on failed tmpfs volume cleanup. The [real-Podman reap test](../../packages/backends/test/linux-real/backend.test.ts#L184-L203) checks a sampled background PID, not all processes or teardown paths. |
+| Direct combined output cap and drain                                                                                             | [`process.ts:300–315`](../../packages/backends/src/linux/process.ts#L300-L315), [`process.ts:377–449`](../../packages/backends/src/linux/process.ts#L377-L449)                                                                                           | The [streaming test](../../packages/backends/test/linux/streaming.test.ts#L52-L85) checks the combined cap and producer completion after the cap.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Duplicate backend exec IDs                                                                                                       | [`backend.ts:620–639`](../../packages/backends/src/linux/backend.ts#L620-L639)                                                                                                                                                                           | The [invocation test](../../packages/backends/test/linux/invocation.test.ts#L143-L165) asserts refusal of an overlapping duplicate. This is not a test of node replay retention.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Bounded Podman failure diagnostics                                                                                               | [`process.ts:111–120`](../../packages/backends/src/linux/process.ts#L111-L120), [`backend.ts:490–499`](../../packages/backends/src/linux/backend.ts#L490-L499)                                                                                           | The [probe failure test](../../packages/backends/test/linux/backend.test.ts#L60-L71) asserts that the error includes the Podman diagnostic. The text cap and constant exec watchdog log message are source observations.                                                                                                                                                                                                                                                                                                                                                                                             |
 
 ## Limitations
 
-- Runtime behaviour: nothing was run. No test, probe or Podman invocation supports any finding.
-- Podman's own parsing of `--env-file` and `exec` arguments, and its persistence of exec-session
-  environment, were assumed, not checked.
-- The executor's output counting, cancel and timeout on the lease path, and the callers that choose
-  `execId`, `leaseId` and stdin, were read only as far as needed to place each finding on a path.
-- `confinedIO`, `safeLeaseName`, `hasNoCredentialContent` internals, the workspace gate and quota
-  code.
-- Container image contents, seccomp, ptrace scope, cgroup delegation and the kernel.
-- The Darwin backend, fetch, dependency-prepare and workspace-sync units, and the registry proxy.
-- Exit-code integrity: the code is produced by a shell inside the sandbox, so a workload can
-  influence it. This is inherent to the design; no decision on it was reviewed.
+- No runtime, race or target-host testing was done for this record. The cited tests describe intended coverage, not observed results.
+- Podman's own parsing of `--env-file` and `exec` arguments and its persistence of exec-session environment were not checked.
+- Executor output counting, cancellation and timeouts were read only to locate responsibility. Workspace quota classification was inspected, not kernel enforcement.
+- The internals of `confinedIO`, `hasNoCredentialContent` and the workspace gate are outside this review, as are the image, seccomp, ptrace scope, cgroup delegation and the kernel.
+- Other platform backends, dependency fetch and prepare, workspace sync units and the registry proxy are outside this exec review.

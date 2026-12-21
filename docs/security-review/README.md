@@ -1,6 +1,6 @@
 # Pre-production security review record (#62, #166)
 
-**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run and their fixes #209, #210, #211 and #212 are merged. The node draft #214 is not merged. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
+**Status: in progress, not complete.** This is a working record, not a completed review. Audit fixes #209, #210, #211 and #212 are merged. The [written review index](#merged-reviews) lists the node plane, workspace, registry proxy, path-handling, fetch and exec reviews. Each review is scoped to its own revision. There is no final reviewed commit, no final mutation pass and no sign-off. The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
 
 The review covers issue #62. The Linux production gate, issue #166, supplies its adversarial evidence. Neither issue is closed by this file. Evidence is added only from repository source or from a run recorded under [Target-host results](#target-host-results).
 
@@ -35,9 +35,20 @@ Each link is scoped to what its source and tests establish. A test is evidence o
 | [Workspace quota tests](../../packages/backends/test/linux-real/workspace-quota.test.ts)               | `/tmp` byte limit; slot byte quota when an operator provisions a slot                                               | Inode exhaustion on the slot; any run without the provisioned slot |
 | [Executor lease tests](../../packages/backends/test/linux-real/executor-lease.test.ts)                 | Container removal after a full lease lifecycle; slot retirement after an injected stop failure                      | Every teardown path or race                                        |
 
+## Merged reviews
+
+These are static source reviews, not fix records. Each entry lists the revision it reviewed, not a final reviewed revision or a target-host result. Indexing a review does not close its findings.
+
+- [Node control-plane and data-plane review](node-plane-audit.md) (#214): dispositions checked against `40f51d50764389b93d80d07ceacecf10f49f0a0c`.
+- [Workspace sync, slots and helper audit](linux-backend-audit-workspace.md) (#206): checked against `09f8adfef883f4bdfa4aba95e4197f395dc48c30`.
+- [Registry proxy, fetch unit and process runner review](linux-backend-audit-proxy.md) (#227): checked against `c875fda7d84c98785b2aa982e46a214abcafd86b`.
+- [Path-handling audit](linux-backend-audit-paths.md) (#196): checked against `e99f5928b40da2c2f3141a18414402c89fcbe818`.
+- [Fetch-path audit](linux-backend-audit-fetch.md) (#198): checked against `8e3e3f266db61cbd0953ffd491a5459e999daf43`.
+- [Exec-path audit](linux-backend-audit-exec.md) (#204): reviewed revision `8e3e3f266db61cbd0953ffd491a5459e999daf43`; references rechecked against `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`. Covers exec input handling, cleanup and the differences between the node service and direct backend paths. Sources and tests were inspected, not run.
+
 ## Audit rounds and fixes
 
-Audit rounds have produced the fixes below. Audit reports are not part of this repository, and this record does not restate their content. The table under [Findings table](#findings-table) lists each fix with its commit.
+Audit rounds have produced the fixes below. The table under [Findings table](#findings-table) lists each fix with its commit.
 
 - **#209**, commit `10deafb`: bounds request-header nesting depth and `execToken` length. Its tests: `packages/node/test/data-plane-header-bounds.test.ts` and `packages/contract/test/schemas/exec-token-length.test.ts`.
 - **#210**, commit `0d8d0c6`: enforces per-client sync body limits and prechecks uploads. Its tests: `packages/node/test/data-plane-body-admission.test.ts`, `packages/node/test/node-service-precheck.test.ts` and `packages/executor/test/workspace/sync-plan-lookup.test.ts`.
@@ -46,7 +57,6 @@ Audit rounds have produced the fixes below. Audit reports are not part of this r
   - Queue limits: `packages/node/test/admission-pending.test.ts` and `packages/node/test/control-acquire.test.ts`.
   - Priority eligibility: `packages/node/test/admission-pending.test.ts`, `packages/node/test/admission-pending-book.test.ts` and `packages/node/test/admission-poll-memo.test.ts`.
   - Also touched: `packages/node/test/admission.test.ts`.
-- **#214** (node draft): not merged. It supplies no evidence yet.
 
 These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. For #211 this record also notes a local targeted check: eight mutants of the poll-memo logic were killed by `packages/node/test/admission-poll-memo.test.ts` on Bun 1.4.3 at test commit `2d34ae3`, and that file is identical in the merged tree. It was a local run of those eight mutants only, not a full mutation pass, and it is not a run on a target host. They are not the final mutation pass: that pass is pending and runs over the fix code as a whole after the final fix round (see [Mutation pass over fix code](#mutation-pass-over-fix-code)).
 
@@ -83,7 +93,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - Independent stop proof across all teardown races and failure paths.
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
 - The credential-policy review below.
-- Resolving the node draft #214.
+- Remaining evidence gaps in the [node plane review](node-plane-audit.md).
 - The final fix round and the final mutation pass over fix code below.
 - Any result for a target host. None is recorded.
 
