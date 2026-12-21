@@ -159,19 +159,13 @@ function workspaceDependencies(blobs: SnapshotContent["blobs"], path: string): s
   });
 }
 
-function dependencyGraph(contents: readonly SnapshotContent[]): Map<string, Set<string>> {
-  const graph = new Map<string, Set<string>>();
-  for (const { manifest, blobs } of contents) {
-    for (const { name, path } of manifest.packages) {
-      const edges = graph.get(name) ?? new Set<string>();
-      for (const dep of workspaceDependencies(blobs, path)) edges.add(dep);
-      graph.set(name, edges);
-    }
-  }
-  return graph;
+function dependencyGraph({ manifest, blobs }: SnapshotContent): Map<string, string[]> {
+  return new Map(
+    manifest.packages.map(({ name, path }) => [name, workspaceDependencies(blobs, path)]),
+  );
 }
 
-function reachable(graph: ReadonlyMap<string, ReadonlySet<string>>, start: string): Set<string> {
+function reachable(graph: ReadonlyMap<string, readonly string[]>, start: string): Set<string> {
   const seen = new Set<string>();
   const stack = [...(graph.get(start) ?? [])];
   for (let next = stack.pop(); next !== undefined; next = stack.pop()) {
@@ -241,7 +235,8 @@ export function compareSnapshots(
   const drafts = collectDrafts(base, head);
   const redact: RedactValue = (value, safeValue = value): string =>
     isPrivate(value, denyLiterals) ? "[redacted]" : safeValue;
-  const graph = dependencyGraph([base, head]);
+  const baseGraph = dependencyGraph(base);
+  const headGraph = dependencyGraph(head);
   const changed = new Set(
     [...drafts]
       .filter(
@@ -251,7 +246,9 @@ export function compareSnapshots(
       .map(([name]) => name),
   );
   const scopes = [...drafts].map(([name, draft]): ScopeImpact => {
-    const dependsOnChanged = [...reachable(graph, name)].filter((dep) => changed.has(dep));
+    // Merging edges first could invent a chain that exists in neither pin.
+    const dependencies = new Set([...reachable(baseGraph, name), ...reachable(headGraph, name)]);
+    const dependsOnChanged = [...dependencies].filter((dep) => changed.has(dep));
     const version = name === ROOT_SCOPE ? null : versionChange(base, head, name);
     const fields = [...draft.fields].map((field) =>
       redact(field, SAFE_FIELD.test(field) ? field : "(other)"),
@@ -283,6 +280,13 @@ export function compareSnapshots(
   };
 }
 
+function formatPath(path: string): string {
+  return path.replaceAll(
+    /\p{Cc}/gu,
+    (char): string => `\\x${char.charCodeAt(0).toString(16).padStart(2, "0")}`,
+  );
+}
+
 function formatScope(scope: ScopeImpact): string[] {
   const via = scope.dependsOnChanged.length > 0 ? ` via ${scope.dependsOnChanged.join(",")}` : "";
   const lines = [`scope ${scope.name} ${scope.impact}${via}`];
@@ -293,7 +297,7 @@ function formatScope(scope: ScopeImpact): string[] {
     lines.push(`  manifest ${scope.manifestFields.join(",")}`);
   }
   for (const { change, kind, impact, path } of scope.paths) {
-    lines.push(`  ${change} ${kind} ${impact} ${path}`);
+    lines.push(`  ${change} ${kind} ${impact} ${formatPath(path)}`);
   }
   return lines;
 }

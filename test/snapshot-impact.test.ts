@@ -351,6 +351,69 @@ test.each(["peerDependencies", "optionalDependencies"])(
   },
 );
 
+// Kills: merging edges before traversal, using only one pin, or following only direct edges.
+test("only reports via chains that exist in at least one pin", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    await baseFixture(repo);
+    const executorOnly = { dependencies: { "@cell/executor": WORKSPACE } };
+    await put(repo, "packages/backends/package.json", manifestText("backends", executorOnly));
+    await put(repo, "packages/sdk/package.json", manifestText("sdk", { dependencies: {} }));
+    const base = await commitAll(repo, "before dependency changes");
+    await put(repo, "packages/sdk/package.json", manifestText("sdk", executorOnly));
+    await put(
+      repo,
+      "packages/executor/package.json",
+      manifestText("executor", { dependencies: {} }),
+    );
+    await put(repo, "packages/contract/src/index.ts", "export const contract = 2;\n");
+    const head = await commitAll(repo, "move dependency edges");
+    const report = compareSnapshots(
+      await readSnapshotContent(repo, base),
+      await readSnapshotContent(repo, head),
+    );
+    expect(report.scopes.find(({ name }) => name === "@cell/sdk")?.dependsOnChanged).toEqual([
+      "@cell/executor",
+    ]);
+    expect(report.scopes.find(({ name }) => name === "@cell/backends")?.dependsOnChanged).toEqual([
+      "@cell/contract",
+      "@cell/executor",
+    ]);
+    expect(formatImpact(report)).toContain("scope @cell/sdk review via @cell/executor\n");
+  });
+});
+
+// Kills: emitting raw C0, DEL, or C1 characters in text, or escaping the underlying JSON path.
+test("escapes control characters in text paths without changing JSON paths", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const base = await baseFixture(repo);
+    const path = "packages/sdk/src/control-\u0001\t\u001b\u001f\u007f\u0080\u009f.ts";
+    await put(repo, path, "export const added = 1;\n");
+    const head = await commitAll(repo, "add source with control characters in its path");
+    const json = await runBun([COMMAND, "compare", base, head, "--json"], repo);
+    expect(json.code, json.output).toBe(0);
+    expect(json.output).toContain(`"path": ${JSON.stringify(path)}`);
+    const text = await runBun([COMMAND, "compare", base, head], repo);
+    expect(text.code).toBe(0);
+    expect(text.output).toContain(
+      "  added source runtime packages/sdk/src/control-\\x01\\x09\\x1b\\x1f\\x7f\\x80\\x9f.ts\n",
+    );
+    expect(text.output).not.toContain(path);
+  });
+});
+
+// Kills: replacing the full-source content diff with a diffstat or schema-only diff, or omitting fixtures.
+test("the contract checklist includes content diffs for source and fixtures", async () => {
+  const guide = await Bun.file(join(ROOT, "docs/embedding.md")).text();
+  const checklist = guide.split("### Checking the contract effect\n")[1]?.split("\n### ")[0];
+  const lines = checklist?.split("\n");
+  expect(lines).toContain("git --no-pager diff <base-sha> <head-sha> -- packages/contract/src");
+  expect(lines).toContain(
+    "git --no-pager diff <base-sha> <head-sha> -- packages/contract/fixtures",
+  );
+});
+
 // Kills: scanning only raw manifest bytes, skipping a report value, or redacting in only one format.
 test("redacts decoded manifest values and pins in both formats", async () => {
   await inTemp(async (temp) => {

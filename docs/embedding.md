@@ -407,8 +407,9 @@ The text report has a fixed shape. `base` and `head` show each commit and its `t
 `impact` line is the highest level found. Then comes one `scope` line per package in name order,
 followed by `root` for files outside any package. A scope lists its `version` change, the
 top-level `package.json` fields that changed, and one line per changed path:
-`<added|removed|modified> <kind> <impact> <path>`. `--json` prints the same data under the
-schema `cell-snapshot-impact/v1`.
+`<added|removed|modified> <kind> <impact> <path>`. The text report escapes control characters
+in paths as `\xNN`. `--json` prints the same data under the schema `cell-snapshot-impact/v1`,
+with original path values unless redacted.
 
 | Level     | Meaning                                                                                  |
 | --------- | ---------------------------------------------------------------------------------------- |
@@ -423,7 +424,8 @@ it can change resolution.
 A `scope` line ending in `via <package>` means the package depends on one that changed at
 `runtime` or `review` level. Its behavior may change even if its own files did not. That
 propagation follows `dependencies`, `peerDependencies`, and `optionalDependencies` on
-`@cell/*` packages and does not raise the overall `impact`.
+`@cell/*` packages. Each chain must exist in at least one pin; edges from different pins
+are not combined. These hints do not raise the overall `impact`.
 
 The level is a path-based triage, not proof of compatibility. It cannot see that a modified
 source file changed an exported type, so read the `review` and `runtime` paths before pinning.
@@ -457,25 +459,29 @@ git --no-pager diff <base-sha> <head-sha> -- docs/contracts/
 git --no-pager grep -n 'CONTRACT_VERSION =' <base-sha> -- packages/contract/src/index.ts
 git --no-pager grep -n 'CONTRACT_VERSION =' <head-sha> -- packages/contract/src/index.ts
 
-# 3. The contract package source, schemas included.
+# 3. The full contract package source, schemas included.
 git --no-pager diff --stat <base-sha> <head-sha> -- packages/contract/src
-git --no-pager diff <base-sha> <head-sha> -- packages/contract/src/schemas
+git --no-pager diff <base-sha> <head-sha> -- packages/contract/src
+
+# 4. The contract fixtures.
+git --no-pager diff <base-sha> <head-sha> -- packages/contract/fixtures
 ```
 
 Read the results together:
 
-- **All three unchanged.** The contract text, version and schemas did not move. Other `runtime` paths
-  in `@cell/node`, `@cell/executor`, `@cell/backends` or `@cell/sdk` can still change behaviour the
-  contract describes. Run `@cell/conformance` to test that behavior for the pins under test.
+- **All checks unchanged.** Other `runtime` paths in `@cell/node`, `@cell/executor`,
+  `@cell/backends` or `@cell/sdk` can still change behaviour the contract describes.
+  Run `@cell/conformance` to test that behavior for the pins under test.
   A head-only run does not test old clients against the new node.
 - **`CONTRACT_VERSION` differs.** This is a new contract version. Expect a new `sandbox-vN.md` under
   `docs/contracts/`. A client and a node on different versions refuse each other
   (`ContractMismatchError` in the SDK, `ContractMismatch` as a defer reason), so the node side and
   every client of it must move together. The consumers' pinned conformance tests must move to the
   new version too. A node serves two versions only if the newer document says so.
-- **Same version, but the document, a schema or a fixture changed.** While the contract is a draft
-  this is allowed without a bump, but consumers that rely on the changed behaviour must re-run
-  their conformance fixtures, and the note must say so. After publication it breaks the
+- **Same version, but the document, contract source or a fixture changed.** Check whether contract
+  behaviour changed. In a draft, that can happen without a bump, but consumers that rely on the
+  changed behaviour must re-run their conformance fixtures, and the note must say so. After
+  publication, a behaviour change without a bump breaks the
   [versioning policy](contracts/README.md#versioning-policy): treat it as a blocker and take it to
   the maintainers. A wording-only change to the document needs no bump.
 - **The document changed but no schema did.** Either the change is editorial or the document and
