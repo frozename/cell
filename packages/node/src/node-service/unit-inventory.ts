@@ -18,6 +18,18 @@ type Discovery = {
 type ReclaimProgress = { reclaim: Reclaim };
 type ObserveLive = (live: ReadonlySet<string>) => void;
 
+function reportUnresolvedBackend(
+  deps: NodeServiceDependencies,
+  lease: StoredLease,
+  reason: "missing-admission" | "backend-unresolved",
+): void {
+  try {
+    deps.onDiagnostic?.({ kind: "inventory-backend-unresolved", leaseId: lease.id, reason });
+  } catch {
+    // Inventory evidence stays fail-closed even when an operator diagnostic sink throws.
+  }
+}
+
 function inventoryOwners(
   deps: NodeServiceDependencies,
   orphans: readonly StoredLease[],
@@ -26,7 +38,15 @@ function inventoryOwners(
   for (const lease of orphans) {
     try {
       const backend = resolveLeaseBackend(deps, lease);
-      if (backend !== undefined) owners.set(lease.id, { backend });
+      if (backend !== undefined) {
+        owners.set(lease.id, { backend });
+      } else {
+        reportUnresolvedBackend(
+          deps,
+          lease,
+          lease.admission === undefined ? "missing-admission" : "backend-unresolved",
+        );
+      }
     } catch (error) {
       owners.set(lease.id, { error });
     }
