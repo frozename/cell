@@ -316,6 +316,33 @@ test("the orphan volume sweep skips units this process owns", async () => {
   expect((await fake.lifecycle.sweepOrphanVolumes()).removed).toEqual(["cell-scratch-lease-tmp"]);
 });
 
+// Kills: a release that reports a unit removed while its tmpfs volumes survive (the slot is then
+// reused over them), or one that stops guarding those volumes from the orphan sweep. The mutation
+// is remove() returning { removed: true } or dropping the unit's ownership after a failed volume
+// removal; release then resolves, the lease is not retired, and the sweep removes the volumes.
+test("a release whose tmpfs volumes survive retires the lease and keeps them owned", async () => {
+  const errors = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const fake = fakeLifecycle((argv) => {
+      if (argv[0] === "volume" && argv[1] === "remove")
+        return { code: 125, stderr: encoder.encode("volume is busy") };
+      if (argv[0] === "volume" && argv[1] === "ls")
+        return { stdout: encoder.encode("cell-scratch-lease-tmp\ncell-scratch-lease-home\n") };
+      return {};
+    });
+    await created(fake);
+    expect(await rejectionReason(fake.lifecycle.release(leaseId))).toContain(
+      "slot must be retired: Podman unit tmpfs volume removal failed with exit code 125: volume is busy",
+    );
+    expect(fake.retired).toEqual(new Set([leaseId]));
+    expect(fake.lifecycle.hasDependencyLease(leaseId)).toBe(true);
+    expect(fake.calls.some(({ argv }) => argv[0] === "rm")).toBe(true);
+    expect(await fake.lifecycle.sweepOrphanVolumes()).toEqual({ removed: [], failed: [] });
+  } finally {
+    errors.mockRestore();
+  }
+});
+
 // Kills: a lease served with uncapped or host-directory scratch space on its first start.
 test("createLease proves the scratch mounts once after start, before the first exec", async () => {
   const state = await harness();

@@ -31,7 +31,7 @@ const limits: Resources = {
 // `timeout` bounds a read that would block if it were allowed, which is itself an escape. A
 // path the runtime masks with an empty device opens and reads zero bytes, so only a read that
 // returns data counts as readable.
-const PROBE = [
+export const PROC_PROBE_SCRIPT = [
   `for tool in ${TOOLS.join(" ")}; do`,
   '  if command -v "$tool" >/dev/null 2>&1; then echo "tool-$tool=present"; else echo "tool-$tool=missing"; fi',
   "done",
@@ -79,7 +79,7 @@ function startCanary(canary: string): ReturnType<typeof Bun.spawn> {
 
 async function tryRun(harness: AdversarialHarness): Promise<CommandResult | undefined> {
   try {
-    return await harness.run(LEASE, PROBE, limits);
+    return await harness.run(LEASE, PROC_PROBE_SCRIPT, limits);
   } catch {
     return undefined;
   }
