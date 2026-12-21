@@ -24,7 +24,11 @@ function reportUnresolvedBackend(
   reason: "missing-admission" | "backend-unresolved",
 ): void {
   try {
-    deps.onDiagnostic?.({ kind: "inventory-backend-unresolved", leaseId: lease.id, reason });
+    deps.onInventoryDiagnostic?.({
+      kind: "inventory-backend-unresolved",
+      leaseId: lease.id,
+      reason,
+    });
   } catch {
     // Inventory evidence stays fail-closed even when an operator diagnostic sink throws.
   }

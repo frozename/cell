@@ -35,7 +35,10 @@ interface Script {
   readonly state?: Partial<typeof state>;
   readonly createCode?: number;
   readonly inspectCode?: number;
-  readonly onRemove?: () => Partial<CommandResult>;
+  readonly onRemove?: () => Partial<CommandResult> | Promise<Partial<CommandResult>>;
+  readonly onVolume?: (
+    argv: readonly string[],
+  ) => Partial<CommandResult> | Promise<Partial<CommandResult>>;
   readonly onStart?: (request: CommandRequest) => Promise<Partial<CommandResult>>;
   readonly onCreate?: (control: string) => Promise<void>;
   readonly onExists?: () => Partial<CommandResult> | Promise<Partial<CommandResult>>;
@@ -59,6 +62,7 @@ function result(patch: Partial<CommandResult> = {}): CommandResult {
 
 interface FakeFetch {
   readonly calls: CommandRequest[];
+  readonly commands: Parameters<typeof removeDependencyFetchContainer>[0];
   readonly controlRoot: string;
   readonly lease: FetchLease;
   readonly realLease: ContainerLifecycle;
@@ -88,15 +92,15 @@ interface FetchLeaseParts {
 function fetchLease(parts: FetchLeaseParts): FetchLease {
   const { scenarios, lifecycle, retired, removeFetchUnit, commands } = parts;
   return {
-    beginFetch(id): string {
+    beginFetch(id): Promise<string> {
       if (id !== leaseId) throw new Error("unexpected lease");
       lifecycle.push("begin");
-      return name;
+      return Promise.resolve(name);
     },
     fetchOpen: (): boolean => scenarios.open,
     removeFetchUnit,
-    removeOrphanFetchUnit: (unit): Promise<boolean> =>
-      removeDependencyFetchContainer(commands, unit),
+    removeOrphanFetchUnit: async (unit) =>
+      (await removeDependencyFetchContainer(commands, unit)) ? "removed" : "unproven",
     createFetchUnit: (_id, create): Promise<CommandResult> => create(() => undefined),
     async endFetch(): Promise<void> {
       lifecycle.push("end");
@@ -133,7 +137,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
   const run = async (command: CommandRequest): Promise<CommandResult> => {
     if (command.argv[0] === "volume") {
       volumes.push(command.argv);
-      return result();
+      return result(await script.onVolume?.(command.argv));
     }
     const verb = command.argv[0];
     calls.push(command);
@@ -147,7 +151,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
           stdout: encoder.encode(script.names ?? ""),
         });
       case "rm":
-        return result(script.onRemove?.());
+        return result(await script.onRemove?.());
       case "container":
         return result({ code: 1, ...(await script.onExists?.()) });
       case "create":
@@ -207,6 +211,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
   });
   return {
     calls,
+    commands,
     controlRoot,
     lease,
     realLease,

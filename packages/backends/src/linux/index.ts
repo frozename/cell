@@ -32,6 +32,8 @@ export {
 export {
   type FetchLease,
   FetchUnit,
+  type OrphanFetchRemoval,
+  type OrphanFetchRemovalResult,
   removeDependencyFetchContainer,
   sweepDependencyFetchContainers,
 } from "./fetch-unit.js";

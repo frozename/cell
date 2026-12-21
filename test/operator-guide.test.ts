@@ -35,6 +35,7 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   onDiagnostic: CONTROL,
   liveLeaseIds: SERVICE,
   inventoryTimeoutMs: SERVICE,
+  onInventoryDiagnostic: SERVICE,
   resolveBackend: SERVICE,
   describeDataPlane: SERVICE,
   hasMaintenanceGrant: SERVICE,

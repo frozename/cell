@@ -47,9 +47,13 @@ test("every sweep reports an orphan lease without admission", async (): Promise<
   const store = new LeaseStore(":memory:", () => 100);
   seedLease(store, false);
   const diagnostics: unknown[] = [];
+  const controlDiagnostics: unknown[] = [];
   const inventory = unitInventory(
     dependencies({
       onDiagnostic(diagnostic: unknown): void {
+        controlDiagnostics.push(diagnostic);
+      },
+      onInventoryDiagnostic(diagnostic: unknown): void {
         diagnostics.push(diagnostic);
       },
     }),
@@ -64,6 +68,7 @@ test("every sweep reports an orphan lease without admission", async (): Promise<
     { kind: "inventory-backend-unresolved", leaseId: "a", reason: "missing-admission" },
     { kind: "inventory-backend-unresolved", leaseId: "a", reason: "missing-admission" },
   ]);
+  expect(controlDiagnostics).toEqual([]);
   expect(inventory.unconfirmed.has("a")).toBe(true);
   store.close();
 });
@@ -73,10 +78,14 @@ test("every sweep reports an orphan lease whose backend is unresolved", async ()
   const store = new LeaseStore(":memory:", () => 100);
   seedLease(store, true);
   const diagnostics: unknown[] = [];
+  const controlDiagnostics: unknown[] = [];
   const inventory = unitInventory(
     dependencies({
       resolveBackend: (): undefined => undefined,
       onDiagnostic(diagnostic: unknown): void {
+        controlDiagnostics.push(diagnostic);
+      },
+      onInventoryDiagnostic(diagnostic: unknown): void {
         diagnostics.push(diagnostic);
       },
     }),
@@ -91,11 +100,12 @@ test("every sweep reports an orphan lease whose backend is unresolved", async ()
     { kind: "inventory-backend-unresolved", leaseId: "a", reason: "backend-unresolved" },
     { kind: "inventory-backend-unresolved", leaseId: "a", reason: "backend-unresolved" },
   ]);
+  expect(controlDiagnostics).toEqual([]);
   expect(inventory.unconfirmed.has("a")).toBe(true);
   store.close();
 });
 
-// Kills: dropping the reclaim retry mark when a timed-out reclaim later settles.
+// Kills: a regression in the preserved retry behavior: dropping the reclaim retry mark when a timed-out reclaim later settles.
 test("a timed-out reclaim keeps its retry mark for the next sweep", async (): Promise<void> => {
   const store = new LeaseStore(":memory:", () => 100);
   seedLease(store, true);

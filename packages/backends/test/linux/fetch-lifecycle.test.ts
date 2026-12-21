@@ -311,7 +311,9 @@ test("a failed release keeps fetch closed until release can be retried", async (
   expect(teardown.busy(raceLease)).toBe(false);
   expect(lifecycle.hasDependencyLease(raceLease)).toBe(true);
   expect(lifecycle.fetchOpen(raceLease)).toBe(false);
-  expect(() => lifecycle.beginFetch(raceLease)).toThrow("isolation lease is closed");
+  expect(await rejectionReason(lifecycle.beginFetch(raceLease))).toContain(
+    "isolation lease is closed",
+  );
 });
 
 // Kills: fetch-ignores-teardown-busy, or fetchOpen ignoring a non-release teardown.
@@ -322,13 +324,15 @@ test("queued lease teardown prevents fetch registration", async () => {
   const stopping = teardown.stop(raceLease, () => resume.promise);
   try {
     expect(lifecycle.fetchOpen(raceLease)).toBe(false);
-    expect(() => lifecycle.beginFetch(raceLease)).toThrow("isolation lease is closed");
+    expect(await rejectionReason(lifecycle.beginFetch(raceLease))).toContain(
+      "isolation lease is closed",
+    );
   } finally {
     resume.resolve(undefined);
     await stopping;
   }
   expect(lifecycle.fetchOpen(raceLease)).toBe(true);
-  expect(lifecycle.beginFetch(raceLease)).toBe("cell.fetch-" + raceLease);
+  expect(await lifecycle.beginFetch(raceLease)).toBe("cell.fetch-" + raceLease);
 });
 
 // Kills: startup staging sweep reaping foreign names, non-direct children, or symlinks.

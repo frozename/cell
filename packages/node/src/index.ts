@@ -52,6 +52,7 @@ export type { NodeHealth, NotReadyReason } from "./node-service/health.js";
 export { createNodeService } from "./node-service/index.js";
 export type { NodeCounters, NodePhaseTiming, NodeSnapshot } from "./node-service/observations.js";
 export type {
+  InventoryDiagnostic,
   NodeService,
   NodeServiceDataPlaneConfig,
   NodeServiceDependencies,

@@ -565,7 +565,7 @@ while [ ! -e "$1" ]; do /bin/sleep 0.02; done
     expect(await readdir(f.controlRoot)).toHaveLength(1);
     expect((await lstat(staging)).isDirectory()).toBe(true);
     await writeFile(release, "");
-    expect(await f.realLease.removeOrphanFetchUnit(name)).toBe(true);
+    expect(await f.realLease.removeOrphanFetchUnit(name)).toBe("removed");
     expect(await Bun.file(committed).exists()).toBe(true);
     expect(f.lifecycle.slice(-2)).toEqual(["rm", "container"]);
     expect(await readdir(f.controlRoot)).toEqual([]);
@@ -641,7 +641,7 @@ test("stuck proxy close does not prevent a real removal attempt or release its b
       expect(await Bun.file(driver).exists()).toBe(true);
     } finally {
       listener.finishClose?.();
-      expect(await retry).toBe(true);
+      expect(await retry).toBe("removed");
     }
     expect(await readdir(f.controlRoot)).toEqual([]);
   } finally {

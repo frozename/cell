@@ -33,13 +33,7 @@ export type ControlPreemptResult = {
   state: "active" | "released" | "expired" | "preempted" | "unknown";
 };
 
-export type ControlPlaneDiagnostic =
-  | { kind: "acquire-rollback-failed"; leaseId: string }
-  | {
-      kind: "inventory-backend-unresolved";
-      leaseId: string;
-      reason: "missing-admission" | "backend-unresolved";
-    };
+export type ControlPlaneDiagnostic = { kind: "acquire-rollback-failed"; leaseId: string };
 
 export type ControlUnitLease = Lease & {
   pool: string;
