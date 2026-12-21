@@ -39,11 +39,14 @@ Each link is scoped to what its source and tests establish. A test is evidence o
 
 ## Merged reviews
 
-These written reviews are merged. They are static source reviews: each states its own method and limits and none certifies a host or the backend. Each entry gives the revision that review pins, not a final revision and not a sign-off.
+These written reviews are merged unless noted. They are static source reviews: each states its own method and limits and none certifies a host or the backend. Each entry gives the revision that review pins, not a final revision and not a sign-off.
 
 - [Node control-plane and data-plane review](node-plane-audit.md): merged in #214, commit `f50c4df669f282c1442f109b3016ef194ad9b223`. Dispositions are tracked against `40f51d50764389b93d80d07ceacecf10f49f0a0c`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers request framing, credentials, admission and event delivery.
 - [Workspace sync, slots and helper audit](linux-backend-audit-workspace.md): merged in #206, commit `cbca4047bf77cd973406f4ffeb546198d33b506d`. Checked against `09f8adfef883f4bdfa4aba95e4197f395dc48c30`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers workspace sync, the publish path, slots and the helper protocol.
 - [Registry proxy, fetch unit and process runner](linux-backend-audit-proxy.md): merged in #227, commit `41ad4c961ee81ea490632c164bfefea2bad09b47`. Sources pinned at `c875fda7d84c98785b2aa982e46a214abcafd86b`. Covers request planning, the fetch unit and the Podman process runner.
+- [Path-handling audit](linux-backend-audit-paths.md): merged in #196, commit `414c5d12dd4875b85a5b9594d04bc76b5c0d52c9`. Checked against `e99f5928b40da2c2f3141a18414402c89fcbe818`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers path handling and filesystem boundaries.
+- [Fetch-path audit](linux-backend-audit-fetch.md): merged in #198, commit `70eac7db0bb943ebed85edded6e081b0d60582d3`. Checked against `8e3e3f266db61cbd0953ffd491a5459e999daf43`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers dependency fetch and cleanup.
+- [Exec-path audit](linux-backend-audit-exec.md): not yet merged (#204). Checked against `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`; the earlier check read `8e3e3f266db61cbd0953ffd491a5459e999daf43`. Covers exec input handling, cleanup and interface boundaries.
 
 Open dispositions in these reviews stay open here. Merging a review does not close its findings, and the findings table below lists fixes only.
 
