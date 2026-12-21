@@ -88,25 +88,33 @@ jobs:
       - name: provision adversarial quota slots on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo sh scripts/provision-quota-slots.sh setup "$RUNNER_TEMP/cell-quota" "$(id -u)" "$(id -g)"
+          sudo sh scripts/provision-quota-slots.sh setup /mnt/cell-quota "$(id -u)" "$(id -g)"
       - name: test rootless Podman backend on Linux
         if: runner.os == 'Linux'
         run: |
-          repo_root=$PWD
-          export QUOTA_BASE="$RUNNER_TEMP/cell-quota"
-          export QUOTA_MOUNT="$QUOTA_BASE/mount"
-          if ! test -f "$QUOTA_BASE/provisioned"; then
+          export QUOTA_BASE=/mnt/cell-quota
+          if test -f "$QUOTA_BASE/provisioned"; then
+            export QUOTA_MOUNT="$QUOTA_BASE/mount"
+            export TMPDIR="$QUOTA_MOUNT/tmp"
+            PODMAN_TEST_ROOT=$(cat "$QUOTA_BASE/state-root")
+            export PODMAN_TEST_ROOT
+            CELL_REAL_QUOTA_WORKSPACES=$(cat "$QUOTA_BASE/workspace-root")
+            export CELL_REAL_QUOTA_WORKSPACES
+            CELL_REAL_QUOTA_SLOT_PROJECT=$(cat "$QUOTA_BASE/project-slot-0")
+            export CELL_REAL_QUOTA_SLOT_PROJECT
+            CELL_REAL_QUOTA_SLOT_B_PROJECT=$(cat "$QUOTA_BASE/project-slot-b")
+            export CELL_REAL_QUOTA_SLOT_B_PROJECT
+            export CELL_REQUIRE_ADVERSARIAL_ALL=1
+            test "$PODMAN_TEST_ROOT" = "$TMPDIR/cell-podman-integration"
+            test "$CELL_REAL_QUOTA_WORKSPACES" = "$PODMAN_TEST_ROOT/workspaces"
+          elif test "${CI:-}" = "true"; then
             echo "adversarial quota slots were not provisioned" >&2
             exit 1
+          else
+            echo "adversarial quota slots were not provisioned; their handover tests will skip" >&2
+            export TMPDIR="${TMPDIR:-/tmp}"
+            export PODMAN_TEST_ROOT="$TMPDIR/cell-podman-integration"
           fi
-          export TMPDIR="$QUOTA_MOUNT/tmp"
-          export CELL_REAL_QUOTA_WORKSPACES="$QUOTA_MOUNT/workspaces"
-          CELL_REAL_QUOTA_SLOT_PROJECT=$(cat "$QUOTA_BASE/project-slot-0")
-          export CELL_REAL_QUOTA_SLOT_PROJECT
-          CELL_REAL_QUOTA_SLOT_B_PROJECT=$(cat "$QUOTA_BASE/project-slot-b")
-          export CELL_REAL_QUOTA_SLOT_B_PROJECT
-          export CELL_REQUIRE_ADVERSARIAL_ALL=1
-          export PODMAN_TEST_ROOT="$TMPDIR/cell-podman-integration"
           export HOME="$PODMAN_TEST_ROOT/podman/home"
           export XDG_CONFIG_HOME="$PODMAN_TEST_ROOT/podman/config"
           export CONTAINERS_CONF="$PODMAN_TEST_ROOT/podman/containers.conf"
@@ -115,13 +123,8 @@ jobs:
           mkdir -p "$HOME" "$XDG_CONFIG_HOME"
           mkdir -p "$XDG_RUNTIME_DIR/cell-podman"
           printf '[engine]\ncgroup_manager = "systemd"\n' > "$CONTAINERS_CONF"
-          cleanup_quota() {
-            sudo sh "$repo_root/scripts/provision-quota-slots.sh" cleanup "$QUOTA_BASE" || true
-          }
           cleanup_podman() {
             podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" system reset --force || true
-            rm -rf -- "$PODMAN_TEST_ROOT" || true
-            cleanup_quota
           }
           trap cleanup_podman EXIT
           podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" pull docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738
@@ -130,6 +133,14 @@ jobs:
           test "$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" run --rm --network=none --pull=never "$sandbox_ref" bun --version)" = "1.4.3"
           cd packages/backends
           bun test ./test/linux-real/*.test.ts
+      - name: clean up adversarial quota slots on Linux
+        if: always() && runner.os == 'Linux'
+        run: |
+          if test -f /mnt/cell-quota/loop-device; then
+            sudo sh scripts/provision-quota-slots.sh cleanup /mnt/cell-quota
+          else
+            echo "adversarial quota slots are not provisioned"
+          fi
       - name: test end-to-end node and client on Linux
         if: runner.os == 'Linux'
         run: |

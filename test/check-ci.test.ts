@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { bunVersionProblem, pinnedBunVersion } from "../scripts/bun-version.js";
@@ -53,24 +55,30 @@ test("only provisioning steps are skipped", () => {
   expect(selectSteps(workflow, "Linux")).toEqual([{ name: "lint", run: "bun run lint" }]);
 });
 
-// Kills: check:ci replays a workflow step restricted to another runner OS or guesses an unknown condition.
+// Kills: check:ci replays a workflow step restricted to another runner OS, drops the always-run
+// Linux cleanup, or guesses an unknown condition.
 test("check:ci selects OS-specific steps and rejects conditions it cannot evaluate", () => {
   const workflow = {
     jobs: {
       a: {
         steps: [
           { name: "linux", run: "podman test", if: "runner.os == 'Linux'" },
+          { name: "linux cleanup", run: "cleanup", if: "always() && runner.os == 'Linux'" },
           { name: "mac", run: "seatbelt test", if: "runner.os == 'macOS'" },
         ],
       },
     },
   };
+  expect(selectSteps(workflow, "Linux")).toEqual([
+    { name: "linux", run: "podman test", condition: "runner.os == 'Linux'" },
+    { name: "linux cleanup", run: "cleanup", condition: "always() && runner.os == 'Linux'" },
+  ]);
   expect(selectSteps(workflow, "macOS")).toEqual([
     { name: "mac", run: "seatbelt test", condition: "runner.os == 'macOS'" },
   ]);
   expect(() =>
     selectSteps(
-      { jobs: { a: { steps: [{ name: "unknown", run: "true", if: "always()" }] } } },
+      { jobs: { a: { steps: [{ name: "unknown", run: "true", if: "sometimes()" }] } } },
       "Linux",
     ),
   ).toThrow("cannot evaluate");
@@ -112,16 +120,35 @@ test("check:ci applies the real Podman workflow condition", async () => {
   const quotaProvision = steps.find((step) => step["name"] === quotaStepName);
   expect(quotaProvision?.["if"]).toBe("runner.os == 'Linux'");
   expect(quotaProvision?.["run"]).toContain(
-    'sudo sh scripts/provision-quota-slots.sh setup "$RUNNER_TEMP/cell-quota"',
+    "sudo sh scripts/provision-quota-slots.sh setup /mnt/cell-quota",
   );
   expect(names.indexOf(quotaStepName)).toBeGreaterThanOrEqual(0);
   expect(names.indexOf(quotaStepName)).toBeLessThan(names.indexOf(linuxStepName));
-  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_WORKSPACES");
-  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_SLOT_PROJECT");
-  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_SLOT_B_PROJECT");
-  expect(linuxStep?.run).toContain('export TMPDIR="$QUOTA_MOUNT/tmp"');
-  expect(linuxStep?.run).toContain("CELL_REQUIRE_ADVERSARIAL_ALL=1");
-  expect(linuxStep?.run).toContain('provision-quota-slots.sh" cleanup');
+
+  const linuxRun = linuxStep?.run ?? "";
+  expect(linuxRun).toContain('export TMPDIR="$QUOTA_MOUNT/tmp"');
+  expect(linuxRun).toContain('PODMAN_TEST_ROOT=$(cat "$QUOTA_BASE/state-root")');
+  expect(linuxRun).toContain('CELL_REAL_QUOTA_WORKSPACES=$(cat "$QUOTA_BASE/workspace-root")');
+  expect(linuxRun).toContain('CELL_REAL_QUOTA_SLOT_PROJECT=$(cat "$QUOTA_BASE/project-slot-0")');
+  expect(linuxRun).toContain('CELL_REAL_QUOTA_SLOT_B_PROJECT=$(cat "$QUOTA_BASE/project-slot-b")');
+  expect(linuxRun).toContain('test "$PODMAN_TEST_ROOT" = "$TMPDIR/cell-podman-integration"');
+  expect(linuxRun).toContain('test "$CELL_REAL_QUOTA_WORKSPACES" = "$PODMAN_TEST_ROOT/workspaces"');
+  expect(linuxRun).toContain("CELL_REQUIRE_ADVERSARIAL_ALL=1");
+  expect(linuxRun).toContain('elif test "${CI:-}" = "true"');
+  expect(linuxRun).toContain("their handover tests will skip");
+  expect(linuxRun).not.toContain('rm -rf -- "$PODMAN_TEST_ROOT"');
+  expect(linuxRun).not.toContain("provision-quota-slots.sh");
+
+  const cleanupStepName = "clean up adversarial quota slots on Linux";
+  const cleanupStep = steps.find((step) => step["name"] === cleanupStepName);
+  expect(cleanupStep?.["if"]).toBe("always() && runner.os == 'Linux'");
+  expect(cleanupStep?.["run"]).toContain("if test -f /mnt/cell-quota/loop-device; then");
+  expect(cleanupStep?.["run"]).toContain(
+    "sudo sh scripts/provision-quota-slots.sh cleanup /mnt/cell-quota",
+  );
+  expect(names.indexOf(cleanupStepName)).toBe(names.indexOf(linuxStepName) + 1);
+  expect(linuxSteps.some((step) => step.name === cleanupStepName)).toBe(true);
+  expect(macSteps.some((step) => step.name === cleanupStepName)).toBe(false);
 });
 
 // Kills: the CI quota helper dropping enforced XFS project quota, either provisioned slot, or the documented byte and inode caps.
@@ -129,6 +156,9 @@ test("the quota provisioning helper uses the documented XFS slot recipe", async 
   const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
   expect(script).toContain("set -eu");
   expect(script).toContain("mount -t xfs -o prjquota");
+  expect(script).toContain("apt-get install -y --no-install-recommends xfsprogs");
+  expect(script).toContain("dpkg-query -W -f='${Version}' xfsprogs");
+  expect(script).not.toContain("apt-cache madison");
   for (const [slot, project] of [
     ["slot-0", "101"],
     ["slot-b", "102"],
@@ -136,6 +166,108 @@ test("the quota provisioning helper uses the documented XFS slot recipe", async 
     expect(script).toContain(`chattr +P -p ${project} "$workspaces/${slot}"`);
     expect(script).toContain(`limit -p bsoft=0 bhard=1048576 isoft=0 ihard=64 ${project}`);
   }
+});
+
+// Kills: a slot handoff outside the backend state root, or a fixture drifting to another root.
+test("the quota slot handoff lands inside every linux-real backend state root", async () => {
+  const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
+  expect(script).toContain('state_root="$temporary/cell-podman-integration"');
+  expect(script).toContain('workspaces="$state_root/workspaces"');
+  expect(script).toContain('"$base_dir/state-root"');
+  expect(script).toContain('"$base_dir/workspace-root"');
+  for (const path of [
+    "packages/backends/test/linux-real/workspace-quota.test.ts",
+    "packages/backends/test/linux-real/slot-adoption-real.test.ts",
+    "packages/backends/test/linux-real/adversarial/harness.ts",
+  ]) {
+    const source = await Bun.file(join(ROOT, path)).text();
+    expect({ path, aligned: source.includes('join(tmpdir(), "cell-podman-integration")') }).toEqual(
+      { path, aligned: true },
+    );
+  }
+});
+
+// Kills: privileged setup following a replaceable path, or handing the runner ownership before
+// project tagging and quota limits are complete.
+test("the quota provisioning helper creates the base securely and hands over last", async () => {
+  const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
+  expect(script).toContain('require_secure_parent "$base_dir"');
+  expect(script).toContain("stat -c '%a'");
+  expect(script).not.toContain("stat -c '%f'");
+  expect(script).toContain('mkdir "$base_dir"');
+  expect(script).not.toContain('mkdir -p "$base_dir"');
+  expect(script.indexOf('require_secure_parent "$base_dir"')).toBeLessThan(
+    script.indexOf('mkdir "$base_dir"'),
+  );
+  const handover = script.indexOf('chown "$owner_uid:$owner_gid"');
+  const provisioned = script.indexOf(': >"$base_dir/provisioned"');
+  expect(handover).toBeGreaterThan(script.indexOf("ihard=64 102"));
+  expect(provisioned).toBeGreaterThan(handover);
+  expect(script.slice(handover, provisioned)).not.toContain('"$mount_point"');
+  expect(
+    script
+      .slice(handover, provisioned)
+      .split("\n")
+      .filter((line) => line.startsWith('  "$')),
+  ).toEqual([
+    '  "$workspaces/slot-0" \\',
+    '  "$workspaces/slot-b" \\',
+    '  "$workspaces" \\',
+    '  "$state_root" \\',
+    '  "$temporary"',
+  ]);
+});
+
+// Kills: teardown acting on an unrelated mount or loop device, or forgetting the record before teardown succeeds.
+test("the quota provisioning helper verifies the mount and loop before teardown", async () => {
+  const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
+  expect(script).toContain("losetup --list --noheadings -O BACK-FILE");
+  expect(script).toContain("recorded loop device does not back the provisioned image");
+  expect(script).toContain("quota mount point is mounted from an unexpected device");
+  const unexpected = script.indexOf("quota mount point is mounted from an unexpected device");
+  const umount = script.indexOf('umount "$cleanup_point"');
+  const detach = script.indexOf('losetup -d "$cleanup_loop"');
+  const invalidate = script.indexOf('rm "$cleanup_loop_file"');
+  expect(umount).toBeGreaterThan(unexpected);
+  expect(detach).toBeGreaterThan(umount);
+  expect(invalidate).toBeGreaterThan(detach);
+  expect(script.indexOf('if [ ! -f "$cleanup_loop_file" ]; then')).toBeLessThan(
+    script.indexOf("losetup --list --noheadings -O BACK-FILE"),
+  );
+});
+
+interface ScriptRun {
+  readonly code: number;
+  readonly stderr: string;
+}
+
+async function runWithStubbedNonRootId(args: readonly string[]): Promise<ScriptRun> {
+  const directory = await mkdtemp(join(tmpdir(), "cell-quota-script-test-"));
+  try {
+    const bin = join(directory, "bin");
+    await mkdir(bin);
+    await writeFile(join(bin, "id"), '#!/bin/sh\nprintf "1000\\n"\n', { mode: 0o755 });
+    const child = Bun.spawn({
+      cmd: ["/bin/sh", join(ROOT, "scripts/provision-quota-slots.sh"), ...args],
+      env: { PATH: bin },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+    return { code, stderr };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+// Kills: setup or cleanup continuing with host privileges when the invoking user is not root.
+test("the quota provisioning helper refuses setup and cleanup outside root", async () => {
+  const setup = await runWithStubbedNonRootId(["setup", "/mnt/cell-quota-test", "1000", "1000"]);
+  expect(setup.code).toBe(1);
+  expect(setup.stderr).toContain("setup must run as root");
+  const cleanup = await runWithStubbedNonRootId(["cleanup", "/mnt/cell-quota-test"]);
+  expect(cleanup.code).toBe(1);
+  expect(cleanup.stderr).toContain("cleanup must run as root");
 });
 
 function listOf(value: unknown): unknown[] {

@@ -35,7 +35,7 @@ reaped/unobservable unit is not evidence for any case.
   rather than pass.
 - For `disk-fill`, an operator-provisioned project-quota slot. Provisioning needs root once, on a
   quota-enabled filesystem; the test itself remains rootless. Using project id `<id>` and a new
-  pool root `<root>`:
+  pool root `<root>` inside the backend state root:
 
   ```sh
   mkdir -p <root>/slot-0
@@ -61,9 +61,12 @@ reaped/unobservable unit is not evidence for any case.
   ```
 
   It provisions `slot-0` as project 101 and `slot-b` as project 102, each with a 1 MiB byte
-  limit and a 64-inode limit. The workspace root is `<base-dir>/mount/workspaces`. GitHub CI
-  uses the same helper. On a target host, provision the slots on the host filesystem with the
-  recipe above instead: loopback evidence says nothing about that host.
+  limit and a 64-inode limit. The base directory must be a new directory directly under a
+  root-owned parent that is not group or world writable. The workspace root is
+  `<base-dir>/mount/tmp/cell-podman-integration/workspaces`, inside the state root the
+  real-Podman fixtures use. GitHub CI uses the same helper. On a target host, provision the
+  slots on the host filesystem with the recipe above instead: loopback evidence says nothing
+  about that host.
 
 The suite checks the Linux/Podman preconditions itself. Where they are unmet it fails with the list
 of what is missing; set `CELL_REAL_PODMAN=local` (outside CI) to skip instead of fail. Do not use

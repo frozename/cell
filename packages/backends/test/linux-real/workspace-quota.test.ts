@@ -11,15 +11,10 @@ import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend, readSlotProjectQuota } from "#linux-backend";
 
-import { enforcedProjectQuota, realPodmanGate, realPodmanTest } from "./preflight.js";
+import { realPodmanGate, realPodmanTest } from "./preflight.js";
 
 const ready = await realPodmanGate();
 const test = realPodmanTest(ready);
-// The workload quota test needs enforced project quota on the filesystem backing the temporary
-// directory: without a project limit on the workspace the workload write succeeds, and there is
-// no breach to report. Hosts without that quota skip just this test.
-const quotaReady = ready && enforcedProjectQuota(tmpdir());
-const quotaTest = realPodmanTest(quotaReady);
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
@@ -112,56 +107,52 @@ test("real Podman reports a workspace breach beyond the lease disk budget as quo
   );
 }, 60_000);
 
-// Requires enforced project quota on the filesystem backing the temporary directory, the same
-// precondition the per-slot layout exists for; hosts without it skip this test. Kills: reporting
-// a workload stopped by that quota as an ordinary exit, as unavailable, or with the workload's
-// own text.
-quotaTest(
-  "real Podman reports a workload write past the workspace quota as quota",
-  async () => {
-    const backend = makeBackend();
-    const leaseId = "quota-workload";
-    await mkdir(workspaceRoot, { recursive: true });
-    await mkdir(dependencyRoot, { recursive: true });
-    await mkdir(join(workspaceRoot, leaseId), { recursive: true });
-    leases.add(leaseId);
-    const quotaLimits = { ...limits, diskGiB: 0.001 };
-    const unit = await backend.createLease({
-      leaseId,
+// The untagged workspace carries no kernel project limit: the write can complete, and the
+// evidence is the backend's post-execution measurement of the over-budget tree.
+// Kills: reporting that measured over-budget as a successful execution, as unavailable, or with
+// the workload's own text.
+test("real Podman reports a measured workspace over-budget as quota", async () => {
+  const backend = makeBackend();
+  const leaseId = "quota-workload";
+  await mkdir(workspaceRoot, { recursive: true });
+  await mkdir(dependencyRoot, { recursive: true });
+  await mkdir(join(workspaceRoot, leaseId), { recursive: true });
+  leases.add(leaseId);
+  const quotaLimits = { ...limits, diskGiB: 0.001 };
+  const unit = await backend.createLease({
+    leaseId,
+    kind: "terminal",
+    workspaceRoot: join(workspaceRoot, leaseId),
+    limits: quotaLimits,
+    image,
+  });
+  try {
+    const result = await runStructuredExec({
+      unit,
       kind: "terminal",
-      workspaceRoot: join(workspaceRoot, leaseId),
       limits: quotaLimits,
-      image,
+      args: {
+        execId: "inv-workload",
+        argv: ["/bin/sh", "-c", "dd if=/dev/zero of=/workspace/fill bs=64k count=64"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        timeoutS: 30,
+        outputMaxBytes: 4096,
+      },
+      allowedEnv: new Set(),
+      isCredentialValue: () => false,
+      signal: new AbortController().signal,
+      stdout: (): void => undefined,
+      stderr: (): void => undefined,
     });
-    try {
-      const result = await runStructuredExec({
-        unit,
-        kind: "terminal",
-        limits: quotaLimits,
-        args: {
-          execId: "inv-workload",
-          argv: ["/bin/sh", "-c", "dd if=/dev/zero of=/workspace/fill bs=64k count=64"],
-          cwd: ".",
-          env: {},
-          stdin: null,
-          timeoutS: 30,
-          outputMaxBytes: 4096,
-        },
-        allowedEnv: new Set(),
-        isCredentialValue: () => false,
-        signal: new AbortController().signal,
-        stdout: (): void => undefined,
-        stderr: (): void => undefined,
-      });
-      expect(result.ok).toBe(false);
-      expect(result.ok ? undefined : result.error.code).toBe("quota");
-    } finally {
-      await unit.cleanup();
-      await backend.removeWorkspaceTree(leaseId);
-    }
-  },
-  60_000,
-);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? undefined : result.error.code).toBe("quota");
+  } finally {
+    await unit.cleanup();
+    await backend.removeWorkspaceTree(leaseId);
+  }
+}, 60_000);
 
 // Provisioning a project slot needs root — `chattr +P` and the quota tools refuse outside the
 // init user namespace — so this test never provisions anything itself, rootless or not. The
