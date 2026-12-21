@@ -1,3 +1,4 @@
+import { DATA_PLANE_PROTOCOL } from "@cell/contract";
 import {
   acquire,
   ContractMismatchError,
@@ -100,6 +101,22 @@ test("reports unsupported protocol as contract mismatch", () => {
   expect(() => framedHello(JSON.stringify({ contract: "v1", protocol: 4 }))).toThrow(
     ContractMismatchError,
   );
+});
+
+// Kills: collapsing contract-version and protocol-number mismatches into one indistinguishable kind.
+test("tags version and shape mismatches with a kind", () => {
+  const kinds: unknown[] = [];
+  for (const text of [
+    JSON.stringify({ contract: "v2", protocol: DATA_PLANE_PROTOCOL }),
+    JSON.stringify({ contract: "v1", protocol: DATA_PLANE_PROTOCOL + 1 }),
+  ]) {
+    try {
+      framedHello(text);
+    } catch (error: unknown) {
+      kinds.push(error instanceof ContractMismatchError ? error.kind : error);
+    }
+  }
+  expect(kinds).toEqual(["version", "shape"]);
 });
 
 // Kills: accepting duplicate keys, including escaped and nested keys.
