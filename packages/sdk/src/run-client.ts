@@ -22,42 +22,47 @@ import { prepareArchive } from "./archive-writer.js";
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
 import { type ClientOptions, parseClientOptions } from "./client-options.js";
 import { startRenewing } from "./client-renewal.js";
+import { createTerminalSanitizer } from "./terminal-sanitizer.js";
 import { ContractMismatchError } from "./version.js";
 import { buildCliAcquire, buildCliExec, mapCliClass, parseHello } from "./wire.js";
 
 type LocalClient = Awaited<ReturnType<RunClientDependencies["readLocal"]>>;
 type DataClient = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 
+/** Sanitize first: stripping a sequence can expose a marker prefix at the start of a line. */
 function neutralizeOutput(text: string): string {
-  return text.split("\n").map(neutralizeChildLine).join("\n");
+  const clean = createTerminalSanitizer().write(text);
+  return clean.split("\n").map(neutralizeChildLine).join("\n");
 }
 
-function markerSuffix(stderr: string, marker: string): string {
-  const separator = stderr.length > 0 && !stderr.endsWith("\n") ? "\n" : "";
+function markerSuffix(emittedStderr: string, marker: string): string {
+  const separator = emittedStderr.length > 0 && !emittedStderr.endsWith("\n") ? "\n" : "";
   return separator + marker + "\n";
 }
 
+/** The separator depends on the stderr actually written: sanitizing can drop a final LF with an unterminated sequence. */
 function writeOutput(
   deps: RunClientDependencies,
   stdout: string,
   stderr: string,
-  suffix = "",
+  marker?: string,
 ): void {
   if (stdout.length > 0) deps.writeStdout(neutralizeOutput(stdout));
-  if (stderr.length > 0 || suffix.length > 0) deps.writeStderr(neutralizeOutput(stderr) + suffix);
+  const emitted = neutralizeOutput(stderr);
+  const suffix = marker === undefined ? "" : markerSuffix(emitted, marker);
+  if (emitted.length > 0 || suffix.length > 0) deps.writeStderr(emitted + suffix);
 }
 
 function reportFailure(error: unknown, deps: RunClientDependencies): 75 {
   const typed = error instanceof DeferError ? error : undefined;
   const reason =
     typed?.reason ?? (error instanceof ContractMismatchError ? "ContractMismatch" : "client_error");
-  const stderr = typed?.output.stderr ?? "";
   try {
     writeOutput(
       deps,
       typed?.output.stdout ?? "",
-      stderr,
-      markerSuffix(stderr, formatDeferMarker(reason)),
+      typed?.output.stderr ?? "",
+      formatDeferMarker(reason),
     );
   } catch {
     try {
@@ -283,10 +288,12 @@ async function runWithLease(
         // Informational evidence cannot replace the exec result.
       }
     }
-    const suffix = result.timedOut
-      ? markerSuffix(result.stderr, formatTimeoutMarker(options.argv, result.timeoutS))
-      : "";
-    writeOutput(deps, result.stdout, result.stderr, suffix);
+    writeOutput(
+      deps,
+      result.stdout,
+      result.stderr,
+      result.timedOut ? formatTimeoutMarker(options.argv, result.timeoutS) : undefined,
+    );
     return result.rc;
   } finally {
     renewal?.stop();

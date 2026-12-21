@@ -106,9 +106,12 @@ const inlineBase64 = z
     }, "Expected canonical base64 within the inline limit and content policy"),
   );
 
+/** The data-plane protocol number a `hello` reply carries. */
+export const DATA_PLANE_PROTOCOL = 3;
+
 export const HelloRequestSchema = request(z.literal(["hello", "version"]), empty);
 export const HelloResponseSchema = z.strictObject({
-  protocol: z.literal(3),
+  protocol: z.literal(DATA_PLANE_PROTOCOL),
   contract: z.literal("v1"),
   flavour: FlavourSchema,
   toolchains: ToolchainsSchema,
