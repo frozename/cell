@@ -10,7 +10,7 @@ import {
   runClient,
   type RunClientDependencies,
 } from "@cell/sdk";
-import { readFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -41,14 +41,33 @@ type WarmVerb = (typeof warmVerbs)[number];
 type Verb = WarmVerb | "renew" | "signal";
 type Timings = Partial<Record<Verb, number>>;
 
-export type SpawnSource = { readonly read: () => readonly string[] };
+/**
+ * Offsets into an append-only spawn record. `mark` is the only call allowed inside a timed span, so
+ * it must stay O(1); `between` does the reading and parsing once the elapsed time is captured.
+ * A call belongs to the span that holds the offset where it began, even if it completes later.
+ */
+export type SpawnSource = {
+  readonly mark: () => number;
+  readonly between: (from: number, to: number) => Promise<readonly string[]>;
+};
+
+/**
+ * A monotonic clock in milliseconds. Real runs use `performance.now`; a test injects a fake so
+ * measured spans do not depend on how long anything else takes.
+ */
+export type Clock = () => number;
+
+const realClock: Clock = () => performance.now();
+
+type SpawnSpan = { readonly verb: Verb; readonly from: number; readonly to: number };
 
 type Recorder = {
   readonly verbs: Timings;
   readonly exchanges: DataPlaneVerb[];
   readonly granted: Set<string>;
   readonly spawnSource?: SpawnSource;
-  spawns?: Partial<Record<Verb, Record<string, number>>>;
+  readonly clock: Clock;
+  readonly spans: SpawnSpan[];
   childS?: number;
   syncApplyBytes?: number;
 };
@@ -66,30 +85,49 @@ export type RunSample = {
   cacheHit?: boolean;
 };
 
-export function recorder(granted = new Set<string>(), spawnSource?: SpawnSource): Recorder {
+export function recorder(
+  granted = new Set<string>(),
+  spawnSource?: SpawnSource,
+  clock: Clock = realClock,
+): Recorder {
   return {
     verbs: {},
     exchanges: [],
     granted,
-    ...(spawnSource === undefined ? {} : { spawnSource, spawns: {} }),
+    clock,
+    spans: [],
+    ...(spawnSource === undefined ? {} : { spawnSource }),
   };
 }
 
 async function time<T>(record: Recorder, verb: Verb, call: () => Promise<T>): Promise<T> {
-  const start = performance.now();
-  const spawnsBefore = record.spawnSource?.read().length;
+  const from = record.spawnSource?.mark();
+  const start = record.clock();
   try {
     return await call();
   } finally {
-    record.verbs[verb] = (record.verbs[verb] ?? 0) + (performance.now() - start) / 1000;
-    if (spawnsBefore !== undefined) {
-      // Runs are sequential, so everything appended between the verb's start and end is its own.
-      for (const subcommand of record.spawnSource?.read().slice(spawnsBefore) ?? []) {
-        const counts = ((record.spawns ??= {})[verb] ??= {});
-        counts[subcommand] = (counts[subcommand] ?? 0) + 1;
-      }
+    record.verbs[verb] = (record.verbs[verb] ?? 0) + (record.clock() - start) / 1000;
+    // Taken after the elapsed time is captured. Runs are sequential, so everything appended
+    // between the two marks is this verb's own.
+    if (from !== undefined && record.spawnSource !== undefined)
+      record.spans.push({ verb, from, to: record.spawnSource.mark() });
+  }
+}
+
+/** Parses the recorded spans. Call only after every measured elapsed time has been captured. */
+export async function settleSpawns(
+  record: Recorder,
+): Promise<Partial<Record<Verb, Record<string, number>>> | undefined> {
+  const source = record.spawnSource;
+  if (source === undefined) return undefined;
+  const spawns: Partial<Record<Verb, Record<string, number>>> = {};
+  for (const { verb, from, to } of record.spans) {
+    for (const subcommand of await source.between(from, to)) {
+      const counts = (spawns[verb] ??= {});
+      counts[subcommand] = (counts[subcommand] ?? 0) + 1;
     }
   }
+  return spawns;
 }
 
 function unwrap<T>(reply: ControlResult<T>): T {
@@ -222,8 +260,9 @@ export async function recordRun(
   config: ClientConfig,
   granted: Set<string>,
   spawnSource?: SpawnSource,
+  clock: Clock = realClock,
 ): Promise<RunSample> {
-  const record = recorder(granted, spawnSource);
+  const record = recorder(granted, spawnSource, clock);
   let stdout = "";
   let stderr = "";
   const deps = clientDependencies(
@@ -238,9 +277,10 @@ export async function recordRun(
     },
     record,
   );
-  const start = performance.now();
+  const start = clock();
   const rc = await runClient(argv, deps);
-  const totalS = (performance.now() - start) / 1000;
+  const totalS = (clock() - start) / 1000;
+  const spawns = await settleSpawns(record);
   const { cacheHit } = parseMarkers(stderr, rc);
   return {
     rc,
@@ -249,7 +289,7 @@ export async function recordRun(
     totalS,
     verbs: record.verbs,
     exchanges: record.exchanges,
-    ...(record.spawns === undefined ? {} : { spawns: record.spawns }),
+    ...(spawns === undefined ? {} : { spawns }),
     ...(record.childS === undefined ? {} : { childS: record.childS }),
     ...(record.syncApplyBytes === undefined ? {} : { syncApplyBytes: record.syncApplyBytes }),
     ...(cacheHit === undefined ? {} : { cacheHit }),
@@ -424,14 +464,7 @@ export function podmanSubcommand(argv: readonly string[]): string | undefined {
   return undefined;
 }
 
-function spawnLogSubcommands(log: string): readonly string[] {
-  let text: string;
-  try {
-    text = readFileSync(log, "utf8");
-  } catch (error: unknown) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
-    throw error;
-  }
+function lineSubcommands(text: string): readonly string[] {
   const subcommands: string[] = [];
   for (const line of text.split("\n")) {
     if (line.length === 0) continue;
@@ -439,6 +472,35 @@ function spawnLogSubcommands(log: string): readonly string[] {
     if (subcommand !== undefined) subcommands.push(subcommand);
   }
   return subcommands;
+}
+
+const newline = 10;
+const tailChunk = 4096;
+
+async function readBytes(log: string, from: number, to: number): Promise<Buffer> {
+  return Buffer.from(await Bun.file(log).slice(from, to).arrayBuffer());
+}
+
+// Reads only [from, to), plus the rest of a line still being written at `to` and the one byte
+// before `from` that says whether `from` starts a line. A line whose first byte lies in the span
+// is the span's, even when the wrapper finishes it afterwards.
+async function spanSubcommands(log: string, from: number, to: number): Promise<readonly string[]> {
+  if (to <= from) return [];
+  const lead = from > 0 ? 1 : 0;
+  let bytes = await readBytes(log, from - lead, to);
+  let position = to;
+  while (bytes.at(-1) !== newline) {
+    const chunk = await readBytes(log, position, position + tailChunk);
+    if (chunk.length === 0) break;
+    position += chunk.length;
+    const end = chunk.indexOf(newline);
+    bytes = Buffer.concat([bytes, end === -1 ? chunk : chunk.subarray(0, end + 1)]);
+  }
+  if (lead === 1) {
+    const lineEnd = bytes[0] === newline ? 0 : bytes.indexOf(newline);
+    bytes = lineEnd === -1 ? Buffer.alloc(0) : bytes.subarray(lineEnd + 1);
+  }
+  return lineSubcommands(bytes.toString("utf8"));
 }
 
 export async function podmanSpawnLog(
@@ -465,7 +527,8 @@ export async function podmanSpawnLog(
   return {
     path,
     source: {
-      read: (): readonly string[] => spawnLogSubcommands(log),
+      mark: (): number => statSync(log).size,
+      between: (from, to) => spanSubcommands(log, from, to),
     },
   };
 }
@@ -497,9 +560,10 @@ export async function twoLeaseScenario(
   config: ClientConfig,
   granted: Set<string>,
   spawnSource?: SpawnSource,
+  clock: Clock = realClock,
 ): Promise<TwoLeaseReport> {
   const run = (): Promise<RunSample> =>
-    recordRun(cli(worktree, "test", ["/bin/true"]), config, granted, spawnSource);
+    recordRun(cli(worktree, "test", ["/bin/true"]), config, granted, spawnSource, clock);
   const first = await run();
   const bulk = join(worktree, bulkDirectory);
   const names = (await readdir(bulk)).sort();
