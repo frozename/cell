@@ -141,7 +141,10 @@ export function fakeBackend(options: { workspaceRoot?: string } = {}): {
   return {
     workspaces,
     quarantined,
-    spawns: { read: (): readonly string[] => calls },
+    spawns: {
+      mark: (): number => calls.length,
+      between: (from, to) => Promise.resolve(calls.slice(from, to)),
+    },
     backend: {
       flavour: "linux-container",
       probe: () => Promise.resolve({ available: true, detail: "ready" }),

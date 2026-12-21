@@ -1,0 +1,50 @@
+import * as executor from "@cell/executor";
+import { expect, test } from "bun:test";
+
+// Type-only exports are erased at runtime, so this locks the value surface of the entry point.
+// Kills: a runtime export of @cell/executor added, renamed or dropped without updating this list.
+test("the @cell/executor entry point exports exactly this runtime surface", () => {
+  expect(Object.keys(executor).sort()).toEqual([
+    "DEFAULT_DEPENDENCY_INPUT_LIMITS",
+    "ENV",
+    "InvalidRootError",
+    "LeaseRuntime",
+    "PrepareInputError",
+    "SyncLeaseInvalid",
+    "SyncPreempted",
+    "SyncQuota",
+    "SyncReject",
+    "SyncUnavailable",
+    "TarArchiveReader",
+    "TupleLocks",
+    "WorkspaceAdoptionPreChange",
+    "WorkspaceMoveUnsettled",
+    "WorkspaceQuotaBreach",
+    "WorkspaceSync",
+    "calculatePlan",
+    "classifyInspection",
+    "computePatchSetDigest",
+    "deriveCacheKey",
+    "derivePrepareNamespace",
+    "expandMembers",
+    "isAdoptionPreChange",
+    "isMoveUnsettled",
+    "isQuotaBreach",
+    "needsWholeUnit",
+    "parseBunLock",
+    "parseMemberPatterns",
+    "paxMilliseconds",
+    "readEnv",
+    "registryIdentity",
+    "resolveRoot",
+    "revalidateWorkspaceTree",
+    "runPrepare",
+    "runStructuredExec",
+    "scheduleDeadline",
+    "selectBackend",
+    "selectLockfile",
+    "systemClock",
+    "validateDependencyInputs",
+    "validateLockfilePolicy",
+  ]);
+});

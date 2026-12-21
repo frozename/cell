@@ -21,6 +21,8 @@ import {
 } from "#linux-backend";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
+export const SLEEP_LONG_ENTERED = "sleep-long-entered";
+export const SLEEP_LONG_RELEASE = "sleep-long-release";
 export const limits = { memGiB: 4, cpuPct: 200, pids: 64, timeoutS: 1, outputMaxBytes: 16 };
 
 interface Harness {
@@ -91,6 +93,12 @@ interface HarnessSettings {
   readonly stderr?: string;
   readonly exitCode?: number;
   readonly delaySeconds?: number;
+  /**
+   * Holds every `sleep-long` command at a gate instead of sleeping: the fake logs the
+   * `SLEEP_LONG_ENTERED` argument to argvLog once the command runs and exits only after the
+   * `SLEEP_LONG_RELEASE` file exists under the root.
+   */
+  readonly sleepLongGate?: boolean;
   readonly immediateExit?: boolean;
   readonly initMissing?: boolean;
   readonly backgroundWriter?: boolean;
@@ -414,6 +422,12 @@ function removalResponse(settings: HarnessSettings, removed: string): string {
   return `exit ${String(settings.exitCode ?? 0)}`;
 }
 
+function sleepLongHold(settings: HarnessSettings, root: string): string {
+  if (settings.sleepLongGate === true)
+    return `/usr/bin/printf '%s\\n' ${SLEEP_LONG_ENTERED} >> '${join(root, "argv.log")}'; while [ ! -f '${join(root, SLEEP_LONG_RELEASE)}' ]; do /bin/sleep 0.01; done`;
+  return settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`;
+}
+
 function dependencyBarrier(root: string, name: string): string {
   return `if [ -f '${root}/${name}-block' ]; then
     : > '${root}/${name}-entered'
@@ -635,7 +649,7 @@ case "$1" in
         exit ${String(exitCode)} ;;
     esac
     case "$*" in
-      *sleep-long*) ${settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`} ;;
+      *sleep-long*) ${sleepLongHold(settings, root)} ;;
     esac
     ${settings.backgroundWriter === true ? `/bin/sleep 30 & /usr/bin/printf '%s' "$!" > '${writerPidLog}'` : ":"}
     /usr/bin/printf '%s' '${output}'
@@ -721,10 +735,21 @@ export async function argumentLogged(
   argument: string,
   cancel?: AbortSignal,
 ): Promise<void> {
+  await argumentsLogged(path, argument, 1, cancel);
+}
+
+/** Like `argumentLogged`, but waits for `count` argv lines equal to `argument`. */
+export async function argumentsLogged(
+  path: string,
+  argument: string,
+  count: number,
+  cancel?: AbortSignal,
+): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (Date.now() < deadline) {
     if (cancel?.aborted === true) return;
-    if ((await readOptional(path)).split("\n").includes(argument)) return;
+    const seen = (await readOptional(path)).split("\n").filter((line) => line === argument);
+    if (seen.length >= count) return;
     await Bun.sleep(10);
   }
   throw new Error("the fake Podman never recorded the expected argument");

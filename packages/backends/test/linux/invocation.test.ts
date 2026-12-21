@@ -3,7 +3,17 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
+import {
+  argumentLogged,
+  argumentsLogged,
+  cleanup,
+  harness,
+  image,
+  limits,
+  rejectionReason,
+  SLEEP_LONG_ENTERED,
+  SLEEP_LONG_RELEASE,
+} from "./harness.js";
 
 // Kills: a stop during registration permits the command to launch afterwards.
 test("cancels a pending invocation before launch", async () => {
@@ -62,26 +72,56 @@ test("refuses invocation stops for whole-unit lease kinds", async () => {
 
 // Kills: a launched invocation is reported stopped before its marker appears or its process exits.
 test("waits for a launched process to exit before accepting an empty scan", async () => {
-  const state = await harness({ runCleanupScript: true, delaySeconds: 1 });
+  const state = await harness({ runCleanupScript: true, sleepLongGate: true });
+  const release = join(state.root, SLEEP_LONG_RELEASE);
+  const execLimits = { ...limits, timeoutS: 30 };
+  const launchSettled = new AbortController();
+  const stopSettled = new AbortController();
+  let execution: Promise<string> | undefined;
+  let stop: Promise<string> | undefined;
   try {
     await state.backend.createUnit({ leaseId: "waiting", kind: "terminal", limits, image });
     await state.backend.startUnit("waiting");
-    const execution = state.backend.execUnit({
-      leaseId: "waiting",
-      execId: "waiting-id",
-      argv: ["sleep-long"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      limits,
-      signal: new AbortController().signal,
-    });
-    await Bun.sleep(100);
-    const started = Date.now();
-    expect(await state.backend.stopInvocation("waiting", "waiting-id")).toBe("proven");
-    expect(Date.now() - started).toBeGreaterThan(500);
-    await execution;
+    execution = rejectionReason(
+      state.backend
+        .execUnit({
+          leaseId: "waiting",
+          execId: "waiting-id",
+          argv: ["sleep-long"],
+          cwd: ".",
+          env: {},
+          stdin: null,
+          limits: execLimits,
+          signal: new AbortController().signal,
+        })
+        .finally(() => {
+          launchSettled.abort();
+        }),
+    );
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED, launchSettled.signal);
+    expect(launchSettled.signal.aborted).toBe(false);
+
+    stop = state.backend.stopInvocation("waiting", "waiting-id").then(
+      (result) => {
+        stopSettled.abort();
+        return result;
+      },
+      (error: unknown) => {
+        stopSettled.abort();
+        return String(error);
+      },
+    );
+    // A second scan means the first one found no marker while the process still runs, and the
+    // stop kept scanning instead of accepting the empty result.
+    await argumentsLogged(state.argvLog, "cell-reap", 2, stopSettled.signal);
+    expect(stopSettled.signal.aborted).toBe(false);
+
+    await writeFile(release, "");
+    expect(await stop).toBe("proven");
+    expect(await execution).toBe("resolved");
   } finally {
+    await writeFile(release, "");
+    await Promise.all([execution, stop]);
     await cleanup(state.root);
   }
 });
