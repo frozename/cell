@@ -2,7 +2,7 @@ import { readEnv } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { createNodeService, type NodeService } from "../src/index.js";
+import { type ControlEvent, createNodeService, type NodeService } from "../src/index.js";
 import { hasLeaseSchema } from "../src/lease-state-probe.js";
 import { openLeaseDatabase } from "../src/lease-store-open.js";
 import { LeaseStore } from "../src/lease-store.js";
@@ -10,7 +10,7 @@ import { resolveLeaseRetentionDays, RETENTION_EVENT_PAGE } from "../src/retentio
 import { collectWorkspaces } from "../src/workspace-gc.js";
 import { grant, limits, temporaryDatabase } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
-import { fixture, receipt } from "./workspace-gc-fixture.js";
+import { fixture, receipt, zero } from "./workspace-gc-fixture.js";
 
 const day = 86_400;
 const expiredWindow = 100 + day + 1;
@@ -271,6 +271,7 @@ test.each(["stage residue", "publish marker", "slot binding"])(
         resolveBackend: () => ({
           measureWorkspaceTree: gc.backend.measureWorkspaceTree,
           removeWorkspaceTree: (): Promise<void> => {
+            if (artifacts.has(retained)) return Promise.reject(new Error("artifact remains"));
             artifacts.clear();
             return Promise.resolve();
           },
@@ -278,7 +279,7 @@ test.each(["stage residue", "publish marker", "slot binding"])(
       }),
     ).toEqual({ removed: 0, bytes: 0, inodes: 0 });
     using db = new Database(gc.path);
-    expect(receipt(db, grant.id)).toMatchObject({ state: "absent" });
+    expect(receipt(db, grant.id)).toMatchObject({ state: "removing", bytes: 0, inodes: 0 });
     const before = rows(db);
     const service = await open(gc.path, gc.now, 1);
     try {
@@ -290,6 +291,130 @@ test.each(["stage residue", "publish marker", "slot binding"])(
     }
   },
 );
+
+// Kills: leaving an ended, modern, never-owned lease outside workspace GC, counting its empty
+// proof as a removed tree, or accepting the measurement without invoking removal.
+test("a never-provisioned lease is verified empty and stops pinning retention", async () => {
+  using gc = fixture();
+  gc.acquireUnprovisioned(grant.id);
+  gc.release(grant.id);
+  gc.advance(day + 1);
+  expect(await collectWorkspaces(gc.options)).toEqual(zero);
+  using db = new Database(gc.path);
+  expect(gc.removals).toEqual([grant.id]);
+  expect(receipt(db, grant.id)).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
+  const service = await open(gc.path, gc.now + 2 * day, 1);
+  try {
+    await service.control.sweep();
+    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: treating a pre-existing measurement-only absent receipt as terminal instead of
+// measuring again and upgrading it only after the artifact-removal port succeeds.
+test("a measurement-only absent receipt is re-proven before retention", async () => {
+  using gc = fixture();
+  gc.acquire(grant.id);
+  gc.release(grant.id);
+  gc.advance(day + 1);
+  using db = new Database(gc.path);
+  db.run("INSERT INTO workspace_gc (leaseId, state, atS) VALUES ('a', 'absent', 100)");
+  expect(await collectWorkspaces(gc.options)).toEqual(zero);
+  expect(gc.measurements).toEqual([grant.id]);
+  expect(gc.removals).toEqual([grant.id]);
+  expect(receipt(db, grant.id)).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
+  const service = await open(gc.path, gc.now + 2 * day, 1);
+  try {
+    await service.control.sweep();
+    expect(rows(db)).toEqual({ leases: [], events: [], gc: [] });
+  } finally {
+    await service.close();
+  }
+});
+
+function insertRefusal(db: Database, client: string, cursor: string, atS: number): void {
+  db.run(
+    "INSERT INTO events (client, kind, atS, reason, cursor) VALUES (?, 'refuse', ?, 'Draining', ?)",
+    [client, atS, cursor],
+  );
+}
+
+async function streamEvents(
+  service: NodeService,
+  config: ReturnType<typeof configure>,
+): Promise<AsyncIterator<ControlEvent, void, unknown>> {
+  const { now } = config.base.state;
+  const reply = await service.control.events({
+    ...config.base.auth({}, { client: grant.client, iat: now, exp: now + 900 }),
+    signal: new AbortController().signal,
+  });
+  if (!reply.ok) throw new Error("Missing stream");
+  return reply.data[Symbol.asyncIterator]();
+}
+
+// Kills: using the global event floor for a cursorless subscriber, so another client's pruned
+// events terminate a stream that missed nothing visible to its own client.
+test("another client's pruned events do not overtake an idle tail subscription", async () => {
+  using file = temporaryDatabase();
+  const config = configure(file.path);
+  const service = await createNodeService({ ...config.deps, leaseRetentionDays: 1 });
+  try {
+    using db = new Database(file.path);
+    const stream = await streamEvents(service, config);
+    const pending = stream.next();
+    insertRefusal(db, "other", "other-old", -90_000);
+    await service.control.sweep();
+    insertRefusal(db, grant.client, "visible-fresh", 100);
+    expect(await pending).toMatchObject({ value: { id: "visible-fresh" } });
+    const closed = stream.return?.();
+    if (closed !== undefined) await closed;
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: accepting a cursorless tail position after an event visible to its own client and
+// later than that position was pruned.
+test("a tail subscription fails when its own client's event is pruned after its position", async () => {
+  using file = temporaryDatabase();
+  const config = configure(file.path);
+  const service = await createNodeService({ ...config.deps, leaseRetentionDays: 1 });
+  try {
+    using db = new Database(file.path);
+    const stream = await streamEvents(service, config);
+    const pending = stream.next();
+    insertRefusal(db, grant.client, "own-old", -90_000);
+    await service.control.sweep();
+    const error: unknown = await pending.catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "BAD_REQUEST", message: "Bad request" });
+    expect(await stream.next()).toMatchObject({ done: true });
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: wrapping the independent one-time retention index builds in a single write transaction.
+test("retention index builds commit independently", async () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  db.run("CREATE TABLE leases_by_adopter (conflict TEXT)");
+  const service = await open(file.path, expiredWindow, 1);
+  let error: unknown;
+  try {
+    await service.control.sweep();
+  } catch (caught) {
+    error = caught;
+  } finally {
+    await service.close();
+  }
+  expect(error).toBeInstanceOf(Error);
+  expect(
+    db.query("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'events_by_lease'").get(),
+  ).not.toBeNull();
+});
 
 function eventCursor(db: Database, id: number): string {
   const row = db

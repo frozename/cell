@@ -76,8 +76,8 @@ import {
 } from "./workspace-slot-adoption.js";
 import {
   bindLeaseSlot,
-  slotTreePosition,
   slotWorkspacePath,
+  workspaceRemovalLayout,
   workspaceTreeParent,
 } from "./workspace-slot-bindings.js";
 import { WorkspaceSlots } from "./workspace-slots.js";
@@ -170,7 +170,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       options.workspaceGcTimeoutMs,
       internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
-      (leaseId) => slotTreePosition(this.slots, this.workspaceRoot, leaseId),
+      workspaceRemovalLayout(() => this.slots, this.workspaceRoot),
     );
     // The slot pool is built after the removal machinery so a legacy bindings record — one
     // written before holds existed — can migrate on read: a binding whose lease has a tree

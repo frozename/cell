@@ -75,12 +75,24 @@ function eventPage(db: Database, client: string, afterId: number, limit: number)
 
 export class PrunedEventCursor extends Error {}
 
-function canReplay(db: Database, after: number, resume: boolean): boolean {
+function canReplay(db: Database, client: string, after: number, resume: boolean): boolean {
   if (resume) return db.query("SELECT 1 FROM events WHERE id = ?").get(after) !== null;
   // A cursorless subscription starts at the sequence tail, which may already
-  // have no row. It falls behind only if a later position is pruned.
+  // have no row. It falls behind only if an event visible to its own client
+  // after that position was pruned. Retention creates the floor table before
+  // its first deletion, so its absence proves no deletion by this writer.
   const first = db.query<{ id: number }, []>("SELECT id FROM events ORDER BY id LIMIT 1").get();
-  return first === null ? eventTail(db) <= after : first.id <= after + 1;
+  if (first !== null && first.id <= after + 1) return true;
+  const table = db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'event_cursor_floor'",
+    )
+    .get();
+  if (table === null) return true;
+  const floor = db
+    .query<{ id: number }, [string]>("SELECT id FROM event_cursor_floor WHERE client = ?")
+    .get(client);
+  return (floor?.id ?? 0) <= after;
 }
 
 export function readEvents(
@@ -94,7 +106,7 @@ export function readEvents(
   // Check the position and read the page from one snapshot, even if a different
   // connection commits a retention batch in between.
   return db.transaction(() => {
-    if (!canReplay(db, after, resume)) throw new PrunedEventCursor();
+    if (!canReplay(db, client, after, resume)) throw new PrunedEventCursor();
     return eventPage(db, client, after, limit);
   })();
 }

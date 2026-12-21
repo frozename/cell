@@ -53,6 +53,10 @@ export function credit(total: GcResponse, usage: WorkspaceTreeUsage): GcResponse
   };
 }
 
+export function isEmptyUsage(usage: WorkspaceTreeUsage): boolean {
+  return usage.bytes === 0 && usage.inodes === 0;
+}
+
 export async function measureClaim(
   measure: () => Promise<WorkspaceTreeUsage | undefined>,
   failed: () => void,

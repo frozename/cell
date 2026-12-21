@@ -8,6 +8,7 @@ import {
   type Collection,
   credit,
   type GcBackend,
+  isEmptyUsage,
   measureClaim,
 } from "./workspace-gc-shared.js";
 
@@ -43,7 +44,7 @@ function complete(backend: GcBackend | undefined): backend is QuarantineBackend 
 }
 
 function add(total: GcResponse, usage: WorkspaceTreeUsage | undefined): GcResponse {
-  return usage === undefined ? total : credit(total, usage);
+  return usage === undefined || isEmptyUsage(usage) ? total : credit(total, usage);
 }
 
 // The lease name may still hold a tree: the fresh tree of a lease that fenced
@@ -59,7 +60,7 @@ async function reapRemainder(
 ): Promise<Step> {
   const { store, scope, signal, onDiagnostic } = input;
   let receipt = store.remainder(id);
-  if (receipt.state === "none") {
+  if (receipt.state === "none" || receipt.state === "absent") {
     const measured = await measureClaim(
       () => backend.measureWorkspaceTree(id),
       () => onDiagnostic?.({ kind: "measurement-failed", leaseId: id }),
@@ -69,8 +70,8 @@ async function reapRemainder(
     // An ineligible row (another pass made it terminal, or it was moved) is skipped.
     receipt = store.prepareRemainder(id, scope, measured.usage) ?? receipt;
   }
-  if (receipt.state === "done") return { outcome: "done" };
-  if (receipt.state === "none") return { outcome: "skipped" };
+  if (receipt.state === "reaped") return { outcome: "done" };
+  if (receipt.state !== "removing") return { outcome: "skipped" };
   if (!canAdd(total, receipt.usage)) return { outcome: "skipped" };
   try {
     await backend.removeWorkspaceTree(id);
@@ -125,6 +126,7 @@ async function purgeQuarantined(
   const reaped = store.finishRemoval(id);
   if (reaped === undefined) return { outcome: "done" };
   onEvent?.(reaped.event);
+  if (isEmptyUsage(reaped.usage)) return { outcome: "done" };
   return { outcome: "done", credited: reaped.usage };
 }
 

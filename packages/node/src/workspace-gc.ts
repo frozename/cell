@@ -17,6 +17,7 @@ import {
   type Collection,
   credit,
   type GcBackend,
+  isEmptyUsage,
   measureClaim,
   type Observers,
 } from "./workspace-gc-shared.js";
@@ -75,6 +76,7 @@ async function attempt(
   const credited = store.finishRemoval(id);
   if (credited === undefined) return { attempted: true };
   onEvent?.(credited.event);
+  if (isEmptyUsage(credited.usage)) return { attempted: true };
   return { attempted: true, usage: credited.usage };
 }
 

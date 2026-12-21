@@ -47,8 +47,10 @@ export interface IsolationBackend {
   measureWorkspaceTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
   /**
    * Idempotently remove only this lease's tree and staging residue without following links.
-   * Clear its publish marker and release its binding if the lease has no quarantined tree.
-   * Quarantined workspaces also require removeQuarantinedTree to release any quarantine hold.
+   * Clear its publish marker at the tree's staging location; once no binding remains to
+   * name that location, prove absence by sweeping every slot the lease can have occupied.
+   * Release its binding if the lease has no quarantined tree. Quarantined workspaces also
+   * require removeQuarantinedTree to release any quarantine hold.
    */
   removeWorkspaceTree?(leaseId: string): Promise<void>;
   /**
@@ -95,12 +97,17 @@ export interface IsolationBackend {
   quarantineWorkspaceTree?(leaseId: string): Promise<void>;
   /** Same semantics as measureWorkspaceTree under `<workspaceRoot>/.quarantine`. */
   measureQuarantinedTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
-  /** Remove the quarantined tree under `<workspaceRoot>/.quarantine` and release its slot hold. */
+  /**
+   * Remove the quarantined tree under `<workspaceRoot>/.quarantine`, sweep this lease's
+   * staging residue and publish marker from every slot it can have occupied, and release
+   * its slot hold.
+   */
   removeQuarantinedTree?(leaseId: string): Promise<void>;
   /**
-   * Sweeps only this lease id's staging residue and clears its publish marker,
-   * never a tree. Used for a donor whose tree was renamed away by adoption, so
-   * its own removal never runs. Idempotent; resolves when nothing is left.
+   * Sweeps only this lease id's staging residue and clears its publish marker, never a
+   * tree. When no binding remains to name its staging location, the sweep covers every
+   * slot the lease can have occupied. Used for a donor whose tree was renamed away by
+   * adoption, so its own removal never runs. Idempotent; resolves when nothing is left.
    */
   sweepWorkspaceStage?(leaseId: string): Promise<void>;
 }

@@ -1,6 +1,6 @@
 import { basename, dirname, join } from "node:path";
 
-import type { WorkspaceTreePosition } from "./workspace-removal.js";
+import type { WorkspaceRemovalLayout, WorkspaceTreePosition } from "./workspace-removal.js";
 import type { WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
 
 import { makeWorkspaceDirectory, realPath } from "./validation.js";
@@ -75,6 +75,22 @@ export async function slotWorkspacePath(
   const binding = await slots.binding(leaseId);
   if (binding === undefined) throw new Error("lease has no workspace slot binding");
   return await realPath(binding.workspace);
+}
+
+/** The workspace layout, resolved lazily while the slot pool initializes. */
+export function workspaceRemovalLayout(
+  slots: () => WorkspaceSlots | undefined,
+  workspaceRoot: string,
+): WorkspaceRemovalLayout {
+  return {
+    position: (leaseId): Promise<WorkspaceTreePosition | undefined> =>
+      slotTreePosition(slots(), workspaceRoot, leaseId),
+    stageParents: (): readonly string[] | undefined => {
+      const pool = slots();
+      if (pool === undefined) return undefined;
+      return pool.entries().map((entry) => entry.directory);
+    },
+  };
 }
 
 /**

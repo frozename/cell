@@ -72,7 +72,10 @@ pruning by default; an explicitly empty value is invalid. Embedders can override
 service option.
 
 Each `service.control.sweep()` prunes a bounded number of pages. Startup can also prune a bounded
-number once the optional indexes exist; the first sweep builds them. Retention does not schedule
+number once the optional indexes exist; the first sweep builds them. That one-time build scans the
+existing lease and event history, so its cost grows with the retained backlog. The indexes are built
+as independent steps before page deletion, outside the pruning write transactions, and never block
+startup readiness. With retention off the node creates none of these objects. Retention does not schedule
 workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
 window has elapsed, and GC has proved that its workspace, staging residue, publish marker and
 applicable slot binding or hold are gone. A receipt that only records a missing tree is not proof.
@@ -80,8 +83,9 @@ applicable slot binding or hold are gone. A receipt that only records a missing 
 Retention deletes only a prefix of the node's event log. The first event at or after the cutoff,
 or the first event belonging to a lease that is not eligible, whichever comes first, sets the
 cursor floor. Everything from that event onward stays, even older events from reclaimed leases.
-A retained cursor replays without gaps. A pruned `lastEventId` returns `BAD_REQUEST`, and an open
-stream whose position is overtaken by pruning terminates with the same code. Reconcile current
+A retained cursor replays without gaps. A pruned `lastEventId` returns `BAD_REQUEST`. An open
+stream terminates with the same code only when pruning removes an event visible to that stream's
+client after its position; pruning another client's events does not overtake it. Reconcile current
 lease state with `list` and subscribe without `lastEventId` for new events; this does not recover
 missed history.
 

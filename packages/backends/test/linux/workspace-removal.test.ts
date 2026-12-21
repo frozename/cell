@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { cleanup, harness, rejectionReason } from "./harness.js";
+
+const key = (id: string): string => createHash("sha256").update(id).digest("hex");
 
 // Kills: using apparent size or following links in measurement, dropping filesystem confinement in rm, or skipping residue cleanup.
 test("workspace GC uses canonical rooted helper arguments and confined GNU tool options", async () => {
@@ -141,5 +144,31 @@ test("one walk counts allocated blocks per inode and counts every directory entr
     );
   } finally {
     await cleanup(root);
+  }
+});
+
+// Kills: purging a re-bound quarantine without sweeping the original slot's stage residue
+// or publish marker before releasing its hold.
+test("a quarantine purge sweeps lease artifacts in every slot it occupied", async () => {
+  const state = await harness({ workspaceSlots: ["slot-0", "slot-1"], workspaceSync: true });
+  try {
+    const { backend, root } = state;
+    const parent = join(root, "workspaces");
+    for (const slot of ["slot-0", "slot-1"]) await mkdir(join(parent, slot), { recursive: true });
+    await backend.createWorkspace("keeper", "slot-0");
+    await writeFile(join(parent, "slot-0", "workspace", "keep"), "kept");
+    const stage = join(parent, "slot-0", ".stage");
+    await mkdir(join(stage, key("keeper")), { recursive: true, mode: 0o700 });
+    await writeFile(join(stage, `${key("keeper")}.publish`), "", { mode: 0o600 });
+    await backend.quarantineWorkspaceTree("keeper");
+    expect(await backend.createWorkspace("keeper")).toBe(join(parent, "slot-1", "workspace"));
+    await backend.removeWorkspaceTree("keeper");
+    expect(existsSync(join(stage, key("keeper")))).toBe(true);
+    await backend.removeQuarantinedTree("keeper");
+    expect(existsSync(join(stage, key("keeper")))).toBe(false);
+    expect(existsSync(join(stage, `${key("keeper")}.publish`))).toBe(false);
+    expect(existsSync(join(parent, ".quarantine", "keeper"))).toBe(false);
+  } finally {
+    await cleanup(state.root);
   }
 });

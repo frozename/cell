@@ -52,9 +52,9 @@ test("quarantined trees are measured under .quarantine, counted and purged", asy
   expect(total).toEqual({ removed: 2, bytes: usage.bytes + 8, inodes: usage.inodes + 1 });
   expect(f.qmeasurements).toEqual(["suspect", "suspect-2"]);
   expect(f.qremovals).toEqual(["suspect", "suspect-2"]);
-  // The owned-remainder probe touches the lease name only; nothing is removed there.
+  // The empty remainders are verified through the removal port without counting as trees.
   expect(f.measurements).toEqual(["suspect", "suspect-2"]);
-  expect(f.removals).toEqual([]);
+  expect(f.removals).toEqual(["suspect", "suspect-2"]);
   expect(f.qtrees.size).toBe(0);
   expect(f.reap()).toHaveLength(2);
 });
@@ -206,11 +206,11 @@ test("a quarantined row whose tree never left the lease name is still reaped", a
   expect(await collectWorkspaces(f.options)).toEqual(one);
   expect(f.removals).toEqual(["suspect"]);
   using db = new Database(f.path, { strict: true });
-  expect(receipt(db, "suspect")).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(receipt(db, "suspect")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
 });
 
-// Kills: the quarantine pass touching rows GC already owns, or ordinary rows.
-test("the quarantine pass never touches ordinary rows", async () => {
+// Kills: the quarantine pass measuring or purging an ordinary row as a suspect tree.
+test("the quarantine pass never treats ordinary rows as suspect trees", async () => {
   using f = fixture();
   f.acquire("ordinary");
   f.release("ordinary");
@@ -219,7 +219,7 @@ test("the quarantine pass never touches ordinary rows", async () => {
   f.advance(10);
   const total = await collectWorkspaces(f.options);
   expect(total).toEqual({ removed: 2, bytes: 2 * usage.bytes, inodes: 2 * usage.inodes });
-  expect(f.removals).toEqual(["ordinary"]);
+  expect(f.removals).toEqual(["ordinary", "suspect"]);
   expect(f.qmeasurements).toEqual(["suspect"]);
   expect(f.qremovals).toEqual(["suspect"]);
 });
@@ -252,8 +252,12 @@ test("an interrupted adoption's orphan tree is reaped at the new id", async () =
   expect(f.trees.size).toBe(0);
   // Neither row is ever selectable again.
   using db = new Database(f.path, { strict: true });
-  expect(db.query("SELECT state FROM workspace_gc WHERE leaseId = 'donor'").get()).toEqual({
-    state: "absent",
+  expect(
+    db.query("SELECT state, bytes, inodes FROM workspace_gc WHERE leaseId = 'donor'").get(),
+  ).toEqual({
+    state: "reaped",
+    bytes: 0,
+    inodes: 0,
   });
   expect(
     f.store
@@ -277,7 +281,7 @@ test("an interrupted adoption with no renamed tree releases an unsuspected donor
   // Ordinary GC reaps the donor's own tree on the next pass.
   f.advance(10);
   expect(await collectWorkspaces(f.options)).toEqual({ removed: 1, ...usage });
-  expect(f.removals).toEqual(["donor"]);
+  expect(f.removals).toEqual(["target", "donor"]);
 });
 
 // Kills: a collector skipping quarantined rows entirely when under disk pressure.

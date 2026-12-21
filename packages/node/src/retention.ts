@@ -28,10 +28,30 @@ function parseDays(raw: string | undefined): number | undefined {
   return /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
 }
 
-const INDEXES = `CREATE INDEX IF NOT EXISTS events_by_lease ON events (leaseId, id);
-  CREATE INDEX IF NOT EXISTS leases_by_adopter ON leases (movedTo);`;
-const INDEXES_PRESENT = `SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'index'
-  AND name IN ('events_by_lease', 'leases_by_adopter')`;
+const RETENTION_OBJECTS: readonly { type: string; name: string; sql: string }[] = [
+  {
+    type: "table",
+    name: "event_cursor_floor",
+    sql: `CREATE TABLE IF NOT EXISTS event_cursor_floor (
+      client TEXT PRIMARY KEY, id INTEGER NOT NULL
+    ) STRICT`,
+  },
+  {
+    type: "index",
+    name: "events_by_lease",
+    sql: "CREATE INDEX IF NOT EXISTS events_by_lease ON events (leaseId, id)",
+  },
+  {
+    type: "index",
+    name: "leases_by_adopter",
+    sql: "CREATE INDEX IF NOT EXISTS leases_by_adopter ON leases (movedTo)",
+  },
+];
+const OBJECTS_PRESENT = `SELECT type, name FROM sqlite_schema
+  WHERE (type = 'index' AND name IN ('events_by_lease', 'leases_by_adopter'))
+    OR (type = 'table' AND name = 'event_cursor_floor')`;
+const RECORD_CURSOR_FLOOR = `INSERT INTO event_cursor_floor (client, id) VALUES (?, ?)
+  ON CONFLICT (client) DO UPDATE SET id = MAX(id, excluded.id)`;
 
 // A reaped receipt follows actual removal. An absent receipt only proves that measurement
 // found no tree; stage residue, publish markers and slot bindings can still exist.
@@ -48,16 +68,16 @@ const PRUNABLE_LEASE = `SELECT 1 FROM leases l WHERE l.id = $id
   AND NOT EXISTS (SELECT 1 FROM workspace_purge p WHERE p.leaseId = l.id)
   AND NOT EXISTS (
     SELECT 1 FROM leases d WHERE d.movedTo = l.id AND NOT EXISTS (
-      SELECT 1 FROM workspace_gc g WHERE g.leaseId = d.id AND g.state IN ('reaped', 'absent')
+      SELECT 1 FROM workspace_gc g WHERE g.leaseId = d.id AND g.state = 'reaped'
     )
   )`;
 
-export const RETENTION_EVENT_PAGE = `SELECT id, leaseId, atS FROM events
+export const RETENTION_EVENT_PAGE = `SELECT id, leaseId, client, kind, atS FROM events
   WHERE id > ? AND id <= ? ORDER BY id LIMIT ?`;
 const DELETE_PREFIX = `DELETE FROM events WHERE id > ? AND id <= ?`;
 const LEASE_REFERENCED = `SELECT 1 FROM events WHERE leaseId = ? LIMIT 1`;
 
-type EventRow = { id: number; leaseId: string | null; atS: number };
+type EventRow = { id: number; leaseId: string | null; client: string; kind: string; atS: number };
 type Pass = {
   cutoff: number;
   now: number;
@@ -82,6 +102,13 @@ function removeLease(db: Database, id: string): void {
   db.query("DELETE FROM leases WHERE id = ?").run(id);
 }
 
+function recordCursorFloors(db: Database, removed: readonly EventRow[]): void {
+  for (const row of removed) {
+    if (row.kind !== "cleaned" && row.kind !== "retire")
+      db.query(RECORD_CURSOR_FLOOR).run(row.client, row.id);
+  }
+}
+
 function prunePage(db: Database, pass: Pass, after: number): number | undefined {
   const candidates = db
     .query<EventRow, [number, number, number]>(RETENTION_EVENT_PAGE)
@@ -90,12 +117,15 @@ function prunePage(db: Database, pass: Pass, after: number): number | undefined 
   let last = after;
   // In id order, the first fresh or non-prunable row is the retention floor. Checking only
   // one key range at a time avoids scanning the suffix under the writer lock.
+  const removed: EventRow[] = [];
   for (const row of candidates) {
     if (!prunable(db, row, pass)) break;
     if (row.leaseId !== null) leases.add(row.leaseId);
+    removed.push(row);
     last = row.id;
   }
   if (last === after) return undefined;
+  recordCursorFloors(db, removed);
   db.query(DELETE_PREFIX).run(after, last);
   for (const id of leases) removeLease(db, id);
   return last === candidates.at(-1)?.id && candidates.length === BATCH_SIZE ? last : undefined;
@@ -131,12 +161,19 @@ export class LifecycleRetentionStore {
     try {
       const pass = { cutoff: now - days * DAY_S, now, tail: eventTail(db), inFlight };
       if (signal.aborted || pass.tail === 0) return;
-      if (db.query<{ count: number }, []>(INDEXES_PRESENT).get()?.count !== 2) {
-        // The one-time index build can touch the whole store. Leave it to scheduled
-        // maintenance, never to the readiness path. v12 accepts additional indexes.
-        if (startup) return;
-        immediate(db, () => db.run(INDEXES));
-      }
+      const present = new Set(
+        db
+          .query<{ type: string; name: string }, []>(OBJECTS_PRESENT)
+          .all()
+          .map((row) => `${row.type}/${row.name}`),
+      );
+      const missing = RETENTION_OBJECTS.filter(
+        (object) => !present.has(`${object.type}/${object.name}`),
+      );
+      // The one-time index build can touch the whole store. Leave it to scheduled
+      // maintenance, never to the readiness path. v12 accepts additional objects.
+      if (missing.length > 0 && startup) return;
+      for (const object of missing) db.run(object.sql);
       await prunePages(db, pass, signal);
     } catch (error) {
       // If the normal database busy retries are exhausted, leave the rest for the next sweep.

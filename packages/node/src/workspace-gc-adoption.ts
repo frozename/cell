@@ -8,6 +8,7 @@ import {
   type Collection,
   credit,
   type GcBackend,
+  isEmptyUsage,
   measureClaim,
 } from "./workspace-gc-shared.js";
 
@@ -88,7 +89,7 @@ export async function collectOrphans(input: Collection, total: GcResponse): Prom
     if (orphan === undefined) break;
     after = orphan;
     const usage = await collectOrphan(input, orphan, sum);
-    if (usage !== undefined) sum = credit(sum, usage);
+    if (usage !== undefined && !isEmptyUsage(usage)) sum = credit(sum, usage);
   }
   return sum;
 }

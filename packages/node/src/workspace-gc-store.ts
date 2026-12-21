@@ -38,7 +38,9 @@ export function noInflightMove(ids: string): string {
   return `NOT EXISTS (SELECT 1 FROM workspace_move AS m WHERE m.leaseId IN (${ids}))`;
 }
 const ELIGIBLE = `
-  l.workspaceOwned = 1 AND l.state IN ('released', 'expired', 'preempted')
+  (l.workspaceOwned = 1 OR (l.limits IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM leases AS d WHERE d.movedTo = l.id)))
+  AND l.state IN ('released', 'expired', 'preempted')
   AND l.cleanupPending = 0 AND l.endedAtS <= $now - $retainS
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
@@ -62,7 +64,10 @@ const QUARANTINED = `${QUARANTINED_ROW}
 // has its own terminal receipt, so <root>/<id> never leaks behind a reaped row.
 const QUARANTINE_READY = `${QUARANTINED}
   AND EXISTS (SELECT 1 FROM workspace_remainder AS r WHERE r.leaseId = l.id
-    AND r.state IN ('reaped', 'absent'))`;
+    AND r.state = 'reaped')`;
+
+const DONOR_UNSETTLED = `(NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id)
+  OR EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id AND g.state = 'absent'))`;
 
 // A lease that ended between the adopt rename and its ownership marker leaves
 // an unowned tree at its own id; the donor still points at it until this pass
@@ -72,10 +77,12 @@ const INTERRUPTED_ADOPTION = `
   AND l.cleanupPending = 0 AND l.endedAtS IS NOT NULL
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
-  AND EXISTS (SELECT 1 FROM leases AS d WHERE d.movedTo = l.id
-    AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id))
+  AND EXISTS (SELECT 1 FROM leases AS d WHERE d.movedTo = l.id AND ${DONOR_UNSETTLED})
   AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
+
+const EMPTY_TARGET_RECEIPT = `(targetGc.state = 'absent' OR (targetGc.state = 'reaped'
+  AND targetGc.bytes = 0 AND targetGc.inodes = 0))`;
 
 // A leaked or completed donor claim can settle once the ended adopter's tree
 // has another GC path or was measured absent. Only the donor's paths are
@@ -86,9 +93,10 @@ const STALE_CLAIM = `
   AND l.cleanupPending = 0 AND l.endedAtS IS NOT NULL
   AND ($client IS NULL OR l.client = $client)
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
-  AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
+  AND (NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
+    OR EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id AND g.state = 'absent'))
   AND (t.id IS NULL OR (t.state <> 'active' AND t.cleanupPending = 0
-    AND (t.workspaceOwned = 1 OR t.movedTo IS NOT NULL OR targetGc.state = 'absent')))
+    AND (t.workspaceOwned = 1 OR t.movedTo IS NOT NULL OR ${EMPTY_TARGET_RECEIPT})))
   AND ${noInflightMove("l.id, l.movedTo")}
   AND NOT ${LEGACY_BLOCKER}`;
 
@@ -96,8 +104,10 @@ const STALE_CLAIM = `
 export const FORGET_MANIFEST = `DELETE FROM workspaces WHERE leaseId = $id
   AND EXISTS (SELECT 1 FROM leases WHERE id = $id AND state <> 'active')`;
 
-const MARK_ABSENT = `INSERT INTO workspace_gc (leaseId, state, atS) VALUES ($id, 'absent', $now)
-  ON CONFLICT (leaseId) DO NOTHING`;
+const MARK_EMPTY_REAPED = `INSERT INTO workspace_gc (leaseId, state, bytes, inodes, atS)
+  VALUES ($id, 'reaped', 0, 0, $now)
+  ON CONFLICT (leaseId) DO UPDATE SET state = 'reaped', bytes = 0, inodes = 0, atS = excluded.atS
+    WHERE workspace_gc.state = 'absent'`;
 
 /** Failed purge passes before a quarantined tree is parked as stuck. */
 export const PURGE_ATTEMPT_CAP = 5;
@@ -109,7 +119,8 @@ const PURGE_BACKOFF_MAX_S = 3600;
 /** The lease-name remainder of a quarantined row: unmeasured, measured, or terminal. */
 export type RemainderReceipt =
   | { readonly state: "none" }
-  | { readonly state: "done" }
+  | { readonly state: "absent" }
+  | { readonly state: "reaped" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
 export type QuarantineCandidate = GcCandidate & { readonly stuck: boolean };
 
@@ -195,9 +206,9 @@ export class WorkspaceGcStore {
       )
       .get(id);
     if (row === null) return { state: "none" };
-    return row.state === "removing"
-      ? { state: "removing", usage: decodeUsage(row) }
-      : { state: "done" };
+    if (row.state === "removing") return { state: "removing", usage: decodeUsage(row) };
+    if (row.state === "absent") return { state: "absent" };
+    return { state: "reaped" };
   }
 
   /**
@@ -216,15 +227,10 @@ export class WorkspaceGcStore {
       if (usage !== undefined && (!isCount(usage.bytes) || !isCount(usage.inodes)))
         return undefined;
       this.db.run(
-        `INSERT INTO workspace_remainder (leaseId, state, bytes, inodes, atS) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (leaseId) DO NOTHING`,
-        [
-          id,
-          usage === undefined ? "absent" : "removing",
-          usage?.bytes ?? null,
-          usage?.inodes ?? null,
-          now,
-        ],
+        `INSERT INTO workspace_remainder (leaseId, state, bytes, inodes, atS) VALUES (?, 'removing', ?, ?, ?)
+        ON CONFLICT (leaseId) DO UPDATE SET state = 'removing', bytes = excluded.bytes,
+          inodes = excluded.inodes, atS = excluded.atS WHERE workspace_remainder.state = 'absent'`,
+        [id, usage?.bytes ?? 0, usage?.inodes ?? 0, now],
       );
       return this.remainder(id);
     });
@@ -263,7 +269,7 @@ export class WorkspaceGcStore {
     const row = this.db
       .query<Record<string, unknown>, Params>(
         `SELECT l.*, CASE WHEN t.workspaceOwned = 0 AND t.movedTo IS NULL
-            AND targetGc.state = 'absent' THEN 0 ELSE 1 END AS taintOnRelease
+            AND ${EMPTY_TARGET_RECEIPT} THEN 0 ELSE 1 END AS taintOnRelease
           FROM leases AS l
           LEFT JOIN leases AS t ON t.id = l.movedTo
           LEFT JOIN workspace_gc AS targetGc ON targetGc.leaseId = t.id
@@ -290,11 +296,12 @@ export class WorkspaceGcStore {
       const held = this.db
         .query<Record<string, unknown>, Params>(
           `SELECT 1 FROM leases AS l WHERE l.id = $id AND l.movedTo = $target
-            AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)`,
+            AND (NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
+              OR EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id AND g.state = 'absent'))`,
         )
         .get({ id, target });
       if (held === null) return;
-      this.db.query<never, Params>(MARK_ABSENT).run({ id, now: this.clock() });
+      this.db.query<never, Params>(MARK_EMPTY_REAPED).run({ id, now: this.clock() });
       this.db.query<never, Params>(FORGET_MANIFEST).run({ id });
     });
   }
@@ -309,7 +316,7 @@ export class WorkspaceGcStore {
       .query<Record<string, unknown>, Params>(
         `
       SELECT l.* FROM leases AS l LEFT JOIN workspace_gc AS g ON g.leaseId = l.id
-      WHERE ${eligible} AND (g.state IS NULL OR g.state IN ('claimed','removing'))
+      WHERE ${eligible} AND (g.state IS NULL OR g.state IN ('claimed','removing','absent'))
         AND (l.endedAtS, l.id) > ($end, $after)
       ORDER BY l.endedAtS, l.id LIMIT 1
     `,
@@ -336,8 +343,7 @@ export class WorkspaceGcStore {
     return this.db
       .query<{ readonly id: unknown }, Params>(
         `
-      SELECT d.id FROM leases AS d WHERE d.movedTo = $id
-        AND NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = d.id)
+      SELECT d.id FROM leases AS d WHERE d.movedTo = $id AND ${DONOR_UNSETTLED}
     `,
       )
       .all({ id })
@@ -351,14 +357,14 @@ export class WorkspaceGcStore {
         `
       SELECT g.state, g.bytes, g.inodes FROM workspace_gc AS g
         JOIN leases AS l ON l.id = g.leaseId
-      WHERE l.id = $id AND ${eligible} AND g.state IN ('claimed', 'removing')
+      WHERE l.id = $id AND ${eligible} AND g.state IN ('claimed', 'removing', 'absent')
     `,
       )
       .get({ id, ...scope, now });
     if (row === null) return undefined;
-    return row.state === "claimed"
-      ? { state: "claimed" }
-      : { state: "removing", usage: decodeUsage(row) };
+    return row.state === "removing"
+      ? { state: "removing", usage: decodeUsage(row) }
+      : { state: "claimed" };
   }
 
   /** Recheck before deletion and make the measurement durable before calling the backend. */
@@ -401,19 +407,15 @@ export class WorkspaceGcStore {
     if (receipt?.state === "removing") return receipt.usage;
     if (receipt === undefined || measurement === undefined) return undefined;
     const { usage } = measurement;
-    if (usage === undefined) {
-      this.db.run("UPDATE workspace_gc SET state = 'absent', atS = ? WHERE leaseId = ?", [now, id]);
-      this.settle(id);
-      return undefined;
-    }
-    if (!isCount(usage.bytes) || !isCount(usage.inodes)) return undefined;
+    const measured = usage ?? { bytes: 0, inodes: 0 };
+    if (!isCount(measured.bytes) || !isCount(measured.inodes)) return undefined;
     this.db.run(
       `
       UPDATE workspace_gc SET state = 'removing', bytes = ?, inodes = ?, atS = ? WHERE leaseId = ?
     `,
-      [usage.bytes, usage.inodes, now, id],
+      [measured.bytes, measured.inodes, now, id],
     );
-    return usage;
+    return measured;
   }
 
   /** A terminal receipt spends the manifest hint and any purge backoff. */
@@ -433,17 +435,20 @@ export class WorkspaceGcStore {
   }
 
   /**
-   * Credit an orphan once, then give every donor that pointed at it a terminal
-   * receipt: those rows are never selectable again and never ordinary GC rows.
+   * Credit an orphan once. A present orphan proves the rename landed, so its donors
+   * can receive terminal receipts after their stage sweep; an empty orphan leaves
+   * them to the stale-claim pass, which must first locate the donor tree.
    */
   finishOrphanRemoval(id: string): WorkspaceTreeUsage | undefined {
     return immediate(this.db, () => {
       const now = this.clock();
       const usage = this.reap(id, now);
       if (usage === undefined) return undefined;
-      for (const donor of this.donorsOf(id)) {
-        this.db.query<never, Params>(MARK_ABSENT).run({ id: donor, now });
-        this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+      if (usage.bytes !== 0 || usage.inodes !== 0) {
+        for (const donor of this.donorsOf(id)) {
+          this.db.query<never, Params>(MARK_EMPTY_REAPED).run({ id: donor, now });
+          this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
+        }
       }
       return usage;
     });

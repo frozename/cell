@@ -111,8 +111,9 @@ authorization for `drain` separate from client credentials.
 Lease retention removes only a prefix of the event log. The cursor floor is the first event
 at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
 comes first. Replay from a retained `lastEventId` is gap-free. Return `BAD_REQUEST` for a
-pruned cursor and surface terminal `BAD_REQUEST` if the floor overtakes an open stream;
-do not silently resume at the first retained event. Clients should reconcile with `list`
+pruned cursor. Surface terminal `BAD_REQUEST` on an open stream only when pruning removes an
+event visible to that stream's client after its position; events of other clients do not
+overtake it. Do not silently resume at the first retained event. Clients should reconcile with `list`
 and subscribe without a cursor for new events.
 
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and

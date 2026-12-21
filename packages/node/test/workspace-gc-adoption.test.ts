@@ -131,7 +131,7 @@ test("concurrent passes credit an interrupted adoption once", async () => {
   expect(first.bytes + second.bytes).toBe(usage.bytes);
   using db = new Database(f.path, { strict: true });
   expect(receipt(db, "target")).toMatchObject({ state: "reaped" });
-  expect(receipt(db, "donor")).toMatchObject({ state: "absent" });
+  expect(receipt(db, "donor")).toMatchObject({ state: "reaped", bytes: 0, inodes: 0 });
 });
 
 // Kills: one unmeasurable orphan blocking every later orphan in the pass.
@@ -171,7 +171,7 @@ test("a leaked claim with the donor tree in place is released to ordinary GC", a
 });
 
 // Kills: releasing the claim on target absence alone, or requiring a fresh target
-// measurement after restart instead of using the durable absence receipt.
+// measurement after restart instead of using the durable empty receipt.
 test("an absent target keeps its claim until the donor can be located", async () => {
   using f = fixture();
   seedOrphan(f, "donor", "target");
@@ -183,7 +183,7 @@ test("an absent target keeps its claim until the donor can be located", async ()
   expect(row(f, "donor")).toEqual({ movedTo: "target", tainted: null });
   {
     using db = new Database(f.path, { strict: true });
-    expect(receipt(db, "target")).toMatchObject({ state: "absent" });
+    expect(receipt(db, "target")).toMatchObject({ state: "reaped", bytes: 0, inodes: 0 });
   }
 
   f.restart();
@@ -254,7 +254,7 @@ test("a claim whose donor tree is gone gets a terminal receipt", async () => {
   expect(row(f, "donor")).toEqual({ movedTo: "target", tainted: null });
   f.backend.measureWorkspaceTree = measure;
   await collectWorkspaces(f.options);
-  expect(receipt(db, "donor")).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(receipt(db, "donor")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
 });
 
 // Kills: an adopted donor's stage residue and publish marker never being swept,
@@ -273,7 +273,19 @@ test("a settled donor claim sweeps only the donor's stage key first", async () =
   };
   await collectWorkspaces(f.options);
   expect(f.sweeps).toEqual(["donor"]);
-  expect(receipt(db, "donor")).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(receipt(db, "donor")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
+});
+
+// Kills: accepting a pre-existing measurement-only donor receipt without locating the donor
+// and sweeping its stage artifacts again.
+test("a legacy measurement-only donor receipt is re-proven by the stale-claim pass", async () => {
+  using f = fixture();
+  seedLeakedClaim(f, "donor", "target");
+  using db = new Database(f.path, { strict: true });
+  db.run("INSERT INTO workspace_gc (leaseId, state, atS) VALUES ('donor', 'absent', 100)");
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  expect(f.sweeps).toEqual(["donor"]);
+  expect(receipt(db, "donor")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
 });
 
 // Kills: an unresolvable quarantine location treated as proof the donor is gone.
@@ -297,5 +309,18 @@ test("an interrupted adoption sweeps its donors' stage keys before reaping", asy
   expect(await collectWorkspaces(f.options)).toEqual(one);
   expect(f.sweeps).toEqual(["donor"]);
   using db = new Database(f.path, { strict: true });
-  expect(receipt(db, "donor")).toMatchObject({ state: "absent" });
+  expect(receipt(db, "donor")).toMatchObject({ state: "reaped", bytes: 0, inodes: 0 });
+});
+
+// Kills: leaving a donor's legacy measurement-only receipt in place when the renamed
+// orphan proves the donor tree moved away.
+test("a present orphan upgrades a donor's measurement-only receipt", async () => {
+  using f = fixture();
+  seedOrphan(f, "donor", "target");
+  f.trees.set("target", usage);
+  using db = new Database(f.path, { strict: true });
+  db.run("INSERT INTO workspace_gc (leaseId, state, atS) VALUES ('donor', 'absent', 100)");
+  expect(await collectWorkspaces(f.options)).toEqual(one);
+  expect(f.sweeps).toEqual(["donor"]);
+  expect(receipt(db, "donor")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
 });

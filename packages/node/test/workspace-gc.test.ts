@@ -20,8 +20,9 @@ import {
   zero,
 } from "./workspace-gc-fixture.js";
 
-// Kills: collecting before the retention deadline or cleanup proof, or reaping an absent or active tree.
-test("retention is inclusive at the deadline and an absent tree never reaps", async () => {
+// Kills: collecting before the retention deadline or cleanup proof, reaping an active tree,
+// or reporting a verified-empty proof as a removed tree.
+test("retention is inclusive at the deadline and an absent tree is verified empty", async () => {
   using f = fixture();
   for (const id of ["retained", "missing", "active", "pending"]) f.acquire(id);
   for (const id of ["retained", "active", "pending"]) f.trees.set(id, usage);
@@ -34,10 +35,13 @@ test("retention is inclusive at the deadline and an absent tree never reaps", as
   f.advance(1);
   expect(await collectWorkspaces(f.options)).toEqual(one);
   expect(await collectWorkspaces(f.options)).toEqual(zero);
-  expect(f.removals).toEqual(["retained"]);
-  expect(f.reap()).toMatchObject([{ leaseId: "retained", client, atS: 110 }]);
+  expect(f.removals).toEqual(["missing", "retained"]);
+  expect(f.reap()).toMatchObject([
+    { leaseId: "missing", client, atS: 110 },
+    { leaseId: "retained", client, atS: 110 },
+  ]);
   using db = new Database(f.path);
-  expect(receipt(db, "missing")).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(receipt(db, "missing")).toEqual({ state: "reaped", bytes: 0, inodes: 0 });
 });
 
 // Kills: losing the durable measurement before deletion, remeasuring after restart, or splitting reap from its event.
@@ -343,6 +347,7 @@ function randomSource(initialSeed: number): (size: number) => number {
 
 class LifecycleModel {
   readonly leases = new Map<string, ModelLease>();
+  private readonly measuredUsages = new Map<string, WorkspaceTreeUsage | undefined>();
   private readonly f: GcFixture;
   private readonly random: (size: number) => number;
 
@@ -429,15 +434,18 @@ class LifecycleModel {
     const visits: string[] = [];
     const failedMeasurements: string[] = [];
     const partialRemovals: string[] = [];
+    const measuredUsages = this.measuredUsages;
     const backend: Backend = {
-      measureWorkspaceTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
+      async measureWorkspaceTree(id: string): Promise<WorkspaceTreeUsage | undefined> {
         visits.push(id);
         if (fault === 2) controller.abort();
         if (fault === 4) {
           failedMeasurements.push(id);
-          return Promise.reject(new Error("measurement interrupted"));
+          throw new Error("measurement interrupted");
         }
-        return f.backend.measureWorkspaceTree(id);
+        const measured = await f.backend.measureWorkspaceTree(id);
+        measuredUsages.set(id, measured);
+        return measured;
       },
       removeWorkspaceTree(id: string): Promise<void> {
         visits.push(id);
@@ -466,9 +474,15 @@ class LifecycleModel {
     for (const id of visits) this.assertSafe(id, owner);
     for (const id of failedMeasurements)
       expect(receipt(db, id)).toEqual({ state: "claimed", bytes: null, inodes: null });
-    for (const id of partialRemovals)
-      expect(receipt(db, id)).toEqual({ state: "removing", ...usage });
-    const removed = f.reap(owner).length - before;
+    for (const id of partialRemovals) {
+      const measured = measuredUsages.get(id) ?? { bytes: 0, inodes: 0 };
+      expect(receipt(db, id)).toEqual({ state: "removing", ...measured });
+    }
+    const freshReaps = f.reap(owner).slice(before);
+    const charged = freshReaps.filter(
+      ({ leaseId }) => leaseId !== null && this.leases.get(leaseId)?.present === true,
+    );
+    const removed = charged.length;
     if (result.sshExit === 0)
       expect(result.stdout).toBe(
         JSON.stringify({ removed, bytes: removed * usage.bytes, inodes: removed * usage.inodes }) +
@@ -491,7 +505,7 @@ test("seeded lease and GC interleavings satisfy the lifecycle and receipt invari
   model.add("legacy", client, false);
   model.end("released");
   model.clean();
-  db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'legacy'");
+  db.run("UPDATE leases SET workspaceOwned = 0, limits = NULL WHERE id = 'legacy'");
 
   for (let step = 0; step < 400; step++) {
     const owner = random(2) === 0 ? owners[0] : owners[1];
@@ -526,7 +540,7 @@ test("seeded lease and GC interleavings satisfy the lifecycle and receipt invari
     .map(({ leaseId }) => leaseId)
     .sort();
   const expected = [...model.leases]
-    .filter(([, row]) => row.owned && row.present)
+    .filter(([, row]) => row.owned)
     .map(([id]) => id)
     .sort();
   expect(expected.length).toBeGreaterThan(10);
