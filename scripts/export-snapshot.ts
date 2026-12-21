@@ -194,9 +194,23 @@ function makeManifest(commit: string, blobs: readonly SnapshotBlob[]): SnapshotM
 }
 
 // Read-only: resolves the commit and builds its manifest in memory, never touching the checkout.
-export async function readSnapshotContent(root: string, rev: string): Promise<SnapshotContent> {
+export async function readSnapshotContent(
+  root: string,
+  rev: string,
+  denyLiterals?: readonly string[],
+): Promise<SnapshotContent> {
   const commit = await resolveCommit(root, rev);
-  const blobs = await readSnapshot(root, commit);
+  const [blobs, literals] = await Promise.all([
+    readSnapshot(root, commit),
+    denyLiterals ?? readDenyLiterals(root),
+  ]);
+  const findings = blobs.flatMap(({ path, bytes }) => scanSnapshotFile(bytes, path, literals));
+  if (findings.length > 0) {
+    throw new ExportError(
+      1,
+      findings.map(({ file, line, category }) => `${file}:${String(line)} ${category}`).join("\n"),
+    );
+  }
   if (blobs.some(({ path }) => !isSnapshotPath(path))) {
     throw new ExportError(1, "source commit contains an invalid snapshot path");
   }
@@ -246,22 +260,7 @@ export async function exportSnapshot(
   rev = "HEAD",
 ): Promise<SnapshotManifest> {
   const out = await checkOutput(root, output);
-  const commit = await resolveCommit(root, rev);
-  const [blobs, denyLiterals] = await Promise.all([
-    readSnapshot(root, commit),
-    readDenyLiterals(root),
-  ]);
-  const findings = blobs.flatMap(({ path, bytes }) => scanSnapshotFile(bytes, path, denyLiterals));
-  if (findings.length > 0) {
-    throw new ExportError(
-      1,
-      findings.map(({ file, line, category }) => `${file}:${String(line)} ${category}`).join("\n"),
-    );
-  }
-  if (blobs.some(({ path }) => !isSnapshotPath(path))) {
-    throw new ExportError(1, "source commit contains an invalid snapshot path");
-  }
-  const manifest = makeManifest(commit, blobs);
+  const { manifest, blobs } = await readSnapshotContent(root, rev);
   await writeSnapshot(out, blobs, manifest);
   return manifest;
 }

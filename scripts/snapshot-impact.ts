@@ -5,12 +5,8 @@ import type { SnapshotContent } from "./export-snapshot.js";
 
 import { assertPinnedBun } from "./bun-version.js";
 import { COMMIT_SHA, comparePaths } from "./export-snapshot-verify.js";
-import {
-  ExportError,
-  readDenyLiterals,
-  readSnapshotContent,
-  scanSnapshotFile,
-} from "./export-snapshot.js";
+import { ExportError, readDenyLiterals, readSnapshotContent } from "./export-snapshot.js";
+import { scanText } from "./private-identifier-scan.js";
 import { repoRoot } from "./scan-plumbing.js";
 
 export const IMPACT_SCHEMA = "cell-snapshot-impact/v1";
@@ -97,15 +93,18 @@ function parseJson(blobs: SnapshotContent["blobs"], path: string): Record<string
   return isRecord(data) ? data : null;
 }
 
+function manifestFieldEquals(key: string, base: unknown, head: unknown): boolean {
+  // Resolution tries conditions in declaration order, including inside arrays and nested objects.
+  if (key === "exports" || key === "imports") return JSON.stringify(base) === JSON.stringify(head);
+  return Bun.deepEquals(base, head);
+}
+
 function changedFields(
   base: Record<string, unknown>,
   head: Record<string, unknown>,
 ): readonly string[] {
   const keys = new Set([...Object.keys(base), ...Object.keys(head)]);
-  return [...keys]
-    .filter((key) => !Bun.deepEquals(base[key], head[key]))
-    .map((key) => (SAFE_FIELD.test(key) ? key : "(other)"))
-    .sort(comparePaths);
+  return [...keys].filter((key) => !manifestFieldEquals(key, base[key], head[key]));
 }
 
 interface Classified {
@@ -151,8 +150,13 @@ function diffFiles(base: SnapshotManifest, head: SnapshotManifest): FileChange[]
 }
 
 function workspaceDependencies(blobs: SnapshotContent["blobs"], path: string): string[] {
-  const declared = parseJson(blobs, `${path}/package.json`)?.["dependencies"];
-  return isRecord(declared) ? Object.keys(declared).filter((dep) => dep.startsWith("@cell/")) : [];
+  const manifest = parseJson(blobs, `${path}/package.json`);
+  return ["dependencies", "peerDependencies", "optionalDependencies"].flatMap((field) => {
+    const declared = manifest?.[field];
+    return isRecord(declared)
+      ? Object.keys(declared).filter((dep) => dep.startsWith("@cell/"))
+      : [];
+  });
 }
 
 function dependencyGraph(contents: readonly SnapshotContent[]): Map<string, Set<string>> {
@@ -178,10 +182,6 @@ function reachable(graph: ReadonlyMap<string, ReadonlySet<string>>, start: strin
   return seen;
 }
 
-function safeVersion(version: string): string {
-  return SAFE_VERSION.test(version) ? version : "(invalid)";
-}
-
 function versionChange(
   base: SnapshotContent,
   head: SnapshotContent,
@@ -190,14 +190,21 @@ function versionChange(
   const before = base.manifest.packages.find((entry) => entry.name === name)?.version;
   const after = head.manifest.packages.find((entry) => entry.name === name)?.version;
   if (before === undefined || after === undefined || before === after) return null;
-  return { base: safeVersion(before), head: safeVersion(after) };
+  return { base: before, head: after };
 }
 
-// A finding in the path must not leak through the report.
-function displayPath(path: string, denyLiterals: readonly string[]): string {
-  return scanSnapshotFile(new Uint8Array(), path, denyLiterals).length > 0
-    ? "[redacted-path]"
-    : path;
+function isPrivate(value: string, denyLiterals: readonly string[]): boolean {
+  return scanText(value, "", denyLiterals).length > 0;
+}
+
+type RedactValue = (value: string, safeValue?: string) => string;
+
+function displayVersion(version: string, redact: RedactValue): string {
+  return redact(version, SAFE_VERSION.test(version) ? version : "(invalid)");
+}
+
+function displayEnd(end: ImpactEnd, redact: RedactValue): ImpactEnd {
+  return { commit: redact(end.commit), treeDigest: redact(end.treeDigest) };
 }
 
 interface Draft {
@@ -210,11 +217,7 @@ function newDraft(): Draft {
   return { impact: "none", fields: new Set(), paths: [] };
 }
 
-function collectDrafts(
-  base: SnapshotContent,
-  head: SnapshotContent,
-  denyLiterals: readonly string[],
-): Map<string, Draft> {
+function collectDrafts(base: SnapshotContent, head: SnapshotContent): Map<string, Draft> {
   const drafts = new Map<string, Draft>();
   const names = [...head.manifest.packages.map(({ name }) => name), ROOT_SCOPE];
   for (const name of names) drafts.set(name, newDraft());
@@ -224,7 +227,7 @@ function collectDrafts(
     const draft = drafts.get(scope) ?? newDraft();
     draft.impact = maxImpact(draft.impact, impact);
     for (const field of fields) draft.fields.add(field);
-    draft.paths.push({ path: displayPath(path, denyLiterals), change, kind, impact });
+    draft.paths.push({ path, change, kind, impact });
     drafts.set(scope, draft);
   }
   return drafts;
@@ -235,7 +238,9 @@ export function compareSnapshots(
   head: SnapshotContent,
   denyLiterals: readonly string[] = [],
 ): ImpactReport {
-  const drafts = collectDrafts(base, head, denyLiterals);
+  const drafts = collectDrafts(base, head);
+  const redact: RedactValue = (value, safeValue = value): string =>
+    isPrivate(value, denyLiterals) ? "[redacted]" : safeValue;
   const graph = dependencyGraph([base, head]);
   const changed = new Set(
     [...drafts]
@@ -247,19 +252,32 @@ export function compareSnapshots(
   );
   const scopes = [...drafts].map(([name, draft]): ScopeImpact => {
     const dependsOnChanged = [...reachable(graph, name)].filter((dep) => changed.has(dep));
+    const version = name === ROOT_SCOPE ? null : versionChange(base, head, name);
+    const fields = [...draft.fields].map((field) =>
+      redact(field, SAFE_FIELD.test(field) ? field : "(other)"),
+    );
     return {
-      name,
+      name: redact(name),
       impact: draft.impact,
-      versionChange: name === ROOT_SCOPE ? null : versionChange(base, head, name),
-      manifestFields: [...draft.fields].sort(comparePaths),
-      dependsOnChanged: dependsOnChanged.sort(comparePaths),
-      paths: draft.paths,
+      versionChange:
+        version === null
+          ? null
+          : {
+              base: displayVersion(version.base, redact),
+              head: displayVersion(version.head, redact),
+            },
+      manifestFields: [...new Set(fields)].sort(comparePaths),
+      dependsOnChanged: dependsOnChanged.sort(comparePaths).map((dep) => redact(dep)),
+      paths: draft.paths.map((entry) => ({
+        ...entry,
+        path: isPrivate(entry.path, denyLiterals) ? "[redacted-path]" : entry.path,
+      })),
     };
   });
   return {
     schema: IMPACT_SCHEMA,
-    base: { commit: base.manifest.commit, treeDigest: base.manifest.treeDigest },
-    head: { commit: head.manifest.commit, treeDigest: head.manifest.treeDigest },
+    base: displayEnd(base.manifest, redact),
+    head: displayEnd(head.manifest, redact),
     impact: scopes.reduce<Impact>((level, scope) => maxImpact(level, scope.impact), "none"),
     scopes,
   };
@@ -306,10 +324,10 @@ export function compareOptions(args: readonly string[]): CompareOptions | undefi
 }
 
 async function compareCommand(root: string, options: CompareOptions): Promise<number> {
-  const [base, head, denyLiterals] = await Promise.all([
-    readSnapshotContent(root, options.base),
-    readSnapshotContent(root, options.head),
-    readDenyLiterals(root),
+  const denyLiterals = await readDenyLiterals(root);
+  const [base, head] = await Promise.all([
+    readSnapshotContent(root, options.base, denyLiterals),
+    readSnapshotContent(root, options.head, denyLiterals),
   ]);
   const report = compareSnapshots(base, head, denyLiterals);
   process.stdout.write(

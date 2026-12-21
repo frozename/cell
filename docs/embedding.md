@@ -397,8 +397,9 @@ bun scripts/snapshot-impact.ts compare <base-sha> <head-sha> [--json]
 ```
 
 Both arguments are full lowercase 40-character commit SHAs. The command reads Git objects only,
-through the exporter's own file selection and manifest, so it compares exactly what an export
-would vendor. It writes nothing, creates no tags, and runs nothing from either commit. It exits 0
+through the exporter's own file selection, content validation, and manifest. If either closure
+fails the exporter's scan, the comparison refuses it rather than printing a report. It writes
+nothing, creates no tags, and runs nothing from either commit. It exits 0
 with a report, 2 for invalid usage or an unknown commit, and 1 for any other failure. A changed
 closure is not an error; read the `impact` line.
 
@@ -412,18 +413,23 @@ schema `cell-snapshot-impact/v1`.
 | Level     | Meaning                                                                                  |
 | --------- | ---------------------------------------------------------------------------------------- |
 | `none`    | The closure is identical.                                                                |
-| `docs`    | Only `README.md`, `LICENSE`, or a `package.json` edit that changes no JSON value.        |
+| `docs`    | Only `README.md`, `LICENSE`, or a `package.json` edit that changes no manifest field.    |
 | `runtime` | Added or modified `src/*.ts`, a version-only `package.json` change, or the verifier.     |
 | `review`  | A removed source file, any other `package.json` field, a contract fixture, or the image. |
 
-A `scope` line ending in `via <package>` means the package imports one that changed at `runtime`
-or `review` level. Its own files did not change, but its behavior may. That propagation follows
-`dependencies` on `@cell/*` packages and does not raise the overall `impact`.
+A reorder of conditions in `exports` or `imports` counts as a manifest field change because
+it can change resolution.
+
+A `scope` line ending in `via <package>` means the package depends on one that changed at
+`runtime` or `review` level. Its behavior may change even if its own files did not. That
+propagation follows `dependencies`, `peerDependencies`, and `optionalDependencies` on
+`@cell/*` packages and does not raise the overall `impact`.
 
 The level is a path-based triage, not proof of compatibility. It cannot see that a modified
 source file changed an exported type, so read the `review` and `runtime` paths before pinning.
 It also says nothing about the contract as a whole; see [Checking the contract effect](#checking-the-contract-effect).
-Paths that match the operator deny-list in `.private-identifiers` print as `[redacted-path]`.
+In either format, report values that match the exporter's private-identifier rules or the
+operator deny-list in `.private-identifiers` print as `[redacted]` (`[redacted-path]` for paths).
 
 ### Checking the contract effect
 
@@ -460,7 +466,8 @@ Read the results together:
 
 - **All three unchanged.** The contract text, version and schemas did not move. Other `runtime` paths
   in `@cell/node`, `@cell/executor`, `@cell/backends` or `@cell/sdk` can still change behaviour the
-  contract describes. These commands do not cover that; a green `@cell/conformance` run does.
+  contract describes. Run `@cell/conformance` to test that behavior for the pins under test.
+  A head-only run does not test old clients against the new node.
 - **`CONTRACT_VERSION` differs.** This is a new contract version. Expect a new `sandbox-vN.md` under
   `docs/contracts/`. A client and a node on different versions refuse each other
   (`ContractMismatchError` in the SDK, `ContractMismatch` as a defer reason), so the node side and
@@ -515,8 +522,9 @@ commit, include an impact note:
    change also needs the contract version and conformance notes that the
    [contract policy](contracts/README.md) requires.
 6. List `via` scopes so consumers of the dependent package know to retest.
-7. State the compatibility consequence: whether the pinned conformance tests must move, and
-   whether node and clients must be updated together.
+7. Record which client and node pins were tested and the results. State whether the pinned
+   conformance tests must move, and whether node and clients must be updated together or
+   mixed-pin compatibility is still unverified.
 
 Keep identifiers out of the note. It carries only SHAs, digests, package names and repository
 paths. An example, with placeholders for the values you paste in:
@@ -540,8 +548,9 @@ Contract checks
 
 Consumers
 - No fixture or exit-table change, so no `review` paths.
-- The contract is still a draft and the version did not move. Re-run the pinned conformance
-  fixtures for v1 before moving the pin.
+- The contract is still a draft. The pinned v1 conformance fixtures passed with both the
+  client and node at <head-sha>.
 - @cell/node depends on @cell/contract: retest anything that embeds it.
-- Node and clients need no coordinated move: the version is unchanged.
+- Old-client/new-node compatibility is unverified. Test the client at <base-sha> against
+  the node at <head-sha> before relying on a staggered update.
 ```

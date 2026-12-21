@@ -248,44 +248,6 @@ test("escalates manifest changes beyond the version", async () => {
   });
 }, 120_000);
 
-// Kills: leaking a path that matches the operator deny-list into the report.
-test("redacts paths that match the operator deny-list", async () => {
-  await inTemp(async (temp) => {
-    const repo = join(temp, "source");
-    const base = await baseFixture(repo);
-    await put(repo, "packages/sdk/src/sentinel-name.ts", "export const added = 1;\n");
-    const head = await commitAll(repo, "sentinel");
-    await writeFile(join(repo, ".private-identifiers"), "sentinel-name\n");
-    const result = await runBun([COMMAND, "compare", base, head], repo);
-    expect(result.code, result.output).toBe(0);
-    expect(result.output).toContain("  added source runtime [redacted-path]\n");
-    expect(result.output).not.toContain("sentinel-name");
-  });
-}, 120_000);
-
-// Kills: redacting deny-list paths only in the text report and leaking them through --json.
-test("redacts paths that match the operator deny-list in the JSON report", async () => {
-  await inTemp(async (temp) => {
-    const repo = join(temp, "source");
-    const base = await baseFixture(repo);
-    await put(repo, "packages/sdk/src/sentinel-name.ts", "export const added = 1;\n");
-    const head = await commitAll(repo, "sentinel");
-    await writeFile(join(repo, ".private-identifiers"), "sentinel-name\n");
-    const result = await runBun([COMMAND, "compare", base, head, "--json"], repo);
-    expect(result.code, result.output).toBe(0);
-    expect(result.output).not.toContain("sentinel-name");
-    const [before, after] = await Promise.all([
-      readSnapshotContent(repo, base),
-      readSnapshotContent(repo, head),
-    ]);
-    const expected = compareSnapshots(before, after, ["sentinel-name"]);
-    expect(expected.scopes.flatMap(({ paths }) => paths.map(({ path }) => path))).toEqual([
-      "[redacted-path]",
-    ]);
-    expect(JSON.parse(result.output)).toEqual(JSON.parse(JSON.stringify(expected)));
-  });
-}, 120_000);
-
 // Kills: accepting branch names, uppercase or extra arguments, or exiting 0 on an unknown commit.
 test("refuses malformed arguments and unknown commits", async () => {
   await inTemp(async (temp) => {
@@ -323,4 +285,151 @@ test("parses compare options strictly", () => {
   expect(compareOptions([a, "b".repeat(39)])).toBeUndefined();
   expect(compareOptions([a, b, "--json", "--json"])).toBeUndefined();
   expect(compareOptions([a, b, "--quiet"])).toBeUndefined();
+});
+
+// Kills: using order-insensitive equality inside either resolution field or treating every
+// manifest object as order-sensitive.
+test.each([
+  ["exports", "."],
+  ["imports", "#entry"],
+])("flags a nested condition order change in %s for review", async (field, key) => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    await baseFixture(repo);
+    const setManifest = async (
+      conditions: Record<string, string>,
+      dependencies: Record<string, string>,
+    ): Promise<void> => {
+      await put(
+        repo,
+        "packages/sdk/package.json",
+        manifestText("sdk", { [field]: { [key]: [{ node: conditions }] }, dependencies }),
+      );
+    };
+    const types = "./src/types.ts";
+    const runtime = "./src/index.ts";
+    await setManifest({ default: runtime, types }, { first: "1.0.0", second: "2.0.0" });
+    const base = await commitAll(repo, "default first");
+    await setManifest({ types, default: runtime }, { second: "2.0.0", first: "1.0.0" });
+    const head = await commitAll(repo, "types first");
+    const before = await readSnapshotContent(repo, base);
+    const after = await readSnapshotContent(repo, head);
+    const report = compareSnapshots(before, after);
+    expect(report.impact).toBe("review");
+    expect(report.scopes.find(({ name }) => name === "@cell/sdk")).toMatchObject({
+      impact: "review",
+      manifestFields: [field],
+    });
+  });
+});
+
+// Kills: following only regular dependencies or dropping either peer or optional edges.
+test.each(["peerDependencies", "optionalDependencies"])(
+  "includes %s in via hints",
+  async (field) => {
+    await inTemp(async (temp) => {
+      const repo = join(temp, "source");
+      await baseFixture(repo);
+      await put(
+        repo,
+        "packages/sdk/package.json",
+        manifestText("sdk", { dependencies: {}, [field]: { "@cell/contract": WORKSPACE } }),
+      );
+      const base = await commitAll(repo, "declare dependency");
+      await put(repo, "packages/contract/src/index.ts", "export const contract = 2;\n");
+      const head = await commitAll(repo, "change dependency source");
+      const before = await readSnapshotContent(repo, base);
+      const after = await readSnapshotContent(repo, head);
+      const report = compareSnapshots(before, after);
+      expect(report.scopes.find(({ name }) => name === "@cell/sdk")).toMatchObject({
+        impact: "none",
+        dependsOnChanged: ["@cell/contract"],
+        paths: [],
+      });
+      expect(formatImpact(report)).toContain("scope @cell/sdk none via @cell/contract\n");
+    });
+  },
+);
+
+// Kills: scanning only raw manifest bytes, skipping a report value, or redacting in only one format.
+test("redacts decoded manifest values and pins in both formats", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const base = await baseFixture(repo);
+    const manifest = manifestText("sdk", {
+      version: "1.0.0+impact-sentinel",
+      impactField: true,
+    }).replaceAll("impact", "\\u0069mpact");
+    await put(repo, "packages/sdk/package.json", manifest);
+    const head = await commitAll(repo, "escaped manifest values");
+    const before = await readSnapshotContent(repo, base);
+    const after = await readSnapshotContent(repo, head);
+    const { treeDigest } = after.manifest;
+    const literals = ["impact-sentinel", "impactField", base, treeDigest];
+    await writeFile(join(repo, ".private-identifiers"), `${literals.join("\n")}\n`);
+    const text = await runBun([COMMAND, "compare", base, head], repo);
+    const json = await runBun([COMMAND, "compare", base, head, "--json"], repo);
+    for (const result of [text, json]) {
+      expect(result.code, result.output).toBe(0);
+      for (const value of literals) {
+        expect(result.output).not.toContain(value);
+      }
+    }
+    expect(text.output).toContain("  version 0.0.0 -> [redacted]\n");
+    expect(text.output).toContain("  manifest [redacted],version\n");
+    const report = compareSnapshots(before, after, literals);
+    expect(report.base.commit).toBe("[redacted]");
+    expect(report.head.treeDigest).toBe("[redacted]");
+    expect(report.scopes.find(({ name }) => name === "@cell/sdk")).toMatchObject({
+      versionChange: { base: "0.0.0", head: "[redacted]" },
+      manifestFields: ["[redacted]", "version"],
+    });
+    expect(JSON.parse(json.output)).toEqual(report);
+  });
+});
+
+// Kills: scanning only the head pin or skipping the exporter's selected-file content checks.
+test("refuses a selected blob with the same diagnostic as export", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const base = await baseFixture(repo);
+    await put(repo, "packages/sdk/src/index.ts", 'export const sdk = "impact-sentinel";\n');
+    const head = await commitAll(repo, "selected source");
+    await writeFile(join(repo, ".private-identifiers"), "impact-sentinel\n");
+    const exported = await runBun(
+      [
+        join(ROOT, "scripts/export-snapshot.ts"),
+        "export",
+        "--out",
+        join(temp, "out"),
+        "--commit",
+        head,
+      ],
+      repo,
+    );
+    expect(exported).toEqual({ code: 1, output: "packages/sdk/src/index.ts:1 operator-literal\n" });
+    expect(await runBun([COMMAND, "compare", base, head], repo)).toEqual(exported);
+    expect(await runBun([COMMAND, "compare", head, base, "--json"], repo)).toEqual(exported);
+  });
+});
+
+// Kills: exposing a denied filename in a comparison diagnostic or a report built from loaded data.
+test("redacts denied paths in diagnostics and report data", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const base = await baseFixture(repo);
+    await put(repo, "packages/sdk/src/sentinel-name.ts", "export const added = 1;\n");
+    const head = await commitAll(repo, "selected filename");
+    const before = await readSnapshotContent(repo, base);
+    const after = await readSnapshotContent(repo, head);
+    const report = compareSnapshots(before, after, ["sentinel-name"]);
+    expect(report.scopes.flatMap(({ paths }) => paths.map(({ path }) => path))).toEqual([
+      "[redacted-path]",
+    ]);
+    await writeFile(join(repo, ".private-identifiers"), "sentinel-name\n");
+    expect(await runBun([COMMAND, "compare", base, head], repo)).toEqual({
+      code: 1,
+      output: "[redacted-path]:1 operator-literal\n",
+    });
+  });
 });
