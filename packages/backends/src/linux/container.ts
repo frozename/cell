@@ -368,7 +368,8 @@ export class ContainerLifecycle implements FetchLease {
     const leaseId = name.slice(FETCH_UNIT_PREFIX.length);
     if (!name.startsWith(FETCH_UNIT_PREFIX) || !isSafeId(leaseId)) return false;
     const unit = this.fetchUnits.get(leaseId);
-    if (unit === undefined) return await removeDependencyFetchContainer(this.dependencies, name);
+    if (unit === undefined)
+      return await removeDependencyFetchContainer(this.dependencies, name, this.fetchRegistered);
     if (unit.reclaim === undefined) return false;
     return await this.endFetch(leaseId).then(
       () => true,

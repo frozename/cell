@@ -49,6 +49,7 @@ test("linux backend export surface is unchanged", () => {
     "scratchCheckReason",
     "startRegistryProxy",
     "storageLimitStatus",
+    "sweepDependencyFetchContainers",
     "sweepOrphanSandboxVolumes",
     "tmpfsVolumeCreateArgv",
   ]);
