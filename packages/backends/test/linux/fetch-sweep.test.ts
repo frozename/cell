@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import {
   type CommandRequest,
   type CommandResult,
   type OrphanFetchRemoval,
   removeDependencyFetchContainer,
+  runPodmanProcess,
   sweepDependencyFetchContainers,
 } from "#linux-backend";
 
@@ -41,7 +44,9 @@ function commands(
 
 function directRemoval(runner: Commands): OrphanFetchRemoval {
   return async (unit: string) =>
-    (await removeDependencyFetchContainer(runner, unit)) ? "removed" : "unproven";
+    (await removeDependencyFetchContainer(runner, unit)).state === "removed"
+      ? "removed"
+      : "unproven";
 }
 
 function removalHarness(
@@ -73,6 +78,15 @@ function aggregate(failure: unknown): {
   if (!(failure instanceof AggregateError)) throw new Error("missing aggregate failure");
   const causes: readonly unknown[] = failure.errors;
   return { outer: failure.message, causes };
+}
+
+function evidenceUsable(failure: unknown): boolean {
+  return (
+    typeof failure === "object" &&
+    failure !== null &&
+    "inventoryEvidenceUsable" in failure &&
+    failure.inventoryEvidenceUsable === true
+  );
 }
 
 async function failureOf(work: Promise<unknown>): Promise<unknown> {
@@ -157,6 +171,7 @@ test("sweep only removes fetch units whose lease unit is missing", async (): Pro
     (error: unknown): unknown => error,
   );
   expect(removals).toEqual(["cell.fetch-orphan"]);
+  expect(evidenceUsable(failure)).toBe(true);
   expect(aggregate(failure).causes.map(String)).toEqual([
     "Error: Orphan dependency fetch removal skipped before dispatch: cell.fetch-live",
   ]);
@@ -176,6 +191,7 @@ test("sweep attempts every orphan and reports the failures together", async (): 
   );
   expect(removals).toEqual(["cell.fetch-blocked", "cell.fetch-removable"]);
   const reported = aggregate(failure);
+  expect(evidenceUsable(failure)).toBe(false);
   expect(reported.outer).toBe("Orphan dependency fetch removal could not be proven");
   expect(reported.causes.map(String)).toEqual([
     "Error: Orphan dependency fetch removal could not be proven: cell.fetch-blocked",
@@ -345,5 +361,171 @@ test("a fill waits for lifecycle orphan removal cleanup", async (): Promise<void
     if (gated.fixture.realLease.fetchRegistered(leaseId))
       await gated.fixture.realLease.endFetch(leaseId).catch(() => undefined);
     await gated.fixture.clean();
+  }
+});
+
+// Kills: yielding between observing that no removal reservation exists and registering the fill.
+test("a fill registration is atomic when no removal reservation exists", async (): Promise<void> => {
+  const fixture = await fake();
+  try {
+    const beginning = fixture.realLease.beginFetch(leaseId);
+    const removing = fixture.realLease.removeOrphanFetchUnit(name);
+    expect(await beginning).toBe(name);
+    expect(await removing).toBe("owned");
+    expect(fixture.calls.filter(({ argv }) => argv[0] === "rm")).toEqual([]);
+  } finally {
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
+// Kills: treating a timed-out podman rm result as proof that its child no longer mutates storage.
+test("a fill waits for a timed-out orphan removal child to exit", async (): Promise<void> => {
+  const directory = await mkdtemp("/tmp/cfu-rm-");
+  const binary = join(directory, "remove");
+  const release = join(directory, "release");
+  const committed = join(directory, "committed");
+  const entered = join(directory, "entered");
+  const child: { exit?: Promise<number> } = {};
+  const abort = new AbortController();
+  let removals = 0;
+  const fixture = await fake({
+    runRemove: (command): Promise<CommandResult> => {
+      removals += 1;
+      if (removals !== 1) return Promise.resolve(commandResult());
+      return runPodmanProcess({
+        ...command,
+        argv: [binary, release, committed, entered],
+        timeoutMs: 500,
+        signal: abort.signal,
+        trackExit: (exit): void => {
+          child.exit = exit;
+          command.trackExit?.(exit);
+        },
+      });
+    },
+  });
+  let removing: ReturnType<typeof fixture.realLease.removeOrphanFetchUnit> | undefined;
+  let filling: ReturnType<typeof fixture.unit.fetch> | undefined;
+  try {
+    await writeFile(
+      binary,
+      `#!/bin/sh
+trap ':' TERM
+: > "$3"
+while [ ! -e "$1" ]; do /bin/sleep 0.02; done
+: > "$2"
+`,
+    );
+    await chmod(binary, 0o700);
+    removing = fixture.realLease.removeOrphanFetchUnit(name);
+    const deadline = Date.now() + 2_000;
+    while (!(await Bun.file(entered).exists())) {
+      if (Date.now() >= deadline) throw new Error("removal child did not start");
+      await Bun.sleep(10);
+    }
+    filling = fixture.unit.fetch(request, fixture.realLease);
+    expect(await removing).toBe("unproven");
+    await expectFillNotCreated(fixture);
+    await writeFile(release, "");
+    expect(await filling).toEqual({ ok: true });
+    expect(await Bun.file(committed).exists()).toBe(true);
+  } finally {
+    await writeFile(release, "");
+    if (child.exit !== undefined) await child.exit.catch(() => undefined);
+    if (removing !== undefined) await removing.catch(() => undefined);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+// Kills: retrying a timed-out combined volume removal while its first child still mutates storage.
+test("a fill waits for a timed-out fetch volume removal child to exit", async (): Promise<void> => {
+  const exit = Promise.withResolvers<number>();
+  const volumeEntered = Promise.withResolvers<undefined>();
+  let volumeRemovals = 0;
+  const fixture = await fake({
+    runVolume: (command): Promise<CommandResult> => {
+      if (command.argv[1] !== "remove") return Promise.resolve(commandResult());
+      volumeRemovals += 1;
+      if (volumeRemovals !== 1) return Promise.resolve(commandResult());
+      command.trackExit?.(exit.promise);
+      volumeEntered.resolve(undefined);
+      return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+    },
+  });
+  let removing: ReturnType<typeof fixture.realLease.removeOrphanFetchUnit> | undefined;
+  let filling: ReturnType<typeof fixture.unit.fetch> | undefined;
+  try {
+    removing = fixture.realLease.removeOrphanFetchUnit(name);
+    await volumeEntered.promise;
+    filling = fixture.unit.fetch(request, fixture.realLease);
+    expect(await removing).toBe("unproven");
+    await expectFillNotCreated(fixture);
+    expect(fixture.volumes.filter((argv) => argv[1] === "remove")).toEqual([
+      ["volume", "remove", `${name}-tmp`, `${name}-home`],
+    ]);
+    exit.resolve(0);
+    expect(await filling).toEqual({ ok: true });
+  } finally {
+    exit.resolve(0);
+    if (removing !== undefined) await removing.catch(() => undefined);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
+// Kills: the probe's dangling-volume sweep removing a fetch volume underneath a waiting fill.
+test("a fill waits for a dangling fetch volume sweep removal", async (): Promise<void> => {
+  const removalEntered = Promise.withResolvers<undefined>();
+  const removalRelease = Promise.withResolvers<undefined>();
+  const fixture = await fake({
+    onVolume: async (argv): Promise<Partial<CommandResult>> => {
+      if (argv[1] === "ls") return { stdout: new TextEncoder().encode(`${name}-tmp\n`) };
+      if (argv[1] !== "remove" || argv.length !== 3 || argv[2] !== `${name}-tmp`) return {};
+      removalEntered.resolve(undefined);
+      await removalRelease.promise;
+      return {};
+    },
+  });
+  const sweeping = fixture.realLease.sweepOrphanVolumes();
+  let filling: ReturnType<typeof fixture.unit.fetch> | undefined;
+  try {
+    await removalEntered.promise;
+    filling = fixture.unit.fetch(request, fixture.realLease);
+    await expectFillNotCreated(fixture);
+    removalRelease.resolve(undefined);
+    expect(await sweeping).toEqual({ removed: [`${name}-tmp`], failed: [] });
+    expect(await filling).toEqual({ ok: true });
+  } finally {
+    removalRelease.resolve(undefined);
+    await sweeping.catch(() => undefined);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
+// Kills: reporting a removal that was never dispatched as a removal that ran but proved nothing.
+test("a registered orphan blocked before removal dispatch reports skipped", async (): Promise<void> => {
+  const fixture = await fake();
+  try {
+    await fixture.realLease.beginFetch(leaseId);
+    await fixture.realLease.createFetchUnit(leaseId, () =>
+      Promise.resolve(commandResult("", { code: 124, timedOut: true })),
+    );
+    const failure = await failureOf(fixture.realLease.endFetch(leaseId, () => Promise.resolve()));
+    expect(String(failure)).toContain("fetch unit create process exit could not be proven");
+    expect(await fixture.realLease.removeOrphanFetchUnit(name)).toBe("skipped");
+    expect(fixture.calls.filter(({ argv }) => argv[0] === "rm")).toEqual([]);
+  } finally {
+    await fixture.clean();
   }
 });

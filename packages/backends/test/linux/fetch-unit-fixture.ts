@@ -43,6 +43,8 @@ interface Script {
   readonly onCreate?: (control: string) => Promise<void>;
   readonly onExists?: () => Partial<CommandResult> | Promise<Partial<CommandResult>>;
   readonly runCreate?: (command: CommandRequest) => Promise<CommandResult>;
+  readonly runRemove?: (command: CommandRequest) => Promise<CommandResult>;
+  readonly runVolume?: (command: CommandRequest) => Promise<CommandResult>;
   readonly removeStage?: (staging: string) => Promise<void>;
 }
 
@@ -100,7 +102,9 @@ function fetchLease(parts: FetchLeaseParts): FetchLease {
     fetchOpen: (): boolean => scenarios.open,
     removeFetchUnit,
     removeOrphanFetchUnit: async (unit) =>
-      (await removeDependencyFetchContainer(commands, unit)) ? "removed" : "unproven",
+      (await removeDependencyFetchContainer(commands, unit)).state === "removed"
+        ? "removed"
+        : "unproven",
     createFetchUnit: (_id, create): Promise<CommandResult> => create(() => undefined),
     async endFetch(): Promise<void> {
       lifecycle.push("end");
@@ -137,6 +141,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
   const run = async (command: CommandRequest): Promise<CommandResult> => {
     if (command.argv[0] === "volume") {
       volumes.push(command.argv);
+      if (script.runVolume !== undefined) return await script.runVolume(command);
       return result(await script.onVolume?.(command.argv));
     }
     const verb = command.argv[0];
@@ -151,6 +156,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
           stdout: encoder.encode(script.names ?? ""),
         });
       case "rm":
+        if (script.runRemove !== undefined) return await script.runRemove(command);
         return result(await script.onRemove?.());
       case "container":
         return result({ code: 1, ...(await script.onExists?.()) });

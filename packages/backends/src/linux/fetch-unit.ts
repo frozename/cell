@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 
 import type { DependencyCommands } from "./dependency-helper-process.js";
 import type { DependencyFetchOutcome, DependencyFetchRequest } from "./dependency-preparer.js";
-import type { CommandRequest, CommandResult } from "./process.js";
+import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
@@ -24,7 +24,7 @@ import {
   fetchDriverSource,
   fetchScratchExpectations,
 } from "./fetch-driver.js";
-import { waitWithin } from "./process.js";
+import { runCommandWithExitProof, waitWithin } from "./process.js";
 import { type RegistryProxy, startRegistryProxy } from "./registry-proxy.js";
 import {
   createSandboxTmpfsVolumes,
@@ -35,6 +35,15 @@ import { LEASE_UNIT_PREFIX, leaseIdFromFetchUnitName, text } from "./validation.
 
 export type OrphanFetchRemovalResult = "removed" | "owned" | "skipped" | "unproven";
 export type OrphanFetchRemoval = (name: string) => Promise<OrphanFetchRemovalResult>;
+
+export interface DependencyFetchContainerRemoval {
+  /**
+   * `unsettled` means a mutating removal child may still be running; `exit` is its observed
+   * exit when the runner exposed one. The unit name stays reserved until that exit is proven.
+   */
+  readonly state: "removed" | "unproven" | "unsettled";
+  readonly exit: Promise<number> | undefined;
+}
 
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal, waiting for prior name cleanup. */
@@ -110,19 +119,38 @@ async function fetchContainerAbsent(commands: DependencyCommands, name: string):
 export async function removeDependencyFetchContainer(
   commands: DependencyCommands,
   name: string,
-): Promise<boolean> {
-  if (leaseIdFromFetchUnitName(name) === undefined) return false;
+): Promise<DependencyFetchContainerRemoval> {
+  if (leaseIdFromFetchUnitName(name) === undefined) return { state: "unproven", exit: undefined };
+  let removal: ExitProvenCommandResult;
   try {
-    const removal = commands.base(["rm", "--force", "--volumes", "--time", "0", name], {
-      timeoutMs: 10_000,
-      outputMaxBytes: 4096,
-    });
-    await commands.run(removal);
-    if (!(await fetchContainerAbsent(commands, name))) return false;
-    return (await removeSandboxTmpfsVolumes(commands, name)) === undefined;
+    removal = await runCommandWithExitProof(
+      commands.run,
+      commands.base(["rm", "--force", "--volumes", "--time", "0", name], {
+        timeoutMs: 10_000,
+        outputMaxBytes: 4096,
+      }),
+    );
   } catch {
-    return false;
+    return { state: "unsettled", exit: undefined };
   }
+  if (!removal.exitProven) return { state: "unsettled", exit: removal.exit };
+  let absent: boolean;
+  try {
+    absent = await fetchContainerAbsent(commands, name);
+  } catch {
+    return { state: "unproven", exit: undefined };
+  }
+  if (!absent) return { state: "unproven", exit: undefined };
+  let volumes: ExitProvenCommandResult | undefined;
+  try {
+    volumes = await removeSandboxTmpfsVolumes(commands, name);
+  } catch {
+    return { state: "unsettled", exit: undefined };
+  }
+  if (volumes === undefined) return { state: "removed", exit: undefined };
+  return volumes.exitProven
+    ? { state: "unproven", exit: undefined }
+    : { state: "unsettled", exit: volumes.exit };
 }
 
 export class FetchRemovalUnproven extends Error {
@@ -184,10 +212,12 @@ function removalUnproven(name: string): Error {
   return new Error(`Orphan dependency fetch removal could not be proven: ${name}`);
 }
 
+type SweepFailure = { readonly error: Error; readonly beforeDispatch: boolean };
+
 async function attemptOrphanRemoval(
   removeOrphan: OrphanFetchRemoval,
   name: string,
-  failures: unknown[],
+  failures: SweepFailure[],
 ): Promise<void> {
   let outcome: OrphanFetchRemovalResult;
   try {
@@ -196,7 +226,11 @@ async function attemptOrphanRemoval(
     outcome = "unproven";
   }
   if (outcome === "removed" || outcome === "owned") return;
-  failures.push(outcome === "skipped" ? skippedBeforeDispatch(name) : removalUnproven(name));
+  const beforeDispatch = outcome === "skipped";
+  failures.push({
+    error: beforeDispatch ? skippedBeforeDispatch(name) : removalUnproven(name),
+    beforeDispatch,
+  });
 }
 
 async function sweepFetchContainers(
@@ -211,18 +245,24 @@ async function sweepFetchContainers(
   );
   if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
   const units = new Set(text(listed.stdout).split(/\r?\n/u));
-  const failures: unknown[] = [];
+  const failures: SweepFailure[] = [];
   for (const name of units) {
     const leaseId = leaseIdFromFetchUnitName(name);
     if (leaseId === undefined) continue;
     if (skipLiveLeaseUnits && units.has(LEASE_UNIT_PREFIX + leaseId)) {
-      failures.push(skippedBeforeDispatch(name));
+      failures.push({ error: skippedBeforeDispatch(name), beforeDispatch: true });
       continue;
     }
     await attemptOrphanRemoval(removeOrphan, name, failures);
   }
   if (failures.length > 0) {
-    throw new AggregateError(failures, "Orphan dependency fetch removal could not be proven");
+    const aggregate = new AggregateError(
+      failures.map(({ error }) => error),
+      "Orphan dependency fetch removal could not be proven",
+    );
+    if (failures.every(({ beforeDispatch }) => beforeDispatch))
+      Object.assign(aggregate, { inventoryEvidenceUsable: true });
+    throw aggregate;
   }
 }
 

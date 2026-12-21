@@ -9,17 +9,19 @@ import { unitInventory } from "../src/node-service/unit-inventory.js";
 import { grant, limits } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
 
-function seedLease(store: LeaseStore, admitted: boolean): void {
+function seedLease(store: LeaseStore, admitted: boolean, id = "a"): void {
   const input = admitted
     ? {
         ...grant,
+        id,
+        slot: id,
         admission: {
           flavour: "linux-container" as const,
           effectivePriority: 0 as const,
           preemptible: false,
         },
       }
-    : grant;
+    : { ...grant, id, slot: id };
   const acquired = store.acquire(input, limits);
   if (!acquired.granted) throw new Error("seed lease was not granted");
 }
@@ -141,6 +143,66 @@ test("a timed-out reclaim keeps its retry mark for the next sweep", async (): Pr
   await inventory.reconcile();
   expect(reclaims).toBe(2);
   expect(listings).toBeGreaterThan(0);
+  store.close();
+});
+
+// Kills: coupling a shielded orphan's reclaim retry to inventory evidence, so its aggregate
+// rejection hides every other live id the backend did report.
+test("a shielded orphan's reclaim retry does not suppress inventory evidence", async (): Promise<void> => {
+  const store = new LeaseStore(":memory:", () => 100);
+  seedLease(store, true, "shielded");
+  seedLease(store, true, "unrelated");
+  let reclaims = 0;
+  const skipped = Object.assign(
+    new AggregateError(
+      [new Error("Orphan dependency fetch removal skipped before dispatch: cell.fetch-shielded")],
+      "Orphan dependency fetch removal could not be proven",
+    ),
+    { inventoryEvidenceUsable: true },
+  );
+  const resolved = backend(
+    (): Promise<void> => {
+      reclaims += 1;
+      return Promise.reject(skipped);
+    },
+    (): Promise<ReadonlySet<string>> => Promise.resolve(new Set(["shielded"])),
+  );
+  const inventory = unitInventory(
+    dependencies({ resolveBackend: (): IsolationBackend => resolved }),
+    store,
+    () => 200,
+    60,
+    10,
+  );
+  await inventory.reconcile(true);
+  expect(reclaims).toBe(1);
+  expect(store.lookupLease("shielded")?.state).toBe("active");
+  expect(store.lookupLease("unrelated")?.state).toBe("expired");
+  expect(inventory.unconfirmed.has("shielded")).toBe(true);
+  expect(inventory.unconfirmed.has("unrelated")).toBe(false);
+  await inventory.reconcile();
+  expect(reclaims).toBe(2);
+  store.close();
+});
+
+// Kills: accepting inventory evidence from a backend whose orphan reclamation ran but failed.
+test("an unproven orphan reclaim keeps inventory evidence inconclusive", async (): Promise<void> => {
+  const store = new LeaseStore(":memory:", () => 100);
+  seedLease(store, true);
+  const resolved = backend(
+    (): Promise<void> => Promise.reject(new Error("orphan removal failed")),
+    (): Promise<ReadonlySet<string>> => Promise.resolve(new Set<string>()),
+  );
+  const inventory = unitInventory(
+    dependencies({ resolveBackend: (): IsolationBackend => resolved }),
+    store,
+    () => 200,
+    60,
+    10,
+  );
+  await inventory.reconcile(true);
+  expect(store.lookupLease("a")?.state).toBe("active");
+  expect(inventory.unconfirmed.has("a")).toBe(true);
   store.close();
 });
 

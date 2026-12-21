@@ -1,9 +1,10 @@
 import type { Resources } from "@cell/contract";
 
-import type { CommandRequest, CommandResult } from "./process.js";
+import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
+import { runCommandWithExitProof } from "./process.js";
 import { isSafeId, LEASE_UNIT_PREFIX, PROBE_UNIT_PREFIX, text } from "./validation.js";
 
 /** The sandbox's two size- and inode-bounded mounts, the mode each root carries, and its volume suffix. */
@@ -116,11 +117,17 @@ function alreadyExists(result: CommandResult): boolean {
 }
 
 /** Removes one volume; returns the failed removal, or undefined once the volume is gone. */
-async function removeVolume(commands: Commands, name: string): Promise<CommandResult | undefined> {
-  const removed = await commands.run(
+async function removeVolume(
+  commands: Commands,
+  name: string,
+): Promise<ExitProvenCommandResult | undefined> {
+  const removed = await runCommandWithExitProof(
+    commands.run,
     commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
-  return removed.code !== 0 && !(settled(removed) && missingVolume(removed)) ? removed : undefined;
+  if (!removed.exitProven) return removed;
+  if (removed.code === 0 && settled(removed)) return undefined;
+  return settled(removed) && missingVolume(removed) ? undefined : removed;
 }
 
 /**
@@ -132,11 +139,13 @@ async function removeVolume(commands: Commands, name: string): Promise<CommandRe
 export async function removeSandboxTmpfsVolumes(
   commands: Commands,
   container: string,
-): Promise<CommandResult | undefined> {
+): Promise<ExitProvenCommandResult | undefined> {
   const names = SANDBOX_TMPFS_MOUNTS.map(({ suffix }) => `${container}-${suffix}`);
-  const both = await commands.run(
+  const both = await runCommandWithExitProof(
+    commands.run,
     commands.base(["volume", "remove", ...names], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
+  if (!both.exitProven) return both;
   if (both.code === 0 && settled(both)) return undefined;
   for (const name of names) {
     const failed = await removeVolume(commands, name);
@@ -218,6 +227,21 @@ export interface VolumeSweepResult {
   readonly failed: readonly string[];
 }
 
+export type OrphanVolumeRemoval = "removed" | "failed" | "skipped";
+export type OrphanVolumeRemover = (
+  name: string,
+  unit: string,
+  remove: () => Promise<ExitProvenCommandResult | undefined>,
+) => Promise<OrphanVolumeRemoval>;
+
+async function removeSweepVolume(
+  _name: string,
+  _unit: string,
+  remove: () => Promise<ExitProvenCommandResult | undefined>,
+): Promise<OrphanVolumeRemoval> {
+  return (await remove()) === undefined ? "removed" : "failed";
+}
+
 /**
  * Removes sandbox tmpfs volumes no container uses: a unit create that failed after its volumes,
  * or a removal interrupted between the unit and its volumes, leaves them behind. Podman lists a
@@ -229,6 +253,7 @@ export interface VolumeSweepResult {
 export async function sweepOrphanSandboxVolumes(
   commands: Commands,
   inUse: (unit: string) => boolean,
+  removeOrphan: OrphanVolumeRemover = removeSweepVolume,
 ): Promise<VolumeSweepResult> {
   const listed = await commands.run(
     commands.base(["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"], {
@@ -240,10 +265,12 @@ export async function sweepOrphanSandboxVolumes(
   const removed: string[] = [];
   const failed: string[] = [];
   for (const name of text(listed.stdout).split(/\r?\n/u)) {
-    const unit = sandboxVolumeUnit(name.trim());
+    const trimmed = name.trim();
+    const unit = sandboxVolumeUnit(trimmed);
     if (unit === undefined || inUse(unit)) continue;
-    if ((await removeVolume(commands, name.trim())) === undefined) removed.push(name.trim());
-    else failed.push(name.trim());
+    const outcome = await removeOrphan(trimmed, unit, () => removeVolume(commands, trimmed));
+    if (outcome === "removed") removed.push(trimmed);
+    if (outcome === "failed") failed.push(trimmed);
   }
   return { removed, failed };
 }

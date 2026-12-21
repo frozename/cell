@@ -25,8 +25,10 @@ export interface IsolationBackend {
   listLiveLeaseIds?(): Promise<ReadonlySet<string> | "unsupported">;
   /**
    * Removes resources that can only belong to a dead prior node process before startup
-   * inventory reports their names as live. The node invokes it before accepting lease work;
-   * rejection makes this backend's startup inventory inconclusive.
+   * inventory reports their names as live. The node invokes it before accepting lease work.
+   * Rejection schedules another reclaim attempt and keeps inventory inconclusive, except when
+   * it carries `inventoryEvidenceUsable: true` because every failure was skipped before a
+   * mutating removal was dispatched; that retry does not invalidate the live-unit listing.
    */
   reclaimOrphanedUnits?(): Promise<void>;
   /** Creates exactly one new empty directory for the lease exclusively and returns the path

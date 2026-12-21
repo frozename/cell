@@ -44,6 +44,13 @@ export interface CommandResult {
   readonly peakRssKiB: number;
 }
 
+export type ExitProvenCommandResult = CommandResult & {
+  /** False only for a synthetic timeout whose child exit could not be observed in time. */
+  readonly exitProven: boolean;
+  /** The child exit a runner exposed, even when it settled after the management deadline. */
+  readonly exit: Promise<number> | undefined;
+};
+
 export interface StreamingCommandResult {
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
@@ -117,6 +124,32 @@ export function podmanFailure(operation: string, result: CommandResult): Error {
       ? `${operation} failed with exit code ${String(result.code)}`
       : `${operation} failed with exit code ${String(result.code)}: ${stderr}`,
   );
+}
+
+const EXIT_PROOF_WAIT_MS = 1_000;
+
+/**
+ * Runs a management command and proves whether its child exited before dependent mutations may
+ * start. A runner can report its deadline while the child is still exiting; only the child exit
+ * it exposes through trackExit can make that synthetic timeout safe to act on.
+ */
+export async function runCommandWithExitProof(
+  run: (request: CommandRequest) => Promise<CommandResult>,
+  request: CommandRequest,
+  exitWaitMs = EXIT_PROOF_WAIT_MS,
+): Promise<ExitProvenCommandResult> {
+  let exit: Promise<number> | undefined;
+  const result = await run({
+    ...request,
+    trackExit: (tracked): void => {
+      exit = tracked;
+      request.trackExit?.(tracked);
+    },
+  });
+  if (!result.timedOut) return { ...result, exitProven: true, exit };
+  if (exit === undefined) return { ...result, exitProven: false, exit };
+  const exitProven = await waitWithin(exit, exitWaitMs).catch((): boolean => false);
+  return { ...result, exitProven, exit };
 }
 
 const DEFAULT_OUTPUT_MAX = 1_048_576;

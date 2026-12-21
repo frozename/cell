@@ -75,6 +75,15 @@ async function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T | unde
   }
 }
 
+function reclaimEvidenceUsable(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "inventoryEvidenceUsable" in error &&
+    error.inventoryEvidenceUsable === true
+  );
+}
+
 async function discoverBackend(
   backend: IsolationBackend,
   reclaim: boolean,
@@ -82,15 +91,24 @@ async function discoverBackend(
 ): Promise<Discovery> {
   if (backend.listLiveLeaseIds === undefined)
     return { evidence: { complete: false }, reclaim: "none" };
-  try {
-    if (reclaim && backend.reclaimOrphanedUnits !== undefined) {
-      progress.reclaim = "failed";
+  let reclaimError: unknown;
+  let evidenceUsable = true;
+  if (reclaim && backend.reclaimOrphanedUnits !== undefined) {
+    progress.reclaim = "failed";
+    try {
       await backend.reclaimOrphanedUnits();
       progress.reclaim = "succeeded";
+    } catch (error) {
+      reclaimError = error;
+      evidenceUsable = reclaimEvidenceUsable(error);
     }
+  }
+  try {
     const listing = await backend.listLiveLeaseIds();
     if (listing === "unsupported")
       return { evidence: { complete: false }, reclaim: progress.reclaim };
+    if (!evidenceUsable)
+      return { evidence: { complete: false, error: reclaimError }, reclaim: progress.reclaim };
     return { evidence: { complete: true, live: listing }, reclaim: progress.reclaim };
   } catch (error) {
     return { evidence: { complete: false, error }, reclaim: progress.reclaim };
