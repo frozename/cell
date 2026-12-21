@@ -76,7 +76,7 @@ test("check:ci selects OS-specific steps and rejects conditions it cannot evalua
   ).toThrow("cannot evaluate");
 });
 
-// Kills: check:ci runs the Linux-only Podman steps on macOS, omits them on Linux, or runs the suite before cgroup delegation is provisioned.
+// Kills: check:ci runs the Linux-only Podman steps on macOS, omits them on Linux, or runs the suite before cgroup delegation and quota slots are provisioned.
 test("check:ci applies the real Podman workflow condition", async () => {
   const linuxStepName = "test rootless Podman backend on Linux";
   const macSteps = await loadSteps(ROOT, "macOS");
@@ -107,6 +107,35 @@ test("check:ci applies the real Podman workflow condition", async () => {
   expect(provision?.["run"]).toContain("Delegate=cpu cpuset io memory pids");
   expect(names.indexOf(provisionStepName)).toBeGreaterThanOrEqual(0);
   expect(names.indexOf(provisionStepName)).toBeLessThan(names.indexOf(linuxStepName));
+
+  const quotaStepName = "provision adversarial quota slots on Linux";
+  const quotaProvision = steps.find((step) => step["name"] === quotaStepName);
+  expect(quotaProvision?.["if"]).toBe("runner.os == 'Linux'");
+  expect(quotaProvision?.["run"]).toContain(
+    'sudo sh scripts/provision-quota-slots.sh setup "$RUNNER_TEMP/cell-quota"',
+  );
+  expect(names.indexOf(quotaStepName)).toBeGreaterThanOrEqual(0);
+  expect(names.indexOf(quotaStepName)).toBeLessThan(names.indexOf(linuxStepName));
+  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_WORKSPACES");
+  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_SLOT_PROJECT");
+  expect(linuxStep?.run).toContain("CELL_REAL_QUOTA_SLOT_B_PROJECT");
+  expect(linuxStep?.run).toContain('export TMPDIR="$QUOTA_MOUNT/tmp"');
+  expect(linuxStep?.run).toContain("CELL_REQUIRE_ADVERSARIAL_ALL=1");
+  expect(linuxStep?.run).toContain('provision-quota-slots.sh" cleanup');
+});
+
+// Kills: the CI quota helper dropping enforced XFS project quota, either provisioned slot, or the documented byte and inode caps.
+test("the quota provisioning helper uses the documented XFS slot recipe", async () => {
+  const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
+  expect(script).toContain("set -eu");
+  expect(script).toContain("mount -t xfs -o prjquota");
+  for (const [slot, project] of [
+    ["slot-0", "101"],
+    ["slot-b", "102"],
+  ] as const) {
+    expect(script).toContain(`chattr +P -p ${project} "$workspaces/${slot}"`);
+    expect(script).toContain(`limit -p bsoft=0 bhard=1048576 isoft=0 ihard=64 ${project}`);
+  }
 });
 
 function listOf(value: unknown): unknown[] {

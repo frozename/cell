@@ -52,6 +52,19 @@ reaped/unobservable unit is not evidence for any case.
   inodes are the intended small limits. The slot belongs to this test alone
   while it runs. See [../storage-isolation.md](../storage-isolation.md) for the full slot contract.
 
+  For a disposable loopback XFS filesystem, the provisioning helper uses the XFS form of this
+  recipe:
+
+  ```sh
+  sudo sh scripts/provision-quota-slots.sh setup <new-base-dir> <test-uid> <test-gid>
+  sudo sh scripts/provision-quota-slots.sh cleanup <base-dir>
+  ```
+
+  It provisions `slot-0` as project 101 and `slot-b` as project 102, each with a 1 MiB byte
+  limit and a 64-inode limit. The workspace root is `<base-dir>/mount/workspaces`. GitHub CI
+  uses the same helper. On a target host, provision the slots on the host filesystem with the
+  recipe above instead: loopback evidence says nothing about that host.
+
 The suite checks the Linux/Podman preconditions itself. Where they are unmet it fails with the list
 of what is missing; set `CELL_REAL_PODMAN=local` (outside CI) to skip instead of fail. Do not use
 that opt-out for an evidence run.
@@ -123,9 +136,11 @@ bun test ./test/linux-real/adversarial-workloads.test.ts
 case fail the suite and removes the local skip opt-out. Without it, an unprovisioned host prints
 `disk-fill NOT EXERCISED` loudly and skips only that case.
 
-GitHub CI cannot provision the required project quota. A green GitHub CI run is therefore evidence
-for the other four cases only; it is not `disk-fill` evidence. Only the operator gate above, with
-all five cases exercised and passing, is the complete workload-set result.
+GitHub CI provisions a sparse loopback XFS filesystem with enforced project quota, hands its
+slots to the real-Podman suite, and sets `CELL_REQUIRE_ADVERSARIAL_ALL=1`. A green Ubuntu CI run
+is therefore `disk-fill` evidence on that CI runner's kernel, filesystem setup and Podman build.
+It is not target-host evidence: target-host results remain an operator step for issue #166, using
+the operator gate above with all five cases exercised and passing.
 
 The pure criteria tests need no host and run with the ordinary suite:
 `bun test ./test/linux/adversarial-criteria.test.ts`.
@@ -136,8 +151,8 @@ The pure criteria tests need no host and run with the ordinary suite:
   criterion returned contained for the positive in-unit and host-side evidence described above.
 - A failure is an escape or a case that proved nothing. Treat both as a finding: rerun once, and
   if it repeats, file it with the case name and the failing condition names.
-- A skipped case is not evidence of containment. In particular, CI green without the operator
-  quota handover says nothing about `disk-fill`.
+- A skipped case is not evidence of containment. A local run without the quota handover says
+  nothing about `disk-fill`; in Ubuntu CI the required handover makes such a skip fail instead.
 - Cleanup is part of the evidence run: every unit release and workspace removal is attempted, and
   any cleanup failure fails the suite.
 - Exit code zero with all five cases exercised and passed is the only fully passing outcome.
