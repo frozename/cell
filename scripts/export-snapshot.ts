@@ -43,12 +43,17 @@ const REQUIRED_FILES = [
   ...PACKAGE_PATHS.map((path) => `${path}/package.json`),
 ];
 
-interface SnapshotBlob {
+export interface SnapshotBlob {
   readonly path: string;
   readonly bytes: Uint8Array;
 }
 
-class ExportError extends Error {
+export interface SnapshotContent {
+  readonly manifest: SnapshotManifest;
+  readonly blobs: readonly SnapshotBlob[];
+}
+
+export class ExportError extends Error {
   readonly code: 1 | 2;
 
   constructor(code: 1 | 2, message: string) {
@@ -78,7 +83,7 @@ export function scanSnapshotFile(
   return findings.map((finding) => ({ ...finding, file: "[redacted-path]" }));
 }
 
-async function readDenyLiterals(root: string): Promise<string[]> {
+export async function readDenyLiterals(root: string): Promise<string[]> {
   try {
     return parseDenyLiterals(await readFile(join(root, ".private-identifiers"), "utf8"));
   } catch (error) {
@@ -188,6 +193,30 @@ function makeManifest(commit: string, blobs: readonly SnapshotBlob[]): SnapshotM
   return { schema: SNAPSHOT_SCHEMA, commit, packages, files, treeDigest: treeDigest(files) };
 }
 
+// Read-only: resolves the commit and builds its manifest in memory, never touching the checkout.
+export async function readSnapshotContent(
+  root: string,
+  rev: string,
+  denyLiterals?: readonly string[],
+): Promise<SnapshotContent> {
+  const commit = await resolveCommit(root, rev);
+  const [blobs, literals] = await Promise.all([
+    readSnapshot(root, commit),
+    denyLiterals ?? readDenyLiterals(root),
+  ]);
+  const findings = blobs.flatMap(({ path, bytes }) => scanSnapshotFile(bytes, path, literals));
+  if (findings.length > 0) {
+    throw new ExportError(
+      1,
+      findings.map(({ file, line, category }) => `${file}:${String(line)} ${category}`).join("\n"),
+    );
+  }
+  if (blobs.some(({ path }) => !isSnapshotPath(path))) {
+    throw new ExportError(1, "source commit contains an invalid snapshot path");
+  }
+  return { manifest: makeManifest(commit, blobs), blobs };
+}
+
 async function ensureDirectory(path: string, created: Set<string>): Promise<void> {
   if (created.has(path)) return;
   await ensureDirectory(dirname(path), created);
@@ -231,22 +260,7 @@ export async function exportSnapshot(
   rev = "HEAD",
 ): Promise<SnapshotManifest> {
   const out = await checkOutput(root, output);
-  const commit = await resolveCommit(root, rev);
-  const [blobs, denyLiterals] = await Promise.all([
-    readSnapshot(root, commit),
-    readDenyLiterals(root),
-  ]);
-  const findings = blobs.flatMap(({ path, bytes }) => scanSnapshotFile(bytes, path, denyLiterals));
-  if (findings.length > 0) {
-    throw new ExportError(
-      1,
-      findings.map(({ file, line, category }) => `${file}:${String(line)} ${category}`).join("\n"),
-    );
-  }
-  if (blobs.some(({ path }) => !isSnapshotPath(path))) {
-    throw new ExportError(1, "source commit contains an invalid snapshot path");
-  }
-  const manifest = makeManifest(commit, blobs);
+  const { manifest, blobs } = await readSnapshotContent(root, rev);
   await writeSnapshot(out, blobs, manifest);
   return manifest;
 }
