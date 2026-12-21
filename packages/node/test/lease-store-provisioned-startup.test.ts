@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { chmod, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ const CRASHED_LEASE = "crashed-lease";
 interface Restriction {
   readonly name: string;
   readonly legacy: boolean;
-  // Whether the failed start opened the database writable and so closed it (draining the WAL).
+  // Whether the refusal happens after a writable open, whose close may checkpoint the WAL.
   readonly opensWritable: boolean;
   readonly apply: (dir: string, path: string) => Promise<void>;
   readonly restore: (dir: string, path: string) => Promise<void>;
@@ -52,7 +53,7 @@ const restrictions: readonly Restriction[] = [
 ];
 
 // A child process dies holding a committed lease in an uncheckpointed WAL: the state a restart
-// after a crash finds, and one that only a closed writable connection can drain.
+// after a crash finds, and one that only a writable connection can checkpoint.
 async function crashWithLease(path: string): Promise<void> {
   const child = Bun.spawn(
     [Bun.argv[0] ?? "bun", join(import.meta.dir, "lease-store-crash-child.ts"), path],
@@ -89,16 +90,27 @@ function leaseState(path: string): string | undefined {
   }
 }
 
+function persistedLeaseState(path: string): string | undefined {
+  using reader = new Database(path, { readonly: true, strict: true });
+  const query = reader.query<{ state: string }, [string]>("SELECT state FROM leases WHERE id = ?");
+  try {
+    return query.get(CRASHED_LEASE)?.state;
+  } finally {
+    query.finalize();
+  }
+}
+
 async function walBytes(path: string): Promise<Buffer> {
   return (await readdir(join(path, ".."))).includes(`${DATABASE_FILE}-wal`)
     ? await readFile(`${path}-wal`)
     : Buffer.alloc(0);
 }
 
-// Kills: serving, or publishing a node service, over an existing lease database that the process
-// may not open or write; echoing the database path in the refusal; changing the database or its
-// WAL before a refusal; leaking a writable handle (an open connection keeps the WAL from
-// draining); or failing to start once the permissions are restored.
+// Kills: serving, or publishing a node service, over an existing lease database that cannot be
+// provisioned durably; echoing the database path in the refusal; losing the uncheckpointed lease
+// while closing a partially opened writable handle; leaking that handle, which blocks the clean
+// close after recovery; touching the database or WAL when the refusal happens before a writable
+// open; or failing to start once the permissions are restored.
 test.each(restrictions)(
   "node startup over $name fails path-free, keeps the lease and starts once restored",
   async ({ legacy, opensWritable, apply, restore }): Promise<void> => {
@@ -121,12 +133,11 @@ test.each(restrictions)(
       expect(message).not.toBe("");
       expect(message).not.toContain(dir);
       expect(message).not.toContain(DATABASE_FILE);
-      if (opensWritable) {
-        expect((await walBytes(path)).length).toBe(0);
-      } else {
+      if (!opensWritable) {
         expect(await readFile(path)).toEqual(databaseBefore);
         expect(await walBytes(path)).toEqual(walBefore);
       }
+      expect(persistedLeaseState(path)).toBe("active");
 
       expect(await start(path)).toEqual({ failure: undefined, started: true });
       expect((await walBytes(path)).length).toBe(0);
