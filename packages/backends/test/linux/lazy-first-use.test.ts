@@ -1,0 +1,229 @@
+import { SyncLeaseInvalid } from "@cell/executor";
+import { expect, test } from "bun:test";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { dependencyHarness, openLease, signal } from "./dependency-fixtures.js";
+import { cleanup, limits, rejectionReason } from "./harness.js";
+
+type Fixture = Awaited<ReturnType<typeof dependencyHarness>>;
+
+async function lazyFixture(workspaceHelperScript?: string): Promise<Fixture> {
+  return await dependencyHarness({
+    ...(workspaceHelperScript === undefined ? {} : { workspaceHelperScript }),
+    dependencyOptions: { lazyLeaseContainer: true },
+  });
+}
+
+async function logged(path: string): Promise<string> {
+  return await readFile(path, "utf8").catch(() => "");
+}
+
+/** The leading subcommand of every podman call: each call logs `--root R --runroot R` first. */
+function calls(argv: string, subcommand: string): number {
+  return argv.split("\n--root\n").filter((call) => call.split("\n")[3] === subcommand).length;
+}
+
+function directArgs(
+  leaseId: string,
+  execId: string,
+  abort: AbortSignal = signal,
+): Parameters<Fixture["backend"]["spawnIn"]>[0] {
+  return { leaseId, execId, argv: ["tool"], cwd: ".", env: {}, stdin: null, limits, signal: abort };
+}
+
+async function open(
+  state: Fixture,
+  leaseId: string,
+  marks: { count: number } = { count: 0 },
+): ReturnType<typeof openLease> {
+  return await openLease(state, leaseId, {
+    beforeUnitReplacement: (): void => {
+      marks.count++;
+    },
+  });
+}
+
+function expectOneFencedCreate(argv: string, marks: { count: number }): void {
+  expect(calls(argv, "create")).toBe(1);
+  expect(argv.indexOf("\ncreate\n")).toBeLessThan(argv.indexOf("\nstart\n"));
+  expect(marks.count).toBe(1);
+}
+
+// Kills: letting spawnIn or spawnInStream run Podman exec against a container createLease never
+// created, creating without the replacement fence, or starting the new unit twice.
+test.each(["spawnIn", "spawnInStream"] as const)(
+  "%s as the first operation creates the unit behind the fence",
+  async (entry) => {
+    const state = await lazyFixture();
+    const marks = { count: 0 };
+    try {
+      const { unit } = await open(state, "first-direct", marks);
+      expect(calls(await logged(state.argvLog), "create")).toBe(0);
+      const args = directArgs("first-direct", "direct");
+      if (entry === "spawnIn") expect((await state.backend.spawnIn(args)).code).toBe(0);
+      else await (await state.backend.spawnInStream(args)).exited;
+      const argv = await logged(state.argvLog);
+      expectOneFencedCreate(argv, marks);
+      expect(argv.indexOf("\nstart\n")).toBeLessThan(argv.indexOf("\nexec\n"));
+      expect(calls(argv.slice(0, argv.indexOf("\nexec\n")), "start")).toBe(1);
+      await unit.cleanup();
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
+
+// Kills: startUnit running Podman start on a container that does not exist, or creating the unit
+// and then starting it a second time.
+test("startUnit as the first operation creates and starts the unit once", async () => {
+  const state = await lazyFixture();
+  const marks = { count: 0 };
+  try {
+    const { unit } = await open(state, "first-start", marks);
+    await state.backend.startUnit("first-start");
+    const argv = await logged(state.argvLog);
+    expectOneFencedCreate(argv, marks);
+    expect(calls(argv, "start")).toBe(1);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: creating a container for a workspace inspection, which has none to pause, or leaving the
+// first exec after it without a container.
+test("workspace inspect as the first operation creates nothing and the exec still creates once", async () => {
+  const state = await lazyFixture();
+  const marks = { count: 0 };
+  try {
+    const { unit } = await open(state, "first-inspect", marks);
+    const applier = unit.workspaceApplier;
+    if (applier?.inspect === undefined) throw new Error("missing workspace inspector");
+    await applier.inspect(signal);
+    expect(calls(await logged(state.argvLog), "create")).toBe(0);
+    await state.backend.spawnIn(directArgs("first-inspect", "after"));
+    expectOneFencedCreate(await logged(state.argvLog), marks);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a second first use that runs while the first create holds the lease and is refused as
+// stopping, or one that creates its own container.
+test("concurrent first uses share one create", async () => {
+  const state = await lazyFixture();
+  const marks = { count: 0 };
+  try {
+    const { unit } = await open(state, "concurrent", marks);
+    const [handle, direct] = await Promise.all([
+      unit.spawn({
+        execId: "handle",
+        argv: ["tool"],
+        cwd: ".",
+        env: {},
+        stdin: new Blob().stream(),
+        signal,
+        limits,
+      }),
+      state.backend.spawnIn(directArgs("concurrent", "direct")),
+    ]);
+    expect((await handle.exited).rc).toBe(0);
+    expect(direct.code).toBe(0);
+    expectOneFencedCreate(await logged(state.argvLog), marks);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: creating a container for a direct exec that is already cancelled, or launching it when
+// the cancel lands during the create.
+test("a direct exec cancelled before or during the first create never launches", async () => {
+  const state = await lazyFixture();
+  try {
+    const { unit } = await open(state, "cancelled");
+    const early = new AbortController();
+    early.abort();
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("cancelled", "early", early.signal))),
+    ).toContain("cancelled before launch");
+    expect(calls(await logged(state.argvLog), "create")).toBe(0);
+    const late = new AbortController();
+    await writeFile(join(state.root, "lease-create-block"), "");
+    const pending = rejectionReason(
+      state.backend.spawnInStream(directArgs("cancelled", "late", late.signal)),
+    );
+    const end = Date.now() + 5000;
+    while (!(await Bun.file(join(state.root, "lease-create-entered")).exists())) {
+      if (Date.now() >= end) throw new Error("fake Podman did not reach create");
+      await Bun.sleep(20);
+    }
+    late.abort();
+    await writeFile(join(state.root, "lease-create-release"), "");
+    expect(await pending).toContain("cancelled before launch");
+    expect(calls(await logged(state.argvLog), "exec")).toBe(0);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a direct exec that skips the suspended or closed refusal and creates a container for a
+// lease dependency prepare owns, or for one already released.
+test("a direct first exec is refused for a suspended or released lease and creates nothing", async () => {
+  const state = await lazyFixture();
+  try {
+    const { unit, dependencies } = await open(state, "refused");
+    await dependencies.suspend();
+    expect(await rejectionReason(state.backend.spawnIn(directArgs("refused", "one")))).toContain(
+      "suspended",
+    );
+    await unit.cleanup();
+    expect(await rejectionReason(state.backend.spawnIn(directArgs("refused", "two")))).toContain(
+      "closed",
+    );
+    expect(calls(await logged(state.argvLog), "create")).toBe(0);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+const worker = `/bin/sh -c '
+  printf "%s" "$$" > "$1/worker.pid"
+  while [ ! -f "$1/stop-worker" ]; do
+    printf "." >> "$1/heartbeat"
+    /bin/sleep 0.05
+  done
+' sh "$7" & wait`;
+
+// Kills: reaping a lease whose container is not created yet before cancelling its workspace
+// batch, so reap reports success while a workspace helper still runs.
+test("reap on an uncreated lease cancels a running workspace helper", async () => {
+  const state = await lazyFixture(worker);
+  try {
+    const { unit, workspace } = await open(state, "reap-batch");
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("missing workspace applier");
+    const applied = applier.removeEntries(["old"], signal).catch((error: unknown) => error);
+    const pidFile = join(workspace, "worker.pid");
+    const end = Date.now() + 2000;
+    while (!(await Bun.file(pidFile).exists())) {
+      if (Date.now() >= end) throw new Error("test worker did not start");
+      await Bun.sleep(10);
+    }
+    await state.backend.reap("reap-batch");
+    expect(await applied).toBeInstanceOf(SyncLeaseInvalid);
+    const heartbeat = join(workspace, "heartbeat");
+    const last = await readFile(heartbeat, "utf8");
+    await Bun.sleep(150);
+    expect(await readFile(heartbeat, "utf8")).toBe(last);
+    const argv = await logged(state.argvLog);
+    for (const subcommand of ["create", "start", "stop"]) expect(calls(argv, subcommand)).toBe(0);
+    await writeFile(join(workspace, "stop-worker"), "");
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+}, 8_000);

@@ -39,6 +39,7 @@ import {
 } from "./disk-quota.js";
 import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
+import { FirstUse } from "./first-use.js";
 import { InvocationBoundary } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
@@ -127,6 +128,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly helperLauncher: HelperLauncher;
   private readonly lifecycle: ContainerLifecycle;
   private readonly executions: LinuxExecutions;
+  private readonly firstUse: FirstUse;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
@@ -221,6 +223,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       reapTimings: reapTimingsFromEnv(),
     });
     this.lifecycle.invocationGateSupported = internals.invocationGateSupported ?? false;
+    this.firstUse = new FirstUse(this.lifecycle, (leaseId) => this.releaseUnit(leaseId));
     this.executions = new LinuxExecutions({
       invocationBoundary,
       lifecycle: this.lifecycle,
@@ -311,7 +314,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
     const generation = this.lazyLeaseContainer
       ? this.lifecycle.register(args, workspace)
-      : await this.createStartedUnit(args, workspace);
+      : await this.firstUse.createStarted(args, workspace);
     if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     // Execs waiting on the first create are not registered yet, so a kill reaches them here.
@@ -321,11 +324,12 @@ export class LinuxContainerBackend implements IsolationBackend {
         const launch = (options: typeof spawn): ReturnType<IsolationUnit["spawn"]> =>
           this.executions.spawnLease(leaseId, generation, options, assertOpen, diskBudget);
         // An already created unit launches synchronously, so a kill can find the registered exec.
-        if (!this.lifecycle.isUncreated(leaseId)) return launch(spawn);
+        if (!this.firstUse.needed(leaseId)) return launch(spawn);
         const killed = new AbortController();
         const options = { ...spawn, signal: AbortSignal.any([spawn.signal, killed.signal]) };
         waiting.set(spawn.execId, killed);
-        return this.ensureUnit(leaseId, generation, options.signal, assertOpen)
+        return this.firstUse
+          .ensure(leaseId, generation, options.signal, assertOpen)
           .then(() => launch(options))
           .finally(() => waiting.delete(spawn.execId));
       },
@@ -378,38 +382,6 @@ export class LinuxContainerBackend implements IsolationBackend {
           : withDiskBudgetRefresh(applier, budgetStorage.refresh);
       },
     });
-  }
-  private async createStartedUnit(args: CreateUnitArgs, workspace: string): Promise<symbol> {
-    const { leaseId } = args;
-    const generation = await this.lifecycle.create(args, workspace);
-    try {
-      this.lifecycle.assertExecutionOpen(leaseId, generation);
-      await this.lifecycle.start(leaseId);
-      this.lifecycle.assertExecutionOpen(leaseId, generation);
-    } catch (error) {
-      if (this.lifecycle.isCurrentGeneration(leaseId, generation))
-        await this.releaseFailedStart(leaseId, error);
-      throw error;
-    }
-    return generation;
-  }
-  private async ensureUnit(
-    leaseId: string,
-    generation: symbol,
-    signal: AbortSignal,
-    assertOpen: () => void,
-  ): Promise<void> {
-    assertOpen();
-    if (signal.aborted) throw new Error("invocation cancelled before launch");
-    try {
-      await this.lifecycle.materialize(leaseId, generation);
-    } catch (error) {
-      // Only a create attempt that failed needs release; a refusal before one leaves the lease intact.
-      const attempted = !this.lifecycle.isUncreated(leaseId);
-      if (attempted && this.lifecycle.isCurrentGeneration(leaseId, generation))
-        await this.releaseFailedStart(leaseId, error);
-      throw error;
-    }
   }
 
   /**
@@ -485,16 +457,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     return image;
   }
 
-  private async releaseFailedStart(leaseId: string, startup: unknown): Promise<void> {
-    try {
-      await this.releaseUnit(leaseId);
-    } catch (cleanup) {
-      throw new AggregateError([startup, cleanup], "slot must be retired: failed lease release", {
-        cause: cleanup,
-      });
-    }
-  }
-
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
     this.lifecycle.assertCanCreate(args.leaseId);
@@ -555,19 +517,30 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async startUnit(leaseId: string): Promise<void> {
     safeLeaseName(leaseId);
+    if (this.firstUse.needed(leaseId)) {
+      // The first-use create also starts the unit.
+      await this.firstUse.ensure(leaseId, undefined, new AbortController().signal);
+      return;
+    }
     try {
       await this.lifecycle.start(leaseId);
     } catch (error) {
-      await this.releaseFailedStart(leaseId, error);
+      await this.firstUse.releaseFailedStart(leaseId, error);
       throw error;
     }
   }
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
+    // No await for an existing container: a launch registers before a release can run.
+    if (this.firstUse.needed(args.leaseId))
+      await this.firstUse.ensure(args.leaseId, undefined, args.signal);
     return await this.executions.spawnIn(args, this.diskBudgets.get(args.leaseId));
   }
 
   async spawnInStream(args: ExecutionArgs): Promise<StreamingCommandResult> {
+    // No await for an existing container: a launch registers before a release can run.
+    if (this.firstUse.needed(args.leaseId))
+      await this.firstUse.ensure(args.leaseId, undefined, args.signal);
     return await this.executions.spawnInStream(args);
   }
 

@@ -18,19 +18,14 @@ import { cancelPending, completedInvocations, type InvocationState } from "./inv
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { timedProof } from "./reap-timings.js";
-import { scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
+import { runScratchCheck } from "./scratch-proof.js";
 import {
   createSandboxTmpfsVolumes,
   removeSandboxTmpfsVolumes,
   sweepOrphanSandboxVolumes,
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
-import {
-  awaitInvocationClients,
-  SCRATCH_CHECK_TIMEOUT_MS,
-  startUnit,
-  stopUnit,
-} from "./unit-restart.js";
+import { awaitInvocationClients, startUnit, stopUnit } from "./unit-restart.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
 
 export type RemovalResult =
@@ -54,10 +49,6 @@ interface ContainerLifecycleDependencies {
   /** Present only when stage timing was opted into; undefined leaves every reap untouched. */
   readonly reapTimings?: ReapTimings | undefined;
 }
-
-const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
-/** The pause between attempts while a workspace sync holds the unit paused. */
-const SCRATCH_CHECK_RETRY_MS = 50;
 
 class UnitNameConflictError extends Error {}
 
@@ -131,6 +122,10 @@ export class ContainerLifecycle implements FetchLease {
     this.limits.set(leaseId, args.limits);
     this.uncreated.set(leaseId, { args, workspace });
     return generation;
+  }
+
+  currentGeneration(leaseId: string): symbol | undefined {
+    return this.generations.get(leaseId);
   }
 
   isUncreated(leaseId: string): boolean {
@@ -279,32 +274,12 @@ export class ContainerLifecycle implements FetchLease {
     if (limits === undefined) return "the lease's limits are unknown";
     const generation = Symbol();
     this.scratchGenerations.set(leaseId, generation);
-    const deadline = Date.now() + SCRATCH_CHECK_TIMEOUT_MS;
-    try {
-      while (this.scratchGenerations.get(leaseId) === generation) {
-        const checked = await this.dependencies.run(
-          this.dependencies.base(scratchCheckArgv(container), {
-            timeoutMs: Math.max(deadline - Date.now(), 1),
-            outputMaxBytes: SCRATCH_CHECK_OUTPUT_MAX_BYTES,
-          }),
-        );
-        if (
-          checked.code !== 0 &&
-          /state improper|is paused/i.test(text(checked.stderr)) &&
-          Date.now() < deadline &&
-          this.scratchGenerations.get(leaseId) === generation
-        ) {
-          await Bun.sleep(SCRATCH_CHECK_RETRY_MS);
-          continue;
-        }
-        return checked.code !== 0 || checked.timedOut || checked.outputLimitReached
-          ? podmanFailure("Podman scratch mount check", checked).message
-          : scratchCheckReason(text(checked.stdout), limits);
-      }
-      return undefined;
-    } catch (error) {
-      return error instanceof Error ? error.message : "Podman scratch mount check failed";
-    }
+    return await runScratchCheck(
+      this.dependencies,
+      container,
+      limits,
+      () => this.scratchGenerations.get(leaseId) === generation,
+    );
   }
 
   /**
@@ -555,11 +530,16 @@ export class ContainerLifecycle implements FetchLease {
     await this.dependencies.teardown.stop(leaseId, async () => {
       if (!stillCurrent()) return;
       this.cancelInvocations(leaseId);
-      if (this.dependencies.suspended.has(leaseId) || this.uncreated.has(leaseId)) {
+      if (this.dependencies.suspended.has(leaseId)) {
         this.assertNotRetired(leaseId);
         return;
       }
       await this.dependencies.cancelWorkspaceBatch(leaseId);
+      // Only the Podman stop and start are skipped: a lease with no container has none to restart.
+      if (this.uncreated.has(leaseId)) {
+        this.assertNotRetired(leaseId);
+        return;
+      }
       const timer = this.dependencies.reapTimings?.begin();
       // Stopping and starting the unit retains the workspace and clears /tmp and /home for the
       // next exec: podman stop unmounts the unit's tmpfs volumes and start mounts them empty.
