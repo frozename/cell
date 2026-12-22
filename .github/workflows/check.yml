@@ -172,10 +172,17 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         run: |
-          if test -n "${GITHUB_STEP_SUMMARY:-}" && test -f "$RUNNER_TEMP/e2e-reap-single.json"; then
-            { printf '### End-to-end reap timings (report only)\n\n```json\n'; cat "$RUNNER_TEMP/e2e-reap-single.json"; printf '\n```\n'; } >> "$GITHUB_STEP_SUMMARY"
-          fi
-          cat "$RUNNER_TEMP/e2e-reap-single.json"
+          for report in e2e-reap-single e2e-reap-sequential; do
+            file="${RUNNER_TEMP:-}/$report.json"
+            if ! test -f "$file"; then
+              echo "$report: no report was written"
+              continue
+            fi
+            if test -n "${GITHUB_STEP_SUMMARY:-}"; then
+              { printf '### End-to-end reap timings, %s (report only)\n\n```json\n' "$report"; cat "$file"; printf '\n```\n'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            cat "$file"
+          done
       - name: upload end-to-end reap timing reports
         if: always() && runner.os == 'Linux'
         continue-on-error: true
@@ -186,6 +193,7 @@ jobs:
           path: |
             ${{ runner.temp }}/e2e-overhead.json
             ${{ runner.temp }}/e2e-reap-single.json
+            ${{ runner.temp }}/e2e-reap-sequential.json
           if-no-files-found: ignore
           retention-days: 30
       - name: run the embedder example end to end on Linux
