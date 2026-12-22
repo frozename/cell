@@ -9,6 +9,7 @@ import type { LinuxBackendOptions } from "./types.js";
 import { LinuxContainerBackend } from "./backend.js";
 import "./helper-entry.js";
 
+export { BackendConfigError, type BackendConfigErrorCode } from "./backend-config-error.js";
 export { LinuxContainerBackend } from "./backend.js";
 export type { LinuxBackendInternals } from "./backend.js";
 export { ContainerLifecycle } from "./container.js";

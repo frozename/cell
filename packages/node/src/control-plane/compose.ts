@@ -6,6 +6,7 @@ import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./ty
 import { createScheduler } from "../admission-scheduler.js";
 import { createAdmissionWithStore } from "../admission-service.js";
 import { createNodeLogger } from "../lease-journal.js";
+import { invalidConfiguration } from "../node-service-error.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
 import { createAuth, internalError } from "./auth.js";
 import { createEventSlots, createEventWake, eventsHandler } from "./events.js";
@@ -14,7 +15,7 @@ import { createCatalogue, offerDrainHandlers } from "./offer-drain.js";
 
 function positiveInt(value: number): number {
   if (!Number.isSafeInteger(value) || value <= 0)
-    throw new TypeError("Invalid control-plane interval or page size");
+    throw invalidConfiguration("Invalid control-plane interval or page size");
   return value;
 }
 

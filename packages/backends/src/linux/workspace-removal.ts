@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO } from "./dependency-cache.js";
 import { podmanFailure } from "./process.js";
 import { realPath, safeLeaseName, text } from "./validation.js";
@@ -53,7 +54,10 @@ export class WorkspaceRemoval {
     layout?: WorkspaceRemovalLayout,
   ) {
     if (!Number.isSafeInteger(treeTimeoutMs) || treeTimeoutMs <= 0)
-      throw new Error("workspace GC deadline must be a positive integer");
+      throw new BackendConfigError(
+        "INVALID_OPTION",
+        "workspace GC deadline must be a positive integer",
+      );
     this.workspaceRoot = workspaceRoot;
     this.launcher = launcher;
     this.command = command;

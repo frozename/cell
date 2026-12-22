@@ -6,6 +6,8 @@ import { darwinBackends } from "./darwin/index.js";
 import { linuxBackends } from "./linux/index.js";
 
 export {
+  BackendConfigError,
+  type BackendConfigErrorCode,
   type CommandRequest,
   type CommandResult,
   type CreateUnitArgs,

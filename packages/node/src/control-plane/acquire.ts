@@ -21,6 +21,7 @@ import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./ty
 
 import { mintExecToken } from "../credentials.js";
 import { retryBusy } from "../lease-transactions.js";
+import { invalidConfiguration } from "../node-service-error.js";
 import { type ControlAuth, forbidden, internalError, reply } from "./auth.js";
 import { type Lifecycle, renderLease } from "./leases.js";
 
@@ -38,7 +39,7 @@ export function createExecIssuer(
 ): ExecIssuer {
   SandboxOfferSchema.shape.node.parse(deps.node);
   if (deps.execTokenKey.byteLength < 32)
-    throw new TypeError("Exec token key must contain at least 32 bytes");
+    throw invalidConfiguration("Exec token key must contain at least 32 bytes");
   const key = new Uint8Array(deps.execTokenKey);
   const clients = new Set(
     deps.controlKeys

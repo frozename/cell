@@ -9,6 +9,8 @@ import { SandboxOfferSchema } from "@cell/contract";
 
 import type { AdmissionPriority } from "./admission-catalogue.js";
 
+import { invalidConfiguration } from "./node-service-error.js";
+
 const thermalLevels = ["nominal", "fair", "serious", "critical"] as const;
 const hostFactsSchema = SandboxOfferSchema.shape.host.pick({
   freeDiskGiB: true,
@@ -66,7 +68,7 @@ export function validateThresholds(t: AdmissionThresholds): void {
     maxThermal: t.maxThermal === undefined || thermalLevels.includes(t.maxThermal),
   };
   for (const [name, valid] of Object.entries(checks)) {
-    if (!valid) throw new TypeError(`Invalid admission threshold: ${name}`);
+    if (!valid) throw invalidConfiguration(`Invalid admission threshold: ${name}`);
   }
 }
 

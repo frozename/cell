@@ -4,6 +4,7 @@ import { execPath } from "node:process";
 
 import type { LinuxHelperEntry } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { dependencyHelperSource } from "./dependency-helper-process.js";
 import {
   type HelperFilesystem,
@@ -44,7 +45,10 @@ function helperRuntime(): HelperRuntime {
 }
 
 function sourceLauncher(runtime: HelperRuntime): HelperLauncher {
-  const error = new Error("compiled or bundled host: configure helperEntry");
+  const error = new BackendConfigError(
+    "HELPER_ENTRY_REQUIRED",
+    "compiled or bundled host: configure helperEntry",
+  );
   const { argv0, helperPaths, fs } = runtime;
   if (argv0 === undefined || !isAbsolute(argv0) || argv0.startsWith(bunVirtualPrefix)) throw error;
   const { dependency, workspace } = helperPaths;
@@ -82,10 +86,16 @@ function entryLauncher(
     script === undefined ? undefined : validateHelperFile(script, "script", serviceUid, fs);
 
   if (!runtime.dispatchInstalled())
-    throw new Error("helperEntry requires runCellHelperIfRequested in the host entry");
+    throw new BackendConfigError(
+      "HELPER_DISPATCH_MISSING",
+      "helperEntry requires runCellHelperIfRequested in the host entry",
+    );
   const compiled = main.startsWith(bunVirtualPrefix);
   if (executable !== runningExecutable || (compiled ? script !== undefined : script !== main))
-    throw new Error("helperEntry does not match the running image");
+    throw new BackendConfigError(
+      "HELPER_ENTRY_MISMATCH",
+      "helperEntry does not match the running image",
+    );
 
   const checkExecutable = pinHelperIdentity(validatedExecutable, fs.stat);
   const checkScript =
