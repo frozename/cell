@@ -47,8 +47,10 @@ test("CELL_HELPER_TIMINGS is set on the real Podman test command and nowhere els
   }
   const run = runOf(named(steps, podmanName));
   expect(run).toContain("CELL_HELPER_TIMINGS=1 bun test ./test/linux-real/*.test.ts");
-  expect(run).not.toMatch(/linux-real\/\*\.test\.ts[^\n]*\|\| /);
-  expect(run).toContain("set -o pipefail");
+  expect(run).not.toMatch(/linux-real\/\*\.test\.ts[^\n]*\|\| (?:true|:|exit 0)/);
+  expect(run).not.toContain("pipefail");
+  expect(run).toContain('suite_status="${PIPESTATUS[0]}"');
+  expect(run).toContain('exit "$suite_status"');
   expect(await loadSteps(ROOT, "macOS").then((all) => all.map((step) => step.name))).not.toContain(
     podmanName,
   );
@@ -72,17 +74,27 @@ test("the report and upload steps are Linux-only, non-blocking, bounded and afte
   expect(named(steps, podmanName)["continue-on-error"]).toBeUndefined();
 });
 
-// Kills: an unpinned upload action, an artifact path the report step does not write, or a job budget raised without a reason.
-test("the upload is pinned, reads the report directory, and the job timeout is unchanged", async () => {
+// Kills: an unpinned upload action, an artifact path the report step does not write, the raw stderr log reachable from the upload, or a job budget raised without a reason.
+test("the upload is pinned, names only the generated reports, and the job timeout is unchanged", async () => {
   const { steps, job } = await workflow();
   const upload = named(steps, uploadName);
   expect(upload["uses"]).toMatch(/^actions\/upload-artifact@[0-9a-f]{40}$/);
   expect(upload["with"]).toEqual({
     name: "helper-timings",
-    path: "${{ runner.temp }}/helper-timings",
+    path:
+      [
+        "${{ runner.temp }}/helper-timings/helper-timings.json",
+        "${{ runner.temp }}/helper-timings/helper-timings.md",
+      ].join("\n") + "\n",
     "if-no-files-found": "warn",
   });
-  expect(runOf(named(steps, podmanName))).toContain('timings_dir="$RUNNER_TEMP/helper-timings"');
+  const podman = runOf(named(steps, podmanName));
+  expect(podman).toContain('raw_dir="$RUNNER_TEMP/helper-timings-raw"');
+  expect(podman).not.toContain('"$RUNNER_TEMP/helper-timings"');
+  const report = runOf(named(steps, reportName));
+  expect(report).toContain('"$RUNNER_TEMP/helper-timings-raw/stderr.log" "$timings_dir"');
+  expect(JSON.stringify(upload)).not.toContain("stderr.log");
+  expect(JSON.stringify(upload)).not.toContain("-raw");
   expect(job["timeout-minutes"]).toBe(30);
 });
 
@@ -99,17 +111,23 @@ test("the custom benchmark is gone", async () => {
 /** The tail of the Podman step that runs the suite, executed against a fake `bun`. */
 async function runSuiteTail(
   exitCode: number,
+  sabotage: "none" | "directory-is-file" | "log-is-directory" = "none",
 ): Promise<{ code: number; stderr: string; stdout: string; log: string; env: string }> {
   const directory = await mkdtemp(join(tmpdir(), "cell-timing-ci-"));
   try {
     const run = runOf(named((await workflow()).steps, podmanName));
     const lines = run.split("\n");
-    const first = lines.findIndex((candidate) => candidate.startsWith("timings_dir="));
-    const last = lines.findIndex((candidate) => candidate.endsWith("3>&1"));
+    const first = lines.findIndex((candidate) => candidate.startsWith("raw_dir="));
+    const last = lines.findIndex((candidate) => candidate.startsWith("exit "));
     expect(first).toBeGreaterThan(0);
     expect(last).toBeGreaterThan(first);
     const bin = join(directory, "bin");
     await mkdir(bin);
+    if (sabotage === "directory-is-file")
+      await writeFile(join(directory, "helper-timings-raw"), "");
+    if (sabotage === "log-is-directory") {
+      await mkdir(join(directory, "helper-timings-raw/stderr.log"), { recursive: true });
+    }
     await writeFile(
       join(bin, "bun"),
       `#!/bin/sh\nprintf '%s\\n' "$CELL_HELPER_TIMINGS" > "$RUNNER_TEMP/env"\necho suite-out\necho 'HELPER_TIMING_JSON {}' >&2\necho suite-err >&2\nexit ${String(exitCode)}\n`,
@@ -128,7 +146,10 @@ async function runSuiteTail(
       new Response(child.stderr).text(),
       child.exited,
     ]);
-    const log = await readFile(join(directory, "helper-timings/stderr.log"), "utf8");
+    const log =
+      sabotage === "none"
+        ? await readFile(join(directory, "helper-timings-raw/stderr.log"), "utf8")
+        : "";
     const env = await readFile(join(directory, "env"), "utf8");
     return { code, stderr, stdout, log, env };
   } finally {
@@ -149,3 +170,19 @@ test("the real test step keeps the suite's exit status and output while capturin
   expect(passing.code).toBe(0);
   expect(passing.log).toContain("HELPER_TIMING_JSON {}");
 });
+
+// Kills: a capture failure (log path unusable, directory uncreatable) failing a passing suite, hiding a failing one, or swallowing stderr.
+test.each(["directory-is-file", "log-is-directory"] as const)(
+  "the suite's exit status and stderr survive a capture that cannot write (%s)",
+  async (sabotage) => {
+    const passing = await runSuiteTail(0, sabotage);
+    expect(passing.code).toBe(0);
+    expect(passing.stdout).toBe("suite-out\n");
+    expect(passing.stderr).toContain("suite-err\n");
+    expect(passing.stderr).toContain("HELPER_TIMING_JSON {}\n");
+    expect(passing.env).toBe("1\n");
+    const failing = await runSuiteTail(7, sabotage);
+    expect(failing.code).toBe(7);
+    expect(failing.stderr).toContain("suite-err\n");
+  },
+);
