@@ -401,7 +401,7 @@ test("a fill waits for a timed-out orphan removal child to exit", async (): Prom
         signal: abort.signal,
         trackExit: (exit): void => {
           child.exit = exit;
-          command.trackExit?.(exit);
+          command.trackExit?.(exit, 1);
         },
       });
     },
@@ -453,7 +453,7 @@ test("a fill waits for a timed-out fetch volume removal child to exit", async ()
       if (command.argv[1] !== "remove") return Promise.resolve(commandResult());
       volumeRemovals += 1;
       if (volumeRemovals !== 1) return Promise.resolve(commandResult());
-      command.trackExit?.(exit.promise);
+      command.trackExit?.(exit.promise, 1);
       volumeEntered.resolve(undefined);
       return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
     },
@@ -496,7 +496,7 @@ test("a fill waits for a timed-out single-volume fallback child to exit", async 
         );
       if (command.argv[2] === `${name}-tmp` && singleTmpRemovals === 0) {
         singleTmpRemovals += 1;
-        command.trackExit?.(exit.promise);
+        command.trackExit?.(exit.promise, 1);
         volumeEntered.resolve(undefined);
         return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
       }

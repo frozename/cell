@@ -143,6 +143,7 @@ test("measures CPU usage around the primary command", async () => {
         wrapper,
         "cell-exec",
         "nonce",
+        "",
         "/bin/sh",
         "-c",
         "printf 'usage_usec 5000000\\nlast 1\\n' > \"$1\"",
@@ -168,7 +169,17 @@ test("runs the primary under dash when memory.peak cannot be opened", async () =
       join(root, "absent-dir", "memory.peak"),
     );
     const result = await runPodmanProcess({
-      argv: ["/bin/dash", "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo ran; exit 3"],
+      argv: [
+        "/bin/dash",
+        "-c",
+        wrapper,
+        "cell-exec",
+        "nonce",
+        "",
+        "/bin/sh",
+        "-c",
+        "echo ran; exit 3",
+      ],
       env: { PATH: "/usr/bin:/bin" },
       metricsMarker: "nonce",
       timeoutMs: 3000,
@@ -213,7 +224,7 @@ test("returns promptly after a clean exit without waiting out the relay grace", 
     for (const shell of ["/bin/sh", "/bin/dash"]) {
       await writeFile(sleepLog, "");
       const result = await runPodmanProcess({
-        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "/bin/sh", "-c", "echo hi"],
+        argv: [shell, "-c", wrapper, "cell-exec", "nonce", "", "/bin/sh", "-c", "echo hi"],
         env: { PATH: `${shimDir}:/usr/bin:/bin` },
         metricsMarker: "nonce",
         streamsClosedMarker: "nonce:streams-closed",
@@ -264,6 +275,7 @@ test(
             wrapper,
             "cell-exec",
             "nonce",
+            "",
             "/bin/sh",
             "-c",
             `(sleep ${String(DESCENDANT_HOLD_S)}) & echo hi`,

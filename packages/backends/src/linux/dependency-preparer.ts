@@ -78,14 +78,20 @@ function configuredRegistry(
   };
 }
 
-function fillFailure(error: unknown, signal: AbortSignal): FillOutcome {
+function fillFailure(error: unknown, signal: AbortSignal, closed: boolean): FillOutcome {
   if (error instanceof Error && error.message.startsWith("slot must be retired:")) throw error;
-  if (signal.aborted) return stopped();
+  if (signal.aborted || closed) return stopped();
   return { ok: false, reason: "unavailable", detail: "Dependency fill unavailable" };
 }
 
 function stopped(): FillOutcome {
   return { ok: false, reason: "aborted", detail: "Dependency fill was aborted" };
+}
+
+interface PreparationLease {
+  readonly assertOpen: () => void;
+  readonly assertAvailable: () => void;
+  readonly isCurrent: () => boolean;
 }
 
 export class LinuxDependencies {
@@ -130,13 +136,24 @@ export class LinuxDependencies {
     lifecycle: ContainerLifecycle,
     args: CreateUnitArgs,
     workspace: string,
+    generation: symbol,
     assertAvailable: () => void,
   ): { dependencies?: (assertOpen: () => void) => DependencyPreparer } {
     const registry = this.registry;
     if (registry === undefined) return {};
+    const isCurrent = (): boolean => lifecycle.isCurrentGeneration(args.leaseId, generation);
     return {
-      dependencies: (assertOpen) =>
-        this.preparer(registry, lifecycle, args, workspace, assertOpen, assertAvailable),
+      dependencies: (assertHandleOpen): DependencyPreparer => {
+        const assertOpen = (): void => {
+          assertHandleOpen();
+          if (!isCurrent()) throw new Error("isolation lease is closed");
+        };
+        return this.preparer(registry, lifecycle, args, workspace, {
+          assertOpen,
+          assertAvailable,
+          isCurrent,
+        });
+      },
     };
   }
 
@@ -145,15 +162,15 @@ export class LinuxDependencies {
     lifecycle: ContainerLifecycle,
     args: CreateUnitArgs,
     workspace: string,
-    assertOpen: () => void,
-    assertAvailable: () => void,
+    lease: PreparationLease,
   ): DependencyPreparer {
+    const { assertOpen, assertAvailable } = lease;
     let arch: string | undefined;
     const digest = args.image.slice(args.image.lastIndexOf("@") + 1);
     const exposure = lifecycle.dependencyExposureControls;
     return {
       ...registry,
-      ...dependencyExposure(exposure, this.commands, this.cache, args, workspace, assertOpen),
+      ...dependencyExposure(exposure, this.commands, this.cache, args, workspace, lease),
       fetchPermitted: this.fetcher !== undefined || this.fetchUnit !== undefined,
       get platform(): DependencyPreparer["platform"] {
         if (arch === undefined) throw new Error("Dependency image architecture is unknown");
@@ -168,23 +185,27 @@ export class LinuxDependencies {
         assertAvailable();
         signal.throwIfAborted();
         const result = await runDependencyHelper(this.commands, "inputs", [workspace], { signal });
+        assertOpen();
         if (result.code !== dependencyExit.ok) throw new Error("Dependency inputs unavailable");
         return decodeDependencyInputs(result.stdout);
       },
       checkEntry: async (t, hash, depth): Promise<EntryCheck> => {
         assertOpen();
-        return await this.cache.checkEntry(t, hash, depth);
+        const entry = await this.cache.checkEntry(t, hash, depth, assertOpen);
+        assertOpen();
+        return entry;
       },
       discard: async (t): Promise<void> => {
         assertOpen();
-        await this.cache.discard(t);
+        await this.cache.discard(t, assertOpen);
+        assertOpen();
       },
       fill: async (tuple, inputs, signal): Promise<FillOutcome> => {
         assertOpen();
         if (!exposure.suspended.has(args.leaseId) || exposure.teardown.busy(args.leaseId))
           return { ok: false, reason: "unavailable", detail: "lease not suspended" };
         lifecycle.assertDependencyLease(args.leaseId);
-        return await this.fill(lifecycle, args, tuple, inputs, signal);
+        return await this.fill(lifecycle, { ...args, tuple, inputs, signal }, lease);
       },
     };
   }
@@ -220,50 +241,54 @@ export class LinuxDependencies {
 
   private async fill(
     lifecycle: ContainerLifecycle,
-    args: CreateUnitArgs,
-    tuple: CacheTuple,
-    inputs: ValidatedInputs,
-    signal: AbortSignal,
+    args: Omit<DependencyFetchRequest, "staging">,
+    lease: PreparationLease,
   ): Promise<FillOutcome> {
-    const fetcher = this.fetcher ?? this.defaultFetcher(lifecycle);
-    if (fetcher === undefined) return fetchUnavailable;
+    const { signal, inputs, tuple, leaseId } = args;
+    const assertFill = (): void => {
+      signal.throwIfAborted();
+      lease.assertOpen();
+      if (!lifecycle.fetchOpen(leaseId)) throw new Error("lease not suspended");
+    };
     let staging: string | undefined;
     let cleanupStage = true;
     try {
-      signal.throwIfAborted();
-      const ready = await this.fetchUnit?.ready(lifecycle).then(
-        () => true,
-        () => false,
-      );
-      signal.throwIfAborted();
-      if (ready === false) return fetchUnavailable;
-      staging = await this.cache.stage();
-      const paths = await stageInputs(staging, inputs);
-      signal.throwIfAborted();
-      const outcome = await fetcher({ ...args, tuple, inputs, signal, staging });
+      assertFill();
+      await this.fetchUnit?.ready(lifecycle);
+      assertFill();
+      staging = await this.cache.stage(assertFill);
+      assertFill();
+      const paths = await stageInputs(staging, inputs, assertFill);
+      assertFill();
+      const outcome = await this.fetch({ ...args, staging }, lifecycle, lease.isCurrent);
       signal.throwIfAborted();
       if (!outcome.ok) return outcome;
+      assertFill();
       const result = await this.cache.publish(
         tuple,
         staging,
         paths,
         inputs.members.map(({ path }) => path),
         signal,
+        assertFill,
       );
       cleanupStage = !result.ok;
+      assertFill();
       return result;
     } catch (error) {
-      cleanupStage = !(error instanceof FetchRemovalUnproven);
-      return fillFailure(error, signal);
+      if (error instanceof FetchRemovalUnproven) cleanupStage = false;
+      return fillFailure(error, signal, !lease.isCurrent());
     } finally {
       if (cleanupStage && staging !== undefined) await this.cache.cleanupStage(staging);
     }
   }
 
-  private defaultFetcher(lifecycle: ContainerLifecycle): DependencyFetcher | undefined {
-    const unit = this.fetchUnit;
-    return unit === undefined
-      ? undefined
-      : (request): Promise<DependencyFetchOutcome> => unit.fetch(request, lifecycle);
+  private async fetch(
+    request: DependencyFetchRequest,
+    lifecycle: ContainerLifecycle,
+    isCurrent: () => boolean,
+  ): Promise<DependencyFetchOutcome> {
+    if (this.fetcher !== undefined) return await this.fetcher(request);
+    return (await this.fetchUnit?.fetch(request, lifecycle, isCurrent)) ?? fetchUnavailable;
   }
 }

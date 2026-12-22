@@ -34,8 +34,9 @@ export function dependencyExposure(
   cache: DependencyCache,
   args: CreateUnitArgs,
   workspace: string,
-  assertOpen: () => void,
+  lease: { readonly assertOpen: () => void; readonly isCurrent: () => boolean },
 ): Exposure {
+  const { assertOpen, isCurrent } = lease;
   const { leaseId } = args;
   let mounted: DependencyViews | null = null;
   let bound: readonly string[] = [];
@@ -53,9 +54,12 @@ export function dependencyExposure(
     ctx.lifecycle.assertDependencyLease(leaseId);
   };
   const detach = async (): Promise<void> => {
+    assertOpen();
     if (!ctx.suspended.has(leaseId)) await ctx.lifecycle.detachDependencies(leaseId);
+    assertOpen();
   };
   const reconcile = async (next: readonly string[]): Promise<void> => {
+    assertOpen();
     const retained = new Set(next);
     // Add incoming views before the mountpoint edit so no replacement can bind
     // a member that removal treats as ordinary content. The set is reset to
@@ -77,14 +81,19 @@ export function dependencyExposure(
     next: readonly string[],
   ): Promise<void> => {
     try {
+      assertOpen();
       args.beforeUnitReplacement?.();
-      await ctx.lifecycle.create(args, workspace, sources);
+      assertOpen();
+      await ctx.lifecycle.replaceDependencies(args, workspace, sources);
+      assertOpen();
       await ctx.lifecycle.start(leaseId);
     } catch (error) {
+      assertOpen();
       ctx.lifecycle.retireDependencyLease(leaseId);
       const detail = error instanceof Error ? error.message : "dependency exposure failed";
       throw new Error(`slot must be retired: ${detail}`, { cause: error });
     }
+    assertOpen();
     mounted = views;
     bound = next;
     ctx.managedViews.set(leaseId, new Set(next));
@@ -133,6 +142,6 @@ export function dependencyExposure(
       });
     },
     currentViews: (): DependencyViews | null =>
-      !ctx.lifecycle.hasDependencyLease(leaseId) || ctx.suspended.has(leaseId) ? null : mounted,
+      !isCurrent() || ctx.suspended.has(leaseId) ? null : mounted,
   };
 }

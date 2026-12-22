@@ -4,7 +4,7 @@ import { backendsForPlatform } from "@cell/backends";
 import { runStructuredExec, selectBackend } from "@cell/executor";
 import { afterAll, beforeAll, expect } from "bun:test";
 import { Buffer } from "node:buffer";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -19,7 +19,7 @@ import { verifyLeaseRuntime } from "./lease-runtime-case.js";
 
 const { backend, cleanup, leases, setup, test } = await createBackendFixture();
 
-beforeAll(setup);
+beforeAll(setup, 60_000);
 afterAll(cleanup, 120_000);
 
 const executorLimits = { ...limits, timeoutS: 300 };
@@ -220,21 +220,29 @@ test("selected rootless terminal lease stops one invocation and preserves other 
   expect(proof.result).toMatchObject({ ok: true, result: { rc: 0 }, retireSlot: false });
 }, 60_000);
 
-// Kills: the lease adapter reports an injected stop failure as a reusable terminal slot.
-test("selected rootless terminal lease retires on an unproven invocation stop", async () => {
-  const podmanPath = join(root, "podman-failed-stop");
+// Kills: failed targeted proof and failed recovery leave the terminal lease serving.
+test("selected rootless terminal lease retires when neither targeted stop nor recovery succeeds", async () => {
+  const podmanPath = join(await mkdtemp(join(root, "failed-stop-")), "podman");
   await writeFile(
     podmanPath,
     `#!/bin/sh
-for arg in "$@"; do
-  if [ "$arg" = cell-reap ]; then exit 125; fi
-done
+if [ -f "$0.armed" ]; then
+  for arg in "$@"; do
+    case "$arg" in */cgroup.kill*) exit 125 ;; esac
+  done
+fi
+if [ -f "$0.armed" ] && [ "$5" = stop ]; then
+  /usr/bin/podman "$@" && : > "$0.stopped"
+  exit $?
+fi
+if [ -f "$0.stopped" ] && [ "$5" = start ]; then exit 125; fi
 exec /usr/bin/podman "$@"
 `,
     { mode: 0o755 },
   );
   const unit = await executorLease("executor-stop-failure", "terminal", podmanPath);
   try {
+    await writeFile(`${podmanPath}.armed`, "");
     const run = await disconnectOnReady(unit);
     expect(run.stdout.toString()).toBe("ready");
     expect(run.result).toEqual({
@@ -244,6 +252,10 @@ exec /usr/bin/podman "$@"
       retireSlot: true,
     });
     expect(run.stderr.byteLength).toBe(0);
+    expect(await Bun.file(`${podmanPath}.stopped`).exists()).toBe(true);
+    expect(
+      (await runInLease(unit, "terminal", { execId: "after-failure", argv: ["true"] })).result,
+    ).toMatchObject({ ok: false, error: { code: "unavailable" } });
   } finally {
     await unit.cleanup();
   }

@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
+import {
+  argumentLogged,
+  cleanup,
+  harness,
+  image,
+  limits,
+  rejectionReason,
+  SLEEP_LONG_ENTERED,
+} from "./harness.js";
 
 // Kills: streaming and buffered executions do not share the per-lease duplicate registry.
 test("rejects a duplicate streaming exec id across both paths", async () => {
@@ -38,7 +46,7 @@ test("rejects a duplicate streaming exec id across both paths", async () => {
 
 // Kills: a launched streaming invocation is accepted as stopped before cleanup proves it.
 test("proves cleanup for a launched streaming invocation", async () => {
-  const state = await harness({ runCleanupScript: true, delaySeconds: 1 });
+  const state = await harness({ delaySeconds: 1 });
   try {
     await state.backend.createUnit({ leaseId: "stream-stop", kind: "terminal", limits, image });
     const stream = await state.backend.spawnInStream({
@@ -51,10 +59,9 @@ test("proves cleanup for a launched streaming invocation", async () => {
       limits,
       signal: new AbortController().signal,
     });
-    const started = Date.now();
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
     expect(await state.backend.stopInvocation("stream-stop", "stop")).toBe("proven");
-    expect(Date.now() - started).toBeGreaterThan(500);
-    expect(await readFile(state.argvLog, "utf8")).toContain("cell-reap");
+    expect(await readFile(state.argvLog, "utf8")).toContain("cgroup.kill");
     await Promise.all([
       new Response(stream.stdout).arrayBuffer(),
       new Response(stream.stderr).arrayBuffer(),
@@ -65,9 +72,9 @@ test("proves cleanup for a launched streaming invocation", async () => {
   }
 });
 
-// Kills: streaming child exit leaves the invocation launched and requires a nonexistent marker.
+// Kills: streaming child exit discards the leaf needed to prove cleanup.
 test("marks the streaming invocation exited when its child exits", async () => {
-  const state = await harness({ runCleanupScript: true });
+  const state = await harness();
   try {
     await state.backend.createUnit({ leaseId: "stream-exited", kind: "terminal", limits, image });
     const stream = await state.backend.spawnInStream({

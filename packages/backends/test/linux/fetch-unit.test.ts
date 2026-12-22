@@ -545,7 +545,7 @@ test("a create that survives termination retains its binds until exit and remova
         timeoutMs: 500,
         trackExit: (exit): void => {
           child.exit = exit;
-          command.trackExit?.(exit);
+          command.trackExit?.(exit, 1);
         },
       }),
     removeStage: (path): Promise<void> => rm(path, { recursive: true }),

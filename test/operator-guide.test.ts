@@ -362,3 +362,16 @@ test("the guide documents the readiness exception to fetch shielding", () => {
     expect({ text, present: guide.includes(text) }).toEqual({ text, present: true });
   }
 });
+
+// Kills: describing readiness as proof of targeted stop or omitting where to find the probe detail.
+test("the guide distinguishes backend readiness from targeted stop support", () => {
+  expect(guide).toContain("Readiness alone does not confirm targeted stop support.");
+  expect(guide).toContain("`detail` returned by the Linux backend's `probe()`");
+  expect(guide).toContain("`/proc/sys/kernel/yama/ptrace_scope`");
+});
+
+// Kills: omitting the runtime ptrace policy requirement or its scope for new proofs.
+test("the guide scopes ptrace policy changes to new proofs", () => {
+  expect(guide).toContain("must stay at `1` or higher while the node runs");
+  expect(guide).toContain("a change applies only to new proofs");
+});

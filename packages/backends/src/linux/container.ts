@@ -7,13 +7,13 @@ import type {
   FetchLease,
   OrphanFetchRemovalResult,
 } from "./fetch-unit.js";
+import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
-import { invocationCleanupScript } from "./cleanup.js";
-import { invocationMarker } from "./execution.js";
 import { FetchLifecycle } from "./fetch-lifecycle.js";
+import { cancelPending, completedInvocations, type InvocationState } from "./invocation-state.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
@@ -23,11 +23,13 @@ import {
   sweepOrphanSandboxVolumes,
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
+import {
+  awaitInvocationClients,
+  SCRATCH_CHECK_TIMEOUT_MS,
+  startUnit,
+  stopUnit,
+} from "./unit-restart.js";
 import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
-
-export interface InvocationState {
-  state: "pending" | "launched" | "exited" | "cancelled";
-}
 
 export type RemovalResult =
   { readonly removed: true } | { readonly removed: false; readonly error: Error };
@@ -35,6 +37,7 @@ export type RemovalResult =
 interface ContainerLifecycleDependencies {
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  readonly invocationBoundary?: InvocationBoundary;
   readonly dependencyRoot: string;
   readonly cgroupParentSlice: string | undefined;
   readonly kinds: Map<string, SandboxKind>;
@@ -48,16 +51,6 @@ interface ContainerLifecycleDependencies {
   readonly fetchRemovalWaitMs?: number | undefined;
 }
 
-const CLEANUP_TIMEOUT_MS = 2_000;
-/**
- * A reap's podman start has its own deadline rather than what podman stop leaves of the cleanup
- * deadline: a stop that took nearly all of it would otherwise leave start about a millisecond, and
- * a start that times out retires the lease. Start mounts the unit's storage and tmpfs volumes and
- * chowns their roots, so it gets more room than stop.
- */
-const REAP_START_TIMEOUT_MS = 5_000;
-/** The deadline for the one in-unit exec that proves the scratch mounts after a start. */
-const SCRATCH_CHECK_TIMEOUT_MS = 10_000;
 const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 /** The pause between attempts while a workspace sync holds the unit paused. */
 const SCRATCH_CHECK_RETRY_MS = 50;
@@ -65,7 +58,9 @@ const SCRATCH_CHECK_RETRY_MS = 50;
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchLifecycle: FetchLifecycle;
+  invocationGateSupported = false;
   private readonly closing = new Set<string>();
+  private readonly generations = new Map<string, symbol>();
   /** Each lease's resource limits, for the scratch check after every start. */
   private readonly limits = new Map<string, Resources>();
   /**
@@ -76,7 +71,7 @@ export class ContainerLifecycle implements FetchLease {
   /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
   private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
   /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
-  private readonly scratchGenerations = new Map<string, number>();
+  private readonly scratchGenerations = new Map<string, symbol>();
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
@@ -91,7 +86,37 @@ export class ContainerLifecycle implements FetchLease {
     });
   }
 
-  async create(
+  assertCanCreate(leaseId: string): void {
+    if (this.closing.has(leaseId) || this.dependencies.teardown.busy(leaseId))
+      throw new Error("isolation lease is stopping or closed");
+    if (this.generations.has(leaseId)) throw new Error("isolation unit name conflict");
+  }
+
+  async create(args: CreateUnitArgs, workspace: string): Promise<symbol> {
+    const { leaseId } = args;
+    this.assertCanCreate(leaseId);
+    const generation = Symbol();
+    await this.dependencies.teardown.stop(leaseId, async () => {
+      await this.createContainer(args, workspace);
+      this.generations.set(leaseId, generation);
+    });
+    if (!this.isCurrentGeneration(leaseId, generation))
+      throw new Error("isolation lease is stopping or closed");
+    return generation;
+  }
+
+  // Only suspended replacement preserves the generation, under the teardown queue.
+  async replaceDependencies(
+    args: CreateUnitArgs,
+    workspace: string,
+    views: DependencyBindSources | undefined,
+  ): Promise<void> {
+    if (!this.dependencies.suspended.has(args.leaseId))
+      throw new Error("isolation unit is not suspended for dependency prepare");
+    await this.createContainer(args, workspace, views);
+  }
+
+  private async createContainer(
     args: CreateUnitArgs,
     workspace: string,
     dependencyViews?: DependencyBindSources,
@@ -147,8 +172,12 @@ export class ContainerLifecycle implements FetchLease {
 
   async start(leaseId: string): Promise<void> {
     const container = safeLeaseName(leaseId);
+    const generation = this.generations.get(leaseId);
+    this.dependencies.invocationBoundary?.invalidate(container);
     const started = await this.dependencies.run(this.dependencies.base(["start", container]));
     if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
+    if (this.generations.get(leaseId) !== generation)
+      throw new Error("isolation lease is stopping or closed");
     this.scratchProofs.set(leaseId, this.checkScratchMounts(leaseId, container));
   }
 
@@ -171,11 +200,11 @@ export class ContainerLifecycle implements FetchLease {
   ): Promise<string | undefined> {
     const limits = this.limits.get(leaseId);
     if (limits === undefined) return "the lease's limits are unknown";
-    const generation = (this.scratchGenerations.get(leaseId) ?? 0) + 1;
+    const generation = Symbol();
     this.scratchGenerations.set(leaseId, generation);
     const deadline = Date.now() + SCRATCH_CHECK_TIMEOUT_MS;
     try {
-      for (;;) {
+      while (this.scratchGenerations.get(leaseId) === generation) {
         const checked = await this.dependencies.run(
           this.dependencies.base(scratchCheckArgv(container), {
             timeoutMs: Math.max(deadline - Date.now(), 1),
@@ -195,6 +224,7 @@ export class ContainerLifecycle implements FetchLease {
           ? podmanFailure("Podman scratch mount check", checked).message
           : scratchCheckReason(text(checked.stdout), limits);
       }
+      return undefined;
     } catch (error) {
       return error instanceof Error ? error.message : "Podman scratch mount check failed";
     }
@@ -206,7 +236,8 @@ export class ContainerLifecycle implements FetchLease {
    * lands while this waits replaces the check, and the replacement is awaited instead.
    */
   async assertScratchProven(leaseId: string): Promise<void> {
-    for (;;) {
+    const generation = this.generations.get(leaseId);
+    while (this.generations.get(leaseId) === generation) {
       const proof = this.scratchProofs.get(leaseId);
       if (proof === undefined) return;
       const reason = await proof;
@@ -276,24 +307,58 @@ export class ContainerLifecycle implements FetchLease {
     }
   }
 
+  isCurrentGeneration(leaseId: string, generation: symbol): boolean {
+    return this.generations.get(leaseId) === generation;
+  }
+
+  usesInvocationGate(kind: SandboxKind): boolean {
+    return !needsWholeUnit(kind) && this.invocationGateSupported;
+  }
+
+  assertExecutionOpen(
+    leaseId: string,
+    expectedGeneration?: symbol,
+  ): { readonly generation: symbol; readonly kind: SandboxKind } {
+    this.assertNotRetired(leaseId);
+    const generation = this.generations.get(leaseId);
+    const kind = this.dependencies.kinds.get(leaseId);
+    if (
+      kind === undefined ||
+      generation === undefined ||
+      (expectedGeneration !== undefined && expectedGeneration !== generation) ||
+      this.closing.has(leaseId) ||
+      this.dependencies.teardown.busy(leaseId)
+    )
+      throw new Error("isolation lease is stopping or closed");
+    if (this.dependencies.suspended.has(leaseId))
+      throw new Error("isolation unit is suspended for dependency prepare");
+    return { generation, kind };
+  }
+
   async release(leaseId: string): Promise<void> {
     const container = safeLeaseName(leaseId);
+    this.cancelInvocations(leaseId);
     await this.dependencies.teardown.remove(leaseId, async () => {
       this.closing.add(leaseId);
       await this.dependencies.cancelWorkspaceBatch(leaseId);
+      await this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));
       if (this.fetchLifecycle.fetchRegistered(leaseId)) await this.endFetch(leaseId);
       const removed = await this.remove(container);
       if (!removed.removed) {
         this.dependencies.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
+      await this.provenCleanup(leaseId, () => this.clearInvocationLeaves(leaseId));
+      this.dependencies.invocations.delete(leaseId);
       this.dependencies.kinds.delete(leaseId);
+      this.generations.delete(leaseId);
       this.limits.delete(leaseId);
       this.scratchProofs.delete(leaseId);
       this.scratchGenerations.delete(leaseId);
       this.closing.delete(leaseId);
       this.dependencies.workspaceGate.forget(leaseId);
-      this.dependencies.invocations.delete(leaseId);
+      this.dependencies.suspended.delete(leaseId);
+      this.dependencies.managedViews.delete(leaseId);
     });
   }
 
@@ -314,12 +379,12 @@ export class ContainerLifecycle implements FetchLease {
     );
   }
 
-  beginFetch(leaseId: string): Promise<string> {
-    return this.fetchLifecycle.beginFetch(leaseId);
+  beginFetch(leaseId: string, isCurrent?: () => boolean): Promise<string> {
+    return this.fetchLifecycle.beginFetch(leaseId, isCurrent);
   }
 
-  removeFetchUnit(leaseId: string): Promise<void> {
-    return this.fetchLifecycle.removeFetchUnit(leaseId);
+  removeFetchUnit(leaseId: string, isCurrent?: () => boolean): Promise<void> {
+    return this.fetchLifecycle.removeFetchUnit(leaseId, isCurrent);
   }
 
   createFetchUnit(
@@ -354,41 +419,60 @@ export class ContainerLifecycle implements FetchLease {
     };
   }
 
-  hasDependencyLease(leaseId: string): boolean {
-    return this.dependencies.kinds.has(leaseId);
-  }
-
   retireDependencyLease(leaseId: string): void {
     this.dependencies.retiredLeases.add(leaseId);
   }
 
+  hasDependencyLease(leaseId: string): boolean {
+    return this.dependencies.kinds.has(leaseId);
+  }
+
   assertDependencyLease(leaseId: string): void {
-    if (!this.dependencies.kinds.has(leaseId)) throw new Error("isolation lease is closed");
+    if (!this.hasDependencyLease(leaseId) || this.closing.has(leaseId))
+      throw new Error("isolation lease is closed");
     this.assertNotRetired(leaseId);
     this.fetchLifecycle.assertNoFetch(leaseId);
   }
 
   async detachDependencies(leaseId: string): Promise<void> {
     this.cancelInvocations(leaseId);
+    this.scratchProofs.delete(leaseId);
+    this.scratchGenerations.delete(leaseId);
     this.dependencies.suspended.add(leaseId);
     await this.provenCleanup(leaseId, async () => {
       await this.dependencies.cancelWorkspaceBatch(leaseId);
+      await this.fenceInvocations(leaseId);
       const removed = await this.remove(safeLeaseName(leaseId));
       if (!removed.removed) throw removed.error;
+      await this.clearInvocationLeaves(leaseId);
       this.assertNotRetired(leaseId);
     });
   }
-
   private cancelInvocations(leaseId: string): void {
-    for (const invocation of this.dependencies.invocations.get(leaseId)?.values() ?? []) {
-      if (invocation.state === "pending") invocation.state = "cancelled";
+    this.dependencies.invocationBoundary?.invalidate(safeLeaseName(leaseId));
+    const entries = this.dependencies.invocations.get(leaseId);
+    for (const [id, invocation] of entries ?? []) {
+      cancelPending(entries, id, invocation);
+      invocation.placement?.cancellation.abort();
+      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();
     }
   }
 
-  async reap(leaseId: string): Promise<void> {
+  private async clearInvocationLeaves(leaseId: string): Promise<void> {
+    const { invocations, invocationBoundary } = this.dependencies;
+    await invocationBoundary?.clearAfterReap(invocations.get(leaseId)?.values() ?? []);
+    invocations.set(leaseId, completedInvocations(invocations.get(leaseId) ?? []));
+  }
+
+  private async fenceInvocations(leaseId: string): Promise<void> {
+    const { invocations, invocationBoundary } = this.dependencies;
+    await invocationBoundary?.fence(invocations.get(leaseId)?.values() ?? []);
+  }
+  async reap(leaseId: string, stillCurrent: () => boolean = () => true): Promise<void> {
     const container = safeLeaseName(leaseId);
-    this.cancelInvocations(leaseId);
     await this.dependencies.teardown.stop(leaseId, async () => {
+      if (!stillCurrent()) return;
+      this.cancelInvocations(leaseId);
       if (this.dependencies.suspended.has(leaseId)) {
         this.assertNotRetired(leaseId);
         return;
@@ -407,7 +491,7 @@ export class ContainerLifecycle implements FetchLease {
         }),
       );
       try {
-        await this.restartUnit(container);
+        await this.restartUnit(container, leaseId);
       } catch (error) {
         settle(error instanceof Error ? error.message : "lease reaping failed");
         throw error;
@@ -416,52 +500,72 @@ export class ContainerLifecycle implements FetchLease {
     });
   }
 
-  /** The reap's podman stop and podman start. */
-  private async restartUnit(container: string): Promise<void> {
-    const stopped = await this.dependencies.run(
-      this.dependencies.base(["stop", "--time", "0", container], {
-        timeoutMs: CLEANUP_TIMEOUT_MS,
-        outputMaxBytes: 4096,
-      }),
-    );
-    if (stopped.code !== 0) throw podmanFailure("Podman stop for lease reaping", stopped);
-    const started = await this.dependencies.run(
-      this.dependencies.base(["start", container], {
-        timeoutMs: REAP_START_TIMEOUT_MS,
-        outputMaxBytes: 4096,
-      }),
-    );
-    if (started.code !== 0) throw podmanFailure("Podman start for lease reaping", started);
+  private async restartUnit(container: string, leaseId: string): Promise<void> {
+    await this.fenceInvocations(leaseId);
+    await stopUnit(this.dependencies, container);
+    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))
+      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
+    await this.clearInvocationLeaves(leaseId);
+    await startUnit(this.dependencies, container);
+  }
+
+  private async recoverInvocations(leaseId: string): Promise<void> {
+    const container = safeLeaseName(leaseId);
+    this.cancelInvocations(leaseId);
+    this.scratchGenerations.delete(leaseId);
+    await this.restartUnit(container, leaseId);
+    this.scratchProofs.set(leaseId, this.checkScratchMounts(leaseId, container));
+    await this.assertScratchProven(leaseId);
+    this.assertNotRetired(leaseId);
   }
 
   async stopInvocation(leaseId: string, execId: string): Promise<InvocationStopResult> {
-    const container = safeLeaseName(leaseId);
+    safeLeaseName(leaseId);
     assertValidExecId(execId);
     this.assertNotRetired(leaseId);
     if (needsWholeUnit(this.dependencies.kinds.get(leaseId)))
       throw new Error("lease requires whole-unit stop");
-    const invocation = this.dependencies.invocations.get(leaseId)?.get(execId);
+    const entries = this.dependencies.invocations.get(leaseId);
+    const invocation = entries?.get(execId);
     if (invocation === undefined) throw new Error("unknown exec id");
-    if (invocation.state === "pending") invocation.state = "cancelled";
-    await this.provenCleanup(leaseId, () =>
-      this.dependencies.teardown.stop(leaseId, async () => {
-        if (this.dependencies.suspended.has(leaseId)) {
-          this.assertNotRetired(leaseId);
-          return;
-        }
+    cancelPending(entries, execId, invocation);
+    invocation.placement?.cancellation.abort();
+    await this.dependencies.teardown.stop(leaseId, async () => {
+      if (this.dependencies.invocations.get(leaseId) !== entries) return;
+      this.assertNotRetired(leaseId);
+      if (this.dependencies.suspended.has(leaseId)) return;
+      await this.provenCleanup(leaseId, async () => {
         await this.dependencies.cancelWorkspaceBatch(leaseId);
-        if (invocation.state !== "cancelled")
-          await this.scanInvocation(container, execId, invocation);
-      }),
-    );
+        if (
+          entries?.get(execId) !== invocation ||
+          !invocation.wasLaunched ||
+          invocation.cleaned === true
+        )
+          return;
+        if (await this.tryTargetedStop(invocation)) invocation.cleaned = true;
+        else await this.recoverInvocations(leaseId);
+      });
+    });
     return "proven";
+  }
+  private async tryTargetedStop(invocation: InvocationState): Promise<boolean> {
+    const { invocationBoundary } = this.dependencies;
+    if (invocationBoundary === undefined || invocation.placement === undefined) return false;
+    try {
+      await invocationBoundary.stop(invocation.placement);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async provenCleanup(leaseId: string, operation: () => Promise<void>): Promise<void> {
+    const generation = this.generations.get(leaseId);
     try {
       await operation();
     } catch (error) {
-      this.dependencies.retiredLeases.add(leaseId);
+      if (this.generations.get(leaseId) === generation)
+        this.dependencies.retiredLeases.add(leaseId);
       const detail = error instanceof Error ? error.message : "unknown cleanup failure";
       throw new Error(`slot must be retired: command cleanup could not be proven: ${detail}`, {
         cause: error,
@@ -469,42 +573,17 @@ export class ContainerLifecycle implements FetchLease {
     }
   }
 
-  private assertNotRetired(leaseId: string): void {
-    if (this.dependencies.retiredLeases.has(leaseId))
-      throw new Error("slot must be retired: lease cleanup could not be proven");
+  isRetired(leaseId: string): boolean {
+    return this.dependencies.retiredLeases.has(leaseId);
   }
 
-  private async scanInvocation(
-    container: string,
-    execId: string,
-    invocation: InvocationState,
-  ): Promise<void> {
-    const deadline = Date.now() + CLEANUP_TIMEOUT_MS;
-    const marker = invocationMarker(execId);
-    while (Date.now() < deadline) {
-      const stopped = await this.dependencies.run(
-        this.dependencies.base(
-          [
-            "exec",
-            "--user=1000:1000",
-            container,
-            "/bin/sh",
-            "-c",
-            invocationCleanupScript(),
-            "cell-reap",
-            marker,
-            "/proc",
-            invocation.state === "launched" ? "require" : "",
-          ],
-          { timeoutMs: Math.max(deadline - Date.now(), 1), outputMaxBytes: 4096 },
-        ),
-      );
-      if (stopped.code === 0 && !stopped.timedOut) return;
-      if (stopped.code !== 2 || stopped.timedOut)
-        throw podmanFailure("Podman invocation cleanup", stopped);
-      await Bun.sleep(Math.min(50, Math.max(deadline - Date.now(), 0)));
-    }
-    throw new Error("invocation marker did not become visible before cleanup deadline");
+  retireExecutionLease(leaseId: string): void {
+    this.dependencies.retiredLeases.add(leaseId);
+  }
+
+  private assertNotRetired(leaseId: string): void {
+    if (this.isRetired(leaseId))
+      throw new Error("slot must be retired: lease cleanup could not be proven");
   }
 
   async remove(container: string): Promise<RemovalResult> {

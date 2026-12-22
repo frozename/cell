@@ -3,7 +3,7 @@ interface PendingTeardown {
   removal?: Promise<void>;
 }
 
-/** A queued unit removal is stronger evidence than a competing invocation scan. */
+/** A queued unit removal is stronger evidence than a competing invocation stop. */
 export class LeaseTeardown {
   private readonly pending = new Map<string, PendingTeardown>();
 
@@ -17,7 +17,7 @@ export class LeaseTeardown {
     const stopped = this.enqueue(leaseId, queue, async () => {
       if (queue.removal === undefined) await operation();
     });
-    // Wait for removal outside the queue so it can run after the scan settles.
+    // Wait for removal outside the queue so it can run after the stop settles.
     return stopped.then(
       () => queue.removal,
       (error: unknown) => {

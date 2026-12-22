@@ -136,9 +136,14 @@ export class FetchLifecycle {
     return claim;
   }
 
-  private async acquireFetchRemoval(leaseId: string): Promise<FetchRemovalClaim> {
+  private async acquireFetchRemoval(
+    leaseId: string,
+    isCurrent: () => boolean = () => true,
+  ): Promise<FetchRemovalClaim> {
     const deadline = Date.now() + this.removalWaitMs;
     for (;;) {
+      // The wait below can outlive the caller's lease; a successor owns the unit name by then.
+      if (!isCurrent()) throw new Error("isolation lease is closed");
       const active = this.fetchRemovalReservations.get(leaseId);
       if (active?.blocked === true)
         throw new Error("dependency fetch unit cleanup could not be proven");
@@ -152,11 +157,11 @@ export class FetchLifecycle {
     }
   }
 
-  async beginFetch(leaseId: string): Promise<string> {
+  async beginFetch(leaseId: string, isCurrent: () => boolean = () => true): Promise<string> {
     const name = fetchUnitName(leaseId);
     const deadline = Date.now() + this.removalWaitMs;
     for (;;) {
-      if (!this.options.open(leaseId)) throw new Error("isolation lease is closed");
+      if (!isCurrent() || !this.options.open(leaseId)) throw new Error("isolation lease is closed");
       if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
       const active = this.fetchRemovalReservations.get(leaseId);
       if (active === undefined) {
@@ -170,9 +175,12 @@ export class FetchLifecycle {
     }
   }
 
-  async removeFetchUnit(leaseId: string): Promise<void> {
-    const claim = await this.acquireFetchRemoval(leaseId);
+  async removeFetchUnit(leaseId: string, isCurrent?: () => boolean): Promise<void> {
+    const unit = this.fetchUnits.get(leaseId);
+    const claim = await this.acquireFetchRemoval(leaseId, isCurrent);
     try {
+      if (isCurrent?.() === false || unit === undefined || this.fetchUnits.get(leaseId) !== unit)
+        throw new Error("isolation lease is closed");
       await this.removeFetchUnitExclusive(leaseId, claim);
     } finally {
       claim.release();

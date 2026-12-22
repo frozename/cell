@@ -1,8 +1,14 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
-import { argumentLogged, cleanup, harness, image, rejectionReason } from "./harness.js";
+import {
+  argumentLogged,
+  cleanup,
+  harness,
+  image,
+  rejectionReason,
+  SLEEP_LONG_ENTERED,
+} from "./harness.js";
 
 // The backend deadline runs the same cleanup an abort does, so these tests keep it far beyond
 // the fake's delay: only the abort signal can stop the exec early.
@@ -34,7 +40,7 @@ async function abortOnceLaunched(
     (): "settled" => "settled",
     (): "settled" => "settled",
   );
-  const launched = argumentLogged(argvLog, "sleep-long", stopPolling.signal).then(
+  const launched = argumentLogged(argvLog, SLEEP_LONG_ENTERED, stopPolling.signal).then(
     (): "launched" => "launched",
   );
   try {
@@ -53,11 +59,11 @@ async function abortOnceLaunched(
 
 // Kills: the abort signal is not passed to the subprocess, so the exec runs to completion and only
 // the afterExit cleanup (or the backend deadline) stops it; or an abort kills earlier terminal
-// work or omits ancestry checks for detached invocation descendants.
+// work or omits leaf removal after proving the stop.
 test(
   "stops only the aborted invocation for terminal units",
   async () => {
-    const state = await harness({ delaySeconds: fakeDelaySeconds, runCleanupScript: true });
+    const state = await harness({ sleepLongGate: true });
     try {
       await state.backend.createUnit({
         leaseId: "unit-abort",
@@ -83,11 +89,8 @@ test(
       expect(result.timedOut).toBe(false);
       expect(result.stdout.byteLength).toBe(0);
       const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
-      expect(argv).toContain("cell-reap");
-      expect(argv).toContain(`cell-exec-${createHash("sha256").update("abort-inv").digest("hex")}`);
-      expect(argv.some((argument) => argument.includes('members=""'))).toBe(true);
-      expect(argv.some((argument) => argument.includes("parent=$2"))).toBe(true);
-      expect(argv.some((argument) => argument.endsWith("exit 0"))).toBe(true);
+      expect(argv.some((arg) => arg.includes("cgroup.kill"))).toBe(true);
+      expect(argv.some((arg) => arg.startsWith("rmdir --"))).toBe(true);
       expect(argv).not.toContain("stop");
     } finally {
       await cleanup(state.root);
@@ -97,12 +100,15 @@ test(
 );
 
 // Kills: the abort signal is not passed to the subprocess, so the retirement only follows once the
-// exec exits by itself; or cleanup exit 127 is treated as an ordinary Podman failure instead of
-// retiring the slot.
+// exec exits by itself; or failed recovery after a cleanup exit 127 leaves the slot serving.
 test(
-  "retires a terminal slot when Podman cleanup tooling is missing",
+  "retires a terminal slot when targeted cleanup and whole-unit recovery fail",
   async () => {
-    const state = await harness({ cleanupToolMissing: true, delaySeconds: fakeDelaySeconds });
+    const state = await harness({
+      cleanupToolMissing: true,
+      reapFailure: true,
+      sleepLongGate: true,
+    });
     try {
       await state.backend.createUnit({
         leaseId: "unit-retire",

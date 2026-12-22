@@ -163,8 +163,9 @@ export class DependencyCache {
     return join((await this.layout()).entries, ...checkedAddress(t));
   }
 
-  async stage(): Promise<string> {
+  async stage(assertOpen: () => void = () => undefined): Promise<string> {
     const { staging } = await this.layout();
+    assertOpen();
     const path = join(staging, randomBytes(16).toString("hex"));
     await confinedIO(staging, path, mkdir, { mode: 0o700, recursive: false });
     return path;
@@ -188,6 +189,7 @@ export class DependencyCache {
     t: CacheTuple,
     manifestSha256: string,
     depth: "fast" | "full",
+    assertOpen: () => void = () => undefined,
   ): Promise<EntryCheck> {
     let entry: string;
     try {
@@ -198,6 +200,7 @@ export class DependencyCache {
     }
     const { root } = await this.layout();
     const fast = await this.fastCheck(root, entry, manifestSha256);
+    assertOpen();
     if (fast !== "valid") {
       this.verified.delete(entry);
       return fast;
@@ -205,6 +208,7 @@ export class DependencyCache {
     if (depth === "fast" && this.verified.has(entry)) return "valid";
     this.verified.delete(entry);
     const { code } = await runDependencyHelper(this.commands, "verify", [entry]);
+    assertOpen();
     if (code === dependencyExit.ok) {
       this.verified.add(entry);
       return "valid";
@@ -257,10 +261,11 @@ export class DependencyCache {
     }
   }
 
-  async discard(t: CacheTuple): Promise<void> {
+  async discard(t: CacheTuple, assertOpen: () => void = () => undefined): Promise<void> {
     const entry = await this.entry(t);
-    this.verified.delete(entry);
     const { trash } = await this.layout();
+    assertOpen();
+    this.verified.delete(entry);
     const { code } = await runDependencyHelper(this.commands, "discard", [entry, trash]);
     if (code !== dependencyExit.ok) throw new Error("Dependency cache discard unavailable");
   }
@@ -294,10 +299,12 @@ export class DependencyCache {
     paths: string[],
     members: string[],
     signal: AbortSignal,
+    assertOpen: () => void = () => undefined,
   ): Promise<FillOutcome> {
     const entry = await this.entry(t);
-    this.verified.delete(entry);
     const { trash } = await this.layout();
+    assertOpen();
+    this.verified.delete(entry);
     const result = await runDependencyHelper(
       this.commands,
       "publish",
@@ -375,9 +382,14 @@ function publishResult(stdout: Uint8Array): FillOutcome {
   return { ok: true, manifestSha256, bytes, inodes };
 }
 
-export async function stageInputs(staging: string, inputs: ValidatedInputs): Promise<string[]> {
+export async function stageInputs(
+  staging: string,
+  inputs: ValidatedInputs,
+  assertOpen: () => void,
+): Promise<string[]> {
   const tree = join(staging, "tree");
   await confinedIO(staging, tree, mkdir, { mode: 0o700, recursive: false });
+  assertOpen();
   await confinedIO(staging, join(staging, "cache"), mkdir, { mode: 0o700, recursive: false });
   const files = new Map<string, Uint8Array>([
     ["bun.lock", inputs.lockfile.bytes],
@@ -393,7 +405,9 @@ export async function stageInputs(staging: string, inputs: ValidatedInputs): Pro
   }
   for (const [path, bytes] of files) {
     const leaf = join(tree, path);
+    assertOpen();
     await confinedIO(staging, dirname(leaf), mkdir, { recursive: true, mode: 0o700 });
+    assertOpen();
     await confinedIO(tree, leaf, writeFile, bytes, { flag: "wx", mode: 0o600 });
   }
   return [...files.keys()];

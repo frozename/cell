@@ -23,9 +23,13 @@ export function execCommand(
   baseEnvironment: Readonly<Record<string, string>>,
   envAllowlist: ReadonlySet<string>,
   envFile: string,
-): Pick<StreamCommandRequest, "argv" | "env" | "metricsMarker" | "streamsClosedMarker"> {
+  gated: boolean,
+): Pick<StreamCommandRequest, "argv" | "env" | "metricsMarker" | "streamsClosedMarker"> & {
+  leafName: string;
+} {
   const cwd = validateSpawnArgs(args, envAllowlist);
   const metricsMarker = `cell-metrics-${randomUUID()}`;
+  const leafName = gated ? `invoke-${randomUUID()}` : "";
   const argv = [
     "exec",
     ...(args.stdin === null ? [] : ["--interactive"]),
@@ -47,9 +51,16 @@ export function execCommand(
     EXEC_WRAPPER,
     "cell-exec",
     metricsMarker,
+    leafName,
     ...args.argv,
   );
-  return { argv, env, metricsMarker, streamsClosedMarker: `${metricsMarker}:streams-closed` };
+  return {
+    argv,
+    env,
+    leafName,
+    metricsMarker,
+    streamsClosedMarker: `${metricsMarker}:streams-closed`,
+  };
 }
 
 function validateSpawnArgs(args: ExecutionArgs, envAllowlist: ReadonlySet<string>): string {

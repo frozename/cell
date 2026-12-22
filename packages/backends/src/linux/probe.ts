@@ -49,6 +49,7 @@ import {
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
 interface ProbeOptions {
+  readonly probeInvocation: (unit: string) => Promise<string | undefined>;
   readonly images: ReadonlySet<string>;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
@@ -262,9 +263,12 @@ export class LinuxProbe {
       };
     }
     let inspectionProblem: string | undefined;
+    let invocationProblem: string | undefined;
     let cleanupFailure: Error | undefined;
     try {
       inspectionProblem = await this.inspectProbeUnit(unit, workspace, limits);
+      if (inspectionProblem === undefined)
+        invocationProblem = await this.options.probeInvocation(unit);
     } finally {
       const removedUnit = await this.options.remove(unit);
       const removedWorkspace = await this.options.removeProbeWorkspace(workspace);
@@ -273,7 +277,13 @@ export class LinuxProbe {
         inspectionProblem ??= cleanupFailure?.message ?? "Podman probe cleanup failed";
     }
     return inspectionProblem === undefined
-      ? { available: true, detail: "rootless Podman with cgroup v2" }
+      ? {
+          available: true,
+          detail:
+            invocationProblem === undefined
+              ? "rootless Podman with cgroup v2"
+              : `rootless Podman with cgroup v2; invocation isolation unavailable: ${invocationProblem.slice(0, 2048)}`,
+        }
       : { available: false, detail: inspectionProblem.slice(0, 4096) };
   }
 
@@ -447,6 +457,7 @@ export class LinuxProbe {
           EXEC_WRAPPER,
           "cell-exec",
           "cell-probe-stdin",
+          "",
           "/bin/sh",
           "-c",
           "command -v cat >/dev/null && command -v sleep >/dev/null && exec /bin/cat",
