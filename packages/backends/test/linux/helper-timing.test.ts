@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createHelperLauncher } from "#linux-backend";
 import {
   type HelperTiming,
+  helperTimingsActive,
   helperTimingSinkFromEnv,
   timedHelperSpawn,
   withHelperTimings,
@@ -14,6 +15,12 @@ import {
 import { stubRuntime } from "./helper-test-runtime.js";
 
 type HelperLauncher = ReturnType<typeof createHelperLauncher>;
+
+// The pending list is module-global: a test that builds a timed argv and never spawns it leaves an
+// entry behind for every later test in the same process, including other files.
+afterEach(() => {
+  expect(helperTimingsActive()).toBe(false);
+});
 
 function fixedLauncher(): HelperLauncher {
   return { argv: (kind, action, args) => ["unshare", "--", kind, action, ...args] };
@@ -131,19 +138,34 @@ test("one built argv is reported for one spawn only", async () => {
 });
 
 // Kills: a timed launcher changing the argv, mis-measuring the span of argv(), or reporting before any spawn.
-test("a sink sees the argv() span only after the spawn and the argv is unchanged", () => {
+test("a sink sees the argv() span only after the spawn and the argv is unchanged", async () => {
   const seen: HelperTiming[] = [];
+  const done = Promise.withResolvers<undefined>();
   const ticks = [100, 107.5];
   const launcher = withHelperTimings(
     fixedLauncher(),
-    (timing) => seen.push(timing),
-    () => ticks.shift() ?? Number.NaN,
+    (timing) => {
+      seen.push(timing);
+      done.resolve(undefined);
+    },
+    () => ticks.shift() ?? 110,
   );
-  expect(launcher.argv("workspace", "pending", ["a", "b"])).toEqual(
-    fixedLauncher().argv("workspace", "pending", ["a", "b"]),
-  );
+  const argv = launcher.argv("workspace", "pending", ["a", "b"]);
+  expect(argv).toEqual(fixedLauncher().argv("workspace", "pending", ["a", "b"]));
   expect(ticks).toEqual([]);
   expect(seen).toEqual([]);
+  const child = timedHelperSpawn(argv, () => ({
+    stdout: new ReadableStream<Uint8Array>({
+      start: (controller): void => {
+        controller.close();
+      },
+    }),
+    exited: Promise.resolve(0),
+  }));
+  expect(seen).toEqual([]);
+  await new Response(child.stdout).text();
+  await done.promise;
+  expect(seen.map(({ identityCheckMs }) => identityCheckMs)).toEqual([7.5]);
 });
 
 // Kills: recording a timing, or swallowing the error, when the identity check fails.
