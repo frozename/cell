@@ -106,6 +106,8 @@ missed history.
 | [`maxStreamS`](../packages/node/src/control-plane/types.ts)            | Optional maximum lifetime of one event stream, in seconds.                                                         |
 | [`maxStreamsPerClient`](../packages/node/src/control-plane/types.ts)   | Concurrent event streams per client before `TOO_MANY_REQUESTS`. The default is 8.                                  |
 
+Sync-apply reservations are wire-byte reservations. The node data plane buffers a body once, hands ownership of that buffer to archive parsing, and keeps file payloads as views of the single copy through validation and the installation handoff; archives supplied through the public in-process API are still defensively copied. Reference local peak-RSS growth was about 1.01x the 64 MiB body and 1.001x the opt-in 512 MiB body, so no additional body-copy multiplier is needed in the reservation.
+
 ### Admission keys
 
 `admission` is the nested object on `NodeServiceDependencies`. The node supplies `databasePath`, `epochSeconds`, `snapshot` and `activeLeaseCount` itself, so they are not configurable here. Provide measured gate inputs, not a verdict: the node owns the thresholds and the acquire queue.

@@ -22,6 +22,7 @@ import {
   validateArchive,
   validateDesiredManifest,
 } from "./sync-input.js";
+import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
 export {
@@ -247,15 +248,29 @@ export class WorkspaceSync {
     if (bytes > maxArchiveWireBytes) throw new SyncQuota();
   }
 
+  private async canonicalReaderArchive(
+    reader: ArchiveReader,
+    signal: AbortSignal,
+    leaseState: () => LeaseState,
+  ): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
+    const owned = transferOwnedArchive(reader, signal);
+    if (owned !== undefined) {
+      const archive = await this.untilTermination(owned, signal);
+      this.checkLease(leaseState, signal);
+      return archive;
+    }
+    const archive: unknown = await this.untilTermination(reader.read(signal), signal);
+    this.checkLease(leaseState, signal);
+    return canonicalArchive(archive);
+  }
+
   private async readArchive(
     reader: ArchiveReader,
     signal: AbortSignal,
     leaseState: () => LeaseState,
     bytes: number,
   ): Promise<ArchiveEntry[]> {
-    const archive: unknown = await this.untilTermination(reader.read(signal), signal);
-    this.checkLease(leaseState, signal);
-    const canonical = canonicalArchive(archive);
+    const canonical = await this.canonicalReaderArchive(reader, signal, leaseState);
     if (!Number.isSafeInteger(canonical.bytes) || canonical.bytes < 0) reject();
     if (canonical.bytes > maxArchiveWireBytes) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();

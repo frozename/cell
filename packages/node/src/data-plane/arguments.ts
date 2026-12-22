@@ -10,7 +10,7 @@ import {
   ProbeRequestSchema,
   type RequestHeader,
 } from "@cell/contract";
-import { type ArchiveEntry, SyncQuota, SyncReject, TarArchiveReader } from "@cell/executor";
+import { type ArchiveReader, SyncQuota, SyncReject, TarArchiveReader } from "@cell/executor";
 
 import type { DataPlaneExecRequest, DataPlaneLease, DataPlaneStructuredRequest } from "./types.js";
 
@@ -23,7 +23,7 @@ export type ParsedArgs =
   | { verb: "sync-plan"; args: { manifest: unknown[] } }
   | Extract<DataPlaneStructuredRequest, { verb: "prepare" }>
   | DataPlaneExecRequest
-  | { verb: "sync-apply"; args: SyncApply["args"]; entries: readonly ArchiveEntry[] | undefined };
+  | { verb: "sync-apply"; args: SyncApply["args"]; archive: ArchiveReader | undefined };
 
 type Failure = "reject" | "quota";
 const maxInlineBytes = 1024 * 1024;
@@ -119,7 +119,7 @@ function syncArgs(
   }
   const parsed = parseSyncApplyWireArgs(args);
   if (parsed === undefined) return "reject";
-  return parsed.bytes > transferLimit(lease) ? "quota" : { verb, args: parsed, entries: undefined };
+  return parsed.bytes > transferLimit(lease) ? "quota" : { verb, args: parsed, archive: undefined };
 }
 
 function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failure {
@@ -155,20 +155,15 @@ function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failu
   }
 }
 
-async function* archiveSource(bytes: Uint8Array): AsyncIterable<Uint8Array> {
-  await Promise.resolve();
-  yield bytes;
-}
-
 async function inspectArchive(
   args: Extract<ParsedArgs, { verb: "sync-apply" }>,
   body: Uint8Array,
   lease: DataPlaneLease,
 ): Promise<ParsedArgs | Failure | "archiveQuota"> {
   try {
-    const { entries } = await new TarArchiveReader(archiveSource(body)).read();
-    const expanded = entries.reduce((sum, entry) => sum + entry.size, 0);
-    return expanded > transferLimit(lease) ? "quota" : { ...args, entries };
+    const archive = TarArchiveReader.takingOwnershipOf(body);
+    const inspected = await archive.inspectOwned();
+    return inspected.expandedBytes > transferLimit(lease) ? "quota" : { ...args, archive };
   } catch (error) {
     if (error instanceof SyncQuota) return "archiveQuota";
     // Archive policy runs after workspace admission, unlike byte framing and quota checks.

@@ -1,4 +1,5 @@
 import { type DataPlaneErrorCode, decodeDataPlaneError } from "@cell/contract";
+import { TarArchiveReader } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import type { DataPlaneVerbHandlers } from "../src/index.js";
@@ -359,11 +360,11 @@ test("sync validates finite framing and applies archive policy only after worksp
     ready: false,
     handlers: {
       structured(value) {
-        expect(value).toEqual({
+        expect(value).toMatchObject({
           verb: "sync-apply",
           args: { planId: "plan", bytes: 1024 },
-          entries: [],
         });
+        if (value.verb === "sync-apply") expect(value.archive).toBeInstanceOf(TarArchiveReader);
         return Promise.resolve({ ok: true, reply: { applied: 0, bytes: 1024 } });
       },
     },

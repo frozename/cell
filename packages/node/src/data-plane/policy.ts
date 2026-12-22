@@ -184,9 +184,9 @@ export async function applyPolicy(input: {
         : failure(errors.policy);
     }
     case "sync-apply":
-      return args.entries === undefined
+      return args.archive === undefined
         ? failure(errors.policy)
-        : await structured({ ...args, entries: args.entries }, context, handlers);
+        : await structured({ ...args, archive: args.archive }, context, handlers);
     case "exec":
     case "run":
       return await execute(args, context, handlers, output);

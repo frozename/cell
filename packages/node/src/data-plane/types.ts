@@ -15,7 +15,7 @@ import type {
   SyncPlanResponse,
   Toolchains,
 } from "@cell/contract";
-import type { ArchiveEntry, ExecOptions } from "@cell/executor";
+import type { ArchiveReader, ExecOptions } from "@cell/executor";
 
 import type { ExecLeaseBinding } from "../credentials.js";
 
@@ -77,7 +77,7 @@ export interface DataPlaneLeaseStore {
 type Args<T> = T extends { verb: infer V; args: infer A } ? { verb: V; args: A } : never;
 export type DataPlaneStructuredRequest =
   | Args<SyncPlanRequest | PrepareRequest | GcRequest>
-  | (Args<SyncApplyRequest> & { readonly entries: readonly ArchiveEntry[] });
+  | (Args<SyncApplyRequest> & { readonly archive: ArchiveReader });
 
 type StructuredReply = SyncPlanResponse | SyncApplyResponse | PrepareResponse | GcResponse;
 type Result<T> =

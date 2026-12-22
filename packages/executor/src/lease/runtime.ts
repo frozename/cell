@@ -27,6 +27,7 @@ import { runPrepare } from "../prepare/run.js";
 import { classifyInspection } from "../workspace/inspection.js";
 import {
   type ArchiveEntry,
+  type ArchiveReader,
   type LeaseState,
   SyncLeaseInvalid,
   SyncPreempted,
@@ -72,6 +73,14 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
 
 export type LeaseRuntimeResult<T> =
   { readonly ok: true; readonly reply: T } | { readonly ok: false; readonly error: DataPlaneError };
+
+type SyncApplyFields = { readonly planId: string; readonly bytes: number };
+export type LeaseRuntimeSyncApplyInput = SyncApplyFields & {
+  readonly entries: readonly ArchiveEntry[];
+};
+export type LeaseRuntimeOwnedSyncApplyInput = SyncApplyFields & {
+  readonly archive: ArchiveReader;
+};
 
 function failed(error: DataPlaneError): { ok: false; error: DataPlaneError } {
   return { ok: false, error };
@@ -410,11 +419,23 @@ export class LeaseRuntime {
     return sync.plan(this.options.leaseId, this.leaseState, desired, entries, stale);
   }
 
-  syncApply(input: {
-    readonly planId: string;
-    readonly bytes: number;
-    readonly entries: readonly ArchiveEntry[];
-  }): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
+  syncApply(input: LeaseRuntimeSyncApplyInput): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
+    return this.syncApplyArchive(input, {
+      read: () => Promise.resolve({ bytes: input.bytes, entries: input.entries }),
+    });
+  }
+
+  /** The node's data plane hands over an archive it owns; other readers keep WorkspaceSync's defensive copy. */
+  syncApplyOwnedArchive(
+    input: LeaseRuntimeOwnedSyncApplyInput,
+  ): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
+    return this.syncApplyArchive(input, input.archive);
+  }
+
+  private syncApplyArchive(
+    input: SyncApplyFields,
+    archive: ArchiveReader,
+  ): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
     const { sync } = this;
     const refusal = this.conflict();
     if (refusal !== undefined || sync === undefined) {
@@ -422,7 +443,7 @@ export class LeaseRuntime {
     }
     return this.run(async () => {
       try {
-        const { planId, bytes, entries } = input;
+        const { planId, bytes } = input;
         const dependencies = this.unit?.dependencies;
         const views = dependencies?.currentViews();
         if (views !== null && views !== undefined && views.members.length > 0) {
@@ -435,9 +456,7 @@ export class LeaseRuntime {
           this.lifetime.signal,
           planId,
           bytes,
-          {
-            read: () => Promise.resolve({ bytes, entries }),
-          },
+          archive,
         );
         this.inspectedWanted = undefined;
         const ended = this.leaseError();
