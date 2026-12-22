@@ -29,6 +29,96 @@ import { buildCliAcquire, buildCliExec, mapCliClass, parseHello } from "./wire.j
 type LocalClient = Awaited<ReturnType<RunClientDependencies["readLocal"]>>;
 type DataClient = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 
+export type RunClientOutcome = {
+  readonly rc: number;
+  readonly deferReason: DeferReason | undefined;
+  /** Exact text successfully written to the stdout sink, truncated to a UTF-8 prefix of at most 16 MiB. */
+  readonly stdout: string;
+  /** Exact text successfully written to the stderr sink, truncated to a UTF-8 prefix of at most 16 MiB. */
+  readonly stderr: string;
+  readonly stdoutTruncated: boolean;
+  readonly stderrTruncated: boolean;
+};
+
+// The copy adds no new order of memory exposure beyond the largest protocol line the client already accepts.
+const outcomeCaptureBytes = 16 * 1024 * 1024;
+
+type Utf8Prefix = { readonly text: string; readonly bytes: number };
+type StreamCapture = {
+  readonly append: (text: string) => void;
+  readonly text: () => string;
+  readonly truncated: () => boolean;
+};
+type OutputCapture = {
+  readonly sinks: Pick<RunClientDependencies, "writeStdout" | "writeStderr">;
+  readonly outcome: (rc: number, deferReason: DeferReason | undefined) => RunClientOutcome;
+};
+
+function utf8Unit(text: string, index: number): { readonly bytes: number; readonly units: number } {
+  const code = text.charCodeAt(index);
+  if (code <= 0x7f) return { bytes: 1, units: 1 };
+  if (code <= 0x7ff) return { bytes: 2, units: 1 };
+  if (code >= 0xd800 && code <= 0xdbff) {
+    const next = text.charCodeAt(index + 1);
+    if (next >= 0xdc00 && next <= 0xdfff) return { bytes: 4, units: 2 };
+  }
+  return { bytes: 3, units: 1 };
+}
+
+function utf8Prefix(text: string, limit: number): Utf8Prefix {
+  let bytes = 0;
+  let index = 0;
+  while (index < text.length) {
+    const unit = utf8Unit(text, index);
+    if (bytes + unit.bytes > limit) break;
+    bytes += unit.bytes;
+    index += unit.units;
+  }
+  return { text: text.slice(0, index), bytes };
+}
+
+function boundedStreamCapture(): StreamCapture {
+  const parts: string[] = [];
+  let bytes = 0;
+  let truncated = false;
+  return {
+    append(text: string): void {
+      if (truncated || text.length === 0) return;
+      const prefix = utf8Prefix(text, outcomeCaptureBytes - bytes);
+      if (prefix.text.length > 0) parts.push(prefix.text);
+      bytes += prefix.bytes;
+      if (prefix.text.length !== text.length) truncated = true;
+    },
+    text: (): string => parts.join(""),
+    truncated: (): boolean => truncated,
+  };
+}
+
+function captureOutputWrites(deps: RunClientDependencies): OutputCapture {
+  const stdout = boundedStreamCapture();
+  const stderr = boundedStreamCapture();
+  return {
+    sinks: {
+      writeStdout: (text: string): void => {
+        deps.writeStdout(text);
+        stdout.append(text);
+      },
+      writeStderr: (text: string): void => {
+        deps.writeStderr(text);
+        stderr.append(text);
+      },
+    },
+    outcome: (rc: number, deferReason: DeferReason | undefined): RunClientOutcome => ({
+      rc,
+      deferReason,
+      stdout: stdout.text(),
+      stderr: stderr.text(),
+      stdoutTruncated: stdout.truncated(),
+      stderrTruncated: stderr.truncated(),
+    }),
+  };
+}
+
 /** Sanitize first: stripping a sequence can expose a marker prefix at the start of a line. */
 function neutralizeOutput(text: string): string {
   const clean = createTerminalSanitizer().write(text);
@@ -53,10 +143,16 @@ function writeOutput(
   if (emitted.length > 0 || suffix.length > 0) deps.writeStderr(emitted + suffix);
 }
 
+function failureReason(error: unknown): DeferReason {
+  const typed = error instanceof DeferError ? error : undefined;
+  return (
+    typed?.reason ?? (error instanceof ContractMismatchError ? "ContractMismatch" : "client_error")
+  );
+}
+
 function reportFailure(error: unknown, deps: RunClientDependencies): 75 {
   const typed = error instanceof DeferError ? error : undefined;
-  const reason =
-    typed?.reason ?? (error instanceof ContractMismatchError ? "ContractMismatch" : "client_error");
+  const reason = failureReason(error);
   try {
     writeOutput(
       deps,
@@ -328,16 +424,31 @@ async function run(options: ClientOptions, deps: RunClientDependencies): Promise
   return await runWithLease(acquired, options, local, deps);
 }
 
+/**
+ * Execute one embedder-selected candidate while copying the bounded sink payloads into the result.
+ * The embedder's candidate loop must not write cache markers.
+ */
+export async function runClientOutcome(
+  argv: readonly string[],
+  deps: RunClientDependencies,
+): Promise<RunClientOutcome> {
+  const capture = captureOutputWrites(deps);
+  let capturedDeps = deps;
+  try {
+    capturedDeps = { ...deps, ...capture.sinks };
+    const options = parseClientOptions(argv);
+    if (options === undefined) return capture.outcome(64, undefined);
+    return capture.outcome(await run(options, capturedDeps), undefined);
+  } catch (error: unknown) {
+    const deferReason = failureReason(error);
+    return capture.outcome(reportFailure(error, capturedDeps), deferReason);
+  }
+}
+
 /** Execute one embedder-selected candidate; the embedder's candidate loop must not write cache markers. */
 export async function runClient(
   argv: readonly string[],
   deps: RunClientDependencies,
 ): Promise<number> {
-  try {
-    const options = parseClientOptions(argv);
-    if (options === undefined) return 64;
-    return await run(options, deps);
-  } catch (error: unknown) {
-    return reportFailure(error, deps);
-  }
+  return (await runClientOutcome(argv, deps)).rc;
 }

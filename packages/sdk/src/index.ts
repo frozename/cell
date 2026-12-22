@@ -16,7 +16,7 @@ export * from "./exit.js";
 
 export { decodeWireJson } from "./json.js";
 
-export { runClient } from "./run-client.js";
+export { runClient, runClientOutcome, type RunClientOutcome } from "./run-client.js";
 export { createTerminalSanitizer, type TerminalSanitizer } from "./terminal-sanitizer.js";
 
 export * from "./version.js";

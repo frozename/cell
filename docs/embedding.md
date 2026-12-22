@@ -190,6 +190,15 @@ available, or 124 with the verified timeout marker for a remote timeout. A child
 does not acquire a synthetic marker. See [§5 and §5.1](contracts/sandbox-v1.md#5-client-cli-exit-and-stderr-contract)
 for marker bytes and interpretation.
 
+`runClientOutcome(argv, deps)` runs the same single-candidate protocol and invokes the configured
+output sinks at the same points, but resolves to `RunClientOutcome`. Its `rc` is the exit code above,
+`deferReason` is the classified defer reason or `undefined` for usage and authoritative child results,
+and `stdout` and `stderr` are copies of the text successfully written to those sinks (including CLI cache, defer and
+timeout markers). Each stream copy is independently bounded to a UTF-8 prefix of at most 16 MiB;
+`stdoutTruncated` and `stderrTruncated` report truncation. The bound applies only to the returned
+copies, never to forwarding into the caller's sinks. `runClient` is the thin CLI-compatible wrapper
+over this outcome and returns only `rc`.
+
 ## Credentials and the forced command
 
 - **Control credentials.** Use asymmetric signatures and provision only public verification keys on
