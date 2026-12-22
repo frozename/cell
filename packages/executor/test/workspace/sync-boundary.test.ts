@@ -156,7 +156,7 @@ test("preserves strict manifest schema fields", () => {
 });
 
 // Kills: retaining caller-owned archive data across removal.
-test("copies bytes before removal mutates the source", async () => {
+test("a public caller mutating submitted bytes cannot change what is installed", async () => {
   const source = new Uint8Array([97]);
   let installed = 0;
   const sync = new WorkspaceSync(

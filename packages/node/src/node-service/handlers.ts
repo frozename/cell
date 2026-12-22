@@ -28,7 +28,7 @@ export function createHandlers(
         if (runtime === undefined) return { ok: false, error: errors.backend };
         if (request.verb === "sync-plan") return await runtime.syncPlan(request.args.manifest);
         if (request.verb === "sync-apply") {
-          return await runtime.syncApply({ ...request.args, entries: request.entries });
+          return await runtime.syncApplyOwnedArchive({ ...request.args, archive: request.archive });
         }
         if (request.verb === "prepare") return await runtime.prepare(request.args);
         return { ok: false, error: errors.implementation };

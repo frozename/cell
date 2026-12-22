@@ -14,6 +14,21 @@ import {
 import { tarBlockBytes, TarStream } from "./tar-stream.js";
 import { maxArchiveEntries, maxEntryPayloadBytes, maxPaxMetadataBytes } from "./transfer-limits.js";
 
+type ArchiveContents = { readonly bytes: number; readonly entries: ArchiveEntry[] };
+
+type OwnedArchiveState = {
+  source: AsyncIterable<Uint8Array> | undefined;
+  retained: ArchiveContents | undefined;
+  exposed: boolean;
+};
+
+const ownedArchives = new WeakMap<ArchiveReader, OwnedArchiveState>();
+
+export interface OwnedTarArchiveInspection {
+  readonly bytes: number;
+  readonly expandedBytes: number;
+}
+
 async function readBlockAlignedPayload(stream: TarStream, size: number): Promise<Uint8Array> {
   const data = await stream.take(size);
   const padding = (tarBlockBytes - (size % tarBlockBytes)) % tarBlockBytes;
@@ -121,6 +136,59 @@ class Parser {
   }
 }
 
+async function* ownedBodySource(body: Uint8Array): AsyncGenerator<Uint8Array> {
+  await Promise.resolve();
+  yield body;
+}
+
+async function parseSource(
+  source: AsyncIterable<Uint8Array> | undefined,
+  signal: AbortSignal | undefined,
+  zeroCopy: boolean,
+): Promise<ArchiveContents> {
+  let stream: TarStream | undefined;
+  try {
+    if (source === undefined) rejectMalformedTar();
+    stream = new TarStream(source, signal, zeroCopy);
+    const entries = await new Parser(stream).read();
+    signal?.throwIfAborted();
+    return { bytes: stream.bytes, entries };
+  } catch (error) {
+    if (signal?.aborted === true) throw new SyncLeaseInvalid();
+    if (error instanceof SyncQuota || error instanceof SyncReject) throw error;
+    return rejectMalformedTar();
+  } finally {
+    stream?.close();
+  }
+}
+
+function parseOwned(
+  state: OwnedArchiveState,
+  signal: AbortSignal | undefined,
+): Promise<ArchiveContents> {
+  const source = state.source;
+  state.source = undefined;
+  return parseSource(source, signal, true);
+}
+
+/**
+ * Transfers an owned archive without exposing its entries first. Membership in the
+ * module-private registry is the ownership decision; object methods and properties are not.
+ */
+export function transferOwnedArchive(
+  reader: ArchiveReader,
+  signal?: AbortSignal,
+): Promise<ArchiveContents> | undefined {
+  const owned = ownedArchives.get(reader);
+  if (owned === undefined || owned.exposed) return undefined;
+  const retained = owned.retained;
+  if (retained !== undefined) {
+    owned.retained = undefined;
+    return Promise.resolve(retained);
+  }
+  return parseOwned(owned, signal);
+}
+
 /** Reads one archive once, buffering the decoded entries for WorkspaceSync. */
 export class TarArchiveReader implements ArchiveReader {
   private source: AsyncIterable<Uint8Array> | undefined;
@@ -129,22 +197,37 @@ export class TarArchiveReader implements ArchiveReader {
     this.source = source;
   }
 
-  async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
+  /** Ownership of the complete body moves to the reader; mutating it afterwards is outside the trusted path. */
+  static takingOwnershipOf(body: Uint8Array): TarArchiveReader {
+    const source = ownedBodySource(body);
+    const reader = new TarArchiveReader(source);
+    reader.source = undefined;
+    ownedArchives.set(reader, { source, retained: undefined, exposed: false });
+    return reader;
+  }
+
+  #parse(signal?: AbortSignal): Promise<ArchiveContents> {
+    const owned = ownedArchives.get(this);
+    if (owned !== undefined) return parseOwned(owned, signal);
     const source = this.source;
     this.source = undefined;
-    let stream: TarStream | undefined;
-    try {
-      if (source === undefined) rejectMalformedTar();
-      stream = new TarStream(source, signal);
-      const entries = await new Parser(stream).read();
-      signal?.throwIfAborted();
-      return { bytes: stream.bytes, entries };
-    } catch (error) {
-      if (signal?.aborted === true) throw new SyncLeaseInvalid();
-      if (error instanceof SyncQuota || error instanceof SyncReject) throw error;
-      return rejectMalformedTar();
-    } finally {
-      stream?.close();
-    }
+    return parseSource(source, signal, false);
+  }
+
+  async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
+    const owned = ownedArchives.get(this);
+    if (owned !== undefined) owned.exposed = true;
+    return await this.#parse(signal);
+  }
+
+  /** Parses without exposing entries, allowing WorkspaceSync to take their sole owned references. */
+  async inspectOwned(signal?: AbortSignal): Promise<OwnedTarArchiveInspection> {
+    const archive = await this.#parse(signal);
+    const owned = ownedArchives.get(this);
+    if (owned !== undefined) owned.retained = archive;
+    return {
+      bytes: archive.bytes,
+      expandedBytes: archive.entries.reduce((total, { size }) => total + size, 0),
+    };
   }
 }

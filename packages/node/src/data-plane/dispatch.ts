@@ -121,7 +121,7 @@ function bodyFailure(
 }
 
 function archiveRejected(args: ParsedArgs): boolean {
-  return args.verb === "sync-apply" && args.entries === undefined;
+  return args.verb === "sync-apply" && args.archive === undefined;
 }
 
 function isRejection(outcome: Outcome): boolean {

@@ -42,6 +42,11 @@ export const ENV = {
       "Positive integer days to retain ended lease history; unset disables pruning. Recommended: 30.",
     sensitive: false,
   },
+  CELL_SYNC_APPLY_MEMORY_MIB: {
+    description:
+      'Repository-test opt-in: sync-apply memory fixture complete tar body size in MiB, either "64" or "512". Defaults to 64.',
+    sensitive: false,
+  },
   CELL_ROOT: {
     description:
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",

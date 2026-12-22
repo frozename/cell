@@ -22,6 +22,16 @@ export function reject(): never {
   throw new SyncReject();
 }
 
+const hashChunkBytes = 1024 * 1024;
+
+function sha256Hex(bytes: Uint8Array): string {
+  const hash = createHash("sha256");
+  for (let offset = 0; offset < bytes.length; offset += hashChunkBytes) {
+    hash.update(bytes.subarray(offset, offset + hashChunkBytes));
+  }
+  return hash.digest("hex");
+}
+
 function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
   const sparse: unknown = entry.sparse;
   if (
@@ -45,14 +55,11 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
   } catch {
     reject();
   }
-  if (planned.type === "file") {
-    const bytes = Buffer.from(entry.data);
-    const content = bytes.toString("latin1");
-    if (
-      createHash("sha256").update(bytes).digest("hex") !== planned.sha256 ||
-      !hasNoCredentialContent(content)
-    )
-      reject();
+  if (
+    planned.type === "file" &&
+    (sha256Hex(entry.data) !== planned.sha256 || !hasNoCredentialContent(entry.data))
+  ) {
+    reject();
   }
 }
 
@@ -102,6 +109,8 @@ function dataDescriptor(value: object, key: string | symbol): PropertyDescriptor
 function copyBytes(value: object): Uint8Array {
   if (byteLength === undefined) return reject();
   const length = apply(byteLength, value, []) as number;
+  // Validation is separated from installation by async workspace mutation, so the caller
+  // could otherwise change the validated bytes. This is the one retained payload copy.
   // Integer-indexed elements cannot be accessors; ignore all expando properties.
   const result = new ByteArray(length);
   for (let index = 0; index < length; index += 1) result[index] = (value as Uint8Array)[index] ?? 0;

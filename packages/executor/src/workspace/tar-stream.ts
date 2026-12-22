@@ -9,11 +9,13 @@ export class TarStream {
   private readonly iterator: AsyncIterator<Uint8Array>;
   private chunk: Uint8Array = new Uint8Array(0);
   private readonly signal: AbortSignal | undefined;
+  private readonly zeroCopy: boolean;
   private offset = 0;
   bytes = 0;
 
-  constructor(source: AsyncIterable<Uint8Array>, signal?: AbortSignal) {
+  constructor(source: AsyncIterable<Uint8Array>, signal?: AbortSignal, zeroCopy = false) {
     this.signal = signal;
+    this.zeroCopy = zeroCopy;
     this.iterator = source[Symbol.asyncIterator]();
   }
 
@@ -50,6 +52,11 @@ export class TarStream {
 
   async take(length: number): Promise<Uint8Array> {
     this.signal?.throwIfAborted();
+    if (this.zeroCopy && length <= this.chunk.length - this.offset) {
+      const result = this.chunk.subarray(this.offset, this.offset + length);
+      this.offset += length;
+      return result;
+    }
     const result = new Uint8Array(length);
     let filled = 0;
     while (filled < length) {
