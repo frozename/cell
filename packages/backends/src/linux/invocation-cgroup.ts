@@ -45,7 +45,7 @@ const PLACE = [
   'read_children() { children=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null) || [ ! -d "/proc/$pid" ]; }',
   // An exited helper that is not yet reaped keeps its /proc entry but leaves its cgroup and can
   // never run again, so it counts as gone. A process in any other state must be in the leaf.
-  'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ]; }',
+  'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || { [ ! -d "/proc/$1" ]; return; }; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ]; }',
   'mkdir -- "$leaf" || exit 1',
   'read_group "$pid" && [ "$current" = "0::$unit" ] || exit 1',
   '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || exit 1',

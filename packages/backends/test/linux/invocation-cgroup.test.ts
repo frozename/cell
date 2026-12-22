@@ -377,6 +377,7 @@ async function runPlacementShell(
             command printf '32 (sleep) Z 31 ${"0 ".repeat(17)}123 0\\n' > "$base/proc/32/stat"
             command printf '0::/\\n' > "$base/proc/32/cgroup" ;;
           live-elsewhere:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; mode=stranded ;;
+          unreadable:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; chmod 000 "$base/proc/32/stat"; mode=stranded ;;
         esac
       }
       group_for_write="$5/\${1##*/}"
@@ -449,6 +450,12 @@ test("the writer treats an exited helper as gone", async () => {
 // Kills: accepting a live helper outside the leaf by mistaking it for an exited one.
 test("the writer still refuses a live helper outside the leaf", async () => {
   const result = await runPlacementShell(await capturedPlacementScript(), "live-elsewhere");
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: treating a helper whose state cannot be read, but which still exists, as gone.
+test("the writer refuses a helper whose state cannot be read", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "unreadable");
   expect(result.code).not.toBe(0);
 });
 
