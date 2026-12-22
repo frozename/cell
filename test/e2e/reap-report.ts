@@ -1,0 +1,117 @@
+import { type overheadReport, percentile } from "./harness.js";
+
+// Report only. Nothing here compares a timing with a bound.
+const reportLabel = "report only: no timing threshold applies";
+const reapPrefix = "CELL_REAP_TIMINGS ";
+const settlePollMs = 50;
+const settleLimitMs = 3000;
+
+export type ReapTiming = { stopMs: number; startMs: number; scratchMs: number };
+type Percentiles = { p50: number; p90: number };
+export type ReapStats = {
+  n: number;
+  stopMs: Percentiles;
+  startMs: Percentiles;
+  scratchMs: Percentiles;
+};
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+export function parseReapLine(line: string): ReapTiming | undefined {
+  if (!line.startsWith(reapPrefix)) return undefined;
+  const parsed: unknown = JSON.parse(line.slice(reapPrefix.length));
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  const { stopMs, startMs, scratchMs } = parsed as Record<string, unknown>;
+  if (!isNumber(stopMs) || !isNumber(startMs) || !isNumber(scratchMs)) return undefined;
+  return { stopMs, startMs, scratchMs };
+}
+
+export type ReapCapture = {
+  readonly timings: ReapTiming[];
+  readonly restore: () => void;
+};
+
+/** Takes the backend's reap lines off stderr and passes every other line through. */
+export function captureReapTimings(): ReapCapture {
+  const original = console.error;
+  const timings: ReapTiming[] = [];
+  console.error = (...args: unknown[]): void => {
+    const [first] = args;
+    const parsed = typeof first === "string" ? parseReapLine(first) : undefined;
+    if (parsed === undefined) original.apply(console, args);
+    else timings.push(parsed);
+  };
+  return {
+    timings,
+    restore: (): void => {
+      console.error = original;
+    },
+  };
+}
+
+/**
+ * Runs one measured sample and returns the reap lines it caused. A reap's line is written when its
+ * scratch proof settles, which can be just after the run returns, so wait for the expected count.
+ */
+export async function withReap<T>(
+  capture: ReapCapture,
+  expected: number,
+  work: () => Promise<T>,
+): Promise<{ value: T; reap: readonly ReapTiming[] }> {
+  const from = capture.timings.length;
+  const value = await work();
+  for (let waited = 0; capture.timings.length - from < expected && waited < settleLimitMs;) {
+    await Bun.sleep(settlePollMs);
+    waited += settlePollMs;
+  }
+  return { value, reap: capture.timings.slice(from, from + expected) };
+}
+
+function round(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function percentiles(values: readonly number[]): Percentiles {
+  return { p50: round(percentile(values, 0.5)), p90: round(percentile(values, 0.9)) };
+}
+
+export function reapStats(timings: readonly ReapTiming[]): ReapStats | undefined {
+  if (timings.length === 0) return undefined;
+  return {
+    n: timings.length,
+    stopMs: percentiles(timings.map((timing) => timing.stopMs)),
+    startMs: percentiles(timings.map((timing) => timing.startMs)),
+    scratchMs: percentiles(timings.map((timing) => timing.scratchMs)),
+  };
+}
+
+export type SingleExecReport = {
+  schema: "cell-e2e-reap-single/v1";
+  label: string;
+  samples: number;
+  execOverheadS: { p50S: number; p90S: number };
+  verbsExecP50S: number;
+  verbsReleaseP50S: number;
+  cellOverheadP50S: number;
+  reap?: ReapStats;
+};
+
+/** Scenario (a): the existing one-exec-then-release run, with the reap stages beside it. */
+export function singleExecReport(
+  report: ReturnType<typeof overheadReport>,
+  timings: readonly ReapTiming[],
+): SingleExecReport {
+  const reap = reapStats(timings);
+  return {
+    schema: "cell-e2e-reap-single/v1",
+    label: reportLabel,
+    samples: report.samples,
+    execOverheadS: { p50S: report.execOverheadS.p50S, p90S: report.execOverheadS.p90S },
+    verbsExecP50S: report.verbs["exec"]?.p50S ?? 0,
+    verbsReleaseP50S: report.verbs["release"]?.p50S ?? 0,
+    cellOverheadP50S: report.cellOverheadP50S,
+    ...(reap === undefined ? {} : { reap }),
+  };
+}

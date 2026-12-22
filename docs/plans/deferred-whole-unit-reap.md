@@ -206,6 +206,14 @@ Measurement in Linux CI, using the existing e2e harness:
    the single-exec scenario improves `execOverheadS` p50 by a clear margin over run-to-run noise
    and the sequential scenario does not regress p50 or p90.
 
+Phase 0 results (placeholder, to be filled from the first CI run; report only, no threshold).
+Set `CELL_REAP_TIMINGS=1` to record the stages. Source: the `e2e-reap-timings` artifact.
+
+| Scenario | execOverheadS p50 | execOverheadS p90 | verbs.exec p50 | verbs.release p50 | cellOverheadP50S | reap stop p50/p90 (ms) | reap start p50/p90 (ms) | reap scratch p50/p90 (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| One exec, then release | | | | | | | | |
+| Several execs on one lease (not yet measured) | | | | | | | | |
+
 Default: ship off by default, per the standing rule on new behaviour. The flag (working name
 `deferredReap`, backend option) is per backend and recorded per lease at creation, so a lease
 never changes mode mid-life.

@@ -12,11 +12,12 @@ type Write = (line: string) => void;
 export class ReapTimer {
   private markedAt: number;
   private readonly stagesMs: Partial<Record<ReapStage, number>> = {};
+  private readonly clock: Clock;
+  private readonly write: Write;
 
-  constructor(
-    private readonly clock: Clock,
-    private readonly write: Write,
-  ) {
+  constructor(clock: Clock, write: Write) {
+    this.clock = clock;
+    this.write = write;
     this.markedAt = clock();
   }
 
