@@ -1,5 +1,6 @@
 import type { ContainerLifecycle } from "./container.js";
 import type { CreateUnitArgs } from "./types.js";
+import type { UncreatedLeases } from "./uncreated-leases.js";
 
 /** Throws when the signal fired; a function, so a check after an await is not narrowed away. */
 function assertNotCancelled(signal: AbortSignal): void {
@@ -15,17 +16,42 @@ function assertNotCancelled(signal: AbortSignal): void {
 export class FirstUse {
   private readonly lifecycle: ContainerLifecycle;
   private readonly release: (leaseId: string) => Promise<void>;
+  private readonly marks: Pick<UncreatedLeases, "mark" | "clear">;
   /** The first create of each lease while it runs, so a second first use waits for it. */
   private readonly inflight = new Map<string, Promise<void>>();
 
-  constructor(lifecycle: ContainerLifecycle, release: (leaseId: string) => Promise<void>) {
+  constructor(
+    lifecycle: ContainerLifecycle,
+    release: (leaseId: string) => Promise<void>,
+    marks: Pick<UncreatedLeases, "mark" | "clear">,
+  ) {
     this.lifecycle = lifecycle;
     this.release = release;
+    this.marks = marks;
   }
 
   /** True while the lease has no container, or its first one is being created. */
   needed(leaseId: string): boolean {
     return this.inflight.has(leaseId) || this.lifecycle.isUncreated(leaseId);
+  }
+
+  /**
+   * Registers a lazy lease behind its durable mark. The mark is written first, so no first use can
+   * clear it before it exists. A refused registration takes it back, unless another registration
+   * of the same lease still has no container and needs it.
+   */
+  async registerUncreated(args: CreateUnitArgs, workspace: string): Promise<symbol> {
+    const { leaseId } = args;
+    await this.marks.mark(leaseId);
+    try {
+      return this.lifecycle.register(args, workspace);
+    } catch (error) {
+      if (!this.lifecycle.isUncreated(leaseId))
+        await this.marks.clear(leaseId).catch((cleanup: unknown) => {
+          console.error("uncreated lease mark cleanup failed", cleanup);
+        });
+      throw error;
+    }
   }
 
   async createStarted(args: CreateUnitArgs, workspace: string): Promise<symbol> {

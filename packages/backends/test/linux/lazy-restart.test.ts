@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import {
   type CommandRequest,
@@ -9,7 +10,7 @@ import {
 } from "#linux-backend";
 
 import { dependencyHarness, fixtureOptions, openLease, signal } from "./dependency-fixtures.js";
-import { cleanup, limits } from "./harness.js";
+import { cleanup, limits, rejectionReason } from "./harness.js";
 
 const LEASE = "lazy-restart";
 
@@ -84,6 +85,62 @@ test("a released unused lazy lease leaves no mark for the next restart", async (
     const { unit } = await openLease(state, LEASE);
     await unit.cleanup();
     expect(await restarted(state.root).listLiveLeaseIds()).toEqual(new Set());
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: leaving the mark of a createLease whose registration was refused, so a lease that never
+// existed is reported live after the next restart and holds a slot nothing will ever free.
+test("a createLease refused at registration leaves no mark for the next restart", async () => {
+  // The fake Podman holds the rm of this lease name, so the release keeps the lease closing.
+  const leaseId = "dependency-lease";
+  const state = await dependencyHarness({ dependencyOptions: { lazyLeaseContainer: true } });
+  const flag = (name: string): Promise<void> => writeFile(join(state.root, name), "");
+  try {
+    const workspace = await state.backend.createWorkspace(leaseId);
+    await flag("lease-rm-block");
+    const creating = state.backend.createLease({
+      leaseId,
+      kind: "check",
+      limits,
+      workspaceRoot: workspace,
+    });
+    // The release starts after createLease's first check passed, so only registration refuses.
+    const releasing = state.backend.releaseUnit(leaseId);
+    try {
+      expect(await rejectionReason(creating)).toBe("Error: isolation lease is stopping or closed");
+    } finally {
+      await flag("lease-rm-release");
+      await releasing;
+    }
+    expect(await restarted(state.root).listLiveLeaseIds()).toEqual(new Set());
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: taking back the mark on every refused registration, so a concurrent duplicate createLease
+// deletes the mark of the lease that did register, and that unused lease looks missing after a
+// restart.
+test("a refused duplicate createLease keeps the mark of the registered lease", async () => {
+  const state = await dependencyHarness({ dependencyOptions: { lazyLeaseContainer: true } });
+  try {
+    const workspace = await state.backend.createWorkspace(LEASE);
+    const options = { leaseId: LEASE, kind: "check", limits, workspaceRoot: workspace } as const;
+    // Both calls pass createLease's first check before either registers.
+    const [first, second] = await Promise.allSettled([
+      state.backend.createLease(options),
+      state.backend.createLease(options),
+    ]);
+    const outcomes = [first.status, second.status].sort();
+    expect(outcomes).toEqual(["fulfilled", "rejected"]);
+    const refused = first.status === "rejected" ? first : second;
+    if (refused.status !== "rejected") throw new Error("missing refused createLease");
+    expect(String(refused.reason)).toBe("Error: isolation unit name conflict");
+    expect(await restarted(state.root).listLiveLeaseIds()).toEqual(new Set([LEASE]));
+    const registered = first.status === "fulfilled" ? first : second;
+    if (registered.status === "fulfilled") await registered.value.cleanup();
   } finally {
     await cleanup(state.root);
   }

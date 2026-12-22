@@ -227,7 +227,11 @@ export class LinuxContainerBackend implements IsolationBackend {
       uncreatedLeases: this.uncreatedLeases,
     });
     this.lifecycle.invocationGateSupported = internals.invocationGateSupported ?? false;
-    this.firstUse = new FirstUse(this.lifecycle, (leaseId) => this.releaseUnit(leaseId));
+    this.firstUse = new FirstUse(
+      this.lifecycle,
+      (leaseId) => this.releaseUnit(leaseId),
+      this.uncreatedLeases,
+    );
     this.executions = new LinuxExecutions({
       invocationBoundary,
       lifecycle: this.lifecycle,
@@ -316,9 +320,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
-    if (this.lazyLeaseContainer) await this.uncreatedLeases.mark(leaseId);
     const generation = this.lazyLeaseContainer
-      ? this.lifecycle.register(args, workspace)
+      ? await this.firstUse.registerUncreated(args, workspace)
       : await this.firstUse.createStarted(args, workspace);
     if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
