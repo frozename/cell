@@ -46,7 +46,8 @@ interface ContainerLifecycleDependencies {
   readonly teardown: LeaseTeardown;
   readonly workspaceGate: WorkspaceBatchGate;
   readonly cancelWorkspaceBatch: (leaseId: string) => Promise<void>;
-  readonly uncreatedLeases: UncreatedLeases;
+  /** Only the two writes are needed here; the listing belongs to the live-lease inventory. */
+  readonly uncreatedLeases: Pick<UncreatedLeases, "mark" | "clear">;
   readonly fetchRemovalWaitMs?: number | undefined;
   /** Present only when stage timing was opted into; undefined leaves every reap untouched. */
   readonly reapTimings?: ReapTimings | undefined;

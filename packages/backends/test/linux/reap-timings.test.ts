@@ -8,11 +8,11 @@ import {
   ContainerLifecycle,
   LeaseTeardown,
   SCRATCH_CHECK_NAME,
-  UncreatedLeases,
 } from "#linux-backend";
 import { REAP_TIMINGS_PREFIX, type ReapTimings, reapTimingsFromEnv } from "#linux-reap-timings";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
+import { eagerOnlyMarks } from "./eager-only-marks.js";
 import { image, limits } from "./harness.js";
 
 const encoder = new TextEncoder();
@@ -63,7 +63,7 @@ async function reapSubcommands(reapTimings: ReapTimings | undefined): Promise<st
       return Promise.resolve(result(scratch ? { stdout: encoder.encode(scratchOutput()) } : {}));
     },
     dependencyRoot: "/state/dependencies",
-    uncreatedLeases: new UncreatedLeases("/state"),
+    uncreatedLeases: eagerOnlyMarks,
     cgroupParentSlice: undefined,
     kinds: new Map(),
     invocations: new Map(),
