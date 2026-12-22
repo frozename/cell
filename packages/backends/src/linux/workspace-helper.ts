@@ -103,7 +103,7 @@ class WorkspaceTransaction {
 
   private async syncDirectories(
     workspaceFd: number,
-    keys: ReadonlySet<string>,
+    keys: Iterable<string>,
     mayBeGone: boolean,
   ): Promise<void> {
     for (const key of keys) {
@@ -179,8 +179,8 @@ class WorkspaceTransaction {
         this.input.check();
         this.fs.setTimestamp(parentFd, name, entry.mtime);
         // Through the open descriptor: reopening by path fails with EACCES once the
-        // requested mode is 000. It also covers the renames into this directory, so it
-        // leaves the by-path flushes.
+        // requested mode is 000. It also covers the renames into this directory, which
+        // syncUnfinished therefore leaves to it.
         await this.fs.syncDirectory(dirFd);
         dirty.delete(entry.path);
       } finally {
@@ -210,8 +210,10 @@ class WorkspaceTransaction {
     // a crash between the removals and the renames leaves the marker pending, and recovery
     // does not replay the batch; it expires the lease. (3) The directory fsyncs after the
     // renames, one per distinct directory, make the new names durable before the helper
-    // reports success and the marker is cleared. Removals are synced per distinct parent
-    // before the first rename.
+    // reports success and the marker is cleared: first, by path, the directories no
+    // directory entry finishes, then each directory entry, deepest first, through its open
+    // descriptor once its final mode is set. Removals are synced per distinct parent before
+    // the first rename.
     this.fs.syncStaged(batchFd);
     await permit();
     await this.removePaths(workspaceFd, batch.remove, batch.managedViews);
@@ -223,6 +225,7 @@ class WorkspaceTransaction {
         [...directories, ...ordered.filter(({ entry }) => entry.type !== "directory")],
         dirty,
       );
+      await this.syncUnfinished(workspaceFd, dirty, directories);
       for (const { entry } of directories.reverse()) {
         this.input.check();
         await this.finishDirectory(workspaceFd, entry, dirty);
@@ -231,7 +234,23 @@ class WorkspaceTransaction {
       await this.syncDirectories(workspaceFd, dirty, true).catch(() => undefined);
       throw error;
     }
-    await this.syncDirectories(workspaceFd, dirty, false);
+  }
+
+  /**
+   * Flushes, by path, every dirty directory that no directory entry finishes, before any
+   * entry takes its final mode. Afterwards an ancestor may be 000: reopening a directory
+   * under it fails with EACCES without DAC override, and by then its new names are
+   * published. Each finished directory flushes itself through its open descriptor.
+   */
+  private async syncUnfinished(
+    workspaceFd: number,
+    dirty: Set<string>,
+    directories: readonly { readonly entry: InstallEntry }[],
+  ): Promise<void> {
+    const finished = new Set(directories.map(({ entry }) => entry.path));
+    const unfinished = [...dirty].filter((key) => !finished.has(key));
+    await this.syncDirectories(workspaceFd, unfinished, false);
+    for (const key of unfinished) dirty.delete(key);
   }
 
   private async publishAll(

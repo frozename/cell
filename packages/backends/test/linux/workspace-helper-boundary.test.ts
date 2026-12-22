@@ -552,8 +552,8 @@ test("a directory finalised to 000 is flushed through its open descriptor, once"
       Buffer.from("abc"),
       Uint8Array.of(publicationPermitByte),
     );
-    expect(await rawWorker(workspace, frame, "trace")).toBe(0);
-    // barrier, the finished directory, then the workspace root that holds its new name.
+    expect(await rawWorker(workspace, frame, "unprivileged")).toBe(0);
+    // barrier, the workspace root that holds its new name, then the finished directory.
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
       "barrier",
       "directory",
@@ -576,6 +576,39 @@ test("on the per-file path a staged file carries its entry mtime when it is fsyn
       String(metadata.mtime),
     );
     expect((await lstat(join(workspace, "one"))).mtimeMs).toBe(metadata.mtime);
+  });
+});
+
+// Kills: reopening a dirty unchanged directory by path after an ancestor in the batch was finalised to 000.
+test("an unchanged directory under one finalised to 000 is flushed before that mode is applied", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "d", "sub"), { recursive: true });
+    const directory = { path: "d", type: "directory", mode: 0, size: 0, mtime: 1000 };
+    const inner = { ...metadata, path: "d/sub/f" };
+    const frame = batchFrame(
+      { remove: [], install: [directory, inner], bytes: 3, managedViews: [] },
+      frameLength(1),
+      Buffer.from("d"),
+      frameLength(0),
+      frameLength(7),
+      Buffer.from("d/sub/f"),
+      frameLength(3),
+      Buffer.from("abc"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    try {
+      expect(await rawWorker(workspace, frame, "unprivileged")).toBe(0);
+      // barrier, the unchanged d/sub that holds the new name, then d through its descriptor.
+      expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+        "barrier",
+        "directory",
+        "directory",
+      ]);
+      expect((await lstat(join(workspace, "d"))).mode & 0o777).toBe(0);
+    } finally {
+      await chmod(join(workspace, "d"), 0o700);
+    }
+    expect(await readFile(join(workspace, "d", "sub", "f"), "utf8")).toBe("abc");
   });
 });
 

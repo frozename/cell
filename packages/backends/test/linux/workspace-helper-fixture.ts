@@ -7,7 +7,11 @@ import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 
 import { FilesystemSyncError } from "#linux-workspace-barrier";
-import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
+import {
+  filesystemFailure,
+  linuxWorkspaceFilesystem,
+  WorkspaceFilesystem,
+} from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
 import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
@@ -43,6 +47,44 @@ function syncFault(fs: WorkspaceFilesystem, scenario: string | undefined): void 
     let next = 0;
     fs.mountId = (): Promise<string> => Promise.resolve(String(next++));
   }
+}
+
+// A privileged run bypasses directory search permission. Refuse the way a helper without
+// DAC override is refused, so a test on a 000 directory does not depend on who runs it.
+function withoutDacOverride(fs: WorkspaceFilesystem): void {
+  const open = fs.childDirectory.bind(fs);
+  fs.childDirectory = (parent, name): number | undefined => {
+    if ((fstatSync(parent).mode & 0o111) === 0) filesystemFailure(errno.EACCES);
+    return open(parent, name);
+  };
+}
+
+const tracedScenarios = new Set(["trace", "barrier-unsupported", "mount-mismatch", "unprivileged"]);
+
+function traceSyncs(fs: WorkspaceFilesystem): void {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const trace = join(dirname(path), "trace");
+  const syncFile = fs.syncFile.bind(fs);
+  const syncDirectory = fs.syncDirectory.bind(fs);
+  const syncBarrier = fs.syncBarrier.bind(fs);
+  fs.syncBarrier = (fd): void => {
+    syncBarrier(fd);
+    appendFileSync(trace, "barrier\n");
+  };
+  fs.syncFile = async (fd): Promise<void> => {
+    // The metadata the descriptor has when it is fsynced: the final mode and mtime, or
+    // the staging 0600 and the time of the last write.
+    const info = fstatSync(fd);
+    appendFileSync(join(dirname(path), "trace-modes"), `${(info.mode & 0o777).toString(8)}\n`);
+    appendFileSync(join(dirname(path), "trace-mtimes"), `${String(info.mtimeMs)}\n`);
+    await syncFile(fd);
+    await appendFile(trace, "file\n");
+  };
+  fs.syncDirectory = async (fd): Promise<void> => {
+    await syncDirectory(fd);
+    await appendFile(trace, "directory\n");
+  };
 }
 
 export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
@@ -88,31 +130,8 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
     }
   }
   syncFault(fs, scenario);
-  if (scenario === "trace" || scenario === "barrier-unsupported" || scenario === "mount-mismatch") {
-    const path = Bun.argv[3];
-    if (path === undefined) throw new Error("missing workspace");
-    const trace = join(dirname(path), "trace");
-    const syncFile = fs.syncFile.bind(fs);
-    const syncDirectory = fs.syncDirectory.bind(fs);
-    const syncBarrier = fs.syncBarrier.bind(fs);
-    fs.syncBarrier = (fd): void => {
-      syncBarrier(fd);
-      appendFileSync(trace, "barrier\n");
-    };
-    fs.syncFile = async (fd): Promise<void> => {
-      // The metadata the descriptor has when it is fsynced: the final mode and mtime, or
-      // the staging 0600 and the time of the last write.
-      const info = fstatSync(fd);
-      appendFileSync(join(dirname(path), "trace-modes"), `${(info.mode & 0o777).toString(8)}\n`);
-      appendFileSync(join(dirname(path), "trace-mtimes"), `${String(info.mtimeMs)}\n`);
-      await syncFile(fd);
-      await appendFile(trace, "file\n");
-    };
-    fs.syncDirectory = async (fd): Promise<void> => {
-      await syncDirectory(fd);
-      await appendFile(trace, "directory\n");
-    };
-  }
+  if (scenario === "unprivileged") withoutDacOverride(fs);
+  if (scenario !== undefined && tracedScenarios.has(scenario)) traceSyncs(fs);
   return fs;
 }
 
