@@ -5,6 +5,8 @@ import { expect, test } from "bun:test";
 // Kills: a runtime export of @cell/node added, renamed or dropped without updating this list.
 test("the @cell/node entry point exports exactly this runtime surface", () => {
   expect(Object.keys(node).sort()).toEqual([
+    "LeaseStoreError",
+    "NodeServiceError",
     "createAdmission",
     "createControlPlane",
     "createNodeService",

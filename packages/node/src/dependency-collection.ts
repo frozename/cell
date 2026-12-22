@@ -5,6 +5,8 @@ import type {
   DependencyRetentionStore,
 } from "./dependency-retention-store.js";
 
+import { invalidConfiguration } from "./node-service-error.js";
+
 export interface DependencyRetentionOwner {
   readonly id: string;
   /**
@@ -78,7 +80,7 @@ export function createDependencyCollection(
   closing: AbortSignal,
 ): DependencyCollection | undefined {
   if (owner === undefined) return undefined;
-  if (owner.id.length === 0) throw new Error("Dependency retention requires an owner");
+  if (owner.id.length === 0) throw invalidConfiguration("Dependency retention requires an owner");
   const lockPath = store.collectionLockPath();
   store.enable();
   let pending: Promise<DependencyCollectionResult> | undefined;

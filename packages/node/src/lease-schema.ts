@@ -19,6 +19,7 @@ import {
 import { MIGRATE_OUTBOX_CURSORS } from "./lease-events-sql.js";
 import { LeaseStoreError } from "./lease-store-error.js";
 import { immediate } from "./lease-transactions.js";
+import { NodeServiceError } from "./node-service-error.js";
 
 const WORKSPACE_COLUMNS = `
     manifest TEXT NOT NULL,
@@ -338,7 +339,7 @@ function parseAdmission(
     (priority !== 0 && priority !== 1 && priority !== 2 && priority !== 3) ||
     (preemptible !== 0 && preemptible !== 1)
   ) {
-    throw new Error("Invalid stored lease admission");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid stored lease admission");
   }
   return {
     flavour: FlavourSchema.parse(flavour),
@@ -351,7 +352,7 @@ function decodeGrantJson(json: string): unknown {
   try {
     return JSON.parse(json);
   } catch {
-    throw new Error("Invalid stored lease grant snapshot");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid stored lease grant snapshot");
   }
 }
 
@@ -368,7 +369,7 @@ function parseSnapshot(
     typeof limits === "string" ? decodeGrantJson(limits) : null,
   );
   if (!parsedTag.success || !parsedKey.success || !parsedLimits.success) {
-    throw new Error("Invalid stored lease grant snapshot");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid stored lease grant snapshot");
   }
   const snapshot = { tag: parsedTag.data, workspaceKey: parsedKey.data, limits: parsedLimits.data };
   return execVerbs === null
@@ -382,12 +383,12 @@ function parseSnapshot(
 function parseReplacementTime(value: unknown): number | null {
   if (value === null) return null;
   if (isInteger(value) && value >= 0) return value;
-  throw new Error("Invalid stored lease row");
+  throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid stored lease row");
 }
 
 export function parseLease(row: unknown): StoredLease {
   if (!isRecord(row) || !validGrant(row) || !validLifecycle(row)) {
-    throw new Error("Invalid stored lease row");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid stored lease row");
   }
   const {
     busy: _busy,
@@ -421,7 +422,7 @@ export function parseLease(row: unknown): StoredLease {
 function parseEventPosition({ id, client, atS, cursor }: Record<string, unknown>): EventPosition {
   const decoded = OpaqueCursor.safeParse(cursor);
   if (!isPositiveInteger(id) || typeof client !== "string" || !isInteger(atS) || !decoded.success) {
-    throw new Error("Invalid lease event row");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid lease event row");
   }
   return { id, client, atS, cursor: decoded.data };
 }
@@ -432,7 +433,7 @@ function parseEventExpiry(kind: LeaseEventKind, expiresAtS: unknown): number | n
   } else if (expiresAtS === null) {
     return null;
   }
-  throw new Error("Invalid lease event row");
+  throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid lease event row");
 }
 
 function parseRefusal(
@@ -446,13 +447,13 @@ function parseRefusal(
     !refusal.success ||
     !LeaseSchema.shape.client.safeParse(position.client).success
   ) {
-    throw new Error("Invalid lease event row");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid lease event row");
   }
   return { ...position, kind: "refuse", leaseId, reason: refusal.data, expiresAtS };
 }
 
 export function parseEvent(row: unknown): LeaseEvent {
-  if (!isRecord(row)) throw new Error("Invalid lease event row");
+  if (!isRecord(row)) throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid lease event row");
   const position = parseEventPosition(row);
   const { leaseId, reason, expiresAtS } = row;
   const kind = EVENT_KINDS.find((candidate) => candidate === row["kind"]);
@@ -463,7 +464,7 @@ export function parseEvent(row: unknown): LeaseEvent {
     !isText(leaseId) ||
     (reason !== null && !isText(reason))
   ) {
-    throw new Error("Invalid lease event row");
+    throw new NodeServiceError("LEASE_STORE_CORRUPT", "Invalid lease event row");
   }
   return { ...position, kind, leaseId, reason, expiresAtS: parseEventExpiry(kind, expiresAtS) };
 }

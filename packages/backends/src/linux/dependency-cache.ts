@@ -13,6 +13,7 @@ import { dirname, join, parse, relative, resolve } from "node:path";
 
 import type { LinuxBackendOptions } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { missing, patchPath, readChunks, record } from "./dependency-inputs.js";
@@ -33,7 +34,8 @@ export function configuredCacheRoot(root: string, options: LinuxBackendOptions):
     overlap(cache, options.workspaceRoot) ||
     overlap(cache, options.dependencyRoot)
   )
-    throw new Error(
+    throw new BackendConfigError(
+      "INVALID_OPTION",
       "Dependency cache root must be confined and separate from workspace and dependency roots",
     );
   return cache;

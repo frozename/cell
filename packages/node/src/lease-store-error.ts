@@ -1,14 +1,9 @@
-export type LeaseStoreErrorCode =
-  | "schema-newer-than-build"
-  | "schema-version-invalid"
-  | "LEASE_STORE_EMPTY"
-  | "LEASE_STORE_MISSING"
-  | "LEASE_STORE_NO_SCHEMA"
-  | "LEASE_STORE_ORPHAN_SIDECAR"
-  | "LEASE_STORE_UNVERIFIABLE";
+import { type LeaseStoreErrorCode, NodeServiceError } from "./node-service-error.js";
 
-export class LeaseStoreError extends Error {
-  readonly code: LeaseStoreErrorCode;
+export type { LeaseStoreErrorCode } from "./node-service-error.js";
+
+export class LeaseStoreError extends NodeServiceError {
+  override readonly code: LeaseStoreErrorCode;
   readonly found: number | undefined;
   readonly supported: number;
 
@@ -18,7 +13,7 @@ export class LeaseStoreError extends Error {
     found: number | undefined,
     supported: number,
   ) {
-    super(message);
+    super(code, message);
     this.name = "LeaseStoreError";
     this.code = code;
     this.found = found;

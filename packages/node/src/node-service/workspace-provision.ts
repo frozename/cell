@@ -1,3 +1,4 @@
+import { invalidConfiguration } from "../node-service-error.js";
 import {
   type AdoptLease,
   type Provisioned,
@@ -11,7 +12,7 @@ export type WorkspaceReuse = "off" | "revalidate-only" | "on";
 export function parseWorkspaceReuse(value: unknown): WorkspaceReuse {
   if (value === undefined) return "off";
   if (value === "off" || value === "revalidate-only" || value === "on") return value;
-  throw new TypeError("Invalid workspace reuse mode");
+  throw invalidConfiguration("Invalid workspace reuse mode");
 }
 
 export type { AdoptLease, Provisioned, WorkspaceAdoptDeps };

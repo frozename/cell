@@ -5,6 +5,7 @@ import * as linuxBackend from "#linux-backend";
 // Kills: a renamed or dropped runtime export on the linux backend entry module.
 test("linux backend export surface is unchanged", () => {
   expect(Object.keys(linuxBackend).sort()).toEqual([
+    "BackendConfigError",
     "ContainerLifecycle",
     "FETCH_DRIVER_SCRATCH_UNPROVEN",
     "FETCH_DRIVER_START_FAILED",

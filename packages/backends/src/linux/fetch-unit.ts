@@ -13,6 +13,7 @@ import type { DependencyCommands } from "./dependency-helper-process.js";
 import type { DependencyFetchOutcome, DependencyFetchRequest } from "./dependency-preparer.js";
 import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
 import { fetchUnitName, podmanFetchArgv, safeFetchBind } from "./fetch-argv.js";
@@ -107,9 +108,12 @@ export function fetchSettings(options: {
     options.dependencyFetchControlRoot ?? "/run/user/" + String(options.serviceUid) + "/cell-fetch";
   const timeoutMs = options.dependencyFetchTimeoutMs ?? 600_000;
   if (!safeFetchBind(controlRoot) || Buffer.byteLength(controlRoot) > 64)
-    throw new Error("dependency fetch control root is invalid");
+    throw new BackendConfigError("INVALID_OPTION", "dependency fetch control root is invalid");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
-    throw new Error("dependency fetch deadline must be a positive integer");
+    throw new BackendConfigError(
+      "INVALID_OPTION",
+      "dependency fetch deadline must be a positive integer",
+    );
   return { controlRoot, timeoutMs };
 }
 

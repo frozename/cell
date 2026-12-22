@@ -8,6 +8,7 @@ import { handleDataPlane } from "../data-plane/index.js";
 import { createDependencyCollection } from "../dependency-collection.js";
 import { createNodeLogger } from "../lease-journal.js";
 import { LeaseStore } from "../lease-store.js";
+import { invalidConfiguration } from "../node-service-error.js";
 import { resolveLeaseRetentionDays } from "../retention.js";
 import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
@@ -113,7 +114,7 @@ function inventoryLimits(deps: NodeServiceDependencies): {
     !Number.isSafeInteger(inventoryTimeoutMs) ||
     inventoryTimeoutMs <= 0
   )
-    throw new TypeError("Invalid control-plane interval or page size");
+    throw invalidConfiguration("Invalid control-plane interval or page size");
   return { createSettleS, inventoryTimeoutMs };
 }
 
