@@ -1,6 +1,6 @@
 import { readEnv, WorkspaceAdoptionPreChange } from "@cell/executor";
 import { afterAll, expect } from "bun:test";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
@@ -18,7 +18,7 @@ const ready = await realPodmanGate();
 
 const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
-const root = join(tmpdir(), "cell-podman-slot-adoption");
+const root = join(tmpdir(), "cell-podman-integration");
 const dependencyRoot = join(root, "dependencies");
 const limits = { memGiB: 1, cpuPct: 100, pids: 64, timeoutS: 30, outputMaxBytes: 4096 };
 const leases = new Set<string>();
@@ -313,6 +313,10 @@ afterAll(async () => {
     } catch (error: unknown) {
       console.error(`slot adoption cleanup workspace ${leaseId} failed:`, error);
     }
+    try {
+      await backend.removeQuarantinedTree(leaseId);
+    } catch (error: unknown) {
+      console.error(`slot adoption cleanup quarantine ${leaseId} failed:`, error);
+    }
   }
-  await rm(root, { recursive: true, force: true });
 }, 120_000);
