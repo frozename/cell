@@ -69,7 +69,7 @@ type BadInspection =
   | "memory"
   | "pids";
 
-interface HarnessSettings {
+interface HarnessSettings extends ManagementSettings {
   readonly helperEntry?: LinuxHelperEntry;
   readonly internals?: LinuxBackendInternals;
   readonly dependencyOptions?: Partial<
@@ -81,6 +81,7 @@ interface HarnessSettings {
       | "serviceUid"
       | "dependencyFetchControlRoot"
       | "dependencyFetchTimeoutMs"
+      | "lazyLeaseContainer"
     >
   >;
   readonly dependencyArchitecture?: string;
@@ -109,19 +110,19 @@ interface HarnessSettings {
   readonly immediateExit?: boolean;
   readonly initMissing?: boolean;
   readonly backgroundWriter?: boolean;
-  readonly delayedInfo?: boolean;
-  readonly probeInfoTimeoutMs?: number;
   readonly cleanupToolMissing?: boolean;
   /** Makes every `podman unshare /bin/rm` fail, so a probe workspace removal cannot succeed. */
   readonly probeWorkspaceRemovalFailure?: boolean;
+  /**
+   * Leaves the backend's own choice of when to create a lease container. Without it the harness
+   * creates at `createLease`, which the tests of the eager path rely on.
+   */
+  readonly leaseContainerDefault?: boolean;
   readonly createConflict?: boolean;
   readonly startFailure?: boolean;
   readonly removeFailure?: boolean;
   readonly missingOnRepeatRemoval?: boolean;
   readonly reapFailure?: boolean;
-  readonly infoFailure?: boolean;
-  readonly truncatedInfo?: boolean;
-  readonly truncatedInspection?: boolean;
   readonly missingPidsController?: boolean;
   readonly nonSystemdCgroupManager?: boolean;
   readonly slowReap?: boolean;
@@ -439,7 +440,7 @@ function dependencyBarrier(root: string, name: string): string {
 }
 
 function createCommand(settings: HarnessSettings, root: string): string {
-  return `case "$*" in *cell.fetch-*) ${dependencyBarrier(root, "fetch-create")} ;; esac
+  return `case "$*" in *cell.fetch-*) ${dependencyBarrier(root, "fetch-create")} ;; *) ${dependencyBarrier(root, "lease-create")} ;; esac
     if [ -f '${root}/dependency-create-fail' ]; then exit 125; fi; ${createResponse(settings)}`;
 }
 
@@ -680,6 +681,7 @@ esac
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
       ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
+      ...(settings.leaseContainerDefault === true ? {} : { lazyLeaseContainer: false }),
       ...settings.dependencyOptions,
       ...probePolicyOptions(settings),
     });

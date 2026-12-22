@@ -111,6 +111,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly probeInfoTimeoutMs: number;
   private readonly workspaceStagingTimeoutMs: number;
   private readonly workspaceInspectionTimeoutMs: number;
+  private readonly lazyLeaseContainer: boolean;
   private readonly kinds = new Map<string, SandboxKind>();
   /** Per-lease disk budgets, kept so a direct invocation can report a breach after it exits. */
   private readonly diskBudgets = new Map<string, LeaseDiskBudget>();
@@ -153,6 +154,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.workspaceStagingTimeoutMs = settings.workspaceStagingTimeoutMs;
     this.workspaceInspectionTimeoutMs = settings.workspaceInspectionTimeoutMs;
     this.helperLauncher = settings.helperLauncher;
+    this.lazyLeaseContainer = options.lazyLeaseContainer !== false;
     this.storageIsolation = settings.storageIsolation;
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
@@ -307,23 +309,32 @@ export class LinuxContainerBackend implements IsolationBackend {
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
-    const generation = await this.lifecycle.create(args, workspace);
-    try {
-      this.lifecycle.assertExecutionOpen(leaseId, generation);
-      await this.lifecycle.start(leaseId);
-      this.lifecycle.assertExecutionOpen(leaseId, generation);
-    } catch (error) {
-      if (this.lifecycle.isCurrentGeneration(leaseId, generation))
-        await this.releaseFailedStart(leaseId, error);
-      throw error;
-    }
+    const generation = this.lazyLeaseContainer
+      ? this.lifecycle.register(args, workspace)
+      : await this.createStartedUnit(args, workspace);
     if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
+    // Execs waiting on the first create are not registered yet, so a kill reaches them here.
+    const waiting = new Map<string, AbortController>();
     return leaseHandle({
-      spawn: (spawn, assertOpen) =>
-        this.executions.spawnLease(leaseId, generation, spawn, assertOpen, diskBudget),
-      knowsExec: (id) => this.executions.knowsExec(leaseId, generation, id),
-      stop: (id, release) => this.executions.stopLease(leaseId, generation, kind, id, release),
+      spawn: (spawn, assertOpen) => {
+        const launch = (options: typeof spawn): ReturnType<IsolationUnit["spawn"]> =>
+          this.executions.spawnLease(leaseId, generation, options, assertOpen, diskBudget);
+        // An already created unit launches synchronously, so a kill can find the registered exec.
+        if (!this.lifecycle.isUncreated(leaseId)) return launch(spawn);
+        const killed = new AbortController();
+        const options = { ...spawn, signal: AbortSignal.any([spawn.signal, killed.signal]) };
+        waiting.set(spawn.execId, killed);
+        return this.ensureUnit(leaseId, generation, options.signal, assertOpen)
+          .then(() => launch(options))
+          .finally(() => waiting.delete(spawn.execId));
+      },
+      knowsExec: (id) => waiting.has(id) || this.executions.knowsExec(leaseId, generation, id),
+      stop: async (id, release) => {
+        for (const [waitingId, killed] of waiting)
+          if (id === undefined || id === waitingId) killed.abort();
+        await this.executions.stopLease(leaseId, generation, kind, id, release);
+      },
       release: async () => {
         if (this.lifecycle.isCurrentGeneration(leaseId, generation))
           await this.releaseUnit(leaseId);
@@ -354,6 +365,7 @@ export class LinuxContainerBackend implements IsolationBackend {
               this.retiredLeases.add(leaseId);
             },
             managedViews: () => [...(this.managedViews.get(leaseId) ?? [])],
+            unitCreated: () => !this.lifecycle.isUncreated(leaseId),
             command: (argv) => this.base(argv),
             run: this.run,
             timeoutMs: this.workspaceStagingTimeoutMs,
@@ -367,6 +379,39 @@ export class LinuxContainerBackend implements IsolationBackend {
       },
     });
   }
+  private async createStartedUnit(args: CreateUnitArgs, workspace: string): Promise<symbol> {
+    const { leaseId } = args;
+    const generation = await this.lifecycle.create(args, workspace);
+    try {
+      this.lifecycle.assertExecutionOpen(leaseId, generation);
+      await this.lifecycle.start(leaseId);
+      this.lifecycle.assertExecutionOpen(leaseId, generation);
+    } catch (error) {
+      if (this.lifecycle.isCurrentGeneration(leaseId, generation))
+        await this.releaseFailedStart(leaseId, error);
+      throw error;
+    }
+    return generation;
+  }
+  private async ensureUnit(
+    leaseId: string,
+    generation: symbol,
+    signal: AbortSignal,
+    assertOpen: () => void,
+  ): Promise<void> {
+    assertOpen();
+    if (signal.aborted) throw new Error("invocation cancelled before launch");
+    try {
+      await this.lifecycle.materialize(leaseId, generation);
+    } catch (error) {
+      // Only a create attempt that failed needs release; a refusal before one leaves the lease intact.
+      const attempted = !this.lifecycle.isUncreated(leaseId);
+      if (attempted && this.lifecycle.isCurrentGeneration(leaseId, generation))
+        await this.releaseFailedStart(leaseId, error);
+      throw error;
+    }
+  }
+
   /**
    * Accepts only the workspace directory the lease was bound to. A slot layout puts it one
    * directory deeper than the legacy `<workspaceRoot>/<leaseId>` shape.

@@ -24,7 +24,8 @@ export const ciCellOverheadP50MaxS = 1.5;
 export const ciTotalP90MaxS = 10;
 const productionP50MaxS = 1;
 const productionP90MaxS = 1.5;
-const lifecyclesPerRun = 2;
+// The Linux backend creates a lease's container at its first prepare or exec, so a run pays one lifecycle.
+const lifecyclesPerRun = 1;
 const discarded = 2;
 
 const warmVerbs = [

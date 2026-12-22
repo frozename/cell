@@ -64,6 +64,12 @@ export interface LinuxBackendOptions {
    * workspaces root.
    */
   readonly workspaceSlots?: readonly (string | WorkspaceSlotConfig)[];
+  /**
+   * Create a lease's container at its first prepare or first exec instead of at `createLease`,
+   * so a lease that prepares dependencies pays for one container lifecycle rather than two.
+   * Default true; false restores the create at `createLease`.
+   */
+  readonly lazyLeaseContainer?: boolean;
 }
 
 export interface CreateUnitArgs {

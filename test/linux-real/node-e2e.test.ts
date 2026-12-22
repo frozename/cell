@@ -325,13 +325,20 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
   const single = JSON.stringify(singleExecReport(report, reaps.slice(report.discarded).flat()));
   await writeFile(join(tmpdir(), "e2e-reap-single.json"), single + "\n");
   console.error("E2E_REAP_SINGLE_JSON " + single);
+  // CI numbers; the earlier eager-create baseline was a 0.27-0.28 s prepare p50 on this runner class.
+  console.error(
+    `E2E_PREPARE_P50 ci-linux lazy-create prepareP50S=${String(report.verbs["prepare"]?.p50S)}`,
+  );
   expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
   expect(report.totalS.p90S).toBeLessThanOrEqual(ciTotalP90MaxS);
   expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
   for (const sample of samples) {
+    expect(sample.spawns?.acquire?.["create"] ?? 0).toBe(0);
     const created =
-      (sample.spawns?.acquire?.["create"] ?? 0) + (sample.spawns?.prepare?.["create"] ?? 0);
-    expect(created).toBeGreaterThanOrEqual(1);
+      (sample.spawns?.acquire?.["create"] ?? 0) +
+      (sample.spawns?.prepare?.["create"] ?? 0) +
+      (sample.spawns?.exec?.["create"] ?? 0);
+    expect(created).toBe(1);
   }
 }, 240_000);
 

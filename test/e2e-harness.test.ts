@@ -97,8 +97,8 @@ function sample(totalS: number): RunSample {
   };
 }
 
-// Kills: retaining either warm-up, subtracting only one lifecycle, using the CI threshold as either production gate, or gating p90 on the p50 sample.
-test("overhead report uses ten steady-state samples and two Podman lifecycles", () => {
+// Kills: retaining either warm-up, subtracting two lifecycles, using the CI threshold as either production gate, or gating p90 on the p50 sample.
+test("overhead report uses ten steady-state samples and one Podman lifecycle", () => {
   const baseline = { cycleS: 0.2, execS: 0.1 };
   const host = { parallelism: 4, podman: "podman version fixture" };
   const warm = Array.from({ length: 10 }, () => sample(0.875));
@@ -112,10 +112,10 @@ test("overhead report uses ten steady-state samples and two Podman lifecycles", 
     childS: { p50S: 0.1 },
     execOverheadS: { p50S: 0.135 },
     verbs: { exec: { p50S: 0.235 } },
-    baseline: { ...baseline, lifecyclesPerRun: 2 },
+    baseline: { ...baseline, lifecyclesPerRun: 1 },
     syncApplyBytes: 1024,
-    cellOverheadP50S: 0.375,
-    cellOverheadP90S: 0.375,
+    cellOverheadP50S: 0.575,
+    cellOverheadP90S: 0.575,
     gates: {
       ciTotalP50MaxS: 5,
       ciCellOverheadP50MaxS: 1.5,

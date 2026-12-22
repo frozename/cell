@@ -59,6 +59,8 @@ const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
 /** The pause between attempts while a workspace sync holds the unit paused. */
 const SCRATCH_CHECK_RETRY_MS = 50;
 
+class UnitNameConflictError extends Error {}
+
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchLifecycle: FetchLifecycle;
@@ -72,6 +74,15 @@ export class ContainerLifecycle implements FetchLease {
    * volume sweep leaves their volumes alone, since they exist briefly before their container.
    */
   private readonly ownedUnits = new Set<string>();
+  /**
+   * Leases registered without a container. An entry leaves the map the moment a creation is
+   * attempted, so release removes whatever that attempt may have left, and a lease still here
+   * has nothing in Podman to stop, reap, pause or remove.
+   */
+  private readonly uncreated = new Map<
+    string,
+    { readonly args: CreateUnitArgs; readonly workspace: string }
+  >();
   /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
   private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
   /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
@@ -109,6 +120,50 @@ export class ContainerLifecycle implements FetchLease {
     return generation;
   }
 
+  /** Registers the lease's generation and limits and defers `podman create` to `materialize`. */
+  register(args: CreateUnitArgs, workspace: string): symbol {
+    const { leaseId } = args;
+    this.assertCanCreate(leaseId);
+    safeLeaseName(leaseId);
+    const generation = Symbol();
+    this.generations.set(leaseId, generation);
+    this.dependencies.kinds.set(leaseId, args.kind);
+    this.limits.set(leaseId, args.limits);
+    this.uncreated.set(leaseId, { args, workspace });
+    return generation;
+  }
+
+  isUncreated(leaseId: string): boolean {
+    return this.uncreated.has(leaseId);
+  }
+
+  /**
+   * Creates and starts the container of a registered lease that has none. The unit is never
+   * created in a suspended lease, whose dependency exposure creates it with the views, nor while
+   * a workspace batch holds the lease.
+   */
+  async materialize(leaseId: string, generation: symbol): Promise<void> {
+    if (!this.uncreated.has(leaseId)) return;
+    this.assertExecutionOpen(leaseId, generation);
+    await this.dependencies.teardown.stop(leaseId, async () => {
+      const pending = this.uncreated.get(leaseId);
+      if (pending === undefined) return;
+      // The queue is busy with this very operation, so assertExecutionOpen cannot be reused.
+      this.assertNotRetired(leaseId);
+      if (!this.isCurrentGeneration(leaseId, generation) || this.closing.has(leaseId))
+        throw new Error("isolation lease is stopping or closed");
+      if (this.dependencies.suspended.has(leaseId))
+        throw new Error("isolation unit is suspended for dependency prepare");
+      this.dependencies.workspaceGate.assertIdle(leaseId);
+      // The create may outlive this process; the node treats the call like a unit replacement.
+      pending.args.beforeUnitReplacement?.();
+      await this.createContainer(pending.args, pending.workspace);
+      await this.start(leaseId);
+    });
+    if (!this.isCurrentGeneration(leaseId, generation))
+      throw new Error("isolation lease is stopping or closed");
+  }
+
   // Only suspended replacement preserves the generation, under the teardown queue.
   async replaceDependencies(
     args: CreateUnitArgs,
@@ -121,6 +176,24 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   private async createContainer(
+    args: CreateUnitArgs,
+    workspace: string,
+    dependencyViews?: DependencyBindSources,
+  ): Promise<void> {
+    const pending = this.uncreated.get(args.leaseId);
+    this.uncreated.delete(args.leaseId);
+    try {
+      await this.attemptCreate(args, workspace, dependencyViews);
+    } catch (error) {
+      // The container that holds the name belongs to someone else, so the lease still has none
+      // to remove: release must leave it alone, as the eager create does.
+      if (pending !== undefined && error instanceof UnitNameConflictError)
+        this.uncreated.set(args.leaseId, pending);
+      throw error;
+    }
+  }
+
+  private async attemptCreate(
     args: CreateUnitArgs,
     workspace: string,
     dependencyViews?: DependencyBindSources,
@@ -140,7 +213,7 @@ export class ContainerLifecycle implements FetchLease {
     if (volumes !== undefined) {
       this.ownedUnits.delete(container);
       if (/in use|being used/i.test(text(volumes.stderr))) {
-        throw new Error(
+        throw new UnitNameConflictError(
           `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
         );
       }
@@ -167,7 +240,7 @@ export class ContainerLifecycle implements FetchLease {
     if (unproven !== "") console.error(unproven);
     const suffix = unproven === "" ? "" : `; ${unproven}`;
     if (/already exists|name .* in use/i.test(text(created.stderr)))
-      return new Error(
+      return new UnitNameConflictError(
         `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}${suffix}`,
       );
     const failure = podmanFailure("Podman create isolation unit", created);
@@ -347,7 +420,9 @@ export class ContainerLifecycle implements FetchLease {
       await this.dependencies.cancelWorkspaceBatch(leaseId);
       await this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));
       if (this.fetchLifecycle.fetchRegistered(leaseId)) await this.endFetch(leaseId);
-      const removed = await this.remove(container);
+      const removed = this.uncreated.has(leaseId)
+        ? { removed: true as const }
+        : await this.remove(container);
       if (!removed.removed) {
         this.dependencies.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
@@ -356,6 +431,7 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.invocations.delete(leaseId);
       this.dependencies.kinds.delete(leaseId);
       this.generations.delete(leaseId);
+      this.uncreated.delete(leaseId);
       this.limits.delete(leaseId);
       this.scratchProofs.delete(leaseId);
       this.scratchGenerations.delete(leaseId);
@@ -446,8 +522,10 @@ export class ContainerLifecycle implements FetchLease {
     await this.provenCleanup(leaseId, async () => {
       await this.dependencies.cancelWorkspaceBatch(leaseId);
       await this.fenceInvocations(leaseId);
-      const removed = await this.remove(safeLeaseName(leaseId));
-      if (!removed.removed) throw removed.error;
+      if (!this.uncreated.has(leaseId)) {
+        const removed = await this.remove(safeLeaseName(leaseId));
+        if (!removed.removed) throw removed.error;
+      }
       await this.clearInvocationLeaves(leaseId);
       this.assertNotRetired(leaseId);
     });
@@ -477,7 +555,7 @@ export class ContainerLifecycle implements FetchLease {
     await this.dependencies.teardown.stop(leaseId, async () => {
       if (!stillCurrent()) return;
       this.cancelInvocations(leaseId);
-      if (this.dependencies.suspended.has(leaseId)) {
+      if (this.dependencies.suspended.has(leaseId) || this.uncreated.has(leaseId)) {
         this.assertNotRetired(leaseId);
         return;
       }

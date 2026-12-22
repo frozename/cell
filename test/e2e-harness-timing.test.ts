@@ -169,29 +169,29 @@ function reportFor(totalS: number): ReturnType<typeof overheadReport> {
   return overheadReport([...prefix, ...warm], baseline, host);
 }
 
-// Kills: subtracting one lifecycle, dropping the exec baseline, subtracting the two lifecycles at different weights, or computing p90 overhead from the p50 total.
-test("cell overhead is the total minus two lifecycles and one exec baseline", () => {
+// Kills: subtracting two lifecycles, dropping the exec baseline, weighting the lifecycle differently, or computing p90 overhead from the p50 total.
+test("cell overhead is the total minus one lifecycle and one exec baseline", () => {
   const warm = [
     ...Array.from({ length: 8 }, () => overheadSample(2.3)),
     overheadSample(4),
     overheadSample(4),
   ];
   const report = overheadReport([...prefix, ...warm], baseline, host);
-  expect(report.baseline).toEqual({ ...baseline, lifecyclesPerRun: 2 });
+  expect(report.baseline).toEqual({ ...baseline, lifecyclesPerRun: 1 });
   expect(report.totalS).toMatchObject({ p50S: 2.3, p90S: 4 });
-  expect(report.cellOverheadP50S).toBe(1.5);
-  expect(report.cellOverheadP90S).toBe(3.2);
+  expect(report.cellOverheadP50S).toBe(1.8);
+  expect(report.cellOverheadP90S).toBe(3.5);
 });
 
 // Kills: comparing against a different bound, a strict comparison at 1.5s, rounding overhead away from the boundary, or a changed CI overhead bound.
-test("the CI overhead bound is 1.5s inclusive for the two-lifecycle baseline", () => {
+test("the CI overhead bound is 1.5s inclusive for the one-lifecycle baseline", () => {
   expect(ciCellOverheadP50MaxS).toBe(1.5);
   const within = (totalS: number): boolean =>
     reportFor(totalS).cellOverheadP50S <= ciCellOverheadP50MaxS;
-  expect(reportFor(2.299).cellOverheadP50S).toBe(1.499);
-  expect(reportFor(2.3).cellOverheadP50S).toBe(1.5);
-  expect(reportFor(2.301).cellOverheadP50S).toBe(1.501);
-  expect(within(2.299)).toBe(true);
-  expect(within(2.3)).toBe(true);
-  expect(within(2.301)).toBe(false);
+  expect(reportFor(1.999).cellOverheadP50S).toBe(1.499);
+  expect(reportFor(2).cellOverheadP50S).toBe(1.5);
+  expect(reportFor(2.001).cellOverheadP50S).toBe(1.501);
+  expect(within(1.999)).toBe(true);
+  expect(within(2)).toBe(true);
+  expect(within(2.001)).toBe(false);
 });
