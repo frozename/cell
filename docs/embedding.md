@@ -258,6 +258,34 @@ mappings, including SSH establishment failure as `ssh`.
 - Client outcomes are `ContractMismatch`, `transport`, `preempted`, `client_error`, `ssh`,
   `disabled`, `repo_not_allowed` and `toolchain_unsupported`.
 
+## Service error codes
+
+`@cell/node` exports `NodeServiceError` and its `LeaseStoreError` subclass; `@cell/backends`
+exports `BackendConfigError`. `NodeServiceError` extends `TypeError` and `BackendConfigError` extends `Error`;
+both carry a `code` from a closed string-literal union (`NodeServiceErrorCode` and `BackendConfigErrorCode`).
+Switch on `code`, not on message text. `LeaseStoreError` narrows `code` to the lease-store subset:
+schema and open failures keep their existing, more specific codes and their `found` and `supported`
+fields. Structural SQLite failures keep SQLite's own error shape and `code` rather than being wrapped;
+the node does not replace an existing database.
+
+| Error                | Code                         | Raised when                                                                                                                                                              |
+| -------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `NodeServiceError`   | `INVALID_CONFIGURATION`      | Embedder-supplied service, admission, control-plane or dependency-retention configuration fails validation. Correct the configuration; an unchanged restart fails again. |
+| `NodeServiceError`   | `LEASE_STORE_CORRUPT`        | A stored lease row, admission, grant snapshot or lease event fails validation. Keep the node fenced and verify or quarantine the store.                                  |
+| `LeaseStoreError`    | `schema-newer-than-build`    | The lease database schema is newer than this build supports.                                                                                                             |
+| `LeaseStoreError`    | `schema-version-invalid`     | The lease database schema version is malformed.                                                                                                                          |
+| `LeaseStoreError`    | `LEASE_STORE_EMPTY`          | The lease database file exists but is empty.                                                                                                                             |
+| `LeaseStoreError`    | `LEASE_STORE_MISSING`        | A provisioned lease database is missing.                                                                                                                                 |
+| `LeaseStoreError`    | `LEASE_STORE_NO_SCHEMA`      | The database file holds no lease schema.                                                                                                                                 |
+| `LeaseStoreError`    | `LEASE_STORE_ORPHAN_SIDECAR` | A database sidecar exists without its database.                                                                                                                          |
+| `LeaseStoreError`    | `LEASE_STORE_UNVERIFIABLE`   | Filesystem or opening checks cannot verify the lease state.                                                                                                              |
+| `BackendConfigError` | `INVALID_OPTION`             | A Linux backend option, including a helper entry path, ownership or mode, fails validation.                                                                              |
+| `BackendConfigError` | `HELPER_ENTRY_REQUIRED`      | The Linux backend runs in source mode in a compiled or bundled host.                                                                                                     |
+| `BackendConfigError` | `HELPER_DISPATCH_MISSING`    | `helperEntry` is set but the host entry never installed `runCellHelperIfRequested`.                                                                                      |
+| `BackendConfigError` | `HELPER_ENTRY_MISMATCH`      | `helperEntry` does not match the running executable or bundle script.                                                                                                    |
+
+The lease-store recovery steps are in the [rollback runbook](runbooks/rollback-and-dr.md).
+
 ## GC and close
 
 Send GC via `service.handle` as the `gc` verb, with a first stdin line containing

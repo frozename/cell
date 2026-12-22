@@ -12,6 +12,8 @@ import {
   ToolchainsSchema,
 } from "@cell/contract";
 
+import { invalidConfiguration } from "./node-service-error.js";
+
 export type AdmissionPriority = AcquireRequest["priority"];
 
 export type AdmissionCatalogue = {
@@ -34,15 +36,15 @@ type Eligibility = { reason: NodeSandboxRefusal } | Selection;
 
 export function validateCatalogue(catalogue: AdmissionCatalogue): void {
   if (new Set(catalogue.classes.map(({ id }) => id)).size !== catalogue.classes.length) {
-    throw new TypeError("Duplicate admission catalogue class ID");
+    throw invalidConfiguration("Duplicate admission catalogue class ID");
   }
   if (
     new Set(catalogue.flavours.map(({ flavour }) => flavour)).size !== catalogue.flavours.length
   ) {
-    throw new TypeError("Duplicate admission catalogue flavour");
+    throw invalidConfiguration("Duplicate admission catalogue flavour");
   }
   if (catalogue.classes.some(({ flavours }) => new Set(flavours).size !== flavours.length)) {
-    throw new TypeError("Duplicate admission class flavour");
+    throw invalidConfiguration("Duplicate admission class flavour");
   }
 }
 

@@ -48,6 +48,8 @@ export type {
 } from "./dependency-collection.js";
 export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
 export type { NodeLog } from "./lease-journal.js";
+export { LeaseStoreError, type LeaseStoreErrorCode } from "./lease-store-error.js";
+export { NodeServiceError, type NodeServiceErrorCode } from "./node-service-error.js";
 export type { NodeHealth, NotReadyReason } from "./node-service/health.js";
 export { createNodeService } from "./node-service/index.js";
 export type { NodeCounters, NodePhaseTiming, NodeSnapshot } from "./node-service/observations.js";

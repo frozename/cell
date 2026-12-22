@@ -13,6 +13,7 @@ import { registryIdentity } from "@cell/executor";
 import type { ContainerLifecycle } from "./container.js";
 import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { configuredCacheRoot, DependencyCache, stageInputs } from "./dependency-cache.js";
 import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
@@ -52,14 +53,18 @@ const fetchUnavailable: FillOutcome = {
 
 function publicRegistryOrigin(value: string): string {
   const url = URL.parse(value);
-  if (url?.username !== "" || url.password !== "") throw new Error("Invalid registry URL");
+  if (url?.username !== "" || url.password !== "")
+    throw new BackendConfigError("INVALID_OPTION", "Invalid registry URL");
   if (
     url.protocol === "http:" &&
     ((url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") ||
       // URL normalizes alternate IPv4/IPv6 spellings. The policy requires literals as written.
       !/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?:[:/]|$)/iu.test(value))
   )
-    throw new Error("plain-http registry origins must be loopback IP literals");
+    throw new BackendConfigError(
+      "INVALID_OPTION",
+      "plain-http registry origins must be loopback IP literals",
+    );
   return url.origin;
 }
 
@@ -68,9 +73,9 @@ function configuredRegistry(
 ): Pick<DependencyPreparer, "registryIdentity" | "registryOrigins"> | undefined {
   if (config === undefined) return undefined;
   if (Object.values(config.auth).some((token) => token !== undefined && token !== ""))
-    throw new Error("registry credentials are not supported in v1");
+    throw new BackendConfigError("INVALID_OPTION", "registry credentials are not supported in v1");
   if (Object.keys(config.scopes).some((scope) => !/^@[a-z0-9][a-z0-9._-]*$/u.test(scope)))
-    throw new Error("Invalid registry scope");
+    throw new BackendConfigError("INVALID_OPTION", "Invalid registry scope");
   const origins = [config.default, ...Object.values(config.scopes)].map(publicRegistryOrigin);
   return {
     registryIdentity: registryIdentity(config),

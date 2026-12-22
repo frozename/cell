@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import { isPositiveInteger } from "./lease-schema.js";
 import { eventTail } from "./lease-store-reader.js";
 import { immediate } from "./lease-transactions.js";
+import { invalidConfiguration } from "./node-service-error.js";
 import { noInflightMove } from "./workspace-gc-store.js";
 import { CREATE_RECLAIM_PROOF_TABLE, workspaceRetentionProof } from "./workspace-reclaim-proof.js";
 
@@ -19,7 +20,7 @@ export function resolveLeaseRetentionDays(
   const raw = readEnv("CELL_LEASE_RETENTION_DAYS", source);
   const days = configured ?? parseDays(raw);
   if (days !== undefined && !isPositiveInteger(days)) {
-    throw new TypeError("Lease retention days must be a positive safe integer");
+    throw invalidConfiguration("Lease retention days must be a positive safe integer");
   }
   return days;
 }

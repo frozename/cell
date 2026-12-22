@@ -31,6 +31,7 @@ import {
 } from "./admission-gates.js";
 import { PendingBook } from "./admission-pending.js";
 import { type AdmissionScheduler, createScheduler } from "./admission-scheduler.js";
+import { invalidConfiguration } from "./node-service-error.js";
 
 export { type AdmissionCatalogue, eligibility } from "./admission-catalogue.js";
 export { type AdmissionEvaluation, evaluate } from "./admission-gates.js";
@@ -61,7 +62,7 @@ const SHARED_READING_TTL_MS = 100;
 
 function queueLimit(value: number | undefined, fallback: number, name: string): number {
   const limit = value ?? fallback;
-  if (!isCount(limit)) throw new TypeError(`Invalid admission ${name}`);
+  if (!isCount(limit)) throw invalidConfiguration(`Invalid admission ${name}`);
   return limit;
 }
 
@@ -111,10 +112,12 @@ export class AdmissionQueue {
     this.thresholds = { ...options.thresholds };
     validateThresholds(this.thresholds);
     if (firstHostGate(this.thresholds) !== null && typeof options.hostFacts !== "function") {
-      throw new TypeError("Admission hostFacts provider is required for configured host gates");
+      throw invalidConfiguration(
+        "Admission hostFacts provider is required for configured host gates",
+      );
     }
     if (!isCount(options.activeLeaseLimit))
-      throw new TypeError("Invalid admission activeLeaseLimit");
+      throw invalidConfiguration("Invalid admission activeLeaseLimit");
     this.activeLeaseLimit = options.activeLeaseLimit;
     this.maxPending = queueLimit(options.maxPending, DEFAULT_MAX_PENDING, "maxPending");
     this.maxPendingPerClient = queueLimit(

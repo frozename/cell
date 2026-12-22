@@ -16,6 +16,7 @@ import { dirname } from "node:path";
 
 import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO } from "./dependency-cache.js";
 import { confinedPath, isSafeId, realPath } from "./validation.js";
 
@@ -81,22 +82,23 @@ type SlotSpec = Omit<WorkspaceSlotEntry, "directory">;
 export function parseWorkspaceSlots(
   slots: readonly (string | WorkspaceSlotConfig)[],
 ): readonly SlotSpec[] {
-  if (slots.length === 0) throw new Error("workspace slot pool must not be empty");
+  if (slots.length === 0)
+    throw new BackendConfigError("INVALID_OPTION", "workspace slot pool must not be empty");
   const specs: SlotSpec[] = slots.map((slot) =>
     typeof slot === "string"
       ? { name: slot, project: undefined }
       : { name: slot.name, project: slot.project },
   );
   if (new Set(specs.map((spec) => spec.name)).size !== specs.length)
-    throw new Error("duplicate workspace slot");
+    throw new BackendConfigError("INVALID_OPTION", "duplicate workspace slot");
   if (!specs.every((spec) => validSlotName(spec.name)))
-    throw new Error("invalid workspace slot name");
+    throw new BackendConfigError("INVALID_OPTION", "invalid workspace slot name");
   for (const spec of specs)
     if (spec.project !== undefined && (!Number.isSafeInteger(spec.project) || spec.project <= 0))
-      throw new Error("invalid workspace slot project id");
+      throw new BackendConfigError("INVALID_OPTION", "invalid workspace slot project id");
   const projects = specs.map((spec) => spec.project).filter((project) => project !== undefined);
   if (new Set(projects).size !== projects.length)
-    throw new Error("duplicate workspace slot project");
+    throw new BackendConfigError("INVALID_OPTION", "duplicate workspace slot project");
   return specs;
 }
 

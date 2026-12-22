@@ -4,6 +4,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 
 import { immediate } from "./lease-transactions.js";
+import { invalidConfiguration } from "./node-service-error.js";
 
 export type DependencyCollectionClaim = CacheTuple &
   DependencyCachePublication & {
@@ -47,7 +48,7 @@ export class DependencyRetentionStore {
       .all()
       .find(({ name }) => name === "main");
     if (main === undefined || main.file === "")
-      throw new Error("Dependency retention requires a durable database");
+      throw invalidConfiguration("Dependency retention requires a durable database");
     return main.file + ".dependency-collection";
   }
 

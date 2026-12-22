@@ -63,6 +63,7 @@ import {
 } from "./lease-store-types.js";
 import { immediate } from "./lease-transactions.js";
 import { LeaseWorkspaceStore, type ResolveBackend } from "./lease-workspace-store.js";
+import { invalidConfiguration } from "./node-service-error.js";
 import { LifecycleRetentionStore } from "./retention.js";
 import { WorkspaceGcStore } from "./workspace-gc-store.js";
 import { WorkspaceReuseStore } from "./workspace-reuse-store.js";
@@ -116,9 +117,8 @@ export class LeaseStore {
 
   private now(): number {
     const now = this.clock();
-    if (!isInteger(now)) {
-      throw new Error("Lease clock must return integer epoch seconds");
-    }
+    if (!isInteger(now))
+      throw invalidConfiguration("Lease clock must return integer epoch seconds");
     return now;
   }
 

@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 
 import type { LinuxHelperEntry } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { bunVirtualPrefix } from "./helper-protocol.js";
 
 interface HelperStat {
@@ -64,13 +65,18 @@ function validateFile(
   fs: HelperFilesystem,
   label: string,
 ): HelperStat {
-  if (!cleanEntryPath(path)) throw new Error(`${label} must be an absolute clean path`);
-  const fileError = new Error(`${label} must be a regular file without symlinks`);
+  if (!cleanEntryPath(path))
+    throw new BackendConfigError("INVALID_OPTION", `${label} must be an absolute clean path`);
+  const fileError = new BackendConfigError(
+    "INVALID_OPTION",
+    `${label} must be a regular file without symlinks`,
+  );
   const file = inspectPath(path, fs.lstat, fileError);
   if (!file.isFile() || file.isSymbolicLink()) throw fileError;
   const canonicalParent = inspectPath(dirname(path), fs.realpath, fileError);
   if (join(canonicalParent, basename(path)) !== path) throw fileError;
-  if (!safeOwnerAndMode(file, serviceUid)) throw new Error(`${label} has an unsafe owner or mode`);
+  if (!safeOwnerAndMode(file, serviceUid))
+    throw new BackendConfigError("INVALID_OPTION", `${label} has an unsafe owner or mode`);
   return file;
 }
 
@@ -80,7 +86,10 @@ function validateAncestors(
   fs: HelperFilesystem,
   label: string,
 ): HelperStat[] {
-  const error = new Error(`${label} has an unsafe ancestor directory`);
+  const error = new BackendConfigError(
+    "INVALID_OPTION",
+    `${label} has an unsafe ancestor directory`,
+  );
   const ancestors: HelperStat[] = [];
   for (let parent = dirname(path); ; parent = dirname(parent)) {
     const info = inspectPath(parent, fs.lstat, error);
@@ -112,7 +121,10 @@ export function validateHelperFile(
     !accessible(file, field === "executable" ? 0o001 : 0o004) ||
     ancestors.some((info) => !accessible(info, 0o001))
   )
-    throw new Error(`${label} is not reachable inside the user namespace`);
+    throw new BackendConfigError(
+      "INVALID_OPTION",
+      `${label} is not reachable inside the user namespace`,
+    );
   return { path, field, identity: identity(file) };
 }
 
@@ -124,11 +136,17 @@ export function pinHelperIdentity(
     inspectPath(
       path,
       stat,
-      new Error(`helperEntry.${field} must be a regular file without symlinks`),
+      new BackendConfigError(
+        "INVALID_OPTION",
+        `helperEntry.${field} must be a regular file without symlinks`,
+      ),
     ),
   );
   if (initial.some((value, index) => value !== checked[index]))
-    throw new Error(`helperEntry.${field} identity changed during validation`);
+    throw new BackendConfigError(
+      "INVALID_OPTION",
+      `helperEntry.${field} identity changed during validation`,
+    );
   return () => {
     const error = new HelperIdentityChanged("Linux helper entry identity changed");
     const current = identity(inspectPath(path, stat, error));
