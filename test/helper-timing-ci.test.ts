@@ -186,3 +186,15 @@ test.each(["directory-is-file", "log-is-directory"] as const)(
     expect(failing.stderr).toContain("suite-err\n");
   },
 );
+
+// Kills: the note counting sweep as a marker-only start-up action, or reading identityCheckMs without separating source-mode launches.
+test("the decision note excludes sweep from the baseline and separates source from entry mode", async () => {
+  const note = await Bun.file(join(ROOT, "docs/helper-spawn-cost.md")).text();
+  const flat = note.replaceAll(/\s+/g, " ");
+  expect(flat).not.toContain("`clear` and `sweep`");
+  expect(flat).toContain("`workspace sweep` is not one of them");
+  expect(flat).toContain("excluded from the baseline");
+  expect(flat).toContain("source-mode launch");
+  expect(flat).toContain("never re-checks identity per call");
+  expect(flat).toContain("entry-mode launches");
+});
