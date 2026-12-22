@@ -3,9 +3,18 @@ import { type EnvSource, readEnv } from "@cell/executor";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { HelperKind } from "./helper-protocol.js";
 
+/**
+ * How the helper was started. `source` runs the TypeScript helper source under the running Bun, so
+ * every launch transpiles it and `argv()` re-checks no identity. `entry-compiled` and `entry-script`
+ * run the host's own image (a compiled executable, or a bundled script under a pinned executable)
+ * and re-check the pinned identity on every `argv()` call.
+ */
+export type HelperLaunchMode = "source" | "entry-compiled" | "entry-script";
+
 export interface HelperTiming {
   readonly kind: HelperKind;
   readonly action: string;
+  readonly mode: HelperLaunchMode;
   /** Wall time of `argv()`: the pinned executable and script identity checks plus argv assembly. */
   readonly identityCheckMs: number;
   /** From the spawn call to the spawn call returning. */
@@ -41,6 +50,7 @@ interface PendingLaunch {
   readonly key: string;
   readonly kind: HelperKind;
   readonly action: string;
+  readonly mode: HelperLaunchMode;
   readonly identityCheckMs: number;
   readonly sink: HelperTimingSink;
   readonly now: () => number;
@@ -79,6 +89,7 @@ function takePending(cmd: readonly string[]): PendingLaunch | undefined {
  */
 export function withHelperTimings(
   launcher: HelperLauncher,
+  mode: HelperLaunchMode,
   sink: HelperTimingSink | undefined,
   now: () => number = defaultNow,
 ): HelperLauncher {
@@ -88,7 +99,7 @@ export function withHelperTimings(
       const started = now();
       const argv = launcher.argv(kind, action, args);
       const identityCheckMs = now() - started;
-      register({ key: argv.join("\0"), kind, action, identityCheckMs, sink, now });
+      register({ key: argv.join("\0"), kind, action, mode, identityCheckMs, sink, now });
       return argv;
     },
   };
@@ -223,10 +234,11 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
     async () => {
       const exitMs = watch.exit();
       await settledWithin(watch.settled, firstByteSettleMs);
-      const { kind, action, identityCheckMs, sink } = launch;
+      const { kind, action, mode, identityCheckMs, sink } = launch;
       sink({
         kind,
         action,
+        mode,
         identityCheckMs,
         processStartMs,
         firstByteMs: watch.firstByteMs(),

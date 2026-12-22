@@ -7,6 +7,7 @@ import { createHelperLauncher } from "#linux-backend";
 import {
   type HelperTiming,
   helperTimingsActive,
+  type HelperTimingSink,
   helperTimingSinkFromEnv,
   timedHelperSpawn,
   withHelperTimings,
@@ -22,6 +23,14 @@ afterEach(() => {
   expect(helperTimingsActive()).toBe(false);
 });
 
+function closedStdout(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start: (controller): void => {
+      controller.close();
+    },
+  });
+}
+
 function fixedLauncher(): HelperLauncher {
   return { argv: (kind, action, args) => ["unshare", "--", kind, action, ...args] };
 }
@@ -29,7 +38,7 @@ function fixedLauncher(): HelperLauncher {
 // Kills: installing a wrapper (or any timing code) when no sink is configured.
 test("without a sink the launcher is returned unchanged", () => {
   const launcher = fixedLauncher();
-  expect(withHelperTimings(launcher, undefined)).toBe(launcher);
+  expect(withHelperTimings(launcher, "source", undefined)).toBe(launcher);
 });
 
 // Kills: a default clock built (performance.now.bind) on every construction even when timings are off.
@@ -44,7 +53,7 @@ test("without a sink the default clock is not even looked up", () => {
     },
   });
   try {
-    withHelperTimings(fixedLauncher(), undefined);
+    withHelperTimings(fixedLauncher(), "source", undefined);
   } finally {
     if (original === undefined) Reflect.deleteProperty(performance, "now");
     else Object.defineProperty(performance, "now", original);
@@ -68,6 +77,7 @@ async function timedRun(
   const done = Promise.withResolvers<HelperTiming>();
   const launcher = withHelperTimings(
     { argv: (kind, action) => ["sh", "-c", script, kind, action] },
+    "source",
     (timing) => {
       done.resolve(timing);
     },
@@ -121,7 +131,7 @@ test("a spawn that is not a timed launch is returned untouched", () => {
 // Kills: a launch matched twice, so a second spawn of the same argv reports a launch it never built.
 test("one built argv is reported for one spawn only", async () => {
   const seen: HelperTiming[] = [];
-  const launcher = withHelperTimings({ argv: () => ["sh", "-c", "exit 0"] }, (timing) =>
+  const launcher = withHelperTimings({ argv: () => ["sh", "-c", "exit 0"] }, "source", (timing) =>
     seen.push(timing),
   );
   const argv = launcher.argv("dependency", "verify", []);
@@ -144,6 +154,7 @@ test("a sink sees the argv() span only after the spawn and the argv is unchanged
   const ticks = [100, 107.5];
   const launcher = withHelperTimings(
     fixedLauncher(),
+    "source",
     (timing) => {
       seen.push(timing);
       done.resolve(undefined);
@@ -155,11 +166,7 @@ test("a sink sees the argv() span only after the spawn and the argv is unchanged
   expect(ticks).toEqual([]);
   expect(seen).toEqual([]);
   const child = timedHelperSpawn(argv, () => ({
-    stdout: new ReadableStream<Uint8Array>({
-      start: (controller): void => {
-        controller.close();
-      },
-    }),
+    stdout: closedStdout(),
     exited: Promise.resolve(0),
   }));
   expect(seen).toEqual([]);
@@ -176,7 +183,7 @@ test("a failing identity check records nothing and rethrows", () => {
       throw new Error("identity changed");
     },
   };
-  const launcher = withHelperTimings(failing, (timing) => seen.push(timing));
+  const launcher = withHelperTimings(failing, "source", (timing) => seen.push(timing));
   expect(() => launcher.argv("dependency", "verify", [])).toThrow("identity changed");
   expect(seen).toEqual([]);
 });
@@ -211,6 +218,46 @@ test("createHelperLauncher times a launch only with a sink", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+function launcherIn(
+  root: string,
+  mode: "source" | "entry-compiled" | "entry-script",
+  sink: HelperTimingSink,
+): HelperLauncher {
+  const executable = join(root, "host");
+  writeFileSync(executable, "host");
+  chmodSync(executable, 0o755);
+  const runtime = stubRuntime(root, executable);
+  if (mode === "source") return createHelperLauncher(undefined, 2000, runtime, sink);
+  if (mode === "entry-compiled") return createHelperLauncher({ executable }, 2000, runtime, sink);
+  const script = join(root, "host.js");
+  writeFileSync(script, "");
+  chmodSync(script, 0o644);
+  return createHelperLauncher({ executable, script }, 2000, { ...runtime, main: script }, sink);
+}
+
+// Kills: a timing that does not say how its helper was launched, or names the wrong mode, so a source-mode launch passes for compiled-helper cost.
+test.each(["source", "entry-compiled", "entry-script"] as const)(
+  "createHelperLauncher labels a launch with the %s mode",
+  async (mode) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cell-helper-timing-mode-")));
+    try {
+      const done = Promise.withResolvers<HelperTiming>();
+      const launcher = launcherIn(root, mode, (timing) => {
+        done.resolve(timing);
+      });
+      const argv = launcher.argv("workspace", "pending", ["x"]);
+      const child = timedHelperSpawn(argv, () => ({
+        stdout: closedStdout(),
+        exited: Promise.resolve(0),
+      }));
+      await new Response(child.stdout).text();
+      expect((await done.promise).mode).toBe(mode);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 // Kills: the default launcher writing timing output (or reading a sink) while CELL_HELPER_TIMINGS is unset.
 test("with the default sink and the variable unset nothing is written", () => {
@@ -247,6 +294,7 @@ async function observedFake(
   const done = Promise.withResolvers<HelperTiming>();
   const launcher = withHelperTimings(
     { argv: () => ["fake", "helper"] },
+    "source",
     (timing) => {
       done.resolve(timing);
     },
@@ -274,7 +322,7 @@ test("stdout is read only when the caller reads, and a cancel reaches the child'
     },
     { highWaterMark: 0 },
   );
-  const launcher = withHelperTimings({ argv: () => ["fake", "helper"] }, () => undefined);
+  const launcher = withHelperTimings({ argv: () => ["fake", "helper"] }, "source", () => undefined);
   const child = timedHelperSpawn(launcher.argv("workspace", "inspect", []), () => ({
     stdout,
     exited: new Promise<number>(() => undefined),

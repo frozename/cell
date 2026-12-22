@@ -6,9 +6,9 @@ import { helperTimingsActive, timedHelperSpawn, withHelperTimings } from "#linux
 test("timings are active only between a timed argv() and its spawn", async () => {
   expect(helperTimingsActive()).toBe(false);
   const argvOf = (): string[] => ["sh", "-c", "exit 0"];
-  withHelperTimings({ argv: argvOf }, undefined).argv("workspace", "pending", []);
+  withHelperTimings({ argv: argvOf }, "source", undefined).argv("workspace", "pending", []);
   expect(helperTimingsActive()).toBe(false);
-  const timed = withHelperTimings({ argv: argvOf }, () => undefined);
+  const timed = withHelperTimings({ argv: argvOf }, "source", () => undefined);
   const argv = timed.argv("workspace", "pending", []);
   expect(helperTimingsActive()).toBe(true);
   const child = timedHelperSpawn(argv, () =>
