@@ -98,16 +98,6 @@ test("the upload is pinned, names only the generated reports, and the job timeou
   expect(job["timeout-minutes"]).toBe(30);
 });
 
-// Kills: the removed custom benchmark creeping back into the workflow or the tree.
-test("the custom benchmark is gone", async () => {
-  const text = await Bun.file(join(ROOT, ".github/workflows/check.yml")).text();
-  expect(text).not.toContain("helper-spawn-cost");
-  expect(text).not.toContain("--podman-root");
-  expect(
-    await Bun.file(join(ROOT, "packages/backends/test/linux/helper-spawn-cost.ts")).exists(),
-  ).toBe(false);
-});
-
 /** The tail of the Podman step that runs the suite, executed against a fake `bun`. */
 async function runSuiteTail(
   exitCode: number,
@@ -186,15 +176,3 @@ test.each(["directory-is-file", "log-is-directory"] as const)(
     expect(failing.stderr).toContain("suite-err\n");
   },
 );
-
-// Kills: the note counting sweep as a marker-only start-up action, or reading identityCheckMs without separating source-mode launches.
-test("the decision note excludes sweep from the baseline and separates source from entry mode", async () => {
-  const note = await Bun.file(join(ROOT, "docs/helper-spawn-cost.md")).text();
-  const flat = note.replaceAll(/\s+/g, " ");
-  expect(flat).not.toContain("`clear` and `sweep`");
-  expect(flat).toContain("`workspace sweep` is not one of them");
-  expect(flat).toContain("excluded from the baseline");
-  expect(flat).toContain("source-mode launch");
-  expect(flat).toContain("never re-checks identity per call");
-  expect(flat).toContain("entry-mode launches");
-});

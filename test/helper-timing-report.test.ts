@@ -206,3 +206,23 @@ test("a post-exit first byte is counted apart and never enters the first-byte pe
   expect(inspect?.postExitFirstBytes).toBe(1);
   expect(inspect?.firstByteMs).toEqual({ count: 1, p50: 10, p90: 10 });
 });
+
+function columns(markdown: string): string[][] {
+  return markdown
+    .split("\n")
+    .filter((row) => row.startsWith("| kind |"))
+    .map((row) =>
+      row
+        .split("|")
+        .slice(1, -1)
+        .map((cell) => cell.trim()),
+    );
+}
+
+// Kills: the decision note's table template drifting from the columns the report writes, so a pasted table no longer fits it.
+test("the decision note's table template has the report's columns", async () => {
+  const note = await Bun.file(join(ROOT, "docs/helper-spawn-cost.md")).text();
+  const report = renderMarkdown(aggregateTimings(line({ exitMs: 1 })));
+  expect(columns(report)).toHaveLength(1);
+  expect(columns(note)).toEqual(columns(report));
+});
