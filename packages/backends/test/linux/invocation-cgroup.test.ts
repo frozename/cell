@@ -373,6 +373,11 @@ async function runPlacementShell(
           reuse:31) group_for_write=$unit ;;
           moved:31) command printf "0::/elsewhere\n" > "$base/proc/31/cgroup" ;;
           vanished:31) /bin/rm -r -- "$base/proc/31" ;;
+          exiting:31)
+            command printf '32 (sleep) Z 31 ${"0 ".repeat(17)}123 0\\n' > "$base/proc/32/stat"
+            command printf '0::/\\n' > "$base/proc/32/cgroup" ;;
+          live-elsewhere:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; mode=stranded ;;
+          unreadable:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; chmod 000 "$base/proc/32/stat"; mode=stranded ;;
         esac
       }
       group_for_write="$5/\${1##*/}"
@@ -433,6 +438,24 @@ test("the writer restores a reused PID to the original cgroup", async () => {
 test("the writer leaves a mismatched PID alone outside the leaf", async () => {
   const result = await runPlacementShell(await capturedPlacementScript(), "moved");
   expect(result.writes).toBe("31\n");
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: failing placement because a helper exited, but was not yet reaped, while it was placed.
+test("the writer treats an exited helper as gone", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "exiting");
+  expect(result).toEqual({ code: 0, writes: "31\n" });
+});
+
+// Kills: accepting a live helper outside the leaf by mistaking it for an exited one.
+test("the writer still refuses a live helper outside the leaf", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "live-elsewhere");
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: treating a helper whose state cannot be read, but which still exists, as gone.
+test("the writer refuses a helper whose state cannot be read", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "unreadable");
   expect(result.code).not.toBe(0);
 });
 
