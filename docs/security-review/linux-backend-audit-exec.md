@@ -6,6 +6,8 @@
 
 Method: static inspection of the Linux backend exec path, its node and executor call sites, and the cited test assertions. No tests, probes or Podman commands were run for this review. These are code observations, not target-host evidence or sign-off.
 
+2026-12-22: finding statuses were rechecked against `main`; see [Public dispositions](#public-dispositions). This review itself ran no runtime or target-host tests.
+
 ## Terms
 
 - **Whole-unit kinds:** `check` and `build`. Exec cleanup requests a unit reap, which uses Podman stop and start rather than `restart`; see [`core.ts:121–137`](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/packages/executor/src/exec/core.ts#L121-L137) and [`container.ts:466–513`](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/packages/backends/src/linux/container.ts#L466-L513).
@@ -15,31 +17,37 @@ Method: static inspection of the Linux backend exec path, its node and executor 
 
 ## Summary
 
-Static inspection did not confirm a HIGH finding. Podman command results inform cleanup and slot retirement decisions, but do not independently establish process liveness. Exec exclusivity, replay retention and input limits depend on which interface admits the request.
+Static inspection did not confirm a HIGH finding. Since the pinned revision, most findings in this record have been resolved on `main` (see [Public dispositions](#public-dispositions)); 13 remains open at LOW severity, 16 is partly resolved and 9 is an accepted limitation. Podman command results inform cleanup and slot retirement decisions, but do not independently establish process liveness. Exec exclusivity, replay retention and input limits depend on which interface admits the request.
 
 ## Public dispositions
 
-Finding IDs are unchanged. For open items, this record gives only the affected guarantee, status and evidence gap. Report reproduction details privately and coordinate disclosure under [SECURITY.md](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/SECURITY.md#reporting-a-vulnerability).
+Finding IDs are unchanged. This record gives only the affected guarantee, the status and the basis for it. Report reproduction details privately and coordinate disclosure under [SECURITY.md](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/SECURITY.md#reporting-a-vulnerability).
 
-| ID  | Affected guarantee                           | Status                     | Evidence gap                                                                              |
-| --- | -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------- |
-| 1   | Invocation cleanup completeness              | MED, open                  | No comprehensive process-liveness evidence for invocation stops.                          |
-| 2   | Invocation cleanup result integrity          | MED, open                  | No runtime evidence covering cleanup ordering on all relevant paths.                      |
-| 3   | Exec and lease lifecycle isolation           | MED, open                  | No end-to-end evidence for exec/release ordering across backend entry points.             |
-| 4   | Scratch mount validation before exec         | LOW, open (downgraded)     | No runtime evidence establishing the guarantee across lifecycle races.                    |
-| 5   | Environment file lifetime                    | LOW, open                  | No evidence of cleanup across abnormal exits and recovery.                                |
-| 6   | Environment directory permissions            | LOW, open                  | No evidence that the directory permission invariant holds across its lifecycle.           |
-| 7   | Workspace sync exclusion during exec cleanup | LOW, open                  | No runtime evidence tying workspace admission to confirmed cleanup across all exit paths. |
-| 8   | Workload file descriptor isolation           | LOW, open                  | No in-unit evidence establishing the descriptor boundary.                                 |
-| 9   | Integrity of workload-reported results       | LOW, accepted limitation   | The results are not independent containment evidence; see below.                          |
-| 10  | Host-side client termination                 | LOW, open                  | No complete liveness evidence for client termination.                                     |
-| 11  | Output reader cleanup                        | LOW, open                  | No evidence of reader finalization across cleanup failures.                               |
-| 12  | Output-limit reporting and enforcement       | LOW, open                  | No complete evidence for boundary cases or workload termination at the limit.             |
-| 13  | Bounded invocation bookkeeping               | LOW, open                  | No demonstrated bound across the backend lifecycle.                                       |
-| 14  | Invocation identity isolation                | LOW, open                  | No runtime evidence establishing marker isolation.                                        |
-| 15  | Podman argument boundary                     | LOW, open (hardening)      | Podman's own parsing was not verified.                                                    |
-| 16  | Exec input size bounds                       | LOW, open (partly bounded) | Node and schema bounds are scoped below; no uniform guarantee across interfaces.          |
-| 17  | Command environment allowlist guidance       | LOW, open (documentation)  | No complete documented policy for allowlisted workload variables.                         |
+Statuses were rechecked against `main` on 2026-12-22. Each "resolved" row names the guarantee and the pull request that provides it, and was checked against the code on `main`. The pinned-revision sections further down (terms, answers and the inspection table) describe revision `9aa0758`; where a row below says resolved, it supersedes them.
+
+| ID  | Affected guarantee                           | Status                      | Basis                                                                                                                                                                                |
+| --- | -------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Invocation cleanup completeness              | Resolved (#244, #248)       | Each invocation has its own cgroup boundary. A targeted stop is proven by an empty cgroup. #248 covers placement under load.                                                         |
+| 2   | Invocation cleanup result integrity          | Resolved (#244, #248)       | A stop result is reported only after the invocation cgroup is proven empty; an unproven stop is an error. #248 covers placement under load.                                          |
+| 3   | Exec and lease lifecycle isolation           | Resolved (#244)             | Execs are bound to the lease generation, and a stale generation is refused. Release cancels pending execs.                                                                           |
+| 4   | Scratch mount validation before exec         | Resolved (#247)             | Exec input is validated and snapshotted before the scratch proof, and a launch waits for the scratch proof, including after a whole-unit reap.                                       |
+| 5   | Environment file lifetime                    | Resolved (#247)             | Stale env files left by finished or dead host processes are swept at the first backend probe and on a bounded revisit. Files of execs still in flight are kept.                      |
+| 6   | Environment directory permissions            | Resolved (#247)             | The env directory must be a real directory owned by the service user and is set to mode 0700; a symlinked directory is refused. The stale-file sweep also refuses a writable parent. |
+| 7   | Workspace sync exclusion during exec cleanup | Resolved (#247)             | Workspace sync is refused while an invocation is running or its stop is unproven. An empty invocation cgroup is reclaimed on retry.                                                  |
+| 8   | Workload file descriptor isolation           | Resolved (#247)             | The exec wrapper starts the workload with descriptors 3 and 4 closed. A test pins this.                                                                                              |
+| 9   | Integrity of workload-reported results       | LOW, accepted limitation    | Unchanged. The results are not independent containment evidence; see below.                                                                                                          |
+| 10  | Host-side client termination                 | Resolved (#247)             | A stopped Podman client that ignores SIGTERM is sent SIGKILL after a bounded grace. A request that is already aborted launches no client.                                            |
+| 11  | Output reader cleanup                        | Resolved (#247)             | When cleanup cannot be proven, both output streams are settled with an error and their readers are cancelled.                                                                        |
+| 12  | Output-limit reporting and enforcement       | Resolved (#247)             | Output of exactly the cap is within the limit; only a byte beyond it sets the limit flag. Tests cover both boundaries, including the 32 MiB helper output limit.                     |
+| 13  | Bounded invocation bookkeeping               | LOW, open                   | Per-lease bookkeeping is bounded (4,096 registrations). The backend-wide set of retired lease ids is not bounded.                                                                    |
+| 14  | Invocation identity isolation                | Resolved (#244)             | The stop proof no longer relies on the invocation marker; it is the empty-cgroup proof.                                                                                              |
+| 15  | Podman argument boundary                     | Resolved (#247)             | A test pins that client arguments follow Podman's fixed positionals, which Podman does not parse as options.                                                                         |
+| 16  | Exec input size bounds                       | LOW, partly resolved (#247) | Argv, environment and inline stdin are bounded for direct callers. Streamed stdin is left to the embedder and is forwarded under backpressure; this is the documented boundary.      |
+| 17  | Command environment allowlist guidance       | Resolved (#247)             | The embedding guide documents allowlist policy, and shell-configuration variables are refused at backend construction.                                                               |
+
+**Open item (13, LOW).** The backend retains retired lease ids for its lifetime. This is bookkeeping only; the item stays open until that set is bounded.
+
+**Partly resolved (16).** Direct callers are limited to 65,536 arguments and 65,536 environment entries, with separate 16 MiB budgets for argv and environment and 16 MiB for inline stdin. These are admission ceilings, checked before launch. Streamed stdin has no total limit: the embedder decides how much to send. See [embedding.md](https://github.com/frozename/cell/blob/main/docs/embedding.md).
 
 **Workload-reported results (9).** The wrapper's metrics, streams-closed marker and exit code are workload-influenced; they are not independent proof of containment. The backend does use the exit code when classifying some quota failures: a measured lease-budget overage is enough on its own, while the slot-saturation case uses a nonzero exit code together with measured workspace usage. See [`backend.ts:509–513`](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/packages/backends/src/linux/backend.ts#L509-L513) and [`backend.ts:558–574`](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/packages/backends/src/linux/backend.ts#L558-L574). The [portable quota test](https://github.com/frozename/cell/blob/9aa07588d39c7ed798c52aef3109aa5e625c7ca0/packages/backends/test/linux/disk-quota.test.ts#L622-L652) supplies a failing exit and simulated usage at the slot limit and expects `quota`; it does not exercise kernel quota enforcement.
 
@@ -69,7 +77,8 @@ Sources and test assertions below and above were **inspected, not run**. Referen
 
 ## Limitations
 
-- No runtime, race or target-host testing was done for this record. The cited tests describe intended coverage, not observed results.
+- No runtime, race or target-host testing was done by this review. The cited tests describe intended coverage, not observed results. The related fixes (#244, #247, #248) were verified by the repository's tests, including its real rootless Podman tests in CI. This is not a production sign-off.
+- The 2026-12-22 recheck compared the dispositions with the code on `main`; it did not run any test.
 - Podman's own parsing of `--env-file` and `exec` arguments and its persistence of exec-session environment were not checked.
 - Executor output counting, cancellation and timeouts were read only to locate responsibility. Workspace quota classification was inspected, not kernel enforcement.
 - The internals of `confinedIO`, `hasNoCredentialContent` and the workspace gate are outside this review, as are the image, seccomp, ptrace scope, cgroup delegation and the kernel.
