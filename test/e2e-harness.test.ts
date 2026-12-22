@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { appendFile, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
+import { portableTestFiles } from "../scripts/test-files.js";
 import { fakeBackend } from "./e2e/fake-backend.js";
 import {
   openFixtureRegistry,
@@ -39,9 +40,12 @@ import { ROOT } from "./repo.js";
 
 // Kills: allowing either portable test runner to discover the real Podman suite.
 test("portable test runners exclude the root linux-real suite", async () => {
-  const runner = await Bun.file(join(ROOT, "scripts/test-each.ts")).text();
+  const files = await portableTestFiles(ROOT);
+  expect({
+    backendReal: files.some((file) => file.startsWith("packages/backends/test/linux-real/")),
+    rootReal: files.some((file) => file.startsWith("test/linux-real/")),
+  }).toEqual({ backendReal: false, rootReal: false });
   const config = Bun.TOML.parse(await Bun.file(join(ROOT, "bunfig.toml")).text());
-  expect(runner).toContain('!file.startsWith("test/linux-real/")');
   expect(config).toMatchObject({
     test: { pathIgnorePatterns: ["packages/backends/test/linux-real/**", "test/linux-real/**"] },
   });

@@ -47,6 +47,11 @@ export const ENV = {
       "Absolute directory holding the node's workspaces, caches and state. Default ~/.cell.",
     sensitive: false,
   },
+  CELL_PARSER_COVERAGE_OUTPUT: {
+    description:
+      "Repository coverage plumbing: per-test JSON fragment path written by scripts/parser-branch-coverage-preload.ts. Internal to scripts/parser-branch-coverage.ts.",
+    sensitive: false,
+  },
   CELL_PRIVATE_DENY: {
     description:
       "Repository-gate secret: extra private-identifier deny literals, one per line. Read only by scripts/private-identifier-scan.ts.",
