@@ -26,5 +26,6 @@ test("the @cell/sdk entry point exports exactly this runtime surface", () => {
     "parseOffer",
     "prepareArchive",
     "runClient",
+    "runClientOutcome",
   ]);
 });
