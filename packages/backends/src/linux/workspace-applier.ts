@@ -233,7 +233,9 @@ async function pausedBatch(
   };
   // Both answers are sampled only after gate.apply owns the lease. A later exec cannot launch,
   // and one already pending or not yet reaped makes workloadProvenStopped fail closed. No
-  // container is created while a batch holds the lease, so a lease without one has none to pause.
+  // container is created while a batch holds the lease, and no batch starts while the first
+  // create holds the teardown queue (assertAvailable refuses it), so unitCreated holds for the
+  // whole batch and a lease without a container has none to pause.
   const skipPause = controls.unitCreated?.() === false || controls.workloadProvenStopped();
   const applied = skipPause
     ? publish()

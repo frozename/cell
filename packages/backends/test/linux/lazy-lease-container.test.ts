@@ -235,6 +235,34 @@ test("workspace sync and reap on an uncreated lease touch no container", async (
   }
 });
 
+// Kills: letting a workspace batch start while the first create holds the lease, so the batch
+// writes the workspace unpaused as the new container starts, or pauses one that does not exist.
+test("a workspace sync during the first create is refused and pauses nothing", async () => {
+  const state = await fixture(true);
+  try {
+    const { unit, workspace } = await openLease(state, "sync-during-create");
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("missing workspace applier");
+    await writeFile(join(state.root, "lease-create-block"), "");
+    const spawned = unit.spawn(spawnOptions("first"));
+    try {
+      await waitFor(join(state.root, "lease-create-entered"));
+      expect(await rejectionReason(applier.installEntries([file("new")]))).toContain(
+        "workspace lease is stopping or closed",
+      );
+    } finally {
+      await writeFile(join(state.root, "lease-create-release"), "");
+    }
+    expect((await (await spawned).exited).rc).toBe(0);
+    const argv = await logged(state.argvLog);
+    for (const subcommand of ["pause", "unpause"]) expect(calls(argv, subcommand)).toBe(0);
+    expect(await Bun.file(join(workspace, "new")).exists()).toBe(false);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: materializing a suspended lease without its views, which would force a second create.
 test("a suspended uncreated lease refuses exec and creates nothing", async () => {
   const state = await fixture(true);
