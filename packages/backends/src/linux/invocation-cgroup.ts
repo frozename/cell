@@ -43,6 +43,9 @@ const PLACE = [
   'start_time() { stat=$(cat "/proc/$1/stat") || return 1; set -- ${stat##*) }; printf "%s" "${20}"; }',
   'read_group() { IFS= read -r current < "/proc/$1/cgroup"; }',
   'read_children() { children=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null) || [ ! -d "/proc/$pid" ]; }',
+  // An exited helper that is not yet reaped keeps its /proc entry but leaves its cgroup and can
+  // never run again, so it counts as gone. A process in any other state must be in the leaf.
+  'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ]; }',
   'mkdir -- "$leaf" || exit 1',
   'read_group "$pid" && [ "$current" = "0::$unit" ] || exit 1',
   '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || exit 1',
@@ -54,9 +57,9 @@ const PLACE = [
   'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; exit 1; fi',
   // Once the root has moved, any newly forked helper inherits the leaf.
   "read_children || exit 1",
-  'for child in $helpers $children; do if ! read_group "$child" 2>/dev/null; then [ ! -d "/proc/$child" ] || exit 1; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || exit 1; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || [ ! -d "/proc/$child" ] || exit 1; done',
+  'for child in $helpers $children; do gone "$child" && continue; if ! read_group "$child" 2>/dev/null; then gone "$child" || exit 1; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || exit 1; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || gone "$child" || exit 1; done',
   "read_children || exit 1",
-  'for child in $helpers $children; do if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || exit 1; else [ ! -d "/proc/$child" ] || exit 1; fi; done',
+  'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || exit 1; else gone "$child" || exit 1; fi; done',
 ].join("; ");
 const KILL = 'printf "1\\n" > "$1/cgroup.kill"';
 const REMOVE = 'rmdir -- "$1"';
