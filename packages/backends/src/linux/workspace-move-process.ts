@@ -2,7 +2,7 @@ import { kill } from "node:process";
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
-import { timedHelperSpawn } from "./helper-timing.js";
+import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
 
 /**
  * How a tree move helper ended. `exited` and `stopped` are confirmed: the
@@ -50,20 +50,24 @@ export type MoveBounds = {
 const DEFAULT_BOUNDS: MoveBounds = { termGraceMs: 500, confirmMs: 5_000, pollMs: 100 };
 const OUTPUT_CAP = 4096;
 
+function spawnMove(request: MoveRequest): MoveProcess {
+  return Bun.spawn({
+    cmd: [...request.argv],
+    env: { ...request.env },
+    cwd: "/",
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    // A new process group, so the helper inside the wrapper dies with it.
+    detached: true,
+  });
+}
+
 const systemHost: MoveHost = {
   spawn: (request) =>
-    timedHelperSpawn(request.argv, () =>
-      Bun.spawn({
-        cmd: [...request.argv],
-        env: { ...request.env },
-        cwd: "/",
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        // A new process group, so the helper inside the wrapper dies with it.
-        detached: true,
-      }),
-    ),
+    helperTimingsActive()
+      ? timedHelperSpawn(request.argv, () => spawnMove(request))
+      : spawnMove(request),
   sendSignal: (pid, signal) => {
     kill(pid, signal);
   },

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
-import { timedHelperSpawn } from "./helper-timing.js";
+import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
 import { podmanFailure } from "./process.js";
 import {
   batchExit,
@@ -303,24 +303,37 @@ async function stagedOrExited(
   return await Promise.race([announced, exited]);
 }
 
+type HelperProcess = Pick<
+  Bun.Subprocess<"ignore", "pipe", "pipe">,
+  "pid" | "exited" | "stdout" | "stderr"
+>;
+
+function spawnWorkspaceHelper(
+  request: CommandRequest,
+  stdin: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+): HelperProcess {
+  return Bun.spawn({
+    cmd: [...request.argv],
+    env: { ...request.env },
+    cwd: "/",
+    stdin,
+    stdout: "pipe",
+    stderr: "pipe",
+    detached: true,
+    signal,
+  });
+}
+
 function launchHelper(
   request: CommandRequest,
   stdin: ReadableStream<Uint8Array>,
   signal: AbortSignal,
-): Pick<Bun.Subprocess<"ignore", "pipe", "pipe">, "pid" | "exited" | "stdout" | "stderr"> {
+): HelperProcess {
   try {
-    return timedHelperSpawn(request.argv, () =>
-      Bun.spawn({
-        cmd: [...request.argv],
-        env: { ...request.env },
-        cwd: "/",
-        stdin,
-        stdout: "pipe",
-        stderr: "pipe",
-        detached: true,
-        signal,
-      }),
-    );
+    return helperTimingsActive()
+      ? timedHelperSpawn(request.argv, () => spawnWorkspaceHelper(request, stdin, signal))
+      : spawnWorkspaceHelper(request, stdin, signal);
   } catch (error) {
     throw new SyncUnavailable("could not start Linux workspace helper", { cause: error });
   }

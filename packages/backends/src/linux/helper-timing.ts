@@ -10,8 +10,13 @@ export interface HelperTiming {
   readonly identityCheckMs: number;
   /** From the spawn call to the spawn call returning. */
   readonly processStartMs: number;
-  /** From the spawn call to the first stdout byte; null when none arrived before the exit. */
+  /** From the spawn call to the first stdout byte the caller read before the exit; null when none. */
   readonly firstByteMs: number | null;
+  /**
+   * A first byte read only after the exit (a child still holding stdout), kept apart so it never
+   * passes for start-up cost. Null when `firstByteMs` is set or no byte followed the exit.
+   */
+  readonly postExitFirstByteMs: number | null;
   /** From the spawn call to the process exit. */
   readonly exitMs: number;
 }
@@ -48,12 +53,17 @@ interface PendingLaunch {
  */
 const pending: PendingLaunch[] = [];
 const pendingCap = 1024;
-/** After the exit, how long to wait for the stdout observer to see a byte that was already sent. */
+/** After the exit, how long to wait for the caller to read a byte or the end of stdout. */
 const firstByteSettleMs = 50;
 
 function register(launch: PendingLaunch): void {
   pending.push(launch);
   if (pending.length > pendingCap) pending.shift();
+}
+
+/** True only while a timed launcher has built an argv that is not yet spawned. */
+export function helperTimingsActive(): boolean {
+  return pending.length > 0;
 }
 
 function takePending(cmd: readonly string[]): PendingLaunch | undefined {
@@ -89,21 +99,83 @@ interface SpawnedHelper {
   readonly exited: Promise<number>;
 }
 
-async function observeBytes(
-  stream: ReadableStream<Uint8Array>,
-  onFirst: () => void,
-): Promise<void> {
-  try {
-    const reader = stream.getReader();
-    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      if (chunk.value.byteLength > 0) onFirst();
-    }
-  } catch {
-    // The caller's own branch reports a stream failure.
-  }
+interface Watch {
+  readonly bytes: () => void;
+  readonly end: () => void;
+  readonly exit: () => number;
+  readonly settled: Promise<undefined>;
+  readonly firstByteMs: () => number | null;
+  readonly postExitFirstByteMs: () => number | null;
 }
 
-async function settledWithin(work: Promise<void>, ms: number): Promise<void> {
+/** Splits the caller's stdout reads into before and after the exit; one clock, one origin. */
+function createWatch(now: () => number, started: number): Watch {
+  let firstByteMs: number | null = null;
+  let postExitFirstByteMs: number | null = null;
+  let exited = false;
+  const settled = Promise.withResolvers<undefined>();
+  return {
+    bytes: (): void => {
+      if (firstByteMs !== null || postExitFirstByteMs !== null) return;
+      const elapsed = now() - started;
+      if (!exited) {
+        firstByteMs = elapsed;
+        return;
+      }
+      postExitFirstByteMs = elapsed;
+      settled.resolve(undefined);
+    },
+    end: (): void => {
+      settled.resolve(undefined);
+    },
+    exit: (): number => {
+      exited = true;
+      return now() - started;
+    },
+    settled: settled.promise,
+    firstByteMs: (): number | null => firstByteMs,
+    postExitFirstByteMs: (): number | null => postExitFirstByteMs,
+  };
+}
+
+/**
+ * The caller's own stdout, read only when the caller reads (high-water mark 0), so backpressure and
+ * buffering are the child pipe's and the caller's output cap still bounds what is pulled. No second
+ * reader drains the pipe.
+ */
+function observedStdout(
+  source: ReadableStream<Uint8Array>,
+  onBytes: () => void,
+  onEnd: () => void,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  return new ReadableStream<Uint8Array>(
+    {
+      pull: async (controller): Promise<void> => {
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) {
+            onEnd();
+            controller.close();
+            return;
+          }
+          if (chunk.value.byteLength > 0) onBytes();
+          controller.enqueue(chunk.value);
+        } catch (error) {
+          onEnd();
+          throw error;
+        }
+      },
+      cancel: async (reason): Promise<void> => {
+        onEnd();
+        await reader.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+async function settledWithin(work: Promise<unknown>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -131,8 +203,9 @@ function withStdout<T extends object>(child: T, stdout: ReadableStream<Uint8Arra
 /**
  * Runs `spawn`, and when `cmd` is the argv a timed launcher just built, reports the process start,
  * first stdout byte and exit of that very spawn. The caller gets the same process with its stdout
- * replaced by a tee branch, so the bytes it reads are unchanged. With no timed launcher it is
- * exactly `spawn()`.
+ * wrapped so its own reads are observed; the bytes are unchanged. With no timed launcher it is
+ * exactly `spawn()`. Callers check `helperTimingsActive()` first so a disabled build never reaches
+ * here and allocates no closure.
  */
 export function timedHelperSpawn<T extends SpawnedHelper>(
   cmd: readonly string[],
@@ -144,19 +217,24 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
   const started = now();
   const child = spawn();
   const processStartMs = now() - started;
-  let firstByteMs: number | null = null;
-  const [observed, passthrough] = child.stdout.tee();
-  const drained = observeBytes(observed, () => {
-    firstByteMs ??= now() - started;
-  });
+  const watch = createWatch(now, started);
+  const stdout = observedStdout(child.stdout, watch.bytes, watch.end);
   void child.exited.then(
     async () => {
-      const exitMs = now() - started;
-      await settledWithin(drained, firstByteSettleMs);
+      const exitMs = watch.exit();
+      await settledWithin(watch.settled, firstByteSettleMs);
       const { kind, action, identityCheckMs, sink } = launch;
-      sink({ kind, action, identityCheckMs, processStartMs, firstByteMs, exitMs });
+      sink({
+        kind,
+        action,
+        identityCheckMs,
+        processStartMs,
+        firstByteMs: watch.firstByteMs(),
+        postExitFirstByteMs: watch.postExitFirstByteMs(),
+        exitMs,
+      });
     },
     () => undefined,
   );
-  return withStdout(child, passthrough);
+  return withStdout(child, stdout);
 }
