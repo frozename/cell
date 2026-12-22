@@ -1,6 +1,7 @@
 import { SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -15,6 +16,7 @@ import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { barrierForKernel, kernelReportsSyncfsErrors } from "#linux-workspace-barrier";
 import { filesystemFailure } from "#linux-workspace-fs";
 import {
   batchExit,
@@ -487,3 +489,97 @@ test("a 2,000-file batch reports its sync calls and timing without asserting on 
     expect((await readdir(workspace)).length).toBe(2000);
   });
 }, 60_000);
+
+// Kills: using syncfs on a kernel before 5.8 (or an unreadable release), which can hide a writeback error.
+test.each([
+  ["4.19.0-27-amd64", false],
+  ["5.7.19", false],
+  ["5.7", false],
+  ["5.8.0", true],
+  ["5.10.0-8-amd64", true],
+  ["5.15.0-generic", true],
+  ["6.1.0", true],
+  ["10.0.1", true],
+  ["5.80", true],
+  ["", false],
+  ["unknown", false],
+  ["5", false],
+  ["v6.1.0", false],
+])("kernel release %p reports syncfs writeback errors: %p", (release, supported) => {
+  expect(kernelReportsSyncfsErrors(release)).toBe(supported);
+  expect(barrierForKernel(release) !== undefined).toBe(supported);
+});
+
+// Kills: reopening a staged file after its mode is final (a 0200 file cannot be reopened) or fsyncing it before the mode is set.
+test("on the per-file path a write-only file is fsynced through its write descriptor with its final mode", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const frame = batchFrame(
+      {
+        remove: [],
+        install: [{ ...metadata, mode: 0o200 }],
+        bytes: 3,
+        managedViews: [],
+      },
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("abc"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "barrier-unsupported")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "directory",
+    ]);
+    expect((await readFile(join(parent, "trace-modes"), "utf8")).trim()).toBe("200");
+    expect((await lstat(join(workspace, "new"))).mode & 0o777).toBe(0o200);
+  });
+});
+
+// Kills: finalising a directory to mode 000 and then reopening it by path to flush it.
+test("a directory finalised to 000 is flushed through its open descriptor, once", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const directory = { path: "d", type: "directory", mode: 0, size: 0, mtime: 1000 };
+    const inner = { ...metadata, path: "d/f" };
+    const frame = batchFrame(
+      { remove: [], install: [directory, inner], bytes: 3, managedViews: [] },
+      frameLength(1),
+      Buffer.from("d"),
+      frameLength(0),
+      frameLength(3),
+      Buffer.from("d/f"),
+      frameLength(3),
+      Buffer.from("abc"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "trace")).toBe(0);
+    // barrier, the finished directory, then the workspace root that holds its new name.
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "barrier",
+      "directory",
+      "directory",
+    ]);
+    expect((await lstat(join(workspace, "d"))).mode & 0o777).toBe(0);
+    await chmod(join(workspace, "d"), 0o700);
+  });
+});
+
+// Kills: publishing when the staging directory is on another mount than the workspace root, which fails with EXDEV after durable changes.
+test("a staging directory on another mount is refused before anything is made durable", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await writeFile(join(workspace, "old"), "untouched");
+    const frame = batchFrame(
+      { remove: ["old"], install: [metadata], bytes: 3, managedViews: [] },
+      frameLength(3),
+      Buffer.from("new"),
+      frameLength(3),
+      Buffer.from("abc"),
+      Uint8Array.of(publicationPermitByte),
+    );
+    expect(await rawWorker(workspace, frame, "mount-mismatch")).not.toBe(0);
+    expect(await Bun.file(join(parent, "trace")).exists()).toBe(false);
+    expect(await readdir(workspace)).toEqual(["old"]);
+    expect(await readFile(join(workspace, "old"), "utf8")).toBe("untouched");
+    expect(await readdir(parent)).not.toContain(`${"a".repeat(64)}.publish`);
+  });
+});

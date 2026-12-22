@@ -9,11 +9,11 @@ import {
 import { dlopen, read } from "bun:ffi";
 import { constants, fchmod, fchown, fstat, fsync, read as readFileBytes, write } from "node:fs";
 import { opendir, statfs } from "node:fs/promises";
-import { constants as os } from "node:os";
+import { constants as os, release } from "node:os";
 import { getuid } from "node:process";
 import { getSystemErrorName, promisify } from "node:util";
 
-import { barrierUnsupported, FilesystemSyncError, syncFilesystem } from "./workspace-barrier.js";
+import { barrierForKernel, FilesystemSyncError } from "./workspace-barrier.js";
 import { maxBatchEntries } from "./workspace-protocol.js";
 
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
@@ -49,7 +49,10 @@ interface WorkspaceAbi {
    */
   readonly exclusiveRename?: { readonly symbol: string; readonly flag: number };
   readonly mountId?: (libc: WorkspaceLibc, fd: number) => Promise<string>;
-  /** Flushes the whole filesystem holding `fd`; absent where the host has no such call. */
+  /**
+   * Flushes the whole filesystem holding `fd`. Absent where the host has no such call or
+   * its syncfs does not report writeback errors; staged files are then fsynced one by one.
+   */
   readonly syncFilesystem?: (fd: number) => void;
   readonly freeSpace: (
     parentFd: number,
@@ -94,7 +97,12 @@ function openLibc(abi: WorkspaceAbi): WorkspaceLibc {
   };
 }
 
-export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
+/**
+ * The kernel release is read once, here, at helper start. `kernelRelease` is a seam for
+ * tests; production reads the running kernel.
+ */
+export function linuxWorkspaceFilesystem(kernelRelease: string = release()): WorkspaceFilesystem {
+  const syncFilesystem = barrierForKernel(kernelRelease);
   return new WorkspaceFilesystem({
     library: "libc.so.6",
     errnoSymbol: "__errno_location",
@@ -105,7 +113,7 @@ export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
     readLinkAtHandle: true,
     exclusiveRename: { symbol: "renameat2", flag: 1 }, // RENAME_NOREPLACE
     mountId: linuxMountId,
-    syncFilesystem,
+    ...(syncFilesystem === undefined ? {} : { syncFilesystem }),
     // The procfd refers to the already-open, no-follow staging parent.
     freeSpace: async (parentFd) =>
       await statfs(`/proc/self/fd/${String(parentFd)}`, { bigint: true }),
@@ -224,6 +232,19 @@ export class WorkspaceFilesystem {
 
   async mountId(fd: number): Promise<string | undefined> {
     return await this.abi.mountId?.(this.native, fd);
+  }
+
+  /**
+   * Refuses when the descriptors are on different mounts. Device numbers cannot tell
+   * same-device bind mounts apart, and the first cross-mount rename would fail with EXDEV
+   * after the marker and removals may already be durable. A host without mount IDs keeps
+   * the device check made in `preflight`.
+   */
+  async assertSameMount(workspaceFd: number, ...stagedFds: readonly number[]): Promise<void> {
+    const root = await this.mountId(workspaceFd);
+    for (const fd of stagedFds) {
+      if ((await this.mountId(fd)) !== root) filesystemFailure(os.errno.EXDEV);
+    }
   }
 
   readLink(fd: number, parentFd: number, name: string): Buffer | undefined {
@@ -493,6 +514,11 @@ export class WorkspaceFilesystem {
     await sync(fd);
   }
 
+  /** True when a batch is made durable by one filesystem barrier instead of per-file fsync. */
+  usesBarrier(): boolean {
+    return this.abi.syncFilesystem !== undefined;
+  }
+
   syncBarrier(fd: number): void {
     const barrier = this.abi.syncFilesystem;
     if (barrier === undefined) throw new FilesystemSyncError(os.errno.ENOSYS);
@@ -500,27 +526,19 @@ export class WorkspaceFilesystem {
   }
 
   /**
-   * Makes every staged entry durable with one filesystem barrier. Without syncfs the
-   * staged files are fsynced one by one, as before. Any other barrier failure fails the
-   * batch: a retry through a new descriptor could miss a writeback error.
+   * Makes every staged entry durable with one filesystem barrier. The path was chosen
+   * before staging (`usesBarrier`): on the per-file path each file was already fsynced
+   * through its own write descriptor, so there is nothing to do here. A barrier failure
+   * fails the batch and is never retried through fresh descriptors, which could miss
+   * the writeback error the failed call consumed.
    */
-  async syncStaged(batchFd: number, files: readonly string[]): Promise<void> {
+  syncStaged(batchFd: number): void {
+    if (!this.usesBarrier()) return;
     try {
       this.syncBarrier(batchFd);
-      return;
     } catch (error) {
-      if (!barrierUnsupported(error)) {
-        const code = error instanceof FilesystemSyncError ? error.code : os.errno.EIO;
-        throw new SyncUnavailable(`workspace filesystem: ${getSystemErrorName(-code)}`);
-      }
-    }
-    for (const name of files) {
-      const fd = this.openRegular(batchFd, name);
-      try {
-        await this.syncFile(fd);
-      } finally {
-        this.closeFd(fd);
-      }
+      const code = error instanceof FilesystemSyncError ? error.code : os.errno.EIO;
+      throw new SyncUnavailable(`workspace filesystem: ${getSystemErrorName(-code)}`);
     }
   }
 
@@ -591,6 +609,7 @@ export class WorkspaceFilesystem {
     owner: Identity,
     chunks: AsyncIterable<Uint8Array>,
   ): Promise<void> {
+    const durable = !this.usesBarrier();
     const fileFd = this.native.openat(parentFd, component(name), freshFileFlags, 0o600);
     if (fileFd < 0) filesystemFailure(this.native.errno());
     try {
@@ -602,6 +621,9 @@ export class WorkspaceFilesystem {
       }
       await chown(fileFd, owner.uid, owner.gid);
       await chmod(fileFd, mode);
+      // Per-file path: the original write descriptor, after the final metadata and
+      // before closing it, so an earlier writeback error is still reported to it.
+      if (durable) await this.syncFile(fileFd);
     } finally {
       this.closeFd(fileFd);
     }

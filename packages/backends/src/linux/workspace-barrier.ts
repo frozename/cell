@@ -35,14 +35,19 @@ export function syncFilesystem(fd: number): void {
 }
 
 /**
- * Only these codes mean "this kernel or filesystem has no syncfs", where nothing was
- * written back and per-file fsync is a sound substitute. Any other failure (EIO, ENOSPC,
- * EBADF) may have consumed a writeback error that a freshly opened descriptor would no
- * longer report, so it must fail the batch instead of retrying.
+ * Before Linux 5.8 syncfs() can return success although an inode's writeback failed, so
+ * a failed background write could be published. From 5.8 it reports the errors recorded
+ * since the descriptor was opened. An unknown or unparsable release is unsupported.
  */
-export function barrierUnsupported(error: unknown): boolean {
-  return (
-    error instanceof FilesystemSyncError &&
-    (error.code === os.errno.ENOSYS || error.code === os.errno.EOPNOTSUPP)
-  );
+export function kernelReportsSyncfsErrors(release: string): boolean {
+  const match = /^(\d+)\.(\d+)(?!\d)/.exec(release);
+  if (match === null) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 5 || (major === 5 && minor >= 8);
+}
+
+/** The barrier for this kernel, or undefined so the caller fsyncs every staged file itself. */
+export function barrierForKernel(release: string): ((fd: number) => void) | undefined {
+  return kernelReportsSyncfsErrors(release) ? syncFilesystem : undefined;
 }

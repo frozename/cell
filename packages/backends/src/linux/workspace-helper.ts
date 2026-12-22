@@ -174,7 +174,11 @@ class WorkspaceTransaction {
         await this.fs.directoryMode(dirFd, entry.mode);
         this.input.check();
         this.fs.setTimestamp(parentFd, name, entry.mtime);
-        dirty.add(entry.path);
+        // Through the open descriptor: reopening by path fails with EACCES once the
+        // requested mode is 000. It also covers the renames into this directory, so it
+        // leaves the by-path flushes.
+        await this.fs.syncDirectory(dirFd);
+        dirty.delete(entry.path);
       } finally {
         this.fs.closeFd(dirFd);
       }
@@ -194,17 +198,17 @@ class WorkspaceTransaction {
     const directories = ordered.filter(({ entry }) => entry.type === "directory");
     directories.sort((a, b) => a.entry.path.split("/").length - b.entry.path.split("/").length);
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
-    // Ordering argument. (1) One syncfs makes every staged byte and inode durable before
-    // the publish marker (inside permit) or any rename exists, so no marker or rename can
-    // become durable ahead of the data it points to. (2) Each rename replaces atomically,
-    // so a crash leaves the old or the new entry, never a torn one. (3) The directory
-    // fsyncs after the renames, one per distinct directory, make the new names durable
-    // before the helper reports success and the marker is cleared. Removals are synced
-    // per distinct parent before the first rename.
-    await this.fs.syncStaged(
-      batchFd,
-      ordered.filter(({ entry }) => entry.type === "file").map(({ key }) => key),
-    );
+    // Ordering argument. (1) One syncfs (kernel 5.8 or later; otherwise each file was
+    // fsynced through its own write descriptor while staging) makes every staged byte and
+    // inode durable before the publish marker (inside permit) or any rename exists. (2) The
+    // removals follow, then the renames. Each rename replaces one entry atomically, so a
+    // crash leaves each entry old or new, never torn. The batch as a whole is NOT old-or-new:
+    // a crash between the removals and the renames leaves the marker pending, and recovery
+    // does not replay the batch; it expires the lease. (3) The directory fsyncs after the
+    // renames, one per distinct directory, make the new names durable before the helper
+    // reports success and the marker is cleared. Removals are synced per distinct parent
+    // before the first rename.
+    this.fs.syncStaged(batchFd);
     await permit();
     await this.removePaths(workspaceFd, batch.remove, batch.managedViews);
     const dirty = new Set<string>();
@@ -249,6 +253,8 @@ class WorkspaceTransaction {
   ): Promise<void> {
     const batchFd = this.fs.openBatch(stageFd, key);
     try {
+      // Before staging, so a mismatch is refused before anything is made durable.
+      await this.fs.assertSameMount(workspaceFd, stageFd, batchFd);
       await this.applyBatch(batchFd, workspaceFd, batch, owner, permit);
     } finally {
       this.fs.closeFd(batchFd);

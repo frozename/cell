@@ -1,7 +1,7 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { appendFileSync, constants } from "node:fs";
+import { appendFileSync, constants, fstatSync } from "node:fs";
 import { appendFile, statfs } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,8 +29,25 @@ function zeroSpaceFilesystem(): WorkspaceFilesystem {
   });
 }
 
+// "barrier-unsupported" models a kernel older than 5.8: no barrier, so every file is fsynced.
+const unsupportedKernel = "5.7.19";
+
+function syncFault(fs: WorkspaceFilesystem, scenario: string | undefined): void {
+  if (scenario === "barrier-failed") {
+    fs.syncBarrier = (): void => {
+      throw new FilesystemSyncError(errno.EIO);
+    };
+  }
+  if (scenario === "mount-mismatch") {
+    // The staging directory is on another mount than the workspace root.
+    let next = 0;
+    fs.mountId = (): Promise<string> => Promise.resolve(String(next++));
+  }
+}
+
 export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
   if (Bun.argv[5] === "zero-space") return zeroSpaceFilesystem();
+  const barrier = Bun.argv[5] !== "barrier-unsupported";
   const fs =
     suffix === "dylib"
       ? new WorkspaceFilesystem({
@@ -42,14 +59,14 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           linkHandle: 0x200000, // O_SYMLINK
           exclusiveRename: darwinExclusiveRename,
           // Darwin has no syncfs; this stands in so the barrier path is counted, not made durable.
-          syncFilesystem: (): void => undefined,
+          ...(barrier ? { syncFilesystem: (): void => undefined } : {}),
           freeSpace: async (
             _parentFd,
             path,
           ): Promise<{ bavail: bigint; bsize: bigint; ffree: bigint }> =>
             await statfs(path, { bigint: true }),
         })
-      : linuxWorkspaceFilesystem();
+      : linuxWorkspaceFilesystem(barrier ? undefined : unsupportedKernel);
   const scenario = Bun.argv[5];
   if (scenario === "removal-mount" || scenario === "removal-device") {
     const open = fs.childDirectory.bind(fs);
@@ -70,13 +87,8 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       };
     }
   }
-  if (scenario === "barrier-unsupported" || scenario === "barrier-failed") {
-    const code = scenario === "barrier-failed" ? errno.EIO : errno.ENOSYS;
-    fs.syncBarrier = (): void => {
-      throw new FilesystemSyncError(code);
-    };
-  }
-  if (Bun.argv[5] === "trace" || scenario === "barrier-unsupported") {
+  syncFault(fs, scenario);
+  if (scenario === "trace" || scenario === "barrier-unsupported" || scenario === "mount-mismatch") {
     const path = Bun.argv[3];
     if (path === undefined) throw new Error("missing workspace");
     const trace = join(dirname(path), "trace");
@@ -88,6 +100,11 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       appendFileSync(trace, "barrier\n");
     };
     fs.syncFile = async (fd): Promise<void> => {
+      // The mode the descriptor has when it is fsynced: the final one, or the staging 0600.
+      appendFileSync(
+        join(dirname(path), "trace-modes"),
+        `${(fstatSync(fd).mode & 0o777).toString(8)}\n`,
+      );
       await syncFile(fd);
       await appendFile(trace, "file\n");
     };
