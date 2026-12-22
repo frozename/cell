@@ -147,9 +147,51 @@ test("one walk counts allocated blocks per inode and counts every directory entr
   }
 });
 
-// Kills: purging a re-bound quarantine without sweeping the original slot's stage residue
-// or publish marker before releasing its hold.
-test("a quarantine purge sweeps lease artifacts in every slot it occupied", async () => {
+// Kills: running the all-slot retention proof during an ordinary unbound removal retry,
+// so one unavailable or unrelated slot turns an idempotent retry into a failure.
+test("an unbound ordinary removal retry does not sweep proof slots", async () => {
+  const state = await harness({ workspaceSlots: ["slot-0", "slot-1"], workspaceSync: true });
+  try {
+    await mkdir(join(state.root, "workspaces", "slot-0"));
+    const outcome = await state.backend
+      .removeWorkspaceTree("missing")
+      .then(() => undefined)
+      .catch((error: unknown) => error);
+    expect(outcome).toBeUndefined();
+    expect(existsSync(state.argvLog)).toBe(false);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: treating a successful stage sweep as reclaim proof while its slot binding remains,
+// or deleting the unowned tree that binding points at to make the proof succeed.
+test("reclaim proof refuses a remaining slot binding without deleting its tree", async () => {
+  const state = await harness({ workspaceSlots: ["slot-0"], workspaceSync: true });
+  try {
+    const { backend, root } = state;
+    await mkdir(join(root, "workspaces", "slot-0"));
+    const workspace = await backend.createWorkspace("crashed", "slot-0");
+    const failure = await backend
+      .proveWorkspaceReclaim("crashed")
+      .then(() => undefined)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(existsSync(workspace)).toBe(true);
+    const bindings = join(root, "workspaces", ".cell-slots", "bindings.json");
+    expect(await readFile(bindings, "utf8")).toContain('"crashed":"slot-0"');
+    await backend.removeWorkspaceTree("crashed");
+    expect(existsSync(workspace)).toBe(false);
+    await backend.proveWorkspaceReclaim("crashed");
+    expect(await readFile(bindings, "utf8")).not.toContain('"crashed":"slot-0"');
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: coupling the all-slot artifact proof to an ordinary quarantine purge, or omitting
+// the original slot's residue and publish marker from the separate retention proof.
+test("quarantine purge stays ordinary while reclaim proof sweeps every slot", async () => {
   const state = await harness({ workspaceSlots: ["slot-0", "slot-1"], workspaceSync: true });
   try {
     const { backend, root } = state;
@@ -165,9 +207,11 @@ test("a quarantine purge sweeps lease artifacts in every slot it occupied", asyn
     await backend.removeWorkspaceTree("keeper");
     expect(existsSync(join(stage, key("keeper")))).toBe(true);
     await backend.removeQuarantinedTree("keeper");
+    expect(existsSync(join(stage, key("keeper")))).toBe(true);
+    expect(existsSync(join(parent, ".quarantine", "keeper"))).toBe(false);
+    await backend.proveWorkspaceReclaim("keeper");
     expect(existsSync(join(stage, key("keeper")))).toBe(false);
     expect(existsSync(join(stage, `${key("keeper")}.publish`))).toBe(false);
-    expect(existsSync(join(parent, ".quarantine", "keeper"))).toBe(false);
   } finally {
     await cleanup(state.root);
   }

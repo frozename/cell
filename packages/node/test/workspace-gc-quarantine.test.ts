@@ -209,8 +209,8 @@ test("a quarantined row whose tree never left the lease name is still reaped", a
   expect(receipt(db, "suspect")).toEqual({ state: "absent", bytes: null, inodes: null });
 });
 
-// Kills: treating the lease-name remainder sweep as proof for the whole quarantine
-// row; only the quarantine removal port sweeps every slot and releases the hold.
+// Kills: treating the quarantine purge itself as all-slot artifact proof, or skipping
+// the separate proof operation because the quarantined tree is already absent.
 test("an absent quarantined tree still gains separate artifact proof", async () => {
   using f = fixture();
   seedQuarantined(f, "suspect", usage);
@@ -218,8 +218,8 @@ test("an absent quarantined tree still gains separate artifact proof", async () 
   f.trees.set("suspect", usage);
   expect(await collectWorkspaces({ ...f.options, reclaimProofs: true })).toEqual(one);
   expect(f.removals).toEqual(["suspect"]);
-  expect(f.qremovals).toEqual(["suspect"]);
-  expect(f.sweeps).toEqual([]);
+  expect(f.qremovals).toEqual([]);
+  expect(f.sweeps).toEqual(["suspect"]);
   using db = new Database(f.path, { strict: true });
   expect(db.query("SELECT leaseId FROM workspace_reclaim_proof").all()).toEqual([
     { leaseId: "suspect" },

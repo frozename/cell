@@ -276,6 +276,29 @@ test("a settled donor claim sweeps only the donor's stage key first", async () =
   expect(receipt(db, "donor")).toEqual({ state: "absent", bytes: null, inodes: null });
 });
 
+// Kills: treating an omitted donor sweep as a successful artifact proof while still
+// preserving the existing terminal GC receipt for backends without that optional port.
+test("an unsupported donor sweep leaves artifact proof unwritten", async () => {
+  using f = fixture();
+  seedLeakedClaim(f, "donor", "target");
+  const backend = {
+    measureWorkspaceTree: f.backend.measureWorkspaceTree,
+    removeWorkspaceTree: f.backend.removeWorkspaceTree,
+    measureQuarantinedTree: (id: string): Promise<WorkspaceTreeUsage | undefined> =>
+      f.backend.measureQuarantinedTree?.(id) ?? Promise.resolve(undefined),
+  };
+  expect(
+    await collectWorkspaces({
+      ...f.options,
+      reclaimProofs: true,
+      resolveBackend: () => backend,
+    }),
+  ).toEqual(zero);
+  using db = new Database(f.path, { strict: true });
+  expect(receipt(db, "donor")).toEqual({ state: "absent", bytes: null, inodes: null });
+  expect(db.query("SELECT leaseId FROM workspace_reclaim_proof").all()).toEqual([]);
+});
+
 // Kills: skipping donor artifact proof because the stale-claim pass ignores a terminal
 // measurement-only receipt, or upgrading that receipt instead of keeping proof separate.
 test("a legacy measurement-only donor receipt gains separate artifact proof", async () => {

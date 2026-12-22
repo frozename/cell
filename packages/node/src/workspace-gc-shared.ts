@@ -14,6 +14,7 @@ export type GcBackend = Pick<
   | "measureQuarantinedTree"
   | "removeQuarantinedTree"
   | "sweepWorkspaceStage"
+  | "proveWorkspaceReclaim"
 >;
 export type WorkspaceGcDiagnostic =
   | { readonly kind: "legacy-units-unproven" }

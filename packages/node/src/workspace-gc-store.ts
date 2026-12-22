@@ -22,7 +22,6 @@ type Receipt =
 export type GcCandidate = Position & { readonly lease: StoredLease; readonly receipt: Receipt };
 export type ReclaimProofCandidate = Position & {
   readonly lease: StoredLease;
-  readonly quarantined: boolean;
 };
 type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
@@ -104,9 +103,9 @@ export const FORGET_MANIFEST = `DELETE FROM workspaces WHERE leaseId = $id
 const MARK_ABSENT = `INSERT INTO workspace_gc (leaseId, state, atS) VALUES ($id, 'absent', $now)
   ON CONFLICT (leaseId) DO NOTHING`;
 
-// The artifact proof is separate from the tree receipt: reaping a tree, sweeping a donor,
-// or proving a never-owned lease's slots all write the same durable fact. Retention alone
-// interprets it; GC receipts and replies keep their existing meaning.
+// The artifact proof is separate from the tree receipt: only the dedicated retention-proof
+// operation writes it. Retention alone interprets it; GC receipts and replies keep their
+// existing meaning.
 const RECLAIM_PROOF = `
   l.state IN ('released', 'expired', 'preempted')
   AND l.cleanupPending = 0
@@ -196,7 +195,6 @@ export class WorkspaceGcStore {
       id: lease.id,
       endedAtS: endedAt(row),
       lease,
-      quarantined: row["movedTo"] === ".quarantine",
     };
   }
 
@@ -348,7 +346,7 @@ export class WorkspaceGcStore {
   }
 
   /** The donor's tree is at neither of its own paths: the rename landed or the tree is gone. */
-  markClaimAbsent(id: string, target: string, proven = false): void {
+  markClaimAbsent(id: string, target: string): void {
     immediate(this.db, () => {
       const held = this.db
         .query<Record<string, unknown>, Params>(
@@ -357,9 +355,7 @@ export class WorkspaceGcStore {
         )
         .get({ id, target });
       if (held === null) return;
-      const now = this.clock();
-      this.db.query<never, Params>(MARK_ABSENT).run({ id, now });
-      if (proven) this.db.run(MARK_RECLAIM_PROVEN, [id, now]);
+      this.db.query<never, Params>(MARK_ABSENT).run({ id, now: this.clock() });
       this.db.query<never, Params>(FORGET_MANIFEST).run({ id });
     });
   }
@@ -487,15 +483,11 @@ export class WorkspaceGcStore {
     this.db.run("DELETE FROM workspace_purge WHERE leaseId = ?", [id]);
   }
 
-  finishRemoval(
-    id: string,
-    proven = false,
-  ): { usage: WorkspaceTreeUsage; event: LeaseEvent } | undefined {
+  finishRemoval(id: string): { usage: WorkspaceTreeUsage; event: LeaseEvent } | undefined {
     return immediate(this.db, () => {
       const now = this.clock();
       const usage = this.reap(id, now);
       if (usage === undefined) return undefined;
-      if (proven) this.db.run(MARK_RECLAIM_PROVEN, [id, now]);
       const event = parseEvent(this.db.query(INSERT_REAP_EVENT).get(now, id));
       return { usage, event };
     });
@@ -505,15 +497,13 @@ export class WorkspaceGcStore {
    * Credit an orphan once, then give every donor that pointed at it a terminal
    * receipt: those rows are never selectable again and never ordinary GC rows.
    */
-  finishOrphanRemoval(id: string, proven = false): WorkspaceTreeUsage | undefined {
+  finishOrphanRemoval(id: string): WorkspaceTreeUsage | undefined {
     return immediate(this.db, () => {
       const now = this.clock();
       const usage = this.reap(id, now);
       if (usage === undefined) return undefined;
-      if (proven) this.db.run(MARK_RECLAIM_PROVEN, [id, now]);
       for (const donor of this.donorsOf(id)) {
         this.db.query<never, Params>(MARK_ABSENT).run({ id: donor, now });
-        if (proven) this.db.run(MARK_RECLAIM_PROVEN, [donor, now]);
         this.db.query<never, Params>(FORGET_MANIFEST).run({ id: donor });
       }
       return usage;

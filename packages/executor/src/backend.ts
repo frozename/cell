@@ -45,13 +45,7 @@ export interface IsolationBackend {
   hasUnfinishedWorkspacePublish?(leaseId: string): Promise<boolean>;
   /** Implement together with removeWorkspaceTree. Missing directory returns undefined. */
   measureWorkspaceTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
-  /**
-   * Idempotently remove only this lease's tree and staging residue without following links.
-   * Clear its publish marker at the tree's staging location; once no binding remains to
-   * name that location, prove absence by sweeping every slot the lease can have occupied.
-   * Release its binding if the lease has no quarantined tree. Quarantined workspaces also
-   * require removeQuarantinedTree to release any quarantine hold.
-   */
+  /** Idempotently remove only this lease's tree and staging residue without following links. */
   removeWorkspaceTree?(leaseId: string): Promise<void>;
   /**
    * Proves a retained workspace tree is safe to bind before a new lease adopts it.
@@ -97,21 +91,23 @@ export interface IsolationBackend {
   quarantineWorkspaceTree?(leaseId: string): Promise<void>;
   /** Same semantics as measureWorkspaceTree under `<workspaceRoot>/.quarantine`. */
   measureQuarantinedTree?(leaseId: string): Promise<WorkspaceTreeUsage | undefined>;
-  /**
-   * Remove the quarantined tree under `<workspaceRoot>/.quarantine`, sweep this lease's
-   * staging residue and publish marker from every slot it can have occupied, and release
-   * its slot hold.
-   */
+  /** Same semantics as removeWorkspaceTree under `<workspaceRoot>/.quarantine`. */
   removeQuarantinedTree?(leaseId: string): Promise<void>;
   /**
-   * Sweeps only this lease id's staging residue and clears its publish marker, never a
-   * tree. When no binding remains to name its staging location, the sweep covers every
-   * slot the lease can have occupied. Once the tree is absent, reclaims a stale binding
-   * unless a quarantined tree still needs it. Used for a donor whose tree was renamed
-   * away by adoption, so its own removal never runs. Idempotent; resolves when nothing
-   * is left.
+   * Sweeps only this lease id's staging residue and clears its publish marker,
+   * never a tree. Used for a donor whose tree was renamed away by adoption, so
+   * its own removal never runs. Idempotent; resolves when nothing is left.
    */
   sweepWorkspaceStage?(leaseId: string): Promise<void>;
+  /**
+   * Lifecycle-retention proof that no workspace artifact remains for an ended lease:
+   * sweep this lease id's staging residue and publish marker in every slot it can have
+   * occupied, release only slot state whose tree or quarantined tree is already absent,
+   * and resolve only after positively confirming that neither a binding nor a quarantine
+   * hold remains. Never remove a tree. This proof is separate from ordinary reclamation;
+   * rejection means only that retention cannot prune the lease yet.
+   */
+  proveWorkspaceReclaim?(leaseId: string): Promise<void>;
 }
 
 /**

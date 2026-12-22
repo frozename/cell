@@ -94,19 +94,6 @@ export function workspaceRemovalLayout(
 }
 
 /**
- * The parent directory the lease's staging marker is checked against: the workspace root in
- * the flat layout, the lease's bound slot in a slot layout. A lease with no tree has no
- * staging area, so this yields undefined instead of throwing.
- */
-export async function workspaceTreeParent(
-  slots: WorkspaceSlots | undefined,
-  workspaceRoot: string,
-  leaseId: string,
-): Promise<string | undefined> {
-  return (await slotTreePosition(slots, workspaceRoot, leaseId))?.parent;
-}
-
-/**
  * Where the lease's tree and staging directory sit for measurement and removal. A lease with
  * no binding — it was never bound, or its tree is already removed and the binding forgotten —
  * has no tree, so this yields undefined instead of throwing: GC removal retries after a

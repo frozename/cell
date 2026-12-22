@@ -51,7 +51,7 @@ function validateRetention({ retainS, minRetainS }: WorkspaceRetentionPolicy): v
 }
 
 async function attempt(
-  { store, scope, signal, resolveBackend, onDiagnostic, onEvent, reclaimProofs }: Collection,
+  { store, scope, signal, resolveBackend, onDiagnostic, onEvent }: Collection,
   { id, receipt, lease }: GcCandidate,
   total: GcResponse,
 ): Promise<{ attempted: boolean; usage?: WorkspaceTreeUsage }> {
@@ -76,7 +76,7 @@ async function attempt(
     onDiagnostic?.({ kind: "removal-failed", leaseId: id });
     return { attempted: true };
   }
-  const credited = store.finishRemoval(id, reclaimProofs);
+  const credited = store.finishRemoval(id);
   if (credited === undefined) return { attempted: true };
   onEvent?.(credited.event);
   return { attempted: true, usage: credited.usage };
@@ -109,12 +109,9 @@ async function collectRetained(
 
 async function proveReclaim(input: Collection, candidate: ReclaimProofCandidate): Promise<boolean> {
   const backend = input.resolveBackend(candidate.lease);
-  if (backend === undefined) return false;
-  // A stage sweep proves nothing about a quarantine hold; only the purge port releases it.
-  const prove = candidate.quarantined ? backend.removeQuarantinedTree : backend.sweepWorkspaceStage;
-  if (prove === undefined) return false;
+  if (backend?.proveWorkspaceReclaim === undefined) return false;
   try {
-    await prove.call(backend, candidate.id);
+    await backend.proveWorkspaceReclaim(candidate.id);
     return true;
   } catch {
     input.onDiagnostic?.({ kind: "removal-failed", leaseId: candidate.id });

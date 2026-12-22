@@ -76,7 +76,7 @@ async function collectOrphan(
     input.onDiagnostic?.({ kind: "removal-failed", leaseId: id });
     return undefined;
   }
-  return input.store.finishOrphanRemoval(id, input.reclaimProofs);
+  return input.store.finishOrphanRemoval(id);
 }
 
 /** One visit per orphan per pass: the cursor skips a failure and reaches the rest. */
@@ -109,7 +109,7 @@ async function settleClaim(input: Collection, claim: StaleClaim): Promise<void> 
   const quarantine = await locate(input, claim.id, backend?.measureQuarantinedTree?.bind(backend));
   if (quarantine === "present") input.reuse.markQuarantined(claim.id, claim.target);
   else if (quarantine === "absent" && (await sweepDonors(input, backend, [claim.id])))
-    input.store.markClaimAbsent(claim.id, claim.target, input.reclaimProofs);
+    input.store.markClaimAbsent(claim.id, claim.target);
 }
 
 /**

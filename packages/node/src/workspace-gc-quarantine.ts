@@ -122,7 +122,7 @@ async function purgeQuarantined(
   const purged = await purge(backend.removeQuarantinedTree.bind(backend), id, signal);
   if (purged === "aborted") return { outcome: "skipped" };
   if (!purged) return { outcome: "failed" };
-  const reaped = store.finishRemoval(id, input.reclaimProofs);
+  const reaped = store.finishRemoval(id);
   if (reaped === undefined) return { outcome: "done" };
   onEvent?.(reaped.event);
   return { outcome: "done", credited: reaped.usage };

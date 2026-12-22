@@ -292,7 +292,7 @@ test.each(["stage residue", "publish marker", "slot binding"])(
             removals.push(id);
             return Promise.resolve();
           },
-          sweepWorkspaceStage: (id: string): Promise<void> => {
+          proveWorkspaceReclaim: (id: string): Promise<void> => {
             sweeps.push(id);
             if (artifacts.has(retained)) return Promise.reject(new Error("artifact remains"));
             return Promise.resolve();
@@ -347,6 +347,40 @@ test("a never-provisioned lease is verified empty and stops pinning retention", 
   }
 });
 
+// Kills: recording reclaim proof while a slot binding still positively remains, or deleting
+// the unowned tree that binding points at to make the proof succeed.
+test("a remaining slot binding keeps artifact proof unwritten without tree removal", async () => {
+  using gc = fixture();
+  gc.acquireUnprovisioned(grant.id);
+  gc.release(grant.id);
+  const bound = new Set([grant.id]);
+  const proofAttempts: string[] = [];
+  const backend = {
+    measureWorkspaceTree: gc.backend.measureWorkspaceTree,
+    removeWorkspaceTree: gc.backend.removeWorkspaceTree,
+    proveWorkspaceReclaim(id: string): Promise<void> {
+      proofAttempts.push(id);
+      return bound.has(id) ? Promise.reject(new Error("slot binding remains")) : Promise.resolve();
+    },
+  };
+  const collect = (): ReturnType<typeof collectWorkspaces> =>
+    collectWorkspaces({
+      ...gc.options,
+      reclaimProofs: true,
+      resolveBackend: () => backend,
+    });
+  expect(await collect()).toEqual(zero);
+  using db = new Database(gc.path);
+  expect(proofAttempts).toEqual([grant.id]);
+  expect(proofs(db)).toEqual([]);
+  expect(gc.removals).toEqual([]);
+  bound.clear();
+  expect(await collect()).toEqual(zero);
+  expect(proofAttempts).toEqual([grant.id, grant.id]);
+  expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
+  expect(gc.removals).toEqual([]);
+});
+
 // Kills: treating a measurement-only absent receipt as artifact proof, measuring or removing
 // again, or upgrading the receipt instead of recording the proof separately.
 test("a measurement-only absent receipt gains separate artifact proof before retention", async () => {
@@ -399,9 +433,9 @@ test("a legacy reaped receipt gains all-slot artifact proof before retention", a
   }
 });
 
-// Kills: re-sweeping a tree whose removal already proved its artifacts gone, or finishing
-// that removal without making the proof durable.
-test("a successful tree removal records artifact proof without another sweep", async () => {
+// Kills: treating tree removal itself as all-slot artifact proof, or completing the
+// dedicated proof operation without making that proof durable.
+test("a successful tree removal gains proof through the dedicated sweep", async () => {
   using gc = fixture();
   gc.acquire(grant.id);
   gc.trees.set(grant.id, { bytes: 8, inodes: 1 });
@@ -414,7 +448,7 @@ test("a successful tree removal records artifact proof without another sweep", a
   });
   using db = new Database(gc.path);
   expect(gc.removals).toEqual([grant.id]);
-  expect(gc.sweeps).toEqual([]);
+  expect(gc.sweeps).toEqual([grant.id]);
   expect(proofs(db)).toEqual([{ leaseId: grant.id }]);
 });
 
@@ -474,6 +508,44 @@ test("a tail subscription fails when its own client's event is pruned after its 
     const error: unknown = await pending.catch((caught: unknown) => caught);
     expect(error).toMatchObject({ code: "BAD_REQUEST", message: "Bad request" });
     expect(await stream.next()).toMatchObject({ done: true });
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: switching a cursorless stream to exact-row validation after it advances, so pruning
+// an internal row plus only another client's later event ends it although nothing visible was missed.
+test("a tail subscription keeps floor validation after advancing past an internal row", async () => {
+  using file = temporaryDatabase();
+  seed(file.path);
+  using db = new Database(file.path);
+  const config = configure(file.path);
+  config.base.state.now = expiredWindow;
+  const service = await createNodeService({
+    ...config.deps,
+    leaseRetentionDays: 1,
+    pollMs: 1,
+  });
+  try {
+    const stream = await streamEvents(service, config);
+    const first = stream.next();
+    db.run(
+      "INSERT INTO events (leaseId, client, kind, atS, cursor) VALUES (?, ?, 'cleaned', ?, ?)",
+      [grant.id, grant.client, expiredWindow, "internal-advance"],
+    );
+    insertRefusal(db, grant.client, "visible-advance", expiredWindow);
+    expect(await first).toMatchObject({ value: { id: "visible-advance" } });
+    db.run("UPDATE leases SET endedAtS = ? WHERE id = ?", [-100_000, grant.id]);
+    db.run("UPDATE events SET atS = ?", [-100_000]);
+    insertRefusal(db, "other", "other-old", -100_000);
+    await service.control.sweep();
+    expect(rows(db).events).toEqual([]);
+    const pending = stream.next();
+    insertRefusal(db, grant.client, "visible-fresh", expiredWindow);
+    const result = await pending.then((value) => value).catch((error: unknown) => error);
+    expect(result).toMatchObject({ value: { id: "visible-fresh" } });
+    const closed = stream.return?.();
+    if (closed !== undefined) await closed;
   } finally {
     await service.close();
   }

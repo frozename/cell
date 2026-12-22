@@ -135,7 +135,8 @@ async function* readStream(
 ): AsyncGenerator<ControlEvent, void, unknown> {
   const { signal, remainingMs, release } = stream;
   const live = (): boolean => !signal.aborted && remainingMs() > 0;
-  let { after, resume } = stream;
+  let { after } = stream;
+  const { resume } = stream;
   try {
     // §3.3: "Replay strictly after the supplied lastEventId, then continue with live events without a gap."
     // Both phases read the same durable sequence, so no live handoff needs a second queue.
@@ -144,7 +145,6 @@ async function* readStream(
       for (const row of page) {
         if (!live()) return;
         after = row.id;
-        resume = true;
         const data = renderEvent(options.node, row);
         if (data !== undefined) yield { id: data.id, data };
       }

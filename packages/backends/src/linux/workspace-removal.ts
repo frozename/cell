@@ -66,15 +66,11 @@ export class WorkspaceRemoval {
     this.stageParents = layout?.stageParents;
   }
 
-  /** Sweep every configured location, or the one fallback a layout without a pool exposes. */
-  private async sweepStages(
-    leaseId: string,
-    stageTimeoutMs: number,
-    fallback: string | undefined,
-  ): Promise<void> {
+  /** Sweep every configured location, or the one staging parent a layout without a pool exposes. */
+  private async sweepStages(leaseId: string, stageTimeoutMs: number): Promise<void> {
     const parents = this.stageParents?.();
     if (parents === undefined) {
-      await this.removeFrom(leaseId, stageTimeoutMs, fallback, undefined);
+      await this.removeFrom(leaseId, stageTimeoutMs, await realPath(this.workspaceRoot), undefined);
       return;
     }
     for (const parent of new Set(parents)) await this.sweepStageIn(parent, leaseId, stageTimeoutMs);
@@ -207,6 +203,21 @@ export class WorkspaceRemoval {
     return await this.measureAt(position, leaseId);
   }
 
+  /** True when the lease's own staging parent holds an unfinished publish marker. */
+  async hasUnfinishedPublish(leaseId: string, stageTimeoutMs: number): Promise<boolean> {
+    const position = await this.place(leaseId);
+    if (position === undefined) return false;
+    return await workspaceMarkerAction(
+      this.launcher,
+      "pending",
+      position.parent,
+      leaseId,
+      this.command,
+      this.run,
+      stageTimeoutMs,
+    );
+  }
+
   /**
    * Sweep only this id's stage residue and publish marker under an explicit parent directory;
    * never a tree. The in-place adoption uses this to sweep the donor's residue under the slot
@@ -220,24 +231,27 @@ export class WorkspaceRemoval {
   /** Sweep only this id's stage residue and publish marker; never a tree. */
   async sweepStage(leaseId: string, stageTimeoutMs: number): Promise<void> {
     const position = await this.place(leaseId);
-    if (position !== undefined) {
-      await this.removeFrom(leaseId, stageTimeoutMs, position.parent, undefined);
-      return;
-    }
-    // With no binding left to name the lease's last slot, only a sweep of every slot
-    // proves no residue or publish marker remains anywhere the lease can have occupied.
-    await this.sweepStages(leaseId, stageTimeoutMs, undefined);
+    // A lease the layout cannot place has no stage of its own: under a slot layout
+    // its binding is already gone, and the slot's next binding starts from an
+    // empty stage.
+    await this.removeFrom(leaseId, stageTimeoutMs, position?.parent, undefined);
+  }
+
+  /**
+   * Sweep every slot this id can have occupied, for retention proof only; never a tree.
+   * Ordinary reclamation must not depend on unrelated slots being available.
+   */
+  async sweepEveryStage(leaseId: string, stageTimeoutMs: number): Promise<void> {
+    safeLeaseName(leaseId);
+    await this.sweepStages(leaseId, stageTimeoutMs);
   }
 
   async remove(leaseId: string, stageTimeoutMs: number): Promise<void> {
     const position = await this.place(leaseId);
+    // A lease without a tree has nothing to sweep or remove. Removal retries after the
+    // tree is gone and the binding forgotten must succeed, not fail forever on the
+    // lost binding.
     await this.removeFrom(leaseId, stageTimeoutMs, position?.parent, position);
-    if (position !== undefined) return;
-    // Removal retries after the tree is gone and the binding forgotten must succeed,
-    // not fail forever on the lost binding. With no position left, sweeping every slot
-    // is the positive proof that no residue or publish marker remains in one the lease
-    // occupied before its binding was lost.
-    await this.sweepStages(leaseId, stageTimeoutMs, undefined);
   }
 
   /** Same-device rename to the new lease name; never copies. Fails on an existing target. */
@@ -327,15 +341,13 @@ export class WorkspaceRemoval {
   async removeQuarantined(leaseId: string, stageTimeoutMs: number): Promise<void> {
     safeLeaseName(leaseId);
     const parent = await this.quarantineParent();
-    // A quarantined lease no longer has a binding that names the slot its tree
-    // occupied, so the sweep covers every slot before the parked tree is removed.
-    // The flat layout has no slot pool and falls back to its only staging parent,
-    // the workspace root. Only an existing `.quarantine` proves a tree to remove.
-    await this.sweepStages(leaseId, stageTimeoutMs, await realPath(this.workspaceRoot));
+    // The sweep and marker clear resolve at the workspace root: a quarantined
+    // lease's stage residue never moved with its tree. Only an existing
+    // `.quarantine` proves a tree to remove.
     await this.removeFrom(
       leaseId,
       stageTimeoutMs,
-      undefined,
+      await realPath(this.workspaceRoot),
       parent === undefined ? undefined : { parent, tree: leaseId },
     );
   }
