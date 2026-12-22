@@ -235,6 +235,31 @@ test("workspace sync and reap on an uncreated lease touch no container", async (
   }
 });
 
+// Kills: deciding the pause from workloadProvenStopped alone, so a sync on an uncreated lease of a
+// kind whose workload is never proven stopped pauses a container that does not exist yet.
+test("workspace sync on an uncreated terminal lease pauses no container", async () => {
+  const state = await fixture(true);
+  try {
+    const leaseId = "sync-terminal";
+    const workspace = await state.backend.createWorkspace(leaseId);
+    const unit = await state.backend.createLease({
+      leaseId,
+      kind: "terminal",
+      limits,
+      workspaceRoot: workspace,
+    });
+    if (unit.workspaceApplier === undefined) throw new Error("missing workspace applier");
+    await unit.workspaceApplier.installEntries([file("new")]);
+    expect(await readFile(join(workspace, "new"), "utf8")).toBe("abc");
+    const argv = await logged(state.argvLog);
+    for (const subcommand of ["create", "pause", "unpause"])
+      expect(calls(argv, subcommand)).toBe(0);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: letting a workspace batch start while the first create holds the lease, so the batch
 // writes the workspace unpaused as the new container starts, or pauses one that does not exist.
 test("a workspace sync during the first create is refused and pauses nothing", async () => {
