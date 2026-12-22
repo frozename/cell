@@ -13,6 +13,8 @@ export interface TimingSample {
   readonly identityCheckMs: number;
   readonly processStartMs: number;
   readonly firstByteMs: number | null;
+  /** A first byte read only after the exit; never part of `firstByteMs`. */
+  readonly postExitFirstByteMs: number | null;
   readonly exitMs: number;
 }
 
@@ -27,6 +29,8 @@ export interface TimingRow {
   readonly kind: string;
   readonly action: string;
   readonly count: number;
+  /** Launches whose only first byte came after the exit. */
+  readonly postExitFirstBytes: number;
   readonly identityCheckMs: Percentiles;
   readonly processStartMs: Percentiles;
   readonly firstByteMs: Percentiles;
@@ -48,14 +52,28 @@ function isMs(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+/** Actions are short kebab-case names; anything else in a log line is not a timing the launcher wrote. */
+const actionName = /^[a-z][a-z0-9-]{0,31}$/;
+
 function toSample(value: unknown): TimingSample | undefined {
   if (!isRecord(value)) return undefined;
   const { kind, action, identityCheckMs, processStartMs, firstByteMs, exitMs } = value;
+  const postExitFirstByteMs = value["postExitFirstByteMs"] ?? null;
   if (kind !== "workspace" && kind !== "dependency") return undefined;
-  if (typeof action !== "string" || action === "") return undefined;
+  if (typeof action !== "string" || !actionName.test(action)) return undefined;
   if (!isMs(identityCheckMs) || !isMs(processStartMs) || !isMs(exitMs)) return undefined;
   if (firstByteMs !== null && !isMs(firstByteMs)) return undefined;
-  return { kind, action, identityCheckMs, processStartMs, firstByteMs, exitMs };
+  if (postExitFirstByteMs !== null && !isMs(postExitFirstByteMs)) return undefined;
+  if (firstByteMs !== null && postExitFirstByteMs !== null) return undefined;
+  return {
+    kind,
+    action,
+    identityCheckMs,
+    processStartMs,
+    firstByteMs,
+    postExitFirstByteMs,
+    exitMs,
+  };
 }
 
 function parseLine(line: string): TimingSample | "malformed" | undefined {
@@ -107,6 +125,7 @@ export function aggregateTimings(text: string): TimingReport {
         kind: first?.kind ?? "",
         action: first?.action ?? "",
         count: group.length,
+        postExitFirstBytes: group.filter((sample) => sample.postExitFirstByteMs !== null).length,
         identityCheckMs: summarise(phaseValues(group, "identityCheckMs")),
         processStartMs: summarise(phaseValues(group, "processStartMs")),
         firstByteMs: summarise(phaseValues(group, "firstByteMs")),

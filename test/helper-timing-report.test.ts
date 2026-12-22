@@ -18,6 +18,7 @@ function line(sample: Partial<TimingSample> & { exitMs: number }): string {
     identityCheckMs: 0.1,
     processStartMs: 1,
     firstByteMs: null,
+    postExitFirstByteMs: null,
     ...sample,
   })}`;
 }
@@ -79,10 +80,12 @@ test("prefixed lines are found mid-line and malformed ones are counted, not aggr
       'HELPER_TIMING_JSON {"kind":"workspace","action":"x","identityCheckMs":-1,"processStartMs":1,"firstByteMs":null,"exitMs":1}',
       'HELPER_TIMING_JSON {"kind":"workspace","action":"x","identityCheckMs":1,"processStartMs":1,"firstByteMs":"1","exitMs":1}',
       "HELPER_TIMING_JSON []",
+      line({ action: "Run Tests: workspace=a/b", exitMs: 1 }),
+      line({ firstByteMs: 1, postExitFirstByteMs: 2, exitMs: 1 }),
     ].join("\n"),
   );
   expect(report.samples).toBe(1);
-  expect(report.malformed).toBe(5);
+  expect(report.malformed).toBe(7);
   expect(report.rows).toHaveLength(1);
 });
 
@@ -130,4 +133,18 @@ test("the script writes JSON and Markdown and tolerates a missing or empty log",
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+// Kills: a post-exit first byte folded into the first-byte percentiles, or lost from the report.
+test("a post-exit first byte is counted apart and never enters the first-byte percentiles", () => {
+  const report = aggregateTimings(
+    [
+      line({ action: "inspect", firstByteMs: 10, exitMs: 12 }),
+      line({ action: "inspect", postExitFirstByteMs: 40, exitMs: 12 }),
+      line({ action: "inspect", exitMs: 12 }),
+    ].join("\n"),
+  );
+  const inspect = report.rows.find((row) => row.action === "inspect");
+  expect(inspect?.postExitFirstBytes).toBe(1);
+  expect(inspect?.firstByteMs).toEqual({ count: 1, p50: 10, p90: 10 });
 });
