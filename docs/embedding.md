@@ -40,6 +40,11 @@ when a container exists: a lease that is acquired and never used creates no cont
 first exec pays the create. Enable it when leases normally prepare dependencies and the
 per-lease create latency matters; leave it off to keep the container present from acquire.
 
+A registered lease with no container yet is recorded under the backend root (`uncreated-leases/`),
+so the backend's live-lease inventory reports it across a node restart and startup does not expire
+it as `unit_missing`. The record is cleared when the first create is attempted and when the lease
+is released; a container that existed and vanished is still missing.
+
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it
 closes the lease store before rejecting. The service owns one shared lease store, admission queue

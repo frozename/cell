@@ -92,6 +92,7 @@ export type {
   WorkspaceSlotConfig,
   WorkspaceSlotEntry,
 } from "./types.js";
+export { UncreatedLeases } from "./uncreated-leases.js";
 export { safeLeaseName } from "./validation.js";
 
 export type LinuxBackendConfiguration = Partial<

@@ -11,6 +11,7 @@ import {
   FetchUnit,
   LeaseTeardown,
   removeDependencyFetchContainer,
+  UncreatedLeases,
 } from "#linux-backend";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
@@ -199,6 +200,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
   const realLease = new ContainerLifecycle({
     ...commands,
     dependencyRoot: "/state/dependencies",
+    uncreatedLeases: new UncreatedLeases("/state"),
     cgroupParentSlice: undefined,
     kinds: new Map([[leaseId, "check"]]),
     invocations: new Map(),

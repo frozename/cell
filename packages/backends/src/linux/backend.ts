@@ -59,6 +59,7 @@ import {
   type StorageProber,
 } from "./storage-limit.js";
 import { LeaseTeardown } from "./teardown.js";
+import { UncreatedLeases } from "./uncreated-leases.js";
 import {
   confinedWorkspace,
   isDigestImage,
@@ -138,6 +139,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly slots: WorkspaceSlots | undefined;
   private readonly execEnvDir: string;
   private readonly envSweep: ExecEnvSweep;
+  private readonly uncreatedLeases: UncreatedLeases;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     const settings = resolveBackendSettings(options, internals.helperRuntime);
@@ -164,6 +166,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.execEnvDir = settings.execEnvDir;
     this.envSweep = new ExecEnvSweep(this.root, this.execEnvDir, internals.scheduleEnvSweep);
     this.run = internals.run ?? runPodmanProcess;
+    this.uncreatedLeases = new UncreatedLeases(this.root);
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
       this.helperLauncher,
@@ -221,6 +224,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       workspaceGate: this.workspaceGate,
       cancelWorkspaceBatch: (leaseId: string): Promise<void> => this.cancelWorkspaceBatch(leaseId),
       reapTimings: reapTimingsFromEnv(),
+      uncreatedLeases: this.uncreatedLeases,
     });
     this.lifecycle.invocationGateSupported = internals.invocationGateSupported ?? false;
     this.firstUse = new FirstUse(this.lifecycle, (leaseId) => this.releaseUnit(leaseId));
@@ -250,7 +254,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   readonly listLiveLeaseIds = (): Promise<ReadonlySet<string>> =>
-    listLiveLeaseIds(this.run, this.base.bind(this));
+    listLiveLeaseIds(this.run, this.base.bind(this), this.uncreatedLeases);
 
   readonly reclaimOrphanedUnits = (): Promise<void> =>
     this.dependencies.reclaimOrphanedUnits((name) => this.lifecycle.removeOrphanFetchUnit(name));
@@ -312,6 +316,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
+    if (this.lazyLeaseContainer) await this.uncreatedLeases.mark(leaseId);
     const generation = this.lazyLeaseContainer
       ? this.lifecycle.register(args, workspace)
       : await this.firstUse.createStarted(args, workspace);

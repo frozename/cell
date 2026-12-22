@@ -13,6 +13,7 @@ import {
   scratchCheckArgv,
   scratchCheckReason,
   type SpawnInArgs,
+  UncreatedLeases,
 } from "#linux-backend";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
@@ -127,6 +128,7 @@ function fakeLifecycle(
       return result(answer(request.argv));
     },
     dependencyRoot: "/state/dependencies",
+    uncreatedLeases: new UncreatedLeases("/state"),
     cgroupParentSlice: undefined,
     kinds: new Map(),
     invocations: new Map(),

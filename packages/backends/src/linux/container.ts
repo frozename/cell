@@ -11,6 +11,7 @@ import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { ReapTimer, ReapTimings } from "./reap-timings.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
+import type { UncreatedLeases } from "./uncreated-leases.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { FetchLifecycle } from "./fetch-lifecycle.js";
@@ -45,6 +46,7 @@ interface ContainerLifecycleDependencies {
   readonly teardown: LeaseTeardown;
   readonly workspaceGate: WorkspaceBatchGate;
   readonly cancelWorkspaceBatch: (leaseId: string) => Promise<void>;
+  readonly uncreatedLeases: UncreatedLeases;
   readonly fetchRemovalWaitMs?: number | undefined;
   /** Present only when stage timing was opted into; undefined leaves every reap untouched. */
   readonly reapTimings?: ReapTimings | undefined;
@@ -175,6 +177,8 @@ export class ContainerLifecycle implements FetchLease {
     workspace: string,
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
+    if (this.uncreated.has(args.leaseId))
+      await this.dependencies.uncreatedLeases.clear(args.leaseId);
     const pending = this.uncreated.get(args.leaseId);
     this.uncreated.delete(args.leaseId);
     try {
@@ -182,8 +186,10 @@ export class ContainerLifecycle implements FetchLease {
     } catch (error) {
       // The container that holds the name belongs to someone else, so the lease still has none
       // to remove: release must leave it alone, as the eager create does.
-      if (pending !== undefined && error instanceof UnitNameConflictError)
+      if (pending !== undefined && error instanceof UnitNameConflictError) {
         this.uncreated.set(args.leaseId, pending);
+        await this.dependencies.uncreatedLeases.mark(args.leaseId);
+      }
       throw error;
     }
   }
@@ -396,7 +402,7 @@ export class ContainerLifecycle implements FetchLease {
       await this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));
       if (this.fetchLifecycle.fetchRegistered(leaseId)) await this.endFetch(leaseId);
       const removed = this.uncreated.has(leaseId)
-        ? { removed: true as const }
+        ? await this.discardUncreated(leaseId)
         : await this.remove(container);
       if (!removed.removed) {
         this.dependencies.retiredLeases.add(leaseId);
@@ -415,6 +421,11 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.suspended.delete(leaseId);
       this.dependencies.managedViews.delete(leaseId);
     });
+  }
+
+  private async discardUncreated(leaseId: string): Promise<{ readonly removed: true }> {
+    await this.dependencies.uncreatedLeases.clear(leaseId);
+    return { removed: true };
   }
 
   fetchOpen(leaseId: string): boolean {
