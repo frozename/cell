@@ -8,6 +8,7 @@ import type {
   OrphanFetchRemovalResult,
 } from "./fetch-unit.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
+import type { ReapTimer, ReapTimings } from "./reap-timings.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
@@ -16,6 +17,7 @@ import { FetchLifecycle } from "./fetch-lifecycle.js";
 import { cancelPending, completedInvocations, type InvocationState } from "./invocation-state.js";
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import { timedProof } from "./reap-timings.js";
 import { scratchCheckArgv, scratchCheckReason } from "./scratch-check.js";
 import {
   createSandboxTmpfsVolumes,
@@ -49,6 +51,8 @@ interface ContainerLifecycleDependencies {
   readonly workspaceGate: WorkspaceBatchGate;
   readonly cancelWorkspaceBatch: (leaseId: string) => Promise<void>;
   readonly fetchRemovalWaitMs?: number | undefined;
+  /** Present only when stage timing was opted into; undefined leaves every reap untouched. */
+  readonly reapTimings?: ReapTimings | undefined;
 }
 
 const SCRATCH_CHECK_OUTPUT_MAX_BYTES = 1_048_576;
@@ -478,6 +482,7 @@ export class ContainerLifecycle implements FetchLease {
         return;
       }
       await this.dependencies.cancelWorkspaceBatch(leaseId);
+      const timer = this.dependencies.reapTimings?.begin();
       // Stopping and starting the unit retains the workspace and clears /tmp and /home for the
       // next exec: podman stop unmounts the unit's tmpfs volumes and start mounts them empty.
       // podman restart would keep them mounted, and their contents with them. Stop and start
@@ -491,22 +496,23 @@ export class ContainerLifecycle implements FetchLease {
         }),
       );
       try {
-        await this.restartUnit(container, leaseId);
+        await this.restartUnit(container, leaseId, timer);
       } catch (error) {
         settle(error instanceof Error ? error.message : "lease reaping failed");
         throw error;
       }
-      void this.checkScratchMounts(leaseId, container).then(settle);
+      timer?.mark();
+      void timedProof(this.checkScratchMounts(leaseId, container), timer).then(settle);
     });
   }
 
-  private async restartUnit(container: string, leaseId: string): Promise<void> {
+  private async restartUnit(container: string, leaseId: string, timer?: ReapTimer): Promise<void> {
     await this.fenceInvocations(leaseId);
-    await stopUnit(this.dependencies, container);
+    await stopUnit(this.dependencies, container, timer);
     if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))
       await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
     await this.clearInvocationLeaves(leaseId);
-    await startUnit(this.dependencies, container);
+    await startUnit(this.dependencies, container, timer);
   }
 
   private async recoverInvocations(leaseId: string): Promise<void> {

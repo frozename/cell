@@ -3,6 +3,7 @@ import type { NodeService } from "@cell/node";
 
 import { backendsForPlatform } from "@cell/backends";
 import { formatDeferMarker, formatTimeoutMarker, parseMarkers } from "@cell/contract";
+import { readEnv } from "@cell/executor";
 import { createNodeService } from "@cell/node";
 import { interpretExit } from "@cell/sdk";
 import { afterAll, beforeAll, expect } from "bun:test";
@@ -44,6 +45,15 @@ import {
   podman,
   resolveImage,
 } from "../e2e/node.js";
+import {
+  captureReapTimings,
+  type ReapCapture,
+  type ReapTiming,
+  sequentialReport,
+  singleExecReport,
+  withReap,
+} from "../e2e/reap-report.js";
+import { sequentialLease, type SequentialLease } from "../e2e/sequential.js";
 
 const ready = await realPodmanGate();
 const test = realPodmanTest(ready);
@@ -60,6 +70,9 @@ const granted = new Set<string>();
 const passCommand = ["bun", "test", "./checks/pass.test.ts"] as const;
 const timeoutCommand = ["sleep", "30"] as const;
 const leaseTimeout = 120_000;
+// Scenario (b) of the reap measurement: ten repeat execs, the sample count of scenario (a).
+const sequentialLeases = 2;
+const sequentialExecs = 6;
 
 let worktree: string;
 let stateDir: string;
@@ -68,6 +81,7 @@ let backend: IsolationBackend;
 let registry: FixtureRegistry;
 let bearer: string;
 let spawnSource: SpawnSource;
+let reapCapture: ReapCapture;
 let image: string;
 let initialFetchResidue: string[];
 let coldDownloads: number[];
@@ -77,6 +91,7 @@ const temporaryPaths: string[] = [];
 
 beforeAll(async () => {
   if (!ready) return;
+  reapCapture = captureReapTimings();
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
@@ -129,6 +144,7 @@ async function closeResources(): Promise<void> {
 
 afterAll(async () => {
   if (!ready) return;
+  reapCapture.restore();
   try {
     await closeResources();
   } finally {
@@ -286,8 +302,14 @@ async function measureBaseline(): Promise<{ cycleS: number; execS: number }> {
 test("warm runs publish overhead before checking the CI bounds", async () => {
   const baseline = await measureBaseline();
   const samples: RunSample[] = [];
+  const reaps: (readonly ReapTiming[])[] = [];
+  // One reap follows the exec; its line exists only when CELL_REAP_TIMINGS is set.
+  const reapsExpected = readEnv("CELL_REAP_TIMINGS") === undefined ? 0 : 1;
   for (let index = 0; index < 12; index++) {
-    const result = await run(["/bin/true"]);
+    const { value: result, reap } = await withReap(reapCapture, reapsExpected, () =>
+      run(["/bin/true"]),
+    );
+    reaps.push(reap);
     expect(result).toMatchObject({ rc: 0, cacheHit: true });
     expect(result.verbs.renew).toBeUndefined();
     samples.push(result);
@@ -299,6 +321,10 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
   const json = JSON.stringify(report);
   await writeFile(join(tmpdir(), "e2e-overhead.json"), json + "\n");
   console.error("E2E_OVERHEAD_JSON " + json);
+  // Report only: the reap stage numbers have no bound, so nothing below depends on them.
+  const single = JSON.stringify(singleExecReport(report, reaps.slice(report.discarded).flat()));
+  await writeFile(join(tmpdir(), "e2e-reap-single.json"), single + "\n");
+  console.error("E2E_REAP_SINGLE_JSON " + single);
   expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
   expect(report.totalS.p90S).toBeLessThanOrEqual(ciTotalP90MaxS);
   expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
@@ -309,12 +335,43 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
   }
 }, 240_000);
 
+// Kills: repeating an exec on a lease without its own sync, skipping prepare before a repeat exec, or acquiring a lease per exec.
+test("several execs on one lease publish the repeat-exec timings", async () => {
+  const leases: SequentialLease[] = [];
+  const reaps: ReapTiming[] = [];
+  // Every exec ends with one reap; release after the last exec removes the unit instead.
+  const reapsExpected = readEnv("CELL_REAP_TIMINGS") === undefined ? 0 : sequentialExecs;
+  const before = granted.size;
+  for (let index = 0; index < sequentialLeases; index++) {
+    const { value, reap } = await withReap(reapCapture, reapsExpected, () =>
+      sequentialLease(worktree, { service, stateDir, bearer }, granted, sequentialExecs, [
+        "/bin/true",
+      ]),
+    );
+    leases.push(value);
+    reaps.push(...reap);
+  }
+  expect(granted.size - before).toBe(sequentialLeases);
+  for (const lease of leases) {
+    expect(lease.rounds.map(({ rc, exchanges }) => ({ rc, exchanges }))).toEqual(
+      Array.from({ length: sequentialExecs }, () => ({
+        rc: 0,
+        exchanges: ["sync-plan", "sync-apply", "prepare", "exec"],
+      })),
+    );
+  }
+  // Report only: the reap stage numbers have no bound, so nothing below depends on them.
+  const json = JSON.stringify(sequentialReport(leases, reaps));
+  await writeFile(join(tmpdir(), "e2e-reap-sequential.json"), json + "\n");
+  console.error("E2E_REAP_SEQUENTIAL_JSON " + json);
+}, 240_000);
+
 // Kills: leaving live leases, retained workspaces, containers, staged fills, or fetch controls after release and GC.
 test(
   "GC removes every released lease workspace and leaves only the published dependency entry",
   async () => {
     const priorLeases = granted.size;
-    expect(priorLeases).toBe(18);
+    expect(priorLeases).toBe(18 + sequentialLeases);
     const control = directControl(service, bearer, granted);
     const lease = await control.acquire("e2e-gc");
     try {
