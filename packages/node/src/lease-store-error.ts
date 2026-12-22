@@ -1,5 +1,11 @@
 export type LeaseStoreErrorCode =
-  "schema-newer-than-build" | "schema-version-invalid" | "LEASE_STORE_EMPTY";
+  | "schema-newer-than-build"
+  | "schema-version-invalid"
+  | "LEASE_STORE_EMPTY"
+  | "LEASE_STORE_MISSING"
+  | "LEASE_STORE_NO_SCHEMA"
+  | "LEASE_STORE_ORPHAN_SIDECAR"
+  | "LEASE_STORE_UNVERIFIABLE";
 
 export class LeaseStoreError extends Error {
   readonly code: LeaseStoreErrorCode;
