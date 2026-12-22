@@ -2,8 +2,7 @@ import type { SandboxKind } from "@cell/contract";
 import type { IsolationChild, IsolationSpawnOptions } from "@cell/executor";
 
 import { needsWholeUnit, WorkspaceQuotaBreach } from "@cell/executor";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { Buffer } from "node:buffer";
 
 import type { ContainerLifecycle } from "./container.js";
 import type { LeaseDiskBudget } from "./disk-quota.js";
@@ -11,7 +10,7 @@ import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { SpawnInArgs } from "./types.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
-import { removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
+import { execEnvPath, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
 import { execCommand, type ExecutionArgs } from "./execution.js";
 import { cancelPending, type InvocationState, MAX_LEASE_INVOCATIONS } from "./invocation-state.js";
 import {
@@ -81,7 +80,7 @@ export class LinuxExecutions {
       this.launch(args.leaseId, invocation, args.signal);
       const result = await this.deps.run(this.placementControls(args, invocation, request));
       await invocation.placement?.finished;
-      await this.collectExit(invocation, result.timedOut);
+      await this.collectExit(invocation, result.timedOut, result.code, args.signal);
       await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);
       return result;
     } catch (error) {
@@ -203,9 +202,12 @@ export class LinuxExecutions {
     gate.assertIdle(leaseId);
     assertValidExecId(execId);
     const scope = lifecycle.assertExecutionOpen(leaseId, expectedGeneration);
-    const envFilePath = join(execEnvDir, randomUUID());
+    assertExecInputSize(args);
+    // Keep the validated environment stable across the asynchronous scratch proof.
+    const env = { ...args.env };
+    const envFilePath = execEnvPath(execEnvDir);
     const command = execCommand(
-      args,
+      { ...args, env },
       container,
       childEnvironment,
       envAllowlist,
@@ -235,8 +237,8 @@ export class LinuxExecutions {
         this.assertPending(leaseId, invocation);
       };
       assertPending();
-      if (Object.keys(args.env).length > 0) {
-        await writeExecEnvFile(root, execEnvDir, envFilePath, args.env, assertPending);
+      if (Object.keys(env).length > 0) {
+        await writeExecEnvFile(root, execEnvDir, envFilePath, env, assertPending);
         envFile = envFilePath;
       }
     } catch (error) {
@@ -272,6 +274,7 @@ export class LinuxExecutions {
         : AbortSignal.any([request.signal, client.signal]);
     return {
       ...request,
+      escalateKill: true,
       ...(needsWholeUnit(invocation.kind) ? {} : { signal }),
       trackExit: (clientExit, clientPid): void => {
         invocation.wasLaunched = true;
@@ -307,21 +310,32 @@ export class LinuxExecutions {
       ...stream,
       exited: stream.exited.then(async (result) => {
         await invocation.placement?.finished;
-        await this.collectExit(invocation, result.timedOut);
+        await this.collectExit(invocation, result.timedOut, result.rc, args.signal);
         return result;
       }),
     };
   }
 
-  private async collectExit(invocation: InvocationState, timedOut: boolean): Promise<void> {
-    if (timedOut) return;
+  private async collectExit(
+    invocation: InvocationState,
+    timedOut: boolean,
+    code: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    invocation.state = "exited";
+    // Podman reserves 125–127 for exec failures; signal-style statuses are ambiguous.
+    // Neither an interrupted client nor an unconfirmed result releases the workspace gate.
+    if (timedOut || signal.aborted || code < 0 || code >= 125) {
+      await this.reclaimEmpty(invocation);
+      return;
+    }
     delete invocation.client;
     delete invocation.clientExit;
     invocation.collected = true;
     await this.reclaimEmpty(invocation);
   }
 
-  private async reclaimEmpty(invocation: InvocationState): Promise<void> {
+  async reclaimEmpty(invocation: InvocationState): Promise<void> {
     const { placement } = invocation;
     if (placement?.leaf === undefined) return;
     await this.deps.invocationBoundary.reclaimEmpty(placement);
@@ -442,4 +456,34 @@ export class LinuxExecutions {
 
 function recoveryBudget(invocation: InvocationState): Pick<LaunchControls, "cleanupBudgetMs"> {
   return needsWholeUnit(invocation.kind) ? {} : { cleanupBudgetMs: INVOCATION_RECOVERY_BUDGET_MS };
+}
+
+// Bound direct input without lowering the node's 16 MiB request-line budget for bytes.
+const MAX_INPUT_BYTES = 16 * 1024 * 1024;
+const MAX_INPUT_ENTRIES = 65_536;
+
+function assertExecInputSize({ argv, env, stdin }: ExecutionArgs): void {
+  if (argv.length > MAX_INPUT_ENTRIES) throw new Error("exec argv count exceeds 65536");
+  let bytes = 0;
+  for (const arg of argv) {
+    bytes += Buffer.byteLength(arg) + 1;
+    if (bytes > MAX_INPUT_BYTES) throw new Error("exec argv bytes exceed 16 MiB");
+  }
+  assertEnvSize(env);
+  if (stdin instanceof Uint8Array && stdin.byteLength > MAX_INPUT_BYTES)
+    throw new Error("exec stdin bytes exceed 16 MiB");
+}
+
+function assertEnvSize(env: Readonly<Record<string, string>>): void {
+  let count = 0;
+  let bytes = 0;
+  for (const key in env) {
+    if (!Object.hasOwn(env, key)) continue;
+    count += 1;
+    if (count > MAX_INPUT_ENTRIES) throw new Error("exec environment count exceeds 65536");
+    const value = env[key];
+    if (value === undefined) continue;
+    bytes += Buffer.byteLength(key) + Buffer.byteLength(value) + 2;
+    if (bytes > MAX_INPUT_BYTES) throw new Error("exec environment bytes exceed 16 MiB");
+  }
 }

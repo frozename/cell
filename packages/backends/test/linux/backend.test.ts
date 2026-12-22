@@ -526,6 +526,16 @@ test("refuses a host-affecting command environment allowlist at startup", async 
   }
 });
 
+// Kills: allowing shell startup controls in the command environment at construction.
+test.each(["SHELLOPTS", "BASHOPTS", "PS4", "CDPATH", "GLOBIGNORE", "POSIXLY_CORRECT"])(
+  "refuses shell startup variable %s in the environment allowlist",
+  async (key) => {
+    expect(await rejectionReason(harness({ envAllowlist: ["CI", key] }))).toContain(
+      "invalid command environment allowlist",
+    );
+  },
+);
+
 // Kills: the production runner discards Podman exit status or stderr bytes.
 test("preserves scripted fake Podman output and exit status", async () => {
   const state = await harness({ output: "partial", stderr: "error", exitCode: 7 });

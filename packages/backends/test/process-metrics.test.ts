@@ -106,7 +106,8 @@ test("strips a maximum-length metrics frame at the output cap", async () => {
   });
   expect(new TextDecoder().decode(result.stderr)).toBe("1234567890");
   expect(result.cpuS).toBe(1.23);
-  expect(result.outputLimitReached).toBe(true);
+  // The user bytes are exactly the cap; the stripped frame is not user output.
+  expect(result.outputLimitReached).toBe(false);
 });
 
 // Kills: valid large cgroup counters leave the metrics frame in user stderr.
@@ -308,4 +309,145 @@ test("resets memory peak on the descriptor used to read the invocation peak", ()
   expect(reset).toBeGreaterThan(open);
   expect(primary).toBeGreaterThan(reset);
   expect(read).toBeGreaterThan(primary);
+});
+
+// Kills: stopping a client that ignores SIGTERM leaves it running, so its exit and cleanup never happen.
+test("escalates to SIGKILL for a client that ignores SIGTERM without delaying the timeout", async () => {
+  let exit: Promise<number> | undefined;
+  let exited = false;
+  const started = Date.now();
+  const result = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", 'trap "" TERM; while :; do :; done'],
+    env: {},
+    escalateKill: true,
+    timeoutMs: 100,
+    trackExit: (tracked): void => {
+      exit = tracked;
+    },
+    onExit: (): void => {
+      exited = true;
+    },
+  });
+  expect(result.timedOut).toBe(true);
+  expect(Date.now() - started).toBeLessThan(900);
+  expect(exited).toBe(false);
+  const settled = await Promise.race([
+    exit?.then(() => true),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => {
+        resolve(false);
+      }, 3_000),
+    ),
+  ]);
+  expect(settled).toBe(true);
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  expect(exited).toBe(true);
+});
+
+// Kills: an abort signal stops only with SIGTERM and never escalates.
+test("escalates to SIGKILL after an abort signal", async () => {
+  const controller = new AbortController();
+  let exit: Promise<number> | undefined;
+  const running = runPodmanProcess({
+    argv: ["/bin/sh", "-c", 'trap "" TERM; while :; do :; done'],
+    env: {},
+    escalateKill: true,
+    signal: controller.signal,
+    trackExit: (tracked): void => {
+      exit = tracked;
+    },
+  });
+  setTimeout(() => {
+    controller.abort();
+  }, 100);
+  const result = await running;
+  expect(result.code).not.toBe(0);
+  const settled = await Promise.race([
+    exit?.then(() => true),
+    new Promise<boolean>((resolve) =>
+      setTimeout(() => {
+        resolve(false);
+      }, 3_000),
+    ),
+  ]);
+  expect(settled).toBe(true);
+});
+
+// Kills: a cleanup that cannot be proven leaves the consumer's streams open and the readers running.
+test("settles both consumer streams when cleanup demands slot retirement", async () => {
+  const result = streamPodmanProcess({
+    argv: ["/bin/sh", "-c", "sleep 2 & echo out; echo err >&2"],
+    env: {},
+    afterExit: (): Promise<void> => Promise.reject(new Error("cleanup unproven")),
+  });
+  const exitedFailure = result.exited.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  const settle = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
+    const outcome = await Promise.race([
+      new Response(stream).arrayBuffer().then(
+        () => "closed",
+        () => "errored",
+      ),
+      new Promise<string>((resolve) => {
+        setTimeout(() => {
+          resolve("hung");
+        }, 1_000);
+      }),
+    ]);
+    return outcome;
+  };
+  const outcomes = await Promise.all([settle(result.stdout), settle(result.stderr)]);
+  expect(outcomes).not.toContain("hung");
+  const failure = await exitedFailure;
+  expect(failure).toBeInstanceOf(Error);
+  expect(failure instanceof Error ? failure.message : "").toContain("slot must be retired");
+  expect(failure instanceof Error ? failure.message : "").toContain("cleanup unproven");
+});
+
+// Kills: output of exactly outputMaxBytes is reported as over the limit.
+test("flags the output limit only when a byte beyond the cap arrives", async () => {
+  const run = (bytes: number): ReturnType<typeof runPodmanProcess> =>
+    runPodmanProcess({
+      argv: ["/bin/sh", "-c", `head -c ${String(bytes)} /dev/zero`],
+      env: {},
+      outputMaxBytes: 16,
+    });
+  const exact = await run(16);
+  expect(exact.stdout.byteLength).toBe(16);
+  expect(exact.outputLimitReached).toBe(false);
+  const over = await run(17);
+  expect(over.stdout.byteLength).toBe(16);
+  expect(over.outputLimitReached).toBe(true);
+});
+
+// Kills: escalating a management client before it can finish its termination handler.
+test("lets a management client finish its termination handler", async () => {
+  let exit: Promise<number> | undefined;
+  const result = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", "trap '/bin/sleep 1.2; exit 23' TERM; while :; do :; done"],
+    env: {},
+    timeoutMs: 100,
+    trackExit: (tracked): void => {
+      exit = tracked;
+    },
+  });
+  expect(result.timedOut).toBe(true);
+  expect(await exit).toBe(23);
+});
+
+// Kills: launching a subprocess before checking a request that is already aborted.
+test("rejects an already-aborted request without launching a child", async () => {
+  let launched = false;
+  const failure = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", "exit 0"],
+    env: {},
+    signal: AbortSignal.abort(),
+    trackExit: (): void => {
+      launched = true;
+    },
+  }).catch((error: unknown) => error);
+  expect(launched).toBe(false);
+  expect(failure).toMatchObject({ name: "AbortError" });
 });

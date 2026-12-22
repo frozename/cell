@@ -420,3 +420,152 @@ test("does not admit a launch during invocation recovery", async () => {
     await cleanup(state.root);
   }
 });
+
+// Kills: releasing exec admission onto the old scratch proof after whole-unit reap.
+test("an exec after whole-unit reap waits for the new scratch proof", async () => {
+  let reaping = false;
+  const proof = holdCommand((argv) => reaping && argv.at(-1) === SCRATCH_CHECK_NAME, true);
+  const stop = holdCommand((argv) => argv[5] === "stop");
+  const state = await harness({
+    internals: {
+      run: (request) => (request.argv[5] === "stop" ? stop.run(request) : proof.run(request)),
+    },
+  });
+  let reap: Promise<void> | undefined;
+  let pending: Promise<CommandResult> | undefined;
+  try {
+    await open(state, "check");
+    await argumentLogged(state.scratchLog, SCRATCH_CHECK_NAME);
+    reaping = true;
+    reap = state.backend.reap(leaseId);
+    await stop.entered;
+    expect(await rejectionReason(state.backend.spawnIn(args))).toContain("stopping or closed");
+    stop.resume();
+    await reap;
+    await proof.entered;
+    let settled = false;
+    pending = state.backend.spawnIn(args).finally(() => {
+      settled = true;
+    });
+    await Bun.sleep(40);
+    expect(settled).toBe(false);
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nexec\n");
+    proof.resume();
+    expect((await pending).code).toBe(0);
+  } finally {
+    stop.resume();
+    proof.resume();
+    await reap;
+    await pending;
+    await cleanup(state.root);
+  }
+});
+
+// Kills: admitting workspace sync on client exit without normal completion or a proven stop.
+test("workspace sync waits for proof after an interrupted Podman client", async () => {
+  const held = holdCommand((argv) => argv.includes("setsid"));
+  const state = await harness({
+    workspaceSync: true,
+    internals: {
+      run: async (request): Promise<CommandResult> => {
+        const result = await held.run(request);
+        return request.argv.includes("normal-tool") || !request.argv.includes("setsid")
+          ? result
+          : { ...result, code: 137 };
+      },
+    },
+  });
+  let pending: Promise<CommandResult> | undefined;
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    const sync = (): Promise<void> => applier.removeEntries(["old"]);
+    pending = state.backend.spawnIn(args);
+    await held.entered;
+    expect(await rejectionReason(sync())).toContain("invocation is running");
+    held.resume();
+    expect((await pending).code).toBe(137);
+    expect(await rejectionReason(sync())).toContain("invocation is running");
+    if (applier.inspect === undefined) throw new Error("expected workspace inspection");
+    expect(await rejectionReason(applier.inspect(args.signal))).toContain("stop is unproven");
+    await unit.kill(args.execId);
+    expect(await rejectionReason(sync())).toBe("resolved");
+    expect(
+      (await state.backend.spawnIn({ ...args, execId: "background", argv: ["normal-tool"] })).code,
+    ).toBe(0);
+    expect(await readdir(join(state.root, "invocation-leaves"))).toHaveLength(1);
+    expect(await rejectionReason(sync())).toBe("resolved");
+
+    await writeFile(join(state.root, "empty-on-exit"), "");
+    expect((await state.backend.spawnIn({ ...args, execId: "empty" })).code).toBe(137);
+    expect(await rejectionReason(sync())).toBe("resolved");
+  } finally {
+    held.resume();
+    await pending;
+    await cleanup(state.root);
+  }
+});
+
+// Kills: ignoring input counts or UTF-8 byte totals before creating an exec env file.
+test("rejects oversized direct exec arguments, environment and inline stdin before launch", async () => {
+  const state = await harness();
+  try {
+    await open(state);
+    const large = "é".repeat(8 * 1024 * 1024);
+    const cases = [
+      [{ argv: ["tool", ...Array<string>(65_536).fill("x")] }, "argv count"],
+      [{ argv: [large, "x"] }, "argv bytes"],
+      [
+        {
+          env: Object.fromEntries(Array.from({ length: 65_537 }, (_, i) => [`V${String(i)}`, ""])),
+        },
+        "environment count",
+      ],
+      [{ env: { CI: large } }, "environment bytes"],
+      [{ stdin: new Uint8Array(16 * 1024 * 1024 + 1) }, "stdin bytes"],
+    ] as const;
+    for (const [patch, message] of cases)
+      expect(await rejectionReason(state.backend.spawnIn({ ...args, ...patch }))).toContain(
+        message,
+      );
+    expect(await failure(readdir(join(state.root, "exec-env")))).toMatchObject({ code: "ENOENT" });
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nexec\n");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: treating early client exit without a cgroup boundary as proof of workspace exclusivity.
+test("workspace sync waits for whole-unit recovery after early client exit", async () => {
+  const stopped = holdCommand((argv) => argv[5] === "stop");
+  const state = await harness({
+    workspaceSync: true,
+    internals: {
+      invocationGateSupported: false,
+      run: async (request): Promise<CommandResult> => {
+        const result = await stopped.run(request);
+        return request.argv.includes("setsid") ? { ...result, code: 137 } : result;
+      },
+    },
+  });
+  let recovery: Promise<string> | undefined;
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    const sync = (): Promise<void> => applier.removeEntries(["old"]);
+    expect((await state.backend.spawnIn(args)).code).toBe(137);
+    expect(await rejectionReason(sync())).toContain("stop is unproven");
+    recovery = rejectionReason(unit.kill(args.execId));
+    await stopped.entered;
+    expect(await rejectionReason(sync())).toContain("stopping or closed");
+    stopped.resume();
+    expect(await recovery).toBe("resolved");
+    expect(await rejectionReason(sync())).toBe("resolved");
+  } finally {
+    stopped.resume();
+    await recovery;
+    await cleanup(state.root);
+  }
+});
