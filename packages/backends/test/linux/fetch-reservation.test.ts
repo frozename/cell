@@ -80,6 +80,94 @@ test("a replacement fill waits for rollback volume removal exit", async (): Prom
   }
 });
 
+// Kills: treating a tracked stale-volume removal timeout as an untracked container create timeout.
+test("a replacement fill waits for stale volume removal exit", async (): Promise<void> => {
+  const staleExit = Promise.withResolvers<number>();
+  let tmpCreates = 0;
+  let staleRemovalArmed = true;
+  const fixture = await fake({
+    runVolume: (command): Promise<CommandResult> => {
+      if (command.argv[1] === "create" && command.argv.at(-1) === `${name}-tmp`) {
+        tmpCreates += 1;
+        if (tmpCreates === 1)
+          return Promise.resolve(
+            commandResult("", {
+              code: 125,
+              stderr: new TextEncoder().encode("volume already exists"),
+            }),
+          );
+      }
+      if (
+        staleRemovalArmed &&
+        command.argv[1] === "remove" &&
+        command.argv.length === 3 &&
+        command.argv[2] === `${name}-tmp`
+      ) {
+        staleRemovalArmed = false;
+        command.trackExit?.(staleExit.promise);
+        return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+      }
+      return Promise.resolve(commandResult());
+    },
+  });
+  let filling: Promise<unknown> | undefined;
+  try {
+    const first = await fixture.unit.fetch(request, fixture.realLease).then(
+      (outcome): unknown => outcome,
+      (error: unknown): unknown => error,
+    );
+    expect(first).toMatchObject({ ok: false, reason: "unavailable" });
+    expect(fixture.realLease.fetchRegistered(leaseId)).toBe(false);
+    expect(fixture.calls.some(({ argv }) => argv[0] === "create")).toBe(false);
+    const removals = (): number => fixture.calls.filter(({ argv }) => argv[0] === "rm").length;
+    expect(removals()).toBe(2);
+
+    filling = fixture.unit.fetch(request, fixture.realLease);
+    await Bun.sleep(100);
+    expect(removals()).toBe(2);
+    staleExit.resolve(0);
+    expect(await filling).toEqual({ ok: true });
+    expect(removals()).toBe(4);
+  } finally {
+    staleExit.resolve(0);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
+// Kills: treating an untracked volume-create timeout as tracked merely because no container
+// create ran.
+test("a volume create timeout keeps cleanup blocked before dispatch", async (): Promise<void> => {
+  let createArmed = true;
+  const fixture = await fake({
+    runVolume: (command): Promise<CommandResult> => {
+      if (createArmed && command.argv[1] === "create" && command.argv.at(-1) === `${name}-tmp`) {
+        createArmed = false;
+        return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+      }
+      return Promise.resolve(commandResult());
+    },
+  });
+  try {
+    const failure = await failureOf(fixture.unit.fetch(request, fixture.realLease));
+    expect(String(failure)).toContain(
+      "slot must be retired: fetch unit removal could not be proven",
+    );
+    expect(fixture.realLease.fetchRegistered(leaseId)).toBe(true);
+    expect(fixture.calls.some(({ argv }) => argv[0] === "create")).toBe(false);
+    const removals = (): number => fixture.calls.filter(({ argv }) => argv[0] === "rm").length;
+    expect(removals()).toBe(1);
+    expect(await fixture.realLease.removeOrphanFetchUnit(name)).toBe("skipped");
+    expect(removals()).toBe(1);
+  } finally {
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
 // Kills: an endFetch retry waiting indefinitely behind an earlier removal child, or dropping the
 // reservation when the wait bound expires.
 test("a cleanup retry is bounded without releasing the removal reservation", async (): Promise<void> => {

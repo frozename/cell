@@ -181,6 +181,11 @@ export async function removeFetchSandboxTmpfsVolumes(
 
 type VolumeRemover = (commands: Commands, name: string) => Promise<CommandResult | undefined>;
 
+export interface FetchVolumeCreateFailure {
+  readonly result: CommandResult;
+  readonly source: "create" | "removal";
+}
+
 /**
  * Creates a unit's tmpfs volumes before the unit itself. A volume left behind by an earlier unit
  * of the same name makes its create fail as already existing; that volume is removed and created
@@ -188,13 +193,15 @@ type VolumeRemover = (commands: Commands, name: string) => Promise<CommandResult
  * volumes pays for no removal. Returns the first failed command, or undefined when both volumes
  * exist with the requested limits.
  */
-export function createSandboxTmpfsVolumes(
+export async function createSandboxTmpfsVolumes(
   commands: Commands,
   container: string,
   limits: Resources,
   extras?: Partial<CommandRequest>,
 ): Promise<CommandResult | undefined> {
-  return createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, removeVolume);
+  return (
+    await createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, removeVolume)
+  )?.result;
 }
 
 /**
@@ -207,7 +214,7 @@ export function createFetchSandboxTmpfsVolumes(
   limits: Resources,
   extras: Partial<CommandRequest> | undefined,
   trackRemovalExit: (exit: Promise<number> | undefined) => void,
-): Promise<CommandResult | undefined> {
+): Promise<FetchVolumeCreateFailure | undefined> {
   const remove = async (
     removalCommands: Commands,
     name: string,
@@ -230,7 +237,7 @@ async function createSandboxTmpfsVolumesWithRemover(
   limits: Resources,
   extras: Partial<CommandRequest> | undefined,
   remove: VolumeRemover,
-): Promise<CommandResult | undefined> {
+): Promise<FetchVolumeCreateFailure | undefined> {
   const volumes = sandboxTmpfsVolumes(container, limits);
   const argvs = volumes.map(tmpfsVolumeCreateArgv);
   const created: string[] = [];
@@ -243,7 +250,7 @@ async function createSandboxTmpfsVolumesWithRemover(
       const stale = await remove(commands, name);
       if (stale !== undefined) {
         await removeCreatedVolumes(commands, created, remove);
-        return stale;
+        return { result: stale, source: "removal" };
       }
       result = await create(argv);
     }
@@ -251,7 +258,7 @@ async function createSandboxTmpfsVolumesWithRemover(
       // Remove only the volumes this call created: a failed create may have lost a race for the
       // name, and that volume belongs to whoever won it.
       await removeCreatedVolumes(commands, created, remove);
-      return result;
+      return { result, source: "create" };
     }
     created.push(name);
   }

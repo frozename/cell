@@ -4,6 +4,7 @@ import type { OrphanVolumeRemoval } from "./tmpfs-volumes.js";
 import { fetchUnitName } from "./fetch-argv.js";
 import {
   type DependencyFetchContainerRemoval,
+  type FetchCreateCommandResult,
   type OrphanFetchRemovalResult,
   removeDependencyFetchContainer,
 } from "./fetch-unit.js";
@@ -254,7 +255,7 @@ export class FetchLifecycle {
     create: (
       trackExit: NonNullable<CommandRequest["trackExit"]>,
       trackRemovalExit: (exit: Promise<number> | undefined) => void,
-    ) => Promise<CommandResult>,
+    ) => Promise<FetchCreateCommandResult>,
   ): Promise<CommandResult> {
     const unit = this.fetchUnits.get(leaseId);
     if (unit === undefined || unit.removing !== undefined)
@@ -269,7 +270,8 @@ export class FetchLifecycle {
     );
     unit.creating = created.then(
       (result) => {
-        if (result.timedOut && unit.createExit === undefined) unit.createExitUntracked = true;
+        if (result.timedOut && result.volumeRemoval !== true && unit.createExit === undefined)
+          unit.createExitUntracked = true;
       },
       () => undefined,
     );
@@ -295,6 +297,7 @@ export class FetchLifecycle {
     if (leaseId === undefined) return "skipped";
     const unit = this.fetchUnits.get(leaseId);
     if (unit !== undefined) return await this.removeRegisteredOrphan(leaseId, unit);
+    if (this.fetchRemovalReservations.get(leaseId)?.blocked === true) return "unproven";
     const claim = this.claimFetchRemoval(leaseId);
     if (claim === undefined) return "skipped";
     try {

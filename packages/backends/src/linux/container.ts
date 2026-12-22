@@ -2,7 +2,11 @@ import type { Resources, SandboxKind } from "@cell/contract";
 
 import { needsWholeUnit } from "@cell/executor";
 
-import type { FetchLease, OrphanFetchRemovalResult } from "./fetch-unit.js";
+import type {
+  FetchCreateCommandResult,
+  FetchLease,
+  OrphanFetchRemovalResult,
+} from "./fetch-unit.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
@@ -323,7 +327,7 @@ export class ContainerLifecycle implements FetchLease {
     create: (
       trackExit: NonNullable<CommandRequest["trackExit"]>,
       trackRemovalExit: (exit: Promise<number> | undefined) => void,
-    ) => Promise<CommandResult>,
+    ) => Promise<FetchCreateCommandResult>,
   ): Promise<CommandResult> {
     return this.fetchLifecycle.createFetchUnit(leaseId, create);
   }

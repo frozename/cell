@@ -575,3 +575,36 @@ test("a registered orphan blocked before removal dispatch reports skipped", asyn
     await fixture.clean();
   }
 });
+
+// Kills: collapsing a permanently unproven unregistered orphan removal into a mere skip on
+// later sweeps.
+test("an unproven unregistered orphan stays unproven across sweeps", async (): Promise<void> => {
+  let removals = 0;
+  const fixture = await fake({
+    names: `${name}\n`,
+    runRemove: (): Promise<CommandResult> => {
+      removals += 1;
+      return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+    },
+  });
+  const sweep = (): Promise<void> =>
+    sweepDependencyFetchContainers(fixture.commands, (unit) =>
+      fixture.realLease.removeOrphanFetchUnit(unit),
+    );
+  try {
+    const firstFailure = await failureOf(sweep());
+    expect(evidenceUsable(firstFailure)).toBe(false);
+    expect(aggregate(firstFailure).causes.map(String)).toEqual([
+      `Error: Orphan dependency fetch removal could not be proven: ${name}`,
+    ]);
+
+    const secondFailure = await failureOf(sweep());
+    expect(evidenceUsable(secondFailure)).toBe(false);
+    expect(aggregate(secondFailure).causes.map(String)).toEqual([
+      `Error: Orphan dependency fetch removal could not be proven: ${name}`,
+    ]);
+    expect(removals).toBe(1);
+  } finally {
+    await fixture.clean();
+  }
+});

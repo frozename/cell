@@ -351,3 +351,13 @@ test("the guide documents bounded fetch cleanup failure and safe recovery", () =
     expect({ text, present: guide.includes(text) }).toEqual({ text, present: true });
   }
 });
+
+// Kills: an unqualified shielding guarantee that contradicts the readiness sweep's interrupted-fetch removal.
+test("the guide documents the readiness exception to fetch shielding", () => {
+  for (const text of [
+    "first dependency fill's readiness sweep",
+    "deliberately removes an interrupted fetch container beside its same-ID lease container",
+  ]) {
+    expect({ text, present: guide.includes(text) }).toEqual({ text, present: true });
+  }
+});

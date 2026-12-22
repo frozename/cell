@@ -45,6 +45,11 @@ export interface DependencyFetchContainerRemoval {
   readonly exit: Promise<number> | undefined;
 }
 
+export type FetchCreateCommandResult = CommandResult & {
+  /** Marks a result from pre-create volume removal rather than the fetch container create. */
+  readonly volumeRemoval?: true;
+};
+
 export interface FetchLease {
   /** Registers the fetch unit for release-time removal, waiting for prior name cleanup. */
   beginFetch(leaseId: string): Promise<string>;
@@ -56,7 +61,7 @@ export interface FetchLease {
     create: (
       trackExit: NonNullable<CommandRequest["trackExit"]>,
       trackRemovalExit: (exit: Promise<number> | undefined) => void,
-    ) => Promise<CommandResult>,
+    ) => Promise<FetchCreateCommandResult>,
   ): Promise<CommandResult>;
   /** Takes ownership of the fill's bind sources if removal cannot be proven. */
   endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void>;
@@ -461,7 +466,10 @@ export class FetchUnit {
           { signal },
           trackRemovalExit,
         );
-        if (volumes !== undefined) return volumes;
+        if (volumes !== undefined) {
+          if (volumes.source !== "removal") return volumes.result;
+          return { ...volumes.result, volumeRemoval: true };
+        }
         return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
           outputMaxBytes: 4096,
           signal,
