@@ -127,8 +127,12 @@ class WorkspaceTransaction {
     owner: Identity,
   ): Promise<void> {
     await this.input.expectEntry(entry);
-    if (entry.type === "file")
-      await this.fs.stageFile(batchFd, key, entry.mode, owner, this.input.bytes(entry.size));
+    if (entry.type === "file") {
+      // The file's mtime is set through its write descriptor, ahead of its fsync.
+      const bytes = this.input.bytes(entry.size);
+      await this.fs.stageFile(batchFd, key, entry.mode, owner, bytes, entry.mtime);
+      return;
+    }
     if (entry.type === "directory") await this.fs.stageDirectory(batchFd, key, owner);
     if (entry.type === "symlink") this.fs.stageLink(batchFd, key, entry.link, owner);
     this.fs.setTimestamp(batchFd, key, entry.mtime);

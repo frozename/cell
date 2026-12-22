@@ -564,6 +564,21 @@ test("a directory finalised to 000 is flushed through its open descriptor, once"
   });
 });
 
+// Kills: fsyncing a staged file on the per-file path before its entry mtime is applied, so no fsync covers the visible mtime.
+test("on the per-file path a staged file carries its entry mtime when it is fsynced", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    expect(await rawWorker(workspace, filesFrame(["one"]), "barrier-unsupported")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "directory",
+    ]);
+    expect((await readFile(join(parent, "trace-mtimes"), "utf8")).trim()).toBe(
+      String(metadata.mtime),
+    );
+    expect((await lstat(join(workspace, "one"))).mtimeMs).toBe(metadata.mtime);
+  });
+});
+
 // Kills: publishing when the staging directory is on another mount than the workspace root, which fails with EXDEV after durable changes.
 test("a staging directory on another mount is refused before anything is made durable", async () => {
   await tempWorkspace(async (parent, workspace) => {

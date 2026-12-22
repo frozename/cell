@@ -100,11 +100,11 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       appendFileSync(trace, "barrier\n");
     };
     fs.syncFile = async (fd): Promise<void> => {
-      // The mode the descriptor has when it is fsynced: the final one, or the staging 0600.
-      appendFileSync(
-        join(dirname(path), "trace-modes"),
-        `${(fstatSync(fd).mode & 0o777).toString(8)}\n`,
-      );
+      // The metadata the descriptor has when it is fsynced: the final mode and mtime, or
+      // the staging 0600 and the time of the last write.
+      const info = fstatSync(fd);
+      appendFileSync(join(dirname(path), "trace-modes"), `${(info.mode & 0o777).toString(8)}\n`);
+      appendFileSync(join(dirname(path), "trace-mtimes"), `${String(info.mtimeMs)}\n`);
       await syncFile(fd);
       await appendFile(trace, "file\n");
     };

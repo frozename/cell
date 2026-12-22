@@ -75,6 +75,7 @@ const calls = {
   readlinkat: { args: ["i32", "buffer", "buffer", "u64"], returns: "i64" },
   fchownat: { args: ["i32", "buffer", "u32", "u32", "i32"], returns: "i32" },
   utimensat: { args: ["i32", "buffer", "buffer", "i32"], returns: "i32" },
+  futimens: { args: ["i32", "buffer"], returns: "i32" },
   fchdir: { args: ["i32"], returns: "i32" },
 } as const;
 
@@ -142,6 +143,13 @@ function component(name: string | Buffer): Buffer {
   if (text === "" || text === "." || text === ".." || text.includes("/") || text.includes("\0"))
     throw new SyncReject();
   return typeof name === "string" ? Buffer.from(name + "\0") : Buffer.concat([name, Buffer.of(0)]);
+}
+
+/** The access and modification timespecs utimensat and futimens take, both set to `ms`. */
+function timespecs(ms: number): BigInt64Array {
+  const sec = BigInt(Math.floor(ms / 1000));
+  const ns = BigInt(ms % 1000) * 1_000_000n;
+  return new BigInt64Array([sec, ns, sec, ns]);
 }
 
 export function filesystemFailure(code: number): never {
@@ -572,9 +580,7 @@ export class WorkspaceFilesystem {
   }
 
   setTimestamp(parentFd: number, name: string, ms: number): void {
-    const sec = BigInt(Math.floor(ms / 1000));
-    const ns = BigInt(ms % 1000) * 1_000_000n;
-    const times = new BigInt64Array([sec, ns, sec, ns]);
+    const times = timespecs(ms);
     if (this.native.utimensat(parentFd, component(name), times, this.abi.atNoFollow) !== 0)
       filesystemFailure(this.native.errno());
   }
@@ -608,6 +614,7 @@ export class WorkspaceFilesystem {
     mode: number,
     owner: Identity,
     chunks: AsyncIterable<Uint8Array>,
+    mtime?: number,
   ): Promise<void> {
     const durable = !this.usesBarrier();
     const fileFd = this.native.openat(parentFd, component(name), freshFileFlags, 0o600);
@@ -621,6 +628,12 @@ export class WorkspaceFilesystem {
       }
       await chown(fileFd, owner.uid, owner.gid);
       await chmod(fileFd, mode);
+      // After the last write, which would move it again, and before the fsync: nothing
+      // later fsyncs this inode, and a parent directory's fsync does not portably flush
+      // a child's metadata, so a timestamp set after it could be lost while the new
+      // bytes and mode survive.
+      if (mtime !== undefined && this.native.futimens(fileFd, timespecs(mtime)) !== 0)
+        filesystemFailure(this.native.errno());
       // Per-file path: the original write descriptor, after the final metadata and
       // before closing it, so an earlier writeback error is still reported to it.
       if (durable) await this.syncFile(fileFd);
