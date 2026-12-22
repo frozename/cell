@@ -24,8 +24,12 @@ export const ciCellOverheadP50MaxS = 1.5;
 export const ciTotalP90MaxS = 10;
 const productionP50MaxS = 1;
 const productionP90MaxS = 1.5;
-// The Linux backend creates a lease's container at its first prepare or exec, so a run pays one lifecycle.
-const lifecyclesPerRun = 1;
+/**
+ * Container lifecycles one run pays. A backend creates a lease's container at createLease and
+ * prepare replaces it, so the default is two; a Linux backend opted into lazyLeaseContainer
+ * pays one and passes that to overheadReport.
+ */
+const defaultLifecyclesPerRun = 2;
 const discarded = 2;
 
 const warmVerbs = [
@@ -405,6 +409,7 @@ export function overheadReport(
   samples: readonly RunSample[],
   baseline: Baseline,
   host: Host,
+  lifecyclesPerRun = defaultLifecyclesPerRun,
 ): OverheadReport {
   const warm = samples.slice(discarded);
   const verbs = Object.fromEntries(

@@ -154,7 +154,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.workspaceStagingTimeoutMs = settings.workspaceStagingTimeoutMs;
     this.workspaceInspectionTimeoutMs = settings.workspaceInspectionTimeoutMs;
     this.helperLauncher = settings.helperLauncher;
-    this.lazyLeaseContainer = options.lazyLeaseContainer !== false;
+    this.lazyLeaseContainer = options.lazyLeaseContainer === true;
     this.storageIsolation = settings.storageIsolation;
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;

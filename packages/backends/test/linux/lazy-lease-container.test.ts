@@ -29,7 +29,6 @@ async function fixture(
 ): Promise<Awaited<ReturnType<typeof dependencyHarness>>> {
   return await dependencyHarness({
     createConflict,
-    leaseContainerDefault: lazy === undefined,
     dependencyOptions: {
       ...(lazy === undefined ? {} : { lazyLeaseContainer: lazy }),
       dependencyFetcher: async ({ staging }) => {
@@ -124,12 +123,20 @@ test("a lease that prepares dependencies spawns podman create exactly once", asy
   }
 });
 
-// Kills: making the eager lifecycle the default again, so ordinary callers pay two container
-// lifecycles, or ignoring an explicit opt-out.
-test("a lease creates lazily by default and eagerly when opted out", async () => {
-  const lazy = await fixture(undefined);
+// Kills: making lazy creation the default, so the new behaviour ships on, or ignoring an
+// explicit opt-out or opt-in.
+test("a lease creates eagerly by default and lazily only when opted in", async () => {
+  const unset = await fixture(undefined);
   try {
-    const { unit } = await openLease(lazy, "default-lazy");
+    const { unit } = await openLease(unset, "default-eager");
+    expect(calls(await logged(unset.argvLog), "create")).toBe(1);
+    await unit.cleanup();
+  } finally {
+    await cleanup(unset.root);
+  }
+  const lazy = await fixture(true);
+  try {
+    const { unit } = await openLease(lazy, "opt-in-lazy");
     expect(calls(await logged(lazy.argvLog), "create")).toBe(0);
     await unit.cleanup();
   } finally {

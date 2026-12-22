@@ -65,9 +65,13 @@ export interface LinuxBackendOptions {
    */
   readonly workspaceSlots?: readonly (string | WorkspaceSlotConfig)[];
   /**
-   * Create a lease's container at its first prepare or first exec instead of at `createLease`,
-   * so a lease that prepares dependencies pays for one container lifecycle rather than two.
-   * Default true; false restores the create at `createLease`.
+   * Opt in to creating a lease's container at its first use (first exec, prepare or other
+   * operation that needs it) instead of at `createLease`. A lease that prepares dependencies
+   * then pays for one container lifecycle rather than two, because prepare replaces the
+   * container that `createLease` would have created only to discard it. Default false: new
+   * behaviour ships off, and `createLease` creates and starts the container as before. Enable
+   * it for deployments where leases normally prepare dependencies; a lease that never runs
+   * anything creates no container, and the first exec pays the create.
    */
   readonly lazyLeaseContainer?: boolean;
 }

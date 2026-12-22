@@ -113,11 +113,6 @@ interface HarnessSettings extends ManagementSettings {
   readonly cleanupToolMissing?: boolean;
   /** Makes every `podman unshare /bin/rm` fail, so a probe workspace removal cannot succeed. */
   readonly probeWorkspaceRemovalFailure?: boolean;
-  /**
-   * Leaves the backend's own choice of when to create a lease container. Without it the harness
-   * creates at `createLease`, which the tests of the eager path rely on.
-   */
-  readonly leaseContainerDefault?: boolean;
   readonly createConflict?: boolean;
   readonly startFailure?: boolean;
   readonly removeFailure?: boolean;
@@ -681,7 +676,6 @@ esac
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
       ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),
-      ...(settings.leaseContainerDefault === true ? {} : { lazyLeaseContainer: false }),
       ...settings.dependencyOptions,
       ...probePolicyOptions(settings),
     });
