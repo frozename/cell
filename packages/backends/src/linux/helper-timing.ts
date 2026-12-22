@@ -35,10 +35,10 @@ export type HelperTimingSink = (timing: HelperTiming) => void;
 /** One shared clock, so a launcher built without timings allocates nothing for it. */
 const defaultNow = (): number => performance.now();
 
-const timingLinePrefix = "HELPER_TIMING_JSON ";
+export const helperTimingLinePrefix = "HELPER_TIMING_JSON ";
 
 function writeTimingLine(timing: HelperTiming): void {
-  console.error(timingLinePrefix + JSON.stringify(timing));
+  console.error(helperTimingLinePrefix + JSON.stringify(timing));
 }
 
 /** A sink only when CELL_HELPER_TIMINGS is "1"; otherwise nothing is installed at all. */

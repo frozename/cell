@@ -1,3 +1,4 @@
+import { type EnvSource, readEnv } from "@cell/executor";
 import {
   chmodSync,
   copyFileSync,
@@ -12,6 +13,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execPath, getuid } from "node:process";
 import { fileURLToPath } from "node:url";
+
+import { helperTimingLinePrefix } from "#linux-helper-timing";
 
 function unsafeAncestor(path: string, uid: number): string | undefined {
   for (let parent = path; ; parent = dirname(parent)) {
@@ -75,6 +78,27 @@ if (Object.is(dispatched, false)) ${loadMain}`
       : loadMain,
   );
   return entry;
+}
+
+/** The timing opt-in for a host subprocess, passed on only when this process has it. */
+export function helperTimingEnv(source?: EnvSource): Record<string, string> {
+  return readEnv("CELL_HELPER_TIMINGS", source) === "1" ? { CELL_HELPER_TIMINGS: "1" } : {};
+}
+
+/**
+ * Copies a host subprocess's timing lines to this process's stderr, where the CI capture reads
+ * them; `run()` captures the subprocess's stderr, so they would otherwise be dropped.
+ */
+export function forwardHelperTimings(
+  stderr: string,
+  write: (line: string) => void = (line) => {
+    console.error(line);
+  },
+): void {
+  for (const line of stderr.split("\n")) {
+    const at = line.indexOf(helperTimingLinePrefix);
+    if (at >= 0) write(line.slice(at));
+  }
 }
 
 export interface RunOptions {
