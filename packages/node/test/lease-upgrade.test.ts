@@ -198,6 +198,14 @@ function describeCode(code: LeaseStoreErrorCode): string {
       return "invalid";
     case "LEASE_STORE_EMPTY":
       return "empty";
+    case "LEASE_STORE_MISSING":
+      return "missing";
+    case "LEASE_STORE_NO_SCHEMA":
+      return "no-schema";
+    case "LEASE_STORE_ORPHAN_SIDECAR":
+      return "orphan-sidecar";
+    case "LEASE_STORE_UNVERIFIABLE":
+      return "unverifiable";
     default: {
       const exhaustive: never = code;
       return exhaustive;
@@ -210,4 +218,5 @@ function describeCode(code: LeaseStoreErrorCode): string {
 test("lease store error codes stay a closed union", () => {
   expect(describeCode("schema-newer-than-build")).toBe("newer");
   expect(describeCode("schema-version-invalid")).toBe("invalid");
+  expect(describeCode("LEASE_STORE_MISSING")).toBe("missing");
 });
