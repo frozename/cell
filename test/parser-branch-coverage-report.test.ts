@@ -10,10 +10,11 @@ import {
   renderMarkdownReport,
 } from "../scripts/parser-branch-coverage-report.js";
 import {
-  COVERAGE_TEST_GLOBS,
   PARSER_BRANCH_FILES,
   PARSER_BRANCH_FILTER,
 } from "../scripts/parser-branch-coverage-targets.js";
+import { coverageTestFiles } from "../scripts/parser-branch-coverage.js";
+import { ROOT as REPO_ROOT, repoFiles } from "./repo.js";
 
 const ROOT = "/repo";
 const TAR_READER = "packages/executor/src/workspace/tar-reader.ts";
@@ -63,12 +64,24 @@ test("targets exactly the four hostile-input parsers", () => {
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/sdk/src/wire.ts`)).toBe(false);
 });
 
-// Kills: widening the measured suite away from the executor and SDK package tests.
-test("measures the executor and SDK package test suites", () => {
-  expect([...COVERAGE_TEST_GLOBS]).toEqual([
-    "packages/executor/test/**/*.test.ts",
-    "packages/sdk/test/**/*.test.ts",
-  ]);
+// Kills: measuring only executor and SDK tests while conformance, contract and root tests exercise parser branches.
+test("measures every portable test file the standard runner discovers", async () => {
+  const expected = (await repoFiles("*.test.ts"))
+    .filter((file) => !file.startsWith("packages/backends/test/linux-real/"))
+    .filter((file) => !file.startsWith("test/linux-real/"));
+  const actual = await coverageTestFiles(REPO_ROOT);
+  expect(actual).toEqual(expected);
+  expect({
+    conformanceExit: actual.includes("packages/conformance/test/exit.test.ts"),
+    contractTrailer: actual.includes("packages/contract/test/rc-trailer.test.ts"),
+    rootHarness: actual.includes("test/e2e-harness.test.ts"),
+    sdkExit: actual.includes("packages/sdk/test/exit.test.ts"),
+  }).toEqual({
+    conformanceExit: true,
+    contractTrailer: true,
+    rootHarness: true,
+    sdkExit: true,
+  });
 });
 
 // Kills: replacing per-process branch hits instead of adding them, so parallel-arm coverage disappears.
@@ -109,6 +122,7 @@ test("renders a per-file Markdown report labelled as branch coverage", () => {
   const report = perFileBranchReport(merged, ROOT, 3, ["packages/sdk/test/exit.test.ts"]);
   const markdown = renderMarkdownReport(report);
   expect(markdown).toContain("Metric: Istanbul branch hits after TypeScript type erasure");
+  expect(markdown).toContain("Future floors must use this same instrumentation");
   expect(markdown).toContain(`| \`${TAR_READER}\` | 1 | 2 | 50.00% |`);
   expect(markdown).toContain(`| \`${SYNC}\` | — | — | not measured |`);
   expect(markdown).toContain("Test files run: 3");

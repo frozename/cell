@@ -1,7 +1,10 @@
 // Runtime preload owned by scripts/parser-branch-coverage.ts. Bun 1.4.3 coverage
 // emits line and function records only, so the four hostile-input parsers are
-// instrumented with Istanbul as Bun loads them. The preload writes one fragment
-// per test process; the runner owns merging and reporting.
+// instrumented with Istanbul as Bun loads them. TypeScript is erased before
+// instrumentation, so branch coordinates describe the JavaScript Bun executes;
+// any future floor must consume this same measurement rather than mixing tools.
+// The preload writes one fragment per test process; the runner owns merging and
+// reporting.
 import { plugin } from "bun";
 import { afterAll } from "bun:test";
 import { createInstrumenter } from "istanbul-lib-instrument";

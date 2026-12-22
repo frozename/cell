@@ -128,6 +128,7 @@ export function renderMarkdownReport(report: ParserBranchReport): string {
     "# Parser branch coverage",
     "",
     "Metric: Istanbul branch hits after TypeScript type erasure (not line coverage).",
+    "Future floors must use this same instrumentation; do not mix these percentages with another tool.",
     "",
     `Test files run: ${String(report.testFiles)}`,
     ...failureLines(report),

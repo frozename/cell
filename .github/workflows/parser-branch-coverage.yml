@@ -14,8 +14,9 @@ concurrency:
 
 jobs:
   parser-branch-coverage:
-    # Informational while baselines are established: a bad measurement must be
-    # visible in the artifact, never a blocking check result.
+    # Informational while baselines are established. Measurement failures stay
+    # visible as a red job in the checks UI; continue-on-error plus exclusion
+    # from required checks keeps that signal from blocking a pull request.
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 20

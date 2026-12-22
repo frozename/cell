@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Measures parser branch coverage without changing the ordinary test gate: each
-// package test still runs in its own process, with the instrumentation preload
+// portable test still runs in its own process, with the instrumentation preload
 // writing one fragment that this runner merges into the artifact report.
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,15 +13,12 @@ import {
   renderJsonReport,
   renderMarkdownReport,
 } from "./parser-branch-coverage-report.js";
-import { COVERAGE_TEST_GLOBS } from "./parser-branch-coverage-targets.js";
+import { portableTestFiles } from "./test-files.js";
 
+// Conformance, node and root tests reach these parsers through their public
+// consumers, so a package-only suite understates branch coverage.
 export async function coverageTestFiles(root: string): Promise<string[]> {
-  const files: string[] = [];
-  for (const pattern of COVERAGE_TEST_GLOBS) {
-    const found = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, onlyFiles: true }));
-    files.push(...found);
-  }
-  return [...new Set(files)].sort();
+  return await portableTestFiles(root);
 }
 
 async function runCoverageTest(root: string, file: string, fragmentPath: string): Promise<number> {
@@ -75,10 +72,11 @@ async function measure(root: string, testFiles: readonly string[]): Promise<Meas
 export async function measureParserBranchCoverage(
   root: string,
   outputDirectory: string,
+  selectedTestFiles?: readonly string[],
 ): Promise<ParserBranchReport> {
-  const testFiles = await coverageTestFiles(root);
+  const testFiles = selectedTestFiles ?? (await coverageTestFiles(root));
   if (testFiles.length === 0) {
-    throw new Error("no executor or SDK test files found");
+    throw new Error("no portable test files found");
   }
   const measurement = await measure(root, testFiles);
   const report = perFileBranchReport(

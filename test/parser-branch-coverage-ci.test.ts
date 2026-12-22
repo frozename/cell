@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { loadSteps, WORKFLOWS } from "../scripts/check-ci.js";
+import { measureParserBranchCoverage } from "../scripts/parser-branch-coverage.js";
 import { isRecord, ROOT } from "./repo.js";
 
 const WORKFLOW_PATH = ".github/workflows/parser-branch-coverage.yml";
@@ -87,11 +90,36 @@ test("the coverage runner wires instrumentation, merging and report output toget
   for (const token of [
     "parser-branch-coverage-preload.ts",
     "CELL_PARSER_COVERAGE_OUTPUT",
-    "COVERAGE_TEST_GLOBS",
+    "portableTestFiles",
     "mergeCoverageFragments",
     "renderJsonReport",
     "renderMarkdownReport",
   ]) {
     expect({ token, wired: source.includes(token) }).toEqual({ token, wired: true });
+  }
+});
+
+// Kills: a runner that writes report files without loading the instrumentation preload or merging its fragment.
+test("measures a fixture test file end to end", async () => {
+  const output = await mkdtemp(join(tmpdir(), "cell-parser-coverage-e2e-"));
+  try {
+    const report = await measureParserBranchCoverage(ROOT, output, [
+      "test/parser-branch-coverage.fixture.ts",
+    ]);
+    const exit = report.files.find((file) => file.file === "packages/sdk/src/exit.ts");
+    expect(report.failedTests).toEqual([]);
+    expect(report.testFiles).toBe(1);
+    expect(exit?.measured).toBe(true);
+    expect(exit?.total).toBeGreaterThan(0);
+    expect(exit?.covered).toBeGreaterThan(0);
+
+    const json: unknown = JSON.parse(
+      await Bun.file(join(output, "parser-branch-coverage.json")).text(),
+    );
+    expect(json).toEqual(report);
+    const markdown = await Bun.file(join(output, "parser-branch-coverage.md")).text();
+    expect(markdown).toContain("packages/sdk/src/exit.ts");
+  } finally {
+    await rm(output, { force: true, recursive: true });
   }
 });
