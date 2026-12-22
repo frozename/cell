@@ -7,7 +7,7 @@ import { createNodeService } from "@cell/node";
 import { interpretExit } from "@cell/sdk";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { appendFile, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import { fakeBackend } from "./e2e/fake-backend.js";
@@ -30,6 +30,8 @@ import {
   recorder,
   recordRun,
   type RunSample,
+  settleSpawns,
+  type SpawnSource,
   twoLeaseScenario,
 } from "./e2e/harness.js";
 import { createIssuer, directControl, directRequest, gc, nodeDependencies } from "./e2e/node.js";
@@ -374,10 +376,136 @@ test("spawn wrapper logs subcommands and forwards argv", async () => {
     ]);
     expect({ rc, stderr }).toEqual({ rc: 0, stderr: "" });
     expect(stdout).toContain("--root /r --runroot /rr create x");
-    expect(source.read()).toEqual(["create"]);
+    expect(await source.between(0, source.mark())).toEqual(["create"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Kills: attributing a partial line to the span where it ends, splitting one call across two spans, dropping a call whose line is unfinished at the end mark, or reading past the span's own bytes.
+test("spawn spans attribute each call to the span where its line began", async () => {
+  const dir = await tempDirectory("podman-spans");
+  try {
+    const { source } = await podmanSpawnLog(dir, "/bin/echo");
+    const log = join(dir, "calls.log");
+    expect(source.mark()).toBe(0);
+    await appendFile(log, "podman\0create\0x\n");
+    const afterCreate = source.mark();
+    expect(afterCreate).toBe("podman\0create\0x\n".length);
+    await appendFile(log, "podman\0start\0x\n" + "podman\0--root\0/r\0exe");
+    const midLine = source.mark();
+    await appendFile(log, "c\0x\n");
+    const afterExec = source.mark();
+    await appendFile(log, "podman\0rm\0x\npodman\0--runroot\0/rr\0ps");
+    const afterRm = source.mark();
+    await appendFile(log, "\0\n");
+    const end = source.mark();
+
+    expect(await source.between(0, afterCreate)).toEqual(["create"]);
+    expect(await source.between(afterCreate, midLine)).toEqual(["start", "exec"]);
+    expect(await source.between(midLine, afterExec)).toEqual([]);
+    expect(await source.between(afterExec, afterRm)).toEqual(["rm", "ps"]);
+    expect(await source.between(afterRm, end)).toEqual([]);
+    expect(await source.between(midLine, midLine)).toEqual([]);
+    expect(await source.between(0, end)).toEqual(["create", "start", "exec", "rm", "ps"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: touching the spawn record other than with a constant-time mark inside a timed verb, taking the end mark before the elapsed time is stored, or parsing spans before the measured run ends.
+test("timed verbs only mark offsets and spans are parsed after the run", async () => {
+  const worktree = await tempDirectory("order-worktree");
+  const stateDir = await tempDirectory("order-state");
+  try {
+    await writeFixtureRepo(worktree, undefined, { lockfile: false });
+    await writeClientState(stateDir, worktree, clientId);
+    const { backend, spawns } = fakeBackend();
+    const events: string[] = [];
+    const observed: SpawnSource = {
+      mark: () => {
+        events.push("mark");
+        return spawns.mark();
+      },
+      between: (from, to) => {
+        events.push("between");
+        return spawns.between(from, to);
+      },
+    };
+    const issuer = createIssuer();
+    const service = await createNodeService(
+      nodeDependencies(
+        { backend, databasePath: join(stateDir, "node.db"), prepare: "none" },
+        issuer,
+      ),
+    );
+    try {
+      const config = { service, stateDir, bearer: issuer.issue(clientId) };
+      const run = await recordRun(
+        cli(worktree, "test", ["/bin/true"]),
+        config,
+        new Set<string>(),
+        observed,
+      );
+      expect(run.rc).toBe(0);
+      const firstBetween = events.indexOf("between");
+      expect(firstBetween).toBeGreaterThan(0);
+      expect(events.slice(0, firstBetween).every((event) => event === "mark")).toBe(true);
+      expect(events.slice(firstBetween).every((event) => event === "between")).toBe(true);
+      const marks = firstBetween;
+      expect(marks % 2).toBe(0);
+      expect(events.length - marks).toBe(marks / 2);
+      expect(run.spawns?.acquire).toEqual({ create: 1, start: 1 });
+      expect(run.spawns?.exec).toEqual({ exec: 1 });
+    } finally {
+      await service.close();
+    }
+  } finally {
+    await Promise.all(
+      [worktree, stateDir].map((path) => rm(path, { recursive: true, force: true })),
+    );
+  }
+}, 30_000);
+
+// Kills: storing the verb elapsed time after the end mark, marking after the call body instead of around it, or attributing between-verb spawns to a verb.
+test("a verb is bracketed by marks with its elapsed time stored before the end mark", async () => {
+  const log: string[] = ["a", "b", "c"];
+  const events: string[] = [];
+  const record = recorder(new Set<string>(), {
+    mark: () => {
+      events.push(
+        record.verbs.acquire === undefined ? "mark:before-elapsed" : "mark:after-elapsed",
+      );
+      return log.length;
+    },
+    between: (from, to) => {
+      events.push("between");
+      return Promise.resolve(log.slice(from, to));
+    },
+  });
+  const acquire = (): Promise<ControlResult<AcquireResponse>> => {
+    events.push("body");
+    log.push("create", "start");
+    return Promise.resolve({
+      ok: true,
+      data: { ok: false, reason: "ConcurrencyCap", detail: "fixture refusal" },
+    });
+  };
+  const control = controlAdapter(
+    {
+      acquire,
+      renew: () => Promise.reject(new Error("Unexpected renew")),
+      release: () => Promise.reject(new Error("Unexpected release")),
+    },
+    "e2e-bearer-fixture",
+    record,
+  );
+  log.push("before");
+  await control.acquire(directRequest);
+  log.push("between-verbs");
+  expect(events).toEqual(["mark:before-elapsed", "body", "mark:after-elapsed"]);
+  expect(await settleSpawns(record)).toEqual({ acquire: { create: 1, start: 1 } });
+  expect(events.at(-1)).toBe("between");
 });
 
 // Kills: attributing a spawn to the wrong verb, dropping the per-verb count, or emitting spawn data without a source.

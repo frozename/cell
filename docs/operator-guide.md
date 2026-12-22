@@ -185,9 +185,26 @@ Notes:
 
 - `ready: true` means the lease database passes its probe, the node is enabled and not draining, and at least one offered flavour and class has a backend that probes available. It does not mean every flavour is available, and it says nothing about inventory reconciliation; see [After an unclean restart](#after-an-unclean-restart).
 - `backend-unavailable` is also reported when no class is offered (a class whose runtime network is not `none`, or a flavour without a provisionable backend), and when `resolveBackend` or the catalogue throws. The probe error is never surfaced.
-- Probe timing is fixed and not a `NodeServiceDependencies` key. A backend verdict, positive or negative, is reused for 60 seconds, so after fixing a backend allow up to a minute before `ready` returns. One scrape waits at most 3 seconds for a probe, so give a readiness check a timeout above that. The probe itself is never cancelled; a probe stuck past five scrape deadlines is replaced, with at most three in flight per backend.
+- Probe timing is fixed and not a `NodeServiceDependencies` key. The node service passes no probe options, so `probeTtlMs` (60 seconds) and `probeTimeoutMs` (3 seconds) always take their defaults. A settled backend verdict, positive or negative, is reused for the TTL, so after fixing a backend allow up to a minute before `ready` returns. A scrape that finds no probe pending starts a new one once the verdict is stale, so a backend that settles is probed at most once per TTL by a steady readiness check. One scrape waits at most 3 seconds for a probe, so give a readiness check a timeout above that. The probe itself is never cancelled; a probe stuck past five scrape deadlines (15 seconds) is replaced, with at most three in flight per backend. See [A hung backend probe](#a-hung-backend-probe).
 - The database write probe is cached for one second.
 - Backend identity for probing is object identity: return the same backend object from `resolveBackend` while the mechanism is unchanged. A new object starts without probe state.
+
+### A hung backend probe
+
+A backend probe that never settles holds one of three probe slots for its backend object. The TTL ages settled verdicts only, so it never frees a slot, and nothing else frees one by time. The three slots fill like this, with the default 3-second timeout and a scrape at least every few seconds:
+
+1. The first scrape starts a probe and reports `backend-probe-running` after 3 seconds.
+2. 15 seconds after that probe started, the next scrape abandons it and starts a second probe. 15 seconds later it does the same and starts a third.
+3. From then on no further probe starts for that backend object, however long the scrapes continue. Every scrape returns `backend-probe-running`, not `backend-unavailable`, because a probe is still pending and there is no verdict. Reaching the full cap takes about 30 seconds of scrapes.
+
+Only offerings that resolve to that backend object are affected. An offering backed by another backend object that probes available still reports `ready: true`.
+
+Response:
+
+1. Treat a `backend-probe-running` that outlasts a few scrapes, or lasts past 30 seconds, as a hung backend, not a slow one. Do not wait for the TTL to expire.
+2. Find and clear what the probe is waiting on: the rootless Podman management command, a stuck storage root or a locked state directory. Killing the hung command lets its probe settle.
+3. When any of the three probes settles, the backend object is unblocked. If the settled verdict applies to the pending probe, `ready` returns on the next scrape. Otherwise it waits for the pending probe to age out and be replaced, up to 15 seconds, and a negative verdict then holds for the TTL.
+4. If the probes cannot be made to settle, restart the embedder process, or return a new backend object from `resolveBackend`: a new object starts with no probe state. Do not delete the lease database to clear it.
 
 ## Reading the snapshot
 
