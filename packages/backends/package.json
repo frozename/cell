@@ -13,6 +13,8 @@
     "#linux-backend": "./src/linux/index.ts",
     "#linux-invocation-boundary": "./src/linux/invocation-boundary.ts",
     "#linux-invocation-cgroup": "./src/linux/invocation-cgroup.ts",
+    "#linux-execution": "./src/linux/execution.ts",
+    "#linux-exec-env-file": "./src/linux/exec-env-file.ts",
     "#linux-dependency-cache": "./src/linux/dependency-cache.ts",
     "#linux-workspace-*": "./src/linux/workspace-*.ts"
   },

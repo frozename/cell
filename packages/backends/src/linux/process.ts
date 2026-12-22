@@ -12,6 +12,7 @@ export interface CommandRequest {
   readonly streamsClosedMarker?: string;
   readonly metricsMarker?: string;
   readonly signal?: AbortSignal;
+  readonly escalateKill?: boolean;
   readonly cleanupBudgetMs?: number;
   readonly afterExit?: () => Promise<void>;
   readonly onHostDrainBound?: () => Promise<void>;
@@ -177,14 +178,27 @@ function bunProcess(request: StreamCommandRequest): {
   readonly pid: number;
   kill(): void;
 } {
+  const { signal } = request;
+  if (signal?.aborted === true) throw new DOMException("The operation was aborted", "AbortError");
   const child = Bun.spawn({
     cmd: [...request.argv],
     env: { ...request.env },
     stdin: request.stdin === undefined ? "ignore" : "pipe",
     stdout: "pipe",
     stderr: "pipe",
-    ...(request.signal === undefined ? {} : { signal: request.signal }),
   });
+  const stop =
+    request.escalateKill === true
+      ? escalatingKill(child)
+      : (): void => {
+          child.kill("SIGTERM");
+        };
+  if (signal !== undefined) {
+    signal.addEventListener("abort", stop, { once: true });
+    void child.exited.then(() => {
+      signal.removeEventListener("abort", stop);
+    });
+  }
   const input = child.stdin;
   return {
     ...(input === undefined
@@ -201,9 +215,35 @@ function bunProcess(request: StreamCommandRequest): {
     stderr: child.stderr,
     exited: child.exited,
     pid: child.pid,
-    kill: (): void => {
-      child.kill();
-    },
+    kill: stop,
+  };
+}
+
+/** A stopped client that ignores SIGTERM is killed after this bounded grace. */
+const KILL_GRACE_MS = 1_000;
+
+/**
+ * Sends SIGTERM now and SIGKILL after the grace unless the child has exited, so a stopped
+ * client cannot outlive the stop. It never waits: callers get control back immediately.
+ */
+function escalatingKill(child: {
+  readonly exited: Promise<number>;
+  kill(signal?: NodeJS.Signals): void;
+}): () => void {
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  return (): void => {
+    child.kill("SIGTERM");
+    if (escalation !== undefined) return;
+    let exited = false;
+    const timer = setTimeout(() => {
+      if (!exited) child.kill("SIGKILL");
+    }, KILL_GRACE_MS);
+    escalation = timer;
+    timer.unref();
+    void child.exited.then(() => {
+      exited = true;
+      clearTimeout(timer);
+    });
   };
 }
 
@@ -351,7 +391,8 @@ function enqueueCapped(
   const accepted = payload.slice(0, remaining);
   budget.count += accepted.byteLength;
   if (accepted.byteLength > 0) controller.enqueue(accepted);
-  if (payload.byteLength > remaining || budget.count === cap) {
+  // Output of exactly the cap is within the limit; only a byte beyond it sets the flag.
+  if (payload.byteLength > remaining) {
     budget.reached = true;
     closeOutputs();
   }
@@ -417,6 +458,58 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
   };
 }
 
+interface OutputState {
+  readonly budget: { closed: boolean };
+  readonly closedOutputs: boolean[];
+  readonly controllers: (ReadableStreamDefaultController<Uint8Array> | undefined)[];
+  readonly ended: boolean[];
+  readonly inFlight: (Promise<void> | undefined)[];
+  readonly readers: readonly ProcessReader[];
+  readonly streamProgress: StreamProgress;
+  pumping: boolean;
+}
+
+/** When cleanup cannot be proven the consumer must not wait on streams nobody will drain. */
+function failOutputs(error: unknown, state: OutputState): void {
+  state.budget.closed = true;
+  for (const index of [0, 1] as const) {
+    state.streamProgress.finish(index);
+    state.ended[index] = true;
+    if (state.closedOutputs[index] !== true) state.controllers[index]?.error(error);
+    state.closedOutputs[index] = true;
+  }
+  for (const reader of state.readers) void reader.cancel().catch(() => undefined);
+}
+
+function outputStream(
+  index: 0 | 1,
+  state: OutputState,
+  readOutput: (
+    index: 0 | 1,
+    controller: ReadableStreamDefaultController<Uint8Array>,
+  ) => Promise<void>,
+  closeOutputs: () => void,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>(
+    {
+      start(controller): void {
+        state.controllers[index] = controller;
+      },
+      pull(controller): Promise<void> | undefined {
+        if (state.budget.closed || state.pumping) return undefined;
+        const task = readOutput(index, controller);
+        state.inFlight[index] = task;
+        return task;
+      },
+      cancel(): void {
+        state.closedOutputs[index] = true;
+        closeOutputs();
+      },
+    },
+    { highWaterMark: 1 },
+  );
+}
+
 export function streamPodmanProcess(request: StreamCommandRequest): StreamingCommandResult {
   const child = launchRequest(request);
   request.trackExit?.(child.exited, child.pid);
@@ -433,18 +526,26 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
   const metrics = new MetricsTail(request.metricsMarker, request.streamsClosedMarker);
   const streamProgress = createStreamProgress();
   let drainTask: Promise<void> | undefined;
-  let pumping = false;
-  const inFlight: (Promise<void> | undefined)[] = [];
+  const state: OutputState = {
+    budget,
+    closedOutputs,
+    controllers,
+    ended,
+    inFlight: [],
+    pumping: false,
+    readers,
+    streamProgress,
+  };
 
   const drain = async (): Promise<void> => {
     if (drainTask !== undefined) {
       await drainTask;
       return;
     }
-    pumping = true;
+    state.pumping = true;
     drainTask = Promise.all(
       ([0, 1] as const).map(async (index): Promise<void> => {
-        await inFlight[index];
+        await state.inFlight[index];
         while (ended[index] !== true) {
           const controller = controllers[index];
           if (controller === undefined) return;
@@ -502,24 +603,7 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
       enqueueCapped(controller, metrics.finish(), budget, cap, closeOutputs);
   };
   const makeOutput = (index: 0 | 1): ReadableStream<Uint8Array> =>
-    new ReadableStream<Uint8Array>(
-      {
-        start(controller): void {
-          controllers[index] = controller;
-        },
-        pull(controller): Promise<void> | undefined {
-          if (budget.closed || pumping) return undefined;
-          const task = readOutput(index, controller);
-          inFlight[index] = task;
-          return task;
-        },
-        cancel(): void {
-          closedOutputs[index] = true;
-          closeOutputs();
-        },
-      },
-      { highWaterMark: 1 },
-    );
+    outputStream(index, state, readOutput, closeOutputs);
 
   const stdout = makeOutput(0);
   const stderr = makeOutput(1);
@@ -536,6 +620,9 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
     flushTail,
     budget,
     metrics,
-  );
+  ).catch((error: unknown): never => {
+    failOutputs(error, state);
+    throw error;
+  });
   return { stdout, stderr, exited };
 }

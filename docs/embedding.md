@@ -13,11 +13,23 @@ and the [sandbox v1 contract](contracts/sandbox-v1.md).
 
 Select an isolation backend with `backendsForPlatform(platform, linuxOptions)` or
 `hostBackends(linuxOptions)` from `@cell/backends`. Linux configuration requires a digest-pinned
-`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. `envAllowlist` names the host
+`imageAllowlist` and an `envAllowlist`. Host paths must be absolute. `envAllowlist` names that the
 Podman process could read (such as `STORAGE_OPTS`, proxy variables, or `LD_*`/`PODMAN_*` prefixes)
 are refused at backend construction; client values reach the container by env file. Probe the
 backend and only advertise classes it can isolate according to contract policy. An unavailable
 backend is not a reason to fall back to weaker isolation.
+
+Allow only application-specific variables whose meaning you control. Do not allowlist variables
+that select startup files, load code, or change shell or runtime startup behavior. The Linux backend
+also refuses shell controls such as `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `CDPATH`,
+`GLOBIGNORE`, and `POSIXLY_CORRECT` at construction. This list is not exhaustive: review runtime
+variables such as `NODE_OPTIONS` and `PYTHONPATH` before adding any new name.
+
+The Linux backend accepts at most 65,536 arguments and 65,536 environment entries, with separate
+16 MiB UTF-8 budgets for argv (including terminators) and environment (`NAME=value` lines). These
+are admission ceilings, not guarantees that an OS will launch a command of that size. Inline stdin
+is limited to 16 MiB and checked before launch. Streamed stdin has no total limit: it is forwarded
+under backpressure, so the embedder decides how much to send.
 
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it

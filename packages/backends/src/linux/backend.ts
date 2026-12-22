@@ -37,6 +37,7 @@ import {
   slotQuotaSaturated,
   withDiskBudgetRefresh,
 } from "./disk-quota.js";
+import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { InvocationBoundary } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
@@ -88,6 +89,7 @@ export interface LinuxBackendInternals {
   /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */
   readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
+  readonly scheduleEnvSweep?: ScheduleEnvSweep;
 }
 
 /** Rootless Podman backend with one fresh container per lease. */
@@ -130,6 +132,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly storageIsolation: StorageIsolation;
   private readonly storageProber: StorageProber;
   private readonly slots: WorkspaceSlots | undefined;
+  private readonly execEnvDir: string;
+  private readonly envSweep: ExecEnvSweep;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     const settings = resolveBackendSettings(options, internals.helperRuntime);
@@ -152,6 +156,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
     this.runRoot = settings.runRoot;
+    this.execEnvDir = settings.execEnvDir;
+    this.envSweep = new ExecEnvSweep(this.root, this.execEnvDir, internals.scheduleEnvSweep);
     this.run = internals.run ?? runPodmanProcess;
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
@@ -243,6 +249,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.dependencies.reclaimOrphanedUnits((name) => this.lifecycle.removeOrphanFetchUnit(name));
 
   async probe(): Promise<LinuxBackendProbe> {
+    // Every start-up probes the backend, including one with no leases to reclaim.
+    this.envSweep.start();
     return await new LinuxProbe({
       images: this.images,
       run: this.run,
@@ -377,10 +385,21 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.assertNotRetired(leaseId);
     if (!this.kinds.has(leaseId) || this.teardown.busy(leaseId) || this.suspended.has(leaseId))
       throw new SyncUnavailable("workspace lease is stopping or closed");
-    for (const { state } of this.invocations.get(leaseId)?.values() ?? []) {
-      if (state === "pending" || state === "launched")
-        throw new SyncUnavailable("cannot synchronize workspace while an invocation is running");
+    for (const invocation of this.invocations.get(leaseId)?.values() ?? []) {
+      if (!this.workspaceInvocationBusy(invocation)) continue;
+      throw new SyncUnavailable(
+        "cannot synchronize workspace while an invocation is running or its stop is unproven",
+      );
     }
+  }
+  private workspaceInvocationBusy(invocation: InvocationState): boolean {
+    const { state, wasLaunched, cleaned, collected, placement } = invocation;
+    if (state === "pending" || state === "launched") return true;
+    if (!wasLaunched || cleaned === true || collected === true) return false;
+    if (placement?.verified === true && placement.leaf === undefined) return false;
+    // Check again on retry; an interrupted workload can finish without a targeted stop.
+    void this.executions.reclaimEmpty(invocation);
+    return true;
   }
   private async cancelWorkspaceBatch(leaseId: string): Promise<void> {
     if (!(await this.workspaceGate.cancel(leaseId))) this.retiredLeases.add(leaseId);
