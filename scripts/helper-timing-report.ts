@@ -1,15 +1,18 @@
 #!/usr/bin/env bun
 // Aggregates the HELPER_TIMING_JSON lines the real Podman suite writes to stderr (opt-in through
-// CELL_HELPER_TIMINGS=1) into one row per helper kind and action.
+// CELL_HELPER_TIMINGS=1) into one row per helper kind, action and launch mode.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const linePrefix = "HELPER_TIMING_JSON ";
 type Phase = "identityCheckMs" | "processStartMs" | "firstByteMs" | "exitMs";
+const launchModes = ["source", "entry-compiled", "entry-script"] as const;
+type LaunchMode = (typeof launchModes)[number];
 
 export interface TimingSample {
   readonly kind: string;
   readonly action: string;
+  readonly mode: LaunchMode;
   readonly identityCheckMs: number;
   readonly processStartMs: number;
   readonly firstByteMs: number | null;
@@ -28,6 +31,7 @@ export interface Percentiles {
 export interface TimingRow {
   readonly kind: string;
   readonly action: string;
+  readonly mode: LaunchMode;
   readonly count: number;
   /** Launches whose only first byte came after the exit. */
   readonly postExitFirstBytes: number;
@@ -48,6 +52,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isLaunchMode(value: unknown): value is LaunchMode {
+  return launchModes.some((mode) => mode === value);
+}
+
 function isMs(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -57,10 +65,11 @@ const actionName = /^[a-z][a-z0-9-]{0,31}$/;
 
 function toSample(value: unknown): TimingSample | undefined {
   if (!isRecord(value)) return undefined;
-  const { kind, action, identityCheckMs, processStartMs, firstByteMs, exitMs } = value;
+  const { kind, action, mode, identityCheckMs, processStartMs, firstByteMs, exitMs } = value;
   const postExitFirstByteMs = value["postExitFirstByteMs"] ?? null;
   if (kind !== "workspace" && kind !== "dependency") return undefined;
   if (typeof action !== "string" || !actionName.test(action)) return undefined;
+  if (!isLaunchMode(mode)) return undefined;
   if (!isMs(identityCheckMs) || !isMs(processStartMs) || !isMs(exitMs)) return undefined;
   if (firstByteMs !== null && !isMs(firstByteMs)) return undefined;
   if (postExitFirstByteMs !== null && !isMs(postExitFirstByteMs)) return undefined;
@@ -68,6 +77,7 @@ function toSample(value: unknown): TimingSample | undefined {
   return {
     kind,
     action,
+    mode,
     identityCheckMs,
     processStartMs,
     firstByteMs,
@@ -114,23 +124,27 @@ export function aggregateTimings(text: string): TimingReport {
       continue;
     }
     samples++;
-    const key = `${parsed.kind}\0${parsed.action}`;
+    const key = `${parsed.kind}\0${parsed.action}\0${parsed.mode}`;
     groups.set(key, [...(groups.get(key) ?? []), parsed]);
   }
   const rows = [...groups.entries()]
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([, group]): TimingRow => {
+    .flatMap(([, group]): TimingRow[] => {
       const [first] = group;
-      return {
-        kind: first?.kind ?? "",
-        action: first?.action ?? "",
-        count: group.length,
-        postExitFirstBytes: group.filter((sample) => sample.postExitFirstByteMs !== null).length,
-        identityCheckMs: summarise(phaseValues(group, "identityCheckMs")),
-        processStartMs: summarise(phaseValues(group, "processStartMs")),
-        firstByteMs: summarise(phaseValues(group, "firstByteMs")),
-        exitMs: summarise(phaseValues(group, "exitMs")),
-      };
+      if (first === undefined) return [];
+      return [
+        {
+          kind: first.kind,
+          action: first.action,
+          mode: first.mode,
+          count: group.length,
+          postExitFirstBytes: group.filter((sample) => sample.postExitFirstByteMs !== null).length,
+          identityCheckMs: summarise(phaseValues(group, "identityCheckMs")),
+          processStartMs: summarise(phaseValues(group, "processStartMs")),
+          firstByteMs: summarise(phaseValues(group, "firstByteMs")),
+          exitMs: summarise(phaseValues(group, "exitMs")),
+        },
+      ];
     });
   return { samples, malformed, rows };
 }
@@ -147,7 +161,7 @@ export function renderMarkdown(report: TimingReport): string {
   const lines = [
     "### Helper spawn cost (real rootless Podman suite)",
     "",
-    `${String(report.samples)} helper launches, ${String(report.malformed)} malformed lines. Milliseconds; p50 / p90.`,
+    `${String(report.samples)} helper launches, ${String(report.malformed)} malformed lines. Milliseconds; p50 / p90. "first byte n" counts the launches with a first byte before the exit; "post-exit" counts those whose only first byte came after it.`,
     "",
   ];
   if (report.rows.length === 0) {
@@ -155,17 +169,20 @@ export function renderMarkdown(report: TimingReport): string {
     return lines.join("\n");
   }
   lines.push(
-    "| kind | action | count | identity p50 | identity p90 | start p50 | start p90 | first byte p50 | first byte p90 | exit p50 | exit p90 |",
-    "| ---- | ------ | ----: | -----------: | -----------: | --------: | --------: | -------------: | -------------: | -------: | -------: |",
+    "| kind | action | mode | count | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |",
+    "| ---- | ------ | ---- | ----: | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |",
   );
   for (const row of report.rows) {
     const cells = [
       row.kind,
       row.action,
+      row.mode,
       String(row.count),
       ...pair(row.identityCheckMs),
       ...pair(row.processStartMs),
+      String(row.firstByteMs.count),
       ...pair(row.firstByteMs),
+      String(row.postExitFirstBytes),
       ...pair(row.exitMs),
     ];
     lines.push(`| ${cells.join(" | ")} |`);

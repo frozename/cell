@@ -15,6 +15,7 @@ function line(sample: Partial<TimingSample> & { exitMs: number }): string {
   return `HELPER_TIMING_JSON ${JSON.stringify({
     kind: "workspace",
     action: "pending",
+    mode: "source",
     identityCheckMs: 0.1,
     processStartMs: 1,
     firstByteMs: null,
@@ -48,6 +49,7 @@ test("lines are grouped per kind and action with p50 and p90", () => {
   expect(
     report.rows.map(({ kind, action, count }) => `${kind}/${action}/${String(count)}`),
   ).toEqual(["dependency/verify/1", "workspace/pending/10", "workspace/sweep/1"]);
+  expect(report.rows.map(({ mode }) => mode)).toEqual(["source", "source", "source"]);
   const pending = report.rows.find((row) => row.action === "pending");
   expect(pending?.exitMs).toEqual({ count: 10, p50: 50, p90: 90 });
   expect(pending?.identityCheckMs).toEqual({ count: 10, p50: 0.1, p90: 0.1 });
@@ -89,6 +91,43 @@ test("prefixed lines are found mid-line and malformed ones are counted, not aggr
   expect(report.rows).toHaveLength(1);
 });
 
+// Kills: source-mode and entry-mode launches of one action merged into one row, so compiled-helper cost is read from source launches.
+test("rows are split per launch mode", () => {
+  const report = aggregateTimings(
+    [
+      line({ exitMs: 40 }),
+      line({ mode: "entry-compiled", identityCheckMs: 0.5, exitMs: 20 }),
+      line({ mode: "entry-compiled", identityCheckMs: 0.7, exitMs: 22 }),
+      line({ mode: "entry-script", exitMs: 30 }),
+    ].join("\n"),
+  );
+  expect(
+    report.rows.map(({ action, mode, count }) => `${action}/${mode}/${String(count)}`),
+  ).toEqual(["pending/entry-compiled/2", "pending/entry-script/1", "pending/source/1"]);
+  expect(report.rows[0]?.identityCheckMs).toEqual({ count: 2, p50: 0.5, p90: 0.7 });
+});
+
+// Kills: a line with no launch mode, or one the launcher never writes, aggregated as a sample.
+test("a line without a known launch mode is malformed", () => {
+  const modeless = {
+    kind: "workspace",
+    action: "pending",
+    identityCheckMs: 0.1,
+    processStartMs: 1,
+    firstByteMs: null,
+    postExitFirstByteMs: null,
+    exitMs: 1,
+  };
+  const report = aggregateTimings(
+    [
+      `HELPER_TIMING_JSON ${JSON.stringify(modeless)}`,
+      `HELPER_TIMING_JSON ${JSON.stringify({ ...modeless, mode: "compiled" })}`,
+    ].join("\n"),
+  );
+  expect(report.samples).toBe(0);
+  expect(report.malformed).toBe(2);
+});
+
 // Kills: an empty log rendering a table with no rows or hiding that nothing was recorded.
 test("the markdown has a header per phase and says so when nothing was recorded", () => {
   const empty = renderMarkdown(aggregateTimings(""));
@@ -98,10 +137,26 @@ test("the markdown has a header per phase and says so when nothing was recorded"
     aggregateTimings(line({ action: "inspect", firstByteMs: 2.5, exitMs: 4 })),
   );
   expect(filled).toContain(
-    "| kind | action | count | identity p50 | identity p90 | start p50 | start p90 | first byte p50 | first byte p90 | exit p50 | exit p90 |",
+    "| kind | action | mode | count | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |",
   );
   expect(filled).toContain(
-    "| workspace | inspect | 1 | 0.10 | 0.10 | 1.00 | 1.00 | 2.50 | 2.50 | 4.00 | 4.00 |",
+    "| workspace | inspect | source | 1 | 0.10 | 0.10 | 1.00 | 1.00 | 1 | 2.50 | 2.50 | 0 | 4.00 | 4.00 |",
+  );
+});
+
+// Kills: the table hiding how many launches a first-byte figure rests on, or that some first bytes came only after the exit.
+test("the markdown shows the first-byte sample count and the post-exit count per row", () => {
+  const table = renderMarkdown(
+    aggregateTimings(
+      [
+        line({ action: "inspect", firstByteMs: 3, exitMs: 9 }),
+        line({ action: "inspect", postExitFirstByteMs: 12, exitMs: 9 }),
+        line({ action: "inspect", postExitFirstByteMs: 14, exitMs: 9 }),
+      ].join("\n"),
+    ),
+  );
+  expect(table).toContain(
+    "| workspace | inspect | source | 3 | 0.10 | 0.10 | 1.00 | 1.00 | 1 | 3.00 | 3.00 | 2 | 9.00 | 9.00 |",
   );
 });
 
@@ -122,9 +177,12 @@ test("the script writes JSON and Markdown and tolerates a missing or empty log",
     const json: unknown = JSON.parse(
       await readFile(join(directory, "out/helper-timings.json"), "utf8"),
     );
-    expect(json).toMatchObject({ samples: 1, rows: [{ kind: "workspace", action: "pending" }] });
+    expect(json).toMatchObject({
+      samples: 1,
+      rows: [{ kind: "workspace", action: "pending", mode: "source" }],
+    });
     expect(await readFile(join(directory, "out/helper-timings.md"), "utf8")).toContain(
-      "| workspace | pending | 1 |",
+      "| workspace | pending | source | 1 |",
     );
     expect(await run(join(directory, "absent.log"), join(directory, "none"))).toBe(0);
     expect(await readFile(join(directory, "none/helper-timings.md"), "utf8")).toContain(
