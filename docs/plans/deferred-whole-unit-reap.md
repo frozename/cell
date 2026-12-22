@@ -207,12 +207,54 @@ Measurement in Linux CI, using the existing e2e harness:
    and the sequential scenario does not regress p50 or p90.
 
 Phase 0 results (placeholder, to be filled from the first CI run; report only, no threshold).
-Set `CELL_REAP_TIMINGS=1` to record the stages. Source: the `e2e-reap-timings` artifact.
+Set `CELL_REAP_TIMINGS=1` to record the stages. Source: the `e2e-reap-timings` artifact, which
+holds `e2e-reap-single.json` (schema `cell-e2e-reap-single/v1`) and `e2e-reap-sequential.json`
+(schema `cell-e2e-reap-sequential/v1`). Both are also printed in the job summary.
 
 | Scenario | execOverheadS p50 | execOverheadS p90 | verbs.exec p50 | verbs.release p50 | cellOverheadP50S | reap stop p50/p90 (ms) | reap start p50/p90 (ms) | reap scratch p50/p90 (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | One exec, then release | | | | | | | | |
-| Several execs on one lease (not yet measured) | | | | | | | | |
+| Several execs on one lease, first exec | | | | | n/a | | | |
+| Several execs on one lease, repeat execs | | | | | n/a | | | |
+
+The reap columns of the two sequential rows are one figure for both rows: the report pools every
+reap of the scenario, since each exec ends with one. `cellOverheadP50S` is defined for the
+single-exec scenario only.
+
+Scenario (b), several execs on one lease. Each lease runs one sync, one dependency prepare and
+one exec per round, six rounds, two leases, so it yields two first execs and ten repeat execs
+(the sample count of the single-exec scenario). The report keeps the first exec of each lease
+apart from the repeats, because only the repeats start on a unit that the previous exec reaped.
+`verbs.release` is reported once per lease.
+
+Why each round syncs first. An earlier attempt ran a second exec directly after the first and got
+`Workspace unavailable` (the client reports `client_error`). That is the workspace readiness
+contract in `docs/contracts/sandbox-v1.md` section 4, not a defect: every exec clears readiness at
+spawn (`LeaseRuntime` calls `sync.invalidate` before launching, because even a failed launch can
+change the tree), and exec admission requires a ready workspace. Readiness returns only after a
+sync plan that inspects the tree and a successful apply of that plan, even when the plan needs
+no files. A plan without an apply, an apply with a stale plan id, or a failed apply leaves the
+workspace unready and gives the same refusal. The exec id must also be new for each exec, since
+the contract never reuses one within a lease. The CLI already follows this order for every
+`check` (sync, prepare when there is a lockfile, exec), so the scenario follows it too. The
+refusal was reproduced and the fix confirmed against the fake Podman backend before the real
+scenario was written; `test/e2e-reap-sequential.test.ts` keeps the driver honest on that order.
+
+Running the real scenarios needs Linux with rootless Podman, cgroup v2 delegated to the user and
+a systemd user session. The workflow step `test end-to-end node and client on Linux` sets up the
+environment (a private Podman root under `$RUNNER_TEMP`, `TMPDIR`, `HOME`, `XDG_CONFIG_HOME`,
+`CONTAINERS_CONF` with `cgroup_manager = "systemd"`, `XDG_RUNTIME_DIR`,
+`DBUS_SESSION_BUS_ADDRESS`), builds `localhost/cell-linux-sandbox:ci` from `images/Containerfile`,
+and then runs:
+
+```sh
+export CELL_REAP_TIMINGS=1
+cd test/linux-real
+bun test ./node-e2e.test.ts
+```
+
+On a Linux host with `RUNNER_TEMP` set, `bun run check:ci` replays the same steps. Without
+`CELL_REAP_TIMINGS` the scenarios still run and write their reports, with no reap statistics.
 
 Default: ship off by default, per the standing rule on new behaviour. The flag (working name
 `deferredReap`, backend option) is per backend and recorded per lease at creation, so a lease
