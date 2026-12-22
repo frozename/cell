@@ -13,6 +13,7 @@ import { constants as os } from "node:os";
 import { getuid } from "node:process";
 import { getSystemErrorName, promisify } from "node:util";
 
+import { barrierUnsupported, FilesystemSyncError, syncFilesystem } from "./workspace-barrier.js";
 import { maxBatchEntries } from "./workspace-protocol.js";
 
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY;
@@ -48,6 +49,8 @@ interface WorkspaceAbi {
    */
   readonly exclusiveRename?: { readonly symbol: string; readonly flag: number };
   readonly mountId?: (libc: WorkspaceLibc, fd: number) => Promise<string>;
+  /** Flushes the whole filesystem holding `fd`; absent where the host has no such call. */
+  readonly syncFilesystem?: (fd: number) => void;
   readonly freeSpace: (
     parentFd: number,
     parentPath: string,
@@ -102,6 +105,7 @@ export function linuxWorkspaceFilesystem(): WorkspaceFilesystem {
     readLinkAtHandle: true,
     exclusiveRename: { symbol: "renameat2", flag: 1 }, // RENAME_NOREPLACE
     mountId: linuxMountId,
+    syncFilesystem,
     // The procfd refers to the already-open, no-follow staging parent.
     freeSpace: async (parentFd) =>
       await statfs(`/proc/self/fd/${String(parentFd)}`, { bigint: true }),
@@ -489,6 +493,37 @@ export class WorkspaceFilesystem {
     await sync(fd);
   }
 
+  syncBarrier(fd: number): void {
+    const barrier = this.abi.syncFilesystem;
+    if (barrier === undefined) throw new FilesystemSyncError(os.errno.ENOSYS);
+    barrier(fd);
+  }
+
+  /**
+   * Makes every staged entry durable with one filesystem barrier. Without syncfs the
+   * staged files are fsynced one by one, as before. Any other barrier failure fails the
+   * batch: a retry through a new descriptor could miss a writeback error.
+   */
+  async syncStaged(batchFd: number, files: readonly string[]): Promise<void> {
+    try {
+      this.syncBarrier(batchFd);
+      return;
+    } catch (error) {
+      if (!barrierUnsupported(error)) {
+        const code = error instanceof FilesystemSyncError ? error.code : os.errno.EIO;
+        throw new SyncUnavailable(`workspace filesystem: ${getSystemErrorName(-code)}`);
+      }
+    }
+    for (const name of files) {
+      const fd = this.openRegular(batchFd, name);
+      try {
+        await this.syncFile(fd);
+      } finally {
+        this.closeFd(fd);
+      }
+    }
+  }
+
   moveEntry(fromFd: number, key: string, toFd: number, name: string): void {
     if (this.native.renameat(fromFd, component(key), toFd, component(name)) !== 0)
       filesystemFailure(this.native.errno());
@@ -567,7 +602,6 @@ export class WorkspaceFilesystem {
       }
       await chown(fileFd, owner.uid, owner.gid);
       await chmod(fileFd, mode);
-      await this.syncFile(fileFd);
     } finally {
       this.closeFd(fileFd);
     }

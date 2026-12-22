@@ -1,15 +1,18 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { constants } from "node:fs";
+import { appendFileSync, constants } from "node:fs";
 import { appendFile, statfs } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 
+import { FilesystemSyncError } from "#linux-workspace-barrier";
 import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
 import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
+const { errno } = osConstants;
 const darwinExclusiveRename = { symbol: "renameatx_np", flag: 0x4 }; // RENAME_EXCL
 
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
@@ -38,6 +41,8 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           atNoFollow: 0x20,
           linkHandle: 0x200000, // O_SYMLINK
           exclusiveRename: darwinExclusiveRename,
+          // Darwin has no syncfs; this stands in so the barrier path is counted, not made durable.
+          syncFilesystem: (): void => undefined,
           freeSpace: async (
             _parentFd,
             path,
@@ -65,12 +70,23 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       };
     }
   }
-  if (Bun.argv[5] === "trace") {
+  if (scenario === "barrier-unsupported" || scenario === "barrier-failed") {
+    const code = scenario === "barrier-failed" ? errno.EIO : errno.ENOSYS;
+    fs.syncBarrier = (): void => {
+      throw new FilesystemSyncError(code);
+    };
+  }
+  if (Bun.argv[5] === "trace" || scenario === "barrier-unsupported") {
     const path = Bun.argv[3];
     if (path === undefined) throw new Error("missing workspace");
     const trace = join(dirname(path), "trace");
     const syncFile = fs.syncFile.bind(fs);
     const syncDirectory = fs.syncDirectory.bind(fs);
+    const syncBarrier = fs.syncBarrier.bind(fs);
+    fs.syncBarrier = (fd): void => {
+      syncBarrier(fd);
+      appendFileSync(trace, "barrier\n");
+    };
     fs.syncFile = async (fd): Promise<void> => {
       await syncFile(fd);
       await appendFile(trace, "file\n");

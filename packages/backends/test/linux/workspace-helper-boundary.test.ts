@@ -183,8 +183,8 @@ test("removal succeeds when the free inode and block counts are zero", async () 
   });
 });
 
-// Kills: reporting publication success without syncing staged files and mutated directories.
-test("file and directory syncs precede successful worker exit", async () => {
+// Kills: reporting publication success without a staging barrier and syncing the mutated directories.
+test("barrier and directory syncs precede successful worker exit", async () => {
   await tempWorkspace(async (parent, workspace) => {
     await writeFile(join(workspace, "old"), "old");
     const frame = batchFrame(
@@ -197,7 +197,7 @@ test("file and directory syncs precede successful worker exit", async () => {
     );
     expect(await rawWorker(workspace, frame, "trace")).toBe(0);
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
-      "file",
+      "barrier",
       "directory",
       "directory",
     ]);
@@ -258,8 +258,8 @@ test("the helper rejects a tree on a different device without invoking any tree 
   expect(closed).toEqual([2]);
 });
 
-// Kills: one shared parent sync being skipped or duplicated for adjacent root installs.
-test("adjacent root installs stage and fsync each file, then sync the shared parent once", async () => {
+// Kills: one shared parent sync being skipped or duplicated, or a per-file fsync returning, for adjacent root installs.
+test("adjacent root installs use one barrier, then sync the shared parent once", async () => {
   await tempWorkspace(async (parent, workspace) => {
     const second = { ...metadata, path: "two" };
     const frame = batchFrame(
@@ -276,8 +276,7 @@ test("adjacent root installs stage and fsync each file, then sync the shared par
     );
     expect(await rawWorker(workspace, frame, "trace")).toBe(0);
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
-      "file",
-      "file",
+      "barrier",
       "directory",
     ]);
     expect((await readdir(workspace)).sort()).toEqual(["new", "two"]);
@@ -286,7 +285,7 @@ test("adjacent root installs stage and fsync each file, then sync the shared par
   });
 });
 
-// Kills: skipping the parent flush when the second rename fails after the first install.
+// Kills: skipping the parent flush, or the barrier, when the second rename fails after the first install.
 test("a failed second rename rejects the install but still syncs the first parent", async () => {
   await tempWorkspace(async (parent, workspace) => {
     await mkdir(join(workspace, "two"));
@@ -305,8 +304,7 @@ test("a failed second rename rejects the install but still syncs the first paren
     );
     expect(await rawWorker(workspace, frame, "trace")).not.toBe(0);
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
-      "file",
-      "file",
+      "barrier",
       "directory",
     ]);
     expect(await readFile(join(workspace, "new"), "utf8")).toBe("new");
@@ -411,3 +409,81 @@ test.each([
     expect(await readFile(join(workspace, "old"), "utf8")).toBe("untouched");
   });
 });
+
+function fileEntry(path: string): Record<string, unknown> {
+  return { ...metadata, path };
+}
+
+function filesFrame(paths: readonly string[]): Uint8Array {
+  const body = paths.flatMap((path) => [
+    frameLength(path.length),
+    Buffer.from(path),
+    frameLength(3),
+    Buffer.from("abc"),
+  ]);
+  return batchFrame(
+    { remove: [], install: paths.map(fileEntry), bytes: paths.length * 3, managedViews: [] },
+    ...body,
+    Uint8Array.of(publicationPermitByte),
+  );
+}
+
+// Kills: one directory sync per moved entry, or a per-file fsync, instead of one barrier per batch.
+test("a batch spread over three directories syncs at most distinct directories plus two times", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "a"));
+    await mkdir(join(workspace, "b"));
+    const paths = [
+      ...Array.from({ length: 40 }, (_, i) => `root-${String(i)}`),
+      ...Array.from({ length: 40 }, (_, i) => `a/f-${String(i)}`),
+      ...Array.from({ length: 40 }, (_, i) => `b/f-${String(i)}`),
+    ];
+    expect(await rawWorker(workspace, filesFrame(paths), "trace")).toBe(0);
+    const trace = (await readFile(join(parent, "trace"), "utf8")).trim().split("\n");
+    const directories = 3;
+    expect(trace.length).toBeLessThanOrEqual(directories + 2);
+    expect(trace[0]).toBe("barrier");
+    expect(trace.filter((line) => line === "file")).toEqual([]);
+    expect(trace.filter((line) => line === "barrier")).toEqual(["barrier"]);
+    expect(await readFile(join(workspace, "b", "f-39"), "utf8")).toBe("abc");
+  });
+});
+
+// Kills: a missing per-file fsync fallback when the host has no syncfs.
+test("without syncfs the staged files are fsynced one by one before publication", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const paths = ["one", "two", "three"];
+    expect(await rawWorker(workspace, filesFrame(paths), "barrier-unsupported")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "file",
+      "file",
+      "file",
+      "directory",
+    ]);
+    expect((await readdir(workspace)).sort()).toEqual(["one", "three", "two"]);
+  });
+});
+
+// Kills: retrying a failed syncfs through fresh descriptors, which could hide a writeback error.
+test("a failed barrier fails the batch before anything is published", async () => {
+  await tempWorkspace(async (_parent, workspace) => {
+    expect(await rawWorker(workspace, filesFrame(["one", "two"]), "barrier-failed")).not.toBe(0);
+    expect(await readdir(workspace)).toEqual([]);
+  });
+});
+
+// Kills: per-entry syncs returning for a large batch, or a batch that loses entries.
+test("a 2,000-file batch reports its sync calls and timing without asserting on time", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    const paths = Array.from({ length: 2000 }, (_, i) => `entry-${String(i)}`);
+    const started = performance.now();
+    expect(await rawWorker(workspace, filesFrame(paths), "trace")).toBe(0);
+    const elapsed = Math.round(performance.now() - started);
+    const trace = (await readFile(join(parent, "trace"), "utf8")).trim().split("\n");
+    console.warn(
+      `sync-count: 2000 files, ${String(trace.length)} sync calls (${trace.join(",")}), ${String(elapsed)} ms`,
+    );
+    expect(trace).toEqual(["barrier", "directory"]);
+    expect((await readdir(workspace)).length).toBe(2000);
+  });
+}, 60_000);

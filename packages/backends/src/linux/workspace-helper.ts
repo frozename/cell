@@ -71,6 +71,7 @@ class WorkspaceTransaction {
     }
     const { dev } = await this.fs.entryStat(workspaceFd);
     const id = await this.fs.mountId(workspaceFd);
+    const removedFrom = new Set<string>();
     const tree = new WorkspaceRemovalTree(
       this.fs,
       { dev, id },
@@ -79,18 +80,42 @@ class WorkspaceTransaction {
       },
       this.removalEntryLimit,
     );
-    for (const path of paths) {
-      await setImmediate();
-      this.input.check();
-      const { parts, name } = target(path);
-      const parentFd = this.fs.pathParent(workspaceFd, parts);
-      if (parentFd < 0) continue;
+    try {
+      for (const path of paths) {
+        await setImmediate();
+        this.input.check();
+        const { parts, name } = target(path);
+        const parentFd = this.fs.pathParent(workspaceFd, parts);
+        if (parentFd < 0) continue;
+        try {
+          await tree.checkMount(parentFd);
+          await tree.remove(parentFd, name);
+          removedFrom.add(parts.join("/"));
+        } finally {
+          this.fs.closeFd(parentFd);
+        }
+      }
+    } finally {
+      // A removed ancestor makes a descendant's directory vanish; its own parent covers it.
+      await this.syncDirectories(workspaceFd, removedFrom, true);
+    }
+  }
+
+  private async syncDirectories(
+    workspaceFd: number,
+    keys: ReadonlySet<string>,
+    mayBeGone: boolean,
+  ): Promise<void> {
+    for (const key of keys) {
+      const dirFd = this.fs.pathParent(workspaceFd, key === "" ? [] : key.split("/"));
+      if (dirFd < 0) {
+        if (mayBeGone) continue;
+        throw new SyncReject();
+      }
       try {
-        await tree.checkMount(parentFd);
-        await tree.remove(parentFd, name);
-        await this.fs.syncDirectory(parentFd);
+        await this.fs.syncDirectory(dirFd);
       } finally {
-        this.fs.closeFd(parentFd);
+        this.fs.closeFd(dirFd);
       }
     }
   }
@@ -109,14 +134,15 @@ class WorkspaceTransaction {
     this.fs.setTimestamp(batchFd, key, entry.mtime);
   }
 
-  private async publishEntry(
+  private publishEntry(
     batchFd: number,
     workspaceFd: number,
     entry: InstallEntry,
     key: string,
-  ): Promise<void> {
+    dirty: Set<string>,
+  ): void {
     const { parts, name } = target(entry.path);
-    const parentFd = this.fs.pathParent(workspaceFd, parts);
+    const parentFd = parts.length === 0 ? workspaceFd : this.fs.pathParent(workspaceFd, parts);
     if (parentFd < 0) throw new SyncReject();
     try {
       if (entry.type === "directory") {
@@ -127,13 +153,17 @@ class WorkspaceTransaction {
         }
       }
       this.fs.moveEntry(batchFd, key, parentFd, name);
-      await this.fs.syncDirectory(parentFd);
+      dirty.add(parts.join("/"));
     } finally {
-      this.fs.closeFd(parentFd);
+      if (parentFd !== workspaceFd) this.fs.closeFd(parentFd);
     }
   }
 
-  private async finishDirectory(workspaceFd: number, entry: InstallEntry): Promise<void> {
+  private async finishDirectory(
+    workspaceFd: number,
+    entry: InstallEntry,
+    dirty: Set<string>,
+  ): Promise<void> {
     const { parts, name } = target(entry.path);
     const parentFd = this.fs.pathParent(workspaceFd, parts);
     if (parentFd < 0) throw new SyncReject();
@@ -144,8 +174,7 @@ class WorkspaceTransaction {
         await this.fs.directoryMode(dirFd, entry.mode);
         this.input.check();
         this.fs.setTimestamp(parentFd, name, entry.mtime);
-        await this.fs.syncDirectory(dirFd);
-        await this.fs.syncDirectory(parentFd);
+        dirty.add(entry.path);
       } finally {
         this.fs.closeFd(dirFd);
       }
@@ -165,35 +194,48 @@ class WorkspaceTransaction {
     const directories = ordered.filter(({ entry }) => entry.type === "directory");
     directories.sort((a, b) => a.entry.path.split("/").length - b.entry.path.split("/").length);
     for (const { entry, key } of ordered) await this.prepareEntry(batchFd, entry, key, owner);
+    // Ordering argument. (1) One syncfs makes every staged byte and inode durable before
+    // the publish marker (inside permit) or any rename exists, so no marker or rename can
+    // become durable ahead of the data it points to. (2) Each rename replaces atomically,
+    // so a crash leaves the old or the new entry, never a torn one. (3) The directory
+    // fsyncs after the renames, one per distinct directory, make the new names durable
+    // before the helper reports success and the marker is cleared. Removals are synced
+    // per distinct parent before the first rename.
+    await this.fs.syncStaged(
+      batchFd,
+      ordered.filter(({ entry }) => entry.type === "file").map(({ key }) => key),
+    );
     await permit();
     await this.removePaths(workspaceFd, batch.remove, batch.managedViews);
-    let rootFilesPending = false;
+    const dirty = new Set<string>();
     try {
-      for (const { entry, key } of [
-        ...directories,
-        ...ordered.filter(({ entry }) => entry.type !== "directory"),
-      ]) {
-        await setImmediate();
+      await this.publishAll(
+        batchFd,
+        workspaceFd,
+        [...directories, ...ordered.filter(({ entry }) => entry.type !== "directory")],
+        dirty,
+      );
+      for (const { entry } of directories.reverse()) {
         this.input.check();
-        const rootFile = entry.type === "file" && !entry.path.includes("/");
-        if (!rootFile && rootFilesPending) {
-          rootFilesPending = false;
-          await this.fs.syncDirectory(workspaceFd);
-          this.input.check();
-        }
-        if (rootFile) {
-          this.fs.moveEntry(batchFd, key, workspaceFd, entry.path);
-          rootFilesPending = true;
-        } else {
-          await this.publishEntry(batchFd, workspaceFd, entry, key);
-        }
+        await this.finishDirectory(workspaceFd, entry, dirty);
       }
-    } finally {
-      if (rootFilesPending) await this.fs.syncDirectory(workspaceFd);
+    } catch (error) {
+      await this.syncDirectories(workspaceFd, dirty, true).catch(() => undefined);
+      throw error;
     }
-    for (const { entry } of directories.reverse()) {
+    await this.syncDirectories(workspaceFd, dirty, false);
+  }
+
+  private async publishAll(
+    batchFd: number,
+    workspaceFd: number,
+    entries: readonly { readonly entry: InstallEntry; readonly key: string }[],
+    dirty: Set<string>,
+  ): Promise<void> {
+    for (const { entry, key } of entries) {
+      await setImmediate();
       this.input.check();
-      await this.finishDirectory(workspaceFd, entry);
+      this.publishEntry(batchFd, workspaceFd, entry, key, dirty);
     }
   }
 
