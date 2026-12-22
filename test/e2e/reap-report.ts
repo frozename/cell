@@ -1,4 +1,10 @@
 import { type overheadReport, percentile } from "./harness.js";
+import {
+  type RoundVerb,
+  roundVerbs,
+  type SequentialLease,
+  type SequentialRound,
+} from "./sequential.js";
 
 // Report only. Nothing here compares a timing with a bound.
 const reportLabel = "report only: no timing threshold applies";
@@ -112,6 +118,78 @@ export function singleExecReport(
     verbsExecP50S: report.verbs["exec"]?.p50S ?? 0,
     verbsReleaseP50S: report.verbs["release"]?.p50S ?? 0,
     cellOverheadP50S: report.cellOverheadP50S,
+    ...(reap === undefined ? {} : { reap }),
+  };
+}
+
+type PositionReport = {
+  samples: number;
+  execOverheadS: { p50S: number; p90S: number };
+  verbsP50S: Partial<Record<RoundVerb, number>>;
+};
+
+export type SequentialReport = {
+  schema: "cell-e2e-reap-sequential/v1";
+  label: string;
+  leases: number;
+  execsPerLease: number;
+  first: PositionReport;
+  repeat: PositionReport;
+  verbsReleaseP50S: number;
+  reap?: ReapStats;
+};
+
+function execOverhead({ verbs, childS }: SequentialRound): number {
+  if (verbs.exec === undefined || childS === undefined)
+    throw new Error("Missing sequential exec measurement");
+  return verbs.exec - childS;
+}
+
+function positionReport(rounds: readonly SequentialRound[]): PositionReport {
+  const verbsP50S: Partial<Record<RoundVerb, number>> = {};
+  for (const verb of roundVerbs) {
+    const values = rounds.flatMap(({ verbs }) => {
+      const value = verbs[verb];
+      return value === undefined ? [] : [value];
+    });
+    if (values.length === rounds.length) verbsP50S[verb] = round(percentile(values, 0.5));
+  }
+  const overhead = rounds.map(execOverhead);
+  return {
+    samples: rounds.length,
+    execOverheadS: {
+      p50S: round(percentile(overhead, 0.5)),
+      p90S: round(percentile(overhead, 0.9)),
+    },
+    verbsP50S,
+  };
+}
+
+function releaseSeconds({ releaseS }: SequentialLease): number {
+  if (releaseS === undefined) throw new Error("Missing sequential release measurement");
+  return releaseS;
+}
+
+/**
+ * Scenario (b): several execs on one lease. The first exec of each lease is reported apart from the
+ * repeats, because only a repeat follows a reap of the same unit.
+ */
+export function sequentialReport(
+  leases: readonly SequentialLease[],
+  timings: readonly ReapTiming[],
+): SequentialReport {
+  const execsPerLease = leases[0]?.rounds.length ?? 0;
+  if (execsPerLease < 2 || leases.some(({ rounds }) => rounds.length !== execsPerLease))
+    throw new Error("Sequential report needs the same two or more execs on every lease");
+  const reap = reapStats(timings);
+  return {
+    schema: "cell-e2e-reap-sequential/v1",
+    label: reportLabel,
+    leases: leases.length,
+    execsPerLease,
+    first: positionReport(leases.flatMap(({ rounds }) => rounds.slice(0, 1))),
+    repeat: positionReport(leases.flatMap(({ rounds }) => rounds.slice(1))),
+    verbsReleaseP50S: round(percentile(leases.map(releaseSeconds), 0.5)),
     ...(reap === undefined ? {} : { reap }),
   };
 }

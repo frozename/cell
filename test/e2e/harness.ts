@@ -61,7 +61,7 @@ const realClock: Clock = () => performance.now();
 
 type SpawnSpan = { readonly verb: Verb; readonly from: number; readonly to: number };
 
-type Recorder = {
+export type Recorder = {
   readonly verbs: Timings;
   readonly exchanges: DataPlaneVerb[];
   readonly granted: Set<string>;
@@ -229,10 +229,10 @@ function unrefSleep(ms: number): Promise<void> {
   });
 }
 
-type ClientConfig = { service: NodeService; stateDir: string; bearer: string };
+export type ClientConfig = { service: NodeService; stateDir: string; bearer: string };
 type Output = Pick<RunClientDependencies, "writeStdout" | "writeStderr">;
 
-function clientDependencies(
+export function clientDependencies(
   { service, stateDir, bearer }: ClientConfig,
   output: Output,
   record: Recorder,
