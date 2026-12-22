@@ -50,7 +50,13 @@ function stepsOf(job: unknown): Step[] {
 }
 
 function conditionMatches(condition: string, runnerOS: RunnerOS): boolean {
-  const match = /^runner\.os\s*(!=|==)\s*['"](Linux|macOS|Windows)['"]$/.exec(condition.trim());
+  const trimmed = condition.trim();
+  let osExpression = trimmed;
+  if (trimmed.startsWith("always()")) {
+    const rest = trimmed.slice("always()".length).trimStart();
+    if (rest.startsWith("&&")) osExpression = rest.slice(2).trimStart();
+  }
+  const match = /^runner\.os\s*(!=|==)\s*['"](Linux|macOS|Windows)['"]$/.exec(osExpression);
   if (match === null) throw new Error(`check:ci cannot evaluate workflow condition: ${condition}`);
   const operator = match[1];
   const conditionOS = match[2];

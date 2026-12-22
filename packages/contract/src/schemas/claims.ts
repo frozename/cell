@@ -132,9 +132,13 @@ export const maxExecTokenLength = 4096;
 export const ExecTokenSchema = z
   .string()
   .max(maxExecTokenLength)
-  .refine(
-    (value) => decodeExecToken(value) !== undefined,
-    "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
+  .pipe(
+    z
+      .string()
+      .refine(
+        (value) => decodeExecToken(value) !== undefined,
+        "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
+      ),
   );
 
 export type SandboxClientProcedure = z.infer<typeof SandboxClientProcedureSchema>;
