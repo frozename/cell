@@ -8,7 +8,7 @@ import type {
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { SyncUnavailable } from "@cell/executor";
+import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
 import { join } from "node:path";
 
 import type { ExecutionArgs } from "./execution.js";
@@ -347,6 +347,7 @@ export class LinuxContainerBackend implements IsolationBackend {
               assertOpen();
               this.assertWorkspaceAvailable(leaseId);
             },
+            workloadProvenStopped: () => this.workspaceWorkloadProvenStopped(leaseId),
             retire: () => {
               this.retiredLeases.add(leaseId);
             },
@@ -399,6 +400,30 @@ export class LinuxContainerBackend implements IsolationBackend {
     if (placement?.verified === true && placement.leaf === undefined) return false;
     // Check again on retry; an interrupted workload can finish without a targeted stop.
     void this.executions.reclaimEmpty(invocation);
+    return true;
+  }
+
+  /**
+   * Whole-unit invocations become compacted, exited and cleaned only after the unit's stop has
+   * completed in a reap; a busy teardown queue means that reap's restart is not yet proven. An
+   * empty map is the initial start before any exec; the fixed sleep entrypoint is not workload
+   * code that can observe or mutate the workspace.
+   */
+  private workspaceWorkloadProvenStopped(leaseId: string): boolean {
+    if (
+      this.teardown.busy(leaseId) ||
+      this.suspended.has(leaseId) ||
+      !needsWholeUnit(this.kinds.get(leaseId))
+    )
+      return false;
+    for (const invocation of this.invocations.get(leaseId)?.values() ?? []) {
+      if (
+        !needsWholeUnit(invocation.kind) ||
+        invocation.state !== "exited" ||
+        invocation.cleaned !== true
+      )
+        return false;
+    }
     return true;
   }
   private async cancelWorkspaceBatch(leaseId: string): Promise<void> {
