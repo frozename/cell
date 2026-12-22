@@ -12,6 +12,7 @@ export function createHandlers(
   store: LeaseStore,
   registry: RuntimeRegistry,
   onEvent: (event: LeaseEvent) => void,
+  reclaimProofs: boolean,
 ): DataPlaneVerbHandlers {
   return {
     structured: createGcHandler(
@@ -19,6 +20,7 @@ export function createHandlers(
         store,
         resolveBackend: (lease) => resolveLeaseBackend(deps, lease),
         policy: deps.workspaceRetention,
+        reclaimProofs,
         onEvent,
       },
       async (request, context) => {

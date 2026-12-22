@@ -14,6 +14,7 @@ export type GcBackend = Pick<
   | "measureQuarantinedTree"
   | "removeQuarantinedTree"
   | "sweepWorkspaceStage"
+  | "proveWorkspaceReclaim"
 >;
 export type WorkspaceGcDiagnostic =
   | { readonly kind: "legacy-units-unproven" }
@@ -37,6 +38,8 @@ export type Collection = Observers & {
   readonly reuse: WorkspaceReuseStore;
   readonly scope: GcScope;
   readonly signal: AbortSignal;
+  /** Write artifact proof rows for lifecycle retention; retention alone reads them. */
+  readonly reclaimProofs: boolean;
   /** Resolve only the backend that owns this lease's original storage, not a fallback root. */
   readonly resolveBackend: (lease: StoredLease) => GcBackend | undefined;
 };

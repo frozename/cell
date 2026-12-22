@@ -4,11 +4,12 @@ import type { LeaseEvent } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
 import type { ControlEvent, ControlEventsRequest, ControlPlane } from "./types.js";
 
+import { PrunedEventCursor } from "../lease-store-reader.js";
 import { badRequest, type ControlAuth, internalError, reply, tooManyRequests } from "./auth.js";
 
 const maxTimeoutMs = 2_147_483_647;
 
-type EventWake = { wait(signal: AbortSignal, ms: number): Promise<void>; wake(): void };
+type EventWake = { wait(signal: AbortSignal, ms: number): Promise<void>; wake: () => void };
 
 export function createEventWake(): EventWake {
   const waiting = new Set<() => void>();
@@ -107,27 +108,40 @@ type EventOptions = {
 type Stream = {
   client: string;
   after: number;
+  resume: boolean;
   signal: AbortSignal;
   remainingMs: () => number;
   release: () => void;
 };
+
+async function nextPage(
+  store: LeaseStore,
+  options: EventOptions,
+  stream: Stream,
+  after: number,
+  resume: boolean,
+): Promise<LeaseEvent[]> {
+  const page = store.readEvents(stream.client, after, options.pageSize, resume);
+  if (page.length === 0) {
+    await options.wake.wait(stream.signal, Math.min(options.pollMs, stream.remainingMs()));
+  }
+  return page;
+}
 
 async function* readStream(
   store: LeaseStore,
   options: EventOptions,
   stream: Stream,
 ): AsyncGenerator<ControlEvent, void, unknown> {
-  const { client, signal, remainingMs, release } = stream;
+  const { signal, remainingMs, release } = stream;
   const live = (): boolean => !signal.aborted && remainingMs() > 0;
-  let after = stream.after;
+  let { after } = stream;
+  const { resume } = stream;
   try {
     // §3.3: "Replay strictly after the supplied lastEventId, then continue with live events without a gap."
     // Both phases read the same durable sequence, so no live handoff needs a second queue.
     while (live()) {
-      const page = store.readEvents(client, after, options.pageSize);
-      if (page.length === 0) {
-        await options.wake.wait(signal, Math.min(options.pollMs, remainingMs()));
-      }
+      const page = await nextPage(store, options, stream, after, resume);
       for (const row of page) {
         if (!live()) return;
         after = row.id;
@@ -135,8 +149,8 @@ async function* readStream(
         if (data !== undefined) yield { id: data.id, data };
       }
     }
-  } catch {
-    const { error } = internalError();
+  } catch (caught) {
+    const { error } = caught instanceof PrunedEventCursor ? badRequest() : internalError();
     throw Object.assign(new Error(error.message), error);
   } finally {
     release();
@@ -152,10 +166,8 @@ export function eventsHandler(
     "sandbox.events",
     EventsRequestSchema,
     ({ lastEventId }, claims, request: ControlEventsRequest) => {
-      const after =
-        lastEventId === undefined
-          ? store.eventTail()
-          : store.resolveCursor(claims.client, lastEventId);
+      const resume = lastEventId !== undefined;
+      const after = !resume ? store.eventTail() : store.resolveCursor(claims.client, lastEventId);
       if (after === undefined) return badRequest();
       const signal = AbortSignal.any([request.signal, options.closed]);
       // §3.2: "The handler must end the subscription with return no later than credential expiry."
@@ -167,7 +179,14 @@ export function eventsHandler(
       const release = options.slots.take(claims.client, signal, remainingMs());
       if (release === undefined) return tooManyRequests();
       return reply(
-        readStream(store, options, { client: claims.client, after, signal, remainingMs, release }),
+        readStream(store, options, {
+          client: claims.client,
+          after,
+          resume,
+          signal,
+          remainingMs,
+          release,
+        }),
       );
     },
   );

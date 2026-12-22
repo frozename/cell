@@ -224,6 +224,10 @@ function fakeBackend(state: BackendState): IsolationBackend {
       state.sweeps.push(id);
       return Promise.resolve();
     },
+    proveWorkspaceReclaim(id): Promise<void> {
+      state.sweeps.push(id);
+      return Promise.resolve();
+    },
   };
 }
 

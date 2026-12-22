@@ -96,7 +96,7 @@ replacement, so a restart does not free the slot while an orphaned replacement c
 publish. After the window, only a complete inventory that shows neither the lease
 container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
-leases and retry unconfirmed cleanup.
+leases, retry unconfirmed cleanup and apply [opt-in lease history retention](operator-guide.md#retention).
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
 the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
@@ -107,6 +107,14 @@ cap concurrent SSE streams per authenticated client. The node also enforces
 `maxStreamsPerClient` (default 8) and answers an over-limit `events` call with
 `TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
 authorization for `drain` separate from client credentials.
+
+Lease retention removes only a prefix of the event log. The cursor floor is the first event
+at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
+comes first. Replay from a retained `lastEventId` is gap-free. Return `BAD_REQUEST` for a
+pruned cursor. Surface terminal `BAD_REQUEST` on an open stream only when pruning removes an
+event visible to that stream's client after its position; events of other clients do not
+overtake it. Do not silently resume at the first retained event. Clients should reconcile with `list`
+and subscribe without a cursor for new events.
 
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
 must never be exposed to clients. It rechecks eligibility inside the same write transaction
@@ -386,3 +394,177 @@ Build the Linux container image from `images/Containerfile` and configure it by 
 
 To update the snapshot, export the new commit, replace the vendored directory, and commit the
 new manifest with the updated files in the same change.
+
+### Comparing two snapshots
+
+Before moving a pin, compare the snapshot closures of the commit you vendor now and the commit
+you want. From a cell checkout that has both commits:
+
+```sh
+bun scripts/snapshot-impact.ts compare <base-sha> <head-sha> [--json]
+```
+
+Both arguments are full lowercase 40-character commit SHAs. The command reads Git objects only,
+through the exporter's own file selection, content validation, and manifest. If either closure
+fails the exporter's scan, the comparison refuses it rather than printing a report. It writes
+nothing, creates no tags, and runs nothing from either commit. It exits 0
+with a report, 2 for invalid usage or an unknown commit, and 1 for any other failure. A changed
+closure is not an error; read the `impact` line.
+
+The text report has a fixed shape. `base` and `head` show each commit and its `treeDigest`. The
+`impact` line is the highest level found. Then comes one `scope` line per package in name order,
+followed by `root` for files outside any package. A scope lists its `version` change, the
+top-level `package.json` fields that changed, and one line per changed path:
+`<added|removed|modified> <kind> <impact> <path>`. The text report escapes control characters
+in paths as `\xNN`. `--json` prints the same data under the schema `cell-snapshot-impact/v1`,
+with original path values unless redacted.
+
+| Level     | Meaning                                                                                  |
+| --------- | ---------------------------------------------------------------------------------------- |
+| `none`    | The closure is identical.                                                                |
+| `docs`    | Only `README.md`, `LICENSE`, or a `package.json` edit that changes no manifest field.    |
+| `runtime` | Added or modified `src/*.ts`, a version-only `package.json` change, or the verifier.     |
+| `review`  | A removed source file, any other `package.json` field, a contract fixture, or the image. |
+
+A reorder of conditions in `exports` or `imports` counts as a manifest field change because
+it can change resolution.
+
+A `scope` line ending in `via <package>` means the package depends on one that changed at
+`runtime` or `review` level. Its behavior may change even if its own files did not. That
+propagation follows `dependencies`, `peerDependencies`, and `optionalDependencies` on
+`@cell/*` packages. Each chain must exist in at least one pin; edges from different pins
+are not combined. These hints do not raise the overall `impact`.
+
+The level is a path-based triage, not proof of compatibility. It cannot see that a modified
+source file changed an exported type, so read the `review` and `runtime` paths before pinning.
+It also says nothing about the contract as a whole; see [Checking the contract effect](#checking-the-contract-effect).
+In either format, report values that match the exporter's private-identifier rules or the
+operator deny-list in `.private-identifiers` print as `[redacted]` (`[redacted-path]` for paths).
+
+### Checking the contract effect
+
+The impact level cannot tell you whether the contract changed. Three things that define the
+contract sit in different places:
+
+- `docs/contracts/` holds the versioned document. It is outside the snapshot closure, so a change
+  there leaves the closure identical and `compare` reports `none`.
+- `CONTRACT_VERSION` is in `packages/contract/src/index.ts`, and the schemas are under
+  `packages/contract/src`. These are in the closure, but a change to them is classified `runtime`,
+  the same level as a bug fix in `@cell/executor`.
+- A contract fixture change is `review`, but a behaviour change that needs no fixture change is not.
+
+So `runtime` alone does not say whether the contract changed, and `none` or `docs` does not say it
+stayed the same. Always check these on both SHAs, from a cell checkout that has both commits. The
+commands only read Git objects. `--no-pager` keeps them non-interactive, and adding `--exit-code`
+to a `diff` makes it exit 1 when the paths differ.
+
+```sh
+# 1. The contract documents, which the closure does not include.
+git --no-pager diff --stat <base-sha> <head-sha> -- docs/contracts/
+git --no-pager diff <base-sha> <head-sha> -- docs/contracts/
+
+# 2. CONTRACT_VERSION on each side.
+git --no-pager grep -n 'CONTRACT_VERSION =' <base-sha> -- packages/contract/src/index.ts
+git --no-pager grep -n 'CONTRACT_VERSION =' <head-sha> -- packages/contract/src/index.ts
+
+# 3. The full contract package source, schemas included.
+git --no-pager diff --stat <base-sha> <head-sha> -- packages/contract/src
+git --no-pager diff <base-sha> <head-sha> -- packages/contract/src
+
+# 4. The contract fixtures.
+git --no-pager diff <base-sha> <head-sha> -- packages/contract/fixtures
+```
+
+Read the results together:
+
+- **All checks unchanged.** Other `runtime` paths in `@cell/node`, `@cell/executor`,
+  `@cell/backends` or `@cell/sdk` can still change behaviour the contract describes.
+  Run `@cell/conformance` to test that behavior for the pins under test.
+  A head-only run does not test old clients against the new node.
+- **`CONTRACT_VERSION` differs.** This is a new contract version. Expect a new `sandbox-vN.md` under
+  `docs/contracts/`. A client and a node on different versions refuse each other
+  (`ContractMismatchError` in the SDK, `ContractMismatch` as a defer reason), so the node side and
+  every client of it must move together. The consumers' pinned conformance tests must move to the
+  new version too. A node serves two versions only if the newer document says so.
+- **Same version, but the document, contract source or a fixture changed.** Check whether contract
+  behaviour changed. In a draft, that can happen without a bump, but consumers that rely on the
+  changed behaviour must re-run their conformance fixtures, and the note must say so. After
+  publication, a behaviour change without a bump breaks the
+  [versioning policy](contracts/README.md#versioning-policy): treat it as a blocker and take it to
+  the maintainers. A wording-only change to the document needs no bump.
+- **The document changed but no schema did.** Either the change is editorial or the document and
+  the schemas now disagree. Read the diff to tell which.
+
+### Snapshot-worthy commits and tags
+
+A commit is worth a snapshot when an embedder would want to vendor it as a pin. These are the usual
+reasons:
+
+- The closure changed. `compare` against the previous snapshot reports `runtime` or `review`, so
+  the `treeDigest` differs in a way that affects behaviour.
+- The contract changed: a new `CONTRACT_VERSION`, or any change found by the checks above.
+- A fix that embedders need, such as a security or data-safety fix.
+- A commit that completes a slice, is reachable from `main` and has passed `bun run check:ci`.
+
+A commit whose impact is `none` or `docs` is not worth a snapshot on its own. A change under
+`docs/contracts/` alone is the exception: it never moves the closure, but the checks above decide
+whether embedders need to act on it.
+
+A tag is optional. If a maintainer adds one, any readable scheme works. For example, name it after
+the date (`snapshot-2027-01-15`) or after the contract version and a counter (`snapshot-v1-3`).
+Cell does not require either, and the name carries no meaning to the tooling. Resolve a tag to the commit before comparing:
+
+```sh
+git rev-parse --verify '<tag>^{commit}'
+```
+
+Consumers pin a commit SHA and a `treeDigest`. A tag is only a readable name for a commit that is
+already pinned; it does not replace the SHA. The comparison works the same with a tag target's SHA,
+and `compare` never creates or moves a tag.
+
+### Impact notes
+
+When recording a pin change, whether in a tag message, release notes or the consumer's update
+commit, include an impact note:
+
+1. Run `compare` from the previously pinned SHA to the new one.
+2. Paste the `base`, `head` and `impact` lines, plus the `scope` blocks that are not `none`.
+3. State the new `treeDigest` from the export or from `verify-snapshot.ts`.
+4. Record the result of each contract check above: the `docs/contracts/` diff, `CONTRACT_VERSION`
+   on both SHAs and the `packages/contract/src` diff. Say "unchanged" when it is.
+5. For every `review` path, say in a sentence what a consumer must do. A fixture or `exit-table`
+   change also needs the contract version and conformance notes that the
+   [contract policy](contracts/README.md) requires.
+6. List `via` scopes so consumers of the dependent package know to retest.
+7. Record which client and node pins were tested and the results. State whether the pinned
+   conformance tests must move, and whether node and clients must be updated together or
+   mixed-pin compatibility is still unverified.
+
+Keep identifiers out of the note. It carries only SHAs, digests, package names and repository
+paths. An example, with placeholders for the values you paste in:
+
+```text
+Pin change: <base-sha> -> <head-sha>
+
+base <base-sha> <base-tree-digest>
+head <head-sha> <head-tree-digest>
+impact runtime
+scope @cell/contract runtime
+  modified source runtime packages/contract/src/schemas/<file>.ts
+scope @cell/node none via @cell/contract
+
+New treeDigest: <head-tree-digest>
+
+Contract checks
+- docs/contracts/: sandbox-v1.md changed (new refusal detail documented)
+- CONTRACT_VERSION: v1 on both SHAs
+- packages/contract/src: one schema file changed
+
+Consumers
+- No fixture or exit-table change, so no `review` paths.
+- The contract is still a draft. The pinned v1 conformance fixtures passed with both the
+  client and node at <head-sha>.
+- @cell/node depends on @cell/contract: retest anything that embeds it.
+- Old-client/new-node compatibility is unverified. Test the client at <base-sha> against
+  the node at <head-sha> before relying on a staggered update.
+```

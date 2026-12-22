@@ -9,7 +9,7 @@ cell has no standalone daemon and no configuration file. A node is a library, `@
 1. Install the pinned Bun release named by `packageManager` in `package.json`. cell runs only under Bun; there is no Node, npm, yarn or pnpm path.
 2. Check out the release you intend to run and run `bun install`. Every dependency is pinned exactly, and the packages export raw TypeScript, so there is no build step and no `dist/` directory to deploy.
 3. On Linux, provide rootless Podman and build or pull the pinned sandbox image from [`images/Containerfile`](../images/Containerfile). Reference the image by digest in the backend's image allowlist. The macOS backends report themselves unavailable, so a macOS host cannot run work yet.
-4. Provision, outside cell and before the first start: an absolute state directory for the lease database, the control credential verification keys, the per-node exec key (at least 32 bytes) and the list of environment names a sandbox may receive.
+4. Provision, outside cell and before the first start: an absolute state directory for the lease database (the node writes the database, its SQLite sidecars and a `.provisioned` marker there; see [Rollback](#rollback)), the control credential verification keys, the per-node exec key (at least 32 bytes) and the list of environment names a sandbox may receive.
 5. In the embedder, await `createNodeService(deps)` once per node database. It resolves after startup recovery. If it rejects, publish neither transport. Schedule `service.control.sweep()` and call `service.control.wake()` as described in [embedding.md](embedding.md).
 
 Run no heavy job to verify an install. Reading the `health()` result and the snapshot (see [Reading health](#reading-health) and [Reading the snapshot](#reading-the-snapshot)) is enough to confirm the node came up.
@@ -20,17 +20,17 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 
 ### Node identity and state
 
-| Key                                                              | Meaning                                                                                                                     |
-| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| [`node`](../packages/node/src/control-plane/types.ts)            | The node name bound into credentials and exec tokens. Control credentials are valid only for nodes they list.               |
-| [`databasePath`](../packages/node/src/control-plane/types.ts)    | The lease database file. Keep it, with its `-wal`, `-shm` and journal sidecars, in restricted storage with its own backups. |
-| [`epochSeconds`](../packages/node/src/control-plane/types.ts)    | Optional clock override in epoch seconds. Leave it unset outside tests.                                                     |
-| [`sshEndpoint`](../packages/node/src/control-plane/types.ts)     | Returns the data-plane endpoint a client is told to connect to for a flavour.                                               |
-| [`hostReport`](../packages/node/src/control-plane/types.ts)      | Reports the host's OS, architecture, CPU count, host identity and guard values in the offer.                                |
-| [`initialDraining`](../packages/node/src/control-plane/types.ts) | Start the node draining. A draining node refuses new acquires. Use it for a controlled start during an upgrade.             |
-| [`onLog`](../packages/node/src/control-plane/types.ts)           | Optional sink for schema-validated JSON log lines. Delivery is asynchronous and not awaited.                                |
-| [`onDiagnostic`](../packages/node/src/control-plane/types.ts)    | Optional sink for node diagnostics such as a failed acquire rollback. Alert on it.                                          |
-| [`onWorkspaceAdopt`](../packages/node/src/node-service/types.ts) | Optional node-internal telemetry for workspace reuse. It is not a lease event and not part of the wire protocol.            |
+| Key                                                              | Meaning                                                                                                                                                                                           |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`node`](../packages/node/src/control-plane/types.ts)            | The node name bound into credentials and exec tokens. Control credentials are valid only for nodes they list.                                                                                     |
+| [`databasePath`](../packages/node/src/control-plane/types.ts)    | The lease database file. Keep it, with its `-wal`, `-shm` and journal sidecars and the `<databasePath>.provisioned` marker the node writes beside it, in restricted storage with its own backups. |
+| [`epochSeconds`](../packages/node/src/control-plane/types.ts)    | Optional clock override in epoch seconds. Leave it unset outside tests.                                                                                                                           |
+| [`sshEndpoint`](../packages/node/src/control-plane/types.ts)     | Returns the data-plane endpoint a client is told to connect to for a flavour.                                                                                                                     |
+| [`hostReport`](../packages/node/src/control-plane/types.ts)      | Reports the host's OS, architecture, CPU count, host identity and guard values in the offer.                                                                                                      |
+| [`initialDraining`](../packages/node/src/control-plane/types.ts) | Start the node draining. A draining node refuses new acquires. Use it for a controlled start during an upgrade.                                                                                   |
+| [`onLog`](../packages/node/src/control-plane/types.ts)           | Optional sink for schema-validated JSON log lines. Delivery is asynchronous and not awaited.                                                                                                      |
+| [`onDiagnostic`](../packages/node/src/control-plane/types.ts)    | Optional sink for node diagnostics such as a failed acquire rollback. Alert on it.                                                                                                                |
+| [`onWorkspaceAdopt`](../packages/node/src/node-service/types.ts) | Optional node-internal telemetry for workspace reuse. It is not a lease event and not part of the wire protocol.                                                                                  |
 
 ### Authentication and grants
 
@@ -65,6 +65,30 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | [`workspaceRetention`](../packages/node/src/node-service/types.ts)  | `retainS` and `minRetainS` in seconds, with `minRetainS` no greater than `retainS`. See [GC retention](#gc-retention). |
 | [`dependencyRetention`](../packages/node/src/node-service/types.ts) | Opt-in owner that removes claimed dependency-cache generations. Enable it only for an isolated cache.                  |
+| [`leaseRetentionDays`](../packages/node/src/node-service/types.ts)  | Positive integer days for ended lease history retention. Defaults to the environment setting, then off.                |
+
+Set `CELL_LEASE_RETENTION_DAYS=30` in the node process environment to opt in to lease history retention.
+Use a positive integer; **30 days** is the recommended starting point. Leave it unset to disable
+pruning by default; an explicitly empty value is invalid. Embedders can override the environment with the `leaseRetentionDays`
+service option.
+
+Each `service.control.sweep()` prunes a bounded number of pages. Startup can also prune a bounded
+number once the optional indexes exist; the first sweep builds them. That one-time build scans the
+existing lease and event history, so its cost grows with the retained backlog. The indexes are built
+as independent steps before page deletion, outside the pruning write transactions, and never block
+startup readiness. With retention off the node creates none of these objects. Retention does not schedule
+workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
+window has elapsed, and GC has proved that its workspace, staging residue, publish marker and
+applicable slot binding or hold are gone. A receipt that only records a missing tree is not proof.
+
+Retention deletes only a prefix of the node's event log. The first event at or after the cutoff,
+or the first event belonging to a lease that is not eligible, whichever comes first, sets the
+cursor floor. Everything from that event onward stays, even older events from reclaimed leases.
+A retained cursor replays without gaps. A pruned `lastEventId` returns `BAD_REQUEST`. An open
+stream terminates with the same code only when pruning removes an event visible to that stream's
+client after its position; pruning another client's events does not overtake it. Reconcile current
+lease state with `list` and subscribe without `lastEventId` for new events; this does not recover
+missed history.
 
 ### Transport limits and streams
 
@@ -124,7 +148,7 @@ These are the nested shapes the tables above only name. The source file for each
 
 1. Drain: start no new work on the old build. Have the operator drain the node (or restart it with `initialDraining`) and let running leases finish or expire. Check `health()`, which reports `draining` once the drain has taken effect, and the snapshot.
 2. Stop every writer: the service, the sweeper and any backup job.
-3. Take an offline, byte-for-byte copy of the whole state directory, including the lease database with its `-wal`, `-shm` and journal sidecars. Verify the copy and record which build it belongs to. The new build migrates the lease database in place on its first start, and the migration is forward-only, so this copy is the only schema-downgrade path.
+3. Take an offline, byte-for-byte copy of the whole state directory, including the lease database with its `-wal`, `-shm` and journal sidecars and its `.provisioned` marker. Verify the copy and record which build it belongs to. The new build migrates the lease database in place on its first start, and the migration is forward-only, so this copy is the only schema-downgrade path.
 4. Check out the new release and run `bun install`. Compare the new `NodeServiceDependencies` against your configuration: a new required key fails typecheck in the embedder.
 5. Start the node with its previous routing still disabled. Confirm startup recovery finished, `health()` reports `ready: true` (see [Reading health](#reading-health)), and the snapshot counters and phase timings are sane. Then enable traffic for a small cohort before the rest.
 
@@ -132,7 +156,7 @@ These are the nested shapes the tables above only name. The source file for each
 
 Switch the embedder's routing for new work back to the previous execution path first; cell never falls back to weaker isolation. Rolling back the binary is a different matter because the lease schema is forward-only. An older build refuses a migrated database with `schema-newer-than-build`, and `createNodeService` rejects, so neither transport starts.
 
-Do not delete the database to get past that refusal, and do not copy the pre-upgrade copy over current state: it is stale and can resurrect ended leases or free slots that were retired afterwards. Keep routing on the previous path, preserve the migrated state, and follow [rollback-and-dr.md](runbooks/rollback-and-dr.md) for a clean rebuild or, if sign-off makes it unavoidable, a serving downgrade. A serving downgrade requires invalidating every grant the restored image could revive, which means rotating the exec key and the control credentials as in the next sections.
+Do not delete the database to get past that refusal: a database that goes missing while its `.provisioned` marker remains, or an orphan sidecar without its database, is refused at startup (`LEASE_STORE_MISSING`, `LEASE_STORE_ORPHAN_SIDECAR`), but removing the marker too, losing the whole state directory or swapping in another valid database cannot be detected and needs external verification (see Known gaps in the runbook). Do not copy the pre-upgrade copy over current state: it is stale and can resurrect ended leases or free slots that were retired afterwards. Keep routing on the previous path, preserve the migrated state, and follow [rollback-and-dr.md](runbooks/rollback-and-dr.md) for a clean rebuild or, if sign-off makes it unavoidable, a serving downgrade. A serving downgrade requires invalidating every grant the restored image could revive, which means rotating the exec key and the control credentials as in the next sections.
 
 ## After an unclean restart
 

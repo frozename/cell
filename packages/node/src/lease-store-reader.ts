@@ -62,12 +62,7 @@ export function resolveCursor(db: Database, client: string, cursor: string): num
   return event === null ? undefined : parseEvent(event).id;
 }
 
-export function readEvents(
-  db: Database,
-  client: string,
-  afterId: number,
-  limit: number,
-): LeaseEvent[] {
+function eventPage(db: Database, client: string, afterId: number, limit: number): LeaseEvent[] {
   if (!isInteger(afterId) || afterId < 0) {
     throw new Error("Invalid lease event cursor");
   }
@@ -76,4 +71,42 @@ export function readEvents(
     .query("SELECT * FROM events WHERE client = ? AND id > ? ORDER BY id LIMIT ?")
     .all(client, afterId, limit)
     .map(parseEvent);
+}
+
+export class PrunedEventCursor extends Error {}
+
+function canReplay(db: Database, client: string, after: number, resume: boolean): boolean {
+  if (resume) return db.query("SELECT 1 FROM events WHERE id = ?").get(after) !== null;
+  // A cursorless subscription starts at the sequence tail, which may already
+  // have no row. It falls behind only if an event visible to its own client
+  // after that position was pruned. Retention creates the floor table before
+  // its first deletion, so its absence proves no deletion by this writer.
+  const first = db.query<{ id: number }, []>("SELECT id FROM events ORDER BY id LIMIT 1").get();
+  if (first !== null && first.id <= after + 1) return true;
+  const table = db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'event_cursor_floor'",
+    )
+    .get();
+  if (table === null) return true;
+  const floor = db
+    .query<{ id: number }, [string]>("SELECT id FROM event_cursor_floor WHERE client = ?")
+    .get(client);
+  return (floor?.id ?? 0) <= after;
+}
+
+export function readEvents(
+  db: Database,
+  client: string,
+  after: number,
+  limit: number,
+  resume?: boolean,
+): LeaseEvent[] {
+  if (resume === undefined) return eventPage(db, client, after, limit);
+  // Check the position and read the page from one snapshot, even if a different
+  // connection commits a retention batch in between.
+  return db.transaction(() => {
+    if (!canReplay(db, client, after, resume)) throw new PrunedEventCursor();
+    return eventPage(db, client, after, limit);
+  })();
 }

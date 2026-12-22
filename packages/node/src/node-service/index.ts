@@ -8,6 +8,7 @@ import { handleDataPlane } from "../data-plane/index.js";
 import { createDependencyCollection } from "../dependency-collection.js";
 import { createNodeLogger } from "../lease-journal.js";
 import { LeaseStore } from "../lease-store.js";
+import { resolveLeaseRetentionDays } from "../retention.js";
 import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
 import { createHealth, provisionableBackend } from "./health.js";
@@ -126,9 +127,75 @@ async function reconcileStartup(
   return startupLive;
 }
 
+function serviceDataPlane(
+  deps: NodeServiceDependencies,
+  store: LeaseStore,
+  registry: RuntimeRegistry,
+  context: {
+    now: () => number;
+    activities: Activities;
+    signal: AbortSignal;
+    transitions: ReturnType<typeof createControlPlaneWithStore>["transitions"];
+    logger: ReturnType<typeof openObservedStore>["logger"];
+    observations: ReturnType<typeof openObservedStore>["observations"];
+    reclaimProofs: boolean;
+  },
+): DataPlaneDependencies {
+  const { now, activities, signal, transitions, logger, observations } = context;
+  return {
+    node: deps.node,
+    execTokenKey: new Uint8Array(deps.execTokenKey),
+    now,
+    hasMaintenanceGrant: deps.hasMaintenanceGrant.bind(deps),
+    handlers: createHandlers(
+      deps,
+      store,
+      registry,
+      (event) => {
+        logger.event(event);
+        transitions([event]);
+      },
+      context.reclaimProofs,
+    ),
+    observeRejection: (counter): void => {
+      observations.increment(counter);
+    },
+    leaseStore: createLeaseStoreAdapter(deps, store, registry, activities, transitions, signal),
+    ...dataPlaneFlowLimits(deps),
+  };
+}
+
+async function recoverServiceState(
+  deps: NodeServiceDependencies,
+  store: LeaseStore,
+  observations: ReturnType<typeof openObservedStore>["observations"],
+  context: {
+    startupLive: ReadonlySet<string>;
+    retentionDays: number | undefined;
+    now: () => number;
+    signal: AbortSignal;
+  },
+): Promise<void> {
+  const { startupLive, retentionDays, now, signal } = context;
+  const recovered = observations.start("workspaceRecovery");
+  await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
+  recovered();
+  countOrphanUnits(startupLive, store, observations);
+  if (retentionDays !== undefined) {
+    await store.lifecycleRetention.prune(
+      retentionDays,
+      now(),
+      (id) => startupLive.has(id),
+      signal,
+      true,
+    );
+  }
+}
+
 /** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
+  const retentionDays = resolveLeaseRetentionDays(deps.leaseRetentionDays);
   const closing = new AbortController();
   const activities = new Activities();
   const admission = serviceAdmission(deps);
@@ -165,37 +232,37 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       plane,
       transitions,
       catalogue,
+      wakeEvents,
       closed: controlClosed,
     } = createControlPlaneWithStore(controlDeps, store, logger, undefined, () =>
       inventory.reconcile(),
     );
-    const data: DataPlaneDependencies = {
-      node: deps.node,
-      execTokenKey: new Uint8Array(deps.execTokenKey),
+    const data = serviceDataPlane(deps, store, registry, {
       now,
-      hasMaintenanceGrant: deps.hasMaintenanceGrant.bind(deps),
-      handlers: createHandlers(deps, store, registry, (event) => {
-        logger.event(event);
-        transitions([event]);
-      }),
-      observeRejection: (counter) => {
-        observations.increment(counter);
-      },
-      leaseStore: createLeaseStoreAdapter(
-        deps,
-        store,
-        registry,
-        activities,
-        transitions,
-        closing.signal,
-      ),
-      ...dataPlaneFlowLimits(deps),
-    };
-    const recovered = observations.start("workspaceRecovery");
-    await store.recoverWorkspaces((lease) => resolveLeaseBackend(deps, lease));
-    recovered();
-    countOrphanUnits(startupLive, store, observations);
+      activities,
+      signal: closing.signal,
+      transitions,
+      logger,
+      observations,
+      reclaimProofs: retentionDays !== undefined,
+    });
+    await recoverServiceState(deps, store, observations, {
+      startupLive,
+      retentionDays,
+      now,
+      signal: closing.signal,
+    });
     let closed: Promise<void> | undefined;
+    let pruning: Promise<void> | undefined;
+    async function prune(): Promise<void> {
+      if (retentionDays === undefined || closing.signal.aborted) return;
+      await (pruning ??= store.lifecycleRetention
+        .prune(retentionDays, now(), (id) => activities.has(id), closing.signal)
+        .finally(() => {
+          wakeEvents();
+          pruning = undefined;
+        }));
+    }
     async function close(): Promise<void> {
       const stopped = observations.start("shutdown");
       closing.abort();
@@ -205,6 +272,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         store.recordStoppedUnits(units);
       } finally {
         await collection?.settled();
+        await pruning?.catch(() => undefined);
         store.close();
         stopped();
       }
@@ -216,6 +284,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
           const done = observations.start("sweep");
           try {
             await plane.sweep();
+            await prune();
           } finally {
             done();
           }

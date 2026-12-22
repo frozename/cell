@@ -101,6 +101,15 @@ export interface IsolationBackend {
    * its own removal never runs. Idempotent; resolves when nothing is left.
    */
   sweepWorkspaceStage?(leaseId: string): Promise<void>;
+  /**
+   * Lifecycle-retention proof that no workspace artifact remains for an ended lease:
+   * sweep this lease id's staging residue and publish marker in every slot it can have
+   * occupied, release only slot state whose tree or quarantined tree is already absent,
+   * and resolve only after positively confirming that neither a binding nor a quarantine
+   * hold remains. Never remove a tree. This proof is separate from ordinary reclamation;
+   * rejection means only that retention cannot prune the lease yet.
+   */
+  proveWorkspaceReclaim?(leaseId: string): Promise<void>;
 }
 
 /**

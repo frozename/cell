@@ -64,21 +64,20 @@ import {
   safeLeaseName,
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
-import { workspaceMarkerAction } from "./workspace-helper-process.js";
 import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
 import {
   adoptWorkspaceTree,
   forgetUnlessQuarantined,
+  proveWorkspaceReclaim,
   reclaimStaleSlotBinding,
   removeQuarantinedTreeAction,
 } from "./workspace-slot-adoption.js";
 import {
   bindLeaseSlot,
-  slotTreePosition,
   slotWorkspacePath,
-  workspaceTreeParent,
+  workspaceRemovalLayout,
 } from "./workspace-slot-bindings.js";
 import { WorkspaceSlots } from "./workspace-slots.js";
 
@@ -170,7 +169,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.run,
       options.workspaceGcTimeoutMs,
       internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
-      (leaseId) => slotTreePosition(this.slots, this.workspaceRoot, leaseId),
+      workspaceRemovalLayout(() => this.slots, this.workspaceRoot),
     );
     // The slot pool is built after the removal machinery so a legacy bindings record — one
     // written before holds existed — can migrate on read: a binding whose lease has a tree
@@ -718,17 +717,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     return await this.lifecycle.stopInvocation(leaseId, execId);
   }
   async hasUnfinishedWorkspacePublish(leaseId: string): Promise<boolean> {
-    const parent = await workspaceTreeParent(this.slots, this.workspaceRoot, leaseId);
-    // A lease without a slot tree has no staging area, so nothing can be pending in it.
-    if (parent === undefined) return false;
-    const command = (argv: readonly string[]): CommandRequest => this.base(argv);
-    return await workspaceMarkerAction(
-      this.helperLauncher,
-      "pending",
-      parent,
+    return await this.workspaceRemoval.hasUnfinishedPublish(
       leaseId,
-      command,
-      this.run,
       this.workspaceStagingTimeoutMs,
     );
   }
@@ -799,6 +789,14 @@ export class LinuxContainerBackend implements IsolationBackend {
     // sweep reclaims its binding when the tree is proven absent and nothing is parked under
     // quarantine for it, so a binding whose lease never returns cannot hold its slot forever.
     await reclaimStaleSlotBinding(this.slots, this.workspaceRemoval, leaseId);
+  }
+  async proveWorkspaceReclaim(leaseId: string): Promise<void> {
+    await proveWorkspaceReclaim(
+      this.slots,
+      this.workspaceRemoval,
+      this.workspaceStagingTimeoutMs,
+      leaseId,
+    );
   }
   async cleanup(leaseId: string): Promise<void> {
     await this.releaseUnit(leaseId);

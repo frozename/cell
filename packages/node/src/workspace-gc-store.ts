@@ -12,6 +12,7 @@ import {
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate } from "./lease-transactions.js";
+import { CREATE_RECLAIM_PROOF_TABLE, neverProvisionedLease } from "./workspace-reclaim-proof.js";
 
 export type GcScope = { readonly client: string | null; readonly retainS: number };
 export type Position = { readonly endedAtS: number; readonly id: string };
@@ -19,6 +20,9 @@ type Receipt =
   | { readonly state: "claimed" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
 export type GcCandidate = Position & { readonly lease: StoredLease; readonly receipt: Receipt };
+export type ReclaimProofCandidate = Position & {
+  readonly lease: StoredLease;
+};
 type Claim = GcCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
@@ -99,6 +103,24 @@ export const FORGET_MANIFEST = `DELETE FROM workspaces WHERE leaseId = $id
 const MARK_ABSENT = `INSERT INTO workspace_gc (leaseId, state, atS) VALUES ($id, 'absent', $now)
   ON CONFLICT (leaseId) DO NOTHING`;
 
+// The artifact proof is separate from the tree receipt: only the dedicated retention-proof
+// operation writes it. Retention alone interprets it; GC receipts and replies keep their
+// existing meaning.
+const RECLAIM_PROOF = `
+  l.state IN ('released', 'expired', 'preempted')
+  AND l.cleanupPending = 0
+  AND ($client IS NULL OR l.client = $client)
+  AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
+  AND ${noInflightMove("l.id, l.movedTo")}
+  AND NOT ${LEGACY_BLOCKER}
+  AND NOT EXISTS (SELECT 1 FROM workspace_reclaim_proof AS p WHERE p.leaseId = l.id)
+  AND (EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id
+      AND g.state IN ('reaped', 'absent'))
+    OR (NOT EXISTS (SELECT 1 FROM workspace_gc AS g WHERE g.leaseId = l.id)
+      AND ${neverProvisionedLease("l")}))`;
+const MARK_RECLAIM_PROVEN = `INSERT INTO workspace_reclaim_proof (leaseId, atS) VALUES (?, ?)
+  ON CONFLICT (leaseId) DO NOTHING`;
+
 /** Failed purge passes before a quarantined tree is parked as stuck. */
 export const PURGE_ATTEMPT_CAP = 5;
 /** A parked row is retried at most once per this many seconds. */
@@ -151,6 +173,44 @@ export class WorkspaceGcStore {
 
   setOwned(id: string, owned: boolean): void {
     this.db.run("UPDATE leases SET workspaceOwned = ? WHERE id = ?", [owned ? 1 : 0, id]);
+  }
+
+  /** Create the optional proof table only when lifecycle retention opted in to proof collection. */
+  ensureReclaimProofs(): void {
+    this.db.run(CREATE_RECLAIM_PROOF_TABLE);
+  }
+
+  /** The next lease whose terminal tree outcome still lacks a durable all-slot artifact proof. */
+  nextReclaimProof(scope: GcScope, after: Position | undefined): ReclaimProofCandidate | undefined {
+    const row = this.db
+      .query<Record<string, unknown>, Params>(
+        `SELECT l.* FROM leases AS l WHERE ${RECLAIM_PROOF}
+          AND (l.endedAtS, l.id) > ($end, $after)
+        ORDER BY l.endedAtS, l.id LIMIT 1`,
+      )
+      .get({ ...scope, now: this.clock(), ...cursor(after) });
+    if (row === null) return undefined;
+    const lease = parseLease(row);
+    return {
+      id: lease.id,
+      endedAtS: endedAt(row),
+      lease,
+    };
+  }
+
+  /** Persist a successful artifact sweep after rechecking that the lease still needs it. */
+  recordReclaimProof(id: string, scope: GcScope): boolean {
+    return immediate(this.db, () => {
+      const now = this.clock();
+      const current = this.db
+        .query<Record<string, unknown>, Params>(
+          `SELECT 1 FROM leases AS l WHERE l.id = $id AND ${RECLAIM_PROOF}`,
+        )
+        .get({ ...scope, now, id });
+      if (current === null) return false;
+      this.db.run(MARK_RECLAIM_PROVEN, [id, now]);
+      return true;
+    });
   }
 
   claimRetained(scope: GcScope, after: Position | undefined): Claim {
@@ -232,12 +292,13 @@ export class WorkspaceGcStore {
 
   /** Credit the remainder only on its removing -> reaped transition. */
   finishRemainder(id: string): WorkspaceTreeUsage | undefined {
+    const now = this.clock();
     const row = this.db
       .query<Omit<RawReceipt, "state">, [number, string]>(
         `UPDATE workspace_remainder SET state = 'reaped', atS = ?
         WHERE leaseId = ? AND state = 'removing' RETURNING bytes, inodes`,
       )
-      .get(this.clock(), id);
+      .get(now, id);
     return row === null ? undefined : decodeUsage(row);
   }
 

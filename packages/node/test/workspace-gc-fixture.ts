@@ -28,7 +28,10 @@ export type Backend = Required<
 > &
   Pick<
     IsolationBackend,
-    "measureQuarantinedTree" | "removeQuarantinedTree" | "sweepWorkspaceStage"
+    | "measureQuarantinedTree"
+    | "removeQuarantinedTree"
+    | "sweepWorkspaceStage"
+    | "proveWorkspaceReclaim"
   >;
 export type GcFixture = Disposable & {
   readonly path: string;
@@ -82,6 +85,10 @@ export function fixture(): GcFixture {
       return Promise.resolve();
     },
     sweepWorkspaceStage(id: string): Promise<void> {
+      sweeps.push(id);
+      return Promise.resolve();
+    },
+    proveWorkspaceReclaim(id: string): Promise<void> {
       sweeps.push(id);
       return Promise.resolve();
     },

@@ -63,6 +63,7 @@ import {
 } from "./lease-store-types.js";
 import { immediate } from "./lease-transactions.js";
 import { LeaseWorkspaceStore, type ResolveBackend } from "./lease-workspace-store.js";
+import { LifecycleRetentionStore } from "./retention.js";
 import { WorkspaceGcStore } from "./workspace-gc-store.js";
 import { WorkspaceReuseStore } from "./workspace-reuse-store.js";
 
@@ -71,6 +72,7 @@ export type { AcquireLeaseInput, PoolLimits, PoolRefusal } from "./lease-store-t
 export class LeaseStore {
   readonly activity: LeaseActivityStore;
   readonly workspaceGc: WorkspaceGcStore;
+  readonly lifecycleRetention: LifecycleRetentionStore;
   readonly dependencyCache: SqliteDependencyCacheStore;
   private readonly db: Database;
   private readonly clock: () => number;
@@ -88,6 +90,7 @@ export class LeaseStore {
     this.db = openLeaseDatabase(path);
     try {
       this.workspaceGc = new WorkspaceGcStore(this.db, () => this.now());
+      this.lifecycleRetention = new LifecycleRetentionStore(this.db);
       this.dependencyCache = new SqliteDependencyCacheStore(this.db);
       this.workspaces = new LeaseWorkspaceStore(
         this.db,
@@ -307,9 +310,7 @@ export class LeaseStore {
     positive(ttlS, "ttlS");
     return this.mutate<Renewal>(client, (now, events) => {
       const lease = optionalLease(this.db.query("SELECT * FROM leases WHERE id = ?").get(id));
-      if (lease === null) {
-        return { kind: "unknown" };
-      }
+      if (lease === null) return { kind: "unknown" };
       if (lease.client !== client) {
         return { kind: "not-owned" };
       }
@@ -511,8 +512,8 @@ export class LeaseStore {
   }
 
   /** Internal outbox paging includes bookkeeping events and must not be exposed as-is. */
-  readEvents(client: string, afterId: number, limit: number): LeaseEvent[] {
-    return readEvents(this.db, client, afterId, limit);
+  readEvents(client: string, afterId: number, limit: number, resume?: boolean): LeaseEvent[] {
+    return readEvents(this.db, client, afterId, limit, resume);
   }
 
   beginActivity(id: string, client: string): Changed {
