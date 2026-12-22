@@ -32,6 +32,7 @@ test("a clear timeout after commit leaves the lease usable", async () => {
         assertAvailable: () => {
           if (retired) throw new Error("slot must be retired");
         },
+        workloadProvenStopped: () => false,
         retire: () => {
           retired = true;
         },

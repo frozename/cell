@@ -97,6 +97,7 @@ interface WorkspaceLeaseControls {
   readonly workspace: string;
   readonly gate: WorkspaceBatchGate;
   readonly assertAvailable: () => void;
+  readonly workloadProvenStopped: () => boolean;
   readonly retire: () => void;
   readonly managedViews: () => readonly string[];
   readonly command: (argv: readonly string[]) => CommandRequest;
@@ -162,6 +163,48 @@ export function linuxWorkspaceApplier(
   };
 }
 
+interface BatchProgress {
+  unfinished: boolean;
+  helperFinished: boolean;
+}
+
+async function publishBatch(
+  controls: WorkspaceLeaseControls,
+  batch: WorkspaceUpload,
+  changes: boolean,
+  signal: AbortSignal,
+  prepare: PrepareWorkspacePublication | undefined,
+  progress: BatchProgress,
+): Promise<void> {
+  const { leaseId, workspace, command, timeoutMs } = controls;
+  let transaction: Awaited<ReturnType<PrepareWorkspacePublication>> | undefined;
+  if (changes) {
+    const action = prepare === undefined ? "apply" : "publish";
+    const request = command(helperArguments(controls.launcher, action, workspace, leaseId));
+    transaction = await applyWithSweep(controls, request, batch, signal, prepare);
+    progress.helperFinished = true;
+  } else if (prepare !== undefined) {
+    transaction = await prepare(signal);
+    if (!transaction.admit()) throw new SyncLeaseInvalid();
+  }
+  checkWorkspaceLease(signal);
+  if (transaction !== undefined) await untilWorkspaceAbort(signal, transaction.commit(signal));
+  progress.unfinished = false;
+  if (changes && prepare !== undefined) {
+    await workspaceMarkerAction(
+      controls.launcher,
+      "clear",
+      dirname(workspace),
+      leaseId,
+      command,
+      controls.run,
+      timeoutMs,
+    ).catch((error: unknown) => {
+      console.error("workspace marker cleanup failed", error);
+    });
+  }
+}
+
 async function pausedBatch(
   controls: WorkspaceLeaseControls,
   batch: WorkspaceUpload,
@@ -169,9 +212,7 @@ async function pausedBatch(
   signal: AbortSignal,
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<void> {
-  const { leaseId, workspace, command, timeoutMs } = controls;
-  let unfinished = false;
-  let helperFinished = false;
+  const progress: BatchProgress = { unfinished: false, helperFinished: false };
   const guarded: PrepareWorkspacePublication | undefined =
     prepare === undefined
       ? undefined
@@ -180,44 +221,28 @@ async function pausedBatch(
           return {
             ...transaction,
             admit: (): boolean => {
-              unfinished = transaction.admit();
-              return unfinished;
+              progress.unfinished = transaction.admit();
+              return progress.unfinished;
             },
           };
         };
-  await whilePaused(
-    (action) => changePause(controls, action),
-    async () => {
-      let transaction: Awaited<ReturnType<PrepareWorkspacePublication>> | undefined;
-      if (changes) {
-        const action = guarded === undefined ? "apply" : "publish";
-        const request = command(helperArguments(controls.launcher, action, workspace, leaseId));
-        transaction = await applyWithSweep(controls, request, batch, signal, guarded);
-        helperFinished = true;
-      } else if (guarded !== undefined) {
-        transaction = await guarded(signal);
-        if (!transaction.admit()) throw new SyncLeaseInvalid();
-      }
-      checkWorkspaceLease(signal);
-      if (transaction !== undefined) await untilWorkspaceAbort(signal, transaction.commit(signal));
-      unfinished = false;
-      if (changes && guarded !== undefined) {
-        await workspaceMarkerAction(
-          controls.launcher,
-          "clear",
-          dirname(workspace),
-          leaseId,
-          command,
-          controls.run,
-          timeoutMs,
-        ).catch((error: unknown) => {
-          console.error("workspace marker cleanup failed", error);
-        });
-      }
-    },
-    () => !unfinished || !helperFinished,
-  ).catch((error: unknown) => {
-    if ((unfinished && helperFinished) || error instanceof WorkspaceHelperUnproven)
+  const publish = async (): Promise<void> => {
+    await publishBatch(controls, batch, changes, signal, guarded, progress);
+  };
+  // The proof is sampled only after gate.apply owns the lease: a later exec cannot launch,
+  // and one already pending or not yet reaped makes the predicate fail closed.
+  const applied = controls.workloadProvenStopped()
+    ? publish()
+    : whilePaused(
+        (action) => changePause(controls, action),
+        publish,
+        () => !progress.unfinished || !progress.helperFinished,
+      );
+  await applied.catch((error: unknown) => {
+    if (
+      (progress.unfinished && progress.helperFinished) ||
+      error instanceof WorkspaceHelperUnproven
+    )
       controls.retire();
     throw error;
   });
