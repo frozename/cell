@@ -206,3 +206,118 @@ test("with the default sink and the variable unset nothing is written", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+interface FakeHelper {
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+}
+
+/** A fake clock that advances by one per reading, so every phase has a distinct time. */
+function steppingClock(): () => number {
+  let tick = 0;
+  return (): number => tick++;
+}
+
+async function observedFake(
+  child: FakeHelper,
+  drive: (done: Promise<HelperTiming>, child: FakeHelper) => Promise<void>,
+): Promise<HelperTiming> {
+  const done = Promise.withResolvers<HelperTiming>();
+  const launcher = withHelperTimings(
+    { argv: () => ["fake", "helper"] },
+    (timing) => {
+      done.resolve(timing);
+    },
+    steppingClock(),
+  );
+  const argv = launcher.argv("workspace", "inspect", []);
+  const spawned = timedHelperSpawn(argv, () => child);
+  await drive(done.promise, spawned);
+  return await done.promise;
+}
+
+// Kills: draining the child's stdout through a second reader (tee), which pulls with nobody reading and bypasses the caller's cap.
+test("stdout is read only when the caller reads, and a cancel reaches the child's stream", async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const stdout = new ReadableStream<Uint8Array>(
+    {
+      pull: (controller): void => {
+        pulls++;
+        controller.enqueue(new Uint8Array([pulls]));
+      },
+      cancel: (): void => {
+        cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const launcher = withHelperTimings({ argv: () => ["fake", "helper"] }, () => undefined);
+  const child = timedHelperSpawn(launcher.argv("workspace", "inspect", []), () => ({
+    stdout,
+    exited: new Promise<number>(() => undefined),
+  }));
+  await Bun.sleep(30);
+  expect(pulls).toBe(0);
+  const reader = child.stdout.getReader();
+  expect((await reader.read()).value).toEqual(new Uint8Array([1]));
+  expect(pulls).toBe(1);
+  await Bun.sleep(30);
+  expect(pulls).toBe(1);
+  await reader.cancel();
+  expect(cancelled).toBe(true);
+});
+
+// Kills: counting a byte the caller reads after the exit as the first byte, or dropping it instead of reporting it apart.
+test("a byte read after the exit is a post-exit observation, not the first byte", async () => {
+  let enqueue: (bytes: Uint8Array) => void = () => undefined;
+  const exited = Promise.withResolvers<number>();
+  const stdout = new ReadableStream<Uint8Array>({
+    start: (controller): void => {
+      enqueue = (bytes): void => {
+        controller.enqueue(bytes);
+      };
+    },
+  });
+  const timing = await observedFake({ stdout, exited: exited.promise }, async (_, child) => {
+    exited.resolve(0);
+    await Bun.sleep(10);
+    const reader = child.stdout.getReader();
+    const read = reader.read();
+    enqueue(new Uint8Array([1]));
+    await read;
+  });
+  expect(timing.firstByteMs).toBeNull();
+  expect(timing.postExitFirstByteMs).not.toBeNull();
+  expect(timing.postExitFirstByteMs ?? Number.NaN).toBeGreaterThan(timing.exitMs);
+});
+
+// Kills: a byte read before the exit being reported as post-exit, or a later byte replacing the first.
+test("a byte read before the exit is the first byte and later bytes add nothing", async () => {
+  const exited = Promise.withResolvers<number>();
+  const stdout = new ReadableStream<Uint8Array>({
+    start: (controller): void => {
+      controller.enqueue(new Uint8Array([1]));
+      controller.enqueue(new Uint8Array([2]));
+      controller.close();
+    },
+  });
+  const timing = await observedFake({ stdout, exited: exited.promise }, async (_, child) => {
+    const reader = child.stdout.getReader();
+    await reader.read();
+    exited.resolve(0);
+    await Bun.sleep(10);
+    await reader.read();
+  });
+  expect(timing.firstByteMs).not.toBeNull();
+  expect(timing.postExitFirstByteMs).toBeNull();
+  expect(timing.firstByteMs ?? Number.NaN).toBeLessThan(timing.exitMs);
+});
+
+// Kills: a real child that keeps stdout open past its exit having that late byte counted as start-up.
+test("a real child that holds stdout after it exits reports no first byte before the exit", async () => {
+  const { timing, stdout } = await timedRun("(sleep 0.02; printf late) & exit 0");
+  expect(stdout).toBe("late");
+  expect(timing.firstByteMs ?? timing.postExitFirstByteMs).not.toBeNull();
+  if (timing.firstByteMs !== null) expect(timing.firstByteMs).toBeLessThan(timing.exitMs);
+});
