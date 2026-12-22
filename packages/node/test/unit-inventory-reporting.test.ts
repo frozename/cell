@@ -185,6 +185,42 @@ test("a shielded orphan's reclaim retry does not suppress inventory evidence", a
   store.close();
 });
 
+// Kills: dropping a backend's reclaim retry mark when the last unconfirmed lease row is reconciled.
+test("a marked backend is retried after its last row clears", async (): Promise<void> => {
+  const store = new LeaseStore(":memory:", () => 100);
+  seedLease(store, true, "unrelated");
+  let reclaims = 0;
+  const skipped = Object.assign(
+    new AggregateError(
+      [new Error("Orphan dependency fetch removal skipped before dispatch: cell.fetch-shielded")],
+      "Orphan dependency fetch removal could not be proven",
+    ),
+    { inventoryEvidenceUsable: true },
+  );
+  const resolved = backend(
+    (): Promise<void> => {
+      reclaims += 1;
+      return reclaims === 1 ? Promise.reject(skipped) : Promise.resolve();
+    },
+    (): Promise<ReadonlySet<string>> => Promise.resolve(new Set<string>()),
+  );
+  const inventory = unitInventory(
+    dependencies({ resolveBackend: (): IsolationBackend => resolved }),
+    store,
+    () => 200,
+    60,
+    10,
+  );
+  await inventory.reconcile(true);
+  expect(reclaims).toBe(1);
+  expect(inventory.unconfirmed.has("unrelated")).toBe(false);
+  await inventory.reconcile();
+  expect(reclaims).toBe(2);
+  await inventory.reconcile();
+  expect(reclaims).toBe(2);
+  store.close();
+});
+
 // Kills: accepting inventory evidence from a backend whose orphan reclamation ran but failed.
 test("an unproven orphan reclaim keeps inventory evidence inconclusive", async (): Promise<void> => {
   const store = new LeaseStore(":memory:", () => 100);

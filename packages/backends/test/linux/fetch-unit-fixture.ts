@@ -46,6 +46,7 @@ interface Script {
   readonly runRemove?: (command: CommandRequest) => Promise<CommandResult>;
   readonly runVolume?: (command: CommandRequest) => Promise<CommandResult>;
   readonly removeStage?: (staging: string) => Promise<void>;
+  readonly removalWaitMs?: number;
 }
 
 function result(patch: Partial<CommandResult> = {}): CommandResult {
@@ -105,7 +106,11 @@ function fetchLease(parts: FetchLeaseParts): FetchLease {
       (await removeDependencyFetchContainer(commands, unit)).state === "removed"
         ? "removed"
         : "unproven",
-    createFetchUnit: (_id, create): Promise<CommandResult> => create(() => undefined),
+    createFetchUnit: (_id, create): Promise<CommandResult> =>
+      create(
+        () => undefined,
+        () => undefined,
+      ),
     async endFetch(): Promise<void> {
       lifecycle.push("end");
       await removeFetchUnit();
@@ -197,6 +202,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
     teardown: new LeaseTeardown(),
     workspaceGate: new WorkspaceBatchGate(),
     cancelWorkspaceBatch: (): Promise<void> => Promise.resolve(),
+    ...(script.removalWaitMs === undefined ? {} : { fetchRemovalWaitMs: script.removalWaitMs }),
   });
   const unit = new FetchUnit({
     commands,

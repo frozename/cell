@@ -147,11 +147,10 @@ async function backendInventories(
   observeStartupLive: ObserveLive | undefined,
 ): Promise<ReadonlyMap<string, Evidence>> {
   const owners = inventoryOwners(deps, orphans);
-  const backends = [
-    ...new Set(
-      [...owners.values()].flatMap((owner) => ("backend" in owner ? [owner.backend] : [])),
-    ),
-  ];
+  const ownedBackends = [...owners.values()].flatMap((owner) =>
+    "backend" in owner ? [owner.backend] : [],
+  );
+  const backends = [...new Set([...ownedBackends, ...reclaimRetries])];
   const entries = await Promise.all(
     backends.map(async (backend) => {
       const reclaim = startup || reclaimRetries.has(backend);
@@ -256,7 +255,12 @@ export function unitInventory(
   }
 
   async function reconcile(startup = false, observeStartupLive?: ObserveLive): Promise<boolean> {
-    if (orphans.size === 0 && (!startup || deps.liveLeaseIds === undefined)) return false;
+    if (
+      orphans.size === 0 &&
+      reclaimRetries.size === 0 &&
+      (!startup || deps.liveLeaseIds === undefined)
+    )
+      return false;
     // The inventory observes Podman when discovery starts, not when a slow listing returns.
     const observedAtS = now();
     if (deps.liveLeaseIds !== undefined) {

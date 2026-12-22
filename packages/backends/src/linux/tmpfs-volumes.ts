@@ -117,7 +117,15 @@ function alreadyExists(result: CommandResult): boolean {
 }
 
 /** Removes one volume; returns the failed removal, or undefined once the volume is gone. */
-async function removeVolume(
+async function removeVolume(commands: Commands, name: string): Promise<CommandResult | undefined> {
+  const removed = await commands.run(
+    commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  return removed.code !== 0 && !(settled(removed) && missingVolume(removed)) ? removed : undefined;
+}
+
+/** Removes one fetch volume; a timed-out child must prove its exit before the name is reused. */
+async function removeVolumeWithExitProof(
   commands: Commands,
   name: string,
 ): Promise<ExitProvenCommandResult | undefined> {
@@ -139,6 +147,23 @@ async function removeVolume(
 export async function removeSandboxTmpfsVolumes(
   commands: Commands,
   container: string,
+): Promise<CommandResult | undefined> {
+  const names = SANDBOX_TMPFS_MOUNTS.map(({ suffix }) => `${container}-${suffix}`);
+  const both = await commands.run(
+    commands.base(["volume", "remove", ...names], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  if (both.code === 0 && settled(both)) return undefined;
+  for (const name of names) {
+    const failed = await removeVolume(commands, name);
+    if (failed !== undefined) return failed;
+  }
+  return undefined;
+}
+
+/** The fetch-unit removal policy: never run a second removal while an earlier child is unproven. */
+export async function removeFetchSandboxTmpfsVolumes(
+  commands: Commands,
+  container: string,
 ): Promise<ExitProvenCommandResult | undefined> {
   const names = SANDBOX_TMPFS_MOUNTS.map(({ suffix }) => `${container}-${suffix}`);
   const both = await runCommandWithExitProof(
@@ -148,11 +173,13 @@ export async function removeSandboxTmpfsVolumes(
   if (!both.exitProven) return both;
   if (both.code === 0 && settled(both)) return undefined;
   for (const name of names) {
-    const failed = await removeVolume(commands, name);
+    const failed = await removeVolumeWithExitProof(commands, name);
     if (failed !== undefined) return failed;
   }
   return undefined;
 }
+
+type VolumeRemover = (commands: Commands, name: string) => Promise<CommandResult | undefined>;
 
 /**
  * Creates a unit's tmpfs volumes before the unit itself. A volume left behind by an earlier unit
@@ -161,11 +188,48 @@ export async function removeSandboxTmpfsVolumes(
  * volumes pays for no removal. Returns the first failed command, or undefined when both volumes
  * exist with the requested limits.
  */
-export async function createSandboxTmpfsVolumes(
+export function createSandboxTmpfsVolumes(
   commands: Commands,
   container: string,
   limits: Resources,
   extras?: Partial<CommandRequest>,
+): Promise<CommandResult | undefined> {
+  return createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, removeVolume);
+}
+
+/**
+ * The fetch-unit create policy. Its rollback removals can race the next fill of the same lease, so
+ * every unproven rollback child is reported to the lifecycle instead of only logged.
+ */
+export function createFetchSandboxTmpfsVolumes(
+  commands: Commands,
+  container: string,
+  limits: Resources,
+  extras: Partial<CommandRequest> | undefined,
+  trackRemovalExit: (exit: Promise<number> | undefined) => void,
+): Promise<CommandResult | undefined> {
+  const remove = async (
+    removalCommands: Commands,
+    name: string,
+  ): Promise<CommandResult | undefined> => {
+    try {
+      const failed = await removeVolumeWithExitProof(removalCommands, name);
+      if (failed !== undefined && !failed.exitProven) trackRemovalExit(failed.exit);
+      return failed;
+    } catch (error) {
+      trackRemovalExit(undefined);
+      throw error;
+    }
+  };
+  return createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, remove);
+}
+
+async function createSandboxTmpfsVolumesWithRemover(
+  commands: Commands,
+  container: string,
+  limits: Resources,
+  extras: Partial<CommandRequest> | undefined,
+  remove: VolumeRemover,
 ): Promise<CommandResult | undefined> {
   const volumes = sandboxTmpfsVolumes(container, limits);
   const argvs = volumes.map(tmpfsVolumeCreateArgv);
@@ -176,9 +240,9 @@ export async function createSandboxTmpfsVolumes(
     const name = volumes[index]?.name ?? "";
     let result = await create(argv);
     if (result.code !== 0 && alreadyExists(result)) {
-      const stale = await removeVolume(commands, name);
+      const stale = await remove(commands, name);
       if (stale !== undefined) {
-        await removeCreatedVolumes(commands, created);
+        await removeCreatedVolumes(commands, created, remove);
         return stale;
       }
       result = await create(argv);
@@ -186,7 +250,7 @@ export async function createSandboxTmpfsVolumes(
     if (result.code !== 0 || result.timedOut) {
       // Remove only the volumes this call created: a failed create may have lost a race for the
       // name, and that volume belongs to whoever won it.
-      await removeCreatedVolumes(commands, created);
+      await removeCreatedVolumes(commands, created, remove);
       return result;
     }
     created.push(name);
@@ -194,10 +258,14 @@ export async function createSandboxTmpfsVolumes(
   return undefined;
 }
 
-async function removeCreatedVolumes(commands: Commands, names: readonly string[]): Promise<void> {
+async function removeCreatedVolumes(
+  commands: Commands,
+  names: readonly string[],
+  remove: VolumeRemover,
+): Promise<void> {
   for (const name of names) {
     try {
-      if ((await removeVolume(commands, name)) !== undefined)
+      if ((await remove(commands, name)) !== undefined)
         console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
     } catch {
       console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
@@ -231,13 +299,13 @@ export type OrphanVolumeRemoval = "removed" | "failed" | "skipped";
 export type OrphanVolumeRemover = (
   name: string,
   unit: string,
-  remove: () => Promise<ExitProvenCommandResult | undefined>,
+  remove: () => Promise<CommandResult | undefined>,
 ) => Promise<OrphanVolumeRemoval>;
 
 async function removeSweepVolume(
   _name: string,
   _unit: string,
-  remove: () => Promise<ExitProvenCommandResult | undefined>,
+  remove: () => Promise<CommandResult | undefined>,
 ): Promise<OrphanVolumeRemoval> {
   return (await remove()) === undefined ? "removed" : "failed";
 }
@@ -268,7 +336,11 @@ export async function sweepOrphanSandboxVolumes(
     const trimmed = name.trim();
     const unit = sandboxVolumeUnit(trimmed);
     if (unit === undefined || inUse(unit)) continue;
-    const outcome = await removeOrphan(trimmed, unit, () => removeVolume(commands, trimmed));
+    const outcome = await removeOrphan(trimmed, unit, () =>
+      unit.startsWith(FETCH_UNIT_PREFIX)
+        ? removeVolumeWithExitProof(commands, trimmed)
+        : removeVolume(commands, trimmed),
+    );
     if (outcome === "removed") removed.push(trimmed);
     if (outcome === "failed") failed.push(trimmed);
   }

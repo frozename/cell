@@ -339,3 +339,15 @@ test("the guide explains the immediate queue-full refusal and links §3.4", () =
   }
   expect(contract).toContain("\n### 3.4 Refusal reasons\n");
 });
+
+// Kills: leaving operators to restart into the same backend scope while a removal child is unproven.
+test("the guide documents bounded fetch cleanup failure and safe recovery", () => {
+  for (const text of [
+    "wait at most 60 seconds",
+    "reservation is not released by the timeout",
+    "fence the backend scope",
+    "Restart only after that proof",
+  ]) {
+    expect({ text, present: guide.includes(text) }).toEqual({ text, present: true });
+  }
+});

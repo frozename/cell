@@ -2,7 +2,11 @@ import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./p
 import type { OrphanVolumeRemoval } from "./tmpfs-volumes.js";
 
 import { fetchUnitName } from "./fetch-argv.js";
-import { type OrphanFetchRemovalResult, removeDependencyFetchContainer } from "./fetch-unit.js";
+import {
+  type DependencyFetchContainerRemoval,
+  type OrphanFetchRemovalResult,
+  removeDependencyFetchContainer,
+} from "./fetch-unit.js";
 import { waitWithin } from "./process.js";
 import { leaseIdFromFetchUnitName } from "./validation.js";
 
@@ -16,6 +20,7 @@ interface FetchLifecycleOptions {
   /** Whether the lease can use a dependency fetch right now. */
   readonly open: (leaseId: string) => boolean;
   readonly retire: (leaseId: string) => void;
+  readonly removalWaitMs?: number | undefined;
 }
 
 interface FetchRegistration {
@@ -23,7 +28,11 @@ interface FetchRegistration {
   creating?: Promise<void>;
   createExit?: Promise<number>;
   createExitUntracked?: boolean;
+  createRemovalExits?: Promise<number>[];
+  createRemovalUntracked?: boolean;
   removalDispatched?: boolean;
+  /** True when a mutating removal child can never be proven stopped. */
+  removalUncertainty?: boolean;
   removing?: Promise<void>;
 }
 
@@ -42,14 +51,27 @@ const FETCH_CREATE_EXIT_WAIT_MS = 1_000;
 // carries its own deadline, and the reservation is released as soon as cleanup finishes.
 const FETCH_REMOVAL_RESERVATION_WAIT_MS = 60_000;
 
+function combinedExit(exits: readonly Promise<number>[]): Promise<number> | undefined {
+  return exits.length === 0 ? undefined : Promise.all(exits).then(() => 0);
+}
+
+function hasExitProof(result: CommandResult): result is ExitProvenCommandResult {
+  if (!("exitProven" in result) || typeof result.exitProven !== "boolean") return false;
+  if (!("exit" in result)) return false;
+  const exit: unknown = result.exit;
+  return exit === undefined || exit instanceof Promise;
+}
+
 export class FetchLifecycle {
   private readonly options: FetchLifecycleOptions;
+  private readonly removalWaitMs: number;
   private readonly fetchUnits = new Map<string, FetchRegistration>();
   private readonly fetchRemovalReservations = new Map<string, Reservation>();
   private readonly pendingFetchReclaims = new Set<() => Promise<void>>();
 
   constructor(options: FetchLifecycleOptions) {
     this.options = options;
+    this.removalWaitMs = options.removalWaitMs ?? FETCH_REMOVAL_RESERVATION_WAIT_MS;
   }
 
   fetchOpen(leaseId: string): boolean {
@@ -114,19 +136,24 @@ export class FetchLifecycle {
   }
 
   private async acquireFetchRemoval(leaseId: string): Promise<FetchRemovalClaim> {
+    const deadline = Date.now() + this.removalWaitMs;
     for (;;) {
       const active = this.fetchRemovalReservations.get(leaseId);
       if (active?.blocked === true)
         throw new Error("dependency fetch unit cleanup could not be proven");
       const claim = this.claimFetchRemoval(leaseId);
       if (claim !== undefined) return claim;
-      if (active !== undefined) await active.settled;
+      if (active !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || !(await waitWithin(active.settled, remaining)))
+          throw new Error("dependency fetch unit cleanup is still in progress");
+      }
     }
   }
 
   async beginFetch(leaseId: string): Promise<string> {
     const name = fetchUnitName(leaseId);
-    const deadline = Date.now() + FETCH_REMOVAL_RESERVATION_WAIT_MS;
+    const deadline = Date.now() + this.removalWaitMs;
     for (;;) {
       if (!this.options.open(leaseId)) throw new Error("isolation lease is closed");
       if (this.fetchUnits.has(leaseId)) throw new Error("dependency fetch already running");
@@ -151,30 +178,95 @@ export class FetchLifecycle {
     }
   }
 
+  private watchExitProof(exit: Promise<number>, unproven: () => void): void {
+    void exit.then(
+      () => undefined,
+      () => {
+        unproven();
+      },
+    );
+  }
+
+  private trackCreateRemovalExit(unit: FetchRegistration, exit: Promise<number> | undefined): void {
+    if (exit === undefined) {
+      unit.createRemovalUntracked = true;
+      unit.removalUncertainty = true;
+      return;
+    }
+    (unit.createRemovalExits ??= []).push(exit);
+    this.watchExitProof(exit, () => {
+      unit.createRemovalUntracked = true;
+      unit.removalUncertainty = true;
+    });
+  }
+
+  private removalExitUntracked(
+    removal: DependencyFetchContainerRemoval,
+    exits: Promise<number>[],
+    unit: FetchRegistration | undefined,
+  ): boolean {
+    if (removal.state !== "unsettled") return false;
+    if (removal.exit === undefined) {
+      if (unit !== undefined) unit.removalUncertainty = true;
+      return true;
+    }
+    exits.push(removal.exit);
+    if (unit !== undefined)
+      this.watchExitProof(removal.exit, () => {
+        unit.removalUncertainty = true;
+      });
+    return false;
+  }
+
+  private holdRemoval(
+    claim: FetchRemovalClaim,
+    removal: DependencyFetchContainerRemoval,
+    unit: FetchRegistration | undefined,
+  ): void {
+    const exits = [...(unit?.createRemovalExits ?? [])];
+    const untracked =
+      unit?.createRemovalUntracked === true || this.removalExitUntracked(removal, exits, unit);
+    if (untracked) {
+      claim.hold(undefined);
+      return;
+    }
+    const exit = combinedExit(exits);
+    if (exit === undefined) claim.release();
+    else claim.hold(exit);
+  }
+
   private async removeFetchUnitExclusive(leaseId: string, claim: FetchRemovalClaim): Promise<void> {
-    let removal;
+    const unit = this.fetchUnits.get(leaseId);
+    let removal: DependencyFetchContainerRemoval;
     try {
       removal = await removeDependencyFetchContainer(this.options.commands, fetchUnitName(leaseId));
     } catch {
-      removal = { state: "unsettled" as const, exit: undefined };
+      removal = { state: "unsettled", exit: undefined };
     }
-    if (removal.state === "unsettled") claim.hold(removal.exit);
-    else claim.release();
-    if (removal.state === "removed") return;
+    this.holdRemoval(claim, removal, unit);
+    if (removal.state === "removed" && unit?.createRemovalUntracked !== true) return;
     this.options.retire(leaseId);
     throw new Error("slot must be retired: fetch unit removal could not be proven");
   }
 
   createFetchUnit(
     leaseId: string,
-    create: (trackExit: NonNullable<CommandRequest["trackExit"]>) => Promise<CommandResult>,
+    create: (
+      trackExit: NonNullable<CommandRequest["trackExit"]>,
+      trackRemovalExit: (exit: Promise<number> | undefined) => void,
+    ) => Promise<CommandResult>,
   ): Promise<CommandResult> {
     const unit = this.fetchUnits.get(leaseId);
     if (unit === undefined || unit.removing !== undefined)
       throw new Error("dependency fetch is not open for create");
-    const created = create((exit) => {
-      unit.createExit = exit;
-    });
+    const created = create(
+      (exit) => {
+        unit.createExit = exit;
+      },
+      (exit) => {
+        this.trackCreateRemovalExit(unit, exit);
+      },
+    );
     unit.creating = created.then(
       (result) => {
         if (result.timedOut && unit.createExit === undefined) unit.createExitUntracked = true;
@@ -224,11 +316,15 @@ export class FetchLifecycle {
     if (unit.reclaim === undefined) return "owned";
     return await this.endFetch(leaseId).then(
       () => "removed",
-      () => (unit.removalDispatched === true ? "unproven" : "skipped"),
+      () =>
+        unit.removalDispatched === true || unit.removalUncertainty === true
+          ? "unproven"
+          : "skipped",
     );
   }
 
   private async finishFetchRemoval(leaseId: string, unit: FetchRegistration): Promise<void> {
+    unit.removalDispatched = false;
     const claim = await this.acquireFetchRemoval(leaseId);
     try {
       // The management deadline can settle the create request before the child stops mutating storage.
@@ -267,7 +363,7 @@ export class FetchLifecycle {
   async removeSweepVolume(
     _name: string,
     unit: string,
-    remove: () => Promise<ExitProvenCommandResult | undefined>,
+    remove: () => Promise<CommandResult | undefined>,
   ): Promise<OrphanVolumeRemoval> {
     const leaseId = leaseIdFromFetchUnitName(unit);
     if (leaseId === undefined) return (await remove()) === undefined ? "removed" : "failed";
@@ -275,7 +371,10 @@ export class FetchLifecycle {
     if (claim === undefined) return "skipped";
     try {
       const failure = await remove();
-      if (failure !== undefined && !failure.exitProven) claim.hold(failure.exit);
+      if (failure !== undefined) {
+        if (!hasExitProof(failure)) claim.hold(undefined);
+        else if (!failure.exitProven) claim.hold(failure.exit);
+      }
       return failure === undefined ? "removed" : "failed";
     } catch (error) {
       claim.hold(undefined);

@@ -41,6 +41,7 @@ interface ContainerLifecycleDependencies {
   readonly teardown: LeaseTeardown;
   readonly workspaceGate: WorkspaceBatchGate;
   readonly cancelWorkspaceBatch: (leaseId: string) => Promise<void>;
+  readonly fetchRemovalWaitMs?: number | undefined;
 }
 
 const CLEANUP_TIMEOUT_MS = 2_000;
@@ -82,6 +83,7 @@ export class ContainerLifecycle implements FetchLease {
       retire: (leaseId): void => {
         this.retireDependencyLease(leaseId);
       },
+      removalWaitMs: dependencies.fetchRemovalWaitMs,
     });
   }
 
@@ -318,7 +320,10 @@ export class ContainerLifecycle implements FetchLease {
 
   createFetchUnit(
     leaseId: string,
-    create: (trackExit: NonNullable<CommandRequest["trackExit"]>) => Promise<CommandResult>,
+    create: (
+      trackExit: NonNullable<CommandRequest["trackExit"]>,
+      trackRemovalExit: (exit: Promise<number> | undefined) => void,
+    ) => Promise<CommandResult>,
   ): Promise<CommandResult> {
     return this.fetchLifecycle.createFetchUnit(leaseId, create);
   }

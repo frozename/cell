@@ -481,6 +481,52 @@ test("a fill waits for a timed-out fetch volume removal child to exit", async ()
   }
 });
 
+// Kills: skipping the single-volume fallback after a proven combined failure, or losing the
+// fallback child's exit proof when it times out.
+test("a fill waits for a timed-out single-volume fallback child to exit", async (): Promise<void> => {
+  const exit = Promise.withResolvers<number>();
+  const volumeEntered = Promise.withResolvers<undefined>();
+  let singleTmpRemovals = 0;
+  const fixture = await fake({
+    runVolume: (command): Promise<CommandResult> => {
+      if (command.argv[1] !== "remove") return Promise.resolve(commandResult());
+      if (command.argv.length === 4)
+        return Promise.resolve(
+          commandResult("", { code: 1, stderr: new TextEncoder().encode("volume is in use") }),
+        );
+      if (command.argv[2] === `${name}-tmp` && singleTmpRemovals === 0) {
+        singleTmpRemovals += 1;
+        command.trackExit?.(exit.promise);
+        volumeEntered.resolve(undefined);
+        return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+      }
+      return Promise.resolve(commandResult());
+    },
+  });
+  let removing: ReturnType<typeof fixture.realLease.removeOrphanFetchUnit> | undefined;
+  let filling: ReturnType<typeof fixture.unit.fetch> | undefined;
+  try {
+    removing = fixture.realLease.removeOrphanFetchUnit(name);
+    await volumeEntered.promise;
+    filling = fixture.unit.fetch(request, fixture.realLease);
+    expect(await removing).toBe("unproven");
+    await expectFillNotCreated(fixture);
+    expect(fixture.volumes.filter((argv) => argv[1] === "remove")).toEqual([
+      ["volume", "remove", `${name}-tmp`, `${name}-home`],
+      ["volume", "remove", `${name}-tmp`],
+    ]);
+    exit.resolve(0);
+    expect(await filling).toEqual({ ok: true });
+  } finally {
+    exit.resolve(0);
+    if (removing !== undefined) await removing.catch(() => undefined);
+    if (filling !== undefined) await filling.catch(() => undefined);
+    if (fixture.realLease.fetchRegistered(leaseId))
+      await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
 // Kills: the probe's dangling-volume sweep removing a fetch volume underneath a waiting fill.
 test("a fill waits for a dangling fetch volume sweep removal", async (): Promise<void> => {
   const removalEntered = Promise.withResolvers<undefined>();

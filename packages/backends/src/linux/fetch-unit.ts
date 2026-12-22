@@ -27,8 +27,8 @@ import {
 import { runCommandWithExitProof, waitWithin } from "./process.js";
 import { type RegistryProxy, startRegistryProxy } from "./registry-proxy.js";
 import {
-  createSandboxTmpfsVolumes,
-  removeSandboxTmpfsVolumes,
+  createFetchSandboxTmpfsVolumes,
+  removeFetchSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
 import { LEASE_UNIT_PREFIX, leaseIdFromFetchUnitName, text } from "./validation.js";
@@ -53,7 +53,10 @@ export interface FetchLease {
   removeOrphanFetchUnit(name: string): Promise<OrphanFetchRemovalResult>;
   createFetchUnit(
     leaseId: string,
-    create: (trackExit: NonNullable<CommandRequest["trackExit"]>) => Promise<CommandResult>,
+    create: (
+      trackExit: NonNullable<CommandRequest["trackExit"]>,
+      trackRemovalExit: (exit: Promise<number> | undefined) => void,
+    ) => Promise<CommandResult>,
   ): Promise<CommandResult>;
   /** Takes ownership of the fill's bind sources if removal cannot be proven. */
   endFetch(leaseId: string, reclaimIfUnproven?: () => Promise<void>): Promise<void>;
@@ -143,7 +146,7 @@ export async function removeDependencyFetchContainer(
   if (!absent) return { state: "unproven", exit: undefined };
   let volumes: ExitProvenCommandResult | undefined;
   try {
-    volumes = await removeSandboxTmpfsVolumes(commands, name);
+    volumes = await removeFetchSandboxTmpfsVolumes(commands, name);
   } catch {
     return { state: "unsettled", exit: undefined };
   }
@@ -448,17 +451,24 @@ export class FetchUnit {
     const { signal } = request;
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
-    const created = await lease.createFetchUnit(request.leaseId, async (trackExit) => {
-      const volumes = await createSandboxTmpfsVolumes(this.options.commands, name, request.limits, {
-        signal,
-      });
-      if (volumes !== undefined) return volumes;
-      return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
-        outputMaxBytes: 4096,
-        signal,
-        trackExit,
-      });
-    });
+    const created = await lease.createFetchUnit(
+      request.leaseId,
+      async (trackExit, trackRemovalExit) => {
+        const volumes = await createFetchSandboxTmpfsVolumes(
+          this.options.commands,
+          name,
+          request.limits,
+          { signal },
+          trackRemovalExit,
+        );
+        if (volumes !== undefined) return volumes;
+        return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
+          outputMaxBytes: 4096,
+          signal,
+          trackExit,
+        });
+      },
+    );
     const afterCreate = termination(request, lease);
     if (afterCreate !== undefined) return afterCreate;
     if (created.code !== 0 || created.timedOut) return unavailable;
