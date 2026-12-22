@@ -227,7 +227,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     listLiveLeaseIds(this.run, this.base.bind(this));
 
   readonly reclaimOrphanedUnits = (): Promise<void> =>
-    this.dependencies.reclaimOrphanedUnits(this.lifecycle.fetchRegistered);
+    this.dependencies.reclaimOrphanedUnits((name) => this.lifecycle.removeOrphanFetchUnit(name));
 
   async probe(): Promise<LinuxBackendProbe> {
     return await new LinuxProbe({

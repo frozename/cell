@@ -22,6 +22,7 @@ import {
   FetchRemovalUnproven,
   fetchSettings,
   FetchUnit,
+  type OrphanFetchRemoval,
   sweepDependencyFetchContainers,
 } from "./fetch-unit.js";
 import { text } from "./validation.js";
@@ -121,8 +122,8 @@ export class LinuxDependencies {
     this.commands = commands;
   }
 
-  reclaimOrphanedUnits(inFlight: (leaseId: string) => boolean): Promise<void> {
-    return sweepDependencyFetchContainers(this.commands, inFlight);
+  reclaimOrphanedUnits(removeOrphan: OrphanFetchRemoval): Promise<void> {
+    return sweepDependencyFetchContainers(this.commands, removeOrphan);
   }
 
   attach(

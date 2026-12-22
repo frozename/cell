@@ -18,6 +18,22 @@ type Discovery = {
 type ReclaimProgress = { reclaim: Reclaim };
 type ObserveLive = (live: ReadonlySet<string>) => void;
 
+function reportUnresolvedBackend(
+  deps: NodeServiceDependencies,
+  lease: StoredLease,
+  reason: "missing-admission" | "backend-unresolved",
+): void {
+  try {
+    deps.onInventoryDiagnostic?.({
+      kind: "inventory-backend-unresolved",
+      leaseId: lease.id,
+      reason,
+    });
+  } catch {
+    // Inventory evidence stays fail-closed even when an operator diagnostic sink throws.
+  }
+}
+
 function inventoryOwners(
   deps: NodeServiceDependencies,
   orphans: readonly StoredLease[],
@@ -26,7 +42,15 @@ function inventoryOwners(
   for (const lease of orphans) {
     try {
       const backend = resolveLeaseBackend(deps, lease);
-      if (backend !== undefined) owners.set(lease.id, { backend });
+      if (backend !== undefined) {
+        owners.set(lease.id, { backend });
+      } else {
+        reportUnresolvedBackend(
+          deps,
+          lease,
+          lease.admission === undefined ? "missing-admission" : "backend-unresolved",
+        );
+      }
     } catch (error) {
       owners.set(lease.id, { error });
     }
@@ -51,6 +75,15 @@ async function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T | unde
   }
 }
 
+function reclaimEvidenceUsable(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "inventoryEvidenceUsable" in error &&
+    error.inventoryEvidenceUsable === true
+  );
+}
+
 async function discoverBackend(
   backend: IsolationBackend,
   reclaim: boolean,
@@ -58,15 +91,24 @@ async function discoverBackend(
 ): Promise<Discovery> {
   if (backend.listLiveLeaseIds === undefined)
     return { evidence: { complete: false }, reclaim: "none" };
-  try {
-    if (reclaim && backend.reclaimOrphanedUnits !== undefined) {
-      progress.reclaim = "failed";
+  let reclaimError: unknown;
+  let evidenceUsable = true;
+  if (reclaim && backend.reclaimOrphanedUnits !== undefined) {
+    progress.reclaim = "failed";
+    try {
       await backend.reclaimOrphanedUnits();
       progress.reclaim = "succeeded";
+    } catch (error) {
+      reclaimError = error;
+      evidenceUsable = reclaimEvidenceUsable(error);
     }
+  }
+  try {
     const listing = await backend.listLiveLeaseIds();
     if (listing === "unsupported")
       return { evidence: { complete: false }, reclaim: progress.reclaim };
+    if (!evidenceUsable)
+      return { evidence: { complete: false, error: reclaimError }, reclaim: progress.reclaim };
     return { evidence: { complete: true, live: listing }, reclaim: progress.reclaim };
   } catch (error) {
     return { evidence: { complete: false, error }, reclaim: progress.reclaim };
@@ -105,11 +147,10 @@ async function backendInventories(
   observeStartupLive: ObserveLive | undefined,
 ): Promise<ReadonlyMap<string, Evidence>> {
   const owners = inventoryOwners(deps, orphans);
-  const backends = [
-    ...new Set(
-      [...owners.values()].flatMap((owner) => ("backend" in owner ? [owner.backend] : [])),
-    ),
-  ];
+  const ownedBackends = [...owners.values()].flatMap((owner) =>
+    "backend" in owner ? [owner.backend] : [],
+  );
+  const backends = [...new Set([...ownedBackends, ...reclaimRetries])];
   const entries = await Promise.all(
     backends.map(async (backend) => {
       const reclaim = startup || reclaimRetries.has(backend);
@@ -214,7 +255,12 @@ export function unitInventory(
   }
 
   async function reconcile(startup = false, observeStartupLive?: ObserveLive): Promise<boolean> {
-    if (orphans.size === 0 && (!startup || deps.liveLeaseIds === undefined)) return false;
+    if (
+      orphans.size === 0 &&
+      reclaimRetries.size === 0 &&
+      (!startup || deps.liveLeaseIds === undefined)
+    )
+      return false;
     // The inventory observes Podman when discovery starts, not when a slow listing returns.
     const observedAtS = now();
     if (deps.liveLeaseIds !== undefined) {

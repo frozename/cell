@@ -1,9 +1,10 @@
 import type { Resources } from "@cell/contract";
 
-import type { CommandRequest, CommandResult } from "./process.js";
+import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
+import { runCommandWithExitProof } from "./process.js";
 import { isSafeId, LEASE_UNIT_PREFIX, PROBE_UNIT_PREFIX, text } from "./validation.js";
 
 /** The sandbox's two size- and inode-bounded mounts, the mode each root carries, and its volume suffix. */
@@ -123,6 +124,20 @@ async function removeVolume(commands: Commands, name: string): Promise<CommandRe
   return removed.code !== 0 && !(settled(removed) && missingVolume(removed)) ? removed : undefined;
 }
 
+/** Removes one fetch volume; a timed-out child must prove its exit before the name is reused. */
+async function removeVolumeWithExitProof(
+  commands: Commands,
+  name: string,
+): Promise<ExitProvenCommandResult | undefined> {
+  const removed = await runCommandWithExitProof(
+    commands.run,
+    commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  if (!removed.exitProven) return removed;
+  if (removed.code === 0 && settled(removed)) return undefined;
+  return settled(removed) && missingVolume(removed) ? undefined : removed;
+}
+
 /**
  * Removes a unit's tmpfs volumes once the unit is gone; a volume that is already gone counts as
  * removed. Both go in one podman volume remove; only when that fails is each removed on its own,
@@ -145,6 +160,32 @@ export async function removeSandboxTmpfsVolumes(
   return undefined;
 }
 
+/** The fetch-unit removal policy: never run a second removal while an earlier child is unproven. */
+export async function removeFetchSandboxTmpfsVolumes(
+  commands: Commands,
+  container: string,
+): Promise<ExitProvenCommandResult | undefined> {
+  const names = SANDBOX_TMPFS_MOUNTS.map(({ suffix }) => `${container}-${suffix}`);
+  const both = await runCommandWithExitProof(
+    commands.run,
+    commands.base(["volume", "remove", ...names], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+  );
+  if (!both.exitProven) return both;
+  if (both.code === 0 && settled(both)) return undefined;
+  for (const name of names) {
+    const failed = await removeVolumeWithExitProof(commands, name);
+    if (failed !== undefined) return failed;
+  }
+  return undefined;
+}
+
+type VolumeRemover = (commands: Commands, name: string) => Promise<CommandResult | undefined>;
+
+export interface FetchVolumeCreateFailure {
+  readonly result: CommandResult;
+  readonly source: "create" | "removal";
+}
+
 /**
  * Creates a unit's tmpfs volumes before the unit itself. A volume left behind by an earlier unit
  * of the same name makes its create fail as already existing; that volume is removed and created
@@ -158,6 +199,45 @@ export async function createSandboxTmpfsVolumes(
   limits: Resources,
   extras?: Partial<CommandRequest>,
 ): Promise<CommandResult | undefined> {
+  return (
+    await createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, removeVolume)
+  )?.result;
+}
+
+/**
+ * The fetch-unit create policy. Its rollback removals can race the next fill of the same lease, so
+ * every unproven rollback child is reported to the lifecycle instead of only logged.
+ */
+export function createFetchSandboxTmpfsVolumes(
+  commands: Commands,
+  container: string,
+  limits: Resources,
+  extras: Partial<CommandRequest> | undefined,
+  trackRemovalExit: (exit: Promise<number> | undefined) => void,
+): Promise<FetchVolumeCreateFailure | undefined> {
+  const remove = async (
+    removalCommands: Commands,
+    name: string,
+  ): Promise<CommandResult | undefined> => {
+    try {
+      const failed = await removeVolumeWithExitProof(removalCommands, name);
+      if (failed !== undefined && !failed.exitProven) trackRemovalExit(failed.exit);
+      return failed;
+    } catch (error) {
+      trackRemovalExit(undefined);
+      throw error;
+    }
+  };
+  return createSandboxTmpfsVolumesWithRemover(commands, container, limits, extras, remove);
+}
+
+async function createSandboxTmpfsVolumesWithRemover(
+  commands: Commands,
+  container: string,
+  limits: Resources,
+  extras: Partial<CommandRequest> | undefined,
+  remove: VolumeRemover,
+): Promise<FetchVolumeCreateFailure | undefined> {
   const volumes = sandboxTmpfsVolumes(container, limits);
   const argvs = volumes.map(tmpfsVolumeCreateArgv);
   const created: string[] = [];
@@ -167,28 +247,32 @@ export async function createSandboxTmpfsVolumes(
     const name = volumes[index]?.name ?? "";
     let result = await create(argv);
     if (result.code !== 0 && alreadyExists(result)) {
-      const stale = await removeVolume(commands, name);
+      const stale = await remove(commands, name);
       if (stale !== undefined) {
-        await removeCreatedVolumes(commands, created);
-        return stale;
+        await removeCreatedVolumes(commands, created, remove);
+        return { result: stale, source: "removal" };
       }
       result = await create(argv);
     }
     if (result.code !== 0 || result.timedOut) {
       // Remove only the volumes this call created: a failed create may have lost a race for the
       // name, and that volume belongs to whoever won it.
-      await removeCreatedVolumes(commands, created);
-      return result;
+      await removeCreatedVolumes(commands, created, remove);
+      return { result, source: "create" };
     }
     created.push(name);
   }
   return undefined;
 }
 
-async function removeCreatedVolumes(commands: Commands, names: readonly string[]): Promise<void> {
+async function removeCreatedVolumes(
+  commands: Commands,
+  names: readonly string[],
+  remove: VolumeRemover,
+): Promise<void> {
   for (const name of names) {
     try {
-      if ((await removeVolume(commands, name)) !== undefined)
+      if ((await remove(commands, name)) !== undefined)
         console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
     } catch {
       console.error(`unproven tmpfs volume removal after a failed create: ${name}`);
@@ -218,6 +302,21 @@ export interface VolumeSweepResult {
   readonly failed: readonly string[];
 }
 
+export type OrphanVolumeRemoval = "removed" | "failed" | "skipped";
+export type OrphanVolumeRemover = (
+  name: string,
+  unit: string,
+  remove: () => Promise<CommandResult | undefined>,
+) => Promise<OrphanVolumeRemoval>;
+
+async function removeSweepVolume(
+  _name: string,
+  _unit: string,
+  remove: () => Promise<CommandResult | undefined>,
+): Promise<OrphanVolumeRemoval> {
+  return (await remove()) === undefined ? "removed" : "failed";
+}
+
 /**
  * Removes sandbox tmpfs volumes no container uses: a unit create that failed after its volumes,
  * or a removal interrupted between the unit and its volumes, leaves them behind. Podman lists a
@@ -229,6 +328,7 @@ export interface VolumeSweepResult {
 export async function sweepOrphanSandboxVolumes(
   commands: Commands,
   inUse: (unit: string) => boolean,
+  removeOrphan: OrphanVolumeRemover = removeSweepVolume,
 ): Promise<VolumeSweepResult> {
   const listed = await commands.run(
     commands.base(["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"], {
@@ -240,10 +340,16 @@ export async function sweepOrphanSandboxVolumes(
   const removed: string[] = [];
   const failed: string[] = [];
   for (const name of text(listed.stdout).split(/\r?\n/u)) {
-    const unit = sandboxVolumeUnit(name.trim());
+    const trimmed = name.trim();
+    const unit = sandboxVolumeUnit(trimmed);
     if (unit === undefined || inUse(unit)) continue;
-    if ((await removeVolume(commands, name.trim())) === undefined) removed.push(name.trim());
-    else failed.push(name.trim());
+    const outcome = await removeOrphan(trimmed, unit, () =>
+      unit.startsWith(FETCH_UNIT_PREFIX)
+        ? removeVolumeWithExitProof(commands, trimmed)
+        : removeVolume(commands, trimmed),
+    );
+    if (outcome === "removed") removed.push(trimmed);
+    if (outcome === "failed") failed.push(trimmed);
   }
   return { removed, failed };
 }

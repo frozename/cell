@@ -127,6 +127,17 @@ test("volume removal proves both volumes gone", async () => {
   expect(await removeSandboxTmpfsVolumes(truncated, "cell-x")).toBeDefined();
 });
 
+// Kills: applying the fetch-only no-fallback policy to ordinary lease and probe volume cleanup.
+test("ordinary volume removal falls back after an unproven combined removal", async () => {
+  const fake = commands((argv) => (argv.length === 4 ? { code: 124, timedOut: true } : {}));
+  expect(await removeSandboxTmpfsVolumes(fake, "cell-x")).toBeUndefined();
+  expect(fake.calls).toEqual([
+    ["volume", "remove", "cell-x-tmp", "cell-x-home"],
+    ["volume", "remove", "cell-x-tmp"],
+    ["volume", "remove", "cell-x-home"],
+  ]);
+});
+
 // Kills: orphaning the first volume when the second create fails, or removing a volume this call
 // did not create.
 test("a failed second volume create removes the first", async () => {

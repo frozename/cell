@@ -26,6 +26,12 @@ export type NodeServiceDataPlaneConfig = {
   readonly transferMaxBytes?: number;
 };
 
+export type InventoryDiagnostic = {
+  readonly kind: "inventory-backend-unresolved";
+  readonly leaseId: string;
+  readonly reason: "missing-admission" | "backend-unresolved";
+};
+
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
   /** Positive integer days; falls back to CELL_LEASE_RETENTION_DAYS, otherwise off. */
   readonly leaseRetentionDays?: number;
@@ -36,6 +42,8 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    * backend management timeouts; expiry and teardown never wait beyond it.
    */
   readonly inventoryTimeoutMs?: number;
+  /** Optional inventory-only sink; control-plane diagnostics keep their original event set. */
+  readonly onInventoryDiagnostic?: (diagnostic: InventoryDiagnostic) => void;
   /**
    * Resolve the original storage owner, including for recovery and GC of older grants.
    * Readiness treats object identity as backend identity: return the same object while the

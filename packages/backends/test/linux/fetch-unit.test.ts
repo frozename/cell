@@ -456,8 +456,8 @@ test.each([
   }
 });
 
-// Kills: inferring absence from rm success, trusting a partial stderr match, accepting an
-// inconclusive exists result as absence, or treating exit 1 with stderr as absence.
+// Kills: inferring absence from rm success, trusting a synthetic rm timeout or partial stderr,
+// accepting an inconclusive exists result as absence, or treating exit 1 with stderr as absence.
 test.each([
   { label: "rm success, still present", rm: {}, exists: { code: 0 }, absent: false },
   { label: "rm error, now absent", rm: { code: 125 }, exists: { code: 1 }, absent: true },
@@ -465,7 +465,7 @@ test.each([
     label: "rm timeout, now absent",
     rm: { code: 124, timedOut: true },
     exists: { code: 1 },
-    absent: true,
+    absent: false,
   },
   { label: "exists error", rm: {}, exists: { code: 125 }, absent: false },
   { label: "exists timeout", rm: {}, exists: { code: 1, timedOut: true }, absent: false },
@@ -509,7 +509,11 @@ test.each([
     if (absent) await f.unit.ready(f.lease);
     else
       expect(await rejectionReason(f.unit.ready(f.lease))).toContain("removal could not be proven");
-    expect(f.calls.at(-1)?.argv).toEqual(["container", "exists", "cell.fetch-stale"]);
+    expect(f.calls.at(-1)?.argv).toEqual(
+      removal.timedOut !== true
+        ? ["container", "exists", "cell.fetch-stale"]
+        : ["rm", "--force", "--volumes", "--time", "0", "cell.fetch-stale"],
+    );
     expect(f.scenarios.stagingSweeps).toBe(absent ? 1 : 0);
     expect(f.volumes).toHaveLength(absent ? 1 : 0);
   } finally {
@@ -565,7 +569,7 @@ while [ ! -e "$1" ]; do /bin/sleep 0.02; done
     expect(await readdir(f.controlRoot)).toHaveLength(1);
     expect((await lstat(staging)).isDirectory()).toBe(true);
     await writeFile(release, "");
-    expect(await f.realLease.removeOrphanFetchUnit(name)).toBe(true);
+    expect(await f.realLease.removeOrphanFetchUnit(name)).toBe("removed");
     expect(await Bun.file(committed).exists()).toBe(true);
     expect(f.lifecycle.slice(-2)).toEqual(["rm", "container"]);
     expect(await readdir(f.controlRoot)).toEqual([]);
@@ -641,7 +645,7 @@ test("stuck proxy close does not prevent a real removal attempt or release its b
       expect(await Bun.file(driver).exists()).toBe(true);
     } finally {
       listener.finishClose?.();
-      expect(await retry).toBe(true);
+      expect(await retry).toBe("removed");
     }
     expect(await readdir(f.controlRoot)).toEqual([]);
   } finally {

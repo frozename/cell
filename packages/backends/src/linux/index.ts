@@ -29,7 +29,14 @@ export {
   fetchDriverSource,
   fetchScratchExpectations,
 } from "./fetch-driver.js";
-export { type FetchLease, FetchUnit, removeDependencyFetchContainer } from "./fetch-unit.js";
+export {
+  type FetchLease,
+  FetchUnit,
+  type OrphanFetchRemoval,
+  type OrphanFetchRemovalResult,
+  removeDependencyFetchContainer,
+  sweepDependencyFetchContainers,
+} from "./fetch-unit.js";
 export { createHelperLauncher, type HelperRuntime } from "./helper-launcher.js";
 export { dispatchCellHelper } from "./helper-wiring.js";
 export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";

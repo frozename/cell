@@ -33,6 +33,8 @@ export type ControlPreemptResult = {
   state: "active" | "released" | "expired" | "preempted" | "unknown";
 };
 
+export type ControlPlaneDiagnostic = { kind: "acquire-rollback-failed"; leaseId: string };
+
 export type ControlUnitLease = Lease & {
   pool: string;
   slot: string;
@@ -90,7 +92,7 @@ export type ControlPlaneDependencies = {
   unconfirmedGraceS?: number;
   /** Optional sink for schema-validated JSON logs; asynchronous delivery is not awaited. */
   onLog?(line: string): void | PromiseLike<void>;
-  onDiagnostic?(diagnostic: { kind: "acquire-rollback-failed"; leaseId: string }): void;
+  onDiagnostic?(diagnostic: ControlPlaneDiagnostic): void;
 };
 
 type Handler<T, R = ControlRequest> = (request: R) => Promise<ControlResult<T>>;
