@@ -195,10 +195,20 @@ test.each([
 });
 
 // Kills: accepting truncated stdout as a complete tree or ignoring the helper output cap.
-test("returns quota when helper output reaches 32 MiB", async () => {
+test("returns quota when helper output exceeds 32 MiB", async () => {
   await withInspector(
     async ({ inspect }) => {
       expect(await failure(inspect(active()))).toBeInstanceOf(SyncQuota);
+    },
+    { workspaceInspectScript: "exec /usr/bin/head -c 33554433 /dev/zero" },
+  );
+});
+
+// Kills: output of exactly the cap is treated as truncated and reported as a quota breach.
+test("does not report quota for helper output of exactly 32 MiB", async () => {
+  await withInspector(
+    async ({ inspect }) => {
+      expect(await failure(inspect(active()))).toBeInstanceOf(SyncReject);
     },
     { workspaceInspectScript: "exec /usr/bin/head -c 33554432 /dev/zero" },
   );

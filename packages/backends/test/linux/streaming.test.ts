@@ -2,6 +2,41 @@ import { expect, test } from "bun:test";
 
 import { cleanup, harness, image, limits } from "./harness.js";
 
+// Kills: output of exactly outputMaxBytes is reported as over the limit on the lease path.
+test("reports output of exactly the cap as within the limit, one byte fewer as over", async () => {
+  const state = await harness({ streamBytes: 8 });
+  try {
+    await state.backend.createUnit({ leaseId: "stream-exact", kind: "terminal", limits, image });
+    await state.backend.startUnit("stream-exact");
+    const outcomes: boolean[] = [];
+    for (const [execId, outputMaxBytes] of [
+      ["stream-exact-1", 16],
+      ["stream-exact-2", 15],
+    ] as const) {
+      const stream = await state.backend.spawnInStream({
+        leaseId: "stream-exact",
+        execId,
+        argv: ["stream-output"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        limits: { ...limits, outputMaxBytes },
+        signal: new AbortController().signal,
+      });
+      const [stdout, stderr, result] = await Promise.all([
+        new Response(stream.stdout).text(),
+        new Response(stream.stderr).text(),
+        stream.exited,
+      ]);
+      expect(stdout.length + stderr.length).toBe(outputMaxBytes);
+      outcomes.push(result.outputLimitReached);
+    }
+    expect(outcomes).toEqual([false, true]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: streamed stdout and stderr are merged, reordered within a stream, or completion resolves before both streams end.
 test("streams stdout and stderr independently before resolving completion", async () => {
   const state = await harness({ streamBytes: 8 });
@@ -26,7 +61,7 @@ test("streams stdout and stderr independently before resolving completion", asyn
     expect(stdout).toBe("x".repeat(8));
     expect(stderr).toBe("y".repeat(8));
     expect(result.rc).toBe(0);
-    expect(result.outputLimitReached).toBe(true);
+    expect(result.outputLimitReached).toBe(false);
   } finally {
     await cleanup(state.root);
   }

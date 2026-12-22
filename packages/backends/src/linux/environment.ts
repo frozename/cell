@@ -1,16 +1,22 @@
 export const INVOCATION_ENVIRONMENT_NAME = "SANDBOX_INVOCATION";
 
 // The Podman client process keeps a minimal environment: an allowlisted name that
-// Podman, containers/storage, the Go runtime, a supervisor or the shell reads on
-// the host would let a client reshape service behaviour.
+// Podman, containers/storage, the Go runtime or a supervisor reads on the host
+// can reshape service behaviour. Also reserve names that configure the exec wrapper shell.
 const RESERVED_ENV = new Set([
   // Shell and process-launch context.
   "BASH_ENV",
+  "BASHOPTS",
+  "CDPATH",
   "ENV",
+  "GLOBIGNORE",
   "HOME",
   "IFS",
   "PATH",
+  "POSIXLY_CORRECT",
+  "PS4",
   "SHELL",
+  "SHELLOPTS",
   "TMPDIR",
   // Podman, containers and DBus configuration.
   "CONTAINER_HOST",
