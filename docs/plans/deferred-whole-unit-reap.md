@@ -1,0 +1,303 @@
+# Deferred whole-unit reap for check and build units
+
+Status: design proposal for issue #72. Nothing in this document is implemented. Scope: the Linux
+Podman backend (`packages/backends/src/linux`). Timings quoted below come from constants in the
+code; no new latency measurement was taken for this document, and the measurement plan in section
+5 is the first step of the rollout.
+
+## 1. Current behaviour
+
+A `check` or `build` exec ends with a whole-unit reap, on the critical path of the exec response:
+
+- `needsWholeUnit` (`packages/executor/src/exec/core.ts`) is true for `check` and `build`. For
+  these kinds `LinuxLifecycle.usesInvocationGate` (`container.ts`) is false, so the exec runs
+  without the exec wrapper and without a per-invocation cgroup leaf.
+- `executions.ts` calls `stopExecution` from `afterExit` for these kinds, and on any failure or
+  abort. That calls `reap` inside `provenCleanup`; a reap failure retires the lease and fails the
+  exec.
+- `LinuxLifecycle.reap` (`container.ts`) runs under the per-lease teardown queue
+  (`teardown.ts`). It cancels invocations and any workspace batch, then `restartUnit`: fence
+  invocation leaves, `podman stop --time 0` (2 s bound), wait for exec clients to exit, clear
+  stopped-unit cgroup leaves, `podman start` (5 s bound). It publishes a scratch proof promise
+  and starts `checkScratchMounts` (10 s bound) that the next exec awaits through
+  `assertScratchProven` (`executions.ts`, `prepareExecution`).
+- Terminal and scratch-style execs already avoid this. They run behind `EXEC_WRAPPER`, which waits
+  until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
+  `cgroup.kill` to the leaf and polls `cgroup.events` until `populated 0`
+  (`InvocationCgroup.killAndProve`), checking Yama `ptrace_scope >= 1` before and after. The
+  boundary is enabled only when `probeInvocationBoundary` passes
+  (`invocationGateSupported`, `backend.ts`).
+
+Check and build keep the whole-unit reap because it gives two guarantees together: no workload
+process survives, and `/tmp` and `/home/sandbox` start empty for the next exec.
+
+## 2. Proposal
+
+Split the reap into two obligations with different deadlines:
+
+1. Before the response returns (kill and prove): every process the exec started is dead, proven
+   from the host. Nothing of the workload can run or write `/workspace` after the response.
+2. Before the next exec starts (reset): the whole-unit stop and start, scratch proof included.
+   It is done lazily at the next admission, and is skipped when the lease is released first,
+   because release already removes the unit and its tmpfs volumes (`release`, `remove`).
+
+If the kill-and-prove step cannot be completed, fall back to today's inline reap. The design never
+returns a response on weaker evidence than today's reap gives for process liveness.
+
+## 3. Answers to the design questions
+
+### 3.1 Proof of "no survivors" without a restart
+
+Option A (recommended): run check and build behind the same gate and leaf as terminal execs.
+
+- `usesInvocationGate` would stop excluding `check` and `build` when the deferred reap is enabled
+  for the lease. `execCommand` then wraps the command in `EXEC_WRAPPER` with a leaf name, and
+  `InvocationBoundary.place` moves the `podman exec` root into `invoke-<uuid>` under the unit's
+  cgroup.
+- The wrapper does not start the workload until `/proc/self/cgroup` shows the leaf. A forked
+  descendant inherits the leaf. So no workload code runs outside the leaf, and the placement
+  verification (`verifyPlacement`, the `PLACE` script) fails closed if the root cannot be proven
+  in the leaf.
+- At exec end, `InvocationBoundary.stop` does what it does for terminals: abort pending
+  placement, wait for placement and any reclamation to settle, require `verified`, write `1` to
+  `cgroup.kill`, poll `cgroup.events` for `populated 0`, re-read `ptrace_scope`, then `rmdir` the
+  leaf. Only a result of `proven` counts. That is the evidence that nothing of the workload can
+  run before the response returns: the leaf is empty and removed, and the workload had no other
+  cgroup to be in.
+- The Yama `ptrace_scope >= 1` requirement stays. It is part of the existing boundary proof and is
+  checked at probe time and around each kill.
+
+Option B (rejected): kill the unit's own cgroup except init. `cgroup.kill` on the unit cgroup
+kills every process in it, including the `--init` process and the `sleep infinity` entrypoint
+(`sandboxHardeningArgs`, `paths.ts`). Excluding them would mean moving pid 1 and the entrypoint
+into a sibling cgroup, which changes the unit's accounting and has no precedent in this code. It
+would also need a new proof of what remains. Option A reuses a boundary that already has a probe
+and tests.
+
+Fail-closed fallback, in order:
+
+1. Placement was not verified, the host gate is unsupported, or `ptrace_scope` is unreadable or
+   below 1: do not use the leaf for this lease. The exec runs as today, with an inline reap.
+2. `killAndProve` returns `unproven`, the stop deadline expires, or leaf removal fails: run
+   today's inline `reap` before returning. If that also fails, the existing `provenCleanup`
+   retires the lease and the exec fails, as now.
+3. Any doubt about the boundary after the response (a late placement error, an invalidated unit
+   cgroup after `podman start`) marks the unit dirty-unproven. Admission then treats it as
+   needing an inline reap with the same semantics as today.
+
+Behaviour that must change for check and build under Option A, and needs tests:
+
+- `stopInvocation` rejects check and build leases ("lease requires whole-unit stop"); the
+  cancellation path (`cancelInvocations`, `stopsWholeUnitOnAbort`, `handleDirectFailure`) sends
+  every abort to a whole-unit reap. Under the leaf, an abort or timeout can use the targeted
+  stop first and keep the reap as the fallback.
+- The wrapper adds its own overhead (a temp directory, two fifos, up to about 200 ms output relay
+  drain, metrics markers on stderr). The exec path for check and build would pick that up. Its
+  cost can offset the gain and must be measured in the same A/B (section 5).
+- Result parsing for check and build must handle the wrapper's stderr markers, as the terminal
+  path does.
+
+### 3.2 What the restart does today besides killing processes
+
+The reap is a stop followed by a start of the same container. The unit is created once with
+`--network=none`, `--read-only`, `--read-only-tmpfs=false`, `--init`, `--userns=auto`, two bounded
+tmpfs volumes for `/tmp` and `/home/sandbox`, and the workspace bind. Each effect and how the
+deferred design preserves it:
+
+| Effect of stop and start | Preserved by |
+| --- | --- |
+| All processes die (including detached ones and the init) | Leaf kill and proof before the response (3.1). Init and the entrypoint are not workload. |
+| `/tmp` and `/home/sandbox` tmpfs volumes unmounted and mounted empty ("podman restart would keep them mounted", `reap` comment) | Deferred stop and start before the next exec. No in-place cleanup is added; it could not reset inode counts, mount options or ownership as the mount does. |
+| Scratch proof: tmpfs mount type, options, size and inode split, owner (`checkScratchMounts`, `scratch-check.ts`), guarding against a volume bound to a host directory after an interrupted cleanup | Unchanged. The deferred restart sets `scratchProofs` exactly as `reap` does, and `assertScratchProven` still gates the exec. Without a restart no new mount occurs, so no new proof is needed. The unit's last proof stays valid. |
+| IPC namespace objects (SysV segments, queues, semaphores, POSIX message queues) and `/dev/shm` are dropped with the container's namespaces | Not clearable in place without a restart. The deferred restart is the only preservation. Their lifetime is bounded by the dirty window. |
+| Mount namespace state: a workload with an unprivileged user namespace can create private mounts and keep a namespace alive by bind-mounting its nsfs file on tmpfs. | The only reachable handle is on the tmpfs, which the restart unmounts. The kill proof does not remove such a namespace, so the next exec must not start before the restart. Open question 3 asks for a real-Podman test. |
+| Network namespace: `--network=none`, loopback only | Recreated by start; no external state. The workload's sockets close at process death. The next exec after the deferred restart sees a fresh loopback. |
+| Cgroup counters for the unit (CPU usage, peak memory, OOM and pid events) and memory charged to tmpfs pages | Reset or released by the deferred restart. Until it runs, the idle unit holds its tmpfs pages inside the lease's own memory limit. The usage is bounded as before. |
+| Unit cgroup path and cached identity | `start` calls `invalidate(container)` on the boundary; the deferred restart goes through the same `restartUnit` and `clearInvocationLeaves`. |
+| Exec client processes that could still reach the unit | `awaitInvocationClients` runs in `restartUnit`. In the deferred path, the response is returned only after the exec's own client exited (`afterExit`), and the restart still awaits clients. |
+| Workspace content | Retained today and retained here. Stability after the response is the key property the kill proof provides: no process can write `/workspace` after the response. |
+
+Rule: the next exec on a lease is admitted only when the unit is clean (restart done, scratch
+proof passed) or when this lease never ran a workload in the unit since its last proven restart.
+A dirty flag per lease encodes this. It is set on a proven leaf kill and cleared when the
+deferred restart and its scratch proof complete. Admission is the only place that clears it
+(plus release, which removes the unit).
+
+Who can observe the unit between the response and the next admission? Only operations that
+touch `/workspace` or the unit's lifecycle: workspace inspect and apply, output export, and
+release. No code outside an exec reads `/tmp` or `/home/sandbox`. This must be confirmed by a
+search of every `podman exec`, `cp` and `unshare` call site before Phase 1 (open question 4).
+
+### 3.3 Interactions
+
+- Workspace sync apply (issue #73). `isolatedInspect` in `workspace-applier.ts` says "Check/build
+  units are reaped after every exec", and relies on that to skip pausing the unit. With the
+  deferral, the unit is not restarted but is proven to contain no workload process, and nothing
+  can write the workspace until the next admission. That is the same property the skip needs.
+  Issue #73 should depend on "proven empty at response" rather than on "restarted". If the kill
+  proof fell back to the inline reap, the original property holds. `apply` still pauses; a
+  restart of a paused unit must be tested (open question 5). The deferred restart should unpause
+  first if needed, under the teardown queue.
+- Lease release right after an exec. `release` queues removal on the teardown queue, which
+  already prevails over a queued stop (`LeaseTeardown.stop` returns the removal). A dirty unit
+  goes straight to `rm --force --volumes --time 0` and the sandbox tmpfs volume removal, so the
+  restart is never run. This is the "skip when release follows" case, and it needs no client
+  hint. The harness lease (one check exec, then release) is this case.
+- Dependency prepare. `detachDependencies` and `replaceDependencies` run with the lease
+  suspended; they remove the unit and create a new one. The dirty flag belongs to the unit
+  generation and must be reset when the unit is created, and an admission against a suspended
+  lease keeps failing as today (`assertExecutionOpen`). Fetch units are separate containers and
+  are untouched.
+- Concurrent admission. `assertExecutionOpen` rejects while `teardown.busy`. A deferred restart
+  must therefore run before this check, through a single shared per-lease promise: the first
+  admission starts it, later admissions await the same promise, and all then go through the usual
+  checks (`gate.assertIdle`, duplicate exec id, invocation limit). Execs on one lease are not run
+  concurrently today for whole-unit kinds; this must stay true.
+- Crash recovery and inventory at node restart. The dirty flag is in memory. After a node
+  restart, every adopted unit that is not proven clean must be treated as dirty and restarted
+  before its first exec. Concretely: initialise the flag to dirty on adoption, and only
+  `create` marks a unit clean. I did not trace the adoption path to the end; the lease
+  inventory code (`live-lease-ids.ts`, orphan reclamation in `backend.ts`) is where it would be
+  checked. If any path reuses a unit after restart without recreating it, that path needs the
+  dirty default. The leaf directories left behind by a crash are removed by the existing
+  `clearInvocationLeaves` and `removeStoppedUnit` after a stop; the deferred restart runs them.
+
+### 3.4 Hosts without the cgroup boundary
+
+Behaviour is unchanged. The deferred path is selected per lease only when all of the following
+hold: the operator flag is on, `invocationGateSupported` is true from the probe, and
+`ptrace_scope` is readable and at least 1. Otherwise `usesInvocationGate` keeps returning false
+for check and build, there is no dirty flag, and the exec ends with today's inline reap. The
+probe result is read once per backend start; a host that loses support later is covered by
+fallback 1 and 2 in 3.1.
+
+### 3.5 Expected latency gain, measurement, default
+
+Upper bound of the gain: the time of today's reap, excluding what remains inline. The code bounds
+it at 2 s for stop, 5 s for start and 10 s for the scratch check, but those are deadlines, not
+typical times. The CI harness (`test/e2e/harness.ts`) reports `execOverheadS` as exec verb time
+minus child time, with a p50 of about 0.13 s on Linux CI, and the harness exec uses a `check`
+class. So today's whole overhead of one exec, including the reap, is on the order of 0.13 s. The
+reap is therefore at most that, and the gain cannot exceed it. The real figure is unknown until
+measured.
+
+What the gain depends on:
+
+- When the next admission follows within a short time, the restart still happens before that
+  exec, and the cost moves rather than disappears. The saving is only the part that overlaps
+  with the client's time between execs, which is zero for a tight loop of execs.
+- When release follows, the restart is removed entirely. Release still pays unit removal.
+- The leaf path adds wrapper overhead to check and build execs (3.1). If that costs a
+  comparable amount to the reap's kill part, the net gain on the repeat-exec path may be near
+  zero or negative.
+
+Measurement in Linux CI, using the existing e2e harness:
+
+1. Add an internal timer around `reap` stages (stop, start, scratch proof) and around the leaf
+   kill-and-prove, reported next to `podmanSpawns`. The harness already counts Podman
+   subcommands per verb, so a removed `stop` and `start` shows up directly.
+2. Run the existing one-exec-then-release scenario twice in the same job, with the flag off and
+   on, same host, same image, same sample count and discard count. Compare `execOverheadS` p50
+   and p90, `verbs.exec` and `verbs.release` p50, and `cellOverheadP50S`. Release may grow
+   slightly, because it now removes a dirty unit; report it, and judge the net per lease.
+3. Add a second scenario with several sequential execs on one lease, to show where the cost
+   moves (exec 2 onwards) and what the repeat-exec path gains or loses.
+4. Proposed acceptance threshold, for the owner to confirm: ship the flag in a release only if
+   the single-exec scenario improves `execOverheadS` p50 by a clear margin over run-to-run noise
+   and the sequential scenario does not regress p50 or p90.
+
+Default: ship off by default, per the standing rule on new behaviour. The flag (working name
+`deferredReap`, backend option) is per backend and recorded per lease at creation, so a lease
+never changes mode mid-life.
+
+## 4. What the safe version saves
+
+If the measured reap is about 0.1 s of the 0.13 s, the safe version removes most of it for the
+final exec of a lease and little for a lease that runs many execs. If the leaf wrapper adds
+overhead comparable to what it saves, the net on the common path is small, and the complexity
+(a dirty state, a second admission path, a changed cancel path for check and build) is hard to
+justify. The design should not proceed past Phase 1 without the measurement in 3.5 showing a
+real gain.
+
+## 5. Test plan
+
+Fake Podman (unit and integration tests, no real kernel):
+
+- Flag off: reap, restart and scratch proof behave as today (existing tests unchanged).
+- Flag on, boundary supported: exec ends with kill and proof, no `stop` or `start` is issued,
+  dirty flag set, response returned.
+- Next exec on a dirty lease: one restart and scratch check run before the exec starts; two
+  concurrent admissions share one restart; admission waits for the scratch proof; a failed
+  restart or proof retires the lease and the exec is rejected.
+- Release after an exec: no `stop` or `start` is issued, removal runs, tmpfs volume removal runs.
+- Fallbacks: placement not verified, `ptrace_scope` unreadable or 0, `killAndProve` `unproven`,
+  deadline expiry, and leaf removal failure each produce today's inline reap and the old
+  failure semantics.
+- Cancel, timeout and disconnect during check and build with the leaf; abort during placement.
+- Workspace apply and inspect against a dirty unit, including a paused unit being restarted.
+- Dependency prepare against a dirty unit; adoption after node restart starts dirty.
+- Teardown queue ordering of deferred restart, release and `stopInvocation`.
+
+Real rootless Podman (`test/linux-real`, Linux CI):
+
+- A check exec that leaves a detached process, a double-forked process, a process in a new
+  session, and a process that forks in a loop while being killed: after the response, the leaf
+  is gone and no process other than init and the entrypoint exists in the unit.
+- Write to `/workspace` from a leftover process after the response: none must land.
+- State left in `/tmp`, `/home/sandbox`, `/dev/shm`, a SysV segment, a POSIX queue, and a
+  bind-mounted namespace handle: the next exec must see none of them, matching the baseline run
+  with the flag off. Compare output of an identical probe exec in both modes.
+- Scratch proof output after a deferred restart equals that after an inline reap.
+- Unit on a host with Yama `ptrace_scope` 0, or without cgroup v2 delegation: behaviour matches
+  flag off.
+- Node restart with a dirty unit: the first exec after restart sees a restarted unit.
+- The latency A/B in 3.5, with its JSON summary kept in the workflow output as the harness
+  already does.
+
+## 6. Phased rollout
+
+0. Measure. Add the stage timers and the A/B scenarios from 3.5 with no behaviour change. Decide
+   whether to continue, from the numbers.
+1. Release-follows only. Behind the off-by-default flag: kill and prove with the leaf, set dirty,
+   restart at next admission, skip on release. Fallbacks as in 3.1. Fake and real tests as above.
+2. Cancel and timeout through the leaf for check and build (targeted stop first, whole-unit
+   reap as fallback), plus the issue #73 dependency on "proven empty".
+3. Optional: start the restart in the background after a short delay if data show a gap between
+   execs that is long enough to overlap it. Default delay off. Admission waits only for the
+   remainder.
+4. Flip the default only after the flag has run in CI and in an owner-chosen staging soak with no
+   fallback or retirement regressions, and the owner approves. Until then it stays off.
+
+## 7. Risks and open questions for the owner
+
+Risks:
+
+- Weaker unit hygiene between execs. The unit holds a prior workload's `/tmp`, IPC objects and
+  possibly kept namespaces until the next admission. The state is invisible to every code path
+  except an exec, but this is a new invariant that must be kept by construction (dirty flag).
+- Wrapper overhead and behavioural drift on check and build, which today run without it.
+- A new admission path in the teardown queue, with a race surface against release, pause for
+  apply, and dependency prepare.
+- Memory held by idle dirty tmpfs (bounded by the lease limit) until release or next admission.
+- `cgroup.kill` and `populated` semantics depend on host kernel support; the probe covers the
+  presence, not every future kernel behaviour. A leaf `populated 0` proves the workload is dead;
+  it does not prove namespaces and IPC objects are gone.
+
+Open questions:
+
+1. Is a latency gain that may be limited to the final exec of a lease worth the extra state? The
+   design stops after Phase 0 if the measured gain is small.
+2. Should a lease that has already run a check or build be allowed to switch modes? The
+   proposal says no: the mode is fixed at creation.
+3. Is leftover state that only a restart removes (IPC objects, nsfs handles, kept private
+   mounts) acceptable between execs of the same lease for the dirty window, given the next exec
+   is gated on the restart? The proposal says yes, if the real-Podman tests in section 5 show the
+   next exec sees an identical environment to today's.
+4. Does any host operation other than an exec read `/tmp`, `/home/sandbox`, or process state in
+   the unit between execs (for example result export)? A call-site audit is required before
+   Phase 1.
+5. Does `podman stop` and `start` of a paused unit behave reliably on supported Podman versions,
+   or must the deferred restart unpause first?
+6. How are units adopted after a node restart? The design assumes "dirty until proven clean"; the
+   adoption path needs to be confirmed against it.
+7. What acceptance threshold should gate the flag (3.5, item 4)?
