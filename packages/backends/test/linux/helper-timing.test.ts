@@ -147,6 +147,51 @@ test("one built argv is reported for one spawn only", async () => {
   expect(seen.map(({ kind, action }) => `${kind}/${action}`)).toEqual(["dependency/verify"]);
 });
 
+// Kills: an identical argv built earlier, for a launch that never spawned, lending its numbers to the spawn that follows.
+test("a spawn takes the most recent matching launch, not an older one left unspawned", async () => {
+  const reports: number[] = [];
+  let reported = Promise.withResolvers<undefined>();
+  const ticks = [0, 5, 10, 11];
+  const launcher = withHelperTimings(
+    { argv: () => ["sh", "-c", "exit 0"] },
+    "source",
+    (timing) => {
+      reports.push(timing.identityCheckMs);
+      reported.resolve(undefined);
+    },
+    () => ticks.shift() ?? 20,
+  );
+  const stale = launcher.argv("workspace", "pending", []);
+  const fresh = launcher.argv("workspace", "pending", []);
+  for (const argv of [fresh, stale]) {
+    const child = timedHelperSpawn(argv, () => ({
+      stdout: closedStdout(),
+      exited: Promise.resolve(0),
+    }));
+    await new Response(child.stdout).text();
+    await reported.promise;
+    reported = Promise.withResolvers<undefined>();
+  }
+  expect(reports).toEqual([1, 5]);
+});
+
+// Kills: a launch built but never spawned staying pending for good, keeping every later spawn on the timed path.
+test("a launch left unspawned expires and no longer matches a spawn", () => {
+  let clock = 0;
+  const launcher = withHelperTimings(
+    { argv: () => ["sh", "-c", "exit 0"] },
+    "source",
+    () => undefined,
+    () => clock,
+  );
+  const argv = launcher.argv("workspace", "pending", []);
+  expect(helperTimingsActive()).toBe(true);
+  clock = 10_001;
+  const child = { stdout: closedStdout(), exited: Promise.resolve(0) };
+  expect(timedHelperSpawn(argv, () => child)).toBe(child);
+  expect(helperTimingsActive()).toBe(false);
+});
+
 // Kills: a timed launcher changing the argv, mis-measuring the span of argv(), or reporting before any spawn.
 test("a sink sees the argv() span only after the spawn and the argv is unchanged", async () => {
   const seen: HelperTiming[] = [];

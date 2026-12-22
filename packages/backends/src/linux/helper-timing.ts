@@ -52,6 +52,8 @@ interface PendingLaunch {
   readonly action: string;
   readonly mode: HelperLaunchMode;
   readonly identityCheckMs: number;
+  /** The `now()` reading when `argv()` returned. */
+  readonly builtAt: number;
   readonly sink: HelperTimingSink;
   readonly now: () => number;
 }
@@ -59,10 +61,12 @@ interface PendingLaunch {
 /**
  * Launches whose argv was built but not yet spawned. Empty unless a timed launcher exists, which is
  * what lets `timedHelperSpawn` return at once when timings are off. A launch built but never
- * spawned stays here, so the list is capped.
+ * spawned (aborted, or rejected before the spawn) expires, and the list is capped.
  */
 const pending: PendingLaunch[] = [];
 const pendingCap = 1024;
+/** `argv()` and its spawn are microseconds apart on every launch path; an older entry never spawned. */
+const pendingTtlMs = 10_000;
 /** After the exit, how long to wait for the caller to read a byte or the end of stdout. */
 const firstByteSettleMs = 50;
 
@@ -76,10 +80,20 @@ export function helperTimingsActive(): boolean {
   return pending.length > 0;
 }
 
+function dropExpired(): void {
+  for (let index = pending.length - 1; index >= 0; index--) {
+    const launch = pending[index];
+    if (launch !== undefined && launch.now() - launch.builtAt > pendingTtlMs)
+      pending.splice(index, 1);
+  }
+}
+
 function takePending(cmd: readonly string[]): PendingLaunch | undefined {
   if (pending.length === 0) return undefined;
+  dropExpired();
   const joined = cmd.join("\0");
-  const index = pending.findIndex(({ key }) => joined === key || joined.endsWith(`\0${key}`));
+  // The most recent match, so an identical argv left unspawned never lends this spawn its numbers.
+  const index = pending.findLastIndex(({ key }) => joined === key || joined.endsWith(`\0${key}`));
   return index < 0 ? undefined : pending.splice(index, 1)[0];
 }
 
@@ -98,8 +112,17 @@ export function withHelperTimings(
     argv: (kind, action, args): string[] => {
       const started = now();
       const argv = launcher.argv(kind, action, args);
-      const identityCheckMs = now() - started;
-      register({ key: argv.join("\0"), kind, action, mode, identityCheckMs, sink, now });
+      const builtAt = now();
+      register({
+        key: argv.join("\0"),
+        kind,
+        action,
+        mode,
+        identityCheckMs: builtAt - started,
+        builtAt,
+        sink,
+        now,
+      });
       return argv;
     },
   };
