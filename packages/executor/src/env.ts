@@ -42,6 +42,11 @@ export const ENV = {
       "Positive integer days to retain ended lease history; unset disables pruning. Recommended: 30.",
     sensitive: false,
   },
+  CELL_HELPER_TIMINGS: {
+    description:
+      'Set to "1" to write one HELPER_TIMING_JSON line to stderr per Linux helper launch: identity check, process start, first byte and exit times. Off by default; unset means no timing code runs.',
+    sensitive: false,
+  },
   CELL_SYNC_APPLY_MEMORY_MIB: {
     description:
       'Repository-test opt-in: sync-apply memory fixture complete tar body size in MiB, either "64" or "512". Defaults to 64.',

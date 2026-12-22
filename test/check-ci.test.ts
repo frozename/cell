@@ -92,10 +92,12 @@ test("check:ci applies the real Podman workflow condition", async () => {
   const linuxStep = linuxSteps.find((step) => step.name === linuxStepName);
   expect(macSteps.some((step) => step.name === linuxStepName)).toBe(false);
   expect(linuxStep?.condition).toBe("runner.os == 'Linux'");
-  expect(linuxStep?.run.trim().split("\n").slice(-2)).toEqual([
-    "cd packages/backends",
-    "bun test ./test/linux-real/*.test.ts",
-  ]);
+  const suiteLines = linuxStep?.run.trim().split("\n") ?? [];
+  expect(suiteLines.at(-1)).toBe(
+    '{ CELL_HELPER_TIMINGS=1 bun test ./test/linux-real/*.test.ts 2>&1 1>&3 | tee "$timings_dir/stderr.log" >&2; } 3>&1',
+  );
+  expect(suiteLines).toContain("cd packages/backends");
+  expect(suiteLines).toContain("set -o pipefail");
   // Provisioning steps are never replayed locally, so read this one from the workflow itself.
   const provisionStepName = "provision rootless Podman cgroup delegation on Linux";
   expect(macSteps.some((step) => step.name === provisionStepName)).toBe(false);

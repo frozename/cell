@@ -147,7 +147,13 @@ jobs:
           sandbox_ref="$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" image inspect --format '{{json .RepoDigests}}' localhost/cell-linux-sandbox:ci | bun -e 'const ref = (await Bun.stdin.json()).find((value) => value.startsWith("localhost/cell-linux-sandbox@sha256:")); if (ref === undefined) process.exit(1); console.log(ref)')"
           test "$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" run --rm --network=none --pull=never "$sandbox_ref" bun --version)" = "1.4.3"
           cd packages/backends
-          bun test ./test/linux-real/*.test.ts
+          # CELL_HELPER_TIMINGS makes the real backend's real helper launches write one
+          # HELPER_TIMING_JSON line each to stderr. The pipeline copies stderr to a file the
+          # reporting step reads; pipefail keeps the suite's own exit status as the step's.
+          timings_dir="$RUNNER_TEMP/helper-timings"
+          mkdir -p "$timings_dir"
+          set -o pipefail
+          { CELL_HELPER_TIMINGS=1 bun test ./test/linux-real/*.test.ts 2>&1 1>&3 | tee "$timings_dir/stderr.log" >&2; } 3>&1
       - name: clean up adversarial quota slots on Linux
         if: always() && runner.os == 'Linux'
         run: |
@@ -156,6 +162,27 @@ jobs:
           else
             echo "adversarial quota slots are not provisioned"
           fi
+      - name: report helper spawn timings on Linux
+        # Informational: aggregates the timing lines the Podman suite just wrote; never fails the job.
+        if: always() && runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          timings_dir="$RUNNER_TEMP/helper-timings"
+          bun scripts/helper-timing-report.ts "$timings_dir/stderr.log" "$timings_dir"
+          if test -n "${GITHUB_STEP_SUMMARY:-}"; then
+            cat "$timings_dir/helper-timings.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: upload helper spawn timings
+        # An artifact-service error must not fail the job either.
+        if: always() && runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: helper-timings
+          path: ${{ runner.temp }}/helper-timings
+          if-no-files-found: warn
       - name: test end-to-end node and client on Linux
         if: runner.os == 'Linux'
         run: |

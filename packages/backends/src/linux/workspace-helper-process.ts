@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
+import { timedHelperSpawn } from "./helper-timing.js";
 import { podmanFailure } from "./process.js";
 import {
   batchExit,
@@ -308,16 +309,18 @@ function launchHelper(
   signal: AbortSignal,
 ): Pick<Bun.Subprocess<"ignore", "pipe", "pipe">, "pid" | "exited" | "stdout" | "stderr"> {
   try {
-    return Bun.spawn({
-      cmd: [...request.argv],
-      env: { ...request.env },
-      cwd: "/",
-      stdin,
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: true,
-      signal,
-    });
+    return timedHelperSpawn(request.argv, () =>
+      Bun.spawn({
+        cmd: [...request.argv],
+        env: { ...request.env },
+        cwd: "/",
+        stdin,
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: true,
+        signal,
+      }),
+    );
   } catch (error) {
     throw new SyncUnavailable("could not start Linux workspace helper", { cause: error });
   }

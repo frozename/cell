@@ -17,6 +17,11 @@ import {
   helperProtocol,
   helperToken,
 } from "./helper-protocol.js";
+import {
+  type HelperTimingSink,
+  helperTimingSinkFromEnv,
+  withHelperTimings,
+} from "./helper-timing.js";
 import { isHelperDispatchInstalled } from "./helper-wiring.js";
 import { workspaceHelperSource } from "./workspace-helper-process.js";
 
@@ -117,6 +122,9 @@ export function createHelperLauncher(
   entry: LinuxHelperEntry | undefined,
   serviceUid: number,
   runtime: HelperRuntime = helperRuntime(),
+  timings: HelperTimingSink | undefined = helperTimingSinkFromEnv(),
 ): HelperLauncher {
-  return entry === undefined ? sourceLauncher(runtime) : entryLauncher(entry, serviceUid, runtime);
+  const launcher =
+    entry === undefined ? sourceLauncher(runtime) : entryLauncher(entry, serviceUid, runtime);
+  return withHelperTimings(launcher, timings);
 }

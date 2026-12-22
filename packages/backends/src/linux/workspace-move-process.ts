@@ -2,6 +2,8 @@ import { kill } from "node:process";
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
+import { timedHelperSpawn } from "./helper-timing.js";
+
 /**
  * How a tree move helper ended. `exited` and `stopped` are confirmed: the
  * wrapper exited and its whole process group is gone, so the rename has landed
@@ -50,16 +52,18 @@ const OUTPUT_CAP = 4096;
 
 const systemHost: MoveHost = {
   spawn: (request) =>
-    Bun.spawn({
-      cmd: [...request.argv],
-      env: { ...request.env },
-      cwd: "/",
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      // A new process group, so the helper inside the wrapper dies with it.
-      detached: true,
-    }),
+    timedHelperSpawn(request.argv, () =>
+      Bun.spawn({
+        cmd: [...request.argv],
+        env: { ...request.env },
+        cwd: "/",
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        // A new process group, so the helper inside the wrapper dies with it.
+        detached: true,
+      }),
+    ),
   sendSignal: (pid, signal) => {
     kill(pid, signal);
   },

@@ -1,6 +1,7 @@
 import { scheduleDeadline, systemClock } from "@cell/executor";
 import { isAbsolute } from "node:path";
 
+import { timedHelperSpawn } from "./helper-timing.js";
 import { MetricsTail } from "./metrics.js";
 
 export interface CommandRequest {
@@ -180,13 +181,15 @@ function bunProcess(request: StreamCommandRequest): {
 } {
   const { signal } = request;
   if (signal?.aborted === true) throw new DOMException("The operation was aborted", "AbortError");
-  const child = Bun.spawn({
-    cmd: [...request.argv],
-    env: { ...request.env },
-    stdin: request.stdin === undefined ? "ignore" : "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const child = timedHelperSpawn(request.argv, () =>
+    Bun.spawn({
+      cmd: [...request.argv],
+      env: { ...request.env },
+      stdin: request.stdin === undefined ? "ignore" : "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    }),
+  );
   const stop =
     request.escalateKill === true
       ? escalatingKill(child)
