@@ -1,0 +1,40 @@
+name: parser-branch-coverage
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: parser-branch-coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  parser-branch-coverage:
+    # Informational while baselines are established. Measurement failures stay
+    # visible as a red job in the checks UI; continue-on-error plus exclusion
+    # from required checks keeps that signal from blocking a pull request.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - name: install (frozen lockfile)
+        run: bun install --frozen-lockfile
+      - name: measure parser branch coverage
+        run: bun scripts/parser-branch-coverage.ts "$RUNNER_TEMP/parser-branch-coverage"
+      - name: upload parser branch coverage report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parser-branch-coverage
+          path: ${{ runner.temp }}/parser-branch-coverage
+          if-no-files-found: warn
