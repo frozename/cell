@@ -12,7 +12,7 @@ Pre-alpha. The package is private and versioned `0.0.0`, and it tracks the draft
 
 The only entry point is `@cell/sdk` (`src/index.ts`). It exports runtime values in these groups:
 
-- **Client run.** `runClient`, `createClientDependencies`, `createExchangeConnect`, `DeferError`.
+- **Client run.** `runClient`, `runClientOutcome`, `createClientDependencies`, `createExchangeConnect`, `DeferError`.
 - **Wire.** `buildAcquire`, `buildDataRequest`, `buildCliAcquire`, `buildCliExec`, `parseOffer`, `parseHello`, `parseAcquire`, `acquire`, `mapCliClass`, `decodeWireJson`.
 - **Exit interpretation.** `interpretExit`, `interpretRunner`, `isNodeTimeout`.
 - **Version.** `assertContractMatch`, `ContractMismatchError`.
@@ -20,6 +20,10 @@ The only entry point is `@cell/sdk` (`src/index.ts`). It exports runtime values 
 - **Terminal output.** `createTerminalSanitizer`, a streaming filter for child output an embedder prints to a terminal: it keeps plain text and SGR colour sequences and drops every other escape sequence.
 
 Types are exported alongside the values and are erased at runtime.
+
+## Structured run outcomes
+
+`runClientOutcome` runs the same single-candidate protocol as `runClient` and invokes the configured output sinks at the same points. It resolves to a `RunClientOutcome`: `rc`; `deferReason` (`undefined` for usage and authoritative child results, including a child's own 75); and `stdout` and `stderr` copies of the text successfully written to those sinks, including any CLI cache, defer or timeout markers. Each copy is independently bounded to a UTF-8 prefix of at most 16 MiB, with `stdoutTruncated` or `stderrTruncated` reporting truncation. The bound applies only to the returned copies, never to forwarding into the caller's sinks.
 
 ## Export lock
 

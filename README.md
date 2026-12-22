@@ -86,7 +86,7 @@ All six packages are private, version `0.0.0`, unpublished, and export raw TypeS
 | Package             | Role                                                                                                                                            | May import                                           |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | `@cell/contract`    | Versioned sandbox contract: types, Zod schemas, and the contract version. Pure; no `node:*` or `bun`.                                           | `zod` only                                           |
-| `@cell/sdk`         | Client SDK for the pinned HTTPS control plane and SSH data plane; exports `runClient` and `createClientDependencies`.                           | `@cell/contract`                                     |
+| `@cell/sdk`         | Client SDK for the pinned HTTPS control plane and SSH data plane; exports `runClient`, `runClientOutcome` and `createClientDependencies`.       | `@cell/contract`                                     |
 | `@cell/conformance` | Conformance fixtures for implementations.                                                                                                       | `@cell/contract`, `@cell/sdk`                        |
 | `@cell/executor`    | Node executor for lease-scoped execution, workspaces, and backend selection; defines `IsolationBackend`.                                        | `@cell/contract`                                     |
 | `@cell/backends`    | Isolation backends, organized by host OS under `src/<os>/`.                                                                                     | `@cell/contract`, `@cell/executor`                   |
@@ -187,7 +187,7 @@ An embedder chooses backends with `backendsForPlatform(platform, linuxOptions)` 
 
 Create the node service with `await createNodeService(deps)` from `@cell/node`. It resolves to `{ control: ControlPlane; handle(input): Promise<number>; close(): Promise<void> }`. Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain`, and `events`. Call `service.control.sweep()` on a schedule. `service.control.preempt(leaseId)` is a trusted in-process call and must not be exposed to clients.
 
-A client constructs dependencies with `createClientDependencies({...})` and invokes `runClient(argv, deps)`. See [`docs/embedding.md`](./docs/embedding.md) for the full wiring.
+A client constructs dependencies with `createClientDependencies({...})` and invokes `runClient(argv, deps)` for the CLI-compatible exit code or `runClientOutcome(argv, deps)` for the same run as a structured result. See [`docs/embedding.md`](./docs/embedding.md) for the full wiring.
 
 Cell packages are unpublished. Consumers vendor a snapshot of an exact commit and verify it in consumer CI:
 
