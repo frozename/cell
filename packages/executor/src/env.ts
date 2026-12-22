@@ -67,6 +67,11 @@ export const ENV = {
       'Repository-gate flag: when "true", the private-identifier scan fails closed if no deny literals are configured.',
     sensitive: false,
   },
+  CELL_REAP_TIMINGS: {
+    description:
+      "Opt-in measurement: when set to a non-empty value, the Linux backend writes one line per whole-unit reap to stderr with the podman stop, podman start and scratch proof durations in milliseconds. Unset, nothing is measured or written.",
+    sensitive: false,
+  },
 } as const satisfies Record<`CELL_${string}`, EnvEntry>;
 
 export type EnvName = keyof typeof ENV;

@@ -51,6 +51,7 @@ import {
   runPodmanProcess,
   type StreamingCommandResult,
 } from "./process.js";
+import { reapTimingsFromEnv } from "./reap-timings.js";
 import {
   defaultStorageProber,
   type SlotProjectQuota,
@@ -215,6 +216,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       teardown: this.teardown,
       workspaceGate: this.workspaceGate,
       cancelWorkspaceBatch: (leaseId: string): Promise<void> => this.cancelWorkspaceBatch(leaseId),
+      reapTimings: reapTimingsFromEnv(),
     });
     this.lifecycle.invocationGateSupported = internals.invocationGateSupported ?? false;
     this.executions = new LinuxExecutions({
