@@ -109,6 +109,7 @@ export function createControlPlaneWithStore(
   plane: ControlPlane;
   transitions: (events: LeaseEvent[]) => void;
   catalogue: Prepared["catalogue"];
+  wakeEvents: () => void;
   closed: AbortSignal;
 } {
   const { now, closed, unconfirmedGraceS, eventOptions, catalogue, issuer } = prepared;
@@ -208,5 +209,11 @@ export function createControlPlaneWithStore(
     },
     close: () => pending.close(admission.wake),
   };
-  return { plane, transitions, catalogue, closed: closed.signal };
+  return {
+    plane,
+    transitions,
+    catalogue,
+    wakeEvents: eventOptions.wake.wake,
+    closed: closed.signal,
+  };
 }

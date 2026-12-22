@@ -1,10 +1,12 @@
 import type { GcResponse } from "@cell/contract";
 import type { WorkspaceTreeUsage } from "@cell/executor";
 
+import { SQLiteError } from "bun:sqlite";
+
 import type { DataPlaneVerbHandlers } from "./data-plane/types.js";
 import type { StoredLease } from "./lease-schema.js";
 import type { LeaseStore } from "./lease-store.js";
-import type { GcCandidate } from "./workspace-gc-store.js";
+import type { GcCandidate, ReclaimProofCandidate } from "./workspace-gc-store.js";
 
 import { type AdmissionThresholds, isCount, isNonnegative } from "./admission-gates.js";
 import { errors } from "./data-plane/result.js";
@@ -29,6 +31,8 @@ type SharedOptions = {
   /** Resolve only the backend that owns this lease's original storage, not a fallback root. */
   readonly resolveBackend: (lease: StoredLease) => GcBackend | undefined;
   readonly policy: WorkspaceRetentionPolicy;
+  /** Opt-in lifecycle-retention proof collection; off leaves host and schema behavior unchanged. */
+  readonly reclaimProofs?: boolean;
 } & Observers;
 export type CollectWorkspacesOptions = SharedOptions & {
   readonly client: string;
@@ -103,14 +107,58 @@ async function collectRetained(
   return sum;
 }
 
-async function collect(input: Collection, pressure?: () => Promise<boolean>): Promise<GcResponse> {
+async function proveReclaim(input: Collection, candidate: ReclaimProofCandidate): Promise<boolean> {
+  const backend = input.resolveBackend(candidate.lease);
+  if (backend?.proveWorkspaceReclaim === undefined) return false;
+  try {
+    await backend.proveWorkspaceReclaim(candidate.id);
+    return true;
+  } catch {
+    input.onDiagnostic?.({ kind: "removal-failed", leaseId: candidate.id });
+    return false;
+  }
+}
+
+async function collectReclaimProofs(input: Collection, total: GcResponse): Promise<GcResponse> {
+  if (!input.reclaimProofs) return total;
+  let after: ReclaimProofCandidate | undefined;
+  while (!input.signal.aborted) {
+    const candidate = input.store.nextReclaimProof(input.scope, after);
+    if (candidate === undefined) break;
+    after = candidate;
+    if (await proveReclaim(input, candidate)) {
+      input.store.recordReclaimProof(candidate.id, input.scope);
+    }
+  }
+  return total;
+}
+
+function withReclaimProofs(input: Collection): Collection {
+  if (!input.reclaimProofs) return input;
+  try {
+    input.store.ensureReclaimProofs();
+    return input;
+  } catch (error) {
+    // Object creation races retention maintenance in another process. Proof collection is
+    // best-effort maintenance and must never turn an otherwise successful GC pass down.
+    if (!(error instanceof SQLiteError) || (error.errno & 0xff) !== 5) throw error;
+    return { ...input, reclaimProofs: false };
+  }
+}
+
+async function collect(
+  options: Collection,
+  pressure?: () => Promise<boolean>,
+): Promise<GcResponse> {
+  const input = withReclaimProofs(options);
   const zero = { removed: 0, bytes: 0, inodes: 0 };
   // Expired move reservations clear first, so this pass already sees their names.
   await collectInflightMoves(input);
   const retained = await collectRetained(input, zero, pressure);
   const quarantined = await collectQuarantined(input, retained);
   const orphans = await collectOrphans(input, quarantined);
-  return await collectStaleClaims(input, orphans);
+  const stale = await collectStaleClaims(input, orphans);
+  return await collectReclaimProofs(input, stale);
 }
 
 export async function collectWorkspaces(options: CollectWorkspacesOptions): Promise<GcResponse> {
@@ -121,6 +169,7 @@ export async function collectWorkspaces(options: CollectWorkspacesOptions): Prom
     store: options.store.workspaceGc,
     reuse: options.store.workspaceReuse({ retainS: options.policy.retainS }),
     scope: { client: options.client, retainS: options.policy.retainS },
+    reclaimProofs: options.reclaimProofs === true,
   });
 }
 
@@ -179,6 +228,7 @@ export async function collectUnderPressure(
       store: options.store.workspaceGc,
       reuse: options.store.workspaceReuse({ retainS: options.policy.minRetainS }),
       scope: { client: null, retainS: options.policy.minRetainS },
+      reclaimProofs: options.reclaimProofs === true,
     },
     pressureCheck(options),
   );

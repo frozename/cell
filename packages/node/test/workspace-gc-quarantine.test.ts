@@ -209,6 +209,23 @@ test("a quarantined row whose tree never left the lease name is still reaped", a
   expect(receipt(db, "suspect")).toEqual({ state: "absent", bytes: null, inodes: null });
 });
 
+// Kills: treating the quarantine purge itself as all-slot artifact proof, or skipping
+// the separate proof operation because the quarantined tree is already absent.
+test("an absent quarantined tree still gains separate artifact proof", async () => {
+  using f = fixture();
+  seedQuarantined(f, "suspect", usage);
+  f.qtrees.delete("suspect");
+  f.trees.set("suspect", usage);
+  expect(await collectWorkspaces({ ...f.options, reclaimProofs: true })).toEqual(one);
+  expect(f.removals).toEqual(["suspect"]);
+  expect(f.qremovals).toEqual([]);
+  expect(f.sweeps).toEqual(["suspect"]);
+  using db = new Database(f.path, { strict: true });
+  expect(db.query("SELECT leaseId FROM workspace_reclaim_proof").all()).toEqual([
+    { leaseId: "suspect" },
+  ]);
+});
+
 // Kills: the quarantine pass touching rows GC already owns, or ordinary rows.
 test("the quarantine pass never touches ordinary rows", async () => {
   using f = fixture();

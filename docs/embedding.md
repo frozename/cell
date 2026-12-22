@@ -96,7 +96,7 @@ replacement, so a restart does not free the slot while an orphaned replacement c
 publish. After the window, only a complete inventory that shows neither the lease
 container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
-leases and retry unconfirmed cleanup.
+leases, retry unconfirmed cleanup and apply [opt-in lease history retention](operator-guide.md#retention).
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
 the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
 
@@ -107,6 +107,14 @@ cap concurrent SSE streams per authenticated client. The node also enforces
 `maxStreamsPerClient` (default 8) and answers an over-limit `events` call with
 `TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
 authorization for `drain` separate from client credentials.
+
+Lease retention removes only a prefix of the event log. The cursor floor is the first event
+at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
+comes first. Replay from a retained `lastEventId` is gap-free. Return `BAD_REQUEST` for a
+pruned cursor. Surface terminal `BAD_REQUEST` on an open stream only when pruning removes an
+event visible to that stream's client after its position; events of other clients do not
+overtake it. Do not silently resume at the first retained event. Clients should reconcile with `list`
+and subscribe without a cursor for new events.
 
 `service.control.preempt(leaseId)` is a trusted in-process call, not a tRPC procedure, and
 must never be exposed to clients. It rechecks eligibility inside the same write transaction

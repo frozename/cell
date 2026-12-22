@@ -6,6 +6,10 @@ type Live = {
 };
 
 export class Activities {
+  has(id: string): boolean {
+    return this.live.has(id);
+  }
+
   private readonly live = new Map<string, Set<Live>>();
   private readonly exclusive = new Map<string, number>();
 

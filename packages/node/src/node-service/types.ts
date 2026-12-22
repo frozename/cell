@@ -27,6 +27,8 @@ export type NodeServiceDataPlaneConfig = {
 };
 
 export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & {
+  /** Positive integer days; falls back to CELL_LEASE_RETENTION_DAYS, otherwise off. */
+  readonly leaseRetentionDays?: number;
   /** Optional authoritative inventory override for startup and sweeps. */
   liveLeaseIds?: () => ReadonlySet<string>;
   /**

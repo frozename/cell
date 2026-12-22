@@ -125,6 +125,29 @@ export async function reclaimStaleSlotBinding(
 }
 
 /**
+ * Proves every lease-keyed artifact is gone without touching a tree. The final reads are the
+ * positive confirmation: a tree still present under its binding, an unreadable measurement,
+ * or a quarantine hold all leave the proof unwritten for a later retention pass.
+ */
+export async function proveWorkspaceReclaim(
+  slots: WorkspaceSlots | undefined,
+  workspaceRemoval: WorkspaceRemoval,
+  stagingTimeoutMs: number,
+  leaseId: string,
+): Promise<void> {
+  await workspaceRemoval.sweepEveryStage(leaseId, stagingTimeoutMs);
+  if (slots === undefined) return;
+  if (
+    (await slots.heldSlot(leaseId)) !== undefined &&
+    !(await workspaceRemoval.hasQuarantinedTree(leaseId))
+  )
+    await slots.releaseHold(leaseId);
+  await reclaimStaleSlotBinding(slots, workspaceRemoval, leaseId);
+  if ((await slots.heldSlot(leaseId)) !== undefined || (await slots.binding(leaseId)) !== undefined)
+    throw new Error("workspace reclaim proof is incomplete");
+}
+
+/**
  * Forgets a removed lease's binding. A lease with a tree parked under quarantine and no hold
  * recorded for it — the crash window between the quarantine rename and the hold write — keeps
  * its binding: the slot's project still charges the parked tree. Once the hold is recorded the

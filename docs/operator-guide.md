@@ -64,6 +64,30 @@ Run no heavy job to verify an install. Reading the `health()` result and the sna
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | [`workspaceRetention`](../packages/node/src/node-service/types.ts)  | `retainS` and `minRetainS` in seconds, with `minRetainS` no greater than `retainS`. See [GC retention](#gc-retention). |
 | [`dependencyRetention`](../packages/node/src/node-service/types.ts) | Opt-in owner that removes claimed dependency-cache generations. Enable it only for an isolated cache.                  |
+| [`leaseRetentionDays`](../packages/node/src/node-service/types.ts)  | Positive integer days for ended lease history retention. Defaults to the environment setting, then off.                |
+
+Set `CELL_LEASE_RETENTION_DAYS=30` in the node process environment to opt in to lease history retention.
+Use a positive integer; **30 days** is the recommended starting point. Leave it unset to disable
+pruning by default; an explicitly empty value is invalid. Embedders can override the environment with the `leaseRetentionDays`
+service option.
+
+Each `service.control.sweep()` prunes a bounded number of pages. Startup can also prune a bounded
+number once the optional indexes exist; the first sweep builds them. That one-time build scans the
+existing lease and event history, so its cost grows with the retained backlog. The indexes are built
+as independent steps before page deletion, outside the pruning write transactions, and never block
+startup readiness. With retention off the node creates none of these objects. Retention does not schedule
+workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
+window has elapsed, and GC has proved that its workspace, staging residue, publish marker and
+applicable slot binding or hold are gone. A receipt that only records a missing tree is not proof.
+
+Retention deletes only a prefix of the node's event log. The first event at or after the cutoff,
+or the first event belonging to a lease that is not eligible, whichever comes first, sets the
+cursor floor. Everything from that event onward stays, even older events from reclaimed leases.
+A retained cursor replays without gaps. A pruned `lastEventId` returns `BAD_REQUEST`. An open
+stream terminates with the same code only when pruning removes an event visible to that stream's
+client after its position; pruning another client's events does not overtake it. Reconcile current
+lease state with `list` and subscribe without `lastEventId` for new events; this does not recover
+missed history.
 
 ### Transport limits and streams
 

@@ -1,6 +1,6 @@
 import { basename, dirname, join } from "node:path";
 
-import type { WorkspaceTreePosition } from "./workspace-removal.js";
+import type { WorkspaceRemovalLayout, WorkspaceTreePosition } from "./workspace-removal.js";
 import type { WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
 
 import { makeWorkspaceDirectory, realPath } from "./validation.js";
@@ -77,17 +77,20 @@ export async function slotWorkspacePath(
   return await realPath(binding.workspace);
 }
 
-/**
- * The parent directory the lease's staging marker is checked against: the workspace root in
- * the flat layout, the lease's bound slot in a slot layout. A lease with no tree has no
- * staging area, so this yields undefined instead of throwing.
- */
-export async function workspaceTreeParent(
-  slots: WorkspaceSlots | undefined,
+/** The workspace layout, resolved lazily while the slot pool initializes. */
+export function workspaceRemovalLayout(
+  slots: () => WorkspaceSlots | undefined,
   workspaceRoot: string,
-  leaseId: string,
-): Promise<string | undefined> {
-  return (await slotTreePosition(slots, workspaceRoot, leaseId))?.parent;
+): WorkspaceRemovalLayout {
+  return {
+    position: (leaseId): Promise<WorkspaceTreePosition | undefined> =>
+      slotTreePosition(slots(), workspaceRoot, leaseId),
+    stageParents: (): readonly string[] | undefined => {
+      const pool = slots();
+      if (pool === undefined) return undefined;
+      return pool.entries().map((entry) => entry.directory);
+    },
+  };
 }
 
 /**

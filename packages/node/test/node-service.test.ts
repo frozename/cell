@@ -241,6 +241,35 @@ test("failed workspace creation rolls back the grant without acquiring ownership
   expect(f.controls.workspaces.has(failed.leaseId)).toBe(true);
 });
 
+// Kills: enabling retention without wiring its proof pass into the data-plane GC, or letting
+// that proof remove the unowned tree left behind by failed provisioning.
+test("retention-enabled gc proves failed provisioning artifacts without touching its tree", async () => {
+  using file = temporaryDatabase();
+  const f = configure(file.path);
+  const service = await createNodeService({ ...f.deps, leaseRetentionDays: 1 });
+  try {
+    f.controls.failMkdir = true;
+    expect(await service.control.acquire(f.base.auth(acquireInput))).toEqual(internal);
+    const [failed] = data(await service.control.list(f.base.auth({})));
+    if (failed === undefined) throw new Error("missing failed grant");
+    f.controls.failMkdir = false;
+    const live = await lease(service, f);
+    f.maintenance.add("client");
+    expect((await exchange(service, live, "gc")).stdout.toString()).toBe(
+      '{"removed":0,"bytes":0,"inodes":0}\n',
+    );
+    expect(f.controls.sweeps).toEqual([failed.leaseId]);
+    expect(f.controls.removals).toEqual([]);
+    expect(f.controls.workspaces.has(failed.leaseId)).toBe(true);
+    using db = new Database(file.path);
+    expect(db.query("SELECT leaseId FROM workspace_reclaim_proof").all()).toEqual([
+      { leaseId: failed.leaseId },
+    ]);
+  } finally {
+    await service.close();
+  }
+});
+
 // Kills: marking an unproven cleanup as clean on release or a later sweep, even after an earlier stop failure.
 test("cleanup stays pending after runtime retirement and repeated sweeps", async () => {
   await using f = await setup();

@@ -491,7 +491,7 @@ test("seeded lease and GC interleavings satisfy the lifecycle and receipt invari
   model.add("legacy", client, false);
   model.end("released");
   model.clean();
-  db.run("UPDATE leases SET workspaceOwned = 0 WHERE id = 'legacy'");
+  db.run("UPDATE leases SET workspaceOwned = 0, limits = NULL WHERE id = 'legacy'");
 
   for (let step = 0; step < 400; step++) {
     const owner = random(2) === 0 ? owners[0] : owners[1];
