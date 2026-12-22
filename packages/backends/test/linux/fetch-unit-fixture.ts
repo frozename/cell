@@ -35,6 +35,11 @@ interface Script {
   readonly state?: Partial<typeof state>;
   readonly createCode?: number;
   readonly inspectCode?: number;
+  readonly onInspect?: () => Promise<void>;
+  readonly releaseControls?: Pick<
+    ConstructorParameters<typeof ContainerLifecycle>[0],
+    "invocations" | "invocationBoundary" | "cancelWorkspaceBatch"
+  >;
   readonly onRemove?: () => Partial<CommandResult> | Promise<Partial<CommandResult>>;
   readonly onVolume?: (
     argv: readonly string[],
@@ -170,6 +175,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
       case "start":
         return result(await script.onStart?.(command));
       case "inspect":
+        await script.onInspect?.();
         return result({
           code: script.inspectCode ?? 0,
           stdout: encoder.encode(JSON.stringify({ ...state, ...script.state })),
@@ -202,6 +208,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
     teardown: new LeaseTeardown(),
     workspaceGate: new WorkspaceBatchGate(),
     cancelWorkspaceBatch: (): Promise<void> => Promise.resolve(),
+    ...script.releaseControls,
     ...(script.removalWaitMs === undefined ? {} : { fetchRemovalWaitMs: script.removalWaitMs }),
   });
   const unit = new FetchUnit({

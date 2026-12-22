@@ -51,10 +51,14 @@ export type FetchCreateCommandResult = CommandResult & {
 };
 
 export interface FetchLease {
-  /** Registers the fetch unit for release-time removal, waiting for prior name cleanup. */
-  beginFetch(leaseId: string): Promise<string>;
+  /**
+   * Registers the fetch unit for release-time removal, waiting for prior name cleanup. The wait can
+   * outlive the lease, so `isCurrent` is re-checked after it and a stale caller registers nothing.
+   */
+  beginFetch(leaseId: string, isCurrent?: () => boolean): Promise<string>;
   fetchOpen(leaseId: string): boolean;
-  removeFetchUnit(leaseId: string): Promise<void>;
+  /** Waits for prior name cleanup, then removes; a caller that is no longer current removes nothing. */
+  removeFetchUnit(leaseId: string, isCurrent?: () => boolean): Promise<void>;
   removeOrphanFetchUnit(name: string): Promise<OrphanFetchRemovalResult>;
   createFetchUnit(
     leaseId: string,
@@ -344,6 +348,24 @@ async function cleanup(
   if (errors.length > 0) throw errors[0];
 }
 
+function scopedFetchLease(lifecycle: FetchLease, isCurrent: () => boolean): FetchLease {
+  return {
+    beginFetch: (id) => lifecycle.beginFetch(id, isCurrent),
+    fetchOpen: (id) => isCurrent() && lifecycle.fetchOpen(id),
+    removeFetchUnit: (id) => lifecycle.removeFetchUnit(id, isCurrent),
+    removeOrphanFetchUnit: (name) => lifecycle.removeOrphanFetchUnit(name),
+    createFetchUnit: (id, create): Promise<CommandResult> => {
+      // The registration is the lease id's, not the caller's: never create into a successor's.
+      if (!isCurrent()) throw new Error("dependency fetch is not open for create");
+      return lifecycle.createFetchUnit(id, create);
+    },
+    endFetch: (id, reclaim) => (isCurrent() ? lifecycle.endFetch(id, reclaim) : Promise.resolve()),
+    retireDependencyLease: (id): void => {
+      if (isCurrent()) lifecycle.retireDependencyLease(id);
+    },
+  };
+}
+
 const PROXY_STOP_WAIT_MS = 1_000;
 
 export class FetchUnit {
@@ -369,14 +391,27 @@ export class FetchUnit {
     return this.readiness;
   }
 
-  async fetch(request: DependencyFetchRequest, lease: FetchLease): Promise<DependencyFetchOutcome> {
+  async fetch(
+    request: DependencyFetchRequest,
+    lifecycle: FetchLease,
+    isCurrent: () => boolean = () => true,
+  ): Promise<DependencyFetchOutcome> {
+    const lease = scopedFetchLease(lifecycle, isCurrent);
     const notOpen = termination(request, lease);
     if (notOpen !== undefined) return notOpen;
     const { leaseId } = request;
     const { controlRoot, origins } = this.options;
     let control: string | undefined;
     let proxy: RegistryProxy | undefined;
-    const name = await lease.beginFetch(leaseId);
+    let name: string;
+    try {
+      name = await lease.beginFetch(leaseId);
+    } catch (error) {
+      // The wait for an earlier removal can outlive the lease or the caller's generation.
+      const ended = termination(request, lease);
+      if (ended !== undefined) return ended;
+      throw error;
+    }
     let retirement: Error | undefined;
     let outcome: DependencyFetchOutcome = unavailable;
     try {
@@ -390,8 +425,10 @@ export class FetchUnit {
       await this.writeControlFiles(control, request);
       proxy = await startRegistryProxy({ socketPath, origins });
       await confinedIO(controlRoot, socketPath, chmod, 0o666);
+      const beforeRemoval = termination(request, lease);
+      if (beforeRemoval !== undefined) return beforeRemoval;
       await lease.removeFetchUnit(leaseId);
-      outcome = await this.runUnit(request, lease, name, control, proxy);
+      outcome = await this.runUnit(request, lease, name, control, proxy, isCurrent);
     } catch (error) {
       if (isRetirement(error)) retirement = error;
       else outcome = termination(request, lease) ?? unavailable;
@@ -451,6 +488,7 @@ export class FetchUnit {
     name: string,
     control: string,
     proxy: RegistryProxy,
+    isCurrent: () => boolean,
   ): Promise<DependencyFetchOutcome> {
     const { cgroupParent, timeoutMs } = this.options;
     const { signal } = request;
@@ -470,6 +508,9 @@ export class FetchUnit {
           if (volumes.source !== "removal") return volumes.result;
           return { ...volumes.result, volumeRemoval: true };
         }
+        // A close or a re-created lease during the volume create must stop before the container.
+        if (termination(request, lease) !== undefined)
+          throw new Error("dependency fetch is closed");
         return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
           outputMaxBytes: 4096,
           signal,
@@ -489,7 +530,7 @@ export class FetchUnit {
         signal,
       });
     } finally {
-      state = await this.inspectStartedUnit(lease, request.leaseId, name);
+      state = await this.inspectStartedUnit(lease, request.leaseId, name, isCurrent);
     }
     const afterStart = termination(request, lease);
     if (afterStart !== undefined) return afterStart;
@@ -501,12 +542,15 @@ export class FetchUnit {
     lease: FetchLease,
     leaseId: string,
     name: string,
+    isCurrent: () => boolean,
   ): Promise<CommandResult | undefined> {
+    if (!isCurrent()) return undefined;
     // Inspect without the fill's abort signal: the driver may have exited as attachment ended.
     const state = await this.run(
       ["inspect", "--type", "container", "--format", "{{json .State}}", name],
       { outputMaxBytes: 65_536 },
     ).catch(() => undefined);
+    if (!isCurrent()) return undefined;
     if (state !== undefined && scratchUnproven(state)) {
       lease.retireDependencyLease(leaseId);
       throw new Error("slot must be retired: dependency fetch scratch mounts could not be proven");

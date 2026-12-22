@@ -5,7 +5,11 @@
  * diagnostic flag that sandboxed code can forge.
  */
 export const EXEC_WRAPPER = [
-  'marker=$1; shift; directory=$(mktemp -d) || exit 125; trap \'rm -rf "$directory"\' EXIT; chmod 700 "$directory" || exit 125',
+  "marker=$1; leaf=$2; shift 2",
+  // The cgroup namespace makes this path relative to the unit, with no release channel to spoof.
+  // The host placement writer accounts for the sleep that may already be waiting in the unit.
+  'if [ -n "$leaf" ]; then i=0; while :; do IFS= read -r line 2>/dev/null < /proc/self/cgroup || exit 125; [ "$line" != "0::/$leaf" ] || break; i=$((i+1)); [ "$i" -lt 500 ] || exit 125; sleep 0.01; done; fi',
+  'directory=$(mktemp -d) || exit 125; trap \'rm -rf "$directory"\' EXIT; chmod 700 "$directory" || exit 125',
   'mkfifo "$directory/out" "$directory/err" || exit 125',
   'cat "$directory/out" & out_relay=$!',
   'cat "$directory/err" >&2 & err_relay=$!',

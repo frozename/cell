@@ -9,7 +9,7 @@ import { createBackendFixture, image, limits, podman, workspaceRoot } from "./ba
 
 const { backend, cleanup, setup, startLease, test } = await createBackendFixture();
 
-beforeAll(setup);
+beforeAll(setup, 60_000);
 afterAll(cleanup, 120_000);
 
 interface InspectedUnit {

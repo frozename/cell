@@ -11,7 +11,7 @@ import type {
 import { expect } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -19,6 +19,13 @@ import {
   LinuxContainerBackend,
   SCRATCH_CHECK_NAME,
 } from "#linux-backend";
+
+import {
+  invocationGate,
+  invocationInspection,
+  invocationManagement,
+  invocationProc,
+} from "./invocation-fixture.js";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
 export const SLEEP_LONG_ENTERED = "sleep-long-entered";
@@ -117,7 +124,6 @@ interface HarnessSettings {
   readonly truncatedInspection?: boolean;
   readonly missingPidsController?: boolean;
   readonly nonSystemdCgroupManager?: boolean;
-  readonly runCleanupScript?: boolean;
   readonly slowReap?: boolean;
   readonly slowStopInvocation?: boolean;
   readonly blockedStopFailure?: boolean;
@@ -356,20 +362,15 @@ function createResponse(settings: HarnessSettings): string {
   return ":";
 }
 
-function cleanupResponse(
-  settings: HarnessSettings,
-  writerPidLog: string,
-  procRoot: string,
-): string {
+function cleanupResponse(settings: HarnessSettings, writerPidLog: string, root: string): string {
   if (settings.cleanupToolMissing === true) return "exit 127";
   if (settings.slowStopInvocation === true)
-    return "/usr/bin/printf 'cleanup delayed' >&2; /bin/sleep 5";
+    return "/usr/bin/printf 'cleanup delayed' >&2; exec /bin/sleep 5";
   if (settings.blockedStopFailure === true) {
-    const started = join(dirname(procRoot), "stop-started");
-    const resumed = join(dirname(procRoot), "resume-stop");
+    const started = join(root, "stop-started");
+    const resumed = join(root, "resume-stop");
     return `: > '${started}'; while [ ! -f '${resumed}' ]; do /bin/sleep 0.01; done; exit 127`;
   }
-  if (settings.runCleanupScript === true) return `/bin/sh -c "$6" "$7" "$8" '${procRoot}' "\${10}"`;
   if (settings.backgroundWriter === true)
     return `/bin/kill -KILL "$(/bin/cat '${writerPidLog}')" 2>/dev/null || :`;
   return ":";
@@ -425,7 +426,9 @@ function removalResponse(settings: HarnessSettings, removed: string): string {
 function sleepLongHold(settings: HarnessSettings, root: string): string {
   if (settings.sleepLongGate === true)
     return `/usr/bin/printf '%s\\n' ${SLEEP_LONG_ENTERED} >> '${join(root, "argv.log")}'; while [ ! -f '${join(root, SLEEP_LONG_RELEASE)}' ]; do /bin/sleep 0.01; done`;
-  return settings.delaySeconds === undefined ? ":" : `/bin/sleep ${String(settings.delaySeconds)}`;
+  return settings.delaySeconds === undefined
+    ? ":"
+    : `/usr/bin/printf '%s\\n' ${SLEEP_LONG_ENTERED} >> '${join(root, "argv.log")}'; /bin/sleep ${String(settings.delaySeconds)}`;
 }
 
 function dependencyBarrier(root: string, name: string): string {
@@ -548,17 +551,12 @@ function createHarnessBackend(
       ? options
       : { ...options, helperEntry: settings.helperEntry };
   const internals: LinuxBackendInternals = {
+    invocationGateSupported: true,
+    invocationProc: invocationProc(options.root ?? ""),
     storageProber: sameFilesystemProber,
     ...settings.internals,
   };
   return new LinuxContainerBackend(configured, internals);
-}
-
-/** A fake /proc entry lets the cleanup path find the lease's own stat record. */
-async function seedCleanupProcess(settings: HarnessSettings, procRoot: string): Promise<void> {
-  if (settings.runCleanupScript !== true) return;
-  await mkdir(join(procRoot, "self"), { recursive: true });
-  await writeFile(join(procRoot, "self", "stat"), "1 (cleanup) S 0 9 9 0 0\n");
 }
 
 type HarnessLogs = Omit<Harness, "backend" | "root">;
@@ -582,7 +580,6 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const logs = harnessLogs(root);
   const { argvLog, scratchLog, callLog, envLog, envFileLog, stdinLog } = logs;
   const { writerPidLog, streamProgressLog } = logs;
-  const procRoot = join(root, "proc");
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
   const runRoot = "/run/user/2000/cell-podman";
@@ -600,15 +597,15 @@ ${scratchCheckCommand(settings, root, scratchLog, callLog)}
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 /usr/bin/printf '%s\\n' "$@" >> '${callLog}'
 shift 4
-case "$*" in *cell-reap*) ${cleanupResponse(settings, writerPidLog, procRoot)}; exit $? ;; esac
 if [ "$1" = stop ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
-/usr/bin/env -0 > '${envLog}'
+if [ "$1" = exec ]; then /usr/bin/env -0 > '${envLog}'; fi
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
-  inspect) ${managementOutput(settings, "inspect", inspection)} ;;
+  inspect) ${invocationInspection()}; ${managementOutput(settings, "inspect", inspection)} ;;
   image) /usr/bin/printf '%s\\n' '${settings.dependencyArchitecture ?? "amd64"}' ;;
   create) ${createCommand(settings, root)} ;;
   start)
+    if [ -f '${root}/recover-start-delay' ]; then /bin/sleep 2; fi
     case "$*" in
       *cell.fetch-*) /usr/bin/touch '${root}/fetch-started'
       if [ -f '${root}/fetch-start-block' ]; then
@@ -620,18 +617,20 @@ case "$1" in
   container) ${fetchExistsCommand(root)} ;;
   stop) exit ${String(settings.reapFailure === true ? 125 : exitCode)} ;;
   pause|unpause) if [ -f '${root}/'"$1"-fail ]; then exit 125; fi; exit 0 ;;
-  unshare) ${unshareResponse(settings, root)} ;;
+  unshare) ${invocationManagement(root, cleanupResponse(settings, writerPidLog, root))}; ${unshareResponse(settings, root)} ;;
   exec)
     ${copyExecEnvFile(envFileLog)}
     case "$*" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
-      */proc/self/cgroup*) /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
+      *"cat /proc/self/cgroup") /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
       */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
       ${tmpfsMountResponses(settings)}
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
+    ${invocationGate(root)}
+    case "$*" in *cell-probe-boundary*) printf invocation-ready; exit 0 ;; esac
     if [ -f '${root}/exec-fail' ]; then exit 1; fi
     case "$*" in
       *stream-output*)
@@ -659,13 +658,7 @@ case "$1" in
   *) exit ${String(exitCode)} ;;
 esac
 `;
-  await Bun.write(join(root, "fake-script"), script);
-  await mkdirPath(fakePath, join(root, "bin"), join(root, "podman"));
-  await mkdir(join(root, "workspaces"), { recursive: true });
-  await mkdir(join(root, "dependencies"));
-  await seedCleanupProcess(settings, procRoot);
-  await writeFile(streamProgressLog, "0");
-  await chmod(fakePath, 0o755);
+  await installFakePodman(root, fakePath, streamProgressLog, script);
   let backend: LinuxContainerBackend;
   try {
     backend = createHarnessBackend(settings, {
@@ -698,13 +691,21 @@ esac
   return { backend, root, ...logs };
 }
 
-async function mkdirPath(fakePath: string, binPath: string, statePath: string): Promise<void> {
-  await Bun.spawn({
-    cmd: ["/bin/mkdir", "-p", binPath, statePath],
-    stdout: "ignore",
-    stderr: "ignore",
-  }).exited;
-  await writeFile(fakePath, await Bun.file(join(fakePath, "../../fake-script")).text());
+async function installFakePodman(
+  root: string,
+  fakePath: string,
+  streamProgressLog: string,
+  script: string,
+): Promise<void> {
+  await mkdir(join(root, "bin"), { recursive: true });
+  await mkdir(join(root, "podman"), { recursive: true });
+  await writeFile(fakePath, script);
+  await mkdir(join(root, "workspaces"), { recursive: true });
+  await mkdir(join(root, "dependencies"));
+  await mkdir(join(root, "invocation-proc"));
+  await mkdir(join(root, "invocation-leaves"));
+  await writeFile(streamProgressLog, "0");
+  await chmod(fakePath, 0o755);
 }
 
 /** The number of scratch check calls in a fake podman log. */

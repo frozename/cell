@@ -1,0 +1,482 @@
+import { type ExecClock, scheduleDeadline, systemClock } from "@cell/executor";
+import { readdir } from "node:fs/promises";
+
+import {
+  type CommandRequest,
+  type CommandResult,
+  podmanFailure,
+  runPodmanProcess,
+} from "./process.js";
+
+export interface UnitCgroup {
+  readonly path: string;
+  readonly containerId: string;
+}
+
+export interface InvocationLeaf {
+  readonly unitCgroup: UnitCgroup;
+  readonly leafName: string;
+}
+
+export interface InvocationCgroupOptions {
+  /** Build commands with the same storage roots and environment as the unit. */
+  readonly base: (argv: readonly string[]) => CommandRequest;
+  readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+  readonly readText?: (path: string) => Promise<string>;
+  readonly listProc?: () => Promise<readonly string[]>;
+  readonly clock?: ExecClock;
+}
+
+export interface ExecRoot {
+  readonly pid: number;
+  readonly startTime: string;
+}
+
+const CGROUP_ROOT = "/sys/fs/cgroup";
+const MANAGEMENT_MS = 3_000;
+const POLL_MS = 25;
+const YAMA_SCOPE = "/proc/sys/kernel/yama/ptrace_scope";
+const PLACE = [
+  "set -f",
+  "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5",
+  "leaf_group=${leaf#/sys/fs/cgroup}",
+  'start_time() { stat=$(cat "/proc/$1/stat") || return 1; set -- ${stat##*) }; printf "%s" "${20}"; }',
+  'read_group() { IFS= read -r current < "/proc/$1/cgroup"; }',
+  'read_children() { children=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null) || [ ! -d "/proc/$pid" ]; }',
+  'mkdir -- "$leaf" || exit 1',
+  'read_group "$pid" && [ "$current" = "0::$unit" ] || exit 1',
+  '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || exit 1',
+  '[ "$(start_time "$pid")" = "$expected" ] || exit 1',
+  // The root can exit as soon as it has moved, so record its helpers first.
+  "read_children || exit 1; helpers=$children",
+  'printf "%s\\n" "$pid" > "$leaf/cgroup.procs" || exit 1',
+  'observed=$(start_time "$pid" 2>/dev/null) || { [ ! -d "/proc/$pid" ] || exit 1; }',
+  'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; exit 1; fi',
+  // Once the root has moved, any newly forked helper inherits the leaf.
+  "read_children || exit 1",
+  'for child in $helpers $children; do if ! read_group "$child" 2>/dev/null; then [ ! -d "/proc/$child" ] || exit 1; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || exit 1; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || [ ! -d "/proc/$child" ] || exit 1; done',
+  "read_children || exit 1",
+  'for child in $helpers $children; do if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || exit 1; else [ ! -d "/proc/$child" ] || exit 1; fi; done',
+].join("; ");
+const KILL = 'printf "1\\n" > "$1/cgroup.kill"';
+const REMOVE = 'rmdir -- "$1"';
+// Relative names keep thousands of leaves within one command's argument limit.
+// `exec` makes the tracked process the one that removes them.
+const REMOVE_ALL =
+  'cd -- "$1" || exit 1; set -- invoke-*; [ "$1" != "invoke-*" ] || exit 0; exec rmdir -- "$@"';
+
+function containerIdValid(id: string): boolean {
+  return /^[0-9a-f]{64}$/.test(id);
+}
+
+function absolutePathValid(path: string): boolean {
+  return (
+    path.startsWith("/") &&
+    !/[\p{Cc}\uFFFD]/u.test(path) &&
+    path
+      .slice(1)
+      .split("/")
+      .every((part) => part !== "" && part !== "." && part !== "..")
+  );
+}
+
+function validateUnitGroup(group: string, containerId: string): void {
+  if (
+    !containerIdValid(containerId) ||
+    !absolutePathValid(group) ||
+    !group.split(/[^\dA-Za-z]+/).includes(containerId)
+  )
+    throw new Error("invalid unit cgroup");
+}
+
+function parseCgroup(text: string): string {
+  const row = text.endsWith("\n") ? text.slice(0, -1) : text;
+  const group = row.slice(3);
+  if (!row.startsWith("0::") || !absolutePathValid(group))
+    throw new Error("invalid process cgroup");
+  return group;
+}
+
+function leafPath({ unitCgroup, leafName }: InvocationLeaf): string {
+  if (!unitCgroup.path.startsWith(`${CGROUP_ROOT}/`)) throw new Error("invalid unit cgroup path");
+  validateUnitGroup(unitCgroup.path.slice(CGROUP_ROOT.length), unitCgroup.containerId);
+  if (!/^[A-Za-z0-9][\dA-Za-z_-]{0,127}$/.test(leafName))
+    throw new Error("invalid invocation leaf");
+  return `${unitCgroup.path}/${leafName}`;
+}
+
+function pidValid(pid: number): boolean {
+  return Number.isSafeInteger(pid) && pid > 0 && pid <= 2_147_483_647;
+}
+
+function pidFrom(text: string): number | undefined {
+  const pid = Number(text);
+  return pidValid(pid) && String(pid) === text ? pid : undefined;
+}
+
+function errorCode(error: unknown): unknown {
+  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+}
+
+function optionValue(argv: readonly string[], option: string): string | undefined {
+  const index = argv.indexOf(option, 1);
+  return index < 0 || index !== argv.lastIndexOf(option) ? undefined : argv[index + 1];
+}
+
+function execConmonUnit(text: string): string | undefined {
+  const argv = text.split("\0");
+  if (argv[0]?.split("/").at(-1) !== "conmon") return undefined;
+  const session = optionValue(argv, "-u");
+  const pidFile = optionValue(argv, "-p");
+  if (
+    session === undefined ||
+    !/^[\dA-Za-z_-]+$/.test(session) ||
+    pidFile === undefined ||
+    !absolutePathValid(pidFile)
+  )
+    return undefined;
+  const [name, leaf, userdata, containerId] = pidFile.split("/").reverse();
+  if (
+    name !== "exec_pid" ||
+    leaf !== session ||
+    userdata !== "userdata" ||
+    containerId === undefined ||
+    !containerIdValid(containerId) ||
+    session === containerId
+  )
+    return undefined;
+  return containerId;
+}
+
+function parseChildren(text: string): number[] {
+  const row = text.trim();
+  if (row === "") return [];
+  return row.split(/\s+/).map((entry) => {
+    const pid = pidFrom(entry);
+    if (pid === undefined) throw new Error("invalid conmon child PID");
+    return pid;
+  });
+}
+
+function parseStat(pid: number, text: string): ExecRoot {
+  // comm can contain spaces, newlines and parentheses; the numeric fields cannot.
+  const end = text.lastIndexOf(") ");
+  if (end === -1 || !text.startsWith(`${String(pid)} (`)) throw new Error("invalid process stat");
+  const fields = text.slice(end + 2).split(" ");
+  const startTime = fields[19];
+  if (startTime === undefined || !/^\d+$/.test(startTime))
+    throw new Error("invalid process identity");
+  return { pid, startTime };
+}
+
+function populated(text: string): boolean {
+  const rows = text.split("\n").filter((row) => /^populated\b/.test(row));
+  if (rows.length === 1 && rows[0] === "populated 0") return false;
+  if (rows.length === 1 && rows[0] === "populated 1") return true;
+  throw new Error("invalid cgroup population record");
+}
+
+export class InvocationCgroup {
+  private readonly base: InvocationCgroupOptions["base"];
+  private readonly run: NonNullable<InvocationCgroupOptions["run"]>;
+  private readonly readText: NonNullable<InvocationCgroupOptions["readText"]>;
+  private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
+  private readonly clock: ExecClock;
+  private monitorScan: Promise<Map<string, number[]>> | undefined;
+
+  constructor(options: InvocationCgroupOptions) {
+    this.base = options.base;
+    this.run = options.run ?? runPodmanProcess;
+    this.readText = options.readText ?? ((path): Promise<string> => Bun.file(path).text());
+    this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
+    this.clock = options.clock ?? systemClock;
+  }
+
+  async resolveUnitCgroup(pid: number, containerId: string): Promise<UnitCgroup> {
+    if (!pidValid(pid)) throw new Error("invalid unit PID");
+    const group = await this.processCgroup(pid);
+    validateUnitGroup(group, containerId);
+    return { path: `${CGROUP_ROOT}${group}`, containerId };
+  }
+
+  /** The caller holds the workload at its start gate until placement succeeds. */
+  async findExecRoot({
+    containerId,
+    marker,
+  }: {
+    containerId: string;
+    marker: string;
+  }): Promise<ExecRoot | undefined> {
+    if (!containerIdValid(containerId) || marker === "" || marker.includes("\0"))
+      throw new Error("invalid exec identity");
+    let match: ExecRoot | undefined;
+    for (const pid of (await this.execMonitors()).get(containerId) ?? []) {
+      for (const child of await this.markedChildren(pid, marker, containerId)) {
+        if (match !== undefined) throw new Error("ambiguous exec root");
+        match = child;
+      }
+    }
+    return match;
+  }
+
+  /** On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit. */
+  async place({
+    unitCgroup,
+    leafName,
+    root,
+    clientPid,
+    signal,
+    deadline = this.clock.now() + MANAGEMENT_MS,
+  }: InvocationLeaf & {
+    root: ExecRoot;
+    clientPid?: number;
+    signal?: AbortSignal;
+    deadline?: number;
+  }): Promise<InvocationLeaf> {
+    const leaf = { unitCgroup, leafName };
+    const path = leafPath(leaf);
+    if (!pidValid(root.pid) || !/^\d+$/.test(root.startTime))
+      throw new Error("invalid exec root identity");
+    if (clientPid !== undefined && !pidValid(clientPid)) throw new Error("invalid exec client PID");
+    try {
+      await this.invokeUnshare(deadline, signal, PLACE, [
+        path,
+        String(root.pid),
+        root.startTime,
+        clientPid === undefined ? "" : String(clientPid),
+        unitCgroup.path.slice(CGROUP_ROOT.length),
+      ]);
+      await this.byDeadline(deadline, () => this.verifyPlacement(root, path));
+      return leaf;
+    } catch (cause) {
+      throw new Error("invocation cgroup placement failed", { cause });
+    }
+  }
+
+  async requirePtraceScope(): Promise<void> {
+    const scope = await this.readText(YAMA_SCOPE).catch(() => "");
+    if (!/^0*[1-9]\d*$/.test(scope.trim()))
+      throw new Error("host Yama ptrace_scope must be readable and at least 1");
+  }
+
+  async killAndProve({
+    leaf,
+    deadline,
+  }: {
+    leaf: InvocationLeaf;
+    deadline: number;
+  }): Promise<"proven" | "unproven"> {
+    try {
+      const path = leafPath(leaf);
+      return await this.byDeadline(deadline, async (): Promise<"proven"> => {
+        await this.requirePtraceScope();
+        await this.unshare(deadline, KILL, path);
+        while (this.remaining(deadline) > 0) {
+          if (!populated(await this.readText(`${path}/cgroup.events`))) {
+            await this.requirePtraceScope();
+            return "proven";
+          }
+          const wait = Math.min(POLL_MS, this.remaining(deadline));
+          await new Promise<void>((resolve) => this.clock.schedule(wait, resolve));
+        }
+        throw new Error("invocation cleanup deadline expired");
+      });
+    } catch {
+      return "unproven";
+    }
+  }
+
+  async remove(leaf: InvocationLeaf, deadline = this.clock.now() + MANAGEMENT_MS): Promise<void> {
+    const path = leafPath(leaf);
+    try {
+      await this.unshare(deadline, REMOVE, path);
+    } catch (cause) {
+      throw new Error("could not remove invocation leaf", { cause });
+    }
+  }
+
+  async removeIfEmpty(leaf: InvocationLeaf, deadline: number): Promise<boolean> {
+    const path = leafPath(leaf);
+    const isPopulated = await this.byDeadline(deadline, async () =>
+      populated(await this.readText(`${path}/cgroup.events`)),
+    );
+    if (isPopulated) return false;
+    // rmdir is the final kernel check: an empty snapshot alone does not prove removal.
+    await this.remove(leaf, deadline);
+    return true;
+  }
+
+  /**
+   * Clears every leaf of a stopped unit at once, however many invocations it ran. The last task can
+   * still be exiting, and systemd can remove the scope at any point, so both are rechecked until
+   * the deadline. Only an absent cgroup, or an empty one whose leaves are gone, counts as cleared.
+   */
+  async removeStoppedUnit(unit: UnitCgroup, deadline: number): Promise<void> {
+    validateUnitGroup(unit.path.slice(CGROUP_ROOT.length), unit.containerId);
+    let batch: Promise<boolean> | undefined;
+    try {
+      await this.byDeadline(deadline, async (): Promise<void> => {
+        for (;;) {
+          const events = await this.readUnitEvents(unit);
+          if (events === undefined) return;
+          if (!populated(events)) {
+            batch = this.removeLeaves(unit, deadline);
+            if (await batch) return;
+          }
+          const wait = Math.min(POLL_MS, this.remaining(deadline));
+          await new Promise<void>((resolve) => this.clock.schedule(wait, resolve));
+        }
+      });
+    } finally {
+      // The deadline can win while a batch is running; the unit must not restart underneath it.
+      await batch;
+    }
+  }
+
+  private removeLeaves(unit: UnitCgroup, deadline: number): Promise<boolean> {
+    return this.unshare(deadline, REMOVE_ALL, unit.path).then(
+      () => true,
+      () => false,
+    );
+  }
+
+  private async readUnitEvents(unit: UnitCgroup): Promise<string | undefined> {
+    try {
+      return await this.readText(`${unit.path}/cgroup.events`);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENODEV") return undefined;
+      throw error;
+    }
+  }
+
+  private execMonitors(): Promise<Map<string, number[]>> {
+    return (this.monitorScan ??= this.scanMonitors().finally(() => {
+      this.monitorScan = undefined;
+    }));
+  }
+
+  private async scanMonitors(): Promise<Map<string, number[]>> {
+    const monitors = new Map<string, number[]>();
+    for (const entry of await this.listProc()) {
+      const pid = pidFrom(entry);
+      if (pid === undefined) continue;
+      const unit = execConmonUnit(await this.readProc(`/proc/${entry}/cmdline`, true));
+      if (unit === undefined) continue;
+      const pids = monitors.get(unit) ?? [];
+      pids.push(pid);
+      monitors.set(unit, pids);
+    }
+    return monitors;
+  }
+
+  private async readProc(path: string, skipInaccessible = false): Promise<string> {
+    try {
+      return await this.readText(path);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code === "ENOENT" || code === "ESRCH" || (skipInaccessible && code === "EACCES"))
+        return "";
+      throw error;
+    }
+  }
+
+  private async markedChildren(
+    pid: number,
+    marker: string,
+    containerId: string,
+  ): Promise<ExecRoot[]> {
+    if (execConmonUnit(await this.readProc(`/proc/${String(pid)}/cmdline`, true)) !== containerId)
+      return [];
+    // Only a conmon in the host PID namespace can identify a host-launched exec.
+    const status = await this.readProc(`/proc/${String(pid)}/status`);
+    const ns = status.split("\n").find((line) => line.startsWith("NSpid:"));
+    if (ns?.slice(6).trim() !== String(pid)) return [];
+    const path = `/proc/${String(pid)}/task/${String(pid)}/children`;
+    const matches: ExecRoot[] = [];
+    for (const child of parseChildren(await this.readProc(path))) {
+      const root = await this.identity(child);
+      if (root === undefined) continue;
+      const argv = await this.readProc(`/proc/${String(child)}/cmdline`);
+      if (argv.split("\0").includes(marker)) matches.push(root);
+    }
+    if (matches.length === 0) return [];
+    const current = new Set(parseChildren(await this.readProc(path)));
+    return matches.filter((child) => current.has(child.pid));
+  }
+
+  private async identity(pid: number): Promise<ExecRoot | undefined> {
+    const identity = await this.readProc(`/proc/${String(pid)}/stat`);
+    return identity === "" ? undefined : parseStat(pid, identity);
+  }
+
+  private async processCgroup(pid: number): Promise<string> {
+    return parseCgroup(await this.readText(`/proc/${String(pid)}/cgroup`));
+  }
+
+  private async verifyPlacement(root: ExecRoot, leaf: string): Promise<void> {
+    const proc = `/proc/${String(root.pid)}`;
+    const group = await this.readProc(`${proc}/cgroup`);
+    const identity = await this.readProc(`${proc}/stat`);
+    if (identity === "") return;
+    if (parseStat(root.pid, identity).startTime !== root.startTime)
+      throw new Error("process identity changed during placement");
+    if (`${CGROUP_ROOT}${parseCgroup(group)}` !== leaf)
+      throw new Error("unexpected process cgroup after placement");
+  }
+
+  private remaining(deadline: number): number {
+    const ms = deadline - this.clock.now();
+    if (!Number.isFinite(ms) || ms <= 0) throw new Error("invocation cgroup deadline expired");
+    return ms;
+  }
+
+  private async byDeadline<T>(deadline: number, work: () => Promise<T>): Promise<T> {
+    const start = this.clock.now();
+    const duration = this.remaining(deadline);
+    let cancel: (() => void) | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      cancel = scheduleDeadline(this.clock, start, duration, () => {
+        reject(new Error("invocation cgroup deadline expired"));
+      });
+    });
+    try {
+      const result = await Promise.race([expired, work()]);
+      this.remaining(deadline);
+      return result;
+    } finally {
+      cancel?.();
+    }
+  }
+
+  private async unshare(deadline: number, script: string, ...args: string[]): Promise<void> {
+    await this.invokeUnshare(deadline, undefined, script, args);
+  }
+
+  private async invokeUnshare(
+    deadline: number,
+    signal: AbortSignal | undefined,
+    script: string,
+    args: readonly string[],
+  ): Promise<void> {
+    const argv = ["unshare", "--", "/bin/sh", "-c", script, "cell-cgroup", ...args];
+    const timeoutMs = Math.ceil(this.remaining(deadline));
+    signal?.throwIfAborted();
+    let exit: Promise<number> | undefined;
+    let result: CommandResult;
+    try {
+      result = await this.run({
+        ...this.base(argv),
+        timeoutMs,
+        ...(signal === undefined ? {} : { signal }),
+        trackExit: (finished): void => {
+          exit = finished;
+        },
+      });
+    } finally {
+      // An outstanding placement or removal must not cross a unit lifecycle transition.
+      if (script !== KILL) await exit;
+    }
+    if (result.timedOut || result.code !== 0)
+      throw podmanFailure("invocation cgroup command", result);
+  }
+}

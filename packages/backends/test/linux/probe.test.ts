@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-import { cleanup, harness } from "./harness.js";
+import { cleanup, harness, image, limits } from "./harness.js";
 
 // Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
 test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
@@ -139,6 +139,51 @@ test("reports a clear unavailable reason when Podman init cannot run", async () 
     const probe = await state.backend.probe();
     expect(probe.available).toBe(false);
     expect(probe.detail).toContain("Podman --init is unavailable");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: assuming invocation support from Podman info, or applying the gate despite a failed probe.
+test("reports unavailable invocation isolation and starts gated kinds without the gate", async () => {
+  const state = await harness({ cleanupToolMissing: true });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(true);
+    expect(probe.detail).toContain("invocation isolation unavailable");
+    const leaseId = "probe-fallback";
+    await state.backend.createUnit({ leaseId, kind: "terminal", limits, image });
+    await state.backend.startUnit(leaseId);
+    const result = await state.backend.execUnit({
+      leaseId,
+      execId: "plain",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(result.code).toBe(0);
+    expect(await state.backend.stopInvocation(leaseId, "plain")).toBe("proven");
+    const log = await readFile(state.argvLog, "utf8");
+    expect(log).toContain("\ncell-exec\n");
+    expect(log).toMatch(/\ncell-exec\ncell-metrics-[^\n]+\n\ntool\n/);
+    expect(log).toContain("\nstop\n");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: running the gated probe even though the host does not provide its ptrace policy.
+test("reports the host ptrace requirement before running the gated probe", async () => {
+  const state = await harness();
+  try {
+    await Bun.write(`${state.root}/ptrace-scope`, "0\n");
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(true);
+    expect(probe.detail).toContain("ptrace_scope");
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("cell-probe-boundary");
   } finally {
     await cleanup(state.root);
   }

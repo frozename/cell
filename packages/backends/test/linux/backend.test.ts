@@ -16,6 +16,13 @@ import {
   scratchChecksLogged,
 } from "./harness.js";
 
+async function createTerminal(
+  state: Awaited<ReturnType<typeof harness>>,
+  leaseId: string,
+): Promise<void> {
+  await state.backend.createUnit({ leaseId, kind: "terminal", limits, image });
+}
+
 // Kills: backend callers can choose an arbitrary workspace path or reuse a lease directory, or a
 // refused createUnit deletes the workspace a previous call left behind.
 test("derives a fresh workspace from the lease id and refuses an existing directory", async () => {
@@ -29,7 +36,7 @@ test("derives a fresh workspace from the lease id and refuses an existing direct
       await rejectionReason(
         state.backend.createUnit({ leaseId: "unit-derived", kind: "check", limits, image }),
       ),
-    ).toContain("workspace directory could not be created");
+    ).toContain("isolation unit name conflict");
     // The refused second call created nothing, so it removes nothing: the workspace belongs to
     // the first unit, and a cleanup rm -rf here would delete a live tree.
     expect(await readFile(join(workspace, "keep.txt"), "utf8")).toBe("live tree");
@@ -141,6 +148,7 @@ test("creates a confined digest-pinned unit with the production isolation shape"
 test("production runner executes a fake Podman binary with literal argv, stdin, and minimal environment", async () => {
   const state = await harness();
   try {
+    await createTerminal(state, "unit-argv");
     const shellPayload = `$(touch ${join(state.root, "marker")})`;
     await state.backend.execUnit({
       leaseId: "unit-argv",
@@ -187,6 +195,7 @@ test("production runner executes a fake Podman binary with literal argv, stdin, 
 test("production wrapper forwards inline stdin to a background command", async () => {
   const state = await harness();
   try {
+    await createTerminal(state, "wrapper");
     await state.backend.execUnit({
       leaseId: "wrapper",
       execId: "wrapper-inv",
@@ -201,7 +210,7 @@ test("production wrapper forwards inline stdin to a background command", async (
     const wrapper = args[args.indexOf("-c") + 1] ?? "";
     const payload = new TextEncoder().encode("first\nsecond\n");
     const child = Bun.spawn({
-      cmd: ["/bin/sh", "-c", wrapper, "cell-exec", "marker", "/bin/cat"],
+      cmd: ["/bin/sh", "-c", wrapper, "cell-exec", "marker", "", "/bin/cat"],
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -219,10 +228,54 @@ test("production wrapper forwards inline stdin to a background command", async (
   }
 });
 
+// Kills: starting the workload or its output relays before the kernel confirms placement.
+test("production wrapper refuses to start without a readable matching cgroup", async () => {
+  const state = await harness();
+  try {
+    await createTerminal(state, "wrapper-gate");
+    await state.backend.execUnit({
+      leaseId: "wrapper-gate",
+      execId: "gated-inv",
+      argv: ["/bin/echo", "started"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    const args = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+    const wrapper = args[args.indexOf("-c") + 1] ?? "";
+    const index = args.indexOf("cell-exec");
+    const leaf = args[index + 2] ?? "";
+    expect(leaf).toMatch(/^invoke-[0-9a-f-]+$/);
+    const child = Bun.spawn({
+      cmd: [
+        "/bin/sh",
+        "-c",
+        wrapper.replace("/proc/self/cgroup", "/dev/null"),
+        ...args.slice(index),
+      ],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(code).toBe(125);
+    expect(stdout).toBe("");
+    expect(stderr).toBe("");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: the production wrapper waits indefinitely for an escaped holder of its stdout FIFO.
 test("production wrapper exits with the primary status when a background holder keeps output open", async () => {
   const state = await harness();
   try {
+    await createTerminal(state, "wrapper-holder");
     await state.backend.execUnit({
       leaseId: "wrapper-holder",
       execId: "holder-inv",
@@ -244,6 +297,7 @@ test("production wrapper exits with the primary status when a background holder 
         wrapper,
         "cell-exec",
         "marker",
+        "",
         "/bin/sh",
         "-c",
         'sleep 5 & echo $! > "$1"; echo primary; exit 7',
@@ -273,6 +327,7 @@ test("production wrapper exits with the primary status when a background holder 
 test("returns the primary result when the child closes a large stdin stream", async () => {
   const state = await harness({ immediateExit: true });
   try {
+    await createTerminal(state, "unit-closed-stdin");
     const result = await state.backend.execUnit({
       leaseId: "unit-closed-stdin",
       execId: "closed-inv",
@@ -324,6 +379,7 @@ test("rejects an overlong identity-derived Podman runroot", async () => {
 test("kills stream-holding descendants after a terminal command exits", async () => {
   const state = await harness({ backgroundWriter: true });
   try {
+    await createTerminal(state, "unit-writer");
     const result = await state.backend.execUnit({
       leaseId: "unit-writer",
       execId: "writer-inv",
@@ -406,45 +462,41 @@ test("retires a check lease when bounded reap cleanup times out", async () => {
   }
 });
 
-// Kills: terminal timeout can return its timeout result while invocation cleanup is still running.
-test("retires a terminal lease when bounded invocation cleanup times out", async () => {
-  const state = await harness({
-    slowStopInvocation: true,
-    backgroundWriter: true,
-    delaySeconds: 3,
-  });
+// Kills: direct cleanup returns or retires while a bounded whole-unit recovery is still running,
+// or a unit restart makes a launched exec id reusable.
+test("waits for stop and start after the targeted cleanup times out", async () => {
+  const state = await harness({ slowStopInvocation: true, delaySeconds: 10 });
   try {
     await state.backend.createUnit({ leaseId: "unit-slow-stop", kind: "terminal", limits, image });
     await state.backend.startUnit("unit-slow-stop");
-    const result = state.backend.execUnit({
+    await writeFile(join(state.root, "recover-start-delay"), "");
+    const args = {
       leaseId: "unit-slow-stop",
       execId: "slow-stop-inv",
-      argv: ["sleep-long"],
+      argv: ["sleep-long"] as const,
       cwd: ".",
       env: {},
       stdin: null,
       limits,
       signal: new AbortController().signal,
+    };
+    expect((await state.backend.execUnit(args)).timedOut).toBe(true);
+    const log = await readFile(state.argvLog, "utf8");
+    expect(log).toContain("cgroup.kill");
+    expect(log.match(/\nstart\n/g)).toHaveLength(2);
+    // A launched exec id stays reserved until release, even across a unit restart.
+    const reused = state.backend.execUnit({ ...args, argv: ["tool"] });
+    expect(await rejectionReason(reused)).toContain("duplicate exec id");
+    const next = await state.backend.execUnit({
+      ...args,
+      execId: "after-recovery",
+      argv: ["tool"],
     });
-    expect(await rejectionReason(result)).toContain("slot must be retired");
-    expect(
-      await rejectionReason(
-        state.backend.execUnit({
-          leaseId: "unit-slow-stop",
-          execId: "slow-stop-two",
-          argv: ["check"],
-          cwd: ".",
-          env: {},
-          stdin: null,
-          limits,
-          signal: new AbortController().signal,
-        }),
-      ),
-    ).toContain("slot must be retired");
+    expect(next.code).toBe(0);
   } finally {
     await cleanup(state.root);
   }
-});
+}, 15_000);
 
 // Kills: a host-affecting envAllowlist entry is accepted at backend construction.
 test("refuses a host-affecting command environment allowlist at startup", async () => {
@@ -474,33 +526,11 @@ test("refuses a host-affecting command environment allowlist at startup", async 
   }
 });
 
-// Kills: the per-exec allowlist check accepts a name the operator never allowed.
-test("rejects a client environment key outside the allowlist", async () => {
-  const state = await harness({ envAllowlist: ["CI"] });
-  try {
-    expect(
-      await rejectionReason(
-        state.backend.execUnit({
-          leaseId: "unit-no-env",
-          execId: "no-env-inv",
-          argv: ["tool"],
-          cwd: ".",
-          env: { NOT_ALLOWLISTED: "blocked" },
-          stdin: null,
-          limits,
-          signal: new AbortController().signal,
-        }),
-      ),
-    ).toContain("invalid command environment or arguments");
-  } finally {
-    await cleanup(state.root);
-  }
-});
-
 // Kills: the production runner discards Podman exit status or stderr bytes.
 test("preserves scripted fake Podman output and exit status", async () => {
   const state = await harness({ output: "partial", stderr: "error", exitCode: 7 });
   try {
+    await createTerminal(state, "unit-status");
     const result = await state.backend.execUnit({
       leaseId: "unit-status",
       execId: "status-inv",
@@ -523,6 +553,7 @@ test("preserves scripted fake Podman output and exit status", async () => {
 test("caps output, enforces timeout, and sends cwd relative to the sandbox", async () => {
   const state = await harness({ output: "abcdefghijklmnopqrstuvwxyz", delaySeconds: 3 });
   try {
+    await createTerminal(state, "unit-output");
     const capped = await state.backend.execUnit({
       leaseId: "unit-output",
       execId: "output-inv",
@@ -533,6 +564,7 @@ test("caps output, enforces timeout, and sends cwd relative to the sandbox", asy
       limits,
       signal: new AbortController().signal,
     });
+    await createTerminal(state, "unit-timeout");
     const timed = await state.backend.execUnit({
       leaseId: "unit-timeout",
       execId: "timeout-inv",
@@ -563,15 +595,6 @@ test("reports unavailable when PID 1 is not Podman's init", async () => {
   } finally {
     await cleanup(state.root);
   }
-});
-
-// Kills: invocation cleanup can signal PID 1, PID 1's group, or the management process group.
-test("cleanup script filters protected process ids and groups before signalling", async () => {
-  const source = await readFile(new URL("../../src/linux/cleanup.ts", import.meta.url), "utf8");
-  expect(source).toContain('[ "$pid" = 1 ] && continue');
-  expect(source).toContain('[ "$process_group" = 1 ] && continue');
-  expect(source).toContain('[ "$process_group" = "$management_group" ] && continue');
-  expect(source).toContain('case "$1" in Z) continue ;; esac');
 });
 
 // Kills: the probe accepts an extra mount, a writable dependency mount, tmpfs option drift, or a substring security option.

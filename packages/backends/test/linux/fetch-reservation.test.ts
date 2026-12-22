@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import type { CommandResult } from "#linux-backend";
+import type { CommandRequest, CommandResult } from "#linux-backend";
+import { InvocationBoundary } from "#linux-invocation-boundary";
 
 import { fake, leaseId, name, request } from "./fetch-unit-fixture.js";
 
@@ -51,7 +52,7 @@ test("a replacement fill waits for rollback volume removal exit", async (): Prom
         command.argv[2] === `${name}-tmp`
       ) {
         rollbackArmed = false;
-        command.trackExit?.(rollbackExit.promise);
+        command.trackExit?.(rollbackExit.promise, 1);
         return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
       }
       return Promise.resolve(commandResult());
@@ -104,7 +105,7 @@ test("a replacement fill waits for stale volume removal exit", async (): Promise
         command.argv[2] === `${name}-tmp`
       ) {
         staleRemovalArmed = false;
-        command.trackExit?.(staleExit.promise);
+        command.trackExit?.(staleExit.promise, 1);
         return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
       }
       return Promise.resolve(commandResult());
@@ -178,7 +179,7 @@ test("a cleanup retry is bounded without releasing the removal reservation", asy
     runRemove: (command): Promise<CommandResult> => {
       removals += 1;
       if (removals !== 1) return Promise.resolve(commandResult());
-      command.trackExit?.(removalExit.promise);
+      command.trackExit?.(removalExit.promise, 1);
       return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
     },
   });
@@ -222,7 +223,7 @@ test("a retry blocked behind an earlier removal reports skipped", async (): Prom
     runRemove: (command): Promise<CommandResult> => {
       removals += 1;
       if (removals !== 1) return Promise.resolve(commandResult());
-      command.trackExit?.(removalExit.promise);
+      command.trackExit?.(removalExit.promise, 1);
       return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
     },
   });
@@ -260,7 +261,7 @@ test("a blocked retry reports the earlier removal uncertainty as unproven", asyn
     runRemove: (command): Promise<CommandResult> => {
       removals += 1;
       if (removals !== 1) return Promise.resolve(commandResult());
-      command.trackExit?.(removalExit.promise);
+      command.trackExit?.(removalExit.promise, 1);
       queueMicrotask(() => {
         removalExit.reject(new Error("removal exit proof failed"));
       });
@@ -277,6 +278,80 @@ test("a blocked retry reports the earlier removal uncertainty as unproven", asyn
   } finally {
     if (fixture.realLease.fetchRegistered(leaseId))
       await fixture.realLease.endFetch(leaseId).catch(() => undefined);
+    await fixture.clean();
+  }
+});
+
+// Kills: waiting for fetch cleanup before fencing invocation writers during release.
+test("release fences invocations before waiting for a reserved fetch unit", async (): Promise<void> => {
+  const writer = Promise.withResolvers<undefined>();
+  const removalExit = Promise.withResolvers<number>();
+  const workspaceCancelled = Promise.withResolvers<undefined>();
+  const cancellation = new AbortController();
+  let removals = 0;
+  const fixture = await fake({
+    removalWaitMs: 25,
+    runRemove: (command): Promise<CommandResult> => {
+      removals += 1;
+      if (removals !== 1) return Promise.resolve(commandResult());
+      command.trackExit?.(removalExit.promise, 1);
+      return Promise.resolve(commandResult("", { code: 124, timedOut: true }));
+    },
+    releaseControls: {
+      invocationBoundary: new InvocationBoundary({
+        base: (argv): CommandRequest => ({ argv, env: {} }),
+        run: (): Promise<CommandResult> => Promise.resolve(commandResult()),
+      }),
+      invocations: new Map([
+        [
+          leaseId,
+          new Map([
+            [
+              "exec",
+              {
+                generation: Symbol(),
+                kind: "terminal",
+                wasLaunched: true,
+                state: "launched",
+                placement: {
+                  leafName: "invoke-test",
+                  verified: false,
+                  cancellation,
+                  finished: writer.promise,
+                },
+              },
+            ],
+          ]),
+        ],
+      ]),
+      cancelWorkspaceBatch: (): Promise<void> => {
+        workspaceCancelled.resolve(undefined);
+        return Promise.resolve();
+      },
+    },
+  });
+  let release: Promise<string> | undefined;
+  try {
+    await fixture.realLease.beginFetch(leaseId);
+    expect(String(await failureOf(fixture.realLease.removeFetchUnit(leaseId)))).toContain(
+      "fetch unit removal could not be proven",
+    );
+    release = failureOf(fixture.realLease.release(leaseId)).then(String);
+    await workspaceCancelled.promise;
+    expect(cancellation.signal.aborted).toBe(true);
+    expect(await raceCleanup(release)).toBe("pending");
+    writer.resolve(undefined);
+    expect(await release).toContain("dependency fetch unit cleanup is still in progress");
+    expect(fixture.realLease.fetchRegistered(leaseId)).toBe(true);
+    expect(await fixture.realLease.removeOrphanFetchUnit(name)).toBe("owned");
+    expect(removals).toBe(1);
+    removalExit.resolve(0);
+    await fixture.realLease.release(leaseId);
+    expect(removals).toBe(3);
+  } finally {
+    writer.resolve(undefined);
+    removalExit.resolve(0);
+    await release;
     await fixture.clean();
   }
 });

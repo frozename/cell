@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 
-import { cleanup, harness, limits } from "./harness.js";
+import { cleanup, harness, image, limits } from "./harness.js";
 
 // Kills: metrics framing reuses the invocation cleanup marker or a fixed nonce.
 test("uses fresh metrics markers separate from the cleanup environment", async () => {
   const state = await harness();
   try {
+    await state.backend.createUnit({ leaseId: "nonce", kind: "terminal", limits, image });
     for (let index = 0; index < 2; index += 1) {
       await state.backend.execUnit({
         leaseId: "nonce",

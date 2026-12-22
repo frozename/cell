@@ -19,7 +19,15 @@ import {
   tuple,
   writeModules,
 } from "./dependency-fixtures.js";
-import { cleanup, failure, limits, rejectionReason } from "./harness.js";
+import {
+  argumentLogged,
+  cleanup,
+  failure,
+  limits,
+  rejectionReason,
+  SLEEP_LONG_ENTERED,
+  SLEEP_LONG_RELEASE,
+} from "./harness.js";
 
 const members = ["packages/a", "packages/b", "packages/empty"];
 const views = { ...tuple, members };
@@ -445,6 +453,116 @@ test("a requested removal succeeds once the member view is detached", async () =
     expect(await failure(lstat(join(workspace, "packages/b")))).toMatchObject({
       code: "ENOENT",
     });
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
+// Kills: dependency preparation checking only the lease id after direct release.
+test.each(["releaseUnit", "killUnit"] as const)(
+  "dependency preparation stays bound to its lease across %s",
+  async (release) => {
+    const state = await exposureFixture();
+    try {
+      const { dependencies, workspace } = await stagedLease(state);
+      await dependencies.expose(views);
+      await state.backend[release]("dependency-lease");
+      await state.backend.createLease({
+        leaseId: "dependency-lease",
+        kind: "check",
+        limits,
+        workspaceRoot: workspace,
+      });
+      const before = await readFile(state.argvLog, "utf8");
+      expect(dependencies.currentViews()).toBeNull();
+      expect(await rejectionReason(dependencies.expose(null))).toContain(
+        "isolation lease is closed",
+      );
+      expect(await rejectionReason(dependencies.suspend())).toContain("isolation lease is closed");
+      expect(await rejectionReason(dependencies.discard(tuple))).toContain(
+        "isolation lease is closed",
+      );
+      expect(await rejectionReason(dependencies.fill(tuple, inputs, signal))).toContain(
+        "isolation lease is closed",
+      );
+      expect(await rejectionReason(dependencies.readInputs(signal))).toContain(
+        "isolation lease is closed",
+      );
+      expect(await readFile(state.argvLog, "utf8")).toBe(before);
+    } finally {
+      await relax(join(state.root, "dependency-cache"));
+      await cleanup(state.root);
+    }
+  },
+);
+
+// Kills: allowing whole-unit exit cleanup to cross a dependency replacement.
+test("a replacement only accepts invocation cleanup from its own container", async () => {
+  const state = await dependencyHarness({ sleepLongGate: true });
+  const resume = (): Promise<void> => writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+  let exited: Promise<string> | undefined;
+  try {
+    const leaseId = "dependency-lease";
+    const { dependencies, unit } = await openLease(state, leaseId);
+    const options = spawnOptions();
+    const child = await state.backend.spawnInStream({
+      ...options,
+      leaseId,
+      stdin: null,
+      argv: ["sleep-long"],
+      limits: { ...limits, timeoutS: 30 },
+    });
+    exited = rejectionReason(
+      Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]),
+    );
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+    await dependencies.suspend();
+    await dependencies.expose(null);
+    expect((await (await unit.spawn(spawnOptions("replacement-command"))).exited).rc).toBe(0);
+    await resume();
+    expect(await exited).toBe("resolved");
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nstop\n");
+    await unit.cleanup();
+  } finally {
+    await resume();
+    await exited;
+    await cleanup(state.root);
+  }
+});
+
+// Kills: publishing a fill after its lease ceased owning the suspended container.
+test("an in-flight fill does not publish after release", async () => {
+  const entered = Promise.withResolvers<undefined>();
+  const resume = Promise.withResolvers<undefined>();
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetcher: async ({ staging }) => {
+        entered.resolve(undefined);
+        await resume.promise;
+        await writeModules(staging);
+        return { ok: true };
+      },
+    },
+  });
+  try {
+    const leaseId = "dependency-lease";
+    const { dependencies, workspace } = await openLease(state, leaseId);
+    await dependencies.suspend();
+    const filling = dependencies.fill(tuple, inputs, signal);
+    try {
+      await entered.promise;
+      await state.backend.releaseUnit(leaseId);
+      await state.backend.createLease({ leaseId, kind: "check", limits, workspaceRoot: workspace });
+    } finally {
+      resume.resolve(undefined);
+      expect(await filling).toMatchObject({ ok: false });
+    }
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("\npublish\n");
   } finally {
     await relax(join(state.root, "dependency-cache"));
     await cleanup(state.root);

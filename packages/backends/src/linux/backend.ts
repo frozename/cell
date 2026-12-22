@@ -1,20 +1,20 @@
 import type { Resources, SandboxKind } from "@cell/contract";
 import type {
   IsolationBackend,
-  IsolationChild,
   IsolationLeaseOptions,
-  IsolationSpawnOptions,
   IsolationUnit,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { needsWholeUnit, SyncUnavailable, WorkspaceQuotaBreach } from "@cell/executor";
-import { randomUUID } from "node:crypto";
+import { SyncUnavailable } from "@cell/executor";
 import { join } from "node:path";
 
+import type { ExecutionArgs } from "./execution.js";
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
+import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
+import type { InvocationState } from "./invocation-state.js";
 import type {
   CreateUnitArgs,
   InvocationStopResult,
@@ -25,7 +25,7 @@ import type {
 } from "./types.js";
 
 import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
-import { ContainerLifecycle, type InvocationState } from "./container.js";
+import { ContainerLifecycle } from "./container.js";
 import { configuredCacheRoot } from "./dependency-cache.js";
 import { LinuxDependencies } from "./dependency-preparer.js";
 import {
@@ -37,8 +37,10 @@ import {
   slotQuotaSaturated,
   withDiskBudgetRefresh,
 } from "./disk-quota.js";
-import { markFailed, markLaunched, removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
-import { execCommand, type ExecutionArgs } from "./execution.js";
+import { LinuxExecutions } from "./executions.js";
+import { InvocationBoundary } from "./invocation-boundary.js";
+import { InvocationCgroup } from "./invocation-cgroup.js";
+import { probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
 import { LinuxProbe } from "./probe.js";
@@ -46,9 +48,7 @@ import {
   type CommandRequest,
   type CommandResult,
   runPodmanProcess,
-  type StreamCommandRequest,
   type StreamingCommandResult,
-  streamPodmanProcess,
 } from "./process.js";
 import {
   defaultStorageProber,
@@ -57,7 +57,6 @@ import {
 } from "./storage-limit.js";
 import { LeaseTeardown } from "./teardown.js";
 import {
-  assertValidExecId,
   confinedWorkspace,
   isDigestImage,
   makeWorkspaceDirectory,
@@ -82,6 +81,8 @@ import {
 import { WorkspaceSlots } from "./workspace-slots.js";
 
 export interface LinuxBackendInternals {
+  readonly invocationGateSupported?: boolean;
+  readonly invocationProc?: Pick<InvocationCgroupOptions, "readText" | "listProc">;
   readonly helperRuntime?: HelperRuntime;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
   /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */
@@ -89,17 +90,10 @@ export interface LinuxBackendInternals {
   readonly storageProber?: StorageProber;
 }
 
-type LaunchControls = Pick<
-  StreamCommandRequest,
-  "signal" | "afterExit" | "onHostDrainBound" | "onBackendDeadline" | "outputMaxBytes" | "timeoutMs"
->;
-
-// Leave the executor time to fire its deadline before the backend backstop can fire.
-const BACKEND_BACKSTOP_GRACE_MS = 1_000;
-
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
   readonly flavour = "linux-container" as const;
+  private readonly invocationBoundary: InvocationBoundary;
   private readonly root: string;
   private readonly workspaceRoot: string;
   private readonly dependencyRoot: string;
@@ -109,7 +103,6 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly serviceUid: number;
   private readonly serviceGid: number;
   private readonly identityProvider: () => { readonly uid: number; readonly gid: number };
-  private readonly envAllowlist: ReadonlySet<string>;
   private readonly cgroupParentSlice: string | undefined;
   private readonly idSource: () => string;
   private readonly probeInfoTimeoutMs: number;
@@ -129,10 +122,10 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceRevalidator: WorkspaceRevalidator;
   private readonly helperLauncher: HelperLauncher;
   private readonly lifecycle: ContainerLifecycle;
+  private readonly executions: LinuxExecutions;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly storageRoot: string;
   private readonly runRoot: string;
-  private readonly execEnvDir: string;
   private readonly dependencyCacheRoot: string;
   private readonly storageIsolation: StorageIsolation;
   private readonly storageProber: StorageProber;
@@ -149,7 +142,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.serviceUid = settings.serviceUid;
     this.serviceGid = settings.serviceGid;
     this.identityProvider = settings.identityProvider;
-    this.envAllowlist = settings.envAllowlist;
     this.cgroupParentSlice = settings.cgroupParentSlice;
     this.idSource = settings.idSource;
     this.probeInfoTimeoutMs = settings.probeInfoTimeoutMs;
@@ -160,7 +152,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
     this.runRoot = settings.runRoot;
-    this.execEnvDir = settings.execEnvDir;
     this.run = internals.run ?? runPodmanProcess;
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
@@ -197,7 +188,14 @@ export class LinuxContainerBackend implements IsolationBackend {
       run: this.run,
       launcher: this.helperLauncher,
     });
+    const management = { base: this.base.bind(this), run: this.run };
+    const invocationBoundary = new InvocationBoundary(
+      management,
+      new InvocationCgroup({ ...management, ...internals.invocationProc }),
+    );
+    this.invocationBoundary = invocationBoundary;
     this.lifecycle = new ContainerLifecycle({
+      invocationBoundary,
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
@@ -211,6 +209,21 @@ export class LinuxContainerBackend implements IsolationBackend {
       teardown: this.teardown,
       workspaceGate: this.workspaceGate,
       cancelWorkspaceBatch: (leaseId: string): Promise<void> => this.cancelWorkspaceBatch(leaseId),
+    });
+    this.lifecycle.invocationGateSupported = internals.invocationGateSupported ?? false;
+    this.executions = new LinuxExecutions({
+      invocationBoundary,
+      lifecycle: this.lifecycle,
+      invocations: this.invocations,
+      gate: this.workspaceGate,
+      root: this.root,
+      execEnvDir: settings.execEnvDir,
+      childEnvironment: this.childEnvironment,
+      envAllowlist: settings.envAllowlist,
+      base: (argv): CommandRequest => this.base(argv),
+      run: this.run,
+      workspaceQuotaBreached: (leaseId, budget, code): Promise<boolean> =>
+        this.workspaceQuotaBreached(leaseId, budget, code),
     });
   }
 
@@ -249,6 +262,15 @@ export class LinuxContainerBackend implements IsolationBackend {
       serviceGid: this.serviceGid,
       probeInfoTimeoutMs: this.probeInfoTimeoutMs,
       ...this.lifecycle.probeHooks(),
+      probeInvocation: async (unit): Promise<string | undefined> => {
+        const reason = await probeInvocationBoundary(
+          { base: this.base.bind(this), run: this.run },
+          this.invocationBoundary,
+          unit,
+        );
+        this.lifecycle.invocationGateSupported = reason === undefined;
+        return reason;
+      },
     }).probe();
   }
 
@@ -271,25 +293,32 @@ export class LinuxContainerBackend implements IsolationBackend {
     const image = options.image ?? this.defaultLeaseImage();
     const args = { ...options, image };
     this.validateUnit(args);
+    this.lifecycle.assertCanCreate(leaseId);
     const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
     const diskBudget = leaseDiskBudget(limits);
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
-    await this.lifecycle.create(args, workspace);
+    const generation = await this.lifecycle.create(args, workspace);
     try {
+      this.lifecycle.assertExecutionOpen(leaseId, generation);
       await this.lifecycle.start(leaseId);
+      this.lifecycle.assertExecutionOpen(leaseId, generation);
     } catch (error) {
-      await this.releaseFailedStart(leaseId, error);
+      if (this.lifecycle.isCurrentGeneration(leaseId, generation))
+        await this.releaseFailedStart(leaseId, error);
       throw error;
     }
     if (diskBudget !== undefined) this.diskBudgets.set(leaseId, diskBudget);
     const assertCurrentLease = this.workspaceGate.registerLease(leaseId);
     return leaseHandle({
-      spawn: async (spawn, assertOpen) =>
-        await this.spawnLease(leaseId, spawn, assertOpen, diskBudget),
-      knowsExec: (id) => this.invocations.get(leaseId)?.has(id) === true,
-      stop: (id, release) => this.stopExecution(leaseId, kind, id, release),
-      release: () => this.releaseUnit(leaseId),
-      ...this.dependencies.attach(this.lifecycle, args, workspace, () => {
+      spawn: (spawn, assertOpen) =>
+        this.executions.spawnLease(leaseId, generation, spawn, assertOpen, diskBudget),
+      knowsExec: (id) => this.executions.knowsExec(leaseId, generation, id),
+      stop: (id, release) => this.executions.stopLease(leaseId, generation, kind, id, release),
+      release: async () => {
+        if (this.lifecycle.isCurrentGeneration(leaseId, generation))
+          await this.releaseUnit(leaseId);
+      },
+      ...this.dependencies.attach(this.lifecycle, args, workspace, generation, () => {
         this.assertWorkspaceAvailable(leaseId);
       }),
       applier: (assertOpen) => {
@@ -377,39 +406,46 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
+    this.lifecycle.assertCanCreate(args.leaseId);
     const budget = leaseDiskBudget(args.limits);
+    if (this.slots === undefined) await this.createUnslottedUnit(args);
+    else await this.createSlottedUnit(args, this.slots, budget);
     if (budget !== undefined) this.diskBudgets.set(args.leaseId, budget);
-    if (this.slots === undefined) {
-      const workspace = join(this.workspaceRoot, args.leaseId);
-      // Cleanup may remove only what this call created: a mkdir that failed on an existing
-      // directory leaves a live tree the call does not own, and removing it would destroy
-      // another unit's workspace.
-      let created = false;
-      try {
-        await makeWorkspaceDirectory(workspace);
-        created = true;
-        await this.lifecycle.create(args, workspace);
-      } catch (error) {
-        if (created) await this.lifecycle.removeProbeWorkspace(workspace);
-        throw error;
-      }
-      return;
+  }
+
+  private async createUnslottedUnit(args: CreateUnitArgs): Promise<void> {
+    const workspace = join(this.workspaceRoot, args.leaseId);
+    // An existing workspace is not owned by this create and must be left alone.
+    await makeWorkspaceDirectory(workspace);
+    try {
+      await this.lifecycle.create(args, workspace);
+    } catch (error) {
+      await this.lifecycle.removeProbeWorkspace(workspace);
+      throw error;
     }
+  }
+
+  private async createSlottedUnit(
+    args: CreateUnitArgs,
+    slots: NonNullable<LinuxContainerBackend["slots"]>,
+    budget: LeaseDiskBudget | undefined,
+  ): Promise<void> {
     // The quota assertion and the container creation share one failure path with the binding:
     // the direct createUnit path has no owned GC row, so a refused unit must release the
     // binding it created and its workspace itself, or the slot is held with nothing able to
     // free it. A binding that already existed is never dropped.
-    const { binding, created } = await bindLeaseSlot(this.slots, args.leaseId, undefined);
+    const { binding, created } = await bindLeaseSlot(slots, args.leaseId, undefined);
     try {
       await this.assertSlotQuotaCoversBudget(args.leaseId, budget);
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
+      if (!created) throw error;
       const removed = await this.lifecycle.removeProbeWorkspace(binding.workspace);
       // A binding this call created is released with the workspace it created. When the removal
       // failed the tree is still there and the binding stays with it: a direct createUnit lease
       // has no GC row that would ever retry the removal, so the binding now holds the slot —
       // free() and workspaceExists refuse it — until an operator clears it by hand.
-      if (created && removed.removed) await this.slots.forget(args.leaseId).catch(() => undefined);
+      if (removed.removed) await slots.forget(args.leaseId).catch(() => undefined);
       throw error;
     }
   }
@@ -437,86 +473,11 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   async spawnIn(args: SpawnInArgs): Promise<CommandResult> {
-    const execution = await this.prepareExecution(args, this.directProcessControls(args));
-    try {
-      markLaunched(execution.invocation);
-      const result = await this.run(execution.request);
-      if (
-        await this.workspaceQuotaBreached(
-          args.leaseId,
-          this.diskBudgets.get(args.leaseId),
-          result.code,
-        )
-      )
-        throw new WorkspaceQuotaBreach();
-      return result;
-    } catch (error) {
-      if (execution.invocation.state === "cancelled") throw error;
-      markFailed(execution.invocation);
-      return await this.handleExecFailure(error, args, execution.kind);
-    } finally {
-      await removeExecEnvFile(this.root, execution.envFile);
-    }
+    return await this.executions.spawnIn(args, this.diskBudgets.get(args.leaseId));
   }
 
   async spawnInStream(args: ExecutionArgs): Promise<StreamingCommandResult> {
-    const execution = await this.prepareExecution(args, this.directProcessControls(args));
-    try {
-      markLaunched(execution.invocation);
-      const result = streamPodmanProcess(execution.request);
-      return {
-        ...result,
-        exited: result.exited.catch(async (error: unknown): Promise<never> => {
-          return await this.handleExecFailure(error, args, execution.kind);
-        }),
-      };
-    } catch (error) {
-      await removeExecEnvFile(this.root, execution.envFile);
-      if (execution.invocation.state === "cancelled") throw error;
-      markFailed(execution.invocation);
-      return await this.handleExecFailure(error, args, execution.kind);
-    }
-  }
-
-  private async spawnLease(
-    leaseId: string,
-    options: IsolationSpawnOptions,
-    assertOpen: () => void,
-    diskBudget?: LeaseDiskBudget,
-  ): Promise<IsolationChild> {
-    assertOpen();
-    const args = { ...options, leaseId };
-    const { request, invocation, envFile } = await this.prepareExecution(args, {
-      // The executor applies one cap across the two lease streams.
-      outputMaxBytes: Number.POSITIVE_INFINITY,
-      timeoutMs: args.limits.timeoutS * 1000 + BACKEND_BACKSTOP_GRACE_MS,
-      onBackendDeadline: async () => {
-        console.error("Podman lease backstop fired before executor exit was observed (rc 124)");
-        if (!args.signal.aborted && this.invocations.get(leaseId)?.get(args.execId) === invocation)
-          await this.stopExecution(leaseId, this.kinds.get(leaseId), args.execId);
-      },
-    });
-    try {
-      assertOpen();
-      // The executor proves the stop itself. Aborting the Podman client could race the stop scan.
-      if (args.signal.aborted) throw new Error("invocation cancelled before launch");
-      markLaunched(invocation);
-      const { stdout, stderr, exited } = streamPodmanProcess(request);
-      return {
-        stdout,
-        stderr,
-        exited: exited.then(async ({ rc, cpuS, peakRssKiB }) => {
-          // A workload stopped by the workspace quota reports the quota code, never its own text.
-          if (await this.workspaceQuotaBreached(leaseId, diskBudget, rc))
-            throw new WorkspaceQuotaBreach();
-          return { rc, cpuS, peakRssKiB };
-        }),
-      };
-    } catch (error) {
-      markFailed(invocation);
-      await removeExecEnvFile(this.root, envFile);
-      throw error;
-    }
+    return await this.executions.spawnInStream(args);
   }
 
   /**
@@ -572,118 +533,8 @@ export class LinuxContainerBackend implements IsolationBackend {
     }
   }
 
-  private directProcessControls(args: ExecutionArgs): LaunchControls {
-    const kind = this.kinds.get(args.leaseId);
-    const stop = async (required: boolean): Promise<void> => {
-      if (required || needsWholeUnit(kind))
-        await this.stopExecution(args.leaseId, kind, args.execId);
-    };
-    const stopOnBound = async (): Promise<void> => {
-      await stop(true);
-    };
-    return {
-      outputMaxBytes: args.limits.outputMaxBytes,
-      timeoutMs: args.limits.timeoutS * 1000,
-      signal: args.signal,
-      afterExit: async (): Promise<void> => {
-        await stop(args.signal.aborted);
-      },
-      onHostDrainBound: stopOnBound,
-      onBackendDeadline: stopOnBound,
-    };
-  }
-
-  private async prepareExecution<Input extends NonNullable<StreamCommandRequest["stdin"]>>(
-    args: ExecutionArgs<Input>,
-    controls: LaunchControls,
-  ): Promise<{
-    readonly request: Omit<StreamCommandRequest, "stdin"> & { readonly stdin?: Input };
-    readonly kind: SandboxKind | undefined;
-    readonly invocation: InvocationState;
-    readonly envFile: string | undefined;
-  }> {
-    const container = safeLeaseName(args.leaseId);
-    this.workspaceGate.assertIdle(args.leaseId);
-    assertValidExecId(args.execId);
-    this.assertNotRetired(args.leaseId);
-    if (this.suspended.has(args.leaseId))
-      throw new Error("isolation unit is suspended for dependency prepare");
-    const envFilePath = join(this.execEnvDir, randomUUID());
-    const command = execCommand(
-      args,
-      container,
-      this.childEnvironment,
-      this.envAllowlist,
-      envFilePath,
-    );
-    const entries = this.invocations.get(args.leaseId) ?? new Map<string, InvocationState>();
-    if (entries.has(args.execId)) throw new Error("duplicate exec id");
-    const invocation: InvocationState = { state: "pending" };
-    entries.set(args.execId, invocation);
-    this.invocations.set(args.leaseId, entries);
-    // Let a stop cancel the invocation before launch; nothing runs before the scratch check passes.
-    await this.lifecycle.assertScratchProven(args.leaseId).catch((error: unknown) => {
-      if (invocation.state === "pending") entries.delete(args.execId);
-      throw error;
-    });
-    let envFile: string | undefined;
-    if (Object.keys(args.env).length > 0) {
-      try {
-        await writeExecEnvFile(this.root, this.execEnvDir, envFilePath, args.env);
-        envFile = envFilePath;
-      } catch (error) {
-        if (invocation.state === "pending") entries.delete(args.execId);
-        throw error;
-      }
-    }
-    return {
-      kind: this.kinds.get(args.leaseId),
-      invocation,
-      envFile,
-      request: {
-        ...command,
-        argv: this.base(command.argv).argv,
-        ...controls,
-        ...(args.stdin === null ? {} : { stdin: args.stdin }),
-        onExit: (): void => {
-          invocation.state = "exited";
-          void removeExecEnvFile(this.root, envFile);
-        },
-      },
-    };
-  }
-
-  private async handleExecFailure(
-    error: unknown,
-    args: ExecutionArgs,
-    kind: SandboxKind | undefined,
-  ): Promise<never> {
-    if (error instanceof Error && error.message.startsWith("slot must be retired:")) {
-      this.retiredLeases.add(args.leaseId);
-      throw error;
-    }
-    if (this.retiredLeases.has(args.leaseId)) throw error;
-    if (needsWholeUnit(kind) || args.signal.aborted) {
-      await this.stopExecution(args.leaseId, kind, args.execId);
-    }
-    throw error;
-  }
   async execUnit(args: SpawnInArgs): Promise<CommandResult> {
     return await this.spawnIn(args);
-  }
-  private async stopExecution(
-    leaseId: string,
-    kind: SandboxKind | undefined,
-    execId: string | undefined,
-    release = (): Promise<void> => this.releaseUnit(leaseId),
-  ): Promise<void> {
-    if (needsWholeUnit(kind)) {
-      await this.lifecycle.provenCleanup(leaseId, () => this.reap(leaseId));
-    } else if (execId !== undefined) {
-      await this.stopInvocation(leaseId, execId);
-    } else {
-      await release();
-    }
   }
 
   private assertNotRetired(leaseId: string): void {
@@ -704,8 +555,6 @@ export class LinuxContainerBackend implements IsolationBackend {
   async releaseUnit(leaseId: string): Promise<void> {
     this.diskBudgets.delete(leaseId);
     await this.lifecycle.release(leaseId);
-    this.suspended.delete(leaseId);
-    this.managedViews.delete(leaseId);
   }
 
   async reap(leaseId: string): Promise<void> {

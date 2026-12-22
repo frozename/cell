@@ -61,6 +61,8 @@ export async function createBackendFixture(): Promise<BackendFixture> {
         join(root, "podman", "containers.conf"),
         '[engine]\ncgroup_manager = "systemd"\n',
       );
+      const probe = await backend.probe();
+      if (!probe.available) throw new Error(probe.detail);
     },
     async cleanup(): Promise<void> {
       if (!ready) return;

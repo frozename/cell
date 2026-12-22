@@ -145,7 +145,7 @@ test("streams an addressed invocation with time beyond the executor deadline", a
     );
     expect(await Bun.file(state.envLog).text()).not.toContain("CI=1");
     await unit.kill(execId);
-    expect(await podmanArgs(state)).toContain(`\ncell-reap\ncell-exec-${marker}\n`);
+    expect(await podmanArgs(state)).toContain("cgroup.kill");
   } finally {
     await cleanup(state.root);
   }
@@ -197,7 +197,7 @@ test.each(["check", "build"] as const)(
       const log = await podmanArgs(state);
       expect(log.match(/\nstop\n--time\n0\ncell-executor-lease\n/g)).toHaveLength(2);
       expect(log).not.toContain("\nrm\n");
-      expect(log).not.toContain("\ncell-reap\n");
+      expect(log).not.toContain("cgroup.kill");
     } finally {
       await cleanup(state.root);
     }
@@ -499,7 +499,7 @@ test("a registered invocation stop joins removal already in progress", async () 
     expect(await Promise.all([stop, release])).toEqual(["resolved", "resolved"]);
     const log = await podmanArgs(state);
     expect(log.match(/\nrm\n/g)).toHaveLength(1);
-    expect(log).not.toContain("\ncell-reap\n");
+    expect(log).not.toContain("cgroup.kill");
     expect(await rejectionReason(unit.kill(execId))).toContain("closed");
   } finally {
     await cleanup(state.root);
@@ -508,7 +508,7 @@ test("a registered invocation stop joins removal already in progress", async () 
 
 // Kills: a successful removal clears the sticky retirement from an already failed stop.
 test.each(["killUnit", "releaseUnit"] as const)("retirement survives %s", async (remove) => {
-  const state = await harness({ cleanupToolMissing: true });
+  const state = await harness({ cleanupToolMissing: true, reapFailure: true });
   try {
     const unit = await createLease(state, "terminal");
     await (
@@ -614,7 +614,7 @@ test("structured exec retires a slot when the check reap fails", async () => {
 
 // Kills: a rejected terminal invocation stop is swallowed instead of retiring the slot.
 test("structured exec retires a slot when a terminal stop fails", async () => {
-  const state = await harness({ cleanupToolMissing: true });
+  const state = await harness({ cleanupToolMissing: true, reapFailure: true });
   try {
     const unit = await createLease(state, "terminal");
     const aborted = new AbortController();
@@ -631,7 +631,7 @@ test("structured exec retires a slot when a terminal stop fails", async () => {
       outputLimited: false,
       retireSlot: true,
     });
-    expect(await podmanArgs(state)).toContain("\ncell-reap\n");
+    expect(await podmanArgs(state)).toContain("cgroup.kill");
   } finally {
     await cleanup(state.root);
   }

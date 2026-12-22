@@ -1,7 +1,5 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 
-import type { InvocationState } from "./container.js";
-
 import { confinedIO } from "./dependency-cache.js";
 
 export async function writeExecEnvFile(
@@ -9,9 +7,11 @@ export async function writeExecEnvFile(
   execEnvDir: string,
   path: string,
   environment: Readonly<Record<string, string>>,
+  assertPending: () => void,
 ): Promise<void> {
   try {
     await confinedIO(root, execEnvDir, mkdir, { recursive: true, mode: 0o700 });
+    assertPending();
     await confinedIO(
       root,
       path,
@@ -35,14 +35,4 @@ export async function removeExecEnvFile(root: string, path: string | undefined):
   } catch {
     // Removal is best-effort; it must never mask the launch or its failure.
   }
-}
-
-export function markLaunched(invocation: InvocationState): void {
-  if (invocation.state !== "pending") throw new Error("invocation cancelled before launch");
-  invocation.state = "launched";
-}
-
-export function markFailed(invocation: InvocationState): void {
-  if (invocation.state === "pending") invocation.state = "cancelled";
-  if (invocation.state === "launched") invocation.state = "exited";
 }

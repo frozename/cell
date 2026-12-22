@@ -1,0 +1,445 @@
+import type { SandboxKind } from "@cell/contract";
+import type { IsolationChild, IsolationSpawnOptions } from "@cell/executor";
+
+import { needsWholeUnit, WorkspaceQuotaBreach } from "@cell/executor";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+
+import type { ContainerLifecycle } from "./container.js";
+import type { LeaseDiskBudget } from "./disk-quota.js";
+import type { InvocationBoundary } from "./invocation-boundary.js";
+import type { SpawnInArgs } from "./types.js";
+import type { WorkspaceBatchGate } from "./workspace-applier.js";
+
+import { removeExecEnvFile, writeExecEnvFile } from "./exec-env-file.js";
+import { execCommand, type ExecutionArgs } from "./execution.js";
+import { cancelPending, type InvocationState, MAX_LEASE_INVOCATIONS } from "./invocation-state.js";
+import {
+  type CommandRequest,
+  type CommandResult,
+  type StreamCommandRequest,
+  type StreamingCommandResult,
+  streamPodmanProcess,
+} from "./process.js";
+import { INVOCATION_RECOVERY_BUDGET_MS } from "./unit-restart.js";
+import { assertValidExecId, safeLeaseName } from "./validation.js";
+
+type LaunchControls = Pick<
+  StreamCommandRequest,
+  | "cleanupBudgetMs"
+  | "signal"
+  | "afterExit"
+  | "onHostDrainBound"
+  | "onBackendDeadline"
+  | "outputMaxBytes"
+  | "timeoutMs"
+>;
+type Input = NonNullable<StreamCommandRequest["stdin"]>;
+
+interface PreparedExecution<T extends Input> {
+  readonly request: Omit<StreamCommandRequest, "stdin"> & { readonly stdin?: T };
+  readonly invocation: InvocationState;
+  readonly envFile: string | undefined;
+}
+
+interface ExecutionDependencies {
+  readonly invocationBoundary: InvocationBoundary;
+  readonly lifecycle: ContainerLifecycle;
+  readonly invocations: Map<string, Map<string, InvocationState>>;
+  readonly gate: WorkspaceBatchGate;
+  readonly root: string;
+  readonly execEnvDir: string;
+  readonly childEnvironment: Readonly<Record<string, string>>;
+  readonly envAllowlist: ReadonlySet<string>;
+  readonly base: (argv: readonly string[]) => CommandRequest;
+  readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  readonly workspaceQuotaBreached: (
+    leaseId: string,
+    budget: LeaseDiskBudget | undefined,
+    code: number,
+  ) => Promise<boolean>;
+}
+
+// Leave the executor time to fire its deadline before the backend backstop can fire.
+const BACKEND_BACKSTOP_GRACE_MS = 1_000;
+
+export class LinuxExecutions {
+  private readonly deps: ExecutionDependencies;
+
+  constructor(deps: ExecutionDependencies) {
+    this.deps = deps;
+  }
+
+  async spawnIn(
+    args: SpawnInArgs,
+    diskBudget: LeaseDiskBudget | undefined,
+  ): Promise<CommandResult> {
+    const { request, invocation, envFile } = await this.prepareExecution(args, (state) =>
+      this.directProcessControls(args, state),
+    );
+    try {
+      this.launch(args.leaseId, invocation, args.signal);
+      const result = await this.deps.run(this.placementControls(args, invocation, request));
+      await invocation.placement?.finished;
+      await this.collectExit(invocation, result.timedOut);
+      await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);
+      return result;
+    } catch (error) {
+      return await this.handleDirectFailure(error, args, invocation);
+    } finally {
+      await removeExecEnvFile(this.deps.root, envFile);
+    }
+  }
+
+  async spawnInStream(args: ExecutionArgs): Promise<StreamingCommandResult> {
+    const { request, invocation, envFile } = await this.prepareExecution(args, (state) =>
+      this.directProcessControls(args, state),
+    );
+    try {
+      this.launch(args.leaseId, invocation, args.signal);
+      const result = this.launchStream(args, invocation, request);
+      return {
+        ...result,
+        exited: result.exited.catch(async (error: unknown): Promise<never> => {
+          return await this.handleDirectFailure(error, args, invocation);
+        }),
+      };
+    } catch (error) {
+      try {
+        return await this.handleDirectFailure(error, args, invocation);
+      } finally {
+        await removeExecEnvFile(this.deps.root, envFile);
+      }
+    }
+  }
+
+  async spawnLease(
+    leaseId: string,
+    generation: symbol,
+    options: IsolationSpawnOptions,
+    assertOpen: () => void,
+    diskBudget: LeaseDiskBudget | undefined,
+  ): Promise<IsolationChild> {
+    assertOpen();
+    const args = { ...options, leaseId };
+    const { request, invocation, envFile } = await this.prepareExecution(
+      args,
+      (state) => ({
+        // The executor applies one cap across the two lease streams.
+        outputMaxBytes: Number.POSITIVE_INFINITY,
+        timeoutMs: args.limits.timeoutS * 1000 + BACKEND_BACKSTOP_GRACE_MS,
+        ...recoveryBudget(state),
+        onBackendDeadline: async (): Promise<void> => {
+          console.error("Podman lease backstop fired before executor exit was observed (rc 124)");
+          if (!args.signal.aborted) await this.stopExecution(leaseId, args.execId, state);
+        },
+      }),
+      generation,
+    );
+    try {
+      assertOpen();
+      // The executor proves the stop itself, independently of the Podman client.
+      if (args.signal.aborted) throw new Error("invocation cancelled before launch");
+      this.launch(leaseId, invocation, args.signal);
+      const { stdout, stderr, exited } = this.launchStream(args, invocation, request);
+      return {
+        stdout,
+        stderr,
+        exited: exited.then(async ({ rc, cpuS, peakRssKiB }) => {
+          await this.checkQuota(leaseId, invocation, diskBudget, rc);
+          return { rc, cpuS, peakRssKiB };
+        }),
+      };
+    } catch (error) {
+      this.failInvocation(leaseId, args.execId, invocation);
+      await removeExecEnvFile(this.deps.root, envFile);
+      throw error;
+    }
+  }
+
+  private async checkQuota(
+    leaseId: string,
+    invocation: InvocationState,
+    budget: LeaseDiskBudget | undefined,
+    code: number,
+  ): Promise<void> {
+    // Whole-unit cleanup may have compacted the invocation before its result is collected.
+    if (
+      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation) &&
+      (await this.deps.workspaceQuotaBreached(leaseId, budget, code)) &&
+      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation)
+    )
+      throw new WorkspaceQuotaBreach();
+  }
+
+  private directProcessControls(args: ExecutionArgs, invocation: InvocationState): LaunchControls {
+    const stop = (): Promise<void> => this.stopExecution(args.leaseId, args.execId, invocation);
+    return {
+      outputMaxBytes: args.limits.outputMaxBytes,
+      timeoutMs: args.limits.timeoutS * 1000,
+      signal: args.signal,
+      ...recoveryBudget(invocation),
+      afterExit: async (): Promise<void> => {
+        if (args.signal.aborted || needsWholeUnit(invocation.kind)) await stop();
+        else {
+          // The child can exit just after passing the gate, before host verification finishes.
+          await invocation.placement?.finished?.catch(stop);
+        }
+      },
+      onHostDrainBound: stop,
+      onBackendDeadline: stop,
+    };
+  }
+
+  private async prepareExecution<T extends Input>(
+    args: ExecutionArgs<T>,
+    controls: (invocation: InvocationState) => LaunchControls,
+    expectedGeneration?: symbol,
+  ): Promise<PreparedExecution<T>> {
+    const { leaseId, execId } = args;
+    const container = safeLeaseName(leaseId);
+    const { lifecycle, gate, invocations, root, execEnvDir, childEnvironment, envAllowlist } =
+      this.deps;
+    gate.assertIdle(leaseId);
+    assertValidExecId(execId);
+    const scope = lifecycle.assertExecutionOpen(leaseId, expectedGeneration);
+    const envFilePath = join(execEnvDir, randomUUID());
+    const command = execCommand(
+      args,
+      container,
+      childEnvironment,
+      envAllowlist,
+      envFilePath,
+      lifecycle.usesInvocationGate(scope.kind),
+    );
+    const entries = invocations.get(leaseId) ?? new Map<string, InvocationState>();
+    if (entries.has(execId)) throw new Error("duplicate exec id");
+    this.sweep(leaseId, entries);
+    if (entries.size >= MAX_LEASE_INVOCATIONS) throw new Error("lease invocation limit reached");
+    const { leafName, ...commandRequest } = command;
+    const invocation: InvocationState = {
+      ...scope,
+      state: "pending",
+      wasLaunched: false,
+      ...(leafName === ""
+        ? {}
+        : { placement: { leafName, cancellation: new AbortController(), verified: false } }),
+    };
+    entries.set(execId, invocation);
+    invocations.set(leaseId, entries);
+    let envFile: string | undefined;
+    // Register before waiting on scratch so lease teardown can cancel the pending launch.
+    try {
+      await lifecycle.assertScratchProven(leaseId);
+      const assertPending = (): void => {
+        this.assertPending(leaseId, invocation);
+      };
+      assertPending();
+      if (Object.keys(args.env).length > 0) {
+        await writeExecEnvFile(root, execEnvDir, envFilePath, args.env, assertPending);
+        envFile = envFilePath;
+      }
+    } catch (error) {
+      cancelPending(entries, execId, invocation);
+      throw error;
+    }
+    return {
+      invocation,
+      envFile,
+      request: {
+        ...commandRequest,
+        argv: this.deps.base(command.argv).argv,
+        ...controls(invocation),
+        ...(args.stdin === null ? {} : { stdin: args.stdin }),
+        onExit: (): void => {
+          invocation.state = "exited";
+          void removeExecEnvFile(root, envFile);
+        },
+      },
+    };
+  }
+
+  private placementControls<T extends StreamCommandRequest>(
+    args: ExecutionArgs,
+    invocation: InvocationState,
+    request: T,
+  ): T {
+    const { placement } = invocation;
+    const client = new AbortController();
+    const signal =
+      request.signal === undefined
+        ? client.signal
+        : AbortSignal.any([request.signal, client.signal]);
+    return {
+      ...request,
+      ...(needsWholeUnit(invocation.kind) ? {} : { signal }),
+      trackExit: (clientExit, clientPid): void => {
+        invocation.wasLaunched = true;
+        invocation.clientExit = clientExit;
+        if (!needsWholeUnit(invocation.kind)) invocation.client = client;
+        if (placement === undefined) return;
+        const assertCurrent = (): void => {
+          if (!this.ownsInvocation(args.leaseId, args.execId, invocation))
+            throw new Error("invocation lease is closed");
+        };
+        const ready = this.deps.invocationBoundary.place({
+          container: safeLeaseName(args.leaseId),
+          placement,
+          clientExit,
+          clientPid,
+          signal: args.signal,
+          assertCurrent,
+        });
+        void ready.catch(() => {
+          client.abort();
+        });
+      },
+    };
+  }
+
+  private launchStream(
+    args: ExecutionArgs,
+    invocation: InvocationState,
+    request: StreamCommandRequest,
+  ): StreamingCommandResult {
+    const stream = streamPodmanProcess(this.placementControls(args, invocation, request));
+    return {
+      ...stream,
+      exited: stream.exited.then(async (result) => {
+        await invocation.placement?.finished;
+        await this.collectExit(invocation, result.timedOut);
+        return result;
+      }),
+    };
+  }
+
+  private async collectExit(invocation: InvocationState, timedOut: boolean): Promise<void> {
+    if (timedOut) return;
+    delete invocation.client;
+    delete invocation.clientExit;
+    invocation.collected = true;
+    await this.reclaimEmpty(invocation);
+  }
+
+  private async reclaimEmpty(invocation: InvocationState): Promise<void> {
+    const { placement } = invocation;
+    if (placement?.leaf === undefined) return;
+    await this.deps.invocationBoundary.reclaimEmpty(placement);
+  }
+
+  private readonly sweeps = new Map<string, Promise<void>>();
+
+  private sweep(leaseId: string, entries: Map<string, InvocationState>): void {
+    if (this.sweeps.has(leaseId)) return;
+    const sweeping = this.sweepCollected(leaseId, entries).finally(() => {
+      this.sweeps.delete(leaseId);
+    });
+    this.sweeps.set(leaseId, sweeping);
+  }
+
+  private async sweepCollected(
+    leaseId: string,
+    entries: Map<string, InvocationState>,
+  ): Promise<void> {
+    for (const invocation of [...entries.values()]) {
+      if (this.deps.invocations.get(leaseId) !== entries) return;
+      if (invocation.collected === true && invocation.placement?.leaf !== undefined)
+        await this.reclaimEmpty(invocation);
+    }
+  }
+
+  private launch(leaseId: string, invocation: InvocationState, signal: AbortSignal): void {
+    this.assertPending(leaseId, invocation);
+    if (!needsWholeUnit(invocation.kind) && signal.aborted)
+      throw new Error("invocation cancelled before launch");
+    invocation.state = "launched";
+  }
+
+  private assertPending(leaseId: string, invocation: InvocationState): void {
+    if (invocation.state !== "pending") throw new Error("invocation cancelled before launch");
+    this.deps.lifecycle.assertExecutionOpen(leaseId, invocation.generation);
+    this.deps.gate.assertIdle(leaseId);
+  }
+
+  private failInvocation(leaseId: string, execId: string, invocation: InvocationState): void {
+    cancelPending(this.deps.invocations.get(leaseId), execId, invocation);
+    if (invocation.state !== "launched") return;
+    invocation.state = "exited";
+    const entries = this.deps.invocations.get(leaseId);
+    if (!invocation.wasLaunched && entries?.get(execId) === invocation) entries.delete(execId);
+  }
+
+  private async handleDirectFailure(
+    error: unknown,
+    args: ExecutionArgs,
+    invocation: InvocationState,
+  ): Promise<never> {
+    const { state } = invocation;
+    this.failInvocation(args.leaseId, args.execId, invocation);
+    if (state === "pending" || state === "cancelled") throw error;
+    const { lifecycle } = this.deps;
+    if (!this.ownsInvocation(args.leaseId, args.execId, invocation)) throw error;
+    if (error instanceof Error && error.message.startsWith("slot must be retired:")) {
+      lifecycle.retireExecutionLease(args.leaseId);
+      throw error;
+    }
+    if (
+      !lifecycle.isRetired(args.leaseId) &&
+      (needsWholeUnit(invocation.kind) || args.signal.aborted)
+    )
+      await this.stopExecution(args.leaseId, args.execId, invocation);
+    throw error;
+  }
+
+  knowsExec(leaseId: string, generation: symbol, execId: string): boolean {
+    return this.deps.invocations.get(leaseId)?.get(execId)?.generation === generation;
+  }
+
+  async stopLease(
+    leaseId: string,
+    generation: symbol,
+    kind: SandboxKind,
+    execId: string | undefined,
+    release: () => Promise<void>,
+  ): Promise<void> {
+    if (!this.deps.lifecycle.isCurrentGeneration(leaseId, generation)) return;
+    if (execId === undefined) {
+      if (needsWholeUnit(kind))
+        await this.reap(leaseId, () =>
+          this.deps.lifecycle.isCurrentGeneration(leaseId, generation),
+        );
+      else await release();
+      return;
+    }
+    const invocation = this.deps.invocations.get(leaseId)?.get(execId);
+    if (invocation?.generation === generation)
+      await this.stopExecution(leaseId, execId, invocation);
+  }
+
+  private async stopExecution(
+    leaseId: string,
+    execId: string,
+    invocation: InvocationState,
+  ): Promise<void> {
+    const stillCurrent = (): boolean => this.ownsInvocation(leaseId, execId, invocation);
+    if (!stillCurrent()) return;
+    if (needsWholeUnit(invocation.kind)) await this.reap(leaseId, stillCurrent);
+    else await this.deps.lifecycle.stopInvocation(leaseId, execId);
+  }
+
+  private ownsInvocation(leaseId: string, execId: string, invocation: InvocationState): boolean {
+    return (
+      this.deps.invocations.get(leaseId)?.get(execId) === invocation &&
+      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation)
+    );
+  }
+
+  private async reap(leaseId: string, stillCurrent: () => boolean): Promise<void> {
+    const { lifecycle } = this.deps;
+    await lifecycle.provenCleanup(leaseId, () => lifecycle.reap(leaseId, stillCurrent));
+  }
+}
+
+function recoveryBudget(invocation: InvocationState): Pick<LaunchControls, "cleanupBudgetMs"> {
+  return needsWholeUnit(invocation.kind) ? {} : { cleanupBudgetMs: INVOCATION_RECOVERY_BUDGET_MS };
+}

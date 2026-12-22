@@ -164,7 +164,7 @@ test("enforces timeout while output is streamed", async () => {
     const result = await stream.exited;
     expect(result.timedOut).toBe(true);
     expect(result.rc).toBe(124);
-    expect(await Bun.file(state.argvLog).text()).toContain("\ncell-reap\n");
+    expect(await Bun.file(state.argvLog).text()).toContain("cgroup.kill");
   } finally {
     await cleanup(state.root);
   }

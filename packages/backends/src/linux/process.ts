@@ -12,12 +12,13 @@ export interface CommandRequest {
   readonly streamsClosedMarker?: string;
   readonly metricsMarker?: string;
   readonly signal?: AbortSignal;
+  readonly cleanupBudgetMs?: number;
   readonly afterExit?: () => Promise<void>;
   readonly onHostDrainBound?: () => Promise<void>;
   readonly onBackendDeadline?: () => Promise<void>;
   readonly onExit?: () => void;
   /** Receives the actual child exit, even if the command returns an earlier synthetic timeout. */
-  readonly trackExit?: (exit: Promise<number>) => void;
+  readonly trackExit?: (exit: Promise<number>, pid: number) => void;
 }
 
 export type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
@@ -141,9 +142,9 @@ export async function runCommandWithExitProof(
   let exit: Promise<number> | undefined;
   const result = await run({
     ...request,
-    trackExit: (tracked): void => {
+    trackExit: (tracked, pid): void => {
       exit = tracked;
-      request.trackExit?.(tracked);
+      request.trackExit?.(tracked, pid);
     },
   });
   if (!result.timedOut) return { ...result, exitProven: true, exit };
@@ -173,6 +174,7 @@ function bunProcess(request: StreamCommandRequest): {
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
   readonly exited: Promise<number>;
+  readonly pid: number;
   kill(): void;
 } {
   const child = Bun.spawn({
@@ -198,6 +200,7 @@ function bunProcess(request: StreamCommandRequest): {
     stdout: child.stdout,
     stderr: child.stderr,
     exited: child.exited,
+    pid: child.pid,
     kill: (): void => {
       child.kill();
     },
@@ -322,12 +325,19 @@ async function finishStream(
 
 async function cleanStreamProcess(request: StreamCommandRequest, timedOut: boolean): Promise<void> {
   const cleanup = timedOut ? request.onBackendDeadline : request.afterExit;
-  if (cleanup !== undefined) await requireCleanupWithin(cleanup, Date.now() + CLEANUP_BUDGET_MS);
+  if (cleanup !== undefined)
+    await requireCleanupWithin(
+      cleanup,
+      Date.now() + (request.cleanupBudgetMs ?? CLEANUP_BUDGET_MS),
+    );
 }
 
 async function cleanStreamDrain(request: StreamCommandRequest): Promise<void> {
   if (request.onHostDrainBound !== undefined)
-    await requireCleanupWithin(request.onHostDrainBound, Date.now() + CLEANUP_BUDGET_MS);
+    await requireCleanupWithin(
+      request.onHostDrainBound,
+      Date.now() + (request.cleanupBudgetMs ?? CLEANUP_BUDGET_MS),
+    );
 }
 
 function enqueueCapped(
@@ -409,7 +419,7 @@ export async function runPodmanProcess(request: CommandRequest): Promise<Command
 
 export function streamPodmanProcess(request: StreamCommandRequest): StreamingCommandResult {
   const child = launchRequest(request);
-  request.trackExit?.(child.exited);
+  request.trackExit?.(child.exited, child.pid);
   void child.exited.then(() => request.onExit?.());
   const cap = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
   const readers: [ProcessReader, ProcessReader] = [
