@@ -137,3 +137,23 @@ test("a lazy lease whose container was created and removed expires as missing", 
     store.close();
   });
 });
+
+// Kills: reading the uncreated records once per backend instance, so deleting the record of a
+// lease the previous run never used (the operator remedy once that lease has ended) frees nothing
+// until another restart.
+test("deleting an unused lazy lease's record lets the next reconcile end it", async () => {
+  await withHost(async (host) => {
+    await register(host.boot());
+    const store = new LeaseStore(":memory:", () => 100);
+    seed(store);
+    const inventory = unitInventory(dependencies(host.boot()), store, () => 10_000, 60, 10_000);
+    await inventory.reconcile(true);
+    expect(store.lookupLease(LEASE)?.state).toBe("active");
+    await inventory.reconcile();
+    expect(store.lookupLease(LEASE)?.state).toBe("active");
+    await rm(join(host.root, "uncreated-leases", `cell-${LEASE}`));
+    await inventory.reconcile();
+    expect(store.lookupLease(LEASE)?.state).toBe("expired");
+    store.close();
+  });
+});
