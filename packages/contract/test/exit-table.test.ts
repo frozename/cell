@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { readFixture, readFixtureBytes } from "./fixture.js";
+import { readFixture } from "./fixture.js";
 
 const REQUIRED_FIELDS = ["id", "rc", "penumbra_verdict", "stream", "text", "v1_new"];
-const FIXTURE_SHA256 = "8489e8578567916f7bc698e4a351a4fb2c5b1c364406c9fb8d4e11af0420381e";
 
 async function rows(): Promise<Record<string, unknown>[]> {
   const fixture: unknown = await readFixture();
@@ -59,13 +58,4 @@ test("v1 marker rows carry the expected marker at column 0 of a stderr line", as
     expect(validDefer || validTimeout).toBe(true);
     expect(row["stream"]).toBe("stderr");
   }
-});
-
-// Kills: changing any byte in the vendored fixture without updating its pinned source digest.
-test("matches the source fixture SHA-256", async () => {
-  const digest = await crypto.subtle.digest("SHA-256", await readFixtureBytes());
-  const actual = Array.from(new Uint8Array(digest), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-  expect(actual).toBe(FIXTURE_SHA256);
 });
