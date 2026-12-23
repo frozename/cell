@@ -44,7 +44,7 @@ export const ENV = {
   },
   CELL_HELPER_TIMINGS: {
     description:
-      'Set to "1" to write one HELPER_TIMING_JSON line to stderr per Linux helper launch: launch mode, identity check, process start, first byte and exit times. Off by default; unset means no timing code runs.',
+      'Set to "1" to write one HELPER_TIMING_JSON line to stderr per Linux helper launch: launch mode, identity check, process start, first byte and exit times, and exit status. Off by default; unset means no timing code runs.',
     sensitive: false,
   },
   CELL_SYNC_APPLY_MEMORY_MIB: {

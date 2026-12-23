@@ -28,6 +28,12 @@ export interface HelperTiming {
   readonly postExitFirstByteMs: number | null;
   /** From the spawn call to the process exit. */
   readonly exitMs: number;
+  /**
+   * What the process's `exited` resolved with: its exit status, or 128 plus the signal number for
+   * a helper killed by a signal. What counts as success is per action (`pending` exits 1 when a
+   * marker is present), so the status labels the launch's outcome without judging it.
+   */
+  readonly exitCode: number;
 }
 
 export type HelperTimingSink = (timing: HelperTiming) => void;
@@ -254,7 +260,7 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
   const watch = createWatch(now, started);
   const stdout = observedStdout(child.stdout, watch.bytes, watch.end);
   void child.exited.then(
-    async () => {
+    async (exitCode) => {
       const exitMs = watch.exit();
       await settledWithin(watch.settled, firstByteSettleMs);
       const { kind, action, mode, identityCheckMs, sink } = launch;
@@ -267,6 +273,7 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
         firstByteMs: watch.firstByteMs(),
         postExitFirstByteMs: watch.postExitFirstByteMs(),
         exitMs,
+        exitCode,
       });
     },
     () => undefined,

@@ -94,7 +94,7 @@ async function timedRun(
   return { timing, stdout, code };
 }
 
-// Kills: a timed spawn changing the bytes or exit code the caller sees, or dropping kind and action.
+// Kills: a timed spawn changing the bytes or exit code the caller sees, dropping kind and action, or not recording the exit status.
 test("a timed spawn reports the launch and leaves stdout and the exit code unchanged", async () => {
   const { timing, stdout, code } = await timedRun("printf x; sleep 0.2; exit 3", ["/usr/bin/env"]);
   expect(stdout).toBe("x");
@@ -102,6 +102,14 @@ test("a timed spawn reports the launch and leaves stdout and the exit code uncha
   expect(timing.kind).toBe("workspace");
   expect(timing.action).toBe("pending");
   expect(timing.identityCheckMs).toBeGreaterThanOrEqual(0);
+  expect(timing.exitCode).toBe(3);
+});
+
+// Kills: the exit status read from exitCode, which is null for a helper killed by a signal, instead of what exited resolved with.
+test("a helper killed by a signal reports 128 plus the signal number", async () => {
+  const { timing, code } = await timedRun("kill -TERM $$");
+  expect(code).toBe(143);
+  expect(timing.exitCode).toBe(143);
 });
 
 // Kills: a first-byte time measured from the wrong origin or after the exit, and a process start that includes the run.
