@@ -10,6 +10,7 @@ import { ContainerLifecycle, LeaseTeardown } from "#linux-backend";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
 import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
+import { eagerOnlyMarks } from "./eager-only-marks.js";
 import { cleanup, rejectionReason } from "./harness.js";
 
 const raceLease = "dependency-lease";
@@ -290,6 +291,7 @@ function suspendedLifecycle(
     base: (argv) => ({ argv, env: {} }),
     run: () => Promise.reject(new Error("unexpected Podman command")),
     dependencyRoot: "/state/dependencies",
+    uncreatedLeases: eagerOnlyMarks,
     cgroupParentSlice: undefined,
     kinds: new Map([[raceLease, "check"]]),
     invocations: new Map(),

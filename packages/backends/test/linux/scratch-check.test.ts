@@ -16,6 +16,7 @@ import {
 } from "#linux-backend";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
+import { eagerOnlyMarks } from "./eager-only-marks.js";
 import {
   cleanup,
   harness,
@@ -127,6 +128,7 @@ function fakeLifecycle(
       return result(answer(request.argv));
     },
     dependencyRoot: "/state/dependencies",
+    uncreatedLeases: eagerOnlyMarks,
     cgroupParentSlice: undefined,
     kinds: new Map(),
     invocations: new Map(),

@@ -67,6 +67,8 @@ class FakeUnit implements IsolationUnit {
   stallSpawn = false;
   stallKill = false;
   stallGroupKill = false;
+  /** When set, spawn rejects with it instead of starting a child. */
+  spawnFailure: Error | undefined;
   readonly spawning = Promise.withResolvers<undefined>();
   readonly killing = Promise.withResolvers<undefined>();
   readonly killingGroup = Promise.withResolvers<undefined>();
@@ -77,6 +79,7 @@ class FakeUnit implements IsolationUnit {
     exited: Promise<IsolationExit>;
   }> {
     this.spawns.push(options);
+    if (this.spawnFailure !== undefined) throw this.spawnFailure;
     this.running = true;
     if (this.stallSpawn) {
       await this.spawning.promise;

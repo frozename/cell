@@ -118,6 +118,8 @@ beforeAll(async () => {
     containersConfig,
     imageAllowlist: [image],
     envAllowlist: [],
+    // Opted in explicitly: the default creates at createLease, and this test measures the saving.
+    lazyLeaseContainer: true,
     podmanPath: spawnLog.path,
     registry: { default: registry.home + "/", scopes: {}, auth: {} },
   });
@@ -314,10 +316,12 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
     expect(result.verbs.renew).toBeUndefined();
     samples.push(result);
   }
-  const report = overheadReport(samples, baseline, {
+  const host = {
     parallelism: availableParallelism(),
     podman: (await podmanCommand(["--version"])).trim(),
-  });
+  };
+  const report = overheadReport(samples, baseline, host, 1);
+  const eagerModel = overheadReport(samples, baseline, host);
   const json = JSON.stringify(report);
   await writeFile(join(tmpdir(), "e2e-overhead.json"), json + "\n");
   console.error("E2E_OVERHEAD_JSON " + json);
@@ -325,13 +329,22 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
   const single = JSON.stringify(singleExecReport(report, reaps.slice(report.discarded).flat()));
   await writeFile(join(tmpdir(), "e2e-reap-single.json"), single + "\n");
   console.error("E2E_REAP_SINGLE_JSON " + single);
+  // The same samples under the default two-lifecycle model, so a reader sees both numbers.
+  console.error(
+    `E2E_PREPARE_P50 ci-linux lazy-create prepareP50S=${String(report.verbs["prepare"]?.p50S)} ` +
+      `overheadP50S(one lifecycle, opted in)=${String(report.cellOverheadP50S)} ` +
+      `overheadP50S(two lifecycles, default model)=${String(eagerModel.cellOverheadP50S)}`,
+  );
   expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
   expect(report.totalS.p90S).toBeLessThanOrEqual(ciTotalP90MaxS);
   expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
   for (const sample of samples) {
+    expect(sample.spawns?.acquire?.["create"] ?? 0).toBe(0);
     const created =
-      (sample.spawns?.acquire?.["create"] ?? 0) + (sample.spawns?.prepare?.["create"] ?? 0);
-    expect(created).toBeGreaterThanOrEqual(1);
+      (sample.spawns?.acquire?.["create"] ?? 0) +
+      (sample.spawns?.prepare?.["create"] ?? 0) +
+      (sample.spawns?.exec?.["create"] ?? 0);
+    expect(created).toBe(1);
   }
 }, 240_000);
 
