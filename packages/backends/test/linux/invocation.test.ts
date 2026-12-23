@@ -91,6 +91,30 @@ test("normal completion preserves distinct leaves until targeted stop", async ()
   }
 });
 
+// Kills: the fake Podman answering a gated workload exec as its df probe when an argument ends in
+// "df" and the next starts with "-", which an exec env file name ending in "df" did at random.
+test("a workload exec whose arguments resemble the df probe still runs behind its gate", async () => {
+  const state = await harness();
+  try {
+    await state.backend.createUnit({ leaseId: "df-shaped", kind: "terminal", limits, image });
+    await state.backend.startUnit("df-shaped");
+    const execution = state.backend.execUnit({
+      leaseId: "df-shaped",
+      execId: "df-shaped",
+      argv: ["tool", "pdf", "-q"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(await rejectionReason(execution)).toBe("resolved");
+    expect(new TextDecoder().decode((await execution).stdout)).toBe("ok");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: concurrent commands can register the same exec id on one lease.
 test("rejects duplicate exec ids on a lease", async () => {
   const state = await harness({ delaySeconds: 2 });
