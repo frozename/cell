@@ -1,7 +1,8 @@
 import type { MutantSet } from "./types.js";
 
 const CONTAINER = "packages/backends/src/linux/container.ts";
-// #257 moved the scratch check loop of #244 here from container.ts.
+// #257 moved the scratch check loop of #244 here from container.ts, and #260 folded its
+// latest-start condition into a predicate that also stops a check its removal superseded.
 const SCRATCH_PROOF = "packages/backends/src/linux/scratch-proof.ts";
 
 const CONTAINER_TESTS = [
@@ -103,8 +104,8 @@ export const fix244Container: MutantSet = {
     {
       id: "244-310",
       file: SCRATCH_PROOF,
-      find: "    while (isLatest()) {\n",
-      replace: "    while (true) {\n",
+      find: "  const current = (): boolean => isLatest() && !signal.aborted;\n",
+      replace: "  const current = (): boolean => !signal.aborted;\n",
       change: "keep checking the scratch mounts of a superseded start",
       tests: CONTAINER_TESTS,
     },
