@@ -12,8 +12,6 @@ import type { HostConfig } from "./helper-entry-host-main.js";
 
 import {
   buildCompiled,
-  forwardHelperTimings,
-  helperTimingEnv,
   privateInstallDir,
   run,
   writeHostEntry,
@@ -295,13 +293,10 @@ function assertReplacement(report: unknown, log: Uint8Array): void {
 test("compiled host runs a rootless lease and dependency fetch and refuses replacement", async () => {
   if (registry === undefined) throw new Error("missing registry fixture");
   const beforeFetch = registry.count(alphaTarPath);
-  // The compiled host is the only entry-mode (entry-compiled) launcher in the suite, so its timing
-  // lines are what the helper spawn cost report has for compiled helpers.
   const result = await run([config.installPath, "lifecycle", join(dir, "config.json")], {
     cwd: dir,
-    env: { ...podmanEnv(), ...helperTimingEnv() },
+    env: podmanEnv(),
   });
-  forwardHelperTimings(result.stderr);
   expect(result.code, result.stderr).toBe(0);
   expect(result.stdout).toStartWith("HOST-MAIN\n");
   expect(result.stdout.split("\n")).toHaveLength(3);

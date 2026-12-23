@@ -80,25 +80,58 @@ if (Object.is(dispatched, false)) ${loadMain}`
   return entry;
 }
 
-/** The timing opt-in for a host subprocess, passed on only when this process has it. */
-export function helperTimingEnv(source?: EnvSource): Record<string, string> {
-  return readEnv("CELL_HELPER_TIMINGS", source) === "1" ? { CELL_HELPER_TIMINGS: "1" } : {};
+/** The line the spawn benchmark host writes to stderr between its warm-up and its measured launches. */
+export const benchmarkMeasuredMarker = "HELPER_TIMING_BENCH_MEASURED";
+
+export type TimingRecord = Readonly<Record<string, unknown>>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function timingRecords(lines: readonly string[]): TimingRecord[] {
+  return lines.flatMap((line) => {
+    const at = line.indexOf(helperTimingLinePrefix);
+    if (at < 0) return [];
+    const value: unknown = JSON.parse(line.slice(at + helperTimingLinePrefix.length));
+    if (!isRecord(value)) throw new Error("a timing line is not a JSON object");
+    return [value];
+  });
 }
 
 /**
- * Copies a host subprocess's timing lines to this process's stderr, where the CI capture reads
- * them; `run()` captures the subprocess's stderr, so they would otherwise be dropped.
+ * A benchmark host's timing records from its captured stderr: the warm-up launches before its
+ * marker line, the measured ones after it.
  */
-export function forwardHelperTimings(
-  stderr: string,
+export function benchmarkTimings(stderr: string): {
+  readonly warmup: TimingRecord[];
+  readonly measured: TimingRecord[];
+} {
+  const lines = stderr.split("\n");
+  const marker = lines.indexOf(benchmarkMeasuredMarker);
+  if (marker < 0 || lines.lastIndexOf(benchmarkMeasuredMarker) !== marker)
+    throw new Error("the benchmark host must write its marker line exactly once");
+  return {
+    warmup: timingRecords(lines.slice(0, marker)),
+    measured: timingRecords(lines.slice(marker + 1)),
+  };
+}
+
+/**
+ * Writes measured benchmark records to this process's stderr, where the CI capture reads them,
+ * labelled `provenance: "benchmark"` so the report keeps them apart from the suite's incidental
+ * launches. Only when this process has the timing opt-in, so a plain local run prints nothing.
+ */
+export function forwardBenchmarkTimings(
+  records: readonly TimingRecord[],
+  source?: EnvSource,
   write: (line: string) => void = (line) => {
     console.error(line);
   },
 ): void {
-  for (const line of stderr.split("\n")) {
-    const at = line.indexOf(helperTimingLinePrefix);
-    if (at >= 0) write(line.slice(at));
-  }
+  if (readEnv("CELL_HELPER_TIMINGS", source) !== "1") return;
+  for (const record of records)
+    write(helperTimingLinePrefix + JSON.stringify({ ...record, provenance: "benchmark" }));
 }
 
 export interface RunOptions {
