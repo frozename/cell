@@ -185,7 +185,7 @@ test("removal succeeds when the free inode and block counts are zero", async () 
   });
 });
 
-// Kills: reporting publication success without a staging barrier and syncing the mutated directories.
+// Kills: reporting publication success without a staging barrier and a directory sync, or syncing the root once for its removal and again for its rename.
 test("barrier and directory syncs precede successful worker exit", async () => {
   await tempWorkspace(async (parent, workspace) => {
     await writeFile(join(workspace, "old"), "old");
@@ -200,7 +200,6 @@ test("barrier and directory syncs precede successful worker exit", async () => {
     expect(await rawWorker(workspace, frame, "trace")).toBe(0);
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
       "barrier",
-      "directory",
       "directory",
     ]);
     expect(await readdir(workspace)).toEqual(["new"]);
@@ -416,7 +415,7 @@ function fileEntry(path: string): Record<string, unknown> {
   return { ...metadata, path };
 }
 
-function filesFrame(paths: readonly string[]): Uint8Array {
+function filesFrame(paths: readonly string[], remove: readonly string[] = []): Uint8Array {
   const body = paths.flatMap((path) => [
     frameLength(path.length),
     Buffer.from(path),
@@ -424,7 +423,7 @@ function filesFrame(paths: readonly string[]): Uint8Array {
     Buffer.from("abc"),
   ]);
   return batchFrame(
-    { remove: [], install: paths.map(fileEntry), bytes: paths.length * 3, managedViews: [] },
+    { remove, install: paths.map(fileEntry), bytes: paths.length * 3, managedViews: [] },
     ...body,
     Uint8Array.of(publicationPermitByte),
   );
@@ -629,5 +628,54 @@ test("a staging directory on another mount is refused before anything is made du
     expect(await readdir(workspace)).toEqual(["old"]);
     expect(await readFile(join(workspace, "old"), "utf8")).toBe("untouched");
     expect(await readdir(parent)).not.toContain(`${"a".repeat(64)}.publish`);
+  });
+});
+
+// Kills: flushing a directory once for its removals and again for its renames, instead of once per batch.
+test("a batch removing and installing in three directories flushes each directory once", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "a"));
+    await mkdir(join(workspace, "b"));
+    const old = ["old", "a/old", "b/old"];
+    for (const path of old) await writeFile(join(workspace, path), "old");
+    const frame = filesFrame(["new", "a/new", "b/new"], old);
+    expect(await rawWorker(workspace, frame, "trace")).toBe(0);
+    const trace = (await readFile(join(parent, "trace"), "utf8")).trim().split("\n");
+    const directories = 3;
+    expect(trace.length).toBeLessThanOrEqual(directories + 2);
+    expect(trace).toEqual(["barrier", "directory", "directory", "directory"]);
+    expect((await readdir(workspace)).sort()).toEqual(["a", "b", "new"]);
+    expect(await readdir(join(workspace, "a"))).toEqual(["new"]);
+    expect(await readdir(join(workspace, "b"))).toEqual(["new"]);
+  });
+});
+
+// Kills: flushing by path a removal parent that a later removal took away, here reinstalled as a file.
+test("a removed directory reinstalled as a file is not flushed as a directory", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "a"));
+    await writeFile(join(workspace, "a", "x"), "old");
+    expect(await rawWorker(workspace, filesFrame(["a"], ["a/x", "a"]), "trace")).toBe(0);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "barrier",
+      "directory",
+    ]);
+    expect(await readFile(join(workspace, "a"), "utf8")).toBe("abc");
+  });
+});
+
+// Kills: stopping the failure-path flush at the first directory that cannot be reopened, which skips the rest.
+test("a failed batch still flushes the root after a removed directory it cannot reopen", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    await mkdir(join(workspace, "a"));
+    await writeFile(join(workspace, "a", "x"), "old");
+    // a/x leaves a dirty, removing a dirties the root, and a is then a file; missing/f fails.
+    const frame = filesFrame(["a", "missing/f"], ["a/x", "a"]);
+    expect(await rawWorker(workspace, frame, "trace")).toBe(batchExit.reject);
+    expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+      "barrier",
+      "directory",
+    ]);
+    expect(await readFile(join(workspace, "a"), "utf8")).toBe("abc");
   });
 });
