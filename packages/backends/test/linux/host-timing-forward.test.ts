@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
 import {
+  benchmarkDiagnostics,
   benchmarkMeasuredMarker,
   benchmarkTimings,
   forwardBenchmarkTimings,
@@ -59,4 +60,25 @@ test("measured records are forwarded labelled benchmark, and only with the timin
   forwardBenchmarkTimings(measured, {}, (line) => silent.push(line));
   forwardBenchmarkTimings(measured, { CELL_HELPER_TIMINGS: "0" }, (line) => silent.push(line));
   expect(silent).toEqual([]);
+});
+
+// Kills: a failed benchmark's assertion message carrying the host's raw timing lines into the suite's stderr, where the report counts them as suite launches, or dropping the host's other diagnostics with them.
+test("a benchmark host's diagnostics keep its other stderr and leave out every timing line", () => {
+  const stderr = [
+    "podman: a warning",
+    timingLine("pending"),
+    `noise ${timingLine("clear")}`,
+    benchmarkMeasuredMarker,
+    "another diagnostic",
+  ].join("\n");
+  const shown = benchmarkDiagnostics(stderr);
+  expect(shown).not.toContain("HELPER_TIMING_JSON");
+  expect(shown).toBe(
+    [
+      "podman: a warning",
+      benchmarkMeasuredMarker,
+      "another diagnostic",
+      "(2 helper timing lines left out)",
+    ].join("\n"),
+  );
 });

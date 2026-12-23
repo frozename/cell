@@ -118,6 +118,18 @@ export function benchmarkTimings(stderr: string): {
 }
 
 /**
+ * A benchmark host's stderr for an assertion message: every other line kept, its timing lines
+ * left out and counted. A failed test prints the message to the suite's stderr, which the CI
+ * capture reads, so a raw timing line there would be counted as an unlabelled suite launch.
+ */
+export function benchmarkDiagnostics(stderr: string): string {
+  const lines = stderr.split("\n");
+  const kept = lines.filter((line) => !line.includes(helperTimingLinePrefix));
+  const omitted = lines.length - kept.length;
+  return [...kept, `(${String(omitted)} helper timing lines left out)`].join("\n");
+}
+
+/**
  * Writes measured benchmark records to this process's stderr, where the CI capture reads them,
  * labelled `provenance: "benchmark"` so the report keeps them apart from the suite's incidental
  * launches. Only when this process has the timing opt-in, so a plain local run prints nothing.

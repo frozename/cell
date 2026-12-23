@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { BenchConfig } from "./helper-spawn-bench-host.js";
 
 import {
+  benchmarkDiagnostics,
   benchmarkTimings,
   buildCompiled,
   forwardBenchmarkTimings,
@@ -98,9 +99,15 @@ test("a compiled host times warm launches of the cheapest helper actions straigh
     cwd: dir,
     env: { ...podmanEnv(), CELL_HELPER_TIMINGS: "1" },
   });
-  expect(result.code, result.stderr).toBe(0);
+  // The host's raw stderr holds its unlabelled timing lines; a failure message must not carry them.
+  const diagnostics = benchmarkDiagnostics(result.stderr);
+  expect(result.code, diagnostics).toBe(0);
   const rounds = warmup + repetitions;
-  expect(JSON.parse(result.stdout)).toEqual({ rounds, unfinished: 0, measured: rounds });
+  expect(JSON.parse(result.stdout), diagnostics).toEqual({
+    rounds,
+    unfinished: 0,
+    measured: rounds,
+  });
   const timings = benchmarkTimings(result.stderr);
   expect(launches(timings.warmup)).toEqual(expectedLaunches(warmup));
   expect(launches(timings.measured)).toEqual(expectedLaunches(repetitions));

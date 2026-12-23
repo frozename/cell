@@ -24,7 +24,8 @@ the real helpers and the real `podman unshare`.
   find), `measure-tree` (an empty tree), then `sweep` and `clear` (an empty stage, no marker). The host writes
   a marker line between warm-up and measurement. The test asserts exactly 30 measured launches per action, all
   `entry-compiled` with exit status 0, and copies only the measured lines to the suite's stderr, labelled
-  `"provenance":"benchmark"`.
+  `"provenance":"benchmark"`. When it fails, its assertion messages show the host's stderr with the timing
+  lines left out, so a failed benchmark adds no unlabelled `entry-compiled` lines to the suite's.
 - **The suite** (every other test in `packages/backends/test/linux-real`) is context only. Its in-process
   fixtures configure no `helperEntry`, so these launches are `source`. They are whatever the suite happens to
   launch: some go through test Podman wrappers, some are rejected, timed out or killed on purpose, and they run
