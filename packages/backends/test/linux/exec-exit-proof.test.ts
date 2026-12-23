@@ -160,3 +160,29 @@ test("a direct exec stops its invocation when the host drain bound closes the ou
     await cleanup(state.root);
   }
 });
+
+// Kills: taking a zero status from a client whose caller aborted as the workload's confirmed exit,
+// which would admit workspace sync before the aborted invocation is proven stopped.
+test("workspace sync stays refused after an exec whose caller aborted", async () => {
+  const caller = new AbortController();
+  const run = async (request: CommandRequest): Promise<CommandResult> => {
+    const result = await runPodmanProcess(request);
+    if (request.argv.includes("setsid")) caller.abort();
+    return result;
+  };
+  const state = await harness({ workspaceSync: true, internals: { run } });
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    expect(await state.backend.spawnIn({ ...args, signal: caller.signal })).toMatchObject({
+      code: 0,
+      timedOut: false,
+    });
+    expect(await rejectionReason(applier.removeEntries(["old"]))).toContain(
+      "invocation is running",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
