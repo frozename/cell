@@ -1,6 +1,7 @@
 import type { CommandResult, SpawnInArgs } from "@cell/backends";
 
 import { afterAll, beforeAll, expect } from "bun:test";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { scratchCheckArgv, scratchCheckReason } from "#linux-backend";
@@ -56,6 +57,39 @@ async function exec(
   invocationCount += 1;
   const execId = `inv-${String(invocationCount)}`;
   return await backend.execUnit({ ...request(leaseId, execId, signal), argv });
+}
+
+/**
+ * Starts an exec that only its abort can end, and aborts it once the workload has written `name`
+ * to its workspace. A fixed timer could fire while the exec is still being placed, before any of
+ * the processes the abort must remove exist. The exec is aborted and settled whatever happens.
+ */
+async function abortOnceWritten(
+  leaseId: string,
+  argv: [string, ...string[]],
+  name: string,
+): Promise<CommandResult> {
+  const abort = new AbortController();
+  invocationCount += 1;
+  const execution = backend.execUnit({
+    ...request(leaseId, `inv-${String(invocationCount)}`, abort.signal),
+    argv,
+    limits: { ...limits, timeoutS: 20 },
+  });
+  const path = join(workspaceRoot, leaseId, name);
+  const deadline = Date.now() + 10_000;
+  try {
+    while (((await stat(path).catch(() => undefined))?.size ?? 0) === 0) {
+      if (Date.now() > deadline) throw new Error(`the workload never wrote ${name}`);
+      await Bun.sleep(20);
+    }
+  } catch (error) {
+    abort.abort();
+    await execution.catch(() => undefined);
+    throw error;
+  }
+  abort.abort();
+  return await execution;
 }
 
 // Kills: the Linux backend reports a false Podman probe as a generic failure without its reason.
@@ -212,20 +246,16 @@ test("terminal and scratch abort preserve earlier background work", async () => 
       "-c",
       `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-previous.pid; exit 0`,
     ]);
-    const abort = new AbortController();
-    const abortedExec = exec(
+    const aborted = await abortOnceWritten(
       leaseId,
       [
         "/bin/sh",
         "-c",
         `sleep 30 >/dev/null 2>&1 & echo $! > /workspace/${kind}-current.pid; wait`,
       ],
-      abort.signal,
+      `${kind}-current.pid`,
     );
-    setTimeout((): void => {
-      abort.abort();
-    }, 500);
-    await abortedExec;
+    expect(aborted.timedOut).toBe(false);
     expect(
       (await exec(leaseId, ["/bin/sh", "-c", `kill -0 $(cat /workspace/${kind}-previous.pid)`]))
         .code,
@@ -272,20 +302,16 @@ test("terminal abort removes a detached process tree", async () => {
   for (const kind of ["terminal", "scratch"] as const) {
     const leaseId = `abort-tree-${kind}`;
     await startLease(leaseId, kind);
-    const abort = new AbortController();
-    const abortedExec = exec(
+    const aborted = await abortOnceWritten(
       leaseId,
       [
         "/bin/sh",
         "-c",
         "setsid /bin/sh -c 'sleep 30 & echo $! > /workspace/detached.pid; wait' & echo $! > /workspace/detached-shell.pid; wait",
       ],
-      abort.signal,
+      "detached.pid",
     );
-    setTimeout((): void => {
-      abort.abort();
-    }, 500);
-    await abortedExec;
+    expect(aborted.timedOut).toBe(false);
     expect(
       (await exec(leaseId, ["/bin/sh", "-c", "kill -0 $(cat /workspace/detached.pid)"])).code,
     ).not.toBe(0);
