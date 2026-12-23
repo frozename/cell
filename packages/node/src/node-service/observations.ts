@@ -1,3 +1,7 @@
+import type { ExecTiming } from "../data-plane/exec-timeline.js";
+
+import { createExecObservations, type NodeExecTimings } from "./exec-observations.js";
+
 export type NodeCounters = Readonly<{
   /** Startup inventory units without an active lease after reconciliation. */
   orphanUnits: number;
@@ -14,15 +18,18 @@ export type NodePhaseTiming = Readonly<{ count: number; totalMs: number; maxMs: 
 export type NodeSnapshot = Readonly<{
   counters: NodeCounters;
   phases: Readonly<Record<Phase, NodePhaseTiming>>;
+  /** Exec phase timings; present only when `execTimings` is `local` or `trailer`. */
+  exec?: NodeExecTimings;
 }>;
 
 function emptyTiming(): NodePhaseTiming {
   return { count: 0, totalMs: 0, maxMs: 0 };
 }
 
-export function createObservations(): {
+export function createObservations(execTimings = false): {
   snapshot(): NodeSnapshot;
   increment(counter: keyof NodeCounters, by?: number): void;
+  recordExec(timing: ExecTiming): void;
   start(phase: Phase): () => void;
   cleanup(pool: string, slot: string, stopped: { cleaned: boolean; retire?: string }): void;
   unresolvedCleanupCount(): number;
@@ -36,11 +43,19 @@ export function createObservations(): {
     shutdown: emptyTiming(),
   };
   const unresolved = new Set<string>();
+  const exec = execTimings ? createExecObservations() : undefined;
 
   return {
-    snapshot: (): NodeSnapshot => ({ counters: { ...counters }, phases: structuredClone(phases) }),
+    snapshot: (): NodeSnapshot => ({
+      counters: { ...counters },
+      phases: structuredClone(phases),
+      ...(exec === undefined ? {} : { exec: exec.snapshot() }),
+    }),
     increment: (counter, by = 1): void => {
       counters[counter] += by;
+    },
+    recordExec: (timing): void => {
+      exec?.record(timing);
     },
     start: (phase): (() => void) => {
       const started = performance.now();

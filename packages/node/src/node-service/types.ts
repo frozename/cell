@@ -26,6 +26,9 @@ export type NodeServiceDataPlaneConfig = {
   readonly transferMaxBytes?: number;
 };
 
+/** `off` records nothing; `local` feeds `onLog` and `snapshot().exec`; `trailer` adds the RC trailer field. */
+export type ExecTimingsMode = "off" | "local" | "trailer";
+
 export type InventoryDiagnostic = {
   readonly kind: "inventory-backend-unresolved";
   readonly leaseId: string;
@@ -69,6 +72,13 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   readonly workspaceReuseStorage?: WorkspaceReuseStorageGate;
   /** Node-internal adoption telemetry; never a lease event or wire event. */
   readonly onWorkspaceAdopt?: (event: WorkspaceAdoptEvent) => void;
+  /**
+   * Diagnostic per-phase exec timings, default `off`. `trailer` appends them to every RC trailer
+   * (sandbox-v1 §4.4); enable it only once every client parses that field.
+   */
+  readonly execTimings?: ExecTimingsMode;
+  /** Monotonic milliseconds for exec timings; defaults to `performance.now`. Tests inject it. */
+  readonly monotonicMs?: () => number;
 } & Pick<
     DataPlaneDependencies,
     | "bodyBudgetBytes"

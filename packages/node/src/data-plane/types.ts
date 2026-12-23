@@ -18,6 +18,7 @@ import type {
 import type { ArchiveReader, ExecOptions } from "@cell/executor";
 
 import type { ExecLeaseBinding } from "../credentials.js";
+import type { ExecTimingSink } from "./exec-timeline.js";
 
 export type DataPlaneLease = Omit<
   ExecLeaseBinding,
@@ -95,9 +96,10 @@ export interface DataPlaneVerbHandlers {
   ): Promise<Result<StructuredReply>>;
   // Stream capped child output and pass any discarded stderr suffix separately for classification.
   // The dispatcher owns stderr escaping, authoritative protocol trailers and SSH exit status.
+  // `phases`, present only when exec timings are on, takes the executor's phase boundaries.
   exec(
     request: DataPlaneExecRequest,
-    context: Context & Pick<ExecOptions, "stdout" | "stderr">,
+    context: Context & Pick<ExecOptions, "stdout" | "stderr" | "phases">,
   ): Promise<Result<StreamResult> & { readonly outputLimited: boolean }>;
 }
 
@@ -120,6 +122,8 @@ export type DataPlaneDependencies = {
   readonly bodyRateGraceMs?: number;
   /** Elapsed time allowed separately for the header and for body framing through EOF. Defaults to 60 s. */
   readonly readDeadlineMs?: number;
+  /** Opt-in, diagnostic per-phase exec timings; absent means off. Never consulted for an outcome. */
+  readonly execTimings?: ExecTimingSink;
 };
 
 export type HandleDataPlaneInput = {
