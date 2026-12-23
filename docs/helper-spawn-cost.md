@@ -98,15 +98,25 @@ What this measures and does not:
   representative.
 - `exitMs` includes the action's own work. Only the no-work actions give the start-up floor.
 
-## CI numbers (Linux, real rootless `podman unshare`)
+## Reading the report
 
-Not yet recorded. After CI has run this change at least three times, paste the table from the
-`Helper spawn cost` heading in each run's job summary (or its `helper-timings` artifact) here, with the run it
-came from, and label it CI. Milliseconds, p50 / p90.
+The report has one row per provenance, helper kind, action, launch mode and exit status, benchmark rows first.
+Milliseconds; percentiles are nearest rank.
 
-| kind | action | mode | count | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
-| ---- | ------ | ---- | ----: | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
-|      |        |      |       |              |              |           |           |              |                |                |           |          |          |
+| Column                             | Meaning                                                                                                           |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `provenance`                       | `benchmark`: a measured repetition the spawn benchmark forwarded. `suite`: any other launch of the suite          |
+| `kind`, `action`                   | the helper and the action it ran                                                                                  |
+| `mode`                             | how the helper was started (table above)                                                                          |
+| `status`                           | the exit status (`exitCode`); a row holds one status. Success is per action: `pending` exits 1 for a marker found |
+| `count`                            | launches in the row                                                                                               |
+| `decision`                         | `yes` for a `benchmark` row with status 0 and at least 20 launches; only those rows are decision data             |
+| `identity p50`, `identity p90`     | `identityCheckMs`                                                                                                 |
+| `start p50`, `start p90`           | `processStartMs`                                                                                                  |
+| `first byte n`                     | launches with a first byte before the exit: the sample behind the first-byte percentiles                          |
+| `first byte p50`, `first byte p90` | `firstByteMs` over those launches; `-` when there are none                                                        |
+| `post-exit`                        | launches whose only first byte came after the exit                                                                |
+| `exit p50`, `exit p90`             | `exitMs`                                                                                                          |
 
 ## Criteria for a persistent helper or batching
 
