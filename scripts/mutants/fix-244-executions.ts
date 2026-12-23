@@ -17,6 +17,8 @@ const EXEC_TESTS = [
   "packages/backends/test/linux/backend.test.ts",
   "packages/backends/test/linux/streaming.test.ts",
   "packages/backends/test/linux/workspace-applier.test.ts",
+  "packages/backends/test/linux/exec-teardown.test.ts",
+  "packages/backends/test/linux/exec-sweep.test.ts",
 ];
 
 export const fix244Executions: MutantSet = {
@@ -256,6 +258,8 @@ export const fix244Executions: MutantSet = {
       replace: "",
       change: "place an invocation of a superseded lease",
       tests: EXEC_TESTS,
+      equivalent:
+        "every path that ends a launched invocation's ownership (release, reap, recovery, dependency detach) first aborts its placement cancellation, which the boundary checks before this assertion at each step before the write, and deletes or replaces the lease's invocation map only after fencing its placements, so the assertion after the write runs while ownership is unchanged; the assertion can fail only where the cancellation check already has",
     },
     {
       id: "244-229",
@@ -299,6 +303,8 @@ export const fix244Executions: MutantSet = {
       replace: "",
       change: "keep sweeping a released lease",
       tests: EXEC_TESTS,
+      equivalent:
+        "a lease's invocation map is deleted or replaced only by a release, reap, recovery or dependency detach, each after it has aborted the placement cancellation of every invocation in the map and cleared their leaves, so a sweep that keeps going over the old map finds no leaf, or only a cancelled placement the boundary does not reclaim",
     },
     {
       id: "244-234",

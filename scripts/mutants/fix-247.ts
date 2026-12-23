@@ -58,8 +58,6 @@ export const fix247: MutantSet = {
         '  if (info.uid !== serviceUid())\n    throw new Error("exec env directory is not a private service directory");',
       change: "accept an env path that is not a directory",
       tests: ENV_FILE_TESTS,
-      equivalent:
-        "the directory is then opened with O_DIRECTORY and O_NOFOLLOW, which refuses every entry the type check refuses, before any change to it; only the error text differs",
     },
     {
       id: "247-03",
