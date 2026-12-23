@@ -42,7 +42,9 @@ per-lease create latency matters; leave it off to keep the container present fro
 
 If a lazy lease's first create or start fails, the backend removes that attempt's container and
 the lease goes back to having none, so its next first use creates again. When the removal cannot
-be proven, the lease is retired instead.
+be proven, or a Podman command of the attempt could not be proven to have exited, the lease is
+retired instead: as with a failed eager create, its slot must not be reused, and releasing the
+lease still removes its container.
 
 A registered lease with no container yet is recorded under the backend root (`uncreated-leases/`),
 so the backend's live-lease inventory reports it across a node restart and startup does not expire
