@@ -108,8 +108,18 @@ function stopGroup(leader: number): void {
   try {
     process.kill(-leader, "SIGKILL");
   } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+    if (!groupAlreadyGone(error)) throw error;
   }
+}
+
+/**
+ * Whether a failed stop of a test run's group means nothing of the run is left: ESRCH, no process
+ * in the group, or EPERM, none in it that this user may signal, as when its id has been reused.
+ */
+export function groupAlreadyGone(error: unknown): boolean {
+  return (
+    error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM")
+  );
 }
 
 export async function runTests(

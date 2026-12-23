@@ -12,6 +12,7 @@ import {
   baselineFailures,
   checkMutant,
   failedTests,
+  groupAlreadyGone,
   parses,
   type PassOptions,
   runMutant,
@@ -365,4 +366,15 @@ test("the committed mutant list is well formed", () => {
       expect(mutant.find).not.toBe(mutant.replace);
     }
   }
+});
+
+// Kills: aborting the pass when a finished test run's process group can no longer be signalled,
+// because its processes are gone (ESRCH) or none left in it is this user's (EPERM), or ignoring
+// any other failure to stop the group.
+test("a test run's group that is gone or no longer this user's needs no stop", () => {
+  const failure = (code: string): Error => Object.assign(new Error(code), { code });
+  expect(groupAlreadyGone(failure("ESRCH"))).toBe(true);
+  expect(groupAlreadyGone(failure("EPERM"))).toBe(true);
+  expect(groupAlreadyGone(failure("EINVAL"))).toBe(false);
+  expect(groupAlreadyGone("ESRCH")).toBe(false);
 });
