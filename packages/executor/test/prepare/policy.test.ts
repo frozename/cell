@@ -1,5 +1,7 @@
-import { parseBunLock, validateDependencyInputs, validateLockfilePolicy } from "@cell/executor";
+import { validateDependencyInputs } from "@cell/executor";
 import { expect, test } from "bun:test";
+
+import { parseBunLock, validateLockfilePolicy } from "#prepare-lockfile";
 
 import { bytes, digest, integrity, origin } from "./fixture.js";
 

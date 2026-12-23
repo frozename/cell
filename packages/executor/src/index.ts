@@ -3,22 +3,13 @@ export {
   isAdoptionPreChange,
   isMoveUnsettled,
   type IsolationBackend,
-  isQuotaBreach,
   selectBackend,
   WorkspaceAdoptionPreChange,
   WorkspaceMoveUnsettled,
   WorkspaceQuotaBreach,
   type WorkspaceTreeUsage,
 } from "./backend.js";
-export {
-  ENV,
-  type EnvEntry,
-  type EnvName,
-  type EnvSource,
-  InvalidRootError,
-  readEnv,
-  resolveRoot,
-} from "./env.js";
+export { ENV, type EnvEntry, type EnvName, type EnvSource, readEnv, resolveRoot } from "./env.js";
 export { scheduleDeadline, systemClock } from "./exec/clock.js";
 export { needsWholeUnit, runStructuredExec } from "./exec/core.js";
 export type {
@@ -38,9 +29,6 @@ export {
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";
 export {
-  type CacheKeyInputs,
-  computePatchSetDigest,
-  deriveCacheKey,
   derivePrepareNamespace,
   type RegistryConfig,
   registryIdentity,
@@ -48,11 +36,7 @@ export {
 export {
   DEFAULT_DEPENDENCY_INPUT_LIMITS,
   type DependencyInputLimits,
-  type LockfileCandidates,
-  parseBunLock,
-  selectLockfile,
   validateDependencyInputs,
-  validateLockfilePolicy,
 } from "./prepare/lockfile.js";
 export { type Release, TupleLocks } from "./prepare/locks.js";
 export {
