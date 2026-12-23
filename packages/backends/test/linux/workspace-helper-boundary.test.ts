@@ -429,6 +429,22 @@ function filesFrame(paths: readonly string[], remove: readonly string[] = []): U
   );
 }
 
+/** A batch installing directory `d` with final mode 000 and the file `inner` below it. */
+function restrictedDirectoryFrame(inner: string): Uint8Array {
+  const directory = { path: "d", type: "directory", mode: 0, size: 0, mtime: 1000 };
+  return batchFrame(
+    { remove: [], install: [directory, fileEntry(inner)], bytes: 3, managedViews: [] },
+    frameLength(1),
+    Buffer.from("d"),
+    frameLength(0),
+    frameLength(inner.length),
+    Buffer.from(inner),
+    frameLength(3),
+    Buffer.from("abc"),
+    Uint8Array.of(publicationPermitByte),
+  );
+}
+
 // Kills: one directory sync per moved entry, or a per-file fsync, instead of one barrier per batch.
 test("a batch spread over three directories syncs at most distinct directories plus two times", async () => {
   await tempWorkspace(async (parent, workspace) => {
@@ -538,20 +554,7 @@ test("on the per-file path a write-only file is fsynced through its write descri
 // Kills: finalising a directory to mode 000 and then reopening it by path to flush it.
 test("a directory finalised to 000 is flushed through its open descriptor, once", async () => {
   await tempWorkspace(async (parent, workspace) => {
-    const directory = { path: "d", type: "directory", mode: 0, size: 0, mtime: 1000 };
-    const inner = { ...metadata, path: "d/f" };
-    const frame = batchFrame(
-      { remove: [], install: [directory, inner], bytes: 3, managedViews: [] },
-      frameLength(1),
-      Buffer.from("d"),
-      frameLength(0),
-      frameLength(3),
-      Buffer.from("d/f"),
-      frameLength(3),
-      Buffer.from("abc"),
-      Uint8Array.of(publicationPermitByte),
-    );
-    expect(await rawWorker(workspace, frame, "unprivileged")).toBe(0);
+    expect(await rawWorker(workspace, restrictedDirectoryFrame("d/f"), "unprivileged")).toBe(0);
     // barrier, the workspace root that holds its new name, then the finished directory.
     expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
       "barrier",
@@ -582,21 +585,10 @@ test("on the per-file path a staged file carries its entry mtime when it is fsyn
 test("an unchanged directory under one finalised to 000 is flushed before that mode is applied", async () => {
   await tempWorkspace(async (parent, workspace) => {
     await mkdir(join(workspace, "d", "sub"), { recursive: true });
-    const directory = { path: "d", type: "directory", mode: 0, size: 0, mtime: 1000 };
-    const inner = { ...metadata, path: "d/sub/f" };
-    const frame = batchFrame(
-      { remove: [], install: [directory, inner], bytes: 3, managedViews: [] },
-      frameLength(1),
-      Buffer.from("d"),
-      frameLength(0),
-      frameLength(7),
-      Buffer.from("d/sub/f"),
-      frameLength(3),
-      Buffer.from("abc"),
-      Uint8Array.of(publicationPermitByte),
-    );
     try {
-      expect(await rawWorker(workspace, frame, "unprivileged")).toBe(0);
+      expect(await rawWorker(workspace, restrictedDirectoryFrame("d/sub/f"), "unprivileged")).toBe(
+        0,
+      );
       // barrier, the unchanged d/sub that holds the new name, then d through its descriptor.
       expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
         "barrier",
@@ -661,6 +653,27 @@ test("a removed directory reinstalled as a file is not flushed as a directory", 
       "directory",
     ]);
     expect(await readFile(join(workspace, "a"), "utf8")).toBe("abc");
+  });
+});
+
+// Kills: closing a directory's only descriptor without flushing it when the batch stops between its final mode and its fsync.
+test("a directory cancelled after taking mode 000 is still flushed through its open descriptor", async () => {
+  await tempWorkspace(async (parent, workspace) => {
+    try {
+      expect(await rawWorker(workspace, restrictedDirectoryFrame("d/f"), "mode-cancel")).toBe(
+        batchExit.cancelled,
+      );
+      // barrier, the workspace root that holds the new name d, then d itself.
+      expect((await readFile(join(parent, "trace"), "utf8")).trim().split("\n")).toEqual([
+        "barrier",
+        "directory",
+        "directory",
+      ]);
+      expect((await lstat(join(workspace, "d"))).mode & 0o777).toBe(0);
+    } finally {
+      await chmod(join(workspace, "d"), 0o700);
+    }
+    expect(await readFile(join(workspace, "d", "f"), "utf8")).toBe("abc");
   });
 });
 

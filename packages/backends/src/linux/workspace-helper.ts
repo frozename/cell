@@ -209,19 +209,42 @@ class WorkspaceTransaction {
       if (dirFd === undefined) throw new SyncReject();
       try {
         await this.fs.directoryMode(dirFd, entry.mode);
-        this.input.check();
-        this.fs.setTimestamp(parentFd, name, entry.mtime);
-        // Through the open descriptor: reopening by path fails with EACCES once the
-        // requested mode is 000. It also covers the renames into this directory, which
-        // syncUnfinished therefore leaves to it.
-        await this.fs.syncDirectory(dirFd);
-        dirty.delete(entry.path);
+        await this.syncAfter(dirFd, entry.path, dirty, () => {
+          this.input.check();
+          this.fs.setTimestamp(parentFd, name, entry.mtime);
+        });
       } finally {
         this.fs.closeFd(dirFd);
       }
     } finally {
       this.fs.closeFd(parentFd);
     }
+  }
+
+  /**
+   * Runs `step` on a directory that already has its final mode, then flushes it through
+   * `dirFd`. The flush runs when `step` throws too: once the mode is 000, reopening by path
+   * fails with EACCES, so this descriptor is the only way left to flush the renames into the
+   * directory, which syncUnfinished leaves to it. On that path a failed flush does not
+   * replace the step's error.
+   */
+  private async syncAfter(
+    dirFd: number,
+    path: string,
+    dirty: Set<string>,
+    step: () => void,
+  ): Promise<void> {
+    try {
+      step();
+    } catch (error) {
+      await this.fs.syncDirectory(dirFd).then(
+        () => dirty.delete(path),
+        () => undefined,
+      );
+      throw error;
+    }
+    await this.fs.syncDirectory(dirFd);
+    dirty.delete(path);
   }
 
   private async applyBatch(

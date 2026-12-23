@@ -5,6 +5,7 @@ import { appendFileSync, constants, fstatSync } from "node:fs";
 import { appendFile, statfs } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
 import { FilesystemSyncError } from "#linux-workspace-barrier";
 import {
@@ -49,17 +50,29 @@ function syncFault(fs: WorkspaceFilesystem, scenario: string | undefined): void 
   }
 }
 
-// A privileged run bypasses directory search permission. Refuse the way a helper without
-// DAC override is refused, so a test on a 000 directory does not depend on who runs it.
+// A privileged run bypasses directory search and read permission. Refuse the way a helper
+// without DAC override is refused, so a test on a 000 directory does not depend on who runs it.
 function withoutDacOverride(fs: WorkspaceFilesystem): void {
   const open = fs.childDirectory.bind(fs);
   fs.childDirectory = (parent, name): number | undefined => {
     if ((fstatSync(parent).mode & 0o111) === 0) filesystemFailure(errno.EACCES);
-    return open(parent, name);
+    const fd = open(parent, name);
+    if (fd !== undefined && (fstatSync(fd).mode & 0o444) === 0) {
+      fs.closeFd(fd);
+      filesystemFailure(errno.EACCES);
+    }
+    return fd;
   };
 }
 
-const tracedScenarios = new Set(["trace", "barrier-unsupported", "mount-mismatch", "unprivileged"]);
+const tracedScenarios = new Set([
+  "trace",
+  "barrier-unsupported",
+  "mount-mismatch",
+  "unprivileged",
+  "mode-cancel",
+]);
+const unprivilegedScenarios = new Set(["unprivileged", "mode-cancel"]);
 
 function traceSyncs(fs: WorkspaceFilesystem): void {
   const path = Bun.argv[3];
@@ -85,6 +98,13 @@ function traceSyncs(fs: WorkspaceFilesystem): void {
     await syncDirectory(fd);
     await appendFile(trace, "directory\n");
   };
+}
+
+function instrument(fs: WorkspaceFilesystem, scenario: string | undefined): void {
+  syncFault(fs, scenario);
+  if (scenario === undefined) return;
+  if (unprivilegedScenarios.has(scenario)) withoutDacOverride(fs);
+  if (tracedScenarios.has(scenario)) traceSyncs(fs);
 }
 
 export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
@@ -129,9 +149,7 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       };
     }
   }
-  syncFault(fs, scenario);
-  if (scenario === "unprivileged") withoutDacOverride(fs);
-  if (scenario !== undefined && tracedScenarios.has(scenario)) traceSyncs(fs);
+  instrument(fs, scenario);
   return fs;
 }
 
@@ -373,18 +391,30 @@ function tracedRemoval(
   });
 }
 
+// Publication input reaches EOF as soon as a directory takes its final mode, before its fsync.
+function cancelAfterMode(fs: WorkspaceFilesystem, close: () => void): void {
+  const directoryMode = fs.directoryMode.bind(fs);
+  fs.directoryMode = async (fd, mode): Promise<void> => {
+    await directoryMode(fd, mode);
+    close();
+    // One turn of the event loop lets the helper's pending publication read see the EOF.
+    await setImmediate();
+  };
+}
+
 if (import.meta.main) {
   const scenario = Bun.argv[5];
   const input =
     scenario === "record-header"
       ? recordHeaderInput()
-      : scenario?.startsWith("removal-cancel-") === true
+      : scenario?.startsWith("removal-cancel-") === true || scenario === "mode-cancel"
         ? fixtureInput()
         : undefined;
   await workspaceHelperMain(
     () => {
       const fs = portableWorkspaceFilesystem();
-      if (input !== undefined || scenario === "removal-trace")
+      if (scenario === "mode-cancel") cancelAfterMode(fs, () => input?.close());
+      else if (input !== undefined || scenario === "removal-trace")
         tracedRemoval(fs, scenario, () => input?.close());
       return fs;
     },
