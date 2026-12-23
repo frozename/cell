@@ -16,6 +16,11 @@ import {
 import { PLACEMENT_WAIT } from "./invocation-fixture.js";
 
 const leaseId = "exec-teardown";
+/**
+ * The client is stopped at its deadline whether or not the placement has finished, so a deadline
+ * far beyond the placement's own keeps these tests from depending on how fast a loaded host
+ * places the exec.
+ */
 const args = {
   leaseId,
   execId: "invocation",
@@ -23,11 +28,11 @@ const args = {
   cwd: ".",
   env: {},
   stdin: null,
-  limits,
+  limits: { ...limits, timeoutS: 30 },
   signal: new AbortController().signal,
 };
 /** A gated exec that runs until the test writes the release file, well inside its own deadline. */
-const longExec = { ...args, argv: ["sleep-long"] as const, limits: { ...limits, timeoutS: 30 } };
+const longExec = { ...args, argv: ["sleep-long"] as const };
 
 type State = Awaited<ReturnType<typeof harness>>;
 type Run = (request: CommandRequest) => Promise<CommandResult>;
@@ -149,8 +154,7 @@ test("a failed placement aborts the direct exec's client before it exits", async
   try {
     await open(state);
     await writeFile(join(state.root, "fail-placement"), "");
-    const exec = { ...args, limits: longExec.limits };
-    expect(await rejectionReason(state.backend.spawnIn(exec))).toContain(
+    expect(await rejectionReason(state.backend.spawnIn(args))).toContain(
       "invocation placement unavailable",
     );
     expect(aborted).toEqual([true]);
@@ -265,7 +269,9 @@ test("a kill of an exec whose deadline stop was refused reports the retired leas
   let pending: Promise<string> | undefined;
   try {
     const unit = await open(state);
-    const exec = { ...longExec, execId, limits: { ...limits, timeoutS: 4 } };
+    // The deadline must come after the second exec below has retired the lease, and each exec
+    // first waits for its placement.
+    const exec = { ...longExec, execId, limits: { ...limits, timeoutS: 8 } };
     pending = rejectionReason(state.backend.spawnIn(exec));
     await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
     expect(await rejectionReason(state.backend.spawnIn(args))).toContain("deadline expired");
@@ -356,7 +362,7 @@ test("a released invocation's late cleanup leaves the replacement's invocation a
     await replacement?.catch(() => undefined);
     await cleanup(state.root);
   }
-});
+}, 20_000);
 
 // Kills: a whole-lease stop through the handle of a lease that was released and created again,
 // which closes that old handle as if its own lease were being released.

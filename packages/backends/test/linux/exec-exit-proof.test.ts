@@ -22,6 +22,11 @@ import {
 import { PLACEMENT_WAIT } from "./invocation-fixture.js";
 
 const leaseId = "exec-exit-proof";
+/**
+ * The client is stopped at its deadline whether or not the placement has finished, so a deadline
+ * far beyond the placement's own keeps these tests from depending on how fast a loaded host
+ * places the exec. The backstop test sets its own, shorter one.
+ */
 const args = {
   leaseId,
   execId: "invocation",
@@ -29,7 +34,7 @@ const args = {
   cwd: ".",
   env: { CI: "1" },
   stdin: null,
-  limits,
+  limits: { ...limits, timeoutS: 30 },
   signal: new AbortController().signal,
 };
 
@@ -160,6 +165,8 @@ test("a lease spawn's backend backstop stops the invocation", async () => {
     const child = await unit.spawn({
       ...args,
       argv: ["sleep-long"],
+      // The backstop fires a second after this deadline, after the placement's own deadline.
+      limits: { ...limits, timeoutS: 3 },
       stdin: new ReadableStream<Uint8Array>({
         start(controller): void {
           controller.close();
