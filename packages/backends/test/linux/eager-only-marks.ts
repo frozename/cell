@@ -1,4 +1,4 @@
-function unexpected(): Promise<void> {
+function unexpected(): Promise<never> {
   return Promise.reject(new Error("unexpected uncreated lease mark"));
 }
 
