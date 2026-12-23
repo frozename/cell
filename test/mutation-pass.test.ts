@@ -9,6 +9,7 @@ import { MUTANT_SETS } from "../scripts/mutants/index.js";
 import {
   applyMutant,
   baselineFailures,
+  failedTests,
   parses,
   type PassOptions,
   runMutant,
@@ -45,7 +46,14 @@ async function inFixture(check: (options: PassOptions) => Promise<void>): Promis
     await mkdir(join(root, "src"));
     await writeFile(join(root, "src/value.ts"), SOURCE);
     await writeFile(join(root, "value.test.ts"), TEST);
-    await check({ root, linux: false, timeoutMs: 30_000, verbose: false });
+    await mkdir(join(root, "scratch"));
+    await check({
+      root,
+      scratch: join(root, "scratch"),
+      linux: false,
+      timeoutMs: 30_000,
+      verbose: false,
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -58,6 +66,12 @@ test("a mutant replaces its single match literally and refuses zero or several",
   expect(() => applyMutant("b b", { find: "b", replace: "c" })).toThrow(StaleMutant);
   expect(() => applyMutant("bbb", { find: "bb", replace: "c" })).toThrow(StaleMutant);
   expect(() => applyMutant("abc", { find: "", replace: "c" })).toThrow(StaleMutant);
+});
+
+// Kills: recording a passing test or a timing suffix as kill evidence.
+test("kill evidence is the names of the failed tests", () => {
+  const output = ["(pass) kept [1.00ms]", "(fail) first [2.50ms]", "(fail) second", ""].join("\n");
+  expect(failedTests(output)).toEqual(["first", "second"]);
 });
 
 // Kills: running a mutant that does not parse, which every test would fail for the wrong reason.
@@ -75,6 +89,7 @@ test("a failing test kills a mutant, a passing one lets it survive, and the file
       fix: "#1",
       outcome: "killed",
       timedOut: false,
+      failed: ["answer"],
     });
     expect(await readFile(path, "utf8")).toBe(SOURCE);
     const comment = base({ id: "x-02", find: "// the answer", replace: "// an answer" });
@@ -121,7 +136,9 @@ test("sets are selected by fix number and mutant id", () => {
     selectSets(sets, [], ["2-01", "1-02"]).flatMap((set) => set.mutants.map((m) => m.id)),
   ).toEqual(["1-02", "2-01"]);
   expect(selectSets(sets, [], [])).toHaveLength(2);
-  expect(summarize([{ id: "1-01", fix: "#1", outcome: "killed", timedOut: false }])).toEqual([
+  expect(
+    summarize([{ id: "1-01", fix: "#1", outcome: "killed", timedOut: false, failed: [] }]),
+  ).toEqual([
     "#1: 1 mutants, 1 killed, 0 survived, 0 linux-only, 0 equivalent, 0 stale, 0 invalid",
   ]);
 });

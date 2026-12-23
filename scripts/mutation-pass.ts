@@ -4,7 +4,8 @@
 // killed (the tests failed) or survived (they passed), and restores the file before the next
 // one. Run it on a clean tree: a mutant edits a tracked file in place for the length of its run.
 import { writeFileSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Mutant, MutantSet } from "./mutants/types.js";
@@ -19,10 +20,14 @@ export interface MutantResult {
   readonly fix: string;
   readonly outcome: Outcome;
   readonly timedOut: boolean;
+  /** The tests that failed with the mutant applied: the evidence for a kill. */
+  readonly failed: readonly string[];
 }
 
 export interface PassOptions {
   readonly root: string;
+  /** A scratch directory for test output; nothing in the tree is written but the mutated file. */
+  readonly scratch: string;
   /** Run Linux-only mutants against their real-Podman tests instead of recording them. */
   readonly linux: boolean;
   readonly timeoutMs: number;
@@ -32,6 +37,7 @@ export interface PassOptions {
 export interface TestRun {
   readonly code: number;
   readonly timedOut: boolean;
+  readonly failed: readonly string[];
 }
 
 const LINUX_PACKAGE = "packages/backends";
@@ -65,23 +71,33 @@ export function parses(source: string): boolean {
   }
 }
 
+/** Names of the failed tests in bun test output, without their timings. */
+export function failedTests(output: string): string[] {
+  return output
+    .split("\n")
+    .filter((line) => line.startsWith("(fail) "))
+    .map((line) => line.slice("(fail) ".length).replace(/ \[[\d.]+m?s\]$/, ""));
+}
+
 export async function runTests(
   cwd: string,
   tests: readonly string[],
-  timeoutMs: number,
-  verbose = false,
+  options: Pick<PassOptions, "scratch" | "timeoutMs" | "verbose">,
 ): Promise<TestRun> {
-  const output = verbose ? "inherit" : "ignore";
+  // A file, not a pipe: a test's orphaned child holding a pipe open must not stall the pass.
+  const log = join(options.scratch, "test-output.log");
   const proc = Bun.spawn([process.execPath, "test", ...tests.map((test) => `./${test}`)], {
     cwd,
     stdin: "ignore",
-    stdout: output,
-    stderr: output,
-    timeout: timeoutMs,
+    stdout: "ignore",
+    stderr: Bun.file(log),
+    timeout: options.timeoutMs,
     killSignal: "SIGKILL",
   });
   const code = await proc.exited;
-  return { code, timedOut: proc.signalCode === "SIGKILL" };
+  const output = await readFile(log, "utf8").catch(() => "");
+  if (options.verbose) process.stderr.write(output);
+  return { code, timedOut: proc.signalCode === "SIGKILL", failed: failedTests(output) };
 }
 
 function testRun(mutant: Mutant, options: PassOptions): { cwd: string; tests: readonly string[] } {
@@ -101,11 +117,12 @@ export async function runMutant(
   mutant: Mutant,
   options: PassOptions,
 ): Promise<MutantResult> {
-  const result = (outcome: Outcome, timedOut = false): MutantResult => ({
+  const result = (outcome: Outcome, run?: TestRun): MutantResult => ({
     id: mutant.id,
     fix,
     outcome,
-    timedOut,
+    timedOut: run?.timedOut ?? false,
+    failed: run?.failed ?? [],
   });
   if (mutant.equivalent !== undefined) return result("equivalent");
   if (mutant.linux !== undefined && !options.linux) return result("linux-only");
@@ -123,8 +140,8 @@ export async function runMutant(
   pendingRestore = { path, original };
   await writeFile(path, mutated);
   try {
-    const run = await runTests(cwd, tests, options.timeoutMs, options.verbose);
-    return result(run.code === 0 ? "survived" : "killed", run.timedOut);
+    const run = await runTests(cwd, tests, options);
+    return result(run.code === 0 ? "survived" : "killed", run);
   } finally {
     await writeFile(path, original);
     pendingRestore = undefined;
@@ -145,7 +162,7 @@ export async function baselineFailures(
   }
   const failed: string[] = [];
   for (const { cwd, tests } of seen.values()) {
-    const run = await runTests(cwd, tests, options.timeoutMs, options.verbose);
+    const run = await runTests(cwd, tests, options);
     if (run.code !== 0) failed.push(tests.join(" "));
   }
   return failed;
@@ -219,6 +236,25 @@ function parseCli(args: readonly string[]): Cli {
   return cli;
 }
 
+async function runPass(sets: readonly MutantSet[], options: PassOptions): Promise<MutantResult[]> {
+  const failed = await baselineFailures(sets, options);
+  if (failed.length > 0) {
+    throw new Error(`mutation-pass: unmutated baseline failed for: ${failed.join("; ")}`);
+  }
+  const results: MutantResult[] = [];
+  for (const set of sets) {
+    for (const mutant of set.mutants) {
+      const result = await runMutant(set.fix, mutant, options);
+      results.push(result);
+      const evidence = result.failed[0] === undefined ? "" : `  [${result.failed[0]}]`;
+      process.stdout.write(
+        `${result.outcome.padEnd(10)} ${mutant.id}  ${mutant.change}${result.timedOut ? "  [timed out]" : evidence}\n`,
+      );
+    }
+  }
+  return results;
+}
+
 async function main(): Promise<void> {
   const root = join(import.meta.dir, "..");
   await assertPinnedBun(root);
@@ -229,31 +265,22 @@ async function main(): Promise<void> {
       process.stdout.write(`${set.fix}: ${String(set.mutants.length)} mutants\n`);
     return;
   }
-  const options: PassOptions = { root, ...cli };
-  const failed = await baselineFailures(sets, options);
-  if (failed.length > 0) {
-    console.error(`mutation-pass: unmutated baseline failed for: ${failed.join("; ")}`);
-    process.exit(1);
-  }
   process.on("SIGINT", () => {
     if (pendingRestore !== undefined) writeFileSync(pendingRestore.path, pendingRestore.original);
     process.exit(130);
   });
-  const results: MutantResult[] = [];
-  for (const set of sets) {
-    for (const mutant of set.mutants) {
-      const result = await runMutant(set.fix, mutant, options);
-      results.push(result);
-      process.stdout.write(`${result.outcome.padEnd(10)} ${mutant.id}  ${mutant.change}\n`);
-    }
+  const scratch = await mkdtemp(join(tmpdir(), "cell-mutation-pass-"));
+  let results: MutantResult[];
+  try {
+    results = await runPass(sets, { root, scratch, ...cli });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
   }
   for (const line of summarize(results)) process.stdout.write(`${line}\n`);
   if (cli.report !== undefined)
     await writeFile(cli.report, `${JSON.stringify(results, null, 2)}\n`);
   const open = new Set<Outcome>(["invalid", "stale", "survived"]);
-  if (results.some((result) => open.has(result.outcome))) {
-    process.exit(1);
-  }
+  if (results.some((result) => open.has(result.outcome))) process.exit(1);
 }
 
 if (import.meta.main) {
