@@ -7,14 +7,12 @@ import * as workspaceSync from "../src/workspace/sync.js";
 test("workspace index export surface is unchanged", () => {
   expect(Object.keys(workspaceIndex).sort()).toEqual([
     "SyncLeaseInvalid",
-    "SyncPreempted",
     "SyncQuota",
     "SyncReject",
     "SyncUnavailable",
     "TarArchiveReader",
     "WorkspaceSync",
     "calculatePlan",
-    "classifyInspection",
     "paxMilliseconds",
     "revalidateWorkspaceTree",
   ]);

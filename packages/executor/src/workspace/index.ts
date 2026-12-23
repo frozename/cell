@@ -1,4 +1,4 @@
-export { classifyInspection, type InspectedEntry } from "./inspection.js";
+export type { InspectedEntry } from "./inspection.js";
 export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
 export { revalidateWorkspaceTree, type RevalidationRow } from "./revalidation.js";
@@ -14,7 +14,6 @@ export {
   type LeaseState,
   type PrepareWorkspacePublication,
   SyncLeaseInvalid,
-  SyncPreempted,
   SyncQuota,
   SyncReject,
   SyncUnavailable,
