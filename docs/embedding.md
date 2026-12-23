@@ -40,6 +40,10 @@ when a container exists: a lease that is acquired and never used creates no cont
 first exec pays the create. Enable it when leases normally prepare dependencies and the
 per-lease create latency matters; leave it off to keep the container present from acquire.
 
+If a lazy lease's first create or start fails, the backend removes that attempt's container and
+the lease goes back to having none, so its next first use creates again. When the removal cannot
+be proven, the lease is retired instead.
+
 A registered lease with no container yet is recorded under the backend root (`uncreated-leases/`),
 so the backend's live-lease inventory reports it across a node restart and startup does not expire
 it as `unit_missing`. The record is synced to disk before `createLease` returns. It is cleared
