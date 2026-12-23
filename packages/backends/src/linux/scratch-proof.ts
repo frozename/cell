@@ -128,6 +128,9 @@ export class ScratchChecks {
     for (const { abort } of runs) abort.abort();
     const exits = runs.flatMap(({ exits: launched }) => launched);
     const exited = await waitWithin(Promise.allSettled(exits), SCRATCH_SUPERSEDE_WAIT_MS);
+    // Every check in flight was among these, since none starts during a removal. One whose run
+    // never settles would otherwise stay registered and hold each later removal of the unit.
+    this.inFlight.delete(container);
     if (!exited)
       console.error(
         `a superseded scratch check exec did not exit within ${String(SCRATCH_SUPERSEDE_WAIT_MS)} ms; removing its unit anyway`,

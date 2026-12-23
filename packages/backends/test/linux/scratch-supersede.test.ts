@@ -196,8 +196,9 @@ const SUPERSEDE_TIMEOUT =
   "a superseded scratch check exec did not exit within 2000 ms; removing its unit anyway";
 
 // Kills: a release that hangs on a scratch check exec whose exit is never observed, or one that
-// skips the bound and removes the unit at once without saying so.
-test("a scratch check exec that never exits holds podman rm for the 2 s bound only", async () => {
+// skips the bound and removes the unit at once without saying so, or a superseded check left
+// registered, which makes every later removal of the unit wait out the bound again.
+test("a scratch check exec that never exits holds one podman rm of its unit for the 2 s bound only", async () => {
   const errors = spyOn(console, "error").mockImplementation(() => undefined);
   try {
     const calls: string[] = [];
@@ -221,6 +222,8 @@ test("a scratch check exec that never exits holds podman rm for the 2 s bound on
     expect(calls.lastIndexOf("rm")).toBeGreaterThan(calls.lastIndexOf("scratch-check"));
     expect(lifecycle.hasDependencyLease(leaseId)).toBe(false);
     expect(errors).toHaveBeenCalledWith(SUPERSEDE_TIMEOUT);
+    expect((await lifecycle.remove(safeLeaseName(leaseId))).removed).toBe(true);
+    expect(errors.mock.calls.filter(([message]) => message === SUPERSEDE_TIMEOUT)).toHaveLength(1);
   } finally {
     errors.mockRestore();
   }
