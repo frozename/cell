@@ -13,6 +13,13 @@ const scope = `/sys/fs/cgroup${unit}`;
  * verifies its helpers. Removing the file, or the root, lets the command exit.
  */
 export const PLACEMENT_HOLD = "placement-hold";
+/**
+ * While this file exists under the root, a gated exec waits for its placement without the fake's
+ * bound of 150 polls, so a test of what follows a placement does not depend on how fast a loaded
+ * host places it. Removing the file, or the root, restores the bound, and so does `fail-placement`:
+ * a placement the fake fails never lands.
+ */
+export const PLACEMENT_WAIT = "placement-wait";
 
 export function invocationProc(root: string): NonNullable<LinuxBackendInternals["invocationProc"]> {
   const dir = join(root, "invocation-proc");
@@ -59,7 +66,8 @@ export function invocationGate(root: string): string {
         /bin/mv "$proc/$monitor/cmdline.tmp" "$proc/$monitor/cmdline"
         i=0
         while [ ! -f '${root}/invocation-leaves/'"$leaf"/placed ]; do
-          i=$((i+1)); [ "$i" -lt 150 ] || exit 125; /bin/sleep 0.01
+          [ -f '${root}/${PLACEMENT_WAIT}' ] && [ ! -f '${root}/fail-placement' ] || i=$((i+1))
+          [ "$i" -lt 150 ] || exit 125; /bin/sleep 0.01
         done
         if [ -f '${root}/empty-on-exit' ]; then printf 'populated 0\n' > '${root}/invocation-leaves/'"$leaf"/events; fi
         ;;

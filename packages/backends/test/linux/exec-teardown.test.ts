@@ -13,6 +13,7 @@ import {
   SLEEP_LONG_ENTERED,
   SLEEP_LONG_RELEASE,
 } from "./harness.js";
+import { PLACEMENT_WAIT } from "./invocation-fixture.js";
 
 const leaseId = "exec-teardown";
 const args = {
@@ -31,9 +32,14 @@ const longExec = { ...args, argv: ["sleep-long"] as const, limits: { ...limits, 
 type State = Awaited<ReturnType<typeof harness>>;
 type Run = (request: CommandRequest) => Promise<CommandResult>;
 
+/**
+ * Opens the lease. These tests check what follows a placement, so the fake waits for it however
+ * long a loaded host takes; one the fake fails keeps the fake's bound.
+ */
 async function open({ backend, root }: State): ReturnType<State["backend"]["createLease"]> {
   const workspaceRoot = join(root, "workspaces", leaseId);
   await mkdir(workspaceRoot, { recursive: true });
+  await writeFile(join(root, PLACEMENT_WAIT), "");
   return await backend.createLease({ leaseId, kind: "terminal", limits, workspaceRoot });
 }
 
