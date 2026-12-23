@@ -41,8 +41,10 @@ report. No test runs a bundled host against real Podman, so there are no `entry-
 `CELL_HELPER_TIMINGS=1` turns on the opt-in instrumentation (`packages/backends/src/linux/helper-timing.ts`).
 Unset, the default, nothing is installed: `createHelperLauncher` returns the launcher it always did and the
 three spawn sites call `Bun.spawn` directly: each checks `helperTimingsActive()` first, so a disabled build
-allocates no closure and enters no timing code. Set, every helper launch writes one line to stderr after the
-process exits:
+allocates no closure and enters no timing code. Set, a helper launch writes one line to stderr after the
+process exits, once its record is final: at the exit if a byte came before it, otherwise at the first byte
+after it, at the end of stdout, on a cancel or read error, 50 ms after the exit if no read is waiting on
+stdout, or at the 5 s cap. A launch whose process never exits writes no line:
 
 ```
 HELPER_TIMING_JSON {"kind":"workspace","action":"pending","mode":"entry-compiled","identityCheckMs":0.03,"processStartMs":0.2,"firstByteMs":null,"postExitFirstByteMs":null,"exitMs":36,"exitCode":0}
@@ -76,12 +78,12 @@ caller gets the same process back with its stdout wrapped in a stream that is re
 (high-water mark 0) and passes every chunk through, so the bytes, the backpressure and the caller's output cap
 are unchanged. There is no second reader draining the pipe; the first byte is the first non-empty chunk the
 caller's own read receives. A byte the caller reads before the exit is `firstByteMs`; one read only after the
-exit is `postExitFirstByteMs` and never counts as start-up. The line is written once: at the exit when a byte
-came before it, otherwise at the first byte after it or the end of stdout. A caller with no read waiting on
-stdout 50 ms after the exit gets the line then, with no post-exit byte; a read already waiting is waited for,
-so a byte from a child that still holds stdout is reported however late it lands. A byte written before the
-exit but read just after it lands in the post-exit field, so a row with a post-exit count is not a clean
-first-byte row.
+exit is `postExitFirstByteMs` and never counts as start-up. A caller with no read waiting on stdout 50 ms
+after the exit gets the line then, with no post-exit byte; a read already waiting is waited for, up to 5 s
+after the exit, so a byte from a child that still holds stdout is reported unless it lands after that cap. A
+known blind spot: a read abandoned with `releaseLock()`, or a `tee()` branch nobody reads, still counts as
+waiting, so its line comes at the cap; no spawn site does either. A byte written before the exit but read just
+after it lands in the post-exit field, so a row with a post-exit count is not a clean first-byte row.
 
 ## CI wiring
 

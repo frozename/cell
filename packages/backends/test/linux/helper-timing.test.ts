@@ -430,6 +430,33 @@ test("a caller that never reads stdout still gets its timing once the window lap
   expect(timing.postExitFirstByteMs).toBeNull();
 });
 
+// Kills: a record held back without limit by a caller's read that never settles, or written at the settle window while that read still waits.
+test("a read that never settles holds the record back only until the post-exit cap", async () => {
+  const written = Promise.withResolvers<{ timing: HelperTiming; at: number }>();
+  const launcher = withHelperTimings(
+    { argv: () => ["fake", "helper"] },
+    "source",
+    (timing) => {
+      written.resolve({ timing, at: performance.now() });
+    },
+    () => performance.now(),
+    150,
+  );
+  const exited = Promise.withResolvers<number>();
+  const child = timedHelperSpawn(launcher.argv("workspace", "inspect", []), () => ({
+    stdout: new ReadableStream<Uint8Array>(),
+    exited: exited.promise,
+  }));
+  void child.stdout.getReader().read();
+  const exitAt = performance.now();
+  exited.resolve(0);
+  const record = await Promise.race([written.promise, Bun.sleep(1_000).then(() => null)]);
+  expect(record).not.toBeNull();
+  expect((record?.at ?? exitAt) - exitAt).toBeGreaterThanOrEqual(100);
+  expect(record?.timing.firstByteMs).toBeNull();
+  expect(record?.timing.postExitFirstByteMs).toBeNull();
+});
+
 // Kills: a byte read before the exit being reported as post-exit, or a later byte replacing the first.
 test("a byte read before the exit is the first byte and later bytes add nothing", async () => {
   const exited = Promise.withResolvers<number>();

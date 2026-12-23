@@ -23,8 +23,8 @@ export interface HelperTiming {
   readonly firstByteMs: number | null;
   /**
    * A first byte read only after the exit (a child still holding stdout), kept apart so it never
-   * passes for start-up cost. Null when `firstByteMs` is set, when no byte followed the exit, or
-   * when the caller had no read waiting on stdout 50 ms after the exit.
+   * passes for start-up cost. Null when `firstByteMs` is set, when no byte followed the exit, when
+   * the caller had no read waiting on stdout 50 ms after the exit, or when none came within 5 s of it.
    */
   readonly postExitFirstByteMs: number | null;
   /** From the spawn call to the process exit. */
@@ -63,6 +63,7 @@ interface PendingLaunch {
   readonly builtAt: number;
   readonly sink: HelperTimingSink;
   readonly now: () => number;
+  readonly postExitCapMs: number;
 }
 
 /**
@@ -79,6 +80,13 @@ const pendingTtlMs = 10_000;
  * waiting when it lapses is waited for, so a byte from a child still holding stdout is not lost.
  */
 const firstByteSettleMs = 50;
+/**
+ * The longest a record waits after the exit for a read still waiting on stdout, so a pipe held open
+ * by a process outside the helper's group cannot withhold it for good. It also bounds a known blind
+ * spot: a read abandoned with `releaseLock()`, or a `tee()` branch nobody reads, leaves the wrapped
+ * stream's pull waiting, so the read still counts as waiting until this cap.
+ */
+const postExitWaitCapMs = 5_000;
 
 function register(launch: PendingLaunch): void {
   pending.push(launch);
@@ -116,6 +124,7 @@ export function withHelperTimings(
   mode: HelperLaunchMode,
   sink: HelperTimingSink | undefined,
   now: () => number = defaultNow,
+  postExitCapMs: number = postExitWaitCapMs,
 ): HelperLauncher {
   if (sink === undefined) return launcher;
   return {
@@ -132,6 +141,7 @@ export function withHelperTimings(
         builtAt,
         sink,
         now,
+        postExitCapMs,
       });
       return argv;
     },
@@ -156,6 +166,7 @@ interface StdoutObserver {
 interface Watch extends StdoutObserver {
   readonly exit: () => number;
   readonly lapse: () => void;
+  readonly expire: () => void;
   readonly settled: Promise<undefined>;
   readonly firstByteMs: () => number | null;
   readonly postExitFirstByteMs: () => number | null;
@@ -201,6 +212,9 @@ function createWatch(now: () => number, started: number): Watch {
     lapse: (): void => {
       lapsed = true;
       settle();
+    },
+    expire: (): void => {
+      settled.resolve(undefined);
     },
     settled: settled.promise,
     firstByteMs: (): number | null => firstByteMs,
@@ -278,9 +292,12 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
   void child.exited.then(
     async (exitCode) => {
       const exitMs = watch.exit();
-      const lapseTimer = setTimeout(watch.lapse, firstByteSettleMs);
+      const timers = [
+        setTimeout(watch.lapse, firstByteSettleMs),
+        setTimeout(watch.expire, launch.postExitCapMs),
+      ];
       await watch.settled;
-      clearTimeout(lapseTimer);
+      for (const timer of timers) clearTimeout(timer);
       const { kind, action, mode, identityCheckMs, sink } = launch;
       sink({
         kind,
