@@ -67,6 +67,24 @@ test("nesting beyond the depth bound is refused for objects, arrays and mixes", 
   }
 });
 
+// Kills: moving the nesting bound off eight levels in either direction.
+test("eight levels of nesting are accepted and nine are refused", () => {
+  for (const outerOnly of [false, true]) {
+    expect(uniqueJsonKeys(nestedObjects(8), outerOnly)).toBe(true);
+    expect(uniqueJsonKeys(nestedObjects(9), outerOnly)).toBe(false);
+    expect(uniqueJsonKeys(nestedArrays(8), outerOnly)).toBe(true);
+    expect(uniqueJsonKeys(nestedArrays(9), outerOnly)).toBe(false);
+  }
+});
+
+// Kills: recording string values as member names, so equal values or a value that matches a later name read as duplicates.
+test("string values are not member names", () => {
+  expect(uniqueJsonKeys('{"a":"x","b":"x"}', false)).toBe(true);
+  expect(uniqueJsonKeys('{"a":"k","k":1}', false)).toBe(true);
+  expect(uniqueJsonKeys('{"a":["k","k"],"k":{"b":"k","k":2}}', false)).toBe(true);
+  expect(uniqueJsonKeys('{"a":"k","k":1,"k":2}', false)).toBe(false);
+});
+
 // Kills: checking depth only when closing scopes, which would let siblings reset the bound.
 test("sibling structures each count from their own parent depth", () => {
   const wide = `[${[nestedArrays(maxJsonDepth - 1), nestedArrays(maxJsonDepth - 1)].join(",")}]`;

@@ -1,4 +1,4 @@
-import { EXIT_TABLE } from "@cell/contract";
+import { EXIT_TABLE, maxExecTokenLength } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -114,6 +114,14 @@ test("control verification and exec-token verification have separate clock rules
   expect(exec).toContain("require `iat <= now`");
   expect(exec).not.toContain("issuer");
   expect(exec).not.toContain("now + 30");
+});
+
+// Kills: moving the exec token length bound off the documented maximum in either direction.
+test("the exec token length bound is the one section 3.5 documents", async () => {
+  const exec = (await contract.text()).split("### 3.5 Lease-bound `execToken`")[1] ?? "";
+  const documented = /Reject a token longer than (\d+) characters before any MAC work/.exec(exec);
+  expect(documented?.[1]).toBe("4096");
+  expect(maxExecTokenLength).toBe(Number(documented?.[1]));
 });
 
 // Kills: accepting ambiguous claims or letting unverified claims or headers choose the algorithm or issuer.
