@@ -262,7 +262,16 @@ export async function runMutant(
   return result(clean.code === 0 && !clean.timedOut ? "killed" : "unconfirmed", evidence);
 }
 
-/** Every distinct test set must pass unmutated, or a failure would read as a kill. */
+/** What a failed baseline run shows, so a failure under load can be told from a regression. */
+function baselineDetail(run: TestRun): string {
+  if (run.timedOut) return " (timed out)";
+  return run.failed.length > 0 ? ` (failed: ${run.failed.join(", ")})` : "";
+}
+
+/**
+ * Every distinct test set must pass unmutated, or a failure would read as a kill. Each failed set
+ * is named with the tests that failed in it.
+ */
 export async function baselineFailures(
   sets: readonly MutantSet[],
   options: PassOptions,
@@ -277,7 +286,7 @@ export async function baselineFailures(
   const failed: string[] = [];
   for (const { cwd, tests } of seen.values()) {
     const run = await runTests(cwd, tests, options);
-    if (run.code !== 0) failed.push(tests.join(" "));
+    if (run.code !== 0) failed.push(`${tests.join(" ")}${baselineDetail(run)}`);
   }
   return failed;
 }

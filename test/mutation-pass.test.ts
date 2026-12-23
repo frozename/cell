@@ -322,13 +322,14 @@ test("the list check reports whether each mutant still applies, without writing"
   });
 });
 
-// Kills: accepting a test set that already fails unmutated, which would count every mutant as killed.
-test("the baseline names test sets that fail without a mutation", async () => {
+// Kills: accepting a test set that already fails unmutated, which would count every mutant as
+// killed, or reporting a failed baseline without the tests that failed in it.
+test("the baseline names test sets that fail without a mutation, and their failed tests", async () => {
   await inFixture(async (options) => {
     const set: MutantSet = { fix: "#1", commit: "0", mutants: [base({})] };
     expect(await baselineFailures([set], options)).toEqual([]);
     await writeFile(join(options.root, "src/value.ts"), SOURCE.replace("42", "43"));
-    expect(await baselineFailures([set], options)).toEqual(["value.test.ts"]);
+    expect(await baselineFailures([set], options)).toEqual(["value.test.ts (failed: answer)"]);
   });
 });
 
