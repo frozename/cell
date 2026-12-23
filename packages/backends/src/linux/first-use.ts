@@ -71,8 +71,8 @@ export class FirstUse {
 
   /**
    * Returns once the lease has its container, creating it if this is the first use. A caller that
-   * does not hold the lease's generation gets the current one; a lease that is already gone is
-   * left for the launch to refuse.
+   * does not hold the lease's generation gets the current one. A lease with no generation left is
+   * refused here, since startUnit has no launch after this to refuse it.
    */
   async ensure(
     leaseId: string,
@@ -85,7 +85,7 @@ export class FirstUse {
     assertOpen();
     assertNotCancelled(signal);
     const generation = expected ?? this.lifecycle.currentGeneration(leaseId);
-    if (generation === undefined) return;
+    if (generation === undefined) throw new Error("isolation lease is stopping or closed");
     await (this.inflight.get(leaseId) ?? this.begin(leaseId, generation));
     assertOpen();
     if (!this.lifecycle.isCurrentGeneration(leaseId, generation))
