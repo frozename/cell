@@ -31,8 +31,48 @@ test("detects an exact-frame-only adapter", () => {
     "timeout.child-before-limit",
     "timeout.child-before-timeout",
     "timeout.limit-rc-zero",
+    "timeout.phases-rc-zero",
+    "timeout.phases-timeout",
     "timeout.escaped-timeout",
     "timeout.escaped-protocol",
+  ]);
+});
+
+// Drops everything after the four resource fields of the final line, whatever it holds.
+function withoutPhaseField(stderr: string): string {
+  const lines = stderr.split("\n");
+  const fields = (lines.at(-2) ?? "").split(" ");
+  if (fields.length <= 5) return stderr;
+  lines[lines.length - 2] = `${fields.slice(0, 5).join(" ")}@@`;
+  return lines.join("\n");
+}
+
+// Kills: a client parser that still requires exactly five trailer fields, or one that accepts
+// any sixth field instead of the canonical phase list.
+test("detects adapters that reject phase timings or accept a loose phase field", () => {
+  const strict: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      (stderr.split("\n").at(-2) ?? "").split(" ").length === 5
+        ? isNodeTimeout(rc, stderr, argv, seconds)
+        : { kind: "transport-error", reason: "five fields only" },
+  };
+  expect(checkExitTable(strict).map(({ check }) => check)).toEqual([
+    "timeout.phases-rc-zero",
+    "timeout.phases-timeout",
+  ]);
+  const loose: CandidateAdapter = {
+    ...reference,
+    nodeTimeout: (rc, stderr, argv, seconds) =>
+      isNodeTimeout(rc, withoutPhaseField(stderr), argv, seconds),
+  };
+  expect(checkExitTable(loose).map(({ check }) => check)).toEqual([
+    "timeout.phases-empty",
+    "timeout.phases-order",
+    "timeout.phases-duplicate",
+    "timeout.phases-unknown",
+    "timeout.phases-overprecision",
+    "timeout.phases-extra-field",
   ]);
 });
 

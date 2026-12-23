@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { encodeRcTrailer, parseRcTrailer } from "../src/index.js";
+import { encodeRcTrailer, EXEC_PHASES, parseRcTrailer } from "../src/index.js";
 
 // Kills: using exponential notation, grouping digits, or rejecting the largest valid RC or RSS.
 test("encodes and parses large trailer fields as plain decimal", () => {
@@ -39,4 +39,54 @@ test("encodes a negative-zero duration as plain zero that parses back", () => {
   const line = encodeRcTrailer(value);
   expect(line).toBe("@@SANDBOX-RC 0 0 0 0@@\n");
   expect(parseRcTrailer(line)).toEqual({ rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0 });
+});
+
+// Kills: emitting a phase field when no timing was recorded, or ordering phases by insertion.
+test("appends phase timings in contract order and only when present", () => {
+  const status = { rc: 0, secs: 1.25, cpuS: 0.5, peakRssKiB: 2048 };
+  expect(encodeRcTrailer({ ...status, phases: {} })).toBe("@@SANDBOX-RC 0 1.25 0.5 2048@@\n");
+  const line = encodeRcTrailer({
+    ...status,
+    phases: { finish: 0, run: 1.2, request: 0.0004, spawn: 0.05, collect: 0.0016 },
+  });
+  expect(line).toBe(
+    "@@SANDBOX-RC 0 1.25 0.5 2048 request=0,spawn=0.05,run=1.2,collect=0.002,finish=0@@\n",
+  );
+  expect(parseRcTrailer(line)).toEqual({
+    ...status,
+    phases: { request: 0, spawn: 0.05, run: 1.2, collect: 0.002, finish: 0 },
+  });
+});
+
+// Kills: a phase list parser that accepts any order, repeats, unknown names or loose numbers.
+test("parses only a canonical phase list", () => {
+  expect(parseRcTrailer("@@SANDBOX-RC 0 0 0 0 admit=0.001,run=1.000@@\n")).toEqual({
+    rc: 0,
+    secs: 0,
+    cpuS: 0,
+    peakRssKiB: 0,
+    phases: { admit: 0.001, run: 1 },
+  });
+  expect(EXEC_PHASES).toEqual(["request", "admit", "spawn", "run", "collect", "finish"]);
+  for (const phases of [
+    "",
+    "run=0,spawn=0",
+    "run=0,run=0",
+    "other=0",
+    "run",
+    "run=",
+    "run=0=0",
+    "run=0,",
+    ",run=0",
+    "run=1.2345",
+    "run=01",
+    "run=-1",
+    "Run=0",
+    "run=0 spawn=0",
+  ]) {
+    expect({ phases, parsed: parseRcTrailer(`@@SANDBOX-RC 0 0 0 0 ${phases}@@\n`) }).toEqual({
+      phases,
+      parsed: undefined,
+    });
+  }
 });

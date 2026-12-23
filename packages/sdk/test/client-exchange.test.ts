@@ -297,6 +297,27 @@ test("returns child stdout and stderr without the exec trailer", async () => {
   });
 });
 
+// Kills: a client that requires the five-field trailer, leaves phase timings in child stderr,
+// or lets them change the decoded rc or timeout verdict.
+test("decodes an exec trailer that carries phase timings like one without", async () => {
+  const phased = "@@SANDBOX-RC 0 0.010 0.000 128 request=0.001,spawn=0.002,run=0.008@@\n";
+  const { exchange } = scripted(() => reply("output\n", "child\n" + phased));
+  const data = await createExchangeConnect(exchange)(grant());
+  expect(await data.exec(execRequest)).toEqual({
+    rc: 0,
+    timedOut: false,
+    stdout: "output\n",
+    stderr: "child\n",
+  });
+  const loose = scripted(() => reply("", "@@SANDBOX-RC 0 0.010 0.000 128 run=0,run=0@@\n"));
+  const refused = await (
+    await createExchangeConnect(loose.exchange)(grant())
+  )
+    .exec(execRequest)
+    .catch(captureError);
+  expect(refused).toMatchObject({ reason: "transport" });
+});
+
 // Kills: ignoring the exact timeout marker or keeping it in child output.
 test("decodes an exec timeout for the request argv and limit", async () => {
   const command: ExecRequest["args"]["argv"] = ["sleep", "30"];

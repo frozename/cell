@@ -504,12 +504,28 @@ Stream stdout and stderr separately. Forward at most `outputMaxBytes` combined c
 On authoritative completion, the node writes exactly one RC trailer as the final stderr line and exits with its `rc`. The grammar below describes the whole line. Quoted literals are case-sensitive ASCII, `SP` is byte `0x20` and `LF` is byte `0x0A`. There is no CR or extra whitespace.
 
 ```text
-rc-line = "@@SANDBOX-RC" SP uint SP seconds SP seconds SP uint "@@" LF
-uint    = "0" | [1-9][0-9]*
-seconds = uint ("." [0-9]{1,3})?
+rc-line    = "@@SANDBOX-RC" SP uint SP seconds SP seconds SP uint [SP phases] "@@" LF
+phases     = phase *("," phase)
+phase      = phase-name "=" seconds
+phase-name = "request" | "admit" | "spawn" | "run" | "collect" | "finish"
+uint       = "0" | [1-9][0-9]*
+seconds    = uint ("." [0-9]{1,3})?
 ```
 
 The fields, in order, are `rc` (0 through 255), `secs`, `cpuS` and `peakRssKiB` (a nonnegative safe integer). A child killed by a signal has `rc = 128 + signal number` (OOM uses 137). When the `check` or `build` child completes or times out, kill all remaining lease processes before emitting status lines, even if they left the invocation's process group. Do not wait for descendants to close inherited output streams before cleanup. For other kinds, a timeout kills at least the invocation's process group. Release or lease expiry before completion yields `lease_invalid`, and preemption yields `preempted`, never a child trailer.
+
+The optional `phases` field carries the exec's phase timings ([ADR 0009](../adr/0009-carry-optional-exec-phase-timings-in-the-rc-trailer.md)). A node writes it only when its operator enables it; by default the trailer has the four fields above and no `phases` field. A client accepts both forms. Each phase name appears at most once and in the order the grammar lists them. The field names every phase the exec passed through, with the wall seconds the node measured on a monotonic clock, rounded to the millisecond. A phase the exec never entered is absent, not zero.
+
+| Phase     | Interval                                                                                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `request` | From the node receiving the request through header decoding, exec-token verification, argument validation and the stdin EOF check.                                       |
+| `admit`   | Lease activity admission (exclusive access, the exec-ID replay check and the lease re-check), the credential, readiness, environment and limit checks, up to the launch. |
+| `spawn`   | The backend launch until the child runs: invocation placement, a helper launch and, for a unit created at first use, the container start.                                |
+| `run`     | The child running, until it exits, the deadline fires or the exec is cancelled. `spawn` and `run` together cover the interval `secs` measures.                           |
+| `collect` | Stopping the remaining processes (the whole unit for `check` and `build`) and draining output, which run concurrently.                                                   |
+| `finish`  | Releasing the lease activity and composing the reply, up to this line.                                                                                                   |
+
+The phases are consecutive, so their unrounded sum is the node's measured wall time for the exec, from receiving the request to composing this line. After rounding, the sum of the listed values is within 0.5 ms per listed phase of that wall time. Workspace sync, dependency preparation, acquire and release are separate verbs, not exec phases. Like `cpuS` and `peakRssKiB`, the timings are diagnostic only: a client checks their grammar as part of the trailer and never uses their values for a protocol, retry, placement or security decision. ERR lines carry no timings.
 
 When the node enforces `timeoutS`, it computes the section 5 timeout line from the request's `argv` and effective `timeoutS`, writes it immediately before the RC trailer, and sets `rc = 124`. The client treats an unescaped SSH stderr line starting with `sandbox-exec: ` as a timeout candidate. Accept it only if its bytes, including LF, match the client's independent computation exactly and the trailer has `rc = 124`. A wrong, misplaced or duplicate timeout line, or one without a valid RC trailer, is `transport`. Set `timedOut` to true only for a verified timeout. A valid trailer with rc 124 and no node timeout line is the child's own exit and has `timedOut: false`. The CLI never forwards a node timeout line. For a verified timeout it emits its own independently computed line.
 
@@ -760,6 +776,7 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 - **CLI defaults.** Map test, typecheck and lint to `check-m` at requested priority 3 and build to `build-m` at requested priority 2. Clamp the CLI timeout to the grant. Build uses the existing non-test code set when enabled. Use the snapshot, toolchain, execution and renewal mapping in section 5.1. See [ADR 0006](../adr/0006-close-node-service-contract.md).
 - **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests and scope workspace reuse by client and kind. Delete every planned removal and compare archive and manifest timestamps at millisecond precision. Use race-safe path confinement, including no-follow tar extraction and GC. Bound transfers and inline data, reject partial or unsafe write-back, and generate exports only inside the lease without trusting workspace Git metadata. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format; that contract is drafted in [section 10](#10-result-export-v11-draft-not-in-force).
 - **Dependency preparation.** `linux-container` performs no offline build in v1. Where offline prepare runs in the lease with node-owned settings, never publish its tree to the shared cache. Before an opt-in registry fetch, stop all lease processes. Fetch in a separate short-lived unit that cannot write the workspace, never by enabling registry access in the lease. Keep node-managed dependency trees read-only to the sandbox identity during execution, including under Seatbelt.
+- **Exec phase timings.** Carry optional, operator-enabled per-phase exec timings as a fifth trailer field, accepted by every client and diagnostic only. See [ADR 0009](../adr/0009-carry-optional-exec-phase-timings-in-the-rc-trailer.md).
 - **Maintenance.** Require a separate grant for GC and limit it to the caller's eligible unleased workspaces. A lease token does not give the caller general node maintenance authority.
 
 ## 8. Open issues before publication
