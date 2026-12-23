@@ -110,6 +110,23 @@ test("refuses an exec-env that is a symlink", async () => {
   }
 });
 
+// Kills: dropping the type check of the exec-env path, which leaves an operator who finds a file
+// there with an open() error instead of the refusal that names what is wrong with the path.
+test("a sweep refuses an exec-env path that is a regular file and leaves it alone", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  try {
+    await writeFile(dir, "not a directory\n", { mode: 0o644 });
+    expect(await sweepExecEnvDir(root, dir).catch((error: unknown) => String(error))).toBe(
+      "Error: exec env directory is not a private service directory",
+    );
+    expect(await Bun.file(dir).text()).toBe("not a directory\n");
+    expect((await lstat(dir)).mode & 0o777).toBe(0o644);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // Kills: env files left by a crashed host process are never removed.
 test("sweeps stale files of dead processes and keeps everything else", async () => {
   const root = await stateRoot();
