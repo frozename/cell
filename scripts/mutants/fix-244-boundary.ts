@@ -10,6 +10,8 @@ const BOUNDARY_TESTS = [
   "packages/backends/test/linux/invocation.test.ts",
   "packages/backends/test/linux/exec-release.test.ts",
   "packages/backends/test/linux/streaming-invocation.test.ts",
+  "packages/backends/test/linux/invocation-boundary.test.ts",
+  "packages/backends/test/linux/invocation-state.test.ts",
 ];
 const PROBE_TESTS = ["packages/backends/test/linux/probe.test.ts"];
 const RESTART_TESTS = [
@@ -17,6 +19,7 @@ const RESTART_TESTS = [
   "packages/backends/test/linux/exec-release.test.ts",
   "packages/backends/test/linux/reap-timings.test.ts",
   "packages/backends/test/linux/scratch-check.test.ts",
+  "packages/backends/test/linux/unit-restart.test.ts",
 ];
 
 export const fix244Boundary: MutantSet = {
@@ -356,6 +359,8 @@ export const fix244Boundary: MutantSet = {
       replace: "  } finally {\n  }",
       change: "keep the probe unit lookup cached",
       tests: PROBE_TESTS,
+      equivalent:
+        "each probe names its unit after a fresh random id, so the cached lookup of a probe unit is never read again; dropping the invalidation only retains one settled entry per probe",
     },
     {
       id: "244-149",
