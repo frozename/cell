@@ -9,6 +9,7 @@ import type {
 } from "./fetch-unit.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { ReapTimer, ReapTimings } from "./reap-timings.js";
+import type { ScratchOutcome } from "./scratch-check.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
 import type { UncreatedLeases } from "./uncreated-leases.js";
@@ -19,7 +20,7 @@ import { cancelPending, completedInvocations, type InvocationState } from "./inv
 import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { timedProof } from "./reap-timings.js";
-import { runScratchCheck } from "./scratch-proof.js";
+import { ScratchChecks } from "./scratch-proof.js";
 import {
   createSandboxTmpfsVolumes,
   removeSandboxTmpfsVolumes,
@@ -80,13 +81,16 @@ export class ContainerLifecycle implements FetchLease {
    * stop, reap, pause or remove.
    */
   private readonly uncreated = new Map<string, UncreatedUnit>();
-  /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
-  private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
+  /** Each lease's scratch check for its latest start, as the outcome it settles to. */
+  private readonly scratchProofs = new Map<string, Promise<ScratchOutcome>>();
   /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
   private readonly scratchGenerations = new Map<string, symbol>();
+  /** The checks in flight per unit, which a removal supersedes before `podman rm`. */
+  private readonly scratchChecks: ScratchChecks;
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
+    this.scratchChecks = new ScratchChecks(dependencies);
     this.fetchLifecycle = new FetchLifecycle({
       commands: dependencies,
       open: (leaseId): boolean =>
@@ -303,7 +307,7 @@ export class ContainerLifecycle implements FetchLease {
 
   /**
    * Proves, from inside a unit that just started, that /tmp and /home/sandbox are the bounded
-   * tmpfs mounts the lease asked for, and resolves to the reason they are not, or undefined.
+   * tmpfs mounts the lease asked for, and resolves to the check's outcome.
    * Podman mounts a tmpfs volume afresh only when its mount count is zero; a count left above
    * zero by an interrupted cleanup binds the volume's host directory instead, with its old
    * contents and no size or inode cap, and nothing reports it.
@@ -312,18 +316,16 @@ export class ContainerLifecycle implements FetchLease {
    * in the unit first awaits it through assertScratchProven, and nothing runs in a unit whose
    * check has not passed. A workspace sync may pause the unit meanwhile, and Podman refuses an
    * exec in a paused unit, so that refusal is retried until the check's deadline while this is
-   * still the check of the unit's latest start. It never rejects.
+   * still the check of the unit's latest start. A removal of the unit supersedes the check
+   * first. It never rejects.
    */
-  private async checkScratchMounts(
-    leaseId: string,
-    container: string,
-  ): Promise<string | undefined> {
+  private async checkScratchMounts(leaseId: string, container: string): Promise<ScratchOutcome> {
     const limits = this.limits.get(leaseId);
-    if (limits === undefined) return "the lease's limits are unknown";
+    if (limits === undefined)
+      return { outcome: "failed", reason: "the lease's limits are unknown" };
     const generation = Symbol();
     this.scratchGenerations.set(leaseId, generation);
-    return await runScratchCheck(
-      this.dependencies,
+    return await this.scratchChecks.check(
       container,
       limits,
       () => this.scratchGenerations.get(leaseId) === generation,
@@ -340,12 +342,14 @@ export class ContainerLifecycle implements FetchLease {
     while (this.generations.get(leaseId) === generation) {
       const proof = this.scratchProofs.get(leaseId);
       if (proof === undefined) return;
-      const reason = await proof;
+      const settled = await proof;
       if (this.scratchProofs.get(leaseId) !== proof) continue;
-      if (reason === undefined) return;
+      // A superseded check reached no verdict: its unit is being removed or restarted, and the
+      // caller's own lease checks refuse an exec there.
+      if (settled.outcome !== "failed") return;
       this.dependencies.retiredLeases.add(leaseId);
       throw new Error(
-        `slot must be retired: sandbox scratch mounts could not be proven: ${reason.slice(0, 4096)}`,
+        `slot must be retired: sandbox scratch mounts could not be proven: ${settled.reason.slice(0, 4096)}`,
       );
     }
   }
@@ -599,7 +603,7 @@ export class ContainerLifecycle implements FetchLease {
       // podman restart would keep them mounted, and their contents with them. Stop and start
       // each have their own deadline, and the scratch check after start has its own as well.
       // Until the restarted unit's check settles, an exec waits on this reap's outcome.
-      let settle: (reason: string | undefined) => void = () => undefined;
+      let settle: (outcome: ScratchOutcome) => void = () => undefined;
       this.scratchProofs.set(
         leaseId,
         new Promise((resolve) => {
@@ -609,7 +613,8 @@ export class ContainerLifecycle implements FetchLease {
       try {
         await this.restartUnit(container, leaseId, timer);
       } catch (error) {
-        settle(error instanceof Error ? error.message : "lease reaping failed");
+        const reason = error instanceof Error ? error.message : "lease reaping failed";
+        settle({ outcome: "failed", reason });
         throw error;
       }
       timer?.mark();
@@ -704,6 +709,8 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   async remove(container: string): Promise<RemovalResult> {
+    // A scratch check exec racing the removal would outlive the unit, waiting on it for seconds.
+    await this.scratchChecks.supersede(container);
     try {
       const removed = await this.dependencies.run(
         this.dependencies.base(["rm", "--force", "--volumes", "--time", "0", container], {
