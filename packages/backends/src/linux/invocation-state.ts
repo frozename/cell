@@ -6,6 +6,12 @@ export interface InvocationPlacement {
   readonly leafName: string;
   readonly cancellation: AbortController;
   finished?: Promise<void>;
+  /**
+   * Whether the caller had aborted when `finished` rejected, read as it rejects. Discovery and an
+   * unstarted write stop on the abort, so a failure after it is the abort's; a failure before it is
+   * the placement's own, whatever the caller does later.
+   */
+  failedAfterAbort?: boolean;
   leaf?: InvocationLeaf;
   verified: boolean;
   reclaiming?: Promise<void>;

@@ -79,7 +79,7 @@ export class LinuxExecutions {
     try {
       this.launch(args.leaseId, invocation, args.signal);
       const result = await this.deps.run(this.placementControls(args, invocation, request));
-      await this.directPlacement(args, invocation);
+      await this.directPlacement(invocation);
       await this.collectExit(invocation, result.timedOut, result.code, args.signal);
       await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);
       return result;
@@ -97,7 +97,7 @@ export class LinuxExecutions {
     try {
       this.launch(args.leaseId, invocation, args.signal);
       const result = this.launchStream(args, invocation, request, () =>
-        this.directPlacement(args, invocation),
+        this.directPlacement(invocation),
       );
       return {
         ...result,
@@ -324,14 +324,16 @@ export class LinuxExecutions {
   /**
    * A direct exec's exit cleanup stops a failed or aborted placement before the result returns,
    * restarting the unit when no placed leaf can be stopped, and an unproven stop fails the exec
-   * there. Once the caller has aborted, a failed placement is therefore no failure of the exec's
-   * own: the interrupted result stands, as it does for an abort that lands after placement.
+   * there. A placement that failed after the caller aborted is therefore no failure of the exec's
+   * own: the interrupted result stands, as it does for an abort that lands after placement. One
+   * that failed first, from a failed inspect, a killed client or a unit restart, still fails the
+   * exec when the caller aborts later.
    */
-  private async directPlacement(args: ExecutionArgs, invocation: InvocationState): Promise<void> {
+  private async directPlacement(invocation: InvocationState): Promise<void> {
     try {
       await invocation.placement?.finished;
     } catch (error) {
-      if (!args.signal.aborted) throw error;
+      if (invocation.placement?.failedAfterAbort !== true) throw error;
     }
   }
 
