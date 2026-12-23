@@ -5,6 +5,7 @@ import { readdir } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 
+import { duringEnvWrite } from "./env-write.js";
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
 // Kills: a failed launch leaves the client env file behind in the state root.
@@ -31,16 +32,6 @@ test("removes the exec env file when a launch fails", async () => {
     await cleanup(state.root);
   }
 });
-
-/** Runs `during` as each env file under `execEnv` is written, before the write completes. */
-function duringEnvWrite(execEnv: string, during: () => void): { mockRestore: () => void } {
-  const real = fsp.writeFile;
-  const writeAs = async (file: string, data: string, options: object): Promise<void> => {
-    if (file.startsWith(`${execEnv}/`)) during();
-    await real(file, data, options);
-  };
-  return spyOn(fsp, "writeFile").mockImplementation(writeAs as typeof fsp.writeFile);
-}
 
 // Kills: launching an invocation that was stopped while its env file was being written.
 test("does not launch an invocation stopped while its env file is written", async () => {
