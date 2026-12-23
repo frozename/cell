@@ -81,7 +81,8 @@ test("only mutants that parse as TypeScript are run", () => {
   expect(parses("export const a: number = ;")).toBe(false);
 });
 
-// Kills: classifying by anything but the test exit code, or leaving the mutation in the tree.
+// Kills: classifying by anything but the test exit code, leaving the mutation in the tree, or
+// reporting an earlier run's failures as the evidence of a later one.
 test("a failing test kills a mutant, a passing one lets it survive, and the file is restored", async () => {
   await inFixture(async (options) => {
     const path = join(options.root, "src/value.ts");
@@ -94,7 +95,13 @@ test("a failing test kills a mutant, a passing one lets it survive, and the file
     });
     expect(await readFile(path, "utf8")).toBe(SOURCE);
     const comment = base({ id: "x-02", find: "// the answer", replace: "// an answer" });
-    expect(await runMutant("#1", comment, options)).toMatchObject({ outcome: "survived" });
+    expect(await runMutant("#1", comment, options)).toEqual({
+      id: "x-02",
+      fix: "#1",
+      outcome: "survived",
+      timedOut: false,
+      failed: [],
+    });
     expect(await readFile(path, "utf8")).toBe(SOURCE);
   });
 });

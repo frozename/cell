@@ -86,6 +86,8 @@ export async function runTests(
 ): Promise<TestRun> {
   // A file, not a pipe: a test's orphaned child holding a pipe open must not stall the pass.
   const log = join(options.scratch, "test-output.log");
+  // The child writes from the start of the file without truncating it, so clear the last run's.
+  await rm(log, { force: true });
   const proc = Bun.spawn([process.execPath, "test", ...tests.map((test) => `./${test}`)], {
     cwd,
     stdin: "ignore",
