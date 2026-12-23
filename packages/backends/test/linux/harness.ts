@@ -258,11 +258,15 @@ function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: 
   ]);
 }
 
-/** The fake in-unit df, /proc/self/mountinfo, and stat output for the two sandbox tmpfs mounts. */
+/**
+ * The fake in-unit df, /proc/self/mountinfo, and stat output for the two sandbox tmpfs mounts.
+ * The leading space anchors df and stat to the start of an argument: a workload exec's random
+ * env file name can end in "df" just before its `--env` option.
+ */
 function tmpfsMountResponses(settings: HarnessSettings): string {
-  return `*df\\ -*) ${dfResponse(settings)} ;;
+  return `*\\ df\\ -*) ${dfResponse(settings)} ;;
     */proc/self/mountinfo*) /usr/bin/printf '%s\\n' '1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw' '2 1 0:2 / /tmp ${settings.tmpfsMountOptions ?? "rw,nosuid,nodev,noexec,relatime"} - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=1777' '3 1 0:3 / /home/sandbox rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,size=576k,nr_inodes=2048,mode=700'; exit 0 ;;
-    *stat\\ -c*) /usr/bin/printf '%s\\n' '${settings.tmpfsRootStat ?? "/tmp 1777 1000 1000"}' '/home/sandbox 700 1000 1000'; exit 0 ;;`;
+    *\\ stat\\ -c*) /usr/bin/printf '%s\\n' '${settings.tmpfsRootStat ?? "/tmp 1777 1000 1000"}' '/home/sandbox 700 1000 1000'; exit 0 ;;`;
 }
 
 /**
@@ -330,7 +334,7 @@ function scratchCheckResponse(root: string): string {
 
 /** The fake in-unit df output: inode totals for df -i, byte sizes for df -B1. */
 function dfResponse(settings: HarnessSettings): string {
-  return `case "$*" in *df\\ -i*) /usr/bin/printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /tmp\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /home/sandbox\\n'; exit 0 ;; esac; /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /home/sandbox\\n'; exit 0`;
+  return `case "$*" in *\\ df\\ -i*) /usr/bin/printf 'Filesystem Inodes IUsed IFree IUse%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /tmp\\ntmpfs ${String(settings.tmpfsReportedInodes ?? 2048)} 1 ${String(settings.tmpfsReportedInodes ?? 2048)} 1%% /home/sandbox\\n'; exit 0 ;; esac; /usr/bin/printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /tmp\\ntmpfs ${String(settings.tmpfsReportedSize ?? 589_824)} 0 ${String(settings.tmpfsReportedSize ?? 589_824)} 0%% /home/sandbox\\n'; exit 0`;
 }
 
 function managementOutput(
@@ -712,9 +716,19 @@ export function scratchChecks(log: string): number {
   return log.split("\n").filter((argument) => argument === SCRATCH_CHECK_NAME).length;
 }
 
+/** How long a wait on a fake podman log polls before it fails. */
+export const FAKE_LOG_WAIT_MS = 5_000;
+
+/**
+ * The timeout for a test that waits on a fake podman log. Bun's default equals the wait's bound,
+ * so a missing record would end the test as a bare timeout, its cleanup cut short. This leaves
+ * room for setup, the wait and a cleanup that can itself wait ten seconds for scratch checks.
+ */
+export const FAKE_LOG_TEST_TIMEOUT_MS = FAKE_LOG_WAIT_MS + 15_000;
+
 /** Waits up to five seconds for a fake podman log to hold `count` scratch checks, then returns it. */
 export async function scratchChecksLogged(path: string, count: number): Promise<string> {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + FAKE_LOG_WAIT_MS;
   let log = await readOptional(path);
   while (scratchChecks(log) < count && Date.now() < deadline) {
     await Bun.sleep(20);
@@ -745,7 +759,7 @@ export async function argumentsLogged(
   count: number,
   cancel?: AbortSignal,
 ): Promise<void> {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + FAKE_LOG_WAIT_MS;
   while (Date.now() < deadline) {
     if (cancel?.aborted === true) return;
     const seen = (await readOptional(path)).split("\n").filter((line) => line === argument);

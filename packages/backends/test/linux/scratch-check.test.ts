@@ -19,6 +19,7 @@ import { WorkspaceBatchGate } from "#linux-workspace-applier";
 import { eagerOnlyMarks } from "./eager-only-marks.js";
 import {
   cleanup,
+  FAKE_LOG_TEST_TIMEOUT_MS,
   harness,
   image,
   limits,
@@ -365,28 +366,32 @@ test("createLease proves the scratch mounts once after start, before the first e
 
 // Kills: a scratch check that lands after a start returns reaching the argv log assertions about
 // other calls read, or still running when the state root is removed.
-test("a late scratch check stays out of the argv log and settles before cleanup", async () => {
-  const state = await harness({ scratchCheckDelaySeconds: 0.3 });
-  let removed = false;
-  try {
-    const workspaceRoot = join(state.root, "workspaces", leaseId);
-    await mkdir(workspaceRoot, { recursive: true });
-    await state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
-    await writeFile(state.argvLog, "");
-    expect(scratchChecks(await readFile(state.callLog, "utf8"))).toBe(0);
-    await scratchChecksLogged(state.scratchLog, 1);
-    expect(await readFile(state.argvLog, "utf8")).toBe("");
-    // A second start's check is still held by the fake when cleanup begins, and cleanup waits.
-    await state.backend.reap(leaseId);
-    const started = Date.now();
-    await cleanup(state.root);
-    removed = true;
-    expect(Date.now() - started).toBeGreaterThanOrEqual(100);
-    expect(await Bun.file(state.scratchLog).exists()).toBe(false);
-  } finally {
-    if (!removed) await cleanup(state.root);
-  }
-});
+test(
+  "a late scratch check stays out of the argv log and settles before cleanup",
+  async () => {
+    const state = await harness({ scratchCheckDelaySeconds: 0.3 });
+    let removed = false;
+    try {
+      const workspaceRoot = join(state.root, "workspaces", leaseId);
+      await mkdir(workspaceRoot, { recursive: true });
+      await state.backend.createLease({ leaseId, kind: "terminal", limits: capped, workspaceRoot });
+      await writeFile(state.argvLog, "");
+      expect(scratchChecks(await readFile(state.callLog, "utf8"))).toBe(0);
+      await scratchChecksLogged(state.scratchLog, 1);
+      expect(await readFile(state.argvLog, "utf8")).toBe("");
+      // A second start's check is still held by the fake when cleanup begins, and cleanup waits.
+      await state.backend.reap(leaseId);
+      const started = Date.now();
+      await cleanup(state.root);
+      removed = true;
+      expect(Date.now() - started).toBeGreaterThanOrEqual(100);
+      expect(await Bun.file(state.scratchLog).exists()).toBe(false);
+    } finally {
+      if (!removed) await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: a lease served after its first start found the scratch mounts wrong, or a failed lease
 // whose id can be admitted again.

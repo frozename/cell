@@ -68,6 +68,7 @@ export class InvocationBoundary {
     try {
       await this.placeRoot(args, signal, discovery, deadline, assertReady);
     } catch (cause) {
+      args.placement.failedAfterAbort = args.signal.aborted;
       throw new Error("invocation placement unavailable", { cause });
     }
   }

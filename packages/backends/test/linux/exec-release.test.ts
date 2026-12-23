@@ -7,12 +7,15 @@ import {
   type CommandResult,
   runPodmanProcess,
   SCRATCH_CHECK_NAME,
+  type StreamingCommandResult,
 } from "#linux-backend";
 
 import {
   argumentLogged,
   cleanup,
   failure,
+  FAKE_LOG_TEST_TIMEOUT_MS,
+  FAKE_LOG_WAIT_MS,
   harness,
   limits,
   rejectionReason,
@@ -57,6 +60,22 @@ function holdCommand(
       return result ?? (await runPodmanProcess(request));
     },
   };
+}
+
+/**
+ * Waits for a held command to be reached, bounded like a wait on a fake Podman log, and fails
+ * naming `what`, so a command that never runs fails inside the test, not as a bare runner timeout.
+ */
+async function reached(entered: Promise<void>, what: string): Promise<void> {
+  const expired = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    expired.reject(new Error(`${what} was never reached`));
+  }, FAKE_LOG_WAIT_MS);
+  try {
+    await Promise.race([entered, expired.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 type State = Awaited<ReturnType<typeof harness>>;
@@ -231,35 +250,39 @@ test("late direct execution failure does not retire the replacement lease", asyn
 });
 
 // Kills: a direct invocation's exit cleanup reaps a lease other than the one that launched it.
-test("late direct exit cleanup leaves the replacement lease running", async () => {
-  const state = await harness({ sleepLongGate: true });
-  const resume = join(state.root, SLEEP_LONG_RELEASE);
-  let exited: Promise<unknown> | undefined;
-  try {
-    await open(state, "check");
-    const child = await state.backend.spawnInStream({
-      ...args,
-      argv: ["sleep-long"],
-      limits: { ...limits, timeoutS: 30 },
-    });
-    exited = Promise.all([
-      new Response(child.stdout).arrayBuffer(),
-      new Response(child.stderr).arrayBuffer(),
-      child.exited,
-    ]);
-    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
-    await state.backend.releaseUnit(leaseId);
-    await open(state, "check");
-    await writeFile(resume, "");
-    expect(await rejectionReason(exited)).toBe("resolved");
-    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nstop\n");
-    expect((await state.backend.spawnIn(args)).code).toBe(0);
-  } finally {
-    await writeFile(resume, "");
-    await exited;
-    await cleanup(state.root);
-  }
-});
+test(
+  "late direct exit cleanup leaves the replacement lease running",
+  async () => {
+    const state = await harness({ sleepLongGate: true });
+    const resume = join(state.root, SLEEP_LONG_RELEASE);
+    let exited: Promise<unknown> | undefined;
+    try {
+      await open(state, "check");
+      const child = await state.backend.spawnInStream({
+        ...args,
+        argv: ["sleep-long"],
+        limits: { ...limits, timeoutS: 30 },
+      });
+      exited = Promise.all([
+        new Response(child.stdout).arrayBuffer(),
+        new Response(child.stderr).arrayBuffer(),
+        child.exited,
+      ]);
+      await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+      await state.backend.releaseUnit(leaseId);
+      await open(state, "check");
+      await writeFile(resume, "");
+      expect(await rejectionReason(exited)).toBe("resolved");
+      expect(await readFile(state.argvLog, "utf8")).not.toContain("\nstop\n");
+      expect((await state.backend.spawnIn(args)).code).toBe(0);
+    } finally {
+      await writeFile(resume, "");
+      await exited;
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: admitting another create while teardown owns the lease id.
 test("same-id create is refused during release and can be retried", async () => {
@@ -382,6 +405,63 @@ test("outstanding placement cannot cross lease generations", async () => {
   }
 });
 
+async function drained(child: Promise<StreamingCommandResult>): Promise<void> {
+  const { stdout, stderr, exited } = await child;
+  await Promise.all([
+    new Response(stdout).arrayBuffer(),
+    new Response(stderr).arrayBuffer(),
+    exited,
+  ]);
+}
+
+// Kills: failing a launched exec as a placement failure when its own caller's abort cancelled
+// discovery, or returning before the stop of its unplaced invocation is proven.
+test.each(["spawnIn", "spawnInStream"] as const)(
+  "%s returns the interrupted result when its abort cancels placement discovery",
+  async (spawn) => {
+    const inspect = holdCommand((argv) => argv.includes("{{.Id}} {{.State.Pid}}"));
+    const stop = holdCommand((argv) => argv[5] === "stop");
+    const state = await harness({
+      internals: {
+        run: (request) => (request.argv[5] === "stop" ? stop.run(request) : inspect.run(request)),
+      },
+    });
+    const abort = new AbortController();
+    let aborted: Promise<string> | undefined;
+    try {
+      await open(state);
+      const request = { ...args, limits: { ...limits, timeoutS: 30 }, signal: abort.signal };
+      let settled = false;
+      aborted = rejectionReason(
+        spawn === "spawnIn"
+          ? state.backend.spawnIn(request)
+          : drained(state.backend.spawnInStream(request)),
+      ).finally(() => {
+        settled = true;
+      });
+      await reached(inspect.entered, "the placement's unit inspect");
+      abort.abort();
+      // Without a placed leaf the stop cannot be targeted, so it is proven by a unit restart.
+      await reached(stop.entered, "the unit restart's stop");
+      await Bun.sleep(40);
+      expect(settled).toBe(false);
+      stop.resume();
+      expect(await aborted).toBe("resolved");
+      const argv = await readFile(state.argvLog, "utf8");
+      expect(argv).not.toContain('> "$leaf/cgroup.procs"');
+      expect(argv).toContain("\nstop\n");
+      expect((await state.backend.spawnIn({ ...args, execId: "after-abort" })).code).toBe(0);
+    } finally {
+      abort.abort();
+      inspect.resume();
+      stop.resume();
+      await aborted;
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
+
 // Kills: failed targeted proof releases the lease before whole-unit recovery and scratch verification settle.
 test("does not admit a launch during invocation recovery", async () => {
   const start = holdCommand((argv) => argv[5] === "start" && recovering, true);
@@ -422,44 +502,48 @@ test("does not admit a launch during invocation recovery", async () => {
 });
 
 // Kills: releasing exec admission onto the old scratch proof after whole-unit reap.
-test("an exec after whole-unit reap waits for the new scratch proof", async () => {
-  let reaping = false;
-  const proof = holdCommand((argv) => reaping && argv.at(-1) === SCRATCH_CHECK_NAME, true);
-  const stop = holdCommand((argv) => argv[5] === "stop");
-  const state = await harness({
-    internals: {
-      run: (request) => (request.argv[5] === "stop" ? stop.run(request) : proof.run(request)),
-    },
-  });
-  let reap: Promise<void> | undefined;
-  let pending: Promise<CommandResult> | undefined;
-  try {
-    await open(state, "check");
-    await argumentLogged(state.scratchLog, SCRATCH_CHECK_NAME);
-    reaping = true;
-    reap = state.backend.reap(leaseId);
-    await stop.entered;
-    expect(await rejectionReason(state.backend.spawnIn(args))).toContain("stopping or closed");
-    stop.resume();
-    await reap;
-    await proof.entered;
-    let settled = false;
-    pending = state.backend.spawnIn(args).finally(() => {
-      settled = true;
+test(
+  "an exec after whole-unit reap waits for the new scratch proof",
+  async () => {
+    let reaping = false;
+    const proof = holdCommand((argv) => reaping && argv.at(-1) === SCRATCH_CHECK_NAME, true);
+    const stop = holdCommand((argv) => argv[5] === "stop");
+    const state = await harness({
+      internals: {
+        run: (request) => (request.argv[5] === "stop" ? stop.run(request) : proof.run(request)),
+      },
     });
-    await Bun.sleep(40);
-    expect(settled).toBe(false);
-    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nexec\n");
-    proof.resume();
-    expect((await pending).code).toBe(0);
-  } finally {
-    stop.resume();
-    proof.resume();
-    await reap;
-    await pending;
-    await cleanup(state.root);
-  }
-});
+    let reap: Promise<void> | undefined;
+    let pending: Promise<CommandResult> | undefined;
+    try {
+      await open(state, "check");
+      await argumentLogged(state.scratchLog, SCRATCH_CHECK_NAME);
+      reaping = true;
+      reap = state.backend.reap(leaseId);
+      await stop.entered;
+      expect(await rejectionReason(state.backend.spawnIn(args))).toContain("stopping or closed");
+      stop.resume();
+      await reap;
+      await proof.entered;
+      let settled = false;
+      pending = state.backend.spawnIn(args).finally(() => {
+        settled = true;
+      });
+      await Bun.sleep(40);
+      expect(settled).toBe(false);
+      expect(await readFile(state.argvLog, "utf8")).not.toContain("\nexec\n");
+      proof.resume();
+      expect((await pending).code).toBe(0);
+    } finally {
+      stop.resume();
+      proof.resume();
+      await reap;
+      await pending;
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: admitting workspace sync on client exit without normal completion or a proven stop.
 test("workspace sync waits for proof after an interrupted Podman client", async () => {

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import {
   argumentLogged,
   cleanup,
+  FAKE_LOG_TEST_TIMEOUT_MS,
   harness,
   image,
   limits,
@@ -45,32 +46,36 @@ test("rejects a duplicate streaming exec id across both paths", async () => {
 });
 
 // Kills: a launched streaming invocation is accepted as stopped before cleanup proves it.
-test("proves cleanup for a launched streaming invocation", async () => {
-  const state = await harness({ delaySeconds: 1 });
-  try {
-    await state.backend.createUnit({ leaseId: "stream-stop", kind: "terminal", limits, image });
-    const stream = await state.backend.spawnInStream({
-      leaseId: "stream-stop",
-      execId: "stop",
-      argv: ["sleep-long"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      limits,
-      signal: new AbortController().signal,
-    });
-    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
-    expect(await state.backend.stopInvocation("stream-stop", "stop")).toBe("proven");
-    expect(await readFile(state.argvLog, "utf8")).toContain("cgroup.kill");
-    await Promise.all([
-      new Response(stream.stdout).arrayBuffer(),
-      new Response(stream.stderr).arrayBuffer(),
-      stream.exited,
-    ]);
-  } finally {
-    await cleanup(state.root);
-  }
-});
+test(
+  "proves cleanup for a launched streaming invocation",
+  async () => {
+    const state = await harness({ delaySeconds: 1 });
+    try {
+      await state.backend.createUnit({ leaseId: "stream-stop", kind: "terminal", limits, image });
+      const stream = await state.backend.spawnInStream({
+        leaseId: "stream-stop",
+        execId: "stop",
+        argv: ["sleep-long"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        limits,
+        signal: new AbortController().signal,
+      });
+      await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+      expect(await state.backend.stopInvocation("stream-stop", "stop")).toBe("proven");
+      expect(await readFile(state.argvLog, "utf8")).toContain("cgroup.kill");
+      await Promise.all([
+        new Response(stream.stdout).arrayBuffer(),
+        new Response(stream.stderr).arrayBuffer(),
+        stream.exited,
+      ]);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: streaming child exit discards the leaf needed to prove cleanup.
 test("marks the streaming invocation exited when its child exits", async () => {

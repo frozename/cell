@@ -9,6 +9,7 @@ import { LinuxContainerBackend } from "#linux-backend";
 
 import {
   cleanup,
+  FAKE_LOG_TEST_TIMEOUT_MS,
   harness,
   image,
   limits,
@@ -399,45 +400,51 @@ test("kills stream-holding descendants after a terminal command exits", async ()
 });
 
 // Kills: check completion returns before container descendants are reaped or destroys the multi-exec lease.
-test("restarts a check unit after exec while preserving its lease", async () => {
-  const state = await harness();
-  try {
-    await state.backend.createUnit({
-      leaseId: "unit-reap",
-      kind: "check",
-      limits,
-      image,
-    });
-    await state.backend.startUnit("unit-reap");
-    const result = await state.backend.execUnit({
-      leaseId: "unit-reap",
-      execId: "reap-inv",
-      argv: ["check"],
-      cwd: ".",
-      env: {},
-      stdin: null,
-      limits,
-      signal: new AbortController().signal,
-    });
-    expect(result.code).toBe(0);
-    // The reap stops and starts the unit; the restarted unit's scratch check follows the start.
-    const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
-    expect(argv.slice(-10)).toEqual([
-      "stop",
-      "--time",
-      "0",
-      "cell-unit-reap",
-      ...argv.slice(-6, -2),
-      "start",
-      "cell-unit-reap",
-    ]);
-    const checked = await scratchChecksLogged(state.callLog, 2);
-    expect(checked.lastIndexOf("cell-scratch-check")).toBeGreaterThan(checked.lastIndexOf("start"));
-    expect(await state.backend.killUnit("unit-reap")).toBe(true);
-  } finally {
-    await cleanup(state.root);
-  }
-});
+test(
+  "restarts a check unit after exec while preserving its lease",
+  async () => {
+    const state = await harness();
+    try {
+      await state.backend.createUnit({
+        leaseId: "unit-reap",
+        kind: "check",
+        limits,
+        image,
+      });
+      await state.backend.startUnit("unit-reap");
+      const result = await state.backend.execUnit({
+        leaseId: "unit-reap",
+        execId: "reap-inv",
+        argv: ["check"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        limits,
+        signal: new AbortController().signal,
+      });
+      expect(result.code).toBe(0);
+      // The reap stops and starts the unit; the restarted unit's scratch check follows the start.
+      const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
+      expect(argv.slice(-10)).toEqual([
+        "stop",
+        "--time",
+        "0",
+        "cell-unit-reap",
+        ...argv.slice(-6, -2),
+        "start",
+        "cell-unit-reap",
+      ]);
+      const checked = await scratchChecksLogged(state.callLog, 2);
+      expect(checked.lastIndexOf("cell-scratch-check")).toBeGreaterThan(
+        checked.lastIndexOf("start"),
+      );
+      expect(await state.backend.killUnit("unit-reap")).toBe(true);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: check cleanup can exceed its deadline while the backend returns the command result and reuses the lease.
 test("retires a check lease when bounded reap cleanup times out", async () => {
