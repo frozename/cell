@@ -1,0 +1,504 @@
+import { systemClock } from "@cell/executor";
+import { expect, spyOn, test } from "bun:test";
+
+import { InvocationBoundary } from "#linux-invocation-boundary";
+import { InvocationCgroup } from "#linux-invocation-cgroup";
+
+import { type CommandResult, commandResult, containerId } from "./invocation-cgroup-fixture.js";
+
+type Placement = Parameters<InvocationBoundary["stop"]>[0];
+type Entry = Parameters<InvocationBoundary["fence"]>[0] extends Iterable<infer T> ? T : never;
+type Leaf = NonNullable<Placement["leaf"]>;
+type Unit = Leaf["unitCgroup"];
+type Root = NonNullable<Awaited<ReturnType<InvocationCgroup["findExecRoot"]>>>;
+
+const unitCgroup: Unit = { path: "/sys/fs/cgroup/unit", containerId };
+const root: Root = { pid: 4242, startTime: "77" };
+
+/** Records every cgroup operation the boundary asks for and answers as each test sets it up. */
+class FakeCgroups extends InvocationCgroup {
+  readonly calls = { find: 0, kill: 0, place: 0, ptrace: 0, reclaim: 0, resolve: 0 };
+  readonly removed: Leaf[] = [];
+  readonly stoppedUnits: Unit[] = [];
+  /** Answers each exec root search in turn; the last answer repeats. */
+  roots: (Root | undefined)[] = [root];
+  onFind: (call: number) => void = () => undefined;
+  onPlace: () => Promise<void> = () => Promise.resolve();
+  ptrace: () => Promise<void> = () => Promise.resolve();
+  killResult: "proven" | "unproven" = "proven";
+  reclaimResult: () => Promise<boolean> = () => Promise.resolve(true);
+
+  constructor() {
+    super({ base: (argv) => ({ argv, env: {} }) });
+  }
+
+  override resolveUnitCgroup(_pid: number, id: string): Promise<Unit> {
+    this.calls.resolve += 1;
+    return Promise.resolve({ ...unitCgroup, containerId: id });
+  }
+
+  override findExecRoot(): Promise<Root | undefined> {
+    const call = this.calls.find;
+    this.calls.find += 1;
+    this.onFind(call);
+    return Promise.resolve(this.roots[Math.min(call, this.roots.length - 1)]);
+  }
+
+  override async place(leaf: Leaf): Promise<Leaf> {
+    this.calls.place += 1;
+    await this.onPlace();
+    return { unitCgroup: leaf.unitCgroup, leafName: leaf.leafName };
+  }
+
+  override async requirePtraceScope(): Promise<void> {
+    this.calls.ptrace += 1;
+    await this.ptrace();
+  }
+
+  override killAndProve(): Promise<"proven" | "unproven"> {
+    this.calls.kill += 1;
+    return Promise.resolve(this.killResult);
+  }
+
+  override remove(leaf: Leaf): Promise<void> {
+    this.removed.push(leaf);
+    return Promise.resolve();
+  }
+
+  override async removeIfEmpty(): Promise<boolean> {
+    this.calls.reclaim += 1;
+    return await this.reclaimResult();
+  }
+
+  override removeStoppedUnit(unit: Unit): Promise<void> {
+    this.stoppedUnits.push(unit);
+    return Promise.resolve();
+  }
+}
+
+interface Setup {
+  readonly boundary: InvocationBoundary;
+  readonly cgroups: FakeCgroups;
+  readonly inspects: { count: number };
+  /** The `podman inspect` answer for the unit's identity. */
+  inspect: () => Promise<CommandResult>;
+}
+
+function setup(): Setup {
+  const cgroups = new FakeCgroups();
+  const inspects = { count: 0 };
+  const state: Setup = {
+    cgroups,
+    inspects,
+    inspect: () => Promise.resolve(identity(`${containerId} 31`)),
+    boundary: new InvocationBoundary(
+      {
+        base: (argv) => ({ argv, env: {} }),
+        run: async (): Promise<CommandResult> => {
+          inspects.count += 1;
+          return await state.inspect();
+        },
+      },
+      cgroups,
+    ),
+  };
+  return state;
+}
+
+function identity(stdout: string, code = 0): CommandResult {
+  return { ...commandResult(code), stdout: new TextEncoder().encode(`${stdout}\n`) };
+}
+
+function placement(overrides: Partial<Placement> = {}): Placement {
+  return {
+    leafName: "inv-leaf",
+    cancellation: new AbortController(),
+    verified: false,
+    ...overrides,
+  };
+}
+
+const leaf: Leaf = { unitCgroup, leafName: "inv-leaf" };
+
+function placeArgs(
+  target: Placement,
+  overrides: Partial<Parameters<InvocationBoundary["place"]>[0]> = {},
+): Parameters<InvocationBoundary["place"]>[0] {
+  return {
+    container: "unit",
+    placement: target,
+    clientPid: 99,
+    clientExit: new Promise<number>(() => undefined),
+    signal: new AbortController().signal,
+    assertCurrent: () => undefined,
+    ...overrides,
+  };
+}
+
+/** The reason a placement failed: the boundary wraps every cause in one public error. */
+async function placeFailure(promise: Promise<void>): Promise<string> {
+  const error = await promise.then(
+    () => new Error("placed"),
+    (failure: unknown) => failure,
+  );
+  const cause = error instanceof Error ? error.cause : undefined;
+  return cause instanceof Error ? cause.message : String(error);
+}
+
+async function failure(promise: Promise<unknown>): Promise<string> {
+  return await promise.then(
+    () => "resolved",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+}
+
+async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return await Promise.race([
+    promise.then(
+      () => true,
+      () => true,
+    ),
+    Bun.sleep(ms).then(() => false),
+  ]);
+}
+
+/** An invocation the host never gated, such as a whole-unit one. */
+function unplaced(): Entry {
+  return { generation: Symbol("generation"), kind: "check", wasLaunched: true, state: "exited" };
+}
+
+function entry(target: Placement): Entry {
+  return {
+    generation: Symbol("generation"),
+    kind: "terminal",
+    placement: target,
+    wasLaunched: true,
+    state: "exited",
+  };
+}
+
+// Kills: never marking a successful placement verified, or not recording its leaf.
+test("a placement records its leaf and is verified once the write succeeds", async () => {
+  const { boundary, cgroups } = setup();
+  const target = placement();
+  await boundary.place(placeArgs(target));
+  expect(target).toMatchObject({ verified: true, leaf });
+  expect(target.finished).toBeInstanceOf(Promise);
+  expect(cgroups.calls).toMatchObject({ resolve: 1, place: 1 });
+});
+
+// Kills: marking a placement verified before its write succeeded.
+test("a failed placement write leaves the placement unverified", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.onPlace = (): Promise<void> => Promise.reject(new Error("write refused"));
+  const target = placement();
+  expect(await placeFailure(boundary.place(placeArgs(target)))).toBe("write refused");
+  expect(target.verified).toBe(false);
+});
+
+// Kills: completing a placement after the lease was superseded during the write.
+test("a placement superseded during its write fails", async () => {
+  const { boundary, cgroups } = setup();
+  const assertCurrent = (): void => {
+    if (cgroups.calls.place > 0) throw new Error("lease superseded");
+  };
+  const target = placement();
+  expect(await placeFailure(boundary.place(placeArgs(target, { assertCurrent })))).toBe(
+    "lease superseded",
+  );
+});
+
+// Kills: polling for the exec root of a lease that was superseded during discovery.
+test("discovery stops at a superseded lease without placing", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.roots = [undefined, root];
+  const assertCurrent = (): void => {
+    if (cgroups.calls.find > 0) throw new Error("lease superseded");
+  };
+  expect(await placeFailure(boundary.place(placeArgs(placement(), { assertCurrent })))).toBe(
+    "lease superseded",
+  );
+  expect(cgroups.calls).toMatchObject({ find: 1, place: 0 });
+});
+
+// Kills: placing after the lease was superseded as discovery returned.
+test("a lease superseded as discovery returns is never placed", async () => {
+  const { boundary, cgroups } = setup();
+  let superseded = false;
+  cgroups.onFind = (): void => {
+    superseded = true;
+  };
+  const assertCurrent = (): void => {
+    if (superseded) throw new Error("lease superseded");
+  };
+  expect(await placeFailure(boundary.place(placeArgs(placement(), { assertCurrent })))).toBe(
+    "lease superseded",
+  );
+  expect(cgroups.calls.place).toBe(0);
+});
+
+// Kills: ignoring the placement deadline while polling, which leaves only the timer to stop it.
+test("discovery stops at the placement deadline", async () => {
+  const { boundary, cgroups } = setup();
+  const now = systemClock.now.bind(systemClock);
+  let skew = 0;
+  const clock = spyOn(systemClock, "now").mockImplementation(() => now() + skew);
+  try {
+    cgroups.roots = [undefined];
+    cgroups.onFind = (): void => {
+      skew = 60_000;
+    };
+    expect(await placeFailure(boundary.place(placeArgs(placement())))).toBe(
+      "placement deadline expired",
+    );
+    expect(cgroups.calls.place).toBe(0);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+// Kills: a discovery loop that keeps polling after cancellation, a client exit, or without any
+// readiness check between polls.
+test.each(["cancellation", "client exit"] as const)(
+  "discovery stops polling after %s",
+  async (cause) => {
+    const { boundary, cgroups } = setup();
+    const target = placement();
+    const exit = Promise.withResolvers<number>();
+    cgroups.roots = [undefined];
+    cgroups.onFind = (call): void => {
+      if (call !== 1) return;
+      if (cause === "cancellation") target.cancellation.abort();
+      else exit.resolve(0);
+    };
+    const placing = boundary.place(placeArgs(target, { clientExit: exit.promise }));
+    expect(await placeFailure(placing)).toContain("cancelled");
+    const polled = cgroups.calls.find;
+    await Bun.sleep(400);
+    expect(cgroups.calls.find - polled).toBeLessThanOrEqual(1);
+    expect(cgroups.calls.place).toBe(0);
+  },
+);
+
+// Kills: a client exit that does not end discovery, so the boundary places a finished client.
+test("a client that exits during discovery is never placed", async () => {
+  const { boundary, cgroups } = setup();
+  const exit = Promise.withResolvers<number>();
+  cgroups.roots = [undefined, undefined, root];
+  cgroups.onFind = (call): void => {
+    if (call === 0) exit.resolve(0);
+  };
+  const placing = boundary.place(placeArgs(placement(), { clientExit: exit.promise }));
+  expect(await placeFailure(placing)).not.toBe("placed");
+  expect(cgroups.calls.place).toBe(0);
+});
+
+// Kills: starting discovery for a request that was already cancelled.
+test("an already cancelled placement inspects nothing", async () => {
+  const state = setup();
+  const signal = AbortSignal.abort();
+  expect(await placeFailure(state.boundary.place(placeArgs(placement(), { signal })))).not.toBe(
+    "placed",
+  );
+  expect(state.inspects.count).toBe(0);
+});
+
+// Kills: discovery that waits out a pending unit inspect after the placement was cancelled.
+test("cancellation interrupts a pending unit inspect", async () => {
+  const state = setup();
+  const held = Promise.withResolvers<CommandResult>();
+  state.inspect = (): Promise<CommandResult> => held.promise;
+  const target = placement();
+  try {
+    const placing = state.boundary.place(placeArgs(target));
+    target.cancellation.abort();
+    expect(await settledWithin(placing, 1_000)).toBe(true);
+    expect(await placeFailure(placing)).toBe("invocation discovery cancelled");
+  } finally {
+    held.resolve(identity(`${containerId} 31`));
+  }
+});
+
+// Kills: accepting a failed inspect, a non-numeric unit PID, or extra identity fields.
+test.each([
+  ["a failed inspect", identity(`${containerId} 31`, 125), "inspect invocation unit"],
+  ["a non-numeric PID", identity(`${containerId} 3x`), "invalid invocation unit identity"],
+  ["an extra field", identity(`${containerId} 31 7`), "invalid invocation unit identity"],
+] as const)("the unit lookup refuses %s", async (_label, answer, reason) => {
+  const state = setup();
+  state.inspect = (): Promise<CommandResult> => Promise.resolve(answer);
+  expect(await placeFailure(state.boundary.place(placeArgs(placement())))).toContain(reason);
+  expect(state.cgroups.calls.resolve).toBe(0);
+});
+
+// Kills: caching a failed unit lookup, which would fail every later placement in the unit.
+test("a failed unit lookup is retried by the next placement", async () => {
+  const state = setup();
+  state.inspect = (): Promise<CommandResult> => Promise.resolve(identity("", 125));
+  expect(await placeFailure(state.boundary.place(placeArgs(placement())))).toContain("inspect");
+  state.inspect = (): Promise<CommandResult> => Promise.resolve(identity(`${containerId} 31`));
+  await state.boundary.place(placeArgs(placement()));
+  expect(state.inspects.count).toBe(2);
+});
+
+// Kills: a stop that leaves an outstanding discovery running until the stop budget runs out.
+test("stop cancels an outstanding placement before proving it", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.roots = [undefined];
+  const target = placement();
+  const placing = boundary.place(placeArgs(target));
+  expect(await failure(boundary.stop(target))).toBe("invocation placement was not proven");
+  expect(target.cancellation.signal.aborted).toBe(true);
+  expect(await placeFailure(placing)).not.toBe("placed");
+});
+
+// Kills: treating a placement that never ran as a proven stop.
+test("stop refuses a placement that was never verified", async () => {
+  const { boundary, cgroups } = setup();
+  expect(await failure(boundary.stop(placement()))).toBe("invocation placement was not proven");
+  expect(cgroups.calls).toMatchObject({ kill: 0, ptrace: 0 });
+});
+
+// Kills: accepting a reclaimed leaf without the host's ptrace policy.
+test("stop of a reclaimed leaf still requires the ptrace policy", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.ptrace = (): Promise<void> => Promise.reject(new Error("ptrace scope too low"));
+  expect(await failure(boundary.stop(placement({ verified: true })))).toBe("ptrace scope too low");
+  cgroups.ptrace = (): Promise<void> => Promise.resolve();
+  expect(await failure(boundary.stop(placement({ verified: true })))).toBe("resolved");
+  expect(cgroups.calls).toMatchObject({ kill: 0, ptrace: 2 });
+});
+
+// Kills: accepting an unproven kill, or skipping the leaf removal or forgetting it after a stop.
+test("stop kills, proves and removes the leaf", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.killResult = "unproven";
+  const unproven = placement({ verified: true, leaf });
+  expect(await failure(boundary.stop(unproven))).toBe("invocation cgroup was not proven empty");
+  expect(unproven.leaf).toEqual(leaf);
+  expect(cgroups.removed).toEqual([]);
+  cgroups.killResult = "proven";
+  const proven = placement({ verified: true, leaf });
+  await boundary.stop(proven);
+  expect(cgroups.removed).toEqual([leaf]);
+  expect(proven.leaf).toBeUndefined();
+});
+
+// Kills: a stop that reads the placement before its write settled.
+test("stop waits for a placement write in progress", async () => {
+  const { boundary, cgroups } = setup();
+  const entered = Promise.withResolvers<undefined>();
+  const write = Promise.withResolvers<undefined>();
+  cgroups.onPlace = async (): Promise<void> => {
+    entered.resolve(undefined);
+    await write.promise;
+  };
+  const target = placement();
+  const placing = boundary.place(placeArgs(target));
+  await entered.promise;
+  const stopping = boundary.stop(target);
+  write.resolve(undefined);
+  await placing;
+  await stopping;
+  expect(cgroups.calls.kill).toBe(1);
+  expect(cgroups.removed).toEqual([leaf]);
+});
+
+// Kills: a stop that kills a leaf while its reclamation may still remove it.
+test("stop waits for a reclamation in progress", async () => {
+  const { boundary, cgroups } = setup();
+  const reclaimed = Promise.withResolvers<boolean>();
+  cgroups.reclaimResult = (): Promise<boolean> => reclaimed.promise;
+  const target = placement({ verified: true, leaf });
+  const reclaiming = boundary.reclaimEmpty(target);
+  const stopping = boundary.stop(target);
+  expect(await settledWithin(stopping, 100)).toBe(false);
+  reclaimed.resolve(true);
+  await reclaiming;
+  await stopping;
+  expect(target.leaf).toBeUndefined();
+  expect(cgroups.calls).toMatchObject({ kill: 0, ptrace: 1, reclaim: 1 });
+});
+
+// Kills: reclaiming the leaf of an unverified placement or of one whose stop has begun.
+test.each([
+  ["an unverified placement", (): Placement => placement({ leaf })],
+  [
+    "a placement being stopped",
+    (): Placement => {
+      const target = placement({ verified: true, leaf });
+      target.cancellation.abort();
+      return target;
+    },
+  ],
+] as const)("reclamation leaves %s alone", async (_label, make) => {
+  const { boundary, cgroups } = setup();
+  const target = make();
+  await boundary.reclaimEmpty(target);
+  expect(cgroups.calls.reclaim).toBe(0);
+  expect(target.leaf).toEqual(leaf);
+});
+
+// Kills: forgetting a leaf that was still populated, or running two reclamations of one leaf.
+test("reclamation runs once and forgets only a removed leaf", async () => {
+  const { boundary, cgroups } = setup();
+  const answer = Promise.withResolvers<boolean>();
+  cgroups.reclaimResult = (): Promise<boolean> => answer.promise;
+  const populated = placement({ verified: true, leaf });
+  const first = boundary.reclaimEmpty(populated);
+  expect(boundary.reclaimEmpty(populated)).toBe(first);
+  answer.resolve(false);
+  await first;
+  expect(populated.leaf).toEqual(leaf);
+  expect(populated.reclaiming).toBeUndefined();
+  cgroups.reclaimResult = (): Promise<boolean> => Promise.resolve(true);
+  await boundary.reclaimEmpty(populated);
+  expect(populated.leaf).toBeUndefined();
+  expect(cgroups.calls.reclaim).toBe(2);
+});
+
+// Kills: a fence that returns before an outstanding placement or reclamation settles.
+test.each(["finished", "reclaiming"] as const)("fence waits for a pending %s", async (field) => {
+  const { boundary } = setup();
+  const pending = Promise.withResolvers<undefined>();
+  const target = placement({ [field]: pending.promise });
+  const fencing = boundary.fence([entry(target), unplaced()]);
+  expect(await settledWithin(fencing, 100)).toBe(false);
+  pending.resolve(undefined);
+  expect(await failure(fencing)).toBe("resolved");
+});
+
+// Kills: accepting a placement or a reclamation that never settles within the stop budget.
+test.each([
+  ["finished", "invocation placement did not settle"],
+  ["reclaiming", "invocation leaf reclamation did not settle"],
+] as const)(
+  "fence refuses a %s promise that never settles",
+  async (field, reason) => {
+    const { boundary } = setup();
+    const target = placement({ [field]: new Promise<undefined>(() => undefined) });
+    expect(await failure(boundary.fence([entry(target)]))).toBe(reason);
+  },
+  10_000,
+);
+
+// Kills: clearing leaf records without removing the stopped units' leaves, removing one unit
+// twice, or keeping leaf records after a whole-unit reap.
+test("clearing after a reap removes each stopped unit once and forgets every leaf", async () => {
+  const { boundary, cgroups } = setup();
+  const other: Unit = { path: "/sys/fs/cgroup/other", containerId };
+  const placements = [
+    placement({ verified: true, leaf }),
+    placement({ verified: true, leaf: { unitCgroup, leafName: "second" } }),
+    placement({ verified: true, leaf: { unitCgroup: other, leafName: "third" } }),
+    placement(),
+  ];
+  await boundary.clearAfterReap(placements.map(entry));
+  expect(cgroups.stoppedUnits).toEqual([unitCgroup, other]);
+  expect(placements.map((target) => target.leaf)).toEqual([
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ]);
+});
