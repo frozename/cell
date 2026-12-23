@@ -15,6 +15,7 @@ const CONTAINER_TESTS = [
   "packages/backends/test/linux/dependency-preparer.test.ts",
   "packages/backends/test/linux/dependency-exposure.test.ts",
   "packages/backends/test/linux/invocation-cgroup.test.ts",
+  "packages/backends/test/linux/container-lifecycle.test.ts",
 ];
 
 export const fix244Container: MutantSet = {

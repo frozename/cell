@@ -19,6 +19,8 @@ const DEPENDENCY_TESTS = [
   "packages/backends/test/linux/fetch-sweep.test.ts",
   "packages/backends/test/linux/fetch-driver.test.ts",
   "packages/backends/test/linux/backend.test.ts",
+  "packages/backends/test/linux/dependency-lease-close.test.ts",
+  "packages/backends/test/linux/dependency-cache-close.test.ts",
 ];
 
 export const fix244Dependencies: MutantSet = {
@@ -213,6 +215,8 @@ export const fix244Dependencies: MutantSet = {
       replace: "",
       change: "create a fetch unit for a superseded lease",
       tests: DEPENDENCY_TESTS,
+      equivalent:
+        "the only caller, runUnit, checks termination, whose scoped fetchOpen includes the generation check, synchronously before createFetchUnit with no await between, so a superseded fetch never reaches the create check",
     },
     {
       id: "244-525",
@@ -229,6 +233,8 @@ export const fix244Dependencies: MutantSet = {
       replace: "      lifecycle.retireDependencyLease(id);",
       change: "retire a replacement lease for an old fetch",
       tests: DEPENDENCY_TESTS,
+      equivalent:
+        "the only caller, inspectStartedUnit, returns early when the generation is no longer current immediately before it retires, with no await between, so a superseded fetch never reaches the retire check",
     },
     {
       id: "244-527",
