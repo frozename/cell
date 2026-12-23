@@ -1,15 +1,23 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { constants } from "node:fs";
+import { appendFileSync, constants, fstatSync } from "node:fs";
 import { appendFile, statfs } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
-import { linuxWorkspaceFilesystem, WorkspaceFilesystem } from "#linux-workspace-fs";
+import { FilesystemSyncError } from "#linux-workspace-barrier";
+import {
+  filesystemFailure,
+  linuxWorkspaceFilesystem,
+  WorkspaceFilesystem,
+} from "#linux-workspace-fs";
 import { workspaceHelperMain } from "#linux-workspace-helper";
 import { inspectWorkspace } from "#linux-workspace-inspect";
 import { runTreeCommand, type TreeCommand } from "#linux-workspace-tree";
 
+const { errno } = osConstants;
 const darwinExclusiveRename = { symbol: "renameatx_np", flag: 0x4 }; // RENAME_EXCL
 
 function zeroSpaceFilesystem(): WorkspaceFilesystem {
@@ -26,8 +34,82 @@ function zeroSpaceFilesystem(): WorkspaceFilesystem {
   });
 }
 
+// "barrier-unsupported" models a kernel older than 5.8: no barrier, so every file is fsynced.
+const unsupportedKernel = "5.7.19";
+
+function syncFault(fs: WorkspaceFilesystem, scenario: string | undefined): void {
+  if (scenario === "barrier-failed") {
+    fs.syncBarrier = (): void => {
+      throw new FilesystemSyncError(errno.EIO);
+    };
+  }
+  if (scenario === "mount-mismatch") {
+    // The staging directory is on another mount than the workspace root.
+    let next = 0;
+    fs.mountId = (): Promise<string> => Promise.resolve(String(next++));
+  }
+}
+
+// A privileged run bypasses directory search and read permission. Refuse the way a helper
+// without DAC override is refused, so a test on a 000 directory does not depend on who runs it.
+function withoutDacOverride(fs: WorkspaceFilesystem): void {
+  const open = fs.childDirectory.bind(fs);
+  fs.childDirectory = (parent, name): number | undefined => {
+    if ((fstatSync(parent).mode & 0o111) === 0) filesystemFailure(errno.EACCES);
+    const fd = open(parent, name);
+    if (fd !== undefined && (fstatSync(fd).mode & 0o444) === 0) {
+      fs.closeFd(fd);
+      filesystemFailure(errno.EACCES);
+    }
+    return fd;
+  };
+}
+
+const tracedScenarios = new Set([
+  "trace",
+  "barrier-unsupported",
+  "mount-mismatch",
+  "unprivileged",
+  "mode-cancel",
+]);
+const unprivilegedScenarios = new Set(["unprivileged", "mode-cancel"]);
+
+function traceSyncs(fs: WorkspaceFilesystem): void {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const trace = join(dirname(path), "trace");
+  const syncFile = fs.syncFile.bind(fs);
+  const syncDirectory = fs.syncDirectory.bind(fs);
+  const syncBarrier = fs.syncBarrier.bind(fs);
+  fs.syncBarrier = (fd): void => {
+    syncBarrier(fd);
+    appendFileSync(trace, "barrier\n");
+  };
+  fs.syncFile = async (fd): Promise<void> => {
+    // The metadata the descriptor has when it is fsynced: the final mode and mtime, or
+    // the staging 0600 and the time of the last write.
+    const info = fstatSync(fd);
+    appendFileSync(join(dirname(path), "trace-modes"), `${(info.mode & 0o777).toString(8)}\n`);
+    appendFileSync(join(dirname(path), "trace-mtimes"), `${String(info.mtimeMs)}\n`);
+    await syncFile(fd);
+    await appendFile(trace, "file\n");
+  };
+  fs.syncDirectory = async (fd): Promise<void> => {
+    await syncDirectory(fd);
+    await appendFile(trace, "directory\n");
+  };
+}
+
+function instrument(fs: WorkspaceFilesystem, scenario: string | undefined): void {
+  syncFault(fs, scenario);
+  if (scenario === undefined) return;
+  if (unprivilegedScenarios.has(scenario)) withoutDacOverride(fs);
+  if (tracedScenarios.has(scenario)) traceSyncs(fs);
+}
+
 export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
   if (Bun.argv[5] === "zero-space") return zeroSpaceFilesystem();
+  const barrier = Bun.argv[5] !== "barrier-unsupported";
   const fs =
     suffix === "dylib"
       ? new WorkspaceFilesystem({
@@ -38,13 +120,15 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
           atNoFollow: 0x20,
           linkHandle: 0x200000, // O_SYMLINK
           exclusiveRename: darwinExclusiveRename,
+          // Darwin has no syncfs; this stands in so the barrier path is counted, not made durable.
+          ...(barrier ? { syncFilesystem: (): void => undefined } : {}),
           freeSpace: async (
             _parentFd,
             path,
           ): Promise<{ bavail: bigint; bsize: bigint; ffree: bigint }> =>
             await statfs(path, { bigint: true }),
         })
-      : linuxWorkspaceFilesystem();
+      : linuxWorkspaceFilesystem(barrier ? undefined : unsupportedKernel);
   const scenario = Bun.argv[5];
   if (scenario === "removal-mount" || scenario === "removal-device") {
     const open = fs.childDirectory.bind(fs);
@@ -65,21 +149,7 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
       };
     }
   }
-  if (Bun.argv[5] === "trace") {
-    const path = Bun.argv[3];
-    if (path === undefined) throw new Error("missing workspace");
-    const trace = join(dirname(path), "trace");
-    const syncFile = fs.syncFile.bind(fs);
-    const syncDirectory = fs.syncDirectory.bind(fs);
-    fs.syncFile = async (fd): Promise<void> => {
-      await syncFile(fd);
-      await appendFile(trace, "file\n");
-    };
-    fs.syncDirectory = async (fd): Promise<void> => {
-      await syncDirectory(fd);
-      await appendFile(trace, "directory\n");
-    };
-  }
+  instrument(fs, scenario);
   return fs;
 }
 
@@ -321,18 +391,30 @@ function tracedRemoval(
   });
 }
 
+// Publication input reaches EOF as soon as a directory takes its final mode, before its fsync.
+function cancelAfterMode(fs: WorkspaceFilesystem, close: () => void): void {
+  const directoryMode = fs.directoryMode.bind(fs);
+  fs.directoryMode = async (fd, mode): Promise<void> => {
+    await directoryMode(fd, mode);
+    close();
+    // One turn of the event loop lets the helper's pending publication read see the EOF.
+    await setImmediate();
+  };
+}
+
 if (import.meta.main) {
   const scenario = Bun.argv[5];
   const input =
     scenario === "record-header"
       ? recordHeaderInput()
-      : scenario?.startsWith("removal-cancel-") === true
+      : scenario?.startsWith("removal-cancel-") === true || scenario === "mode-cancel"
         ? fixtureInput()
         : undefined;
   await workspaceHelperMain(
     () => {
       const fs = portableWorkspaceFilesystem();
-      if (input !== undefined || scenario === "removal-trace")
+      if (scenario === "mode-cancel") cancelAfterMode(fs, () => input?.close());
+      else if (input !== undefined || scenario === "removal-trace")
         tracedRemoval(fs, scenario, () => input?.close());
       return fs;
     },

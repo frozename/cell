@@ -56,6 +56,21 @@ jobs:
         run: bun run typecheck
       - name: test (one process per file)
         run: bun run test
+      - name: report workspace sync fsync count on Linux (informational)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          # Counts only: timing is printed, never asserted. strace when the runner has it,
+          # otherwise the counting shim inside the test reports the sync calls.
+          test_file=packages/backends/test/linux/workspace-helper-boundary.test.ts
+          if command -v strace >/dev/null 2>&1; then
+            strace -f -c -e trace=fsync,fdatasync,syncfs -o "$RUNNER_TEMP/sync-strace.txt" \
+              bun test "$test_file" -t "2,000-file batch" 2>&1 | tee "$RUNNER_TEMP/sync-shim.txt" || true
+            { printf '### Workspace sync syscalls (2,000-file batch, strace -c)\n\n```\n'; cat "$RUNNER_TEMP/sync-strace.txt"; printf '```\n'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            bun test "$test_file" -t "2,000-file batch" 2>&1 | tee "$RUNNER_TEMP/sync-shim.txt" || true
+          fi
+          { printf '### Workspace sync calls (counting shim)\n\n```\n'; grep 'sync-count:' "$RUNNER_TEMP/sync-shim.txt" || true; printf '```\n'; } >> "$GITHUB_STEP_SUMMARY"
       - name: provision rootless Podman cgroup delegation on Linux
         if: runner.os == 'Linux'
         run: |

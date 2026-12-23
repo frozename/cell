@@ -100,6 +100,8 @@ interface WorkspaceLeaseControls {
   readonly workloadProvenStopped: () => boolean;
   readonly retire: () => void;
   readonly managedViews: () => readonly string[];
+  /** False while the lease has no container to pause. Absent means a container always exists. */
+  readonly unitCreated?: () => boolean;
   readonly command: (argv: readonly string[]) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly timeoutMs: number;
@@ -229,9 +231,13 @@ async function pausedBatch(
   const publish = async (): Promise<void> => {
     await publishBatch(controls, batch, changes, signal, guarded, progress);
   };
-  // The proof is sampled only after gate.apply owns the lease: a later exec cannot launch,
-  // and one already pending or not yet reaped makes the predicate fail closed.
-  const applied = controls.workloadProvenStopped()
+  // Both answers are sampled only after gate.apply owns the lease. A later exec cannot launch,
+  // and one already pending or not yet reaped makes workloadProvenStopped fail closed. No
+  // container is created while a batch holds the lease, and no batch starts while the first
+  // create holds the teardown queue (assertAvailable refuses it), so unitCreated holds for the
+  // whole batch and a lease without a container has none to pause.
+  const skipPause = controls.unitCreated?.() === false || controls.workloadProvenStopped();
+  const applied = skipPause
     ? publish()
     : whilePaused(
         (action) => changePause(controls, action),

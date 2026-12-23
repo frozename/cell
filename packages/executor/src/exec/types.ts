@@ -93,7 +93,10 @@ export interface ExecOptions {
 export type StructuredExecResult = Readonly<
   ({ ok: true; result: StreamResult } | { ok: false; error: DataPlaneError }) & {
     outputLimited: boolean;
-    /** A required stop failed. The lease owner must retire the slot rather than re-use it. */
+    /**
+     * A required stop failed, or the backend refused the exec because the slot must be retired.
+     * The lease owner must retire the slot rather than re-use it.
+     */
     retireSlot: boolean;
   }
 >;

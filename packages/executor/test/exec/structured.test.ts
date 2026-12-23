@@ -515,6 +515,31 @@ test("reports that a slot must be retired if a cancellation kill rejects", async
   expect(stderr).toEqual([]);
 });
 
+// Kills: reporting a spawn the backend refused because the slot must be retired as a plain
+// unavailable exec, so the lease owner keeps a slot the backend will no longer run, and reuses it.
+test.each([
+  ["slot must be retired: backend diagnostic", true],
+  ["backend diagnostic", false],
+] as const)("a spawn rejected with %p asks to retire the slot: %p", async (message, retireSlot) => {
+  const { options, unit, stderr } = fixture({}, "terminal");
+  unit.spawnFailure = new Error(message);
+  expect(await runStructuredExec(options)).toEqual(refused(unavailable, { retireSlot }));
+  expect(stderr).toEqual([]);
+});
+
+// Kills: dropping the backend's demand to retire the slot when a cancellation lands while the
+// failed exec's own stop is still running, so the cancellation code alone is reported.
+test("a cancellation after a spawn rejected for retirement still asks to retire the slot", async () => {
+  const { options, unit, abort } = fixture({}, "terminal");
+  unit.spawnFailure = new Error("slot must be retired: backend diagnostic");
+  unit.stallGroupKill = true;
+  const result = runStructuredExec(options);
+  while (unit.kills.length === 0) await Bun.sleep(0);
+  abort.abort("preempted");
+  unit.killingGroup.resolve(undefined);
+  expect(await result).toEqual(refused(preempted, { retireSlot: true }));
+});
+
 // Kills: silently clamping an over-grant timeout or output cap and starting anyway.
 test.each([{ timeoutS: 11 }, { outputMaxBytes: 1001 }])(
   "refuses the over-grant request %j",

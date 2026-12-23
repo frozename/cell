@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import {
   argumentLogged,
@@ -9,6 +10,7 @@ import {
   rejectionReason,
   SLEEP_LONG_ENTERED,
 } from "./harness.js";
+import { PLACEMENT_HOLD } from "./invocation-fixture.js";
 
 // The backend deadline runs the same cleanup an abort does, so these tests keep it far beyond
 // the fake's delay: only the abort signal can stop the exec early.
@@ -59,12 +61,14 @@ async function abortOnceLaunched(
 
 // Kills: the abort signal is not passed to the subprocess, so the exec runs to completion and only
 // the afterExit cleanup (or the backend deadline) stops it; or an abort kills earlier terminal
-// work or omits leaf removal after proving the stop.
+// work, kills a placement write that has already released the workload (leaving a leaf the stop
+// cannot prove, so the whole unit restarts), or omits leaf removal after proving the stop.
 test(
   "stops only the aborted invocation for terminal units",
   async () => {
     const state = await harness({ sleepLongGate: true });
     try {
+      await writeFile(join(state.root, PLACEMENT_HOLD), "");
       await state.backend.createUnit({
         leaseId: "unit-abort",
         kind: "terminal",
@@ -84,6 +88,9 @@ test(
         signal: abort.signal,
       });
       await abortOnceLaunched(state.argvLog, abort, execution);
+      // The workload runs as soon as its cgroup write lands, before the placement command exits, so
+      // the abort lands while that command is still running; it finishes only after the abort.
+      await rm(join(state.root, PLACEMENT_HOLD));
       const result = await execution;
       // The fake prints after its delay: output means the exec ran to completion, not that it was aborted.
       expect(result.timedOut).toBe(false);

@@ -97,6 +97,17 @@ function sample(totalS: number): RunSample {
   };
 }
 
+// Kills: ignoring the lifecycle count of an opted-in lazy backend, or hard-coding the default.
+test("overhead report subtracts the lifecycle count the backend pays", () => {
+  const baseline = { cycleS: 0.2, execS: 0.1 };
+  const host = { parallelism: 4, podman: "podman version fixture" };
+  const runs = Array.from({ length: 12 }, () => sample(0.875));
+  const lazy = overheadReport(runs, baseline, host, 1);
+  expect(lazy.baseline.lifecyclesPerRun).toBe(1);
+  expect(lazy.cellOverheadP50S).toBe(0.575);
+  expect(overheadReport(runs, baseline, host).cellOverheadP50S).toBe(0.375);
+});
+
 // Kills: retaining either warm-up, subtracting only one lifecycle, using the CI threshold as either production gate, or gating p90 on the p50 sample.
 test("overhead report uses ten steady-state samples and two Podman lifecycles", () => {
   const baseline = { cycleS: 0.2, execS: 0.1 };
