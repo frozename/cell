@@ -1,8 +1,7 @@
 import type { MutantSet } from "./types.js";
 
 // #262 moved the placement waits of 244-201 and 244-230 behind directPlacement and a callback,
-// and made the launch check of 244-236 refuse an aborted exec of every kind, which leaves 244-205
-// equivalent.
+// and made the launch check of 244-236 refuse an aborted exec of every kind.
 const EXEC = "packages/backends/src/linux/executions.ts";
 const ENV_FILE = "packages/backends/src/linux/exec-env-file.ts";
 
@@ -22,6 +21,7 @@ const EXEC_TESTS = [
   "packages/backends/test/linux/workspace-applier.test.ts",
   "packages/backends/test/linux/exec-teardown.test.ts",
   "packages/backends/test/linux/exec-sweep.test.ts",
+  "packages/backends/test/linux/lease-spawn-refusal.test.ts",
 ];
 
 export const fix244Executions: MutantSet = {
@@ -52,8 +52,6 @@ export const fix244Executions: MutantSet = {
       replace: "    const args = { ...options, leaseId };",
       change: "prepare a lease spawn after the handle closed",
       tests: EXEC_TESTS,
-      equivalent:
-        "a handle closes by starting its release, which marks the lease's teardown busy at once, or after its generation is gone or replaced, so preparation refuses at assertExecutionOpen before it registers anything",
     },
     {
       id: "244-204",
@@ -62,8 +60,6 @@ export const fix244Executions: MutantSet = {
       replace: "    try {\n      // The executor proves the stop itself",
       change: "launch a lease spawn after the handle closed during preparation",
       tests: EXEC_TESTS,
-      equivalent:
-        "the release that closes a handle cancels every pending invocation, and a handle of a replaced generation fails the generation check, so launch refuses at assertPending either way",
     },
     {
       id: "244-205",
@@ -72,8 +68,6 @@ export const fix244Executions: MutantSet = {
       replace: "      this.launch(leaseId, invocation, args.signal);",
       change: "launch a lease spawn whose request was aborted",
       tests: EXEC_TESTS,
-      equivalent:
-        "since #262 launch refuses an aborted request itself, with the same error and no await between the two checks, so the spawn is refused and its invocation failed either way; only a gate that turned busy in that same instant would name its own refusal first",
     },
     {
       id: "244-206",

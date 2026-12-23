@@ -361,13 +361,16 @@ test("rejects a symlink escape, an absent workspace and a file before Podman", a
   }
 });
 
-// Kills: a released handle remains usable or concurrent cleanup issues two removals.
+// Kills: a released handle remains usable, a spawn on it is refused by the lease teardown rather
+// than the handle's own closed check, or concurrent cleanup issues two removals.
 test("closes the lease and shares concurrent release", async () => {
   const state = await harness();
   try {
     const unit = await createLease(state, "terminal");
     await Promise.all([unit.cleanup(), unit.cleanup()]);
-    expect(await rejectionReason(unit.spawn(spawnOptions()))).toContain("closed");
+    expect(await rejectionReason(unit.spawn(spawnOptions()))).toBe(
+      "Error: isolation lease is closed",
+    );
     expect(await rejectionReason(unit.kill(execId))).toContain("closed");
     const log = await podmanArgs(state);
     expect(log.match(/\nrm\n/g)).toHaveLength(1);
