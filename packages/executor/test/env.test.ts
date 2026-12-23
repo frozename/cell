@@ -1,6 +1,8 @@
-import { InvalidRootError, readEnv, resolveRoot } from "@cell/executor";
+import { readEnv, resolveRoot } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+
+import { InvalidRootError } from "../src/env.js";
 
 // Kills: resolveRoot ignoring CELL_ROOT and writing under the operator's real home.
 test("uses an absolute CELL_ROOT as the state root", () => {
