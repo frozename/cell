@@ -1,6 +1,8 @@
 # Linux helper spawn cost: decision note
 
-Status: measuring. No persistent helper or batching is built until the CI numbers below meet the criteria.
+Status: instrumentation only. This note says what is measured and how to read it. It holds no numbers and no
+decision yet: both are recorded here from the first Linux CI runs after the instrumentation lands, as described
+in [Recording the decision](#recording-the-decision). Until then no persistent helper or batching is built.
 
 ## Question
 
@@ -10,11 +12,30 @@ Every Linux helper action (`workspace` and `dependency`) starts a new process th
 `podman` prefix). Each `argv()` call first re-checks the pinned executable and script identity. How much of
 an action is spent on that, on starting the process, and on waiting for the helper to finish?
 
-## Method
+## What is measured
 
-There is no separate benchmark. The numbers come from the launches the real rootless Podman backend suite
-(`packages/backends/test/linux-real`) already makes, through the production launch path: the real
-`LinuxBackend`, the real helpers, real fixtures and the real `podman unshare`.
+Two sources write timing lines, both through the production launch path: the real `LinuxContainerBackend`,
+the real helpers and the real `podman unshare`.
+
+- **The spawn benchmark** (`packages/backends/test/linux-real/helper-spawn-bench.test.ts`) is the decision
+  data. It builds a compiled host whose backend names the host's own image as `helperEntry` (`entry-compiled`)
+  and calls `/usr/bin/podman` directly, with no wrapper. The host runs 5 warm-up rounds and then 30 measured
+  rounds, one launch at a time and nothing else in the host. Each round is `workspace pending` (no marker to
+  find), `measure-tree` (an empty tree), then `sweep` and `clear` (an empty stage, no marker). The host writes
+  a marker line between warm-up and measurement. The test asserts exactly 30 measured launches per action, all
+  `entry-compiled` with exit status 0, and copies only the measured lines to the suite's stderr, labelled
+  `"provenance":"benchmark"`.
+- **The suite** (every other test in `packages/backends/test/linux-real`) is context only. Its in-process
+  fixtures configure no `helperEntry`, so these launches are `source`. They are whatever the suite happens to
+  launch: some go through test Podman wrappers, some are rejected, timed out or killed on purpose, and they run
+  between other tests' work. Their lines carry no label, and the report shows them as `suite`. They show which
+  actions exist and what each costs next to the others, never the decision.
+
+The compiled lifecycle test (`helper-entry-compiled.test.ts`) runs its host through a logging Podman wrapper
+for its command assertions. It does not turn timings on, so the wrapper's start-up and logging never reach the
+report. No test runs a bundled host against real Podman, so there are no `entry-script` rows.
+
+## The timing line
 
 `CELL_HELPER_TIMINGS=1` turns on the opt-in instrumentation (`packages/backends/src/linux/helper-timing.ts`).
 Unset, the default, nothing is installed: `createHelperLauncher` returns the launcher it always did and the
@@ -23,7 +44,7 @@ allocates no closure and enters no timing code. Set, every helper launch writes 
 process exits:
 
 ```
-HELPER_TIMING_JSON {"kind":"workspace","action":"pending","mode":"entry-compiled","identityCheckMs":0.03,"processStartMs":0.2,"firstByteMs":null,"postExitFirstByteMs":null,"exitMs":36}
+HELPER_TIMING_JSON {"kind":"workspace","action":"pending","mode":"entry-compiled","identityCheckMs":0.03,"processStartMs":0.2,"firstByteMs":null,"postExitFirstByteMs":null,"exitMs":36,"exitCode":0}
 ```
 
 | Field                 | From             | To                                                                                 |
@@ -33,6 +54,10 @@ HELPER_TIMING_JSON {"kind":"workspace","action":"pending","mode":"entry-compiled
 | `firstByteMs`         | `Bun.spawn` call | first byte on the helper's stdout; null if none before the exit                    |
 | `postExitFirstByteMs` | `Bun.spawn` call | first byte read only after the exit (a child still holding stdout); null otherwise |
 | `exitMs`              | `Bun.spawn` call | helper process exit (`podman unshare` and the helper inside it)                    |
+
+`exitCode` is what the process's `exited` resolved with: the exit status, or 128 plus the signal number for a
+helper killed by a signal. It labels the outcome without judging it, since success is per action. The backend
+never writes `provenance`; the benchmark test adds it to the lines it copies.
 
 `mode` says how the helper was started; `createHelperLauncher` sets it from the backend's `helperEntry`:
 
@@ -48,55 +73,33 @@ comes before it). When an identical argv is pending more than once the spawn tak
 argv built for a launch that never spawned (aborted, or rejected before the spawn) expires after 10 s. The
 caller gets the same process back with its stdout wrapped in a stream that is read only when the caller reads
 (high-water mark 0) and passes every chunk through, so the bytes, the backpressure and the caller's output cap
-are unchanged. There is no second reader draining the pipe; the first byte is the first
-non-empty chunk the caller's own read receives. A byte the caller reads before the exit is `firstByteMs`; one
-read only after the exit is `postExitFirstByteMs` (reported once, within 50 ms of the exit, or at the end of
-stdout), and never counts as start-up. A byte written before the exit but read just after it lands in the
-post-exit field, so a row with a post-exit count is not a clean first-byte row.
+are unchanged. There is no second reader draining the pipe; the first byte is the first non-empty chunk the
+caller's own read receives. A byte the caller reads before the exit is `firstByteMs`; one read only after the
+exit is `postExitFirstByteMs` (reported once, within 50 ms of the exit, or at the end of stdout), and never
+counts as start-up. A byte written before the exit but read just after it lands in the post-exit field, so a
+row with a post-exit count is not a clean first-byte row.
 
-Where the suite's launches come from: its in-process backend fixtures configure no `helperEntry`, so their
-launches are `source`. The `entry-compiled` launches come from the compiled-host test
-(`test/linux-real/helper-entry-compiled.test.ts`), which runs a compiled host through a lease and a dependency
-fetch: it passes `CELL_HELPER_TIMINGS` on to the host when the suite has it, and copies the host's timing lines
-from the host's captured stderr to the suite's stderr. No test runs a bundled host against real Podman, so
-there are no `entry-script` rows.
+## CI wiring
 
 In CI the `test rootless Podman backend on Linux` step, and only that step, sets `CELL_HELPER_TIMINGS=1` and
 copies the suite's stderr to the raw log `$RUNNER_TEMP/helper-timings-raw/stderr.log` with `tee`. The capture is
 best-effort: if the log cannot be created or written, stderr still reaches the job log and the suite's result is
-unaffected. The step's exit status is the suite's own (read from `PIPESTATUS`, not from `tee`), so a failing
-test still fails the step and the job and a passing one passes. Two steps that cannot fail the job follow it:
+unaffected. The step's exit status is the suite's own: errexit is off for the capture pipeline only, the suite's
+status is read from `PIPESTATUS` right after it and the step exits with it, so neither a failing suite nor a
+failing capture (the pipeline's status under `pipefail`) can end the step with another status. A failing test
+still fails the step and the job, and a passing one passes. Two steps that cannot fail the job follow it:
 
 - `report helper spawn timings on Linux` (`continue-on-error`, `timeout-minutes: 5`) runs
-  `scripts/helper-timing-report.ts`, which groups the lines per helper kind, action and mode and writes
-  `helper-timings.md` and `helper-timings.json` in `$RUNNER_TEMP/helper-timings`, with count, p50 and p90 (nearest
-  rank) for the four phases, the number of launches behind the first-byte percentiles (`first byte n`) and the
-  number whose only first byte came after the exit (`post-exit`), and appends the Markdown to the job summary.
-  It accepts only lines whose action is a short kebab-case name and whose mode is one of the three above.
+  `scripts/helper-timing-report.ts`, which writes `helper-timings.md` and `helper-timings.json` in
+  `$RUNNER_TEMP/helper-timings` and appends the Markdown to the job summary. It accepts only lines whose action
+  is a short kebab-case name, whose mode is one of the three above, whose exit status is an integer from 0 to
+  255 and whose provenance, if any, is `benchmark`.
 - `upload helper spawn timings` (`continue-on-error`, `timeout-minutes: 5`) uploads exactly those two generated
   files as the `helper-timings` artifact; the raw stderr log can hold workspace paths and diagnostics, lives in
   a different directory and is never uploaded, so an artifact-service error cannot fail the job either.
 
-The job's `timeout-minutes: 30` is unchanged: the suite runs the same tests, and the extra steps are bounded by
-their own five minutes.
-
-What this measures and does not:
-
-- The sample is whatever the suite happens to launch. Actions the suite never launches have no row, and a
-  row's `count` says how thin it is. The table is a sample of real use, not a fixed number of launches per
-  action, and the suite runs the helpers while other tests are running, so absolute values are noisy; compare
-  rows from the same run and judge across several runs.
-- The modes differ in what a launch pays. A `source` launch transpiles the helper source every time, which a
-  compiled host never does, and its `identityCheckMs` is argv assembly only. The `entry-compiled` rows come
-  from one test's lifecycle, so they hold a handful of launches per run; quote the count with every number.
-- The first byte means different things per action and only some of them are protocol markers. `apply` and
-  `publish` (workspace) write the staging-ready byte after the upload is staged; `inspect`, `revalidate`,
-  `measure-tree`, and dependency `inputs` and `publish` write their result after a walk; the rest write
-  nothing (`firstByteMs` null, shown as `-`, with `first byte n` 0). No first byte is a pure start-up signal.
-  Before quoting a first-byte figure, compare `first byte n` and `post-exit` with `count`: a row with a
-  non-zero `post-exit` is not a clean first-byte row, and a figure resting on a few launches is not
-  representative.
-- `exitMs` includes the action's own work. Only the no-work actions give the start-up floor.
+The job's `timeout-minutes: 30` is unchanged: the benchmark adds one test of about ten seconds, the host build
+included, and the extra steps are bounded by their own five minutes.
 
 ## Reading the report
 
@@ -118,36 +121,37 @@ Milliseconds; percentiles are nearest rank.
 | `post-exit`                        | launches whose only first byte came after the exit                                                                |
 | `exit p50`, `exit p90`             | `exitMs`                                                                                                          |
 
+- A run whose benchmark rows are not all `yes` did not run the benchmark as designed, and its test should have
+  failed: read that run's log, not its rows.
+- In the benchmark only `measure-tree` writes a result. Its first byte comes after the helper's mount check and
+  `find` child on an empty tree: the floor for the first protocol byte of an action that walks, not start-up.
+  `pending`, `sweep` and `clear` write nothing (`first byte n` 0). In suite rows, `apply` and `publish`
+  (workspace) write the staging-ready byte after the upload is staged, `inspect`, `revalidate`, `measure-tree`
+  and dependency `inputs` and `publish` write their result after a walk, and the rest write nothing. Compare
+  `first byte n` and `post-exit` with `count` before quoting a first-byte figure.
+- `exitMs` includes the action's own work. Only the no-work actions give the start-up floor.
+
 ## Criteria for a persistent helper or batching
 
-Decide from the CI table, across at least three CI runs, one mode at a time. A compiled host pays what the
-`entry-compiled` rows show, so judge compiled-helper cost from those rows. A `source` row is what a host run
-from source without `helperEntry` pays, never a stand-in for a compiled one: if a run has no `entry-compiled`
-row for an action a criterion needs, say so instead of reading the `source` row.
+Decide from the decision rows (`decision` `yes`) of at least three CI runs. They are `entry-compiled`, which is
+what a compiled host pays. The start-up floor is `pending` and `clear`: each checks or removes one marker and
+does nothing else. `sweep` is near the floor on the benchmark's empty stage, but in real use it walks and removes
+stage residue, so it is not part of the floor; `measure-tree` runs two child processes, so it is not either.
 
-Separate start-up cost from per-action work: the start-up cost is what every launch pays whatever it does, so
-read it only from the actions that do almost nothing after the helper starts, the no-work actions
-`workspace pending` and `clear` (each checks or removes one marker). `workspace sweep` is not one of them: it
-can walk and remove many entries, so its `exitMs` is work, not start-up, and it is excluded from the baseline.
-Everything else includes real work in its `exitMs` and `firstByteMs`.
-
-1. **Start-up is slow**: for the no-work actions, `exitMs` p50 minus `processStartMs` p50 is at least 50 ms.
-   That gap is the runtime and Podman `unshare` start-up, since the helper then does almost nothing. Do not
-   read start-up from a first byte: `measure-tree`, `inspect`, `inputs` and the like write it only after the
-   mount check and the tree walk.
-2. **Launch dominates a lease**: the no-work `exitMs` p50 is at least 25 ms and, multiplied by the launches a
-   lease issues on its hot path, adds up to at least 10% of the end-to-end lease overhead in the
+1. **Start-up is slow**: for `pending` and `clear`, `exit p50` minus `start p50` is at least 50 ms. That gap is
+   the runtime and Podman `unshare` start-up, since the helper then does almost nothing.
+2. **Launch dominates a lease**: the `pending` and `clear` `exit p50` is at least 25 ms and, multiplied by the
+   launches a lease issues on its hot path, adds up to at least 10% of the end-to-end lease overhead in the
    `End-to-end overhead` job summary.
-3. **Identity check matters**: read `identityCheckMs` only from `entry-compiled` and `entry-script` rows. A
-   host configured with `helperEntry` re-checks the pinned executable (and script) with a `stat` on every
-   `argv()` call. A `source` launch never re-checks identity per call: its `identityCheckMs` is only argv
-   assembly, near zero by construction, and says nothing about the cost of the check. The criterion holds when
-   `identityCheckMs` p90 is at least 1 ms, or at least 5% of `processStartMs` p50, for any entry-mode row. If
-   so, cache the check only under a stated condition (for example, unchanged `dev`, `ino`, `size` and `mtime`)
-   and fall back to the full check otherwise.
-4. **A per-action cost, not start-up**: an action whose `exitMs` p50 exceeds the no-work floor by a wide margin
-   is doing work (an upload, a tree walk, a dependency walk). That is a cost of the action. Judge it against
-   that work, for example the size of the tree it walks, and do not count it toward a persistent helper.
+3. **Identity check matters**: `identity p90` is at least 1 ms, or at least 5% of `start p50`, in any decision
+   row. A host configured with `helperEntry` re-checks the pinned executable (and script) with a `stat` on every
+   `argv()` call; a `source` launch never does, so suite rows say nothing about the check. If the criterion
+   holds, cache the check only under a stated condition (for example, unchanged `dev`, `ino`, `size` and
+   `mtime`) and fall back to the full check otherwise.
+4. **A per-action cost, not start-up**: compare a suite row with the same run's suite `source` rows for
+   `pending` and `clear`, not with the benchmark, because a `source` launch also transpiles the helper. An action
+   well above that floor is doing work (an upload, a tree walk, a dependency walk). Judge it against that work,
+   for example the size of the tree it walks, and do not count it toward a persistent helper.
 
 If none of 1 to 3 holds, record the numbers here and close the question. If one holds, batching adjacent actions
 into one launch is preferred over a persistent helper, because a launch per action keeps process cleanup,
@@ -155,3 +159,13 @@ workspace isolation and the durability and quota checks exactly as they are toda
 own ADR covering how a stuck or abandoned helper is killed, how it is bound to one lease, and how the pinned
 identity is re-proven, and no design may skip the pinned identity check without checking the condition that
 makes skipping safe.
+
+## Recording the decision
+
+The change that added this note is instrumentation only. The decision is a later step on the same issue:
+
+1. Take the `Helper spawn cost` table from the job summary (or the `helper-timings` artifact) of at least three
+   Linux CI runs on `main` after the instrumentation lands.
+2. Add a `CI numbers` section here with each run's decision rows and a link to the run they came from.
+3. State, with those numbers, which of criteria 1 to 3 hold, and either close the question or name the
+   follow-up: batching first, a persistent helper only with its ADR.
