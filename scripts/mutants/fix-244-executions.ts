@@ -14,19 +14,8 @@ const EXEC_TESTS = [
   "packages/backends/test/linux/exec-env.test.ts",
   "packages/backends/test/linux/create-lease.test.ts",
   "packages/backends/test/linux/reap-timings.test.ts",
-];
-const EXEC_WIDE_TESTS = [
-  "packages/backends/test/linux/invocation.test.ts",
-  "packages/backends/test/linux/exec-release.test.ts",
-  "packages/backends/test/linux/exec-exit-proof.test.ts",
-  "packages/backends/test/linux/streaming-invocation.test.ts",
-  "packages/backends/test/linux/abort-cleanup.test.ts",
-  "packages/backends/test/linux/scratch-barrier.test.ts",
-  "packages/backends/test/linux/direct-exec-quota.test.ts",
-  "packages/backends/test/linux/exec-env.test.ts",
   "packages/backends/test/linux/backend.test.ts",
   "packages/backends/test/linux/streaming.test.ts",
-  "packages/backends/test/linux/create-lease.test.ts",
 ];
 
 export const fix244Executions: MutantSet = {
@@ -118,7 +107,7 @@ export const fix244Executions: MutantSet = {
       replace:
         "      (await this.deps.workspaceQuotaBreached(leaseId, budget, code)) &&\n      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation)\n",
       change: "measure quota for a superseded generation",
-      tests: EXEC_WIDE_TESTS,
+      tests: EXEC_TESTS,
       equivalent:
         "a replaced generation never becomes current again, so the check after the measurement refuses every case this one does; this one only skips a measurement whose result is then discarded",
     },
@@ -128,7 +117,7 @@ export const fix244Executions: MutantSet = {
       find: "      (await this.deps.workspaceQuotaBreached(leaseId, budget, code)) &&\n      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation)\n",
       replace: "      (await this.deps.workspaceQuotaBreached(leaseId, budget, code))\n",
       change: "report a quota breach for a generation replaced during the measurement",
-      tests: EXEC_WIDE_TESTS,
+      tests: EXEC_TESTS,
     },
     {
       id: "244-212",
@@ -477,7 +466,7 @@ export const fix244Executions: MutantSet = {
       find: "    invocation.collected = true;\n",
       replace: "",
       change: "never release the workspace gate after a confirmed exit",
-      tests: EXEC_WIDE_TESTS,
+      tests: EXEC_TESTS,
     },
   ],
 };
