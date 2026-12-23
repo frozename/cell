@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execPath, kill } from "node:process";
 
 import type { Mutant, MutantSet } from "../scripts/mutants/types.js";
 
@@ -28,6 +29,44 @@ const TEST = [
   "});",
   "",
 ].join("\n");
+
+// A test that records its pid and outlives any signal the pass gets while it runs.
+const SLOW_TEST = [
+  'import { test } from "bun:test";',
+  'import { writeFile } from "node:fs/promises";',
+  'import { pid } from "node:process";',
+  'test("slow", async () => {',
+  '  await writeFile("scratch/test.pid", String(pid));',
+  "  await Bun.sleep(60_000);",
+  "}, 120_000);",
+  "",
+].join("\n");
+
+const RUNNER = join(import.meta.dir, "../scripts/mutation-pass.ts");
+const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
+
+async function readWhenWritten(path: string): Promise<string> {
+  const deadline = Date.now() + 60_000;
+  let text = "";
+  while (text === "" && Date.now() < deadline) {
+    await Bun.sleep(50);
+    text = await readFile(path, "utf8").catch(() => "");
+  }
+  return text;
+}
+
+async function exitedWithin(pid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    try {
+      kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(50);
+  }
+  return false;
+}
 
 function base(overrides: Partial<Mutant>): Mutant {
   return {
@@ -105,6 +144,38 @@ test("a failing test kills a mutant, a passing one lets it survive, and the file
     expect(await readFile(path, "utf8")).toBe(SOURCE);
   });
 });
+
+// Kills: leaving the mutation in the tree, or its test run alive, when the pass is stopped by a
+// signal other than an interrupt from the terminal.
+test.each(Object.keys(SIGNAL_EXIT) as (keyof typeof SIGNAL_EXIT)[])(
+  "a pass stopped by %s restores the file and stops the test run",
+  async (signal) => {
+    await inFixture(async (options) => {
+      await writeFile(join(options.root, "slow.test.ts"), SLOW_TEST);
+      const mutant = JSON.stringify(base({ tests: ["slow.test.ts"] }));
+      const driver = [
+        `import { restoreOnSignal, runMutant } from ${JSON.stringify(RUNNER)};`,
+        "restoreOnSignal();",
+        `await runMutant("#1", ${mutant}, ${JSON.stringify(options)});`,
+        "",
+      ].join("\n");
+      await writeFile(join(options.root, "driver.ts"), driver);
+      const pass = Bun.spawn([execPath, join(options.root, "driver.ts")], {
+        cwd: options.root,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const testPid = Number(await readWhenWritten(join(options.scratch, "test.pid")));
+      expect(await readFile(join(options.root, "src/value.ts"), "utf8")).not.toBe(SOURCE);
+      pass.kill(signal);
+      expect(await pass.exited).toBe(SIGNAL_EXIT[signal]);
+      expect(await readFile(join(options.root, "src/value.ts"), "utf8")).toBe(SOURCE);
+      expect(await exitedWithin(testPid, 10_000)).toBe(true);
+    });
+  },
+  120_000,
+);
 
 // Kills: running a stale, unparsable, Linux-only or equivalent mutant, or editing the file for one.
 test("stale, invalid, Linux-only and equivalent mutants are recorded without a run", async () => {

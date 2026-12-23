@@ -3,6 +3,8 @@
 // Applies one mutant at a time to the working tree, runs the bun tests named for it, records
 // killed (the tests failed) or survived (they passed), and restores the file before the next
 // one. Run it on a clean tree: a mutant edits a tracked file in place for the length of its run.
+import type { Subprocess } from "bun";
+
 import { writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -79,6 +81,9 @@ export function failedTests(output: string): string[] {
     .map((line) => line.slice("(fail) ".length).replace(/ \[[\d.]+m?s\]$/, ""));
 }
 
+/** The test run of the mutant being run, so a signal can stop it with the pass. */
+let activeRun: Subprocess | undefined;
+
 export async function runTests(
   cwd: string,
   tests: readonly string[],
@@ -96,7 +101,13 @@ export async function runTests(
     timeout: options.timeoutMs,
     killSignal: "SIGKILL",
   });
-  const code = await proc.exited;
+  activeRun = proc;
+  let code: number;
+  try {
+    code = await proc.exited;
+  } finally {
+    activeRun = undefined;
+  }
   const output = await readFile(log, "utf8").catch(() => "");
   if (options.verbose) process.stderr.write(output);
   return { code, timedOut: proc.signalCode === "SIGKILL", failed: failedTests(output) };
@@ -286,6 +297,22 @@ async function listSets(root: string, sets: readonly MutantSet[]): Promise<boole
   return broken === 0;
 }
 
+const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
+
+/**
+ * Puts the mutated file back and stops its test run when the pass is interrupted, hung up on or
+ * terminated (a job timeout sends SIGTERM), so no signal but SIGKILL leaves a mutation behind.
+ */
+export function restoreOnSignal(): void {
+  for (const [signal, code] of Object.entries(SIGNAL_EXIT)) {
+    process.on(signal, () => {
+      activeRun?.kill("SIGKILL");
+      if (pendingRestore !== undefined) writeFileSync(pendingRestore.path, pendingRestore.original);
+      process.exit(code);
+    });
+  }
+}
+
 async function main(): Promise<void> {
   const root = join(import.meta.dir, "..");
   await assertPinnedBun(root);
@@ -295,10 +322,7 @@ async function main(): Promise<void> {
     if (!(await listSets(root, sets))) process.exit(1);
     return;
   }
-  process.on("SIGINT", () => {
-    if (pendingRestore !== undefined) writeFileSync(pendingRestore.path, pendingRestore.original);
-    process.exit(130);
-  });
+  restoreOnSignal();
   const scratch = await mkdtemp(join(tmpdir(), "cell-mutation-pass-"));
   let results: MutantResult[];
   try {
