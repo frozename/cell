@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -63,6 +63,17 @@ function holdScratch(): {
       return result;
     },
   };
+}
+
+/** Retries a workspace sync until it is admitted or `ms` pass, and returns the last outcome. */
+async function admittedWithin(sync: () => Promise<string>, ms: number): Promise<string> {
+  const deadline = Date.now() + ms;
+  let outcome = await sync();
+  while (outcome !== "resolved" && Date.now() < deadline) {
+    await Bun.sleep(20);
+    outcome = await sync();
+  }
+  return outcome;
 }
 
 // Kills: treating Podman's own failure statuses, a negative or a signal status, or a timed-out
@@ -182,6 +193,31 @@ test("workspace sync stays refused after an exec whose caller aborted", async ()
     expect(await rejectionReason(applier.removeEntries(["old"]))).toContain(
       "invocation is running",
     );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a workspace sync check that never retries reclaiming an interrupted invocation's leaf,
+// which keeps sync refused after the workload has finished on its own.
+test("workspace sync is admitted once an interrupted invocation's leaf empties", async () => {
+  const state = await harness({
+    workspaceSync: true,
+    internals: { run: execResult({ code: 137 }) },
+  });
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    const sync = (): Promise<string> => rejectionReason(applier.removeEntries(["old"]));
+    expect((await state.backend.spawnIn(args)).code).toBe(137);
+    expect(await sync()).toContain("invocation is running");
+    const leaves = join(state.root, "invocation-leaves");
+    const [leaf] = await readdir(leaves);
+    if (leaf === undefined) throw new Error("expected the invocation's leaf");
+    await writeFile(join(leaves, leaf, "events"), "populated 0\n");
+    expect(await admittedWithin(sync, 2_000)).toBe("resolved");
+    expect(await readdir(leaves)).toEqual([]);
   } finally {
     await cleanup(state.root);
   }
