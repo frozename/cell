@@ -1,4 +1,4 @@
-import { SyncLeaseInvalid } from "@cell/executor";
+import { runStructuredExec, SyncLeaseInvalid } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -279,6 +279,53 @@ test("a failed first start whose container removal is unproven retires the lease
       await rejectionReason(state.backend.spawnIn(directArgs("start-retire", "two"))),
     ).toContain("slot must be retired");
     expect(calls(await logged(state.argvLog), "create")).toBe(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lazy lease that its first use retired at the backend reaching the lease owner as a plain
+// unavailable exec, so the owner keeps the lease and its slot while the backend refuses every exec.
+test("an exec whose first use retires a lazy lease asks the owner to retire the slot", async () => {
+  const state = await dependencyHarness({
+    removeFailure: true,
+    dependencyOptions: { lazyLeaseContainer: true },
+  });
+  try {
+    const leaseId = "exec-retire";
+    const workspaceRoot = await state.backend.createWorkspace(leaseId);
+    const unit = await state.backend.createLease({
+      leaseId,
+      kind: "terminal",
+      limits,
+      workspaceRoot,
+    });
+    await writeFile(join(state.root, "dependency-start-fail"), "");
+    const completion = await runStructuredExec({
+      unit,
+      kind: "terminal",
+      limits,
+      signal,
+      args: {
+        execId: "one",
+        argv: ["tool"],
+        cwd: ".",
+        env: {},
+        stdin: null,
+        timeoutS: 1,
+        outputMaxBytes: 16,
+      },
+      allowedEnv: new Set(),
+      isCredentialValue: (): boolean => false,
+      stdout: (): void => undefined,
+      stderr: (): void => undefined,
+    });
+    expect(completion).toMatchObject({
+      ok: false,
+      error: { code: "unavailable" },
+      retireSlot: true,
+    });
+    expect(calls(await logged(state.argvLog), "exec")).toBe(0);
   } finally {
     await cleanup(state.root);
   }
