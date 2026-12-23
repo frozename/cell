@@ -55,6 +55,11 @@ interface ContainerLifecycleDependencies {
 
 class UnitNameConflictError extends Error {}
 
+interface UncreatedUnit {
+  readonly args: CreateUnitArgs;
+  readonly workspace: string;
+}
+
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
   private readonly fetchLifecycle: FetchLifecycle;
@@ -73,10 +78,7 @@ export class ContainerLifecycle implements FetchLease {
    * attempted, so release removes whatever that attempt may have left, and a lease still here
    * has nothing in Podman to stop, reap, pause or remove.
    */
-  private readonly uncreated = new Map<
-    string,
-    { readonly args: CreateUnitArgs; readonly workspace: string }
-  >();
+  private readonly uncreated = new Map<string, UncreatedUnit>();
   /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
   private readonly scratchProofs = new Map<string, Promise<string | undefined>>();
   /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
@@ -155,11 +157,42 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.workspaceGate.assertIdle(leaseId);
       // The create may outlive this process; the node treats the call like a unit replacement.
       pending.args.beforeUnitReplacement?.();
-      await this.createContainer(pending.args, pending.workspace);
-      await this.start(leaseId);
+      try {
+        await this.createContainer(pending.args, pending.workspace);
+        await this.start(leaseId);
+      } catch (error) {
+        // A create refused before it ran has already put the lease back.
+        if (!this.uncreated.has(leaseId)) await this.uncreate(leaseId, pending, error);
+        throw error;
+      }
     });
     if (!this.isCurrentGeneration(leaseId, generation))
       throw new Error("isolation lease is stopping or closed");
+  }
+
+  /**
+   * Puts a lease whose first create or start failed back to having no container, so the lease
+   * stays usable and its next first use creates again. That needs the attempt's container proven
+   * gone; otherwise the lease is retired, since a retry would create over it.
+   */
+  private async uncreate(leaseId: string, pending: UncreatedUnit, failure: unknown): Promise<void> {
+    this.scratchProofs.delete(leaseId);
+    this.scratchGenerations.delete(leaseId);
+    const removed = await this.remove(safeLeaseName(leaseId));
+    if (!removed.removed) {
+      this.dependencies.retiredLeases.add(leaseId);
+      throw new AggregateError(
+        [failure, removed.error],
+        "slot must be retired: failed unit removal",
+        {
+          cause: removed.error,
+        },
+      );
+    }
+    this.uncreated.set(leaseId, pending);
+    await this.dependencies.uncreatedLeases.mark(leaseId).catch((error: unknown) => {
+      console.error("uncreated lease mark restore failed", error);
+    });
   }
 
   // Only suspended replacement preserves the generation, under the teardown queue.

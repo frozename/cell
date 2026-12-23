@@ -1,6 +1,6 @@
 import { SyncLeaseInvalid } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { dependencyHarness, openLease, signal } from "./dependency-fixtures.js";
@@ -227,3 +227,57 @@ test("reap on an uncreated lease cancels a running workspace helper", async () =
     await cleanup(state.root);
   }
 }, 8_000);
+
+function mark(state: Fixture, leaseId: string): Promise<boolean> {
+  return Bun.file(join(state.root, "uncreated-leases", `cell-${leaseId}`)).exists();
+}
+
+// Kills: releasing the registration of a lease whose first start failed, so the still-active lease
+// refuses every later use as closed; keeping the failed container; or restoring the lease without
+// its uncreated mark, so a restart reports it missing.
+test("a failed first start removes its container and the next first use creates again", async () => {
+  const state = await lazyFixture();
+  const failStart = join(state.root, "dependency-start-fail");
+  try {
+    const { unit } = await open(state, "start-retry");
+    await writeFile(failStart, "");
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("start-retry", "one"))),
+    ).toContain("Podman start isolation unit");
+    const failed = await logged(state.argvLog);
+    expect(failed.indexOf("\nstart\n")).toBeLessThan(failed.indexOf("\nrm\n--force\n"));
+    expect(calls(failed, "exec")).toBe(0);
+    expect(await mark(state, "start-retry")).toBe(true);
+    await rm(failStart);
+    expect((await state.backend.spawnIn(directArgs("start-retry", "two"))).code).toBe(0);
+    expect(calls(await logged(state.argvLog), "create")).toBe(2);
+    expect(await mark(state, "start-retry")).toBe(false);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: restoring a lease whose failed first start left a container that could not be proven
+// removed, so the next first use creates over it instead of the slot being retired.
+test("a failed first start whose container removal is unproven retires the lease", async () => {
+  const state = await dependencyHarness({
+    removeFailure: true,
+    dependencyOptions: { lazyLeaseContainer: true },
+  });
+  try {
+    await open(state, "start-retire");
+    const failStart = join(state.root, "dependency-start-fail");
+    await writeFile(failStart, "");
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("start-retire", "one"))),
+    ).toContain("slot must be retired");
+    await rm(failStart);
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("start-retire", "two"))),
+    ).toContain("slot must be retired");
+    expect(calls(await logged(state.argvLog), "create")).toBe(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});

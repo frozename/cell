@@ -103,23 +103,15 @@ export class FirstUse {
     }
   }
 
+  /**
+   * A failed create leaves the lease registered, either with no container again or retired, so
+   * the lease is never released under a holder that still has it.
+   */
   private begin(leaseId: string, generation: symbol): Promise<void> {
-    const attempt = this.materialize(leaseId, generation).finally(() => {
+    const attempt = this.lifecycle.materialize(leaseId, generation).finally(() => {
       this.inflight.delete(leaseId);
     });
     this.inflight.set(leaseId, attempt);
     return attempt;
-  }
-
-  private async materialize(leaseId: string, generation: symbol): Promise<void> {
-    try {
-      await this.lifecycle.materialize(leaseId, generation);
-    } catch (error) {
-      // Only a create attempt that failed needs release; a refusal before one leaves the lease intact.
-      const attempted = !this.lifecycle.isUncreated(leaseId);
-      if (attempted && this.lifecycle.isCurrentGeneration(leaseId, generation))
-        await this.releaseFailedStart(leaseId, error);
-      throw error;
-    }
   }
 }
