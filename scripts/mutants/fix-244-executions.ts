@@ -6,6 +6,7 @@ const ENV_FILE = "packages/backends/src/linux/exec-env-file.ts";
 const EXEC_TESTS = [
   "packages/backends/test/linux/invocation.test.ts",
   "packages/backends/test/linux/exec-release.test.ts",
+  "packages/backends/test/linux/exec-exit-proof.test.ts",
   "packages/backends/test/linux/streaming-invocation.test.ts",
   "packages/backends/test/linux/abort-cleanup.test.ts",
   "packages/backends/test/linux/scratch-barrier.test.ts",
@@ -17,6 +18,7 @@ const EXEC_TESTS = [
 const EXEC_WIDE_TESTS = [
   "packages/backends/test/linux/invocation.test.ts",
   "packages/backends/test/linux/exec-release.test.ts",
+  "packages/backends/test/linux/exec-exit-proof.test.ts",
   "packages/backends/test/linux/streaming-invocation.test.ts",
   "packages/backends/test/linux/abort-cleanup.test.ts",
   "packages/backends/test/linux/scratch-barrier.test.ts",
