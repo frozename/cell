@@ -162,8 +162,12 @@ export class ContainerLifecycle implements FetchLease {
         await this.createContainer(pending.args, pending.workspace);
         await this.start(leaseId);
       } catch (error) {
+        // A command whose exit could not be proven may still create the unit after any removal,
+        // so the lease is retired, as an eager create's is, and its release removes the unit.
+        if (error instanceof Error && error.message.startsWith("slot must be retired:"))
+          this.dependencies.retiredLeases.add(leaseId);
         // A create refused before it ran has already put the lease back.
-        if (!this.uncreated.has(leaseId)) await this.uncreate(leaseId, pending, error);
+        else if (!this.uncreated.has(leaseId)) await this.uncreate(leaseId, pending, error);
         throw error;
       }
     });
@@ -172,9 +176,10 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   /**
-   * Puts a lease whose first create or start failed back to having no container, so the lease
-   * stays usable and its next first use creates again. That needs the attempt's container proven
-   * gone; otherwise the lease is retired, since a retry would create over it.
+   * Puts a lease whose first create or start failed, with every command's exit proven, back to
+   * having no container, so the lease stays usable and its next first use creates again. That
+   * needs the attempt's container proven gone; otherwise the lease is retired, since a retry would
+   * create over it.
    */
   private async uncreate(leaseId: string, pending: UncreatedUnit, failure: unknown): Promise<void> {
     this.scratchProofs.delete(leaseId);

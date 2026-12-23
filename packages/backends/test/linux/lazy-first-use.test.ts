@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
+
 import { dependencyHarness, openLease, signal } from "./dependency-fixtures.js";
 import { cleanup, limits, rejectionReason } from "./harness.js";
 
@@ -277,6 +279,43 @@ test("a failed first start whose container removal is unproven retires the lease
       await rejectionReason(state.backend.spawnIn(directArgs("start-retire", "two"))),
     ).toContain("slot must be retired");
     expect(calls(await logged(state.argvLog), "create")).toBe(1);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+const unprovenExit = "slot must be retired: command cleanup could not be proven: test deadline";
+
+// Kills: treating a first create whose process exit could not be proven like an ordinary failure:
+// removing its container once and restoring the uncreated lease and its mark, so the next first
+// use creates again while that create may still finish, and release removes nothing.
+test("a first create whose exit is unproven retires the lease and release still removes it", async () => {
+  let failed = false;
+  const state = await dependencyHarness({
+    dependencyOptions: { lazyLeaseContainer: true },
+    internals: {
+      run: async (request: CommandRequest): Promise<CommandResult> => {
+        const result = await runPodmanProcess(request);
+        if (failed || request.argv[5] !== "create") return result;
+        failed = true;
+        throw new Error(unprovenExit);
+      },
+    },
+  });
+  try {
+    const { unit } = await open(state, "create-unproven");
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("create-unproven", "one"))),
+    ).toContain(unprovenExit);
+    expect(await mark(state, "create-unproven")).toBe(false);
+    expect(
+      await rejectionReason(state.backend.spawnIn(directArgs("create-unproven", "two"))),
+    ).toContain("slot must be retired");
+    const before = await logged(state.argvLog);
+    expect(calls(before, "create")).toBe(1);
+    expect(calls(before, "rm")).toBe(0);
+    await unit.cleanup();
+    expect(calls(await logged(state.argvLog), "rm")).toBe(1);
   } finally {
     await cleanup(state.root);
   }
