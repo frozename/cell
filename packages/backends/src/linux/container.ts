@@ -75,8 +75,9 @@ export class ContainerLifecycle implements FetchLease {
   private readonly ownedUnits = new Set<string>();
   /**
    * Leases registered without a container. An entry leaves the map the moment a creation is
-   * attempted, so release removes whatever that attempt may have left, and a lease still here
-   * has nothing in Podman to stop, reap, pause or remove.
+   * attempted, so release removes whatever that attempt may have left, and returns only once a
+   * failed attempt's container is proven removed: a lease still here has nothing in Podman to
+   * stop, reap, pause or remove.
    */
   private readonly uncreated = new Map<string, UncreatedUnit>();
   /** Each lease's scratch check for its latest start: the reason it failed, or undefined. */
