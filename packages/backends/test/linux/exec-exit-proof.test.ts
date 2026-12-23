@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { kill } from "node:process";
 
 import {
   type CommandRequest,
@@ -9,7 +10,15 @@ import {
   SCRATCH_CHECK_NAME,
 } from "#linux-backend";
 
-import { cleanup, harness, limits, rejectionReason } from "./harness.js";
+import {
+  argumentLogged,
+  cleanup,
+  harness,
+  limits,
+  rejectionReason,
+  SLEEP_LONG_ENTERED,
+  SLEEP_LONG_RELEASE,
+} from "./harness.js";
 
 const leaseId = "exec-exit-proof";
 const args = {
@@ -219,6 +228,54 @@ test("workspace sync is admitted once an interrupted invocation's leaf empties",
     expect(await admittedWithin(sync, 2_000)).toBe("resolved");
     expect(await readdir(leaves)).toEqual([]);
   } finally {
+    await cleanup(state.root);
+  }
+});
+
+/**
+ * The fake Podman client of the one gated exec that is running. The fake records the client under
+ * its own PID, with its leaf in the command line, and its conmon under that PID plus 1000000.
+ */
+async function runningClient(root: string): Promise<number> {
+  const proc = join(root, "invocation-proc");
+  const clients: number[] = [];
+  for (const name of await readdir(proc)) {
+    const pid = Number(name);
+    if (!Number.isInteger(pid) || pid >= 1_000_000) continue;
+    if ((await readFile(join(proc, name, "cmdline"), "utf8")).includes("invoke-"))
+      clients.push(pid);
+  }
+  const [client, ...others] = clients;
+  if (client === undefined || others.length > 0)
+    throw new Error(`expected one client: ${String(clients)}`);
+  return client;
+}
+
+// Kills: releasing the workspace gate after any lease spawn exit, so a spawn whose Podman client
+// was killed admits workspace sync before its invocation is proven stopped.
+test("workspace sync stays refused after a lease spawn whose client was killed", async () => {
+  const state = await harness({ workspaceSync: true, sleepLongGate: true });
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    const child = await unit.spawn({
+      ...args,
+      argv: ["sleep-long"],
+      stdin: new ReadableStream<Uint8Array>({
+        start(controller): void {
+          controller.close();
+        },
+      }),
+    });
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+    kill(await runningClient(state.root), "SIGKILL");
+    expect(await child.exited).toMatchObject({ rc: 137 });
+    expect(await rejectionReason(applier.removeEntries(["old"]))).toContain(
+      "invocation is running",
+    );
+  } finally {
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
     await cleanup(state.root);
   }
 });
