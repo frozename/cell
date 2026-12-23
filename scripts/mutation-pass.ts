@@ -84,6 +84,18 @@ export function failedTests(output: string): string[] {
 /** The test run of the mutant being run, so a signal can stop it with the pass. */
 let activeRun: Subprocess | undefined;
 
+/**
+ * Stops every process left in a test run's group, such as a test's child that ignores SIGTERM,
+ * which would otherwise load every later run of the pass.
+ */
+function stopGroup(leader: number): void {
+  try {
+    process.kill(-leader, "SIGKILL");
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+  }
+}
+
 export async function runTests(
   cwd: string,
   tests: readonly string[],
@@ -100,6 +112,8 @@ export async function runTests(
     stderr: Bun.file(log),
     timeout: options.timeoutMs,
     killSignal: "SIGKILL",
+    // Its own process group, so whatever the run leaves behind can be stopped with it.
+    detached: true,
   });
   activeRun = proc;
   let code: number;
@@ -107,6 +121,7 @@ export async function runTests(
     code = await proc.exited;
   } finally {
     activeRun = undefined;
+    stopGroup(proc.pid);
   }
   const output = await readFile(log, "utf8").catch(() => "");
   if (options.verbose) process.stderr.write(output);
@@ -306,7 +321,7 @@ const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 export function restoreOnSignal(): void {
   for (const [signal, code] of Object.entries(SIGNAL_EXIT)) {
     process.on(signal, () => {
-      activeRun?.kill("SIGKILL");
+      if (activeRun !== undefined) stopGroup(activeRun.pid);
       if (pendingRestore !== undefined) writeFileSync(pendingRestore.path, pendingRestore.original);
       process.exit(code);
     });
