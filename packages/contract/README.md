@@ -23,3 +23,7 @@ Types are exported alongside the values and are erased at runtime.
 ## Export lock
 
 `test/entry-exports.test.ts` imports the entry point as a namespace and compares its runtime keys with a literal list. Adding, renaming or removing an export fails that test until the list is updated in the same change.
+
+## Exit-table pin
+
+`fixtures/sandbox-v1/exit-table.json.sha256` holds the sha256 of `exit-table.json`, in the format `shasum -a 256 -c` reads. `test/exit-table-pin.test.ts` hashes the fixture's raw bytes and fails when they no longer match the pin, even after a one-byte or whitespace-only edit. To change the table on purpose, edit the fixture, then regenerate the pin from `fixtures/sandbox-v1` with `shasum -a 256 exit-table.json > exit-table.json.sha256` and commit both together, along with what the contract policy in `docs/contracts/README.md` requires for a fixture change. Consumers that vendor the table and pin its digest must re-vendor it and refresh their own pin.
