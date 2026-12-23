@@ -13,6 +13,7 @@ import { InvocationBoundary } from "#linux-invocation-boundary";
 import type { InvocationState } from "#linux-invocation-state";
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
+import { eagerOnlyMarks } from "./eager-only-marks.js";
 import { image, limits, rejectionReason } from "./harness.js";
 
 const encoder = new TextEncoder();
@@ -139,6 +140,7 @@ function fixture(): Fixture {
     teardown: new LeaseTeardown(),
     workspaceGate: new WorkspaceBatchGate(),
     cancelWorkspaceBatch: (): Promise<void> => state.cancelBatch(),
+    uncreatedLeases: eagerOnlyMarks,
   });
   return Object.assign(state, { lifecycle });
 }
