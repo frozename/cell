@@ -99,7 +99,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
 - The credential-policy review below.
 - Open dispositions in the merged reviews, listed under [Merged reviews](#merged-reviews).
-- The final fix round, and the surviving and Linux-only mutants of the mutation pass over fix code below.
+- The final fix round, and the Linux-only mutant of the mutation pass over fix code below, which has not been run.
 - Any result for a target host. None is recorded.
 
 ## Target-host results
