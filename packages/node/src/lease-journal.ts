@@ -1,6 +1,12 @@
-import { LeaseIdSchema, NodeSandboxRefusalSchema, SandboxOfferSchema } from "@cell/contract";
+import {
+  type ExecPhase,
+  LeaseIdSchema,
+  NodeSandboxRefusalSchema,
+  SandboxOfferSchema,
+} from "@cell/contract";
 import { z } from "zod";
 
+import type { ExecTiming } from "./data-plane/exec-timeline.js";
 import type { LeaseEvent } from "./lease-schema.js";
 import type { WorkspaceAdoptEvent } from "./node-service/workspace-adopt.js";
 
@@ -27,6 +33,17 @@ function prefixedReasons<Prefix extends string, Reason extends string>(
 
 const header = { node: SandboxOfferSchema.shape.node, atS: z.int() };
 const lifecycle = { ...header, leaseId: LeaseIdSchema };
+const milliseconds = z.number().nonnegative();
+const execPhasesMs = z
+  .strictObject({
+    request: milliseconds,
+    admit: milliseconds,
+    spawn: milliseconds,
+    run: milliseconds,
+    collect: milliseconds,
+    finish: milliseconds,
+  } satisfies Record<ExecPhase, z.ZodNumber>)
+  .partial();
 
 export const NodeLogSchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...lifecycle, kind: z.literal(["acquire", "renew"]), expiresAtS: z.int() }),
@@ -44,6 +61,13 @@ export const NodeLogSchema = z.discriminatedUnion("kind", [
     ]),
   }),
   z.strictObject({ ...header, kind: z.literal("refuse"), code: NodeSandboxRefusalSchema }),
+  z.strictObject({
+    ...lifecycle,
+    kind: z.literal("exec"),
+    outcome: z.literal(["exit", "timeout", "error"]),
+    wallMs: milliseconds,
+    phasesMs: execPhasesMs,
+  }),
   z.strictObject({
     ...lifecycle,
     kind: z.literal("workspace-adopt"),
@@ -119,6 +143,7 @@ export function createNodeLogger(
   event(event: LeaseEvent): void;
   rollbackFailed(leaseId: string, atS: number): void;
   workspaceAdopt(event: WorkspaceAdoptEvent, atS: number): void;
+  exec(timing: ExecTiming, atS: number): void;
 } {
   function emit(candidate: object): void {
     const parsed = NodeLogSchema.safeParse({ ...candidate, node });
@@ -154,6 +179,9 @@ export function createNodeLogger(
     },
     workspaceAdopt: (event, atS): void => {
       emit({ ...event, atS });
+    },
+    exec: ({ leaseId, outcome, wallMs, phasesMs }, atS): void => {
+      if (sink !== undefined) emit({ kind: "exec", atS, leaseId, outcome, wallMs, phasesMs });
     },
   };
 }

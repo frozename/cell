@@ -282,7 +282,9 @@ export class LeaseRuntime {
   }
 
   exec(
-    input: Pick<ExecOptions, "args" | "stdout" | "stderr"> & { readonly signal?: AbortSignal },
+    input: Pick<ExecOptions, "args" | "stdout" | "stderr" | "phases"> & {
+      readonly signal?: AbortSignal;
+    },
   ): Promise<StructuredExecResult> {
     const { unit, sync } = this;
     const refusal = this.conflict();

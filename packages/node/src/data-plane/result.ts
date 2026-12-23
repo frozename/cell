@@ -9,6 +9,7 @@ import {
 
 import type { DataPlaneExecRequest, HandleDataPlaneInput } from "./types.js";
 
+import { ExecTimeline, type ExecTimingOutcome, type ExecTimingSink } from "./exec-timeline.js";
 import { ChildStderr } from "./stderr.js";
 import { maxLineBytes } from "./wire.js";
 
@@ -33,7 +34,7 @@ export const errors = {
 export type Outcome =
   | { readonly ok: false; readonly error: DataPlaneError }
   | { readonly ok: true; readonly stdout: Uint8Array }
-  | { readonly ok: true; readonly trailer: string; readonly rc: number };
+  | { readonly ok: true; readonly completed: StreamResult; readonly timeoutLine: string };
 
 export function failure(error: DataPlaneError): Outcome {
   return { ok: false, error };
@@ -58,12 +59,15 @@ export function executionResult(request: DataPlaneExecRequest, value: StreamResu
     cpuS: cpuSeconds(value.cpuS),
   });
   if (!parsed.success) return failure(errors.operation);
-  const { rc, timedOut } = parsed.data;
-  const timeout = timedOut
+  const timeoutLine = parsed.data.timedOut
     ? `${formatTimeoutMarker(request.args.argv, request.args.timeoutS)}\n`
     : "";
-  const trailer = timeout + encodeRcTrailer(parsed.data);
-  return { ok: true, trailer, rc };
+  return { ok: true, completed: parsed.data, timeoutLine };
+}
+
+function timingOutcome(outcome: Outcome): ExecTimingOutcome {
+  if (!("completed" in outcome)) return "error";
+  return outcome.completed.timedOut ? "timeout" : "exit";
 }
 
 export function structuredResult(reply: unknown): Outcome {
@@ -77,8 +81,14 @@ export class ReplyPipe {
   private sealed = false;
   private readonly childStderr: ChildStderr;
   private limited = false;
+  /** Present only when exec timings are enabled; opened as the request arrives. */
+  readonly timeline: ExecTimeline | undefined;
 
-  constructor({ stdout, stderr }: Pick<HandleDataPlaneInput, "stdout" | "stderr">) {
+  constructor(
+    { stdout, stderr }: Pick<HandleDataPlaneInput, "stdout" | "stderr">,
+    timings?: ExecTimingSink,
+  ) {
+    this.timeline = timings === undefined ? undefined : new ExecTimeline(timings);
     this.stdout = stdout;
     this.stderr = stderr;
     this.childStderr = new ChildStderr(stderr);
@@ -110,12 +120,15 @@ export class ReplyPipe {
 
   finish(outcome: Outcome): number {
     this.sealed = true;
+    const phases = this.timeline?.close(timingOutcome(outcome));
     this.childStderr.finish();
     if (this.limited) this.stderr(encoder.encode("@@SANDBOX-OUTPUT-LIMIT@@\n"));
     if (!outcome.ok) return this.err(outcome.error);
-    if ("trailer" in outcome) {
-      this.stderr(encoder.encode(outcome.trailer));
-      return outcome.rc;
+    if ("completed" in outcome) {
+      const { completed, timeoutLine } = outcome;
+      const status = phases === undefined ? completed : { ...completed, phases };
+      this.stderr(encoder.encode(timeoutLine + encodeRcTrailer(status)));
+      return completed.rc;
     }
     this.stdout(outcome.stdout);
     return 0;

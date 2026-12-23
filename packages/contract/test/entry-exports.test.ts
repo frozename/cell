@@ -22,6 +22,7 @@ test("the @cell/contract entry point exports exactly this runtime surface", () =
     "DeferReasonSchema",
     "DrainRequestSchema",
     "DrainResponseSchema",
+    "EXEC_PHASES",
     "EXIT_TABLE",
     "EXPORT_DIRECTORY",
     "EXPORT_MAX_BYTES",

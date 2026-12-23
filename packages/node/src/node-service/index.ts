@@ -1,7 +1,8 @@
 import type { AdmissionCatalogue } from "../admission-catalogue.js";
 import type { ControlPlaneDependencies } from "../control-plane/types.js";
+import type { ExecTimingSink } from "../data-plane/exec-timeline.js";
 import type { DataPlaneDependencies } from "../data-plane/types.js";
-import type { NodeService, NodeServiceDependencies } from "./types.js";
+import type { ExecTimingsMode, NodeService, NodeServiceDependencies } from "./types.js";
 
 import { createControlPlaneWithStore } from "../control-plane/compose.js";
 import { handleDataPlane } from "../data-plane/index.js";
@@ -65,6 +66,12 @@ function dataPlaneFlowLimits(
   };
 }
 
+function parseExecTimings(value: unknown): ExecTimingsMode {
+  if (value === undefined) return "off";
+  if (value === "off" || value === "local" || value === "trailer") return value;
+  throw invalidConfiguration("Invalid exec timings mode");
+}
+
 function openObservedStore(
   deps: NodeServiceDependencies,
   now: () => number,
@@ -74,7 +81,8 @@ function openObservedStore(
   stateOpened: () => void;
   store: LeaseStore;
 } {
-  const observations = createObservations();
+  // Rejects an invalid mode before the store opens; the data plane reads it again for its sink.
+  const observations = createObservations(parseExecTimings(deps.execTimings) !== "off");
   const logger = createNodeLogger(
     deps.node,
     deps.onLog?.bind(deps),
@@ -128,17 +136,35 @@ async function reconcileStartup(
   return startupLive;
 }
 
+type Observed = Pick<ReturnType<typeof openObservedStore>, "logger" | "observations">;
+
+function execTimingSink(
+  deps: NodeServiceDependencies,
+  { logger, observations }: Observed,
+  now: () => number,
+): Pick<DataPlaneDependencies, "execTimings"> {
+  const mode = parseExecTimings(deps.execTimings);
+  if (mode === "off") return {};
+  const execTimings: ExecTimingSink = {
+    now: deps.monotonicMs ?? ((): number => performance.now()),
+    trailer: mode === "trailer",
+    record(timing): void {
+      observations.recordExec(timing);
+      logger.exec(timing, now());
+    },
+  };
+  return { execTimings };
+}
+
 function serviceDataPlane(
   deps: NodeServiceDependencies,
   store: LeaseStore,
   registry: RuntimeRegistry,
-  context: {
+  context: Observed & {
     now: () => number;
     activities: Activities;
     signal: AbortSignal;
     transitions: ReturnType<typeof createControlPlaneWithStore>["transitions"];
-    logger: ReturnType<typeof openObservedStore>["logger"];
-    observations: ReturnType<typeof openObservedStore>["observations"];
     reclaimProofs: boolean;
   },
 ): DataPlaneDependencies {
@@ -163,6 +189,7 @@ function serviceDataPlane(
     },
     leaseStore: createLeaseStoreAdapter(deps, store, registry, activities, transitions, signal),
     ...dataPlaneFlowLimits(deps),
+    ...execTimingSink(deps, context, now),
   };
 }
 

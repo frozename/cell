@@ -1,5 +1,6 @@
 import type {
   DataPlaneError,
+  ExecPhase,
   ExecRequest,
   Resources,
   SandboxKind,
@@ -74,6 +75,15 @@ export interface ExecClock {
   schedule(ms: number, callback: () => void): () => void;
 }
 
+/** Receives phase boundaries for a caller-owned exec timeline. Diagnostic only. */
+export interface ExecPhaseMarks {
+  /**
+   * The exec entered `phase` now, which ends the previous phase. Marks arrive in phase order,
+   * and none arrives after `collect`, even from a launch that settles after the exec ended.
+   */
+  enter(phase: ExecPhase): void;
+}
+
 export interface ExecOptions {
   readonly unit: IsolationUnit;
   readonly kind: SandboxKind;
@@ -88,6 +98,8 @@ export interface ExecOptions {
   /** Discarded suffix bytes are for classification only and must never be forwarded. Retained bytes may be empty. */
   readonly stderr: (retained: Uint8Array, discarded?: Uint8Array) => void;
   readonly clock?: ExecClock;
+  /** Timings only: the executor never reads anything back from the marks. */
+  readonly phases?: ExecPhaseMarks;
 }
 
 export type StructuredExecResult = Readonly<
