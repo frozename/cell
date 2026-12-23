@@ -15,6 +15,7 @@ import {
   parses,
   type PassOptions,
   runMutant,
+  runTests,
   selectSets,
   StaleMutant,
   summarize,
@@ -42,6 +43,20 @@ const SLOW_TEST = [
   "",
 ].join("\n");
 
+// A test that leaves a child behind that ignores SIGTERM, as a busy loop under test can.
+const LEAK_TEST = [
+  'import { test } from "bun:test";',
+  'import { writeFile } from "node:fs/promises";',
+  'test("leaks", async () => {',
+  '  const child = Bun.spawn(["/bin/sh", "-c", \'trap "" TERM; while :; do sleep 0.1; done\'], {',
+  '    stdout: "ignore",',
+  "  });",
+  "  child.unref();",
+  '  await writeFile("scratch/leak.pid", String(child.pid));',
+  "});",
+  "",
+].join("\n");
+
 const RUNNER = join(import.meta.dir, "../scripts/mutation-pass.ts");
 const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 
@@ -53,6 +68,15 @@ async function readWhenWritten(path: string): Promise<string> {
     text = await readFile(path, "utf8").catch(() => "");
   }
   return text;
+}
+
+function running(pid: number): boolean {
+  try {
+    kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function exitedWithin(pid: number, ms: number): Promise<boolean> {
@@ -176,6 +200,22 @@ test.each(Object.keys(SIGNAL_EXIT) as (keyof typeof SIGNAL_EXIT)[])(
   },
   120_000,
 );
+
+// Kills: leaving a test's child running after its test run ends, where it would load every later
+// run of the pass and could turn a timing-sensitive test into a false kill.
+test("a test run stops the processes it leaves behind", async () => {
+  await inFixture(async (options) => {
+    await writeFile(join(options.root, "leak.test.ts"), LEAK_TEST);
+    const run = await runTests(options.root, ["leak.test.ts"], options);
+    const leaked = Number(await readFile(join(options.scratch, "leak.pid"), "utf8"));
+    try {
+      expect(run).toEqual({ code: 0, timedOut: false, failed: [] });
+      expect(await exitedWithin(leaked, 2_000)).toBe(true);
+    } finally {
+      if (running(leaked)) kill(leaked, "SIGKILL");
+    }
+  });
+}, 30_000);
 
 // Kills: running a stale, unparsable, Linux-only or equivalent mutant, or editing the file for one.
 test("stale, invalid, Linux-only and equivalent mutants are recorded without a run", async () => {
