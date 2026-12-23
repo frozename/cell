@@ -153,6 +153,55 @@ test("a failed placement aborts the direct exec's client before it exits", async
   }
 });
 
+/** Reads both output streams to the end and returns how `exited` settled. */
+async function settled(child: {
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<unknown>;
+}): Promise<string> {
+  const [, , outcome] = await Promise.all([
+    new Response(child.stdout).arrayBuffer(),
+    new Response(child.stderr).arrayBuffer(),
+    rejectionReason(child.exited),
+  ]);
+  return outcome;
+}
+
+// Kills: settling a streamed exec on its client's exit before its placement settles, which reports
+// the exit of a workload whose placement failed as its result.
+test("a streamed exec whose placement fails rejects with the placement failure", async () => {
+  const state = await harness();
+  try {
+    await open(state);
+    await writeFile(join(state.root, "fail-placement"), "");
+    expect(await settled(await state.backend.spawnInStream(args))).toContain(
+      "invocation placement unavailable",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: settling a lease spawn on its client's exit before its placement settles, which reports
+// the exit of a workload whose placement failed to the executor as its result.
+test("a lease spawn whose placement fails rejects with the placement failure", async () => {
+  const state = await harness();
+  try {
+    const unit = await open(state);
+    await writeFile(join(state.root, "fail-placement"), "");
+    const stdin = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        controller.close();
+      },
+    });
+    expect(await settled(await unit.spawn({ ...args, stdin }))).toContain(
+      "invocation placement unavailable",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: not recording a placed direct exec's client for teardown, so a reap cannot abort a client
 // that outlives the unit stop, and the restart refuses to proceed.
 test("a reap aborts a placed direct exec's client and restarts the unit", async () => {
@@ -192,6 +241,36 @@ test("a direct exec whose cleanup could not be proven retires the lease", async 
     await cleanup(state.root);
   }
 });
+
+// Kills: freeing the id of a launched invocation whose run failed before its client was seen to
+// exit, so a later kill of that exec finds nothing to stop and reports success on a lease whose
+// cleanup could not be proven. The deadline stop is refused because another exec retired the lease.
+test("a kill of an exec whose deadline stop was refused reports the retired lease", async () => {
+  const run = async (request: CommandRequest): Promise<CommandResult> => {
+    const result = await runPodmanProcess(request);
+    if (isWorkloadExec(request) && request.argv.includes("tool"))
+      throw new Error(
+        "slot must be retired: command cleanup could not be proven: deadline expired",
+      );
+    return result;
+  };
+  const state = await harness({ sleepLongGate: true, internals: { run } });
+  const execId = "deadline";
+  let pending: Promise<string> | undefined;
+  try {
+    const unit = await open(state);
+    const exec = { ...longExec, execId, limits: { ...limits, timeoutS: 4 } };
+    pending = rejectionReason(state.backend.spawnIn(exec));
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+    expect(await rejectionReason(state.backend.spawnIn(args))).toContain("deadline expired");
+    expect(await pending).toContain("lease cleanup could not be proven");
+    expect(await rejectionReason(unit.kill(execId))).toContain("slot must be retired");
+  } finally {
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    await pending;
+    await cleanup(state.root);
+  }
+}, 20_000);
 
 // Kills: stopping the invocation of an aborted exec that failed in a lease already retired, a stop
 // that can only be refused and that replaces the exec's own error with the refusal.
