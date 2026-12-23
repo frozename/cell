@@ -60,9 +60,25 @@ async function exec(
 }
 
 /**
+ * Polls for up to ten seconds until the workload has written `name` at `path`, returning early once
+ * `cancel` aborts, so a caller that no longer needs the answer leaves no poll running.
+ */
+async function workloadWrote(path: string, name: string, cancel: AbortSignal): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!cancel.aborted) {
+    if (((await stat(path).catch(() => undefined))?.size ?? 0) > 0) return;
+    if (Date.now() > deadline) throw new Error(`the workload never wrote ${name}`);
+    await Bun.sleep(20);
+  }
+}
+
+/**
  * Starts an exec that only its abort can end, and aborts it once the workload has written `name`
  * to its workspace. A fixed timer could fire while the exec is still being placed, before any of
- * the processes the abort must remove exist. The exec is aborted and settled whatever happens.
+ * the processes the abort must remove exist. The poll races the exec, so an exec that settles
+ * first fails at once with its own error. The exec is aborted and settled whatever happens. A
+ * later exec must then still succeed: a lease that could no longer run one would fail each later
+ * check with rc 125, which a check that a process died would read as success.
  */
 async function abortOnceWritten(
   leaseId: string,
@@ -76,20 +92,33 @@ async function abortOnceWritten(
     argv,
     limits: { ...limits, timeoutS: 20 },
   });
-  const path = join(workspaceRoot, leaseId, name);
-  const deadline = Date.now() + 10_000;
+  const settled = execution.then(
+    (): "settled" => "settled",
+    (): "settled" => "settled",
+  );
+  const stopPolling = new AbortController();
+  const written = workloadWrote(join(workspaceRoot, leaseId, name), name, stopPolling.signal).then(
+    (): "written" => "written",
+  );
   try {
-    while (((await stat(path).catch(() => undefined))?.size ?? 0) === 0) {
-      if (Date.now() > deadline) throw new Error(`the workload never wrote ${name}`);
-      await Bun.sleep(20);
+    if ((await Promise.race([written, settled])) === "settled") {
+      const early = await execution;
+      throw new Error(
+        `the exec returned rc ${String(early.code)} before the workload wrote ${name}`,
+      );
     }
   } catch (error) {
     abort.abort();
-    await execution.catch(() => undefined);
+    await settled;
     throw error;
+  } finally {
+    stopPolling.abort();
+    await written.catch(() => undefined);
   }
   abort.abort();
-  return await execution;
+  const result = await execution;
+  expect((await exec(leaseId, ["/bin/sh", "-c", `test -s /workspace/${name}`])).code).toBe(0);
+  return result;
 }
 
 // Kills: the Linux backend reports a false Podman probe as a generic failure without its reason.
