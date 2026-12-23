@@ -208,8 +208,11 @@ Measurement in Linux CI, using the existing e2e harness:
 
 Phase 0 results (placeholder, to be filled from the first CI run; report only, no threshold).
 Set `CELL_REAP_TIMINGS=1` to record the stages. Source: the `e2e-reap-timings` artifact, which
-holds `e2e-reap-single.json` (schema `cell-e2e-reap-single/v1`) and `e2e-reap-sequential.json`
-(schema `cell-e2e-reap-sequential/v1`). Both are also printed in the job summary.
+holds `e2e-reap-single.json` (schema `cell-e2e-reap-single/v2`) and `e2e-reap-sequential.json`
+(schema `cell-e2e-reap-sequential/v2`). Both are also printed in the job summary. Each reap line
+records how its scratch proof ended (`ok`, `failed` or `superseded`), and the reports count the
+outcomes. A release supersedes a proof still in flight, so the scratch percentiles cover only the
+proofs that reached a verdict.
 
 | Scenario | execOverheadS p50 | execOverheadS p90 | verbs.exec p50 | verbs.release p50 | cellOverheadP50S | reap stop p50/p90 (ms) | reap start p50/p90 (ms) | reap scratch p50/p90 (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

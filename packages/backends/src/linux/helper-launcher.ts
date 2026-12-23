@@ -17,6 +17,12 @@ import {
   helperProtocol,
   helperToken,
 } from "./helper-protocol.js";
+import {
+  type HelperLaunchMode,
+  type HelperTimingSink,
+  helperTimingSinkFromEnv,
+  withHelperTimings,
+} from "./helper-timing.js";
 import { isHelperDispatchInstalled } from "./helper-wiring.js";
 import { workspaceHelperSource } from "./workspace-helper-process.js";
 
@@ -113,10 +119,19 @@ function entryLauncher(
   };
 }
 
+// entryLauncher accepts a script exactly when the running image is not compiled.
+function launchMode(entry: LinuxHelperEntry | undefined): HelperLaunchMode {
+  if (entry === undefined) return "source";
+  return entry.script === undefined ? "entry-compiled" : "entry-script";
+}
+
 export function createHelperLauncher(
   entry: LinuxHelperEntry | undefined,
   serviceUid: number,
   runtime: HelperRuntime = helperRuntime(),
+  timings: HelperTimingSink | undefined = helperTimingSinkFromEnv(),
 ): HelperLauncher {
-  return entry === undefined ? sourceLauncher(runtime) : entryLauncher(entry, serviceUid, runtime);
+  const launcher =
+    entry === undefined ? sourceLauncher(runtime) : entryLauncher(entry, serviceUid, runtime);
+  return withHelperTimings(launcher, launchMode(entry), timings);
 }

@@ -9,6 +9,16 @@ import {
 /** The argv[0] the in-unit scratch check runs under, so a process listing names it. */
 export const SCRATCH_CHECK_NAME = "cell-scratch-check";
 
+/**
+ * How a scratch check ended. A failed check carries why the mounts could not be proven; a
+ * superseded one reached no verdict, because a later start replaced it or its unit is being
+ * removed.
+ */
+export type ScratchOutcome =
+  | { readonly outcome: "ok" }
+  | { readonly outcome: "failed"; readonly reason: string }
+  | { readonly outcome: "superseded" };
+
 const SECTION = "cell-scratch-section";
 
 /**
