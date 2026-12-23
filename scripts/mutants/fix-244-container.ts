@@ -419,6 +419,8 @@ export const fix244Container: MutantSet = {
       replace: "          !invocation.wasLaunched ||\n",
       change: "stop an invocation the lease replaced",
       tests: CONTAINER_TESTS,
+      equivalent:
+        "a lease's invocation map loses or replaces an entry in place only for an invocation that never launched (cancelPending, failInvocation), and such an invocation cannot launch afterwards; a replaced map is checked before this point, so the wasLaunched check returns in every case this one covers",
     },
     {
       id: "244-351",
