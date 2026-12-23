@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -454,6 +454,59 @@ test.each(["spawnIn", "spawnInStream"] as const)(
     } finally {
       abort.abort();
       inspect.resume();
+      stop.resume();
+      await aborted;
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
+
+// Kills: recording a placement failure as the abort's only when the abort cancelled discovery,
+// which fails an exec with `invocation placement unavailable` when its caller aborted during the
+// placement write and the write then failed, instead of returning the interrupted result, or
+// returning it before the unit restart has proven the stop.
+test.each(["spawnIn", "spawnInStream"] as const)(
+  "%s returns the interrupted result when its placement write fails after its abort",
+  async (spawn) => {
+    const write = holdCommand((argv) => argv.some((arg) => arg.includes('> "$leaf/cgroup.procs"')));
+    const stop = holdCommand((argv) => argv[5] === "stop");
+    const state = await harness({
+      internals: {
+        run: (request) => (request.argv[5] === "stop" ? stop.run(request) : write.run(request)),
+      },
+    });
+    // While this file exists the fixture's placement write exits 1 before it moves the root.
+    const failPlacement = join(state.root, "fail-placement");
+    const abort = new AbortController();
+    let aborted: Promise<string> | undefined;
+    try {
+      await open(state);
+      const request = { ...args, limits: { ...limits, timeoutS: 30 }, signal: abort.signal };
+      let settled = false;
+      aborted = rejectionReason(
+        spawn === "spawnIn"
+          ? state.backend.spawnIn(request)
+          : drained(state.backend.spawnInStream(request)),
+      ).finally(() => {
+        settled = true;
+      });
+      await reached(write.entered, "the placement write");
+      abort.abort();
+      await writeFile(failPlacement, "");
+      write.resume();
+      // The failed write leaves no proven leaf, so the stop is proven by a unit restart.
+      await reached(stop.entered, "the unit restart's stop");
+      await Bun.sleep(40);
+      expect(settled).toBe(false);
+      stop.resume();
+      expect(await aborted).toBe("resolved");
+      expect(await readFile(state.argvLog, "utf8")).toContain("\nstop\n");
+      await rm(failPlacement);
+      expect((await state.backend.spawnIn({ ...args, execId: "after-abort" })).code).toBe(0);
+    } finally {
+      abort.abort();
+      write.resume();
       stop.resume();
       await aborted;
       await cleanup(state.root);
