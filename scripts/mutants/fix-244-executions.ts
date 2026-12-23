@@ -119,6 +119,8 @@ export const fix244Executions: MutantSet = {
         "      (await this.deps.workspaceQuotaBreached(leaseId, budget, code)) &&\n      this.deps.lifecycle.isCurrentGeneration(leaseId, invocation.generation)\n",
       change: "measure quota for a superseded generation",
       tests: EXEC_WIDE_TESTS,
+      equivalent:
+        "a replaced generation never becomes current again, so the check after the measurement refuses every case this one does; this one only skips a measurement whose result is then discarded",
     },
     {
       id: "244-211",

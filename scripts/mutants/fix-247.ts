@@ -518,6 +518,8 @@ export const fix247: MutantSet = {
       replace: "function failOutputs(error: unknown, state: OutputState): void {\n",
       change: "keep reading output after it failed",
       tests: PROCESS_TESTS,
+      equivalent:
+        "by then both outputs are errored and marked closed and both readers are cancelled, so the flag only cuts short work that can no longer reach a consumer",
     },
     {
       id: "247-79",
@@ -550,6 +552,8 @@ export const fix247: MutantSet = {
       replace: "        if (state.pumping) return undefined;",
       change: "read output after the budget closed",
       tests: PROCESS_TESTS,
+      equivalent:
+        "the budget closes only together with closing or erroring both outputs, and a closed or errored stream is never pulled again",
     },
     {
       id: "247-91",

@@ -451,3 +451,18 @@ test("rejects an already-aborted request without launching a child", async () =>
   expect(launched).toBe(false);
   expect(failure).toMatchObject({ name: "AbortError" });
 });
+
+// Kills: cancelling one output stream leaves the other open and still reading the client.
+test("cancelling one output stream closes the other", async () => {
+  const result = streamPodmanProcess({
+    argv: ["/bin/sh", "-c", "echo err >&2; sleep 2"],
+    env: {},
+  });
+  await result.stdout.cancel();
+  const stderr = await Promise.race([
+    new Response(result.stderr).arrayBuffer().then(() => "closed"),
+    Bun.sleep(1_000).then(() => "open"),
+  ]);
+  expect(stderr).toBe("closed");
+  await result.exited.catch(() => undefined);
+});

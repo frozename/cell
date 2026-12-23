@@ -77,3 +77,27 @@ test("rejects a client environment key outside the allowlist", async () => {
     await cleanup(state.root);
   }
 });
+
+// Kills: writing an env file for an exec that has no client environment.
+test("an exec without client environment writes no env file", async () => {
+  const state = await harness();
+  const leaseId = "unit-no-env";
+  try {
+    await state.backend.createUnit({ leaseId, kind: "terminal", limits, image });
+    await state.backend.startUnit(leaseId);
+    const result = await state.backend.execUnit({
+      leaseId,
+      execId: "no-env",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(result.code).toBe(0);
+    expect(await rejectionReason(readdir(join(state.root, "exec-env")))).toContain("ENOENT");
+  } finally {
+    await cleanup(state.root);
+  }
+});
