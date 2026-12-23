@@ -376,9 +376,9 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-046",
       file: CGROUP,
-      find: "    signal?.throwIfAborted();\n    let exit",
-      replace: "    let exit",
-      change: "start a cgroup command after cancellation",
+      find: "      signal?.throwIfAborted();\n      await this.unshare(\n",
+      replace: "      await this.unshare(\n",
+      change: "start a placement write after cancellation",
       tests: CGROUP_TESTS,
     },
     {

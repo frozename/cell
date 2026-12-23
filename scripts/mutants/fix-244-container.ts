@@ -1,6 +1,8 @@
 import type { MutantSet } from "./types.js";
 
 const CONTAINER = "packages/backends/src/linux/container.ts";
+// #257 moved the scratch check loop of #244 here from container.ts.
+const SCRATCH_PROOF = "packages/backends/src/linux/scratch-proof.ts";
 
 const CONTAINER_TESTS = [
   "packages/backends/test/linux/exec-release.test.ts",
@@ -51,8 +53,9 @@ export const fix244Container: MutantSet = {
     {
       id: "244-304",
       file: CONTAINER,
-      find: "    const { leaseId } = args;\n    this.assertCanCreate(leaseId);\n",
-      replace: "    const { leaseId } = args;\n",
+      find: "  async create(args: CreateUnitArgs, workspace: string): Promise<symbol> {\n    const { leaseId } = args;\n    this.assertCanCreate(leaseId);\n",
+      replace:
+        "  async create(args: CreateUnitArgs, workspace: string): Promise<symbol> {\n    const { leaseId } = args;\n",
       change: "create without the conflict checks",
       tests: CONTAINER_TESTS,
     },
@@ -99,9 +102,9 @@ export const fix244Container: MutantSet = {
     },
     {
       id: "244-310",
-      file: CONTAINER,
-      find: "      while (this.scratchGenerations.get(leaseId) === generation) {",
-      replace: "      while (true) {",
+      file: SCRATCH_PROOF,
+      find: "    while (isLatest()) {\n",
+      replace: "    while (true) {\n",
       change: "keep checking the scratch mounts of a superseded start",
       tests: CONTAINER_TESTS,
     },
@@ -247,17 +250,17 @@ export const fix244Container: MutantSet = {
     {
       id: "244-328",
       file: CONTAINER,
-      find: "      await this.dependencies.cancelWorkspaceBatch(leaseId);\n      await this.fenceInvocations(leaseId);\n      const removed = await this.remove(safeLeaseName(leaseId));",
+      find: "      await this.dependencies.cancelWorkspaceBatch(leaseId);\n      await this.fenceInvocations(leaseId);\n      if (!this.uncreated.has(leaseId)) {\n",
       replace:
-        "      await this.dependencies.cancelWorkspaceBatch(leaseId);\n      const removed = await this.remove(safeLeaseName(leaseId));",
+        "      await this.dependencies.cancelWorkspaceBatch(leaseId);\n      if (!this.uncreated.has(leaseId)) {\n",
       change: "detach without fencing invocations",
       tests: CONTAINER_TESTS,
     },
     {
       id: "244-329",
       file: CONTAINER,
-      find: "      if (!removed.removed) throw removed.error;\n      await this.clearInvocationLeaves(leaseId);\n",
-      replace: "      if (!removed.removed) throw removed.error;\n",
+      find: "      }\n      await this.clearInvocationLeaves(leaseId);\n      this.assertNotRetired(leaseId);\n",
+      replace: "      }\n      this.assertNotRetired(leaseId);\n",
       change: "detach without clearing invocation leaves",
       tests: CONTAINER_TESTS,
     },
@@ -495,6 +498,14 @@ export const fix244Container: MutantSet = {
       replace:
         '    if (false)\n      throw new Error("slot must be retired: lease cleanup could not be proven");',
       change: "serve a retired lease",
+      tests: CONTAINER_TESTS,
+    },
+    {
+      id: "244-360",
+      file: CONTAINER,
+      find: "      () => this.scratchGenerations.get(leaseId) === generation,\n",
+      replace: "      () => true,\n",
+      change: "treat a superseded start's scratch check as the latest",
       tests: CONTAINER_TESTS,
     },
   ],

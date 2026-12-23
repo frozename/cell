@@ -1,6 +1,8 @@
 import type { MutantSet } from "./types.js";
 
 const BACKEND = "packages/backends/src/linux/backend.ts";
+// #257 moved the eager create and start of #244 here from backend.ts.
+const FIRST_USE = "packages/backends/src/linux/first-use.ts";
 const PROCESS = "packages/backends/src/linux/process.ts";
 const PROBE = "packages/backends/src/linux/probe.ts";
 const EXECUTION = "packages/backends/src/linux/execution.ts";
@@ -82,7 +84,7 @@ export const fix244Backend: MutantSet = {
     },
     {
       id: "244-405",
-      file: BACKEND,
+      file: FIRST_USE,
       find: "      this.lifecycle.assertExecutionOpen(leaseId, generation);\n      await this.lifecycle.start(leaseId);",
       replace: "      await this.lifecycle.start(leaseId);",
       change: "start a lease released while it was created",
@@ -90,7 +92,7 @@ export const fix244Backend: MutantSet = {
     },
     {
       id: "244-406",
-      file: BACKEND,
+      file: FIRST_USE,
       find: "      await this.lifecycle.start(leaseId);\n      this.lifecycle.assertExecutionOpen(leaseId, generation);\n",
       replace: "      await this.lifecycle.start(leaseId);\n",
       change: "hand out a lease released while it started",
@@ -98,7 +100,7 @@ export const fix244Backend: MutantSet = {
     },
     {
       id: "244-407",
-      file: BACKEND,
+      file: FIRST_USE,
       find: "      if (this.lifecycle.isCurrentGeneration(leaseId, generation))\n        await this.releaseFailedStart(leaseId, error);",
       replace: "      await this.releaseFailedStart(leaseId, error);",
       change: "release a replacement lease after an old start failed",

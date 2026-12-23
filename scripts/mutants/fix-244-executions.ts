@@ -259,7 +259,7 @@ export const fix244Executions: MutantSet = {
       change: "place an invocation of a superseded lease",
       tests: EXEC_TESTS,
       equivalent:
-        "every path that ends a launched invocation's ownership (release, reap, recovery, dependency detach) first aborts its placement cancellation, which the boundary checks before this assertion at each step before the write, and deletes or replaces the lease's invocation map only after fencing its placements, so the assertion after the write runs while ownership is unchanged; the assertion can fail only where the cancellation check already has",
+        "every path that ends a launched invocation's ownership (release, reap, recovery, dependency detach) first aborts its placement cancellation, which the boundary checks before this assertion at each step before the write. Since #255 a write that has started is not cancelled and runs to its deadline, but each of those paths deletes or replaces the lease's invocation map, and release deletes its generation, only after its fence has waited for the whole placement, this assertion included; a fence that times out throws before any of that and leaves ownership unchanged. A create or a registration sets a generation only for a lease that has none. So the assertion after the write runs while ownership is unchanged, and before the write it can fail only where the cancellation check already has",
     },
     {
       id: "244-229",
@@ -304,7 +304,7 @@ export const fix244Executions: MutantSet = {
       change: "keep sweeping a released lease",
       tests: EXEC_TESTS,
       equivalent:
-        "a lease's invocation map is deleted or replaced only by a release, reap, recovery or dependency detach, each after it has aborted the placement cancellation of every invocation in the map and cleared their leaves, so a sweep that keeps going over the old map finds no leaf, or only a cancelled placement the boundary does not reclaim",
+        "a lease's invocation map is deleted or replaced only by a release, reap, recovery or dependency detach, each after it has aborted the placement cancellation of every invocation in the map, fenced their placements and cleared their leaves. Since #255 a started write is not cancelled, but the fence waits for it, so the leaf it records is cleared after it lands. A sweep that keeps going over the old map finds no leaf, or only a cancelled placement the boundary does not reclaim",
     },
     {
       id: "244-234",
