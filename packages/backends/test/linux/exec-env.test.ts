@@ -1,3 +1,5 @@
+import type { MakeDirectoryOptions } from "node:fs";
+
 import { expect, spyOn, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
@@ -66,6 +68,54 @@ test("does not launch an invocation stopped while its env file is written", asyn
     await Promise.all(stops);
     expect(await Bun.file(state.argvLog).text()).not.toContain("\ntool\n");
   } finally {
+    write.mockRestore();
+    await cleanup(state.root);
+  }
+});
+
+// Kills: writing the env file of an invocation that was stopped while its env directory was being
+// secured, which puts the client's environment on disk for an exec that can no longer launch.
+test("writes no env file for an invocation stopped while its env directory is secured", async () => {
+  const state = await harness();
+  const leaseId = "unit-env-dir-stop";
+  const execId = "env-dir-stop-inv";
+  const execEnv = join(state.root, "exec-env");
+  const stops: Promise<unknown>[] = [];
+  const written: string[] = [];
+  const realMkdir = fsp.mkdir;
+  const mkdirAs = async (
+    path: string,
+    options: MakeDirectoryOptions & { recursive: true },
+  ): Promise<string | undefined> => {
+    if (path === execEnv && stops.length === 0)
+      stops.push(state.backend.stopInvocation(leaseId, execId));
+    return await realMkdir(path, options);
+  };
+  const realWrite = fsp.writeFile;
+  const writeAs = async (file: string, data: string, options: object): Promise<void> => {
+    if (file.startsWith(`${execEnv}/`)) written.push(file);
+    await realWrite(file, data, options);
+  };
+  const mkdir = spyOn(fsp, "mkdir").mockImplementation(mkdirAs as typeof fsp.mkdir);
+  const write = spyOn(fsp, "writeFile").mockImplementation(writeAs as typeof fsp.writeFile);
+  try {
+    await state.backend.createUnit({ leaseId, kind: "terminal", limits, image });
+    const exec = state.backend.execUnit({
+      leaseId,
+      execId,
+      argv: ["tool"],
+      cwd: ".",
+      env: { CI: "value" },
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(await rejectionReason(exec)).toContain("invocation cancelled before launch");
+    expect(stops).toHaveLength(1);
+    await Promise.all(stops);
+    expect(written).toEqual([]);
+  } finally {
+    mkdir.mockRestore();
     write.mockRestore();
     await cleanup(state.root);
   }
