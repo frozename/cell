@@ -109,6 +109,20 @@ function testRun(mutant: Mutant, options: PassOptions): { cwd: string; tests: re
   };
 }
 
+/** Whether a mutant still applies to the tree: one match and a parsable result. Writes nothing. */
+export async function checkMutant(
+  root: string,
+  mutant: Mutant,
+): Promise<"invalid" | "ok" | "stale"> {
+  const source = await readFile(join(root, mutant.file), "utf8");
+  try {
+    return parses(applyMutant(source, mutant)) ? "ok" : "invalid";
+  } catch (error) {
+    if (error instanceof StaleMutant) return "stale";
+    throw error;
+  }
+}
+
 /** The file being mutated, so an interrupt can put it back. */
 let pendingRestore: { path: string; original: string } | undefined;
 
@@ -255,14 +269,28 @@ async function runPass(sets: readonly MutantSet[], options: PassOptions): Promis
   return results;
 }
 
+/** Prints each set's size and every mutant that no longer applies; true when all apply. */
+async function listSets(root: string, sets: readonly MutantSet[]): Promise<boolean> {
+  let broken = 0;
+  for (const set of sets) {
+    process.stdout.write(`${set.fix}: ${String(set.mutants.length)} mutants\n`);
+    for (const mutant of set.mutants) {
+      const state = await checkMutant(root, mutant);
+      if (state === "ok") continue;
+      broken += 1;
+      process.stdout.write(`  ${state} ${mutant.id}\n`);
+    }
+  }
+  return broken === 0;
+}
+
 async function main(): Promise<void> {
   const root = join(import.meta.dir, "..");
   await assertPinnedBun(root);
   const cli = parseCli(process.argv.slice(2));
   const sets = selectSets(MUTANT_SETS, cli.fixes, cli.ids);
   if (cli.list) {
-    for (const set of sets)
-      process.stdout.write(`${set.fix}: ${String(set.mutants.length)} mutants\n`);
+    if (!(await listSets(root, sets))) process.exit(1);
     return;
   }
   process.on("SIGINT", () => {

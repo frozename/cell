@@ -9,6 +9,7 @@ import { MUTANT_SETS } from "../scripts/mutants/index.js";
 import {
   applyMutant,
   baselineFailures,
+  checkMutant,
   failedTests,
   parses,
   type PassOptions,
@@ -112,6 +113,16 @@ test("stale, invalid, Linux-only and equivalent mutants are recorded without a r
       expect(await runMutant("#1", mutant, options)).toMatchObject({ outcome });
       expect(await readFile(path, "utf8")).toBe(SOURCE);
     }
+  });
+});
+
+// Kills: a list check that writes the tree or reports a stale or unparsable mutant as applicable.
+test("the list check reports whether each mutant still applies, without writing", async () => {
+  await inFixture(async (options) => {
+    expect(await checkMutant(options.root, base({}))).toBe("ok");
+    expect(await checkMutant(options.root, base({ find: "= 7;" }))).toBe("stale");
+    expect(await checkMutant(options.root, base({ replace: "= ;" }))).toBe("invalid");
+    expect(await readFile(join(options.root, "src/value.ts"), "utf8")).toBe(SOURCE);
   });
 });
 
