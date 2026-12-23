@@ -7,6 +7,7 @@ import {
   type CommandResult,
   runPodmanProcess,
   SCRATCH_CHECK_NAME,
+  type StreamingCommandResult,
 } from "#linux-backend";
 
 import {
@@ -386,6 +387,49 @@ test("outstanding placement cannot cross lease generations", async () => {
     await cleanup(state.root);
   }
 });
+
+async function drained(child: Promise<StreamingCommandResult>): Promise<void> {
+  const { stdout, stderr, exited } = await child;
+  await Promise.all([
+    new Response(stdout).arrayBuffer(),
+    new Response(stderr).arrayBuffer(),
+    exited,
+  ]);
+}
+
+// Kills: failing a launched exec as a placement failure when its own caller's abort cancelled
+// discovery, or returning before the stop of its unplaced invocation is proven.
+test.each(["spawnIn", "spawnInStream"] as const)(
+  "%s returns the interrupted result when its abort cancels placement discovery",
+  async (spawn) => {
+    const inspect = holdCommand((argv) => argv.includes("{{.Id}} {{.State.Pid}}"));
+    const state = await harness({ internals: { run: inspect.run } });
+    const abort = new AbortController();
+    let aborted: Promise<string> | undefined;
+    try {
+      await open(state);
+      const request = { ...args, limits: { ...limits, timeoutS: 30 }, signal: abort.signal };
+      aborted = rejectionReason(
+        spawn === "spawnIn"
+          ? state.backend.spawnIn(request)
+          : drained(state.backend.spawnInStream(request)),
+      );
+      await inspect.entered;
+      abort.abort();
+      expect(await aborted).toBe("resolved");
+      const argv = await readFile(state.argvLog, "utf8");
+      expect(argv).not.toContain('> "$leaf/cgroup.procs"');
+      // Without a placed leaf the stop cannot be targeted, so it is proven by a unit restart.
+      expect(argv).toContain("\nstop\n");
+      expect((await state.backend.spawnIn({ ...args, execId: "after-abort" })).code).toBe(0);
+    } finally {
+      abort.abort();
+      inspect.resume();
+      await aborted;
+      await cleanup(state.root);
+    }
+  },
+);
 
 // Kills: failed targeted proof releases the lease before whole-unit recovery and scratch verification settle.
 test("does not admit a launch during invocation recovery", async () => {

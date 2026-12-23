@@ -79,7 +79,7 @@ export class LinuxExecutions {
     try {
       this.launch(args.leaseId, invocation, args.signal);
       const result = await this.deps.run(this.placementControls(args, invocation, request));
-      await invocation.placement?.finished;
+      await this.directPlacement(args, invocation);
       await this.collectExit(invocation, result.timedOut, result.code, args.signal);
       await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);
       return result;
@@ -96,7 +96,9 @@ export class LinuxExecutions {
     );
     try {
       this.launch(args.leaseId, invocation, args.signal);
-      const result = this.launchStream(args, invocation, request);
+      const result = this.launchStream(args, invocation, request, () =>
+        this.directPlacement(args, invocation),
+      );
       return {
         ...result,
         exited: result.exited.catch(async (error: unknown): Promise<never> => {
@@ -140,7 +142,9 @@ export class LinuxExecutions {
       // The executor proves the stop itself, independently of the Podman client.
       if (args.signal.aborted) throw new Error("invocation cancelled before launch");
       this.launch(leaseId, invocation, args.signal);
-      const { stdout, stderr, exited } = this.launchStream(args, invocation, request);
+      const { stdout, stderr, exited } = this.launchStream(args, invocation, request, async () => {
+        await invocation.placement?.finished;
+      });
       return {
         stdout,
         stderr,
@@ -304,16 +308,31 @@ export class LinuxExecutions {
     args: ExecutionArgs,
     invocation: InvocationState,
     request: StreamCommandRequest,
+    placed: () => Promise<void>,
   ): StreamingCommandResult {
     const stream = streamPodmanProcess(this.placementControls(args, invocation, request));
     return {
       ...stream,
       exited: stream.exited.then(async (result) => {
-        await invocation.placement?.finished;
+        await placed();
         await this.collectExit(invocation, result.timedOut, result.rc, args.signal);
         return result;
       }),
     };
+  }
+
+  /**
+   * A direct exec's exit cleanup stops a failed or aborted placement before the result returns,
+   * restarting the unit when no placed leaf can be stopped, and an unproven stop fails the exec
+   * there. Once the caller has aborted, a failed placement is therefore no failure of the exec's
+   * own: the interrupted result stands, as it does for an abort that lands after placement.
+   */
+  private async directPlacement(args: ExecutionArgs, invocation: InvocationState): Promise<void> {
+    try {
+      await invocation.placement?.finished;
+    } catch (error) {
+      if (!args.signal.aborted) throw error;
+    }
   }
 
   private async collectExit(
