@@ -20,7 +20,8 @@ interface RoundOutcome {
   readonly measured: boolean;
 }
 
-// Longer than the timing's 50 ms post-exit settle, so every warm-up line is written before the marker.
+// Each warm-up backend call returns only after its helper's stdout ended or was cancelled, so its
+// timing line is already written when the marker goes out; this pause is a margin, not what orders them.
 const settleMs = 250;
 
 /**
