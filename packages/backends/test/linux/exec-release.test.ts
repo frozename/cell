@@ -15,6 +15,7 @@ import {
   cleanup,
   failure,
   FAKE_LOG_TEST_TIMEOUT_MS,
+  FAKE_LOG_WAIT_MS,
   harness,
   limits,
   rejectionReason,
@@ -59,6 +60,22 @@ function holdCommand(
       return result ?? (await runPodmanProcess(request));
     },
   };
+}
+
+/**
+ * Waits for a held command to be reached, bounded like a wait on a fake Podman log, and fails
+ * naming `what`, so a command that never runs fails inside the test, not as a bare runner timeout.
+ */
+async function reached(entered: Promise<void>, what: string): Promise<void> {
+  const expired = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    expired.reject(new Error(`${what} was never reached`));
+  }, FAKE_LOG_WAIT_MS);
+  try {
+    await Promise.race([entered, expired.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 type State = Awaited<ReturnType<typeof harness>>;
@@ -403,32 +420,46 @@ test.each(["spawnIn", "spawnInStream"] as const)(
   "%s returns the interrupted result when its abort cancels placement discovery",
   async (spawn) => {
     const inspect = holdCommand((argv) => argv.includes("{{.Id}} {{.State.Pid}}"));
-    const state = await harness({ internals: { run: inspect.run } });
+    const stop = holdCommand((argv) => argv[5] === "stop");
+    const state = await harness({
+      internals: {
+        run: (request) => (request.argv[5] === "stop" ? stop.run(request) : inspect.run(request)),
+      },
+    });
     const abort = new AbortController();
     let aborted: Promise<string> | undefined;
     try {
       await open(state);
       const request = { ...args, limits: { ...limits, timeoutS: 30 }, signal: abort.signal };
+      let settled = false;
       aborted = rejectionReason(
         spawn === "spawnIn"
           ? state.backend.spawnIn(request)
           : drained(state.backend.spawnInStream(request)),
-      );
-      await inspect.entered;
+      ).finally(() => {
+        settled = true;
+      });
+      await reached(inspect.entered, "the placement's unit inspect");
       abort.abort();
+      // Without a placed leaf the stop cannot be targeted, so it is proven by a unit restart.
+      await reached(stop.entered, "the unit restart's stop");
+      await Bun.sleep(40);
+      expect(settled).toBe(false);
+      stop.resume();
       expect(await aborted).toBe("resolved");
       const argv = await readFile(state.argvLog, "utf8");
       expect(argv).not.toContain('> "$leaf/cgroup.procs"');
-      // Without a placed leaf the stop cannot be targeted, so it is proven by a unit restart.
       expect(argv).toContain("\nstop\n");
       expect((await state.backend.spawnIn({ ...args, execId: "after-abort" })).code).toBe(0);
     } finally {
       abort.abort();
       inspect.resume();
+      stop.resume();
       await aborted;
       await cleanup(state.root);
     }
   },
+  FAKE_LOG_TEST_TIMEOUT_MS,
 );
 
 // Kills: failed targeted proof releases the lease before whole-unit recovery and scratch verification settle.

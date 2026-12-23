@@ -714,7 +714,7 @@ export function scratchChecks(log: string): number {
 }
 
 /** How long a wait on a fake podman log polls before it fails. */
-const FAKE_LOG_WAIT_MS = 5_000;
+export const FAKE_LOG_WAIT_MS = 5_000;
 
 /**
  * The timeout for a test that waits on a fake podman log. Bun's default equals the wait's bound,
