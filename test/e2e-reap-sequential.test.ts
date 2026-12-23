@@ -73,9 +73,9 @@ test("the sequential report keeps the first exec of each lease apart from the re
     releaseS: 0.4,
   };
   const verbs = { syncPlan: 0.01, syncApply: 0.02, prepare: 0.03 };
-  const timings: ReapTiming[] = [{ stopMs: 5, startMs: 6, scratchMs: 7 }];
+  const timings: ReapTiming[] = [{ stopMs: 5, startMs: 6, scratchMs: 7, scratchOutcome: "ok" }];
   expect(sequentialReport([one, two], timings)).toEqual({
-    schema: "cell-e2e-reap-sequential/v1",
+    schema: "cell-e2e-reap-sequential/v2",
     label: "report only: no timing threshold applies",
     leases: 2,
     execsPerLease: 3,
@@ -95,6 +95,7 @@ test("the sequential report keeps the first exec of each lease apart from the re
       stopMs: { p50: 5, p90: 5 },
       startMs: { p50: 6, p90: 6 },
       scratchMs: { p50: 7, p90: 7 },
+      scratchOutcomes: { ok: 1, failed: 0, superseded: 0 },
     },
   });
   expect(sequentialReport([one, two], []).reap).toBeUndefined();
