@@ -55,6 +55,8 @@ export const fix244Executions: MutantSet = {
       replace: "    const args = { ...options, leaseId };",
       change: "prepare a lease spawn after the handle closed",
       tests: EXEC_TESTS,
+      equivalent:
+        "a handle closes by starting its release, which marks the lease's teardown busy at once, or after its generation is gone or replaced, so preparation refuses at assertExecutionOpen before it registers anything",
     },
     {
       id: "244-204",
@@ -63,6 +65,8 @@ export const fix244Executions: MutantSet = {
       replace: "    try {\n      // The executor proves the stop itself",
       change: "launch a lease spawn after the handle closed during preparation",
       tests: EXEC_TESTS,
+      equivalent:
+        "the release that closes a handle cancels every pending invocation, and a handle of a replaced generation fails the generation check, so launch refuses at assertPending either way",
     },
     {
       id: "244-205",
