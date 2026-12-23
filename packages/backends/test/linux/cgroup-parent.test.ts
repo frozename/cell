@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
 
@@ -98,6 +99,26 @@ test("surfaces a Podman refusal of a missing cgroup parent slice", async () => {
     ).toContain('cgroup parent "missing.slice" does not exist');
     const argv = (await readFile(state.argvLog, "utf8")).trimEnd().split("\n");
     expect(argv).toContain("--cgroup-parent");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: leaving the workspace that an unslotted create made when Podman refuses the create.
+test("a refused unslotted create removes the workspace it made", async () => {
+  const state = await harness({
+    cgroupParent: "missing.slice",
+    sliceMissing: true,
+    workspaceSync: true,
+  });
+  try {
+    await mkdir(join(state.root, "workspaces"), { recursive: true });
+    expect(
+      await rejectionReason(
+        state.backend.createUnit({ leaseId: "unit-missing", kind: "check", limits, image }),
+      ),
+    ).toContain('cgroup parent "missing.slice" does not exist');
+    expect(await readdir(join(state.root, "workspaces"))).toEqual([]);
   } finally {
     await cleanup(state.root);
   }
