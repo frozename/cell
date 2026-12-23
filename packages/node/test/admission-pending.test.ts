@@ -166,3 +166,56 @@ test("one wake reads each queued client's lease count once, not once per waiter"
   scheduler.advance(longWait);
   for (const result of await Promise.all(waiting)) expect(result).toEqual({ reason: "LoadHigh" });
 });
+
+// Kills: moving the default queue bounds off 64 queued acquires per client or 1024 per node.
+test("by default a client may queue 64 acquires and the node 1024", async () => {
+  const { queue, scheduler } = setup();
+  const waiting: Promise<AdmissionResult>[] = [];
+  for (let client = 0; client < 16; client++) {
+    for (let n = 0; n < 64; n++)
+      waiting.push(queue.acquire({ ...request, client: `c${String(client)}` }));
+  }
+  const overClient = queue.acquire({ ...request, client: "c0" });
+  const overNode = queue.acquire({ ...request, client: "late" });
+  scheduler.advance(request.waitMs);
+  expect(await overClient).toEqual({ kind: "queue-full", scope: "client" });
+  expect(await overNode).toEqual({ kind: "queue-full", scope: "node" });
+  for (const result of await Promise.all(waiting)) expect(result).toEqual({ reason: "LoadHigh" });
+});
+
+// Kills: counting a queued acquire against its own client's bound each time it is re-evaluated.
+test("a queued acquire at its client's bound stays queued when it is re-evaluated", async () => {
+  const { queue, state, scheduler } = setup({ maxPending: 1, maxPendingPerClient: 1 });
+  const queued = queue.acquire({ ...request, waitMs: longWait });
+  scheduler.wake();
+  await Bun.sleep(0);
+  state.load = 0;
+  scheduler.wake();
+  expect(await queued).toMatchObject({ kind: "granted" });
+});
+
+// Kills: evaluating the higher-priority check before the slot check, so a full pool still reads every queued client's lease count.
+test("a full pool refuses without reading queued clients' lease counts", async () => {
+  const reads: string[] = [];
+  const slots = { used: 0 };
+  const { queue, state, scheduler } = setup({
+    activeLeaseCount: (client) => {
+      reads.push(client);
+      return 0;
+    },
+    snapshot: () => ({
+      pool: { memGiB: 10, usedGiB: 0, cpuQuotaPct: 100, slots: { used: slots.used, total: 1 } },
+      grantedCpuPct: 0,
+      unmeasuredCommitmentsGiB: 0,
+    }),
+  });
+  const high = queue.acquire({ ...request, client: "high", priority: 3, waitMs: longWait });
+  state.load = 0;
+  slots.used = 1;
+  reads.length = 0;
+  const low = await queue.acquire({ ...request, client: "low", priority: 1, waitMs: 0 });
+  expect(low).toEqual({ reason: "ConcurrencyCap" });
+  expect(reads).not.toContain("high");
+  scheduler.advance(longWait);
+  expect(await high).toEqual({ reason: "ConcurrencyCap" });
+});

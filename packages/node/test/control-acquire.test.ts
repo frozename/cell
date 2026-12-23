@@ -300,3 +300,17 @@ test("release during start does not let a unit survive", async () => {
   expect(data(await releasing)).toEqual({ released: true });
   expect(f.terminated).toEqual([[leaseId, "released"]]);
 });
+
+// Kills: recording a refusal without waking idle event streams, which would see it only on their next poll.
+test("a refusal wakes an idle event stream without waiting for its poll", async () => {
+  await using f = setup(({ deps }) => {
+    deps.pollMs = 60_000;
+    deps.admission.poolTotals.slots = 0;
+  });
+  const events = await stream(f);
+  const next = events.next();
+  const reply = data(await f.plane.acquire(f.auth(acquireInput)));
+  expect(AcquireResponseSchema.parse(reply)).toMatchObject({ ok: false, reason: "ConcurrencyCap" });
+  expect((await next).value).toMatchObject({ data: { type: "refuse", reason: "ConcurrencyCap" } });
+  await events.return?.();
+});
