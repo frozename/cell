@@ -17,6 +17,7 @@ const BACKEND_TESTS = [
   "packages/backends/test/linux/slot-quota.test.ts",
   "packages/backends/test/linux/disk-quota.test.ts",
   "packages/backends/test/linux/lease-generation.test.ts",
+  "packages/backends/test/linux/cgroup-parent.test.ts",
 ];
 const PROCESS_TESTS = [
   "packages/backends/test/process-metrics.test.ts",
