@@ -144,11 +144,13 @@ stage residue, so it is not part of the floor; `measure-tree` runs two child pro
 2. **Launch dominates a lease**: the `pending` and `clear` `exit p50` is at least 25 ms and, multiplied by the
    launches a lease issues on its hot path, adds up to at least 10% of the end-to-end lease overhead in the
    `End-to-end overhead` job summary.
-3. **Identity check matters**: `identity p90` is at least 1 ms, or at least 5% of `start p50`, in any decision
-   row. A host configured with `helperEntry` re-checks the pinned executable (and script) with a `stat` on every
-   `argv()` call; a `source` launch never does, so suite rows say nothing about the check. If the criterion
-   holds, cache the check only under a stated condition (for example, unchanged `dev`, `ino`, `size` and
-   `mtime`) and fall back to the full check otherwise.
+3. **Identity check matters**: in any decision row, `identity p90` is at least 1 ms, or at least 5% of the
+   smaller of the same run's `pending` and `clear` `exit p50`, the cheapest whole launch. The yardstick is a
+   launch, not `start p50`: that only times the `Bun.spawn` call returning, a small fraction of a millisecond, so
+   5% of it would pass almost any check. A host configured with `helperEntry` re-checks the pinned executable
+   (and script) with a `stat` on every `argv()` call; a `source` launch never does, so suite rows say nothing
+   about the check. If the criterion holds, cache the check only under a stated condition (for example,
+   unchanged `dev`, `ino`, `size` and `mtime`) and fall back to the full check otherwise.
 4. **A per-action cost, not start-up**: compare a suite row with the same run's suite `source` rows for
    `pending` and `clear`, not with the benchmark, because a `source` launch also transpiles the helper. An action
    well above that floor is doing work (an upload, a tree walk, a dependency walk). Judge it against that work,
