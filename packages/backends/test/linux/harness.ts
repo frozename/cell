@@ -713,9 +713,19 @@ export function scratchChecks(log: string): number {
   return log.split("\n").filter((argument) => argument === SCRATCH_CHECK_NAME).length;
 }
 
+/** How long a wait on a fake podman log polls before it fails. */
+const FAKE_LOG_WAIT_MS = 5_000;
+
+/**
+ * The timeout for a test that waits on a fake podman log. Bun's default equals the wait's bound,
+ * so a missing record would end the test as a bare timeout, its cleanup cut short. This leaves
+ * room for setup, the wait and a cleanup that can itself wait ten seconds for scratch checks.
+ */
+export const FAKE_LOG_TEST_TIMEOUT_MS = FAKE_LOG_WAIT_MS + 15_000;
+
 /** Waits up to five seconds for a fake podman log to hold `count` scratch checks, then returns it. */
 export async function scratchChecksLogged(path: string, count: number): Promise<string> {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + FAKE_LOG_WAIT_MS;
   let log = await readOptional(path);
   while (scratchChecks(log) < count && Date.now() < deadline) {
     await Bun.sleep(20);
@@ -746,7 +756,7 @@ export async function argumentsLogged(
   count: number,
   cancel?: AbortSignal,
 ): Promise<void> {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + FAKE_LOG_WAIT_MS;
   while (Date.now() < deadline) {
     if (cancel?.aborted === true) return;
     const seen = (await readOptional(path)).split("\n").filter((line) => line === argument);

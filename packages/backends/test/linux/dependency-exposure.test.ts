@@ -23,6 +23,7 @@ import {
   argumentLogged,
   cleanup,
   failure,
+  FAKE_LOG_TEST_TIMEOUT_MS,
   limits,
   rejectionReason,
   SLEEP_LONG_ENTERED,
@@ -498,42 +499,46 @@ test.each(["releaseUnit", "killUnit"] as const)(
 );
 
 // Kills: allowing whole-unit exit cleanup to cross a dependency replacement.
-test("a replacement only accepts invocation cleanup from its own container", async () => {
-  const state = await dependencyHarness({ sleepLongGate: true });
-  const resume = (): Promise<void> => writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
-  let exited: Promise<string> | undefined;
-  try {
-    const leaseId = "dependency-lease";
-    const { dependencies, unit } = await openLease(state, leaseId);
-    const options = spawnOptions();
-    const child = await state.backend.spawnInStream({
-      ...options,
-      leaseId,
-      stdin: null,
-      argv: ["sleep-long"],
-      limits: { ...limits, timeoutS: 30 },
-    });
-    exited = rejectionReason(
-      Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]),
-    );
-    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
-    await dependencies.suspend();
-    await dependencies.expose(null);
-    expect((await (await unit.spawn(spawnOptions("replacement-command"))).exited).rc).toBe(0);
-    await resume();
-    expect(await exited).toBe("resolved");
-    expect(await readFile(state.argvLog, "utf8")).not.toContain("\nstop\n");
-    await unit.cleanup();
-  } finally {
-    await resume();
-    await exited;
-    await cleanup(state.root);
-  }
-});
+test(
+  "a replacement only accepts invocation cleanup from its own container",
+  async () => {
+    const state = await dependencyHarness({ sleepLongGate: true });
+    const resume = (): Promise<void> => writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    let exited: Promise<string> | undefined;
+    try {
+      const leaseId = "dependency-lease";
+      const { dependencies, unit } = await openLease(state, leaseId);
+      const options = spawnOptions();
+      const child = await state.backend.spawnInStream({
+        ...options,
+        leaseId,
+        stdin: null,
+        argv: ["sleep-long"],
+        limits: { ...limits, timeoutS: 30 },
+      });
+      exited = rejectionReason(
+        Promise.all([
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+          child.exited,
+        ]),
+      );
+      await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+      await dependencies.suspend();
+      await dependencies.expose(null);
+      expect((await (await unit.spawn(spawnOptions("replacement-command"))).exited).rc).toBe(0);
+      await resume();
+      expect(await exited).toBe("resolved");
+      expect(await readFile(state.argvLog, "utf8")).not.toContain("\nstop\n");
+      await unit.cleanup();
+    } finally {
+      await resume();
+      await exited;
+      await cleanup(state.root);
+    }
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: publishing a fill after its lease ceased owning the suspended container.
 test("an in-flight fill does not publish after release", async () => {

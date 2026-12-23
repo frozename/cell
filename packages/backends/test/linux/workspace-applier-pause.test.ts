@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   argumentLogged,
   cleanup,
+  FAKE_LOG_TEST_TIMEOUT_MS,
   harness,
   limits,
   rejectionReason,
@@ -141,29 +142,35 @@ test.each([
 });
 
 // Kills: letting a whole-unit apply mutate while an exec is already inside the unit.
-test("an in-flight whole-unit exec refuses apply before either pause decision", async () => {
-  const state = await fixture("check", true);
-  const running = state.unit.spawn(spawnOptions("running", ["sleep-long"]));
-  try {
+test(
+  "an in-flight whole-unit exec refuses apply before either pause decision",
+  async () => {
+    const state = await fixture("check", true);
+    const running = state.unit.spawn(spawnOptions("running", ["sleep-long"]));
     try {
-      await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
-      await writeFile(state.argvLog, "");
-      expect(await rejectionReason(applyOne(state.applier, "during-exec"))).toContain("invocation");
-      expect(spawnCounts(await readFile(state.argvLog, "utf8"))).toEqual({
-        pause: 0,
-        unpause: 0,
-        unshare: 0,
-      });
+      try {
+        await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+        await writeFile(state.argvLog, "");
+        expect(await rejectionReason(applyOne(state.applier, "during-exec"))).toContain(
+          "invocation",
+        );
+        expect(spawnCounts(await readFile(state.argvLog, "utf8"))).toEqual({
+          pause: 0,
+          unpause: 0,
+          unshare: 0,
+        });
+      } finally {
+        await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+      }
+      const child = await running;
+      expect((await child.exited).rc).toBe(0);
+      await state.unit.kill();
     } finally {
-      await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+      await cleanup(state.root);
     }
-    const child = await running;
-    expect((await child.exited).rc).toBe(0);
-    await state.unit.kill();
-  } finally {
-    await cleanup(state.root);
-  }
-});
+  },
+  FAKE_LOG_TEST_TIMEOUT_MS,
+);
 
 // Kills: treating the podman client exit of a whole-unit exec as proof that its reap stopped the unit.
 test("a collected whole-unit exec keeps the pause until its reap is proven", async () => {
