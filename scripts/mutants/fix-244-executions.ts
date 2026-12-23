@@ -434,7 +434,7 @@ export const fix244Executions: MutantSet = {
       change: "stop another generation's invocation",
       tests: EXEC_TESTS,
       equivalent:
-        "stopLease returns above unless the handle's generation is current, and an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and create sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
+        "stopLease returns above unless the handle's generation is current, and an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and a create, eager or lazy, sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
     },
     {
       id: "244-249",
@@ -453,7 +453,7 @@ export const fix244Executions: MutantSet = {
       change: "own an invocation of a superseded generation",
       tests: EXEC_TESTS,
       equivalent:
-        "an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and create sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
+        "an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and a create, eager or lazy, sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
     },
     {
       id: "244-251",
