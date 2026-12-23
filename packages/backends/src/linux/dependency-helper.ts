@@ -1,5 +1,4 @@
 import { PrepareInputError, SyncReject } from "@cell/executor";
-import { dlopen } from "bun:ffi";
 import { rmdir } from "node:fs/promises";
 import { exit } from "node:process";
 
@@ -12,6 +11,7 @@ import {
 } from "./dependency-tree.js";
 import { dependencyMemberPath } from "./paths.js";
 import { safeVolumeSource } from "./validation.js";
+import { syncFilesystem } from "./workspace-barrier.js";
 import {
   type Identity,
   linuxWorkspaceFilesystem,
@@ -63,12 +63,11 @@ function preparedInput(path: string): boolean {
   );
 }
 
-function syncFilesystem(fd: number): void {
-  const libc = dlopen("libc.so.6", { syncfs: { args: ["i32"], returns: "i32" } });
+function syncDependencyFilesystem(fd: number): void {
   try {
-    if (libc.symbols.syncfs(fd) !== 0) throw new Error("Dependency filesystem sync failed");
-  } finally {
-    libc.close();
+    syncFilesystem(fd);
+  } catch {
+    throw new Error("Dependency filesystem sync failed");
   }
 }
 
@@ -198,7 +197,7 @@ async function dispatch(
         volumePath(args[3]),
         plan,
         owner,
-        options.syncfs === false ? (): void => undefined : syncFilesystem,
+        options.syncfs === false ? (): void => undefined : syncDependencyFilesystem,
       );
       await Bun.write(Bun.stdout, JSON.stringify(result));
       break;
