@@ -239,7 +239,8 @@ test("stage is no-follow and metadata survives publication", async () => {
   }
 });
 
-// Kills: admitting exec during a batch, applying before staging the full batch, or publishing after cancellation.
+// Kills: admitting exec during a batch, validating its request before the batch refuses it,
+// applying before staging the full batch, or publishing after cancellation.
 test("mid-staging abort leaves the live workspace unchanged and permits another command", async () => {
   const state = await fixture();
   const abort = new AbortController();
@@ -271,6 +272,10 @@ test("mid-staging abort leaves the live workspace unchanged and permits another 
       }),
     };
     expect(await rejectionReason(state.unit.spawn(command))).toContain(
+      "synchronization is in progress",
+    );
+    const invalid = { ...command, execId: "../during-sync" };
+    expect(await rejectionReason(state.unit.spawn(invalid))).toContain(
       "synchronization is in progress",
     );
     abort.abort();

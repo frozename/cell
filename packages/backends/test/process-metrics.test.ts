@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { kill } from "node:process";
 
 import { EXEC_WRAPPER } from "../src/linux/exec-wrapper.js";
 import { MetricsTail } from "../src/linux/metrics.js";
@@ -465,4 +466,43 @@ test("cancelling one output stream closes the other", async () => {
   ]);
   expect(stderr).toBe("closed");
   await result.exited.catch(() => undefined);
+});
+
+async function exitedWithin(pid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(50);
+  }
+}
+
+async function stopIfRunning(pid: number | undefined): Promise<void> {
+  if (pid === undefined || (await exitedWithin(pid, 0))) return;
+  kill(pid, "SIGKILL");
+}
+
+// Kills: a cleanup that cannot be proven leaving the client's output pipes open, so a descendant
+// that keeps writing blocks on a full pipe instead of seeing it closed.
+test("an unproven cleanup closes the client's output pipes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-unproven-cleanup-"));
+  const pidFile = join(dir, "writer.pid");
+  let writer: number | undefined;
+  try {
+    const result = streamPodmanProcess({
+      argv: ["/bin/sh", "-c", '(while echo x; do :; done) & echo $! > "$0"', pidFile],
+      env: {},
+      afterExit: (): Promise<void> => Promise.reject(new Error("cleanup unproven")),
+    });
+    expect(await result.exited.catch((error: unknown) => error)).toBeInstanceOf(Error);
+    writer = Number(await readFile(pidFile, "utf8"));
+    expect(await exitedWithin(writer, 5_000)).toBe(true);
+  } finally {
+    await stopIfRunning(writer);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

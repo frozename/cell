@@ -1,8 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
+import {
+  type CommandRequest,
+  type CommandResult,
+  runPodmanProcess,
+  SCRATCH_CHECK_NAME,
+} from "#linux-backend";
 
 import { cleanup, harness, limits, rejectionReason } from "./harness.js";
 
@@ -32,6 +37,31 @@ function execResult(patch: Partial<CommandResult>, requests: CommandRequest[] = 
     requests.push(request);
     const result = await runPodmanProcess(request);
     return request.argv.includes("setsid") ? { ...result, ...patch } : result;
+  };
+}
+
+/** A runner that holds the lease's first scratch check, so an exec waits pending behind it. */
+function holdScratch(): {
+  readonly entered: Promise<undefined>;
+  readonly release: () => void;
+  readonly run: (request: CommandRequest) => Promise<CommandResult>;
+} {
+  const entered = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<undefined>();
+  let held = false;
+  return {
+    entered: entered.promise,
+    release: (): void => {
+      gate.resolve(undefined);
+    },
+    run: async (request): Promise<CommandResult> => {
+      const result = await runPodmanProcess(request);
+      if (held || request.argv.at(-1) !== SCRATCH_CHECK_NAME) return result;
+      held = true;
+      entered.resolve(undefined);
+      await gate.promise;
+      return result;
+    },
   };
 }
 
@@ -66,6 +96,66 @@ test("a workload exec's client stop escalates to SIGKILL", async () => {
     await state.backend.spawnIn(args);
     const exec = requests.filter((request) => request.argv.includes("setsid"));
     expect(exec.map((request) => request.escalateKill)).toEqual([true]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: admitting workspace sync while an exec waits for the scratch proof to launch, which lets
+// the exec start in a workspace the sync is still writing.
+test("workspace sync refuses while an exec is pending", async () => {
+  const scratch = holdScratch();
+  const state = await harness({ workspaceSync: true, internals: { run: scratch.run } });
+  let pending: Promise<CommandResult> | undefined;
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    if (applier === undefined) throw new Error("expected a workspace applier");
+    await scratch.entered;
+    pending = state.backend.spawnIn(args);
+    expect(await rejectionReason(applier.removeEntries(["old"]))).toContain(
+      "invocation is running",
+    );
+    scratch.release();
+    expect((await pending).code).toBe(0);
+  } finally {
+    scratch.release();
+    await pending?.catch(() => undefined);
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a lease spawn's backend backstop that only logs, leaving the workload running after its
+// Podman client outlived the executor's deadline.
+test("a lease spawn's backend backstop stops the invocation", async () => {
+  const state = await harness({ delaySeconds: 10 });
+  try {
+    const unit = await open(state);
+    const child = await unit.spawn({
+      ...args,
+      argv: ["sleep-long"],
+      stdin: new ReadableStream<Uint8Array>({
+        start(controller): void {
+          controller.close();
+        },
+      }),
+    });
+    expect(await child.exited).toMatchObject({ rc: 124 });
+    expect(await readFile(state.argvLog, "utf8")).toContain("cgroup.kill");
+  } finally {
+    await cleanup(state.root);
+  }
+}, 20_000);
+
+// Kills: a direct exec whose output a descendant still holds after the client exits, and that
+// returns at the host drain bound without stopping the invocation that descendant belongs to.
+test("a direct exec stops its invocation when the host drain bound closes the output", async () => {
+  const state = await harness({ backgroundWriter: true });
+  try {
+    await open(state);
+    const result = await state.backend.spawnIn({ ...args, argv: ["returns-first"] });
+    expect(result).toMatchObject({ code: 0, timedOut: false });
+    expect(await readFile(state.argvLog, "utf8")).toContain("cgroup.kill");
   } finally {
     await cleanup(state.root);
   }
