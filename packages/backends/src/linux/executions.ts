@@ -383,8 +383,9 @@ export class LinuxExecutions {
 
   private launch(leaseId: string, invocation: InvocationState, signal: AbortSignal): void {
     this.assertPending(leaseId, invocation);
-    if (!needsWholeUnit(invocation.kind) && signal.aborted)
-      throw new Error("invocation cancelled before launch");
+    // Every kind, not only the gated ones: an aborted whole-unit exec would otherwise reach the
+    // Podman client and reject with its AbortError, so callers could not match one error.
+    if (signal.aborted) throw new Error("invocation cancelled before launch");
     invocation.state = "launched";
   }
 
