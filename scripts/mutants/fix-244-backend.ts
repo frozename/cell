@@ -16,6 +16,7 @@ const BACKEND_TESTS = [
   "packages/backends/test/linux/workspace-slots.test.ts",
   "packages/backends/test/linux/slot-quota.test.ts",
   "packages/backends/test/linux/disk-quota.test.ts",
+  "packages/backends/test/linux/lease-generation.test.ts",
 ];
 const PROCESS_TESTS = [
   "packages/backends/test/process-metrics.test.ts",
@@ -237,7 +238,6 @@ export const fix244Backend: MutantSet = {
       replace: "'if false; then i=0;",
       change: "run the workload before it is in its leaf",
       tests: WRAPPER_TESTS,
-      linux: ["packages/backends/test/linux-real/invocation.test.ts"],
     },
     {
       id: "244-452",
@@ -246,7 +246,10 @@ export const fix244Backend: MutantSet = {
       replace: '[ "$line" = "0::/$leaf" ] || break;',
       change: "start the workload in any cgroup but its leaf",
       tests: WRAPPER_TESTS,
-      linux: ["packages/backends/test/linux-real/invocation.test.ts"],
+      linux: [
+        "packages/backends/test/exec-wrapper-descriptors.test.ts",
+        "packages/backends/test/linux-real/invocation.test.ts",
+      ],
     },
     {
       id: "244-453",
