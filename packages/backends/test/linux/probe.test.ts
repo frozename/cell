@@ -5,6 +5,8 @@ import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linu
 
 import { cleanup, harness, image, limits } from "./harness.js";
 
+const PROBE_EXEC = "cell-probe-boundary";
+
 // Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
 test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
   const state = await harness();
@@ -134,13 +136,15 @@ test("reports a clear timeout when Podman info exceeds its management deadline",
   }
 }, 10_000);
 
-// Kills: the probe reports a Podman runner available when the --init executable is missing.
+// Kills: the probe reports a Podman runner available when the --init executable is missing, or
+// still runs the gated probe in a unit that failed its inspection.
 test("reports a clear unavailable reason when Podman init cannot run", async () => {
   const state = await harness({ initMissing: true });
   try {
     const probe = await state.backend.probe();
     expect(probe.available).toBe(false);
     expect(probe.detail).toContain("Podman --init is unavailable");
+    expect(await readFile(state.argvLog, "utf8")).not.toContain(PROBE_EXEC);
   } finally {
     await cleanup(state.root);
   }
@@ -190,8 +194,6 @@ test("reports the host ptrace requirement before running the gated probe", async
     await cleanup(state.root);
   }
 });
-
-const PROBE_EXEC = "cell-probe-boundary";
 
 function isPlacementWrite(argv: readonly string[]): boolean {
   const at = argv.indexOf("cell-cgroup");
@@ -272,6 +274,23 @@ test("the gated probe runs its workload unprivileged", async () => {
     const log = await readFile(state.argvLog, "utf8");
     const execs = log.split("\nexec\n").filter((part) => part.includes(PROBE_EXEC));
     expect(execs.map((part) => part.split("\n")[0])).toEqual(["--user=1000:1000"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: reporting the gated probe's failure unbounded, which lets Podman's stderr fill the detail.
+test("the gated probe's failure is bounded in the probe detail", async () => {
+  const run = async (request: CommandRequest): Promise<CommandResult> => {
+    const result = await runPodmanProcess(request);
+    if (!request.argv.includes("{{.Id}} {{.State.Pid}}")) return result;
+    return { ...result, code: 125, stderr: new TextEncoder().encode("x".repeat(4000)) };
+  };
+  const state = await harness({ internals: { run } });
+  try {
+    const { detail } = await state.backend.probe();
+    expect(detail).toContain("invocation isolation unavailable: invocation placement unavailable");
+    expect(detail.length).toBeLessThan(2_200);
   } finally {
     await cleanup(state.root);
   }

@@ -6,7 +6,11 @@ import { kill } from "node:process";
 
 import { EXEC_WRAPPER } from "../src/linux/exec-wrapper.js";
 import { MetricsTail } from "../src/linux/metrics.js";
-import { runPodmanProcess, streamPodmanProcess } from "../src/linux/process.js";
+import {
+  runCommandWithExitProof,
+  runPodmanProcess,
+  streamPodmanProcess,
+} from "../src/linux/process.js";
 
 // Kills: metrics extraction decodes and re-encodes arbitrary stderr bytes.
 test("preserves binary stderr when removing metrics", async () => {
@@ -505,4 +509,38 @@ test("an unproven cleanup closes the client's output pipes", async () => {
     await stopIfRunning(writer);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// Kills: an exit-proven command that keeps the client's exit from the caller's own tracker.
+test("an exit-proven command still reports its client to the caller", async () => {
+  const tracked: number[] = [];
+  const result = await runCommandWithExitProof(runPodmanProcess, {
+    argv: ["/bin/sh", "-c", "exit 0"],
+    env: {},
+    trackExit: (_exit, pid): void => {
+      tracked.push(pid);
+    },
+  });
+  expect(result).toMatchObject({ code: 0, exitProven: true });
+  expect(tracked).toHaveLength(1);
+  expect(tracked[0]).toBeGreaterThan(0);
+});
+
+// Kills: holding a cleanup to the default budget instead of the caller's shorter one, after the
+// client exits or at the host drain bound.
+test.each([
+  ["after the client exits", "exit 0", "afterExit"],
+  ["at the host drain bound", "sleep 2 & exit 0", "onHostDrainBound"],
+] as const)("a cleanup %s is held to the caller's budget", async (_label, script, hook) => {
+  const result = streamPodmanProcess({
+    argv: ["/bin/sh", "-c", script],
+    env: {},
+    cleanupBudgetMs: 100,
+    [hook]: (): Promise<void> => Bun.sleep(1_500),
+  });
+  const outcome = await result.exited.then(
+    () => "resolved",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+  expect(outcome).toContain("cleanup could not be proven: cleanup deadline expired");
 });
