@@ -1,3 +1,5 @@
+import type { Stats } from "node:fs";
+
 import { expect, spyOn, test } from "bun:test";
 import {
   chmod,
@@ -49,6 +51,21 @@ const DEAD_PID = 2_147_483_646;
 const UUID = "123e4567-e89b-12d3-a456-426614174000";
 
 const SWEEP_FAILED = "exec env sweep could not remove stale files";
+
+/**
+ * Reports `path` as owned by another identity, which no unprivileged test can arrange on disk,
+ * until restored. Every other path, and every other field, is what the file system reports.
+ */
+function ownedByAnother(path: string): { mockRestore: () => void } {
+  const real = fsp.lstat;
+  const lstatAs = async (target: string, options?: { bigint?: false }): Promise<Stats> => {
+    const info = await real(target, options);
+    if (target !== path) return info;
+    const copy = Object.create(Object.getPrototypeOf(info) as object) as Stats;
+    return Object.assign(copy, info, { uid: info.uid + 1 });
+  };
+  return spyOn(fsp, "lstat").mockImplementation(lstatAs as typeof fsp.lstat);
+}
 
 /** Makes the next removal fail as a file the service may not unlink would, until restored. */
 function refuseNextRemoval(): { mockRestore: () => void } {
@@ -228,6 +245,34 @@ test("a sweep that could not remove a stale file still revisits its young files"
     await rm(root, { recursive: true, force: true });
   }
 });
+
+// Kills: trusting an exec env directory, a parent or an env file that another identity owns.
+test.each(["directory", "parent", "file"] as const)(
+  "does not sweep when the %s is owned by another identity",
+  async (owned) => {
+    const root = await stateRoot();
+    const dir = join(root, "exec-env");
+    const stale = join(dir, `${String(DEAD_PID)}-${UUID}`);
+    const owner = ownedByAnother({ directory: dir, parent: root, file: stale }[owned]);
+    try {
+      await mkdir(dir, { mode: 0o700 });
+      await plant(stale);
+      const outcome = await sweepExecEnvDir(root, dir).catch((error: unknown) => error);
+      expect(outcome instanceof Error ? outcome.message : outcome).toEqual(
+        {
+          directory: "exec env directory is not a private service directory",
+          parent:
+            "exec env parent must be a service- or root-owned directory without group or other write access",
+          file: false,
+        }[owned],
+      );
+      expect(await Bun.file(stale).exists()).toBe(true);
+    } finally {
+      owner.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 // Kills: tying the sweep to lease reclaim, which a start-up without leases skips.
 test("the first backend probe sweeps stale exec env files", async () => {
