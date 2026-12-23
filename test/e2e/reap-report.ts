@@ -10,47 +10,80 @@ import {
 const reportLabel = "report only: no timing threshold applies";
 const reapPrefix = "CELL_REAP_TIMINGS ";
 const settlePollMs = 50;
-const settleLimitMs = 3000;
+/**
+ * How long a sample waits for its reap lines. Longer than Podman's wait for the exit file of an
+ * exec whose unit was removed (about 5 s), and than the scratch check's own 10 s deadline.
+ */
+export const reapSettleLimitMs = 12_000;
 
-export type ReapTiming = { stopMs: number; startMs: number; scratchMs: number };
+const scratchOutcomes = ["ok", "failed", "superseded"] as const;
+type ScratchOutcome = (typeof scratchOutcomes)[number];
+
+export type ReapTiming = {
+  stopMs: number;
+  startMs: number;
+  scratchMs: number;
+  scratchOutcome: ScratchOutcome;
+};
 type Percentiles = { p50: number; p90: number };
 export type ReapStats = {
   n: number;
   stopMs: Percentiles;
   startMs: Percentiles;
-  scratchMs: Percentiles;
+  /** Over the proofs that reached a verdict; absent when the lease's release cut every one short. */
+  scratchMs?: Percentiles;
+  scratchOutcomes: Record<ScratchOutcome, number>;
 };
 
 function isNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isScratchOutcome(value: unknown): value is ScratchOutcome {
+  return scratchOutcomes.some((outcome) => outcome === value);
+}
+
 export function parseReapLine(line: string): ReapTiming | undefined {
   if (!line.startsWith(reapPrefix)) return undefined;
   const parsed: unknown = JSON.parse(line.slice(reapPrefix.length));
   if (typeof parsed !== "object" || parsed === null) return undefined;
-  const { stopMs, startMs, scratchMs } = parsed as Record<string, unknown>;
+  const { stopMs, startMs, scratchMs, scratchOutcome } = parsed as Record<string, unknown>;
   if (!isNumber(stopMs) || !isNumber(startMs) || !isNumber(scratchMs)) return undefined;
-  return { stopMs, startMs, scratchMs };
+  if (!isScratchOutcome(scratchOutcome)) return undefined;
+  return { stopMs, startMs, scratchMs, scratchOutcome };
 }
 
+/** A reap line with the time its reap began, on the capture's clock. */
+type CapturedReap = { readonly timing: ReapTiming; readonly beganMs: number };
+
 export type ReapCapture = {
-  readonly timings: ReapTiming[];
+  readonly reaps: CapturedReap[];
+  readonly clock: () => number;
   readonly restore: () => void;
 };
 
-/** Takes the backend's reap lines off stderr and passes every other line through. */
-export function captureReapTimings(): ReapCapture {
+/**
+ * Takes the backend's reap lines off stderr and passes every other line through. A line is written
+ * the moment its last stage ends, and the stages run back to back, so the line's arrival less its
+ * stage durations is when its reap began, however late the line itself lands.
+ */
+export function captureReapTimings(
+  clock: () => number = (): number => performance.now(),
+): ReapCapture {
   const original = console.error;
-  const timings: ReapTiming[] = [];
+  const reaps: CapturedReap[] = [];
   console.error = (...args: unknown[]): void => {
     const [first] = args;
     const parsed = typeof first === "string" ? parseReapLine(first) : undefined;
     if (parsed === undefined) original.apply(console, args);
-    else timings.push(parsed);
+    else {
+      const { stopMs, startMs, scratchMs } = parsed;
+      reaps.push({ timing: parsed, beganMs: clock() - stopMs - startMs - scratchMs });
+    }
   };
   return {
-    timings,
+    reaps,
+    clock,
     restore: (): void => {
       console.error = original;
     },
@@ -58,21 +91,29 @@ export function captureReapTimings(): ReapCapture {
 }
 
 /**
- * Runs one measured sample and returns the reap lines it caused. A reap's line is written when its
- * scratch proof settles, which can be just after the run returns, so wait for the expected count.
+ * Runs one measured sample and returns the reap lines it caused: those whose reap began while the
+ * sample ran. A reap's line is written when its scratch proof settles, which can be after the run
+ * returns, so wait up to the settle limit for the expected count. A line that lands while a later
+ * sample runs began in this one, so it never counts in that later sample.
  */
 export async function withReap<T>(
   capture: ReapCapture,
   expected: number,
   work: () => Promise<T>,
+  settleLimitMs = reapSettleLimitMs,
 ): Promise<{ value: T; reap: readonly ReapTiming[] }> {
-  const from = capture.timings.length;
+  const startedMs = capture.clock();
   const value = await work();
-  for (let waited = 0; capture.timings.length - from < expected && waited < settleLimitMs;) {
+  const endedMs = capture.clock();
+  const own = (): ReapTiming[] =>
+    capture.reaps
+      .filter(({ beganMs }) => beganMs >= startedMs && beganMs <= endedMs)
+      .map(({ timing }) => timing);
+  for (let waited = 0; own().length < expected && waited < settleLimitMs;) {
     await Bun.sleep(settlePollMs);
     waited += settlePollMs;
   }
-  return { value, reap: capture.timings.slice(from, from + expected) };
+  return { value, reap: own().slice(0, expected) };
 }
 
 function round(value: number): number {
@@ -85,16 +126,23 @@ function percentiles(values: readonly number[]): Percentiles {
 
 export function reapStats(timings: readonly ReapTiming[]): ReapStats | undefined {
   if (timings.length === 0) return undefined;
+  // A superseded proof was stopped by its unit's removal; its time says nothing about the check.
+  const verdicts = timings.filter(({ scratchOutcome }) => scratchOutcome !== "superseded");
+  const count = (outcome: ScratchOutcome): number =>
+    timings.filter(({ scratchOutcome }) => scratchOutcome === outcome).length;
   return {
     n: timings.length,
     stopMs: percentiles(timings.map((timing) => timing.stopMs)),
     startMs: percentiles(timings.map((timing) => timing.startMs)),
-    scratchMs: percentiles(timings.map((timing) => timing.scratchMs)),
+    ...(verdicts.length === 0
+      ? {}
+      : { scratchMs: percentiles(verdicts.map((timing) => timing.scratchMs)) }),
+    scratchOutcomes: { ok: count("ok"), failed: count("failed"), superseded: count("superseded") },
   };
 }
 
 export type SingleExecReport = {
-  schema: "cell-e2e-reap-single/v1";
+  schema: "cell-e2e-reap-single/v2";
   label: string;
   samples: number;
   execOverheadS: { p50S: number; p90S: number };
@@ -111,7 +159,7 @@ export function singleExecReport(
 ): SingleExecReport {
   const reap = reapStats(timings);
   return {
-    schema: "cell-e2e-reap-single/v1",
+    schema: "cell-e2e-reap-single/v2",
     label: reportLabel,
     samples: report.samples,
     execOverheadS: { p50S: report.execOverheadS.p50S, p90S: report.execOverheadS.p90S },
@@ -129,7 +177,7 @@ type PositionReport = {
 };
 
 export type SequentialReport = {
-  schema: "cell-e2e-reap-sequential/v1";
+  schema: "cell-e2e-reap-sequential/v2";
   label: string;
   leases: number;
   execsPerLease: number;
@@ -183,7 +231,7 @@ export function sequentialReport(
     throw new Error("Sequential report needs the same two or more execs on every lease");
   const reap = reapStats(timings);
   return {
-    schema: "cell-e2e-reap-sequential/v1",
+    schema: "cell-e2e-reap-sequential/v2",
     label: reportLabel,
     leases: leases.length,
     execsPerLease,

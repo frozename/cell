@@ -1,5 +1,7 @@
 import { type EnvSource, readEnv } from "@cell/executor";
 
+import type { ScratchOutcome } from "./scratch-check.js";
+
 export type ReapStage = "stop" | "start" | "scratch";
 
 /** Marks a measurement line on stderr, so a harness can pick it out of other output. */
@@ -8,7 +10,10 @@ export const REAP_TIMINGS_PREFIX = "CELL_REAP_TIMINGS ";
 type Clock = () => number;
 type Write = (line: string) => void;
 
-/** Stage durations of one reap. Carries no lease id, path or workload data. */
+/**
+ * Stage durations of one reap and how its scratch proof ended. Carries no lease id, path, failure
+ * reason or workload data.
+ */
 export class ReapTimer {
   private markedAt: number;
   private readonly stagesMs: Partial<Record<ReapStage, number>> = {};
@@ -29,14 +34,15 @@ export class ReapTimer {
     this.stagesMs[stage] = Math.round((this.clock() - this.markedAt) * 1000) / 1000;
   }
 
-  emit(): void {
+  emit(scratchOutcome: ScratchOutcome["outcome"]): void {
     this.write(
       REAP_TIMINGS_PREFIX +
         JSON.stringify({
-          schema: "cell-reap-timings/v1",
+          schema: "cell-reap-timings/v2",
           stopMs: this.stagesMs.stop,
           startMs: this.stagesMs.start,
           scratchMs: this.stagesMs.scratch,
+          scratchOutcome,
         }),
     );
   }
@@ -56,12 +62,18 @@ export function reapTimingsFromEnv(
   return { begin: (): ReapTimer => new ReapTimer(clock, write) };
 }
 
-/** Settles with the proof's own outcome; records the scratch stage when a timer is present. */
-export function timedProof<T>(proof: Promise<T>, timer: ReapTimer | undefined): Promise<T> {
+/**
+ * Settles with the proof's own outcome, failure reason included, so whatever awaits the proof sees
+ * it unchanged. With a timer present it records the scratch stage and how the proof ended.
+ */
+export function timedProof(
+  proof: Promise<ScratchOutcome>,
+  timer: ReapTimer | undefined,
+): Promise<ScratchOutcome> {
   if (timer === undefined) return proof;
-  return proof.then((reason) => {
+  return proof.then((settled) => {
     timer.lap("scratch");
-    timer.emit();
-    return reason;
+    timer.emit(settled.outcome);
+    return settled;
   });
 }
