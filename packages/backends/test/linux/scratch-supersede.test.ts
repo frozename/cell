@@ -7,6 +7,7 @@ import {
   type CommandResult,
   ContainerLifecycle,
   LeaseTeardown,
+  safeLeaseName,
   SCRATCH_CHECK_NAME,
   type SpawnInArgs,
 } from "#linux-backend";
@@ -158,6 +159,42 @@ const proven = [
   "",
 ].join("\n");
 
+/** A lifecycle whose Podman is the given in-process fake. */
+function fakeLifecycle(
+  run: (request: CommandRequest) => Promise<CommandResult>,
+): ContainerLifecycle {
+  return new ContainerLifecycle({
+    base: (argv, extras): CommandRequest => ({ argv, env: {}, ...extras }),
+    run,
+    dependencyRoot: "/state/dependencies",
+    uncreatedLeases: eagerOnlyMarks,
+    cgroupParentSlice: undefined,
+    kinds: new Map(),
+    invocations: new Map(),
+    suspended: new Set(),
+    managedViews: new Map(),
+    retiredLeases: new Set(),
+    teardown: new LeaseTeardown(),
+    workspaceGate: new WorkspaceBatchGate(),
+    cancelWorkspaceBatch: (): Promise<void> => Promise.resolve(),
+  });
+}
+
+/** Creates the lease's unit and starts it, with its first scratch check proven. */
+async function startProven(lifecycle: ContainerLifecycle): Promise<void> {
+  await lifecycle.create({ leaseId, kind: "check", limits, image }, "/state/workspaces/x");
+  await lifecycle.start(leaseId);
+  await lifecycle.assertScratchProven(leaseId);
+}
+
+/** The Podman subcommand of a call, with a scratch check named as such. */
+function command(request: CommandRequest): string {
+  return request.argv.at(-1) === SCRATCH_CHECK_NAME ? "scratch-check" : (request.argv[0] ?? "");
+}
+
+const SUPERSEDE_TIMEOUT =
+  "a superseded scratch check exec did not exit within 2000 ms; removing its unit anyway";
+
 // Kills: a release that hangs on a scratch check exec whose exit is never observed, or one that
 // skips the bound and removes the unit at once without saying so.
 test("a scratch check exec that never exits holds podman rm for the 2 s bound only", async () => {
@@ -165,31 +202,15 @@ test("a scratch check exec that never exits holds podman rm for the 2 s bound on
   try {
     const calls: string[] = [];
     let stuck = false;
-    const lifecycle = new ContainerLifecycle({
-      base: (argv, extras): CommandRequest => ({ argv, env: {}, ...extras }),
-      run: (request): Promise<CommandResult> => {
-        calls.push(request.argv[0] ?? "");
-        if (request.argv.at(-1) !== SCRATCH_CHECK_NAME) return Promise.resolve(result());
-        if (!stuck) return Promise.resolve(result({ stdout: encoder.encode(proven) }));
-        // An exec client that outlives every signal: its exit is never observed.
-        request.trackExit?.(new Promise<number>(() => undefined), 1);
-        return new Promise<CommandResult>(() => undefined);
-      },
-      dependencyRoot: "/state/dependencies",
-      uncreatedLeases: eagerOnlyMarks,
-      cgroupParentSlice: undefined,
-      kinds: new Map(),
-      invocations: new Map(),
-      suspended: new Set(),
-      managedViews: new Map(),
-      retiredLeases: new Set(),
-      teardown: new LeaseTeardown(),
-      workspaceGate: new WorkspaceBatchGate(),
-      cancelWorkspaceBatch: (): Promise<void> => Promise.resolve(),
+    const lifecycle = fakeLifecycle((request): Promise<CommandResult> => {
+      calls.push(command(request));
+      if (command(request) !== "scratch-check") return Promise.resolve(result());
+      if (!stuck) return Promise.resolve(result({ stdout: encoder.encode(proven) }));
+      // An exec client that outlives every signal: its exit is never observed.
+      request.trackExit?.(new Promise<number>(() => undefined), 1);
+      return new Promise<CommandResult>(() => undefined);
     });
-    await lifecycle.create({ leaseId, kind: "check", limits, image }, "/state/workspaces/x");
-    await lifecycle.start(leaseId);
-    await lifecycle.assertScratchProven(leaseId);
+    await startProven(lifecycle);
     stuck = true;
     await lifecycle.reap(leaseId);
     const started = performance.now();
@@ -197,12 +218,78 @@ test("a scratch check exec that never exits holds podman rm for the 2 s bound on
     const elapsedMs = performance.now() - started;
     expect(elapsedMs).toBeGreaterThanOrEqual(1_900);
     expect(elapsedMs).toBeLessThan(3_000);
-    expect(calls.lastIndexOf("rm")).toBeGreaterThan(calls.lastIndexOf("exec"));
+    expect(calls.lastIndexOf("rm")).toBeGreaterThan(calls.lastIndexOf("scratch-check"));
     expect(lifecycle.hasDependencyLease(leaseId)).toBe(false);
-    expect(errors).toHaveBeenCalledWith(
-      "a superseded scratch check exec did not exit within 2000 ms; removing its unit anyway",
-    );
+    expect(errors).toHaveBeenCalledWith(SUPERSEDE_TIMEOUT);
   } finally {
     errors.mockRestore();
   }
+});
+
+// Kills: a removal that supersedes the unit's scratch checks outside its try, which a throw there
+// would turn into a release that neither removes the unit nor retires the lease.
+test("a removal whose scratch check supersede throws still retires the lease", async () => {
+  const errors = spyOn(console, "error").mockImplementation((message: unknown) => {
+    if (message === SUPERSEDE_TIMEOUT) throw new Error("the supersede log failed");
+  });
+  try {
+    let stuck = false;
+    const lifecycle = fakeLifecycle((request): Promise<CommandResult> => {
+      if (command(request) !== "scratch-check") return Promise.resolve(result());
+      if (!stuck) return Promise.resolve(result({ stdout: encoder.encode(proven) }));
+      request.trackExit?.(new Promise<number>(() => undefined), 1);
+      return new Promise<CommandResult>(() => undefined);
+    });
+    await startProven(lifecycle);
+    stuck = true;
+    await lifecycle.start(leaseId);
+    const released = await lifecycle.release(leaseId).then(
+      () => "released",
+      (error: unknown) => String(error),
+    );
+    expect(released).toContain("slot must be retired: the supersede log failed");
+    expect(lifecycle.isRetired(leaseId)).toBe(true);
+  } finally {
+    errors.mockRestore();
+  }
+}, 10_000);
+
+// Kills: waiting on a superseded check's execs with Promise.all, which one rejected exit ends at
+// once, so podman rm races another exec of the check that is still exiting.
+test("a rejected exit does not end a removal's wait for the other execs of a superseded check", async () => {
+  const events: string[] = [];
+  let checks = 0;
+  const lifecycle = fakeLifecycle((request): Promise<CommandResult> => {
+    events.push(command(request));
+    if (command(request) !== "scratch-check") return Promise.resolve(result());
+    checks += 1;
+    if (checks === 1) return Promise.resolve(result({ stdout: encoder.encode(proven) }));
+    if (checks === 2) {
+      // Refused while a sync pauses the unit, with an exit the runner could not observe.
+      const unknown = Promise.reject(new Error("exit unknown"));
+      unknown.catch(() => undefined);
+      request.trackExit?.(unknown, 2);
+      return Promise.resolve(result({ code: 125, stderr: encoder.encode("container is paused") }));
+    }
+    // The retry, in flight until superseded, then a moment to exit.
+    const exit = new Promise<number>((resolve) => {
+      request.signal?.addEventListener("abort", () => {
+        setTimeout(() => {
+          events.push("exec-exited");
+          resolve(143);
+        }, 100);
+      });
+    });
+    request.trackExit?.(exit, 3);
+    return exit.then((code) => result({ code }));
+  });
+  await startProven(lifecycle);
+  await lifecycle.start(leaseId);
+  const deadline = Date.now() + 5_000;
+  while (checks < 3 && Date.now() < deadline) await Bun.sleep(10);
+  await lifecycle.remove(safeLeaseName(leaseId));
+  expect(events.filter((event) => event === "rm" || event === "exec-exited")).toEqual([
+    "exec-exited",
+    "rm",
+  ]);
 });

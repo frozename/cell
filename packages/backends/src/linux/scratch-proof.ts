@@ -118,9 +118,7 @@ export class ScratchChecks {
     if (runs.length === 0) return;
     for (const { abort } of runs) abort.abort();
     const exits = runs.flatMap(({ exits: launched }) => launched);
-    const exited = await waitWithin(Promise.all(exits), SCRATCH_SUPERSEDE_WAIT_MS).catch(
-      (): boolean => false,
-    );
+    const exited = await waitWithin(Promise.allSettled(exits), SCRATCH_SUPERSEDE_WAIT_MS);
     if (!exited)
       console.error(
         `a superseded scratch check exec did not exit within ${String(SCRATCH_SUPERSEDE_WAIT_MS)} ms; removing its unit anyway`,

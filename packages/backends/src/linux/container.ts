@@ -709,9 +709,9 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   async remove(container: string): Promise<RemovalResult> {
-    // A scratch check exec racing the removal would outlive the unit, waiting on it for seconds.
-    await this.scratchChecks.supersede(container);
     try {
+      // A scratch check exec racing the removal would outlive the unit, waiting on it for seconds.
+      await this.scratchChecks.supersede(container);
       const removed = await this.dependencies.run(
         this.dependencies.base(["rm", "--force", "--volumes", "--time", "0", container], {
           timeoutMs: 10_000,
