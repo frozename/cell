@@ -348,6 +348,7 @@ function steppingClock(): () => number {
 async function observedFake(
   child: FakeHelper,
   drive: (done: Promise<HelperTiming>, child: FakeHelper) => Promise<void>,
+  postExitCapMs?: number,
 ): Promise<HelperTiming> {
   const done = Promise.withResolvers<HelperTiming>();
   const launcher = withHelperTimings(
@@ -357,6 +358,7 @@ async function observedFake(
       done.resolve(timing);
     },
     steppingClock(),
+    postExitCapMs,
   );
   const argv = launcher.argv("workspace", "inspect", []);
   const spawned = timedHelperSpawn(argv, () => child);
@@ -455,6 +457,31 @@ test("a read that never settles holds the record back only until the post-exit c
   expect((record?.at ?? exitAt) - exitAt).toBeGreaterThanOrEqual(100);
   expect(record?.timing.firstByteMs).toBeNull();
   expect(record?.timing.postExitFirstByteMs).toBeNull();
+});
+
+// Kills: a record whose first byte came before the exit waiting past the exit, for a later read or for the settle window, instead of being written at the exit.
+test("a record with a first byte before the exit is written at the exit", async () => {
+  const exited = Promise.withResolvers<number>();
+  const stdout = new ReadableStream<Uint8Array>({
+    start: (controller): void => {
+      controller.enqueue(new Uint8Array([1]));
+    },
+  });
+  let writtenAtExit = false;
+  const timing = await observedFake(
+    { stdout, exited: exited.promise },
+    async (done, child) => {
+      const reader = child.stdout.getReader();
+      await reader.read();
+      void reader.read();
+      exited.resolve(0);
+      writtenAtExit = await Promise.race([done.then(() => true), Bun.sleep(40).then(() => false)]);
+    },
+    200,
+  );
+  expect(writtenAtExit).toBe(true);
+  expect(timing.firstByteMs).not.toBeNull();
+  expect(timing.postExitFirstByteMs).toBeNull();
 });
 
 // Kills: a byte read before the exit being reported as post-exit, or a later byte replacing the first.
