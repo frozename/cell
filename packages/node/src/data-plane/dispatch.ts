@@ -99,6 +99,7 @@ async function operate(
   } catch {
     result = failure(errors.operation);
   }
+  output.timeline?.enter("finish");
   const terminated = activity.finish(!idleNeutral && result.ok && !activity.signal.aborted);
   if (terminated !== undefined) return failure(errors[terminated]);
   return activity.signal.aborted ? failure(errors.lease_invalid) : result;
@@ -171,6 +172,8 @@ async function dispatch(
   }
   const auth = authorize(input, parsed.header);
   if (typeof auth === "string") return observed(failure(errors[auth]));
+  if (parsed.header.verb === "exec" || parsed.header.verb === "run")
+    output.timeline?.identify(auth.lease.id);
   if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
   const args = validateArguments(parsed.json, parsed.header, auth.lease);
   if (args === "duplicateKeys") {
@@ -184,6 +187,7 @@ async function dispatch(
     const validated = await validateBody(pipe, args, auth.lease);
     if (typeof validated === "string") return observed(bodyFailure(input, validated));
     if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
+    output.timeline?.enter("admit");
     return observed(await operate(input, parsed.header, validated, auth, output));
   } finally {
     reservation.release();
@@ -191,7 +195,7 @@ async function dispatch(
 }
 
 export async function handleDataPlane(input: HandleDataPlaneInput): Promise<number> {
-  const output = new ReplyPipe(input);
+  const output = new ReplyPipe(input, input.deps.execTimings);
   const pipe = new RequestPipe(
     input.stdin,
     input.deps.readDeadlineMs,

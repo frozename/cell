@@ -36,6 +36,13 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
   const trailer = encodeRcTrailer({ rc: 124, secs: 0, cpuS: 0, peakRssKiB: 0 });
   const success = encodeRcTrailer({ rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0 });
   const usage = encodeRcTrailer({ rc: 124, secs: 300.125, cpuS: 2, peakRssKiB: 4096 });
+  const phased = encodeRcTrailer({
+    rc: 124,
+    secs: 300.125,
+    cpuS: 2,
+    peakRssKiB: 4096,
+    phases: { request: 0.002, admit: 0, spawn: 0.1, run: 300.025, collect: 0.2, finish: 0 },
+  });
   const limit = "@@SANDBOX-OUTPUT-LIMIT@@\n";
   const cases = [
     ["valid", 124, marker + trailer, argv, 300, "timeout"],
@@ -49,6 +56,15 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
     ["child-before-timeout", 124, "child\n" + marker + trailer, argv, 300, "timeout"],
     // The parser accepts trailing decimal zeros even though the encoder omits them.
     ["limit-rc-zero", 0, limit + "@@SANDBOX-RC 0 1.250 0.5 2048@@\n", argv, 300, "not-timeout"],
+    [
+      "phases-rc-zero",
+      0,
+      "@@SANDBOX-RC 0 1.25 0.5 2048 request=0.001,run=1.249@@\n",
+      argv,
+      300,
+      "not-timeout",
+    ],
+    ["phases-timeout", 124, limit + marker + phased, argv, 300, "timeout"],
     ["escaped-timeout", 124, "\\" + marker + trailer, argv, 300, "not-timeout"],
     ["escaped-protocol", 124, "\\@@SANDBOX-OTHER@@\n" + marker + usage, argv, 300, "timeout"],
     ["unknown-protocol", 124, "@@SANDBOX-OTHER@@\n" + trailer, argv, 300, "transport-error"],
@@ -94,6 +110,12 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
     ["extra-space", "@@SANDBOX-RC 124  0 0 0@@\n"],
     ["crlf", "@@SANDBOX-RC 124 0 0 0@@\r\n"],
     ["missing-trailer-lf", "@@SANDBOX-RC 124 0 0 0@@"],
+    ["phases-empty", "@@SANDBOX-RC 124 0 0 0 @@\n"],
+    ["phases-order", "@@SANDBOX-RC 124 0 0 0 run=0,spawn=0@@\n"],
+    ["phases-duplicate", "@@SANDBOX-RC 124 0 0 0 run=0,run=0@@\n"],
+    ["phases-unknown", "@@SANDBOX-RC 124 0 0 0 queue=0@@\n"],
+    ["phases-overprecision", "@@SANDBOX-RC 124 0 0 0 run=1.2345@@\n"],
+    ["phases-extra-field", "@@SANDBOX-RC 124 0 0 0 run=0 finish=0@@\n"],
   ] as const) {
     if (candidate.nodeTimeout(124, marker + text, argv, 300).kind !== "transport-error")
       violations.push({ check: `timeout.${name}`, detail: "expected transport-error" });

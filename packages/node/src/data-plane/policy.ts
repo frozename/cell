@@ -139,7 +139,12 @@ async function execute(
   output: ReplyPipe,
 ): Promise<Outcome> {
   if (!credentialFree(args.args)) return failure(errors.policy);
-  const result = await handlers.exec(args, { ...context, ...output.stream });
+  const { timeline } = output;
+  const result = await handlers.exec(args, {
+    ...context,
+    ...output.stream,
+    ...(timeline === undefined ? {} : { phases: timeline }),
+  });
   output.limit(result.outputLimited);
   return result.ok ? executionResult(args, result.reply) : failure(result.error);
 }

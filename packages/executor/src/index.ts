@@ -15,6 +15,7 @@ export { needsWholeUnit, runStructuredExec } from "./exec/core.js";
 export type {
   ExecClock,
   ExecOptions,
+  ExecPhaseMarks,
   IsolationChild,
   IsolationExit,
   IsolationLeaseOptions,

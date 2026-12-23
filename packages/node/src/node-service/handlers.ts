@@ -36,7 +36,7 @@ export function createHandlers(
     ),
     async exec(
       { args },
-      { lease, stdout, stderr, signal },
+      { lease, stdout, stderr, signal, phases },
     ): ReturnType<DataPlaneVerbHandlers["exec"]> {
       const runtime = registry.get(lease.id);
       if (runtime === undefined) return { ok: false, error: errors.backend, outputLimited: false };
@@ -48,6 +48,7 @@ export function createHandlers(
         stdout,
         stderr,
         signal,
+        ...(phases === undefined ? {} : { phases }),
       });
       const { outputLimited } = completed;
       return completed.ok

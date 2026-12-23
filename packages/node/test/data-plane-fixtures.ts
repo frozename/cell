@@ -98,6 +98,7 @@ type Options = {
   eofAfterMs?: number;
   begin?: DataPlaneDependencies["leaseStore"]["begin"];
   handlers?: Partial<DataPlaneVerbHandlers>;
+  execTimings?: DataPlaneDependencies["execTimings"];
 };
 
 export type ExchangeResult = {
@@ -154,6 +155,7 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
       ? {}
       : { bodyMinBytesPerSecond: options.bodyMinBytesPerSecond }),
     ...(options.bodyRateGraceMs === undefined ? {} : { bodyRateGraceMs: options.bodyRateGraceMs }),
+    ...(options.execTimings === undefined ? {} : { execTimings: options.execTimings }),
     node: options.node ?? claims.node,
     execTokenKey: key,
     now(): number {

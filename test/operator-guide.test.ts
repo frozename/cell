@@ -1,5 +1,6 @@
 import type { NodeServiceDependencies, NodeSnapshot } from "@cell/node";
 
+import { EXEC_PHASES } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
 
@@ -47,6 +48,8 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   workspaceReuse: SERVICE,
   workspaceReuseStorage: SERVICE,
   onWorkspaceAdopt: SERVICE,
+  execTimings: SERVICE,
+  monotonicMs: SERVICE,
   bodyBudgetBytes: DATA,
   bodyBudgetPerClientBytes: DATA,
   bodyMinBytesPerSecond: DATA,
@@ -83,6 +86,13 @@ const PHASES: Readonly<Record<keyof NodeSnapshot["phases"], true>> = {
   request: true,
   sweep: true,
   shutdown: true,
+};
+
+const EXEC: Readonly<Record<keyof NonNullable<NodeSnapshot["exec"]>, true>> = {
+  boundsMs: true,
+  outcomes: true,
+  wall: true,
+  phases: true,
 };
 
 const SECTIONS = [
@@ -294,7 +304,12 @@ test("every linked source file declares its key on the exported type", async () 
 // Kills: dropping an operator task section, or documenting a snapshot field that was renamed.
 test("the guide covers each operator task and every snapshot field", () => {
   for (const heading of SECTIONS) expect(guide).toContain(`${heading}\n`);
-  for (const name of [...Object.keys(COUNTERS), ...Object.keys(PHASES)]) {
+  for (const name of [
+    ...Object.keys(COUNTERS),
+    ...Object.keys(PHASES),
+    ...Object.keys(EXEC),
+    ...EXEC_PHASES,
+  ]) {
     expect({ name, documented: guide.includes(`\`${name}\``) }).toEqual({
       name,
       documented: true,
