@@ -17,6 +17,7 @@ import { pid, ppid } from "node:process";
 import {
   EXEC_ENV_STALE_AFTER_MS,
   execEnvPath,
+  ExecEnvSweep,
   removeExecEnvFile,
   sweepExecEnvDir,
   writeExecEnvFile,
@@ -243,6 +244,125 @@ test("does not sweep files below a writable parent", async () => {
     expect(await Bun.file(orphan).exists()).toBe(true);
     expect(failure instanceof Error ? failure.message : "").toContain("exec env parent");
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: treating a host process the service may not signal, such as PID 1, as dead.
+test("keeps the stale file of a live process the service cannot signal", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const owned = join(dir, `1-${UUID}`);
+  try {
+    await mkdir(dir, { mode: 0o700 });
+    await plant(owned);
+    await sweepExecEnvDir(root, dir);
+    expect(await Bun.file(owned).exists()).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: removing a stale directory or a file whose name only starts like an env file.
+test("leaves directories and names with a suffix alone", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const directory = join(dir, `${String(DEAD_PID)}-${UUID}`);
+  const suffixed = join(dir, `${String(DEAD_PID)}-${UUID}.bak`);
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const when = new Date(Date.now() - EXEC_ENV_STALE_AFTER_MS * 2);
+    await utimes(directory, when, when);
+    await plant(suffixed);
+    expect(await sweepExecEnvDir(root, dir)).toBe(false);
+    expect((await readdir(dir)).sort()).toEqual(
+      [`${String(DEAD_PID)}-${UUID}`, `${String(DEAD_PID)}-${UUID}.bak`].sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: moving the stale age off five minutes, or keeping a file exactly at the stale age.
+test("a file is stale from exactly five minutes after its last change", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const young = join(dir, `${String(DEAD_PID)}-${UUID}`);
+  const due = join(dir, `${String(DEAD_PID)}-${UUID.replace("123e", "223e")}`);
+  try {
+    await mkdir(dir, { mode: 0o700 });
+    await plant(young, 2 * 60_000);
+    expect(await sweepExecEnvDir(root, dir)).toBe(true);
+    expect(await Bun.file(young).exists()).toBe(true);
+    await rm(young);
+    await plant(due);
+    const changed = (await lstat(due)).mtimeMs;
+    expect(await sweepExecEnvDir(root, dir, changed + 5 * 60_000)).toBe(false);
+    expect(await Bun.file(due).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: failing a sweep because the exec env directory has not been created yet.
+test("a sweep before the first exec finds nothing to do", async () => {
+  const root = await stateRoot();
+  try {
+    expect(await sweepExecEnvDir(root, join(root, "exec-env"))).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: trusting a parent that other users may write, or a parent that is a symlink.
+test.each(["other-writable", "symlink"] as const)(
+  "does not sweep files below a %s parent",
+  async (parent) => {
+    const root = await stateRoot();
+    const real = join(root, "real");
+    const via = parent === "symlink" ? join(root, "link") : real;
+    const orphan = join(real, "exec-env", `${String(DEAD_PID)}-${UUID}`);
+    try {
+      await mkdir(join(real, "exec-env"), { recursive: true, mode: 0o700 });
+      await chmod(real, parent === "symlink" ? 0o755 : 0o707);
+      await symlink(real, join(root, "link"));
+      await plant(orphan);
+      const failure = await sweepExecEnvDir(root, join(via, "exec-env")).catch(
+        (error: unknown) => error,
+      );
+      expect(await Bun.file(orphan).exists()).toBe(true);
+      expect(failure instanceof Error ? failure.message : "").toContain("exec env parent");
+    } finally {
+      await chmod(real, 0o755);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+// Kills: sweeping on every start, or scheduling one revisit per pass that saw young files.
+test("one sweeper starts once and schedules one revisit at a time", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const scheduled: number[] = [];
+  const sweep = new ExecEnvSweep(root, dir, (_run, delay) => {
+    scheduled.push(delay);
+  });
+  const errors = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    await mkdir(dir, { mode: 0o700 });
+    await plant(join(dir, `${String(DEAD_PID)}-${UUID}`), 0);
+    await sweep.run();
+    await sweep.run();
+    expect(scheduled).toEqual([EXEC_ENV_STALE_AFTER_MS + 1_000]);
+    await chmod(root, 0o770);
+    sweep.start();
+    await sweep.run().catch(() => undefined);
+    sweep.start();
+    await sweep.run().catch(() => undefined);
+    expect(errors).toHaveBeenCalledTimes(1);
+  } finally {
+    errors.mockRestore();
+    await chmod(root, 0o700);
     await rm(root, { recursive: true, force: true });
   }
 });
