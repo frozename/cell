@@ -633,3 +633,55 @@ test.each(["killed", "timed out"] as const)(
     expect(requests).toHaveLength(1);
   },
 );
+
+// Kills: letting the caller's abort or the stop's cancellation kill a placement write that has
+// started, which leaves a moved root the targeted stop cannot prove.
+test("a targeted stop waits for a started placement write instead of cancelling it", async () => {
+  const { boundary: cgroups, files, onCommand, requests } = fixture();
+  conmon(files, 13, rootPid, "session-real");
+  const boundary = new InvocationBoundary(
+    {
+      base: (argv): CommandRequest => ({ argv, env: {} }),
+      run: (): Promise<CommandResult> =>
+        Promise.resolve({
+          ...commandResult(),
+          stdout: new TextEncoder().encode(`${containerId} ${String(rootPid)}`),
+        }),
+    },
+    cgroups,
+  );
+  const dispatched = Promise.withResolvers<undefined>();
+  const write = Promise.withResolvers<number>();
+  onCommand.run = async (request): Promise<CommandResult> => {
+    if (!request.argv.some((arg) => arg.includes("cgroup.procs"))) return commandResult();
+    // Like the production runner, an abort signal kills the command.
+    request.signal?.addEventListener("abort", () => {
+      write.resolve(143);
+    });
+    request.trackExit?.(write.promise, 42);
+    dispatched.resolve(undefined);
+    return commandResult(await write.promise);
+  };
+  const abort = new AbortController();
+  const placement = { leafName: marker, verified: false, cancellation: new AbortController() };
+  const placing = boundary.place({
+    container: "unit",
+    placement,
+    clientPid: 41,
+    clientExit: Promise.withResolvers<number>().promise,
+    signal: abort.signal,
+    assertCurrent: (): void => undefined,
+  });
+  await dispatched.promise;
+  // The root has moved, so the gated workload already runs while the write finishes.
+  proc(files, rootPid, 1, `${group}/${marker}`);
+  files.set(`${unitCgroup.path}/${marker}/cgroup.events`, "populated 0\n");
+  abort.abort();
+  const stopping = boundary.stop(placement).then(() => "stopped", String);
+  write.resolve(0);
+  expect(await placing.then(() => "placed", String)).toBe("placed");
+  expect(await stopping).toBe("stopped");
+  expect(
+    requests.filter((request) => request.argv.some((arg) => arg.includes("cgroup.kill"))),
+  ).toHaveLength(1);
+});

@@ -222,7 +222,10 @@ export class InvocationCgroup {
     return match;
   }
 
-  /** On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit. */
+  /**
+   * On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit.
+   * `signal` only prevents a write that has not started; a started write runs to its deadline.
+   */
   async place({
     unitCgroup,
     leafName,
@@ -242,13 +245,19 @@ export class InvocationCgroup {
       throw new Error("invalid exec root identity");
     if (clientPid !== undefined && !pidValid(clientPid)) throw new Error("invalid exec client PID");
     try {
-      await this.invokeUnshare(deadline, signal, PLACE, [
+      // The workload passes its gate as soon as the root moves, while the write still checks its
+      // helpers. Killing the write then leaves a placed root the stop cannot prove, which forces a
+      // whole-unit restart that also ends the lease's other invocations.
+      signal?.throwIfAborted();
+      await this.unshare(
+        deadline,
+        PLACE,
         path,
         String(root.pid),
         root.startTime,
         clientPid === undefined ? "" : String(clientPid),
         unitCgroup.path.slice(CGROUP_ROOT.length),
-      ]);
+      );
       await this.byDeadline(deadline, () => this.verifyPlacement(root, path));
       return leaf;
     } catch (cause) {
@@ -452,25 +461,14 @@ export class InvocationCgroup {
   }
 
   private async unshare(deadline: number, script: string, ...args: string[]): Promise<void> {
-    await this.invokeUnshare(deadline, undefined, script, args);
-  }
-
-  private async invokeUnshare(
-    deadline: number,
-    signal: AbortSignal | undefined,
-    script: string,
-    args: readonly string[],
-  ): Promise<void> {
     const argv = ["unshare", "--", "/bin/sh", "-c", script, "cell-cgroup", ...args];
     const timeoutMs = Math.ceil(this.remaining(deadline));
-    signal?.throwIfAborted();
     let exit: Promise<number> | undefined;
     let result: CommandResult;
     try {
       result = await this.run({
         ...this.base(argv),
         timeoutMs,
-        ...(signal === undefined ? {} : { signal }),
         trackExit: (finished): void => {
           exit = finished;
         },
