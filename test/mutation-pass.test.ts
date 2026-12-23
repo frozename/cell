@@ -57,6 +57,32 @@ const LEAK_TEST = [
   "",
 ].join("\n");
 
+/**
+ * A test that ignores the mutant and counts its own runs in the scratch directory: it fails on
+ * the runs in `failOn` and hangs on the runs in `hangOn`, as a test that is flaky under load can.
+ */
+function countedTest(
+  name: string,
+  { failOn = [], hangOn = [] }: { failOn?: readonly number[]; hangOn?: readonly number[] },
+): string {
+  const counter = JSON.stringify(`scratch/${name}.runs`);
+  return [
+    'import { expect, test } from "bun:test";',
+    'import { readFile, writeFile } from "node:fs/promises";',
+    `test(${JSON.stringify(name)}, async () => {`,
+    `  const runs = Number(await readFile(${counter}, "utf8").catch(() => "0")) + 1;`,
+    `  await writeFile(${counter}, String(runs));`,
+    `  if (${JSON.stringify(hangOn)}.includes(runs)) await Bun.sleep(60_000);`,
+    `  expect(${JSON.stringify(failOn)}.includes(runs)).toBe(false);`,
+    "}, 120_000);",
+    "",
+  ].join("\n");
+}
+
+async function runsOf(options: PassOptions, name: string): Promise<number> {
+  return Number(await readFile(join(options.scratch, `${name}.runs`), "utf8").catch(() => "0"));
+}
+
 const RUNNER = join(import.meta.dir, "../scripts/mutation-pass.ts");
 const SIGNAL_EXIT = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 
@@ -169,6 +195,58 @@ test("a failing test kills a mutant, a passing one lets it survive, and the file
   });
 });
 
+// Kills: counting one failed run as a kill, accepting a different test's failure as the
+// confirmation, skipping the unmutated rerun, or rerunning test files that did not fail.
+test.each([
+  ["fails once", "unconfirmed", { failOn: [1] }],
+  ["fails with and without the mutant", "unconfirmed", { failOn: [1, 2, 3] }],
+  ["fails twice with the mutant only", "killed", { failOn: [1, 2] }],
+] as const)(
+  "a test that %s leaves the mutant %s",
+  async (_, outcome, runs) => {
+    await inFixture(async (options) => {
+      await writeFile(join(options.root, "flaky.test.ts"), countedTest("flaky", runs));
+      await writeFile(join(options.root, "steady.test.ts"), countedTest("steady", {}));
+      const mutant = base({ tests: ["flaky.test.ts", "steady.test.ts"] });
+      const result = await runMutant("#1", mutant, options);
+      expect(result).toMatchObject({ outcome, timedOut: false, failed: ["flaky"] });
+      expect(await runsOf(options, "steady")).toBe(1);
+      expect(await readFile(join(options.root, "src/value.ts"), "utf8")).toBe(SOURCE);
+    });
+  },
+  60_000,
+);
+
+// Kills: confirming a kill when the second run fails a test other than the one the first failed.
+test("a kill needs the same test to fail in both runs with the mutant", async () => {
+  await inFixture(async (options) => {
+    await writeFile(join(options.root, "first.test.ts"), countedTest("first", { failOn: [1] }));
+    await writeFile(join(options.root, "second.test.ts"), countedTest("second", { failOn: [2] }));
+    const mutant = base({ tests: ["first.test.ts", "second.test.ts"] });
+    expect(await runMutant("#1", mutant, options)).toMatchObject({ outcome: "unconfirmed" });
+  });
+}, 60_000);
+
+// Kills: counting a single timed-out run as a kill, which a slow host alone can cause, or counting
+// a hang that also happens without the mutant.
+test.each([
+  ["hangs once", "unconfirmed", { hangOn: [1] }],
+  ["hangs with and without the mutant", "unconfirmed", { hangOn: [1, 2, 3] }],
+  ["hangs twice with the mutant only", "killed", { hangOn: [1, 2] }],
+] as const)(
+  "a test run that %s leaves the mutant %s",
+  async (_, outcome, runs) => {
+    await inFixture(async (options) => {
+      await writeFile(join(options.root, "slow.test.ts"), countedTest("slow", runs));
+      const mutant = base({ tests: ["slow.test.ts"] });
+      const result = await runMutant("#1", mutant, { ...options, timeoutMs: 4_000 });
+      expect(result).toMatchObject({ outcome, timedOut: true, failed: [] });
+      expect(await readFile(join(options.root, "src/value.ts"), "utf8")).toBe(SOURCE);
+    });
+  },
+  60_000,
+);
+
 // Kills: leaving the mutation in the tree, or its test run alive, when the pass is stopped by a
 // signal other than an interrupt from the terminal.
 test.each(Object.keys(SIGNAL_EXIT) as (keyof typeof SIGNAL_EXIT)[])(
@@ -209,7 +287,7 @@ test("a test run stops the processes it leaves behind", async () => {
     const run = await runTests(options.root, ["leak.test.ts"], options);
     const leaked = Number(await readFile(join(options.scratch, "leak.pid"), "utf8"));
     try {
-      expect(run).toEqual({ code: 0, timedOut: false, failed: [] });
+      expect(run).toEqual({ code: 0, timedOut: false, failed: [], failedFiles: [] });
       expect(await exitedWithin(leaked, 2_000)).toBe(true);
     } finally {
       if (running(leaked)) kill(leaked, "SIGKILL");
@@ -268,7 +346,7 @@ test("sets are selected by fix number and mutant id", () => {
   expect(
     summarize([{ id: "1-01", fix: "#1", outcome: "killed", timedOut: false, failed: [] }]),
   ).toEqual([
-    "#1: 1 mutants, 1 killed, 0 survived, 0 linux-only, 0 equivalent, 0 stale, 0 invalid",
+    "#1: 1 mutants, 1 killed, 0 survived, 0 unconfirmed, 0 linux-only, 0 equivalent, 0 stale, 0 invalid",
   ]);
 });
 
