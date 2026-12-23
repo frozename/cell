@@ -10,6 +10,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pid, ppid } from "node:process";
@@ -46,6 +47,15 @@ async function waitFor(done: () => Promise<boolean>): Promise<void> {
 // A pid that cannot belong to a live process: beyond the kernel's pid_max.
 const DEAD_PID = 2_147_483_646;
 const UUID = "123e4567-e89b-12d3-a456-426614174000";
+
+const SWEEP_FAILED = "exec env sweep could not remove stale files";
+
+/** Makes the next removal fail as a file the service may not unlink would, until restored. */
+function refuseNextRemoval(): { mockRestore: () => void } {
+  return spyOn(fsp, "rm").mockImplementationOnce(() =>
+    Promise.reject(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" })),
+  );
+}
 
 // Kills: mkdir's mode applies only to a new directory, so a pre-existing 0755 exec-env stays open.
 test("tightens a pre-existing exec-env directory to 0700", async () => {
@@ -175,6 +185,46 @@ test("reports a sweep that cannot read the directory", async () => {
     }
     expect(failure).toBeInstanceOf(Error);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: reporting a sweep as clean when a stale file could not be removed.
+test("reports a stale file the sweep could not remove", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const stale = join(dir, `${String(DEAD_PID)}-${UUID}`);
+  const removal = refuseNextRemoval();
+  try {
+    await mkdir(dir, { mode: 0o700 });
+    await plant(stale);
+    const failure = await sweepExecEnvDir(root, dir).catch((error: unknown) => error);
+    expect(failure instanceof Error ? failure.message : "").toBe(SWEEP_FAILED);
+    expect(await Bun.file(stale).exists()).toBe(true);
+  } finally {
+    removal.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Kills: stranding the young files of a pass in which a stale file could not be removed.
+test("a sweep that could not remove a stale file still revisits its young files", async () => {
+  const root = await stateRoot();
+  const dir = join(root, "exec-env");
+  const scheduled: number[] = [];
+  const sweep = new ExecEnvSweep(root, dir, (_run, delay) => {
+    scheduled.push(delay);
+  });
+  const removal = refuseNextRemoval();
+  try {
+    await mkdir(dir, { mode: 0o700 });
+    await plant(join(dir, `${String(DEAD_PID)}-${UUID}`));
+    await plant(join(dir, `${String(DEAD_PID)}-${UUID.replace("123e", "223e")}`), 0);
+    const failure = await sweep.run().catch((error: unknown) => error);
+    expect(failure instanceof Error ? failure.message : "").toBe(SWEEP_FAILED);
+    expect(scheduled).toEqual([EXEC_ENV_STALE_AFTER_MS + 1_000]);
+  } finally {
+    removal.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });
