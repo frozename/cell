@@ -17,6 +17,7 @@
     "#linux-execution": "./src/linux/execution.ts",
     "#linux-exec-env-file": "./src/linux/exec-env-file.ts",
     "#linux-dependency-cache": "./src/linux/dependency-cache.ts",
+    "#linux-helper-timing": "./src/linux/helper-timing.ts",
     "#linux-workspace-*": "./src/linux/workspace-*.ts"
   },
   "scripts": {
