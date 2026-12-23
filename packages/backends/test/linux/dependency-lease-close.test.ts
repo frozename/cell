@@ -1,7 +1,7 @@
 import type { DependencyFetchRequest } from "@cell/backends";
 
 import { expect, test } from "bun:test";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
@@ -82,7 +82,7 @@ async function fillEntry({ lease }: Closing): Promise<string> {
   return result.manifestSha256;
 }
 
-async function clean({ state }: Closing): Promise<void> {
+async function clean({ state }: Pick<Closing, "state">): Promise<void> {
   await relax(join(state.root, "dependency-cache"));
   await cleanup(state.root);
 }
@@ -255,5 +255,49 @@ test("a fill whose lease closed during its publish is not reported as filled", a
     expect(fixture.helpers).toContain("publish");
   } finally {
     await clean(fixture);
+  }
+});
+
+async function waitForFile(path: string): Promise<void> {
+  const end = Date.now() + 5_000;
+  while (!(await Bun.file(path).exists())) {
+    if (Date.now() >= end) throw new Error(`fake Podman did not reach ${path}`);
+    await Bun.sleep(20);
+  }
+}
+
+// Kills: handing the fetch unit a generation check that always passes, so a fetch that outlived its
+// lease takes a same-id successor suspended for its own prepare as its own and is not stopped.
+test("a fetch that outlived its lease stops and leaves its successor's fetch unit alone", async () => {
+  const control = await mkdtemp("/tmp/cfu-");
+  const state = await dependencyHarness({
+    dependencyOptions: { dependencyFetchControlRoot: control },
+  });
+  try {
+    const old = await openLease(state);
+    await old.dependencies.suspend();
+    await writeFile(join(state.root, "fetch-start-block"), "");
+    const stale = old.dependencies.fill(tuple, inputs, signal);
+    await waitForFile(join(state.root, "fetch-started"));
+    await old.unit.cleanup();
+    const successor = await state.backend.createLease({
+      leaseId: "dependency-lease",
+      kind: "check",
+      limits,
+      workspaceRoot: old.workspace,
+    });
+    if (successor.dependencies === undefined) throw new Error("missing dependency preparer");
+    await successor.dependencies.suspend();
+    const before = (await readFile(state.argvLog, "utf8")).length;
+    await writeFile(join(state.root, "fetch-start-release"), "");
+    expect(await stale).toMatchObject({ ok: false, reason: "aborted" });
+    expect((await readFile(state.argvLog, "utf8")).slice(before)).not.toContain(
+      "cell.fetch-dependency-lease",
+    );
+    expect(await rejectionReason(successor.cleanup())).toBe("resolved");
+  } finally {
+    await writeFile(join(state.root, "fetch-start-release"), "");
+    await cleanup(control);
+    await clean({ state });
   }
 });
