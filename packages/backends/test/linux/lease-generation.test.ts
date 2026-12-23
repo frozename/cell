@@ -133,6 +133,26 @@ test("a lease released during its create is never started", async () => {
   }
 });
 
+// Kills: a create that starts its unit while a reap of the lease is queued behind it.
+test("a lease reaped during its create is not also started by the create", async () => {
+  const create = holdVerb("create");
+  const state = await harness({ internals: { run: create.run } });
+  try {
+    const opening = rejectionReason(open(state));
+    await create.entered;
+    const reaping = state.backend.reap(leaseId);
+    create.resume();
+    expect(await opening).toContain("stopping or closed");
+    await reaping;
+    // The reap restarts the unit once at most; the create must not start it as well.
+    const starts = (await readFile(state.argvLog, "utf8")).match(/\nstart\n/g) ?? [];
+    expect(starts.length).toBeLessThanOrEqual(1);
+  } finally {
+    create.resume();
+    await cleanup(state.root);
+  }
+});
+
 // Kills: an old start's failure releasing the lease that replaced it.
 test("a start that fails after the lease was replaced leaves the replacement open", async () => {
   const start = holdVerb("start", { code: 125 });
