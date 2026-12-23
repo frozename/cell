@@ -41,7 +41,7 @@ report. No test runs a bundled host against real Podman, so there are no `entry-
 `CELL_HELPER_TIMINGS=1` turns on the opt-in instrumentation (`packages/backends/src/linux/helper-timing.ts`).
 Unset, the default, nothing is installed: `createHelperLauncher` returns the launcher it always did and the
 three spawn sites call `Bun.spawn` directly: each checks `helperTimingsActive()` first, so a disabled build
-allocates no closure and enters no timing code. Set, every helper launch writes one line to stderr when the
+allocates no closure and enters no timing code. Set, every helper launch writes one line to stderr after the
 process exits:
 
 ```
@@ -76,9 +76,12 @@ caller gets the same process back with its stdout wrapped in a stream that is re
 (high-water mark 0) and passes every chunk through, so the bytes, the backpressure and the caller's output cap
 are unchanged. There is no second reader draining the pipe; the first byte is the first non-empty chunk the
 caller's own read receives. A byte the caller reads before the exit is `firstByteMs`; one read only after the
-exit is `postExitFirstByteMs` (reported once, within 50 ms of the exit, or at the end of stdout), and never
-counts as start-up. A byte written before the exit but read just after it lands in the post-exit field, so a
-row with a post-exit count is not a clean first-byte row.
+exit is `postExitFirstByteMs` and never counts as start-up. The line is written once: at the exit when a byte
+came before it, otherwise at the first byte after it or the end of stdout. A caller with no read waiting on
+stdout 50 ms after the exit gets the line then, with no post-exit byte; a read already waiting is waited for,
+so a byte from a child that still holds stdout is reported however late it lands. A byte written before the
+exit but read just after it lands in the post-exit field, so a row with a post-exit count is not a clean
+first-byte row.
 
 ## CI wiring
 

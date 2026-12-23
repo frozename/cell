@@ -23,7 +23,8 @@ export interface HelperTiming {
   readonly firstByteMs: number | null;
   /**
    * A first byte read only after the exit (a child still holding stdout), kept apart so it never
-   * passes for start-up cost. Null when `firstByteMs` is set or no byte followed the exit.
+   * passes for start-up cost. Null when `firstByteMs` is set, when no byte followed the exit, or
+   * when the caller had no read waiting on stdout 50 ms after the exit.
    */
   readonly postExitFirstByteMs: number | null;
   /** From the spawn call to the process exit. */
@@ -73,7 +74,10 @@ const pending: PendingLaunch[] = [];
 const pendingCap = 1024;
 /** `argv()` and its spawn are microseconds apart on every launch path; an older entry never spawned. */
 const pendingTtlMs = 10_000;
-/** After the exit, how long to wait for the caller to read a byte or the end of stdout. */
+/**
+ * After the exit, how long a caller with no read waiting on stdout has to start one. A read already
+ * waiting when it lapses is waited for, so a byte from a child still holding stdout is not lost.
+ */
 const firstByteSettleMs = 50;
 
 function register(launch: PendingLaunch): void {
@@ -139,10 +143,19 @@ interface SpawnedHelper {
   readonly exited: Promise<number>;
 }
 
-interface Watch {
-  readonly bytes: () => void;
+/** What the wrapped stdout tells the watch about the caller's reads. */
+interface StdoutObserver {
+  /** A caller's read reached the child's stream and waits on it. */
+  readonly reading: () => void;
+  /** That read returned a chunk of this many bytes. */
+  readonly read: (byteLength: number) => void;
+  /** The stream ended, failed or was cancelled. */
   readonly end: () => void;
+}
+
+interface Watch extends StdoutObserver {
   readonly exit: () => number;
+  readonly lapse: () => void;
   readonly settled: Promise<undefined>;
   readonly firstByteMs: () => number | null;
   readonly postExitFirstByteMs: () => number | null;
@@ -153,24 +166,41 @@ function createWatch(now: () => number, started: number): Watch {
   let firstByteMs: number | null = null;
   let postExitFirstByteMs: number | null = null;
   let exited = false;
+  let reading = false;
+  let lapsed = false;
   const settled = Promise.withResolvers<undefined>();
+  // After the exit the record is final once a byte is seen, or once the window lapses with no read
+  // of the caller's waiting on the pipe: a waiting read would still deliver a child's late byte.
+  const settle = (): void => {
+    const seen = firstByteMs !== null || postExitFirstByteMs !== null;
+    if (exited && (seen || (lapsed && !reading))) settled.resolve(undefined);
+  };
   return {
-    bytes: (): void => {
-      if (firstByteMs !== null || postExitFirstByteMs !== null) return;
-      const elapsed = now() - started;
-      if (!exited) {
-        firstByteMs = elapsed;
-        return;
+    reading: (): void => {
+      reading = true;
+    },
+    read: (byteLength): void => {
+      reading = false;
+      if (byteLength > 0 && firstByteMs === null && postExitFirstByteMs === null) {
+        const elapsed = now() - started;
+        if (exited) postExitFirstByteMs = elapsed;
+        else firstByteMs = elapsed;
       }
-      postExitFirstByteMs = elapsed;
-      settled.resolve(undefined);
+      settle();
     },
     end: (): void => {
+      reading = false;
       settled.resolve(undefined);
     },
     exit: (): number => {
+      const exitMs = now() - started;
       exited = true;
-      return now() - started;
+      settle();
+      return exitMs;
+    },
+    lapse: (): void => {
+      lapsed = true;
+      settle();
     },
     settled: settled.promise,
     firstByteMs: (): number | null => firstByteMs,
@@ -185,48 +215,34 @@ function createWatch(now: () => number, started: number): Watch {
  */
 function observedStdout(
   source: ReadableStream<Uint8Array>,
-  onBytes: () => void,
-  onEnd: () => void,
+  observer: StdoutObserver,
 ): ReadableStream<Uint8Array> {
   const reader = source.getReader();
   return new ReadableStream<Uint8Array>(
     {
       pull: async (controller): Promise<void> => {
+        observer.reading();
         try {
           const chunk = await reader.read();
           if (chunk.done) {
-            onEnd();
+            observer.end();
             controller.close();
             return;
           }
-          if (chunk.value.byteLength > 0) onBytes();
+          observer.read(chunk.value.byteLength);
           controller.enqueue(chunk.value);
         } catch (error) {
-          onEnd();
+          observer.end();
           throw error;
         }
       },
       cancel: async (reason): Promise<void> => {
-        onEnd();
+        observer.end();
         await reader.cancel(reason);
       },
     },
     { highWaterMark: 0 },
   );
-}
-
-async function settledWithin(work: Promise<unknown>, ms: number): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      work,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, ms);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function withStdout<T extends object>(child: T, stdout: ReadableStream<Uint8Array>): T {
@@ -258,11 +274,13 @@ export function timedHelperSpawn<T extends SpawnedHelper>(
   const child = spawn();
   const processStartMs = now() - started;
   const watch = createWatch(now, started);
-  const stdout = observedStdout(child.stdout, watch.bytes, watch.end);
+  const stdout = observedStdout(child.stdout, watch);
   void child.exited.then(
     async (exitCode) => {
       const exitMs = watch.exit();
-      await settledWithin(watch.settled, firstByteSettleMs);
+      const lapseTimer = setTimeout(watch.lapse, firstByteSettleMs);
+      await watch.settled;
+      clearTimeout(lapseTimer);
       const { kind, action, mode, identityCheckMs, sink } = launch;
       sink({
         kind,

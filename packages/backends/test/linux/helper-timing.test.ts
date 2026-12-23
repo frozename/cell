@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -73,6 +74,7 @@ test("the environment sink exists only for the exact opt-in value", () => {
 async function timedRun(
   script: string,
   prefix: readonly string[] = [],
+  afterExit: () => Promise<void> = () => Promise.resolve(),
 ): Promise<{ timing: HelperTiming; stdout: string; code: number }> {
   const done = Promise.withResolvers<HelperTiming>();
   const launcher = withHelperTimings(
@@ -88,7 +90,10 @@ async function timedRun(
   );
   const [stdout, code, timing] = await Promise.all([
     new Response(child.stdout).text(),
-    child.exited,
+    child.exited.then(async (status) => {
+      await afterExit();
+      return status;
+    }),
     done.promise,
   ]);
   return { timing, stdout, code };
@@ -415,6 +420,16 @@ test("a byte read after the exit is a post-exit observation, not the first byte"
   expect(timing.postExitFirstByteMs ?? Number.NaN).toBeGreaterThan(timing.exitMs);
 });
 
+// Kills: the record waiting on stdout for a caller with no read waiting on it, so a caller that never reads gets no timing.
+test("a caller that never reads stdout still gets its timing once the window lapses", async () => {
+  const stdout = new ReadableStream<Uint8Array>();
+  const timing = await observedFake({ stdout, exited: Promise.resolve(0) }, () =>
+    Promise.resolve(),
+  );
+  expect(timing.firstByteMs).toBeNull();
+  expect(timing.postExitFirstByteMs).toBeNull();
+});
+
 // Kills: a byte read before the exit being reported as post-exit, or a later byte replacing the first.
 test("a byte read before the exit is the first byte and later bytes add nothing", async () => {
   const exited = Promise.withResolvers<number>();
@@ -437,10 +452,28 @@ test("a byte read before the exit is the first byte and later bytes add nothing"
   expect(timing.firstByteMs ?? Number.NaN).toBeLessThan(timing.exitMs);
 });
 
-// Kills: a real child that keeps stdout open past its exit having that late byte counted as start-up.
-test("a real child that holds stdout after it exits reports no first byte before the exit", async () => {
-  const { timing, stdout } = await timedRun("(sleep 0.02; printf late) & exit 0");
-  expect(stdout).toBe("late");
-  expect(timing.firstByteMs ?? timing.postExitFirstByteMs).not.toBeNull();
-  if (timing.firstByteMs !== null) expect(timing.firstByteMs).toBeLessThan(timing.exitMs);
+// Kills: a real child's byte written after its exit counted as start-up, or dropped because it lands after the settle window while the caller's read still waits for it.
+test("a real child that holds stdout past its exit reports its late byte as post-exit", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cell-helper-timing-held-")));
+  try {
+    const gate = join(root, "gate");
+    expect(
+      await Bun.spawn({ cmd: ["mkfifo", gate], stdout: "ignore", stderr: "ignore" }).exited,
+    ).toBe(0);
+    // The background writer blocks on the FIFO until the test opens it, which is only after the
+    // exit and past the 50 ms settle window, so the byte is late on any runner, however slow.
+    const { timing, stdout } = await timedRun(
+      `(read -r _ < '${gate}'; printf late) & exit 0`,
+      [],
+      async () => {
+        await Bun.sleep(100);
+        await writeFile(gate, "\n");
+      },
+    );
+    expect(stdout).toBe("late");
+    expect(timing.firstByteMs).toBeNull();
+    expect(timing.postExitFirstByteMs ?? Number.NaN).toBeGreaterThan(timing.exitMs + 50);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
