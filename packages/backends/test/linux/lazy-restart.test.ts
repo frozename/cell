@@ -28,9 +28,9 @@ function emptyListing(): CommandResult {
 }
 
 /** A new backend over the same state root with no containers listed: a node restart. */
-function restarted(root: string): LinuxContainerBackend {
+function restarted(root: string, lazyLeaseContainer = true): LinuxContainerBackend {
   return new LinuxContainerBackend(
-    { ...fixtureOptions(root), lazyLeaseContainer: true },
+    { ...fixtureOptions(root), lazyLeaseContainer },
     {
       run: async (request: CommandRequest): Promise<CommandResult> =>
         request.argv[5] === "ps" ? emptyListing() : await runPodmanProcess(request),
@@ -141,6 +141,55 @@ test("a refused duplicate createLease keeps the mark of the registered lease", a
     expect(await restarted(state.root).listLiveLeaseIds()).toEqual(new Set([LEASE]));
     const registered = first.status === "fulfilled" ? first : second;
     if (registered.status === "fulfilled") await registered.value.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+function marked(root: string): Promise<boolean> {
+  return Bun.file(join(root, "uncreated-leases", `cell-${LEASE}`)).exists();
+}
+
+// Kills: clearing the mark only at the create of a lease this process registered lazily, so an
+// eager create after a restart leaves the previous run's mark behind and the lease is reported
+// live after its container is removed.
+test("an eager create after a restart clears the previous run's mark", async () => {
+  const state = await dependencyHarness({ dependencyOptions: { lazyLeaseContainer: true } });
+  try {
+    const { workspace } = await openLease(state, LEASE);
+    expect(await marked(state.root)).toBe(true);
+    const unit = await restarted(state.root, false).createLease({
+      leaseId: LEASE,
+      kind: "check",
+      limits,
+      workspaceRoot: workspace,
+    });
+    expect(await creates(state.argvLog)).toBe(1);
+    expect(await marked(state.root)).toBe(false);
+    await unit.cleanup();
+    expect(await restarted(state.root).listLiveLeaseIds()).toEqual(new Set());
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: dropping the previous run's mark at a create that a name conflict refused, so a lease
+// that still has no container of its own loses the record that keeps it live.
+test("a name conflict at an eager create after a restart keeps the previous run's mark", async () => {
+  const state = await dependencyHarness({
+    createConflict: true,
+    dependencyOptions: { lazyLeaseContainer: true },
+  });
+  try {
+    const { workspace } = await openLease(state, LEASE);
+    const creating = restarted(state.root, false).createLease({
+      leaseId: LEASE,
+      kind: "check",
+      limits,
+      workspaceRoot: workspace,
+    });
+    expect(await rejectionReason(creating)).toContain("isolation unit name conflict");
+    expect(await marked(state.root)).toBe(true);
   } finally {
     await cleanup(state.root);
   }

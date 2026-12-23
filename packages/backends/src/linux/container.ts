@@ -211,18 +211,20 @@ export class ContainerLifecycle implements FetchLease {
     workspace: string,
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
-    if (this.uncreated.has(args.leaseId))
-      await this.dependencies.uncreatedLeases.clear(args.leaseId);
+    // A mark outlives the process that wrote it, so every create clears one, lazy or not.
+    const marked = await this.dependencies.uncreatedLeases.clear(args.leaseId);
     const pending = this.uncreated.get(args.leaseId);
     this.uncreated.delete(args.leaseId);
     try {
       await this.attemptCreate(args, workspace, dependencyViews);
     } catch (error) {
-      // The container that holds the name belongs to someone else, so the lease still has none
-      // to remove: release must leave it alone, as the eager create does.
-      if (pending !== undefined && error instanceof UnitNameConflictError) {
-        this.uncreated.set(args.leaseId, pending);
-        await this.dependencies.uncreatedLeases.mark(args.leaseId);
+      // The container that holds the name belongs to someone else, so this attempt created
+      // nothing: the lease is left as it was, and release leaves that container alone, as the
+      // eager create does.
+      if (error instanceof UnitNameConflictError) {
+        if (pending !== undefined) this.uncreated.set(args.leaseId, pending);
+        if (marked || pending !== undefined)
+          await this.dependencies.uncreatedLeases.mark(args.leaseId);
       }
       throw error;
     }

@@ -1,9 +1,9 @@
-function unexpected(): Promise<never> {
-  return Promise.reject(new Error("unexpected uncreated lease mark"));
-}
-
 /**
- * The uncreated-lease marks of a lifecycle that only creates eagerly. Only a lazy registration
- * writes or clears a mark, so any call here fails the test that made it.
+ * The uncreated-lease marks of a lifecycle that only creates eagerly. Every create clears a mark a
+ * previous run may have left, and there is none here; only a lazy registration writes one, so a
+ * write fails the test that made it.
  */
-export const eagerOnlyMarks = { mark: unexpected, clear: unexpected };
+export const eagerOnlyMarks = {
+  mark: (): Promise<void> => Promise.reject(new Error("unexpected uncreated lease mark")),
+  clear: (): Promise<boolean> => Promise.resolve(false),
+};
