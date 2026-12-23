@@ -21,8 +21,12 @@ import { cleanup, limits, rejectionReason } from "./harness.js";
 type Lease = Awaited<ReturnType<typeof openLease>>;
 
 interface Hooks {
+  /** Called as each command starts, before it runs. */
+  onCommand: (argv: readonly string[]) => void;
   /** Called as each dependency helper starts, before it runs. */
   onHelper: (action: string) => void;
+  /** Called at the lease's unit replacement fence. */
+  beforeReplacement: () => void;
   /** The fill's fetch, after it writes the prepared tree. */
   onFetch: (request: DependencyFetchRequest) => Promise<void>;
 }
@@ -45,10 +49,13 @@ function helperAction(request: CommandRequest): string | undefined {
 async function closing(): Promise<Closing> {
   const helpers: string[] = [];
   const hooks: Hooks = {
+    onCommand: (): void => undefined,
     onHelper: (): void => undefined,
+    beforeReplacement: (): void => undefined,
     onFetch: (): Promise<void> => Promise.resolve(),
   };
   const run = async (request: CommandRequest): Promise<CommandResult> => {
+    hooks.onCommand(request.argv);
     const action = helperAction(request);
     if (action !== undefined) {
       helpers.push(action);
@@ -66,7 +73,12 @@ async function closing(): Promise<Closing> {
       },
     },
   });
-  return { state, lease: await openLease(state), helpers, hooks };
+  const lease = await openLease(state, "dependency-lease", {
+    beforeUnitReplacement: (): void => {
+      hooks.beforeReplacement();
+    },
+  });
+  return { state, lease, helpers, hooks };
 }
 
 /** Closes the lease handle at once, leaving its release to run on. */
@@ -217,17 +229,10 @@ test("a fill of a released lease does not publish into its successor's prepare",
     let successor: Promise<unknown> | undefined;
     fixture.hooks.onFetch = async (): Promise<void> => {
       await fixture.lease.unit.cleanup();
-      successor = fixture.state.backend
-        .createLease({
-          leaseId: "dependency-lease",
-          kind: "check",
-          limits,
-          workspaceRoot: fixture.lease.workspace,
-        })
-        .then(async ({ dependencies }) => {
-          if (dependencies === undefined) throw new Error("missing dependency preparer");
-          await dependencies.suspend();
-        });
+      successor = successorOf(fixture).then(async ({ dependencies }) => {
+        if (dependencies === undefined) throw new Error("missing dependency preparer");
+        await dependencies.suspend();
+      });
       await successor;
     };
     const outcome = await fixture.lease.dependencies.fill(tuple, inputs, signal);
@@ -253,6 +258,96 @@ test("a fill whose lease closed during its publish is not reported as filled", a
       ok: false,
     });
     expect(fixture.helpers).toContain("publish");
+  } finally {
+    await clean(fixture);
+  }
+});
+
+/** Creates a same-id successor of the fixture's lease over its workspace. */
+async function successorOf({
+  state,
+  lease,
+}: Closing): ReturnType<Fixture["backend"]["createLease"]> {
+  return await state.backend.createLease({
+    leaseId: "dependency-lease",
+    kind: "check",
+    limits,
+    workspaceRoot: lease.workspace,
+  });
+}
+
+// Kills: replacing the unit of a lease that closed at the replacement fence, or retiring its slot
+// for a failure that is only the close.
+test("an exposure whose lease closes at the replacement fence creates nothing", async () => {
+  const fixture = await closing();
+  try {
+    const { lease, state } = fixture;
+    await fillEntry(fixture);
+    fixture.hooks.beforeReplacement = (): void => {
+      closeNow(lease);
+    };
+    const before = (await readFile(state.argvLog, "utf8")).length;
+    expect(await rejectionReason(lease.dependencies.expose(null))).toBe(
+      "Error: isolation lease is closed",
+    );
+    await lease.unit.cleanup();
+    expect((await readFile(state.argvLog, "utf8")).slice(before).split("\n")).not.toContain(
+      "create",
+    );
+    expect(await rejectionReason(successorOf(fixture))).toBe("resolved");
+  } finally {
+    await clean(fixture);
+  }
+});
+
+// Kills: starting a replacement unit for a lease that closed while the replacement was created.
+test("an exposure whose lease closes during the replacement create never starts it", async () => {
+  const fixture = await closing();
+  try {
+    const { lease, state } = fixture;
+    await fillEntry(fixture);
+    fixture.hooks.onCommand = (argv): void => {
+      if (argv.includes("create") && argv.includes("cell-dependency-lease")) closeNow(lease);
+    };
+    const before = (await readFile(state.argvLog, "utf8")).length;
+    expect(await rejectionReason(lease.dependencies.expose(null))).toBe(
+      "Error: isolation lease is closed",
+    );
+    await lease.unit.cleanup();
+    const commands = (await readFile(state.argvLog, "utf8")).slice(before).split("\n");
+    expect(commands).toContain("create");
+    expect(commands).not.toContain("start");
+    expect(await rejectionReason(successorOf(fixture))).toBe("resolved");
+  } finally {
+    await clean(fixture);
+  }
+});
+
+const leaseRemoval = "rm\n--force\n--volumes\n--time\n0\ncell-dependency-lease\n";
+
+// Kills: detaching the unit of a lease that closed while its view sources were resolved.
+test("an exposure whose lease closes while its sources resolve leaves the unit to the release", async () => {
+  const fixture = await closing();
+  try {
+    const { lease, state } = fixture;
+    await fillEntry(fixture);
+    await lease.dependencies.expose(null);
+    // The cache reads the members last while it resolves the view sources.
+    const views = {
+      namespace: tuple.namespace,
+      cacheKey: tuple.cacheKey,
+      get members(): readonly string[] {
+        closeNow(lease);
+        return [];
+      },
+    };
+    const before = (await readFile(state.argvLog, "utf8")).length;
+    expect(await rejectionReason(lease.dependencies.expose(views))).toBe(
+      "Error: isolation lease is closed",
+    );
+    await lease.unit.cleanup();
+    const commands = (await readFile(state.argvLog, "utf8")).slice(before);
+    expect(commands.split(leaseRemoval)).toHaveLength(2);
   } finally {
     await clean(fixture);
   }
