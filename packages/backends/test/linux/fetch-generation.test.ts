@@ -109,6 +109,21 @@ test("a stale fetch removal waiting on an earlier removal removes nothing", asyn
   }
 });
 
+// Kills: a removal by a caller that is no longer current waiting on, and then claiming, the unit
+// name that a successor owns.
+test("a removal by a superseded caller is refused before it waits on an earlier removal", async (): Promise<void> => {
+  const { exit, fixture, removals } = await unprovenRemoval();
+  try {
+    const stale = failureOf(fixture.realLease.removeFetchUnit(leaseId, () => false)).then(String);
+    const waiting = Bun.sleep(500).then(() => "still waiting on the earlier removal");
+    expect(await Promise.race([stale, waiting])).toBe("Error: isolation lease is closed");
+    expect(removals()).toBe(1);
+  } finally {
+    exit.resolve(0);
+    await fixture.clean();
+  }
+});
+
 // Kills: dispatching a removal after its generation or registration changes during claim acquisition.
 test.each(["generation", "registration"] as const)(
   "a removal claim cannot outlive its %s",
