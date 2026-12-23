@@ -56,7 +56,13 @@ test.each([
     const state = await harness();
     try {
       await open(state, kind);
-      const aborted = state.backend[spawn]({ ...args, signal: AbortSignal.abort() });
+      const request = { ...args, signal: AbortSignal.abort() };
+      // A stream that wrongly launches is drained before cleanup removes the fake root under it,
+      // so its exit cleanup cannot fail the next row instead of this one.
+      const aborted =
+        spawn === "spawnIn"
+          ? state.backend.spawnIn(request)
+          : drained(state.backend.spawnInStream(request));
       expect(await rejectionReason(aborted)).toBe("Error: invocation cancelled before launch");
       expect(await readFile(state.argvLog, "utf8")).not.toContain("\nexec\n");
       expect((await state.backend.spawnIn(args)).code).toBe(0);
