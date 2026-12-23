@@ -713,7 +713,7 @@ test("the env file holds the environment as it was validated", async () => {
   const state = await harness();
   try {
     await open(state);
-    const env: Record<string, string> = { CI: "1" };
+    const env = { CI: "1" };
     const pending = state.backend.spawnIn({ ...args, execId: "snapshot", env });
     env.CI = "1\nPATH=/elsewhere";
     expect(await rejectionReason(pending)).toBe("resolved");
