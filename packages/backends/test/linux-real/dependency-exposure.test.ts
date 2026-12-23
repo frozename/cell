@@ -11,6 +11,7 @@ import { getgid, getuid } from "node:process";
 import { leaseMountsReason, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, encoder, registry, signal, store } from "../linux/dependency-fixtures.js";
+import { containerExists, ensureInitialContainer } from "./initial-container.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
 import { scratchBarrier } from "./scratch-barrier.js";
 
@@ -285,6 +286,7 @@ test("prepare terminates previous lease processes and resets tmpfs", async () =>
   const leaseId = "dependency-processes";
   const { context } = await start(leaseId, "c");
   const name = `cell-${leaseId}`;
+  await ensureInitialContainer(backend, leaseId, containerExists(podman, name));
   // The unit's scratch check runs in the container after every start (the lease's, then the
   // recreation prepare makes). A process listing taken while it runs can lose the vanishing
   // process, so each listing waits for the wrapped Podman call of that check to return. A check

@@ -31,6 +31,13 @@ export interface IsolationBackend {
    * mutating removal was dispatched; that retry does not invalidate the live-unit listing.
    */
   reclaimOrphanedUnits?(): Promise<void>;
+  /**
+   * Drops the record that makes `listLiveLeaseIds` report a lease with no unit yet, for a lease
+   * that ended while this process held no unit for it: one a prior node process acquired and
+   * never used. It never removes a unit and leaves a lease this process registered alone. The
+   * node calls it when it ends such a lease; the next inventory then decides from what is listed.
+   */
+  discardUnusedLease?(leaseId: string): Promise<void>;
   /** Creates exactly one new empty directory for the lease exclusively and returns the path
    * accepted by createLease. A backend with a provisioned workspace slot pool takes the admitted
    * slot as `slot` and places the directory inside it. Fails if the directory already exists. */

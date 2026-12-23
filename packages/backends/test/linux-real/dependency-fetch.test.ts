@@ -10,6 +10,7 @@ import { getgid, getuid } from "node:process";
 import { FETCH_UNIT_PREFIX, type LinuxBackendOptions, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, store } from "../linux/dependency-fixtures.js";
+import { containerExists, ensureInitialContainer } from "./initial-container.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
 import {
   alphaTarPath,
@@ -268,6 +269,7 @@ test(
   async () => {
     const lease = await start("1");
     const name = "cell-" + lease.id;
+    await ensureInitialContainer(backend, lease.id, containerExists(podman, name));
     // Each start of the unit runs a scratch check in it; a process listing must not race its exit.
     await scratch.settle(name, 1);
     await podman(["exec", "-d", name, "sleep", "127"]);

@@ -175,7 +175,10 @@ export class RuntimeRegistry {
     const stopping = entry?.runtime.terminate(reason);
     this.abort(id, reason === "preempted" ? "preempted" : "lease_invalid");
     await stopping;
-    if (entry === undefined) return { cleaned: !this.unconfirmed.has(id) };
+    if (entry === undefined) {
+      if (this.unconfirmed.has(id)) await this.discardUnused(id);
+      return { cleaned: !this.unconfirmed.has(id) };
+    }
     const cleaned = !entry.runtime.isCleanupUnproven();
     if (cleaned) {
       // Unit removal alone cannot resolve a retired slot's unproven prepare work.
@@ -183,6 +186,21 @@ export class RuntimeRegistry {
       this.entries.delete(id);
     }
     return { cleaned, ...(entry.retire === undefined ? {} : { retire: entry.retire }) };
+  }
+
+  /**
+   * A lease a prior process acquired has no runtime here, so nothing else tells its backend that
+   * it ended. The backend drops the record that keeps a lease with no unit listed; a unit stays,
+   * and the inventory frees the slot once nothing is listed. An active lease keeps its record.
+   */
+  private async discardUnused(id: string): Promise<void> {
+    try {
+      const lease = this.store.lookupLease(id);
+      if (lease === null || lease.state === "active") return;
+      await resolveLeaseBackend(this.deps, lease)?.discardUnusedLease?.(id);
+    } catch {
+      // The record stays and the row cleanup-pending; the next sweep's terminate retries.
+    }
   }
 
   private observeTermination(id: string, stopped: Stopped): void {

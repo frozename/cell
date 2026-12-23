@@ -31,6 +31,30 @@ are admission ceilings, not guarantees that an OS will launch a command of that 
 is limited to 16 MiB and checked before launch. Streamed stdin has no total limit: it is forwarded
 under backpressure, so the embedder decides how much to send.
 
+By default the Linux backend creates and starts a lease's container at `createLease`. A lease
+that prepares dependencies then pays for two container lifecycles, because prepare replaces that
+container with one that mounts the dependency views. Set `lazyLeaseContainer: true` in the Linux
+options to defer the create to the lease's first use (first exec, or prepare), which saves one
+container lifecycle per lease that prepares dependencies. It is off by default because it changes
+when a container exists: a lease that is acquired and never used creates no container, and the
+first exec pays the create. Enable it when leases normally prepare dependencies and the
+per-lease create latency matters; leave it off to keep the container present from acquire.
+
+If a lazy lease's first create or start fails, the backend removes that attempt's container and
+the lease goes back to having none, so its next first use creates again. When the removal cannot
+be proven, or a Podman command of the attempt could not be proven to have exited, the lease is
+retired instead: as with a failed eager create, its slot must not be reused, and releasing the
+lease still removes its container.
+
+A registered lease with no container yet is recorded under the backend root (`uncreated-leases/`),
+so the backend's live-lease inventory reports it across a node restart and startup does not expire
+it as `unit_missing`. The record is synced to disk before `createLease` returns. It is cleared
+before any create of the lease's container, whichever run registered it, and when the lease is
+released; it is written again when a failed first use leaves the lease with no container. A
+container that existed and vanished is still missing. A restarted node runs nothing for a lease
+the previous run never used, so when such a lease ends the node calls the backend's
+`discardUnusedLease()` to drop its record, and the next inventory frees its slot.
+
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it
 closes the lease store before rejecting. The service owns one shared lease store, admission queue

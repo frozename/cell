@@ -15,6 +15,7 @@ import {
 import { WorkspaceBatchGate } from "#linux-workspace-applier";
 
 import { encoder, inputs, registry, signal, tuple } from "./dependency-fixtures.js";
+import { eagerOnlyMarks } from "./eager-only-marks.js";
 import { image, limits } from "./harness.js";
 
 export const leaseId = "fixture";
@@ -199,6 +200,7 @@ export async function fake(script: Script = {}): Promise<FakeFetch> {
   const realLease = new ContainerLifecycle({
     ...commands,
     dependencyRoot: "/state/dependencies",
+    uncreatedLeases: eagerOnlyMarks,
     cgroupParentSlice: undefined,
     kinds: new Map([[leaseId, "check"]]),
     invocations: new Map(),
