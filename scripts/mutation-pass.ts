@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // `bun scripts/mutation-pass.ts`: the mutation pass over the security-review fix code (#62).
 // Applies one mutant at a time to the working tree, runs the bun tests named for it, records
-// killed (the tests failed) or survived (they passed), and restores the file before the next
-// one. Run it on a clean tree: a mutant edits a tracked file in place for the length of its run.
+// survived (they passed) or, once a failure is confirmed, killed, and restores the file before the
+// next one. Run it on a clean tree: a mutant edits a tracked file in place for the length of its run.
 import type { Subprocess } from "bun";
 
 import { writeFileSync } from "node:fs";
@@ -15,14 +15,18 @@ import type { Mutant, MutantSet } from "./mutants/types.js";
 import { assertPinnedBun } from "./bun-version.js";
 import { MUTANT_SETS } from "./mutants/index.js";
 
-export type Outcome = "equivalent" | "invalid" | "killed" | "linux-only" | "stale" | "survived";
+export type Outcome =
+  "equivalent" | "invalid" | "killed" | "linux-only" | "stale" | "survived" | "unconfirmed";
 
 export interface MutantResult {
   readonly id: string;
   readonly fix: string;
   readonly outcome: Outcome;
   readonly timedOut: boolean;
-  /** The tests that failed with the mutant applied: the evidence for a kill. */
+  /**
+   * For a kill, the tests that failed in both runs with the mutant applied: its evidence. For an
+   * unconfirmed mutant, the failures that could not be confirmed.
+   */
   readonly failed: readonly string[];
 }
 
@@ -40,6 +44,8 @@ export interface TestRun {
   readonly code: number;
   readonly timedOut: boolean;
   readonly failed: readonly string[];
+  /** The test files the failed tests are in, as the run named them. */
+  readonly failedFiles: readonly string[];
 }
 
 const LINUX_PACKAGE = "packages/backends";
@@ -75,10 +81,20 @@ export function parses(source: string): boolean {
 
 /** Names of the failed tests in bun test output, without their timings. */
 export function failedTests(output: string): string[] {
-  return output
-    .split("\n")
-    .filter((line) => line.startsWith("(fail) "))
-    .map((line) => line.slice("(fail) ".length).replace(/ \[[\d.]+m?s\]$/, ""));
+  return failures(output).map((failure) => failure.name);
+}
+
+/** Each failed test with the file bun printed it under, or "" before any file header. */
+export function failures(output: string): { readonly file: string; readonly name: string }[] {
+  const found: { file: string; name: string }[] = [];
+  let file = "";
+  for (const line of output.split("\n")) {
+    const header = /^(\S+\.[cm]?[jt]sx?):$/.exec(line);
+    if (header !== null) file = header[1] ?? "";
+    if (line.startsWith("(fail) "))
+      found.push({ file, name: line.slice("(fail) ".length).replace(/ \[[\d.]+m?s\]$/, "") });
+  }
+  return found;
 }
 
 /** The test run of the mutant being run, so a signal can stop it with the pass. */
@@ -125,7 +141,13 @@ export async function runTests(
   }
   const output = await readFile(log, "utf8").catch(() => "");
   if (options.verbose) process.stderr.write(output);
-  return { code, timedOut: proc.signalCode === "SIGKILL", failed: failedTests(output) };
+  const failed = failures(output);
+  return {
+    code,
+    timedOut: proc.signalCode === "SIGKILL",
+    failed: failed.map((failure) => failure.name),
+    failedFiles: [...new Set(failed.map((failure) => failure.file))],
+  };
 }
 
 function testRun(mutant: Mutant, options: PassOptions): { cwd: string; tests: readonly string[] } {
@@ -154,12 +176,66 @@ export async function checkMutant(
 /** The file being mutated, so an interrupt can put it back. */
 let pendingRestore: { path: string; original: string } | undefined;
 
+type Evidence = Pick<TestRun, "failed" | "timedOut">;
+
+/** The files to run again for a failed run: those its failures name, or the whole set. */
+export function rerunFiles(run: TestRun, tests: readonly string[]): readonly string[] {
+  if (run.timedOut) return tests;
+  const failed = tests.filter((test) => run.failedFiles.includes(test));
+  return failed.length > 0 ? failed : tests;
+}
+
+/**
+ * The evidence two failed runs with the mutant applied share: the same test failed in both, both
+ * hung, or both failed without naming a test. Undefined when the second run does not repeat the
+ * first, as a test that fails under load alone does not.
+ */
+export function reproduced(first: TestRun, again: TestRun): Evidence | undefined {
+  if (first.timedOut) return again.timedOut ? { timedOut: true, failed: [] } : undefined;
+  if (again.timedOut || again.code === 0) return undefined;
+  if (first.failed.length === 0)
+    return again.failed.length === 0 ? { timedOut: false, failed: [] } : undefined;
+  const failed = [...new Set(first.failed.filter((name) => again.failed.includes(name)))];
+  return failed.length > 0 ? { timedOut: false, failed } : undefined;
+}
+
+interface MutatedRuns {
+  readonly first: TestRun;
+  readonly retry: readonly string[];
+  readonly evidence: Evidence | undefined;
+}
+
+/** Runs the tests with the mutant in the tree, and once more if they fail; always restores. */
+async function runMutated(
+  path: string,
+  original: string,
+  mutated: string,
+  { cwd, tests }: { cwd: string; tests: readonly string[] },
+  options: PassOptions,
+): Promise<MutatedRuns> {
+  pendingRestore = { path, original };
+  await writeFile(path, mutated);
+  try {
+    const first = await runTests(cwd, tests, options);
+    if (first.code === 0 && !first.timedOut) return { first, retry: [], evidence: undefined };
+    const retry = rerunFiles(first, tests);
+    return { first, retry, evidence: reproduced(first, await runTests(cwd, retry, options)) };
+  } finally {
+    await writeFile(path, original);
+    pendingRestore = undefined;
+  }
+}
+
+/**
+ * A kill counts only when it is confirmed: the tests that failed must fail again with the mutant
+ * and then pass, within the time limit, without it. Anything else is unconfirmed and stays open.
+ */
 export async function runMutant(
   fix: string,
   mutant: Mutant,
   options: PassOptions,
 ): Promise<MutantResult> {
-  const result = (outcome: Outcome, run?: TestRun): MutantResult => ({
+  const result = (outcome: Outcome, run?: Evidence): MutantResult => ({
     id: mutant.id,
     fix,
     outcome,
@@ -178,16 +254,12 @@ export async function runMutant(
     throw error;
   }
   if (!parses(mutated)) return result("invalid");
-  const { cwd, tests } = testRun(mutant, options);
-  pendingRestore = { path, original };
-  await writeFile(path, mutated);
-  try {
-    const run = await runTests(cwd, tests, options);
-    return result(run.code === 0 ? "survived" : "killed", run);
-  } finally {
-    await writeFile(path, original);
-    pendingRestore = undefined;
-  }
+  const run = testRun(mutant, options);
+  const { first, retry, evidence } = await runMutated(path, original, mutated, run, options);
+  if (first.code === 0 && !first.timedOut) return result("survived", first);
+  if (evidence === undefined) return result("unconfirmed", first);
+  const clean = await runTests(run.cwd, retry, options);
+  return result(clean.code === 0 && !clean.timedOut ? "killed" : "unconfirmed", evidence);
 }
 
 /** Every distinct test set must pass unmutated, or a failure would read as a kill. */
@@ -216,7 +288,7 @@ export function summarize(results: readonly MutantResult[]): string[] {
     const own = results.filter((result) => result.fix === fix);
     const count = (outcome: Outcome): string =>
       String(own.filter((result) => result.outcome === outcome).length);
-    return `${fix}: ${String(own.length)} mutants, ${count("killed")} killed, ${count("survived")} survived, ${count("linux-only")} linux-only, ${count("equivalent")} equivalent, ${count("stale")} stale, ${count("invalid")} invalid`;
+    return `${fix}: ${String(own.length)} mutants, ${count("killed")} killed, ${count("survived")} survived, ${count("unconfirmed")} unconfirmed, ${count("linux-only")} linux-only, ${count("equivalent")} equivalent, ${count("stale")} stale, ${count("invalid")} invalid`;
   });
 }
 
@@ -348,7 +420,7 @@ async function main(): Promise<void> {
   for (const line of summarize(results)) process.stdout.write(`${line}\n`);
   if (cli.report !== undefined)
     await writeFile(cli.report, `${JSON.stringify(results, null, 2)}\n`);
-  const open = new Set<Outcome>(["invalid", "stale", "survived"]);
+  const open = new Set<Outcome>(["invalid", "stale", "survived", "unconfirmed"]);
   if (results.some((result) => open.has(result.outcome))) process.exit(1);
 }
 
