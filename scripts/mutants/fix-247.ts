@@ -658,6 +658,8 @@ export const fix247: MutantSet = {
       replace: "    if (cleaned === true || collected === true) return false;",
       change: "block sync on an invocation that never launched",
       tests: BUSY_TESTS,
+      equivalent:
+        "an invocation that leaves pending or launched without being reported through trackExit is removed from the registry in the same step (cancelPending, failInvocation), and every runner reports trackExit before its exit can mark the invocation exited, so a registered invocation past this point has always launched",
     },
     {
       id: "247-106",

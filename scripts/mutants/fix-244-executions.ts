@@ -16,6 +16,7 @@ const EXEC_TESTS = [
   "packages/backends/test/linux/reap-timings.test.ts",
   "packages/backends/test/linux/backend.test.ts",
   "packages/backends/test/linux/streaming.test.ts",
+  "packages/backends/test/linux/workspace-applier.test.ts",
 ];
 
 export const fix244Executions: MutantSet = {
