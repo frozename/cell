@@ -93,3 +93,25 @@ test("the default share fits one maximal upload and stops a second concurrent bo
   expect(single).toBeDefined();
   single?.();
 });
+
+// Kills: a default share capped at one maximal upload, ignoring half of a budget larger than two of them.
+test("the default share is half of a budget that holds more than two maximal uploads", () => {
+  const budget = 4 * MAX_TRANSFER_BYTES;
+  const first = reserveSyncBody("lease-1", "client", MAX_TRANSFER_BYTES, budget);
+  const second = reserveSyncBody("lease-2", "client", MAX_TRANSFER_BYTES, budget);
+  try {
+    expect(first).toBeDefined();
+    expect(second).toBeDefined();
+    expect(reserveSyncBody("lease-3", "client", 1, budget)).toBeUndefined();
+  } finally {
+    first?.();
+    second?.();
+  }
+});
+
+// Kills: prechecking sync-apply as if it needed a ready workspace, which would refuse a lease's first sync.
+test("the first sync-apply into a workspace that is not ready yet passes the early check", async () => {
+  const result = await exchange({ ...request, ready: false, handlers: served });
+  expect(result.sshExit).toBe(0);
+  expect(result.calls).toContain("handle sync-apply");
+});
