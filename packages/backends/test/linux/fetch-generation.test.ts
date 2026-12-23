@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type CommandResult, FETCH_DRIVER_SCRATCH_UNPROVEN } from "#linux-backend";
+import { type CommandResult, FETCH_DRIVER_SCRATCH_UNPROVEN, type FetchLease } from "#linux-backend";
 
 import { fake, leaseId, name, request } from "./fetch-unit-fixture.js";
 
@@ -181,3 +181,27 @@ test.each(["start", "inspect"] as const)(
     }
   },
 );
+
+// Kills: removing the fetch unit by name for a fetch whose lease closed while its control files were
+// written, ahead of the removal the fetch's own end makes.
+test("a fetch whose lease closes after it begins removes nothing before it ends", async (): Promise<void> => {
+  const fixture = await fake();
+  const lease: FetchLease = {
+    ...fixture.lease,
+    beginFetch: async (id): Promise<string> => {
+      const begun = await fixture.lease.beginFetch(id);
+      fixture.scenarios.open = false;
+      return begun;
+    },
+  };
+  try {
+    expect(await fixture.unit.fetch(request, lease)).toMatchObject({
+      ok: false,
+      reason: "aborted",
+    });
+    expect(fixture.lifecycle).toEqual(["begin", "end", "rm"]);
+    expect(fixture.calls.map(({ argv }) => argv[0])).toEqual(["rm"]);
+  } finally {
+    await fixture.clean();
+  }
+});
