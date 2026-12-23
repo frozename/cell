@@ -1,12 +1,9 @@
 import { CacheKeySchema } from "@cell/contract";
-import {
-  type CacheKeyInputs,
-  computePatchSetDigest,
-  deriveCacheKey,
-  registryIdentity,
-} from "@cell/executor";
+import { registryIdentity } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
+
+import { type CacheKeyInputs, computePatchSetDigest, deriveCacheKey } from "#prepare-cache-key";
 
 import { bytes, digest } from "./fixture.js";
 

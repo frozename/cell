@@ -1,5 +1,7 @@
-import { classifyInspection, type InspectedEntry, SyncReject } from "@cell/executor";
+import { type InspectedEntry, SyncReject } from "@cell/executor";
 import { expect, test } from "bun:test";
+
+import { classifyInspection } from "#workspace-inspection";
 
 const file: InspectedEntry = {
   path: "file",

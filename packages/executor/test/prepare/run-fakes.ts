@@ -11,7 +11,9 @@ import type {
   ValidatedInputs,
 } from "@cell/executor";
 
-import { computePatchSetDigest, deriveCacheKey, TupleLocks } from "@cell/executor";
+import { TupleLocks } from "@cell/executor";
+
+import { computePatchSetDigest, deriveCacheKey } from "#prepare-cache-key";
 
 import { digest, inputs, lockfile, memberPaths, origin } from "./fixture.js";
 

@@ -2,13 +2,12 @@ import {
   DEFAULT_DEPENDENCY_INPUT_LIMITS,
   expandMembers,
   type MemberDirectory,
-  parseBunLock,
   parseMemberPatterns,
-  selectLockfile,
   validateDependencyInputs,
-  validateLockfilePolicy,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
+
+import { parseBunLock, selectLockfile, validateLockfilePolicy } from "#prepare-lockfile";
 
 import {
   bytes,

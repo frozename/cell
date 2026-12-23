@@ -8,6 +8,11 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "imports": {
+    "#prepare-cache-key": "./src/prepare/cache-key.ts",
+    "#prepare-lockfile": "./src/prepare/lockfile.ts",
+    "#workspace-inspection": "./src/workspace/inspection.ts"
+  },
   "scripts": {
     "test": "bun test",
     "typecheck": "bun --bun tsc -p tsconfig.json"
