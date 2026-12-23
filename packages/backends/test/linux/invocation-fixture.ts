@@ -7,6 +7,12 @@ const containerId = "a".repeat(64);
 const unit = `/libpod-${containerId}.scope`;
 const initPid = "1";
 const scope = `/sys/fs/cgroup${unit}`;
+/**
+ * While this file exists under the root, each placement command keeps running after its cgroup
+ * write; the gated workload already runs then, as it does while the production placement script
+ * verifies its helpers. Removing the file, or the root, lets the command exit.
+ */
+export const PLACEMENT_HOLD = "placement-hold";
 
 export function invocationProc(root: string): NonNullable<LinuxBackendInternals["invocationProc"]> {
   const dir = join(root, "invocation-proc");
@@ -71,7 +77,9 @@ export function invocationManagement(root: string, kill: string): string {
           /bin/mkdir "$dir" || exit 1
           printf 'populated 1\\n' > "$dir/events"
           printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
-          : > "$dir/placed"; exit 0 ;;
+          : > "$dir/placed"
+          while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
+          exit 0 ;;
         *cgroup.kill*)
           [ -d "$dir" ] || exit 1
           ${kill}
