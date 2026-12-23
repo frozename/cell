@@ -1,5 +1,7 @@
 import type { MutantSet } from "./types.js";
 
+// #262 moved the placement waits of 244-201 and 244-230 behind directPlacement and a callback,
+// and made the launch check of 244-236 refuse an aborted exec of every kind.
 const EXEC = "packages/backends/src/linux/executions.ts";
 const ENV_FILE = "packages/backends/src/linux/exec-env-file.ts";
 
@@ -28,7 +30,7 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-201",
       file: EXEC,
-      find: "      const result = await this.deps.run(this.placementControls(args, invocation, request));\n      await invocation.placement?.finished;\n",
+      find: "      const result = await this.deps.run(this.placementControls(args, invocation, request));\n      await this.directPlacement(invocation);\n",
       replace:
         "      const result = await this.deps.run(this.placementControls(args, invocation, request));\n",
       change: "return a direct result before its placement settles",
@@ -272,7 +274,7 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-230",
       file: EXEC,
-      find: "      exited: stream.exited.then(async (result) => {\n        await invocation.placement?.finished;\n",
+      find: "      exited: stream.exited.then(async (result) => {\n        await placed();\n",
       replace: "      exited: stream.exited.then(async (result) => {\n",
       change: "settle a stream before its placement settles",
       tests: EXEC_TESTS,
@@ -326,8 +328,8 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-236",
       file: EXEC,
-      find: '    if (!needsWholeUnit(invocation.kind) && signal.aborted)\n      throw new Error("invocation cancelled before launch");\n',
-      replace: "",
+      find: '    if (signal.aborted) throw new Error("invocation cancelled before launch");\n    invocation.state = "launched";\n',
+      replace: '    invocation.state = "launched";\n',
       change: "launch an aborted invocation",
       tests: EXEC_TESTS,
     },
