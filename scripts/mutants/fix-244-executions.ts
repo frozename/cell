@@ -281,6 +281,8 @@ export const fix244Executions: MutantSet = {
         "    if (placement === undefined) return;\n    await this.deps.invocationBoundary.reclaimEmpty(placement);",
       change: "reclaim a placement that has no leaf",
       tests: EXEC_TESTS,
+      equivalent:
+        "the boundary's reclaimEmpty returns at once for a placement without a leaf unless a reclamation of it is already in flight, which it returns; the mutant can then only wait for that reclamation, which changes no state and settles within its own deadline, so it can delay a result but cannot change an outcome",
     },
     {
       id: "244-232",
@@ -346,6 +348,8 @@ export const fix244Executions: MutantSet = {
       replace: "    this.deps.lifecycle.assertExecutionOpen(leaseId, invocation.generation);\n  }",
       change: "launch while a workspace batch runs",
       tests: EXEC_TESTS,
+      equivalent:
+        "prepare checks the gate is idle and registers the invocation as pending in the same synchronous step, and both callers of gate.apply refuse while any invocation of the lease is pending or launched before they mark a batch active, so no batch can be active while the state check above passes",
     },
     {
       id: "244-240",
