@@ -205,3 +205,25 @@ test("a fetch whose lease closes after it begins removes nothing before it ends"
     await fixture.clean();
   }
 });
+
+// Kills: creating the fetch container after the lease closed during its scratch volume create.
+test("a fetch whose lease closes during the volume create never creates its container", async (): Promise<void> => {
+  let open = true;
+  const fixture = await fake({
+    onVolume: (): Partial<CommandResult> => {
+      open = false;
+      return {};
+    },
+  });
+  const lease: FetchLease = { ...fixture.lease, fetchOpen: (): boolean => open };
+  try {
+    expect(await fixture.unit.fetch(request, lease)).toMatchObject({
+      ok: false,
+      reason: "aborted",
+    });
+    expect(fixture.volumes.length).toBeGreaterThan(0);
+    expect(fixture.calls.map(({ argv }) => argv[0])).not.toContain("create");
+  } finally {
+    await fixture.clean();
+  }
+});
