@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { readdir } from "node:fs/promises";
+import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 
 import { cleanup, harness, image, limits, rejectionReason } from "./harness.js";
@@ -25,6 +26,47 @@ test("removes the exec env file when a launch fails", async () => {
     expect(await rejectionReason(state.backend.execUnit(args))).toContain("duplicate exec id");
     expect(await readdir(execEnv)).toEqual([]);
   } finally {
+    await cleanup(state.root);
+  }
+});
+
+/** Runs `during` as each env file under `execEnv` is written, before the write completes. */
+function duringEnvWrite(execEnv: string, during: () => void): { mockRestore: () => void } {
+  const real = fsp.writeFile;
+  const writeAs = async (file: string, data: string, options: object): Promise<void> => {
+    if (file.startsWith(`${execEnv}/`)) during();
+    await real(file, data, options);
+  };
+  return spyOn(fsp, "writeFile").mockImplementation(writeAs as typeof fsp.writeFile);
+}
+
+// Kills: launching an invocation that was stopped while its env file was being written.
+test("does not launch an invocation stopped while its env file is written", async () => {
+  const state = await harness();
+  const leaseId = "unit-env-stop";
+  const execId = "env-stop-inv";
+  const stops: Promise<unknown>[] = [];
+  const write = duringEnvWrite(join(state.root, "exec-env"), () => {
+    stops.push(state.backend.stopInvocation(leaseId, execId));
+  });
+  try {
+    await state.backend.createUnit({ leaseId, kind: "terminal", limits, image });
+    const exec = state.backend.execUnit({
+      leaseId,
+      execId,
+      argv: ["tool"],
+      cwd: ".",
+      env: { CI: "value" },
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(await rejectionReason(exec)).toContain("invocation cancelled before launch");
+    expect(stops).toHaveLength(1);
+    await Promise.all(stops);
+    expect(await Bun.file(state.argvLog).text()).not.toContain("\ntool\n");
+  } finally {
+    write.mockRestore();
     await cleanup(state.root);
   }
 });
