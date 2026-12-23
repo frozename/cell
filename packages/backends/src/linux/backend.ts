@@ -263,6 +263,13 @@ export class LinuxContainerBackend implements IsolationBackend {
   readonly reclaimOrphanedUnits = (): Promise<void> =>
     this.dependencies.reclaimOrphanedUnits((name) => this.lifecycle.removeOrphanFetchUnit(name));
 
+  readonly discardUnusedLease = async (leaseId: string): Promise<void> => {
+    safeLeaseName(leaseId);
+    // A lease registered here is released through its unit, whose release clears the mark.
+    if (this.lifecycle.currentGeneration(leaseId) !== undefined) return;
+    await this.uncreatedLeases.clear(leaseId);
+  };
+
   async probe(): Promise<LinuxBackendProbe> {
     // Every start-up probes the backend, including one with no leases to reclaim.
     this.envSweep.start();

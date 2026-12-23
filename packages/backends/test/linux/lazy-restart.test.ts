@@ -194,3 +194,19 @@ test("a name conflict at an eager create after a restart keeps the previous run'
     await cleanup(state.root);
   }
 });
+
+// Kills: dropping the mark of a lease this process registered, so discarding an unused lease
+// that is still held here makes it look missing after a restart.
+test("discarding an unused lease drops only a mark no registration here holds", async () => {
+  const state = await dependencyHarness({ dependencyOptions: { lazyLeaseContainer: true } });
+  try {
+    const { unit } = await openLease(state, LEASE);
+    await state.backend.discardUnusedLease(LEASE);
+    expect(await marked(state.root)).toBe(true);
+    await restarted(state.root).discardUnusedLease(LEASE);
+    expect(await marked(state.root)).toBe(false);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+});

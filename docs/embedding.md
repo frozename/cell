@@ -42,10 +42,12 @@ per-lease create latency matters; leave it off to keep the container present fro
 
 A registered lease with no container yet is recorded under the backend root (`uncreated-leases/`),
 so the backend's live-lease inventory reports it across a node restart and startup does not expire
-it as `unit_missing`. The record is cleared when the first create is attempted and when the lease
-is released; a container that existed and vanished is still missing. A restarted node runs nothing
-for a lease the previous run never used, so that lease's record outlives the lease; see
-[After an unclean restart](operator-guide.md#after-an-unclean-restart) for when to delete it.
+it as `unit_missing`. The record is synced to disk before `createLease` returns. It is cleared
+before any create of the lease's container, whichever run registered it, and when the lease is
+released; it is written again when a failed first use leaves the lease with no container. A
+container that existed and vanished is still missing. A restarted node runs nothing for a lease
+the previous run never used, so when such a lease ends the node calls the backend's
+`discardUnusedLease()` to drop its record, and the next inventory frees its slot.
 
 Await `createNodeService(deps)` from `@cell/node` once for the node database. It returns a
 `Promise<NodeService>` that resolves only after workspace recovery. If startup recovery fails, it

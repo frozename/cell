@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { NodeServiceDependencies } from "../src/index.js";
 
 import { LeaseStore } from "../src/lease-store.js";
+import { RuntimeRegistry } from "../src/node-service/runtime-registry.js";
 import { unitInventory } from "../src/node-service/unit-inventory.js";
 import { grant, limits } from "./fixtures.js";
 import { configure } from "./node-service-fixture.js";
@@ -138,9 +139,8 @@ test("a lazy lease whose container was created and removed expires as missing", 
   });
 });
 
-// Kills: reading the uncreated records once per backend instance, so deleting the record of a
-// lease the previous run never used (the operator remedy once that lease has ended) frees nothing
-// until another restart.
+// Kills: reading the uncreated records once per backend instance, so a record dropped after
+// startup, as when a lease the previous run never used ends, frees nothing until another restart.
 test("deleting an unused lazy lease's record lets the next reconcile end it", async () => {
   await withHost(async (host) => {
     await register(host.boot());
@@ -154,6 +154,57 @@ test("deleting an unused lazy lease's record lets the next reconcile end it", as
     await rm(join(host.root, "uncreated-leases", `cell-${LEASE}`));
     await inventory.reconcile();
     expect(store.lookupLease(LEASE)?.state).toBe("expired");
+    store.close();
+  });
+});
+
+// Kills: ending a lease the previous run acquired without telling its backend, so the record of a
+// lease that was never used keeps the ended row cleanup-pending and its slot held for good.
+test("an unused lazy lease of the previous run frees its slot once it ends", async () => {
+  await withHost(async (host) => {
+    await register(host.boot());
+    const store = new LeaseStore(":memory:", () => 100);
+    seed(store);
+    const deps = dependencies(host.boot());
+    const inventory = unitInventory(deps, store, () => 10_000, 60, 10_000);
+    await inventory.reconcile(true);
+    expect(store.lookupLease(LEASE)?.state).toBe("active");
+    store.release(LEASE, grant.client);
+    const registry = new RuntimeRegistry(
+      deps,
+      store,
+      inventory.unconfirmed,
+      () => undefined,
+      "off",
+    );
+    expect(await registry.units.terminate(LEASE, "released")).toEqual({ cleaned: false });
+    expect(store.lookupLease(LEASE)?.cleanupPending).toBe(true);
+    await inventory.reconcile();
+    expect(store.lookupLease(LEASE)).toMatchObject({ state: "released", cleanupPending: false });
+    store.close();
+  });
+});
+
+// Kills: dropping the record of a lease that is still active, so the next reconcile ends a lease
+// the previous run acquired as unit_missing inside its TTL.
+test("a terminate of a previous run's lease that is still active keeps its record", async () => {
+  await withHost(async (host) => {
+    await register(host.boot());
+    const store = new LeaseStore(":memory:", () => 100);
+    seed(store);
+    const deps = dependencies(host.boot());
+    const inventory = unitInventory(deps, store, () => 10_000, 60, 10_000);
+    await inventory.reconcile(true);
+    const registry = new RuntimeRegistry(
+      deps,
+      store,
+      inventory.unconfirmed,
+      () => undefined,
+      "off",
+    );
+    expect(await registry.units.terminate(LEASE, "released")).toEqual({ cleaned: false });
+    await inventory.reconcile();
+    expect(store.lookupLease(LEASE)?.state).toBe("active");
     store.close();
   });
 });
