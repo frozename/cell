@@ -37,7 +37,7 @@ function runOf(step: Record<string, unknown>): string {
   return run;
 }
 
-// Kills: timings enabled for steps other than the real Podman suite, or not enabled there.
+// Kills: timings enabled for steps other than the real Podman suite, or not enabled there, or errexit left on for the capture pipeline.
 test("CELL_HELPER_TIMINGS is set on the real Podman test command and nowhere else", async () => {
   const { steps } = await workflow();
   for (const step of steps) {
@@ -48,9 +48,17 @@ test("CELL_HELPER_TIMINGS is set on the real Podman test command and nowhere els
   const run = runOf(named(steps, podmanName));
   expect(run).toContain("CELL_HELPER_TIMINGS=1 bun test ./test/linux-real/*.test.ts");
   expect(run).not.toMatch(/linux-real\/\*\.test\.ts[^\n]*\|\| (?:true|:|exit 0)/);
-  expect(run).not.toContain("pipefail");
-  expect(run).toContain('suite_status="${PIPESTATUS[0]}"');
-  expect(run).toContain('exit "$suite_status"');
+  const lines = run.split("\n");
+  const suite = lines.findIndex((line) => line.includes("bun test ./test/linux-real/*.test.ts"));
+  const suiteLine = lines[suite];
+  if (suiteLine === undefined) throw new Error("the Podman step runs no suite");
+  expect(suiteLine).toContain('suite_status="${PIPESTATUS[0]}"');
+  expect(lines.slice(suite - 1, suite + 3)).toEqual([
+    "set +e",
+    suiteLine,
+    "set -e",
+    'exit "$suite_status"',
+  ]);
   expect(await loadSteps(ROOT, "macOS").then((all) => all.map((step) => step.name))).not.toContain(
     podmanName,
   );
@@ -98,10 +106,44 @@ test("the upload is pinned, names only the generated reports, and the job timeou
   expect(job["timeout-minutes"]).toBe(30);
 });
 
+/**
+ * How the step's script can run: GitHub's default `bash -e`, an explicit `shell: bash`
+ * (`-eo pipefail`), and the local `check:ci` replay (`-euo pipefail`).
+ */
+const shellModes = [["-e"], ["-eo", "pipefail"], ["-euo", "pipefail"]] as const;
+type ShellMode = (typeof shellModes)[number];
+
+type Sabotage = "none" | "directory-is-file" | "log-is-directory" | "capture-exits-non-zero";
+
+async function writeFakes(
+  directory: string,
+  exitCode: number,
+  sabotage: Sabotage,
+): Promise<string> {
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  if (sabotage === "directory-is-file") await writeFile(join(directory, "helper-timings-raw"), "");
+  if (sabotage === "log-is-directory")
+    await mkdir(join(directory, "helper-timings-raw/stderr.log"), { recursive: true });
+  if (sabotage === "capture-exits-non-zero") {
+    // tee passes stderr on, as a tee that cannot write its file does, and then both it and the
+    // cat fallback fail: under pipefail the pipeline's status is theirs, not the suite's.
+    await writeFile(join(bin, "tee"), "#!/bin/sh\n/bin/cat >&2\nexit 3\n", { mode: 0o755 });
+    await writeFile(join(bin, "cat"), "#!/bin/sh\nexit 4\n", { mode: 0o755 });
+  }
+  await writeFile(
+    join(bin, "bun"),
+    `#!/bin/sh\nprintf '%s\\n' "$CELL_HELPER_TIMINGS" > "$RUNNER_TEMP/env"\necho suite-out\necho 'HELPER_TIMING_JSON {}' >&2\necho suite-err >&2\nexit ${String(exitCode)}\n`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
 /** The tail of the Podman step that runs the suite, executed against a fake `bun`. */
 async function runSuiteTail(
   exitCode: number,
-  sabotage: "none" | "directory-is-file" | "log-is-directory" = "none",
+  sabotage: Sabotage = "none",
+  shell: ShellMode = ["-e"],
 ): Promise<{ code: number; stderr: string; stdout: string; log: string; env: string }> {
   const directory = await mkdtemp(join(tmpdir(), "cell-timing-ci-"));
   try {
@@ -111,20 +153,9 @@ async function runSuiteTail(
     const last = lines.findIndex((candidate) => candidate.startsWith("exit "));
     expect(first).toBeGreaterThan(0);
     expect(last).toBeGreaterThan(first);
-    const bin = join(directory, "bin");
-    await mkdir(bin);
-    if (sabotage === "directory-is-file")
-      await writeFile(join(directory, "helper-timings-raw"), "");
-    if (sabotage === "log-is-directory") {
-      await mkdir(join(directory, "helper-timings-raw/stderr.log"), { recursive: true });
-    }
-    await writeFile(
-      join(bin, "bun"),
-      `#!/bin/sh\nprintf '%s\\n' "$CELL_HELPER_TIMINGS" > "$RUNNER_TEMP/env"\necho suite-out\necho 'HELPER_TIMING_JSON {}' >&2\necho suite-err >&2\nexit ${String(exitCode)}\n`,
-      { mode: 0o755 },
-    );
+    const bin = await writeFakes(directory, exitCode, sabotage);
     const child = Bun.spawn({
-      cmd: ["/bin/bash", "-e", "-c", lines.slice(first, last + 1).join("\n")],
+      cmd: ["/bin/bash", ...shell, "-c", lines.slice(first, last + 1).join("\n")],
       env: { PATH: `${bin}:/usr/bin:/bin`, RUNNER_TEMP: directory },
       cwd: directory,
       stdin: "ignore",
@@ -147,31 +178,40 @@ async function runSuiteTail(
   }
 }
 
-// Kills: capturing stderr changing the suite's pass/fail result, losing its output, or the variable not reaching the suite.
-test("the real test step keeps the suite's exit status and output while capturing stderr", async () => {
-  const failing = await runSuiteTail(7);
-  expect(failing.code).toBe(7);
-  expect(failing.stdout).toBe("suite-out\n");
-  expect(failing.stderr).toBe("HELPER_TIMING_JSON {}\nsuite-err\n");
-  expect(failing.log).toBe("HELPER_TIMING_JSON {}\nsuite-err\n");
-  expect(failing.env).toBe("1\n");
+// Kills: capturing stderr changing the suite's pass/fail result, losing its output, or the variable not reaching the suite, in any shell mode the step can run under.
+test.each(shellModes.map((shell) => [shell] as const))(
+  "the real test step keeps the suite's exit status and output while capturing stderr (bash %p)",
+  async (shell) => {
+    const failing = await runSuiteTail(7, "none", shell);
+    expect(failing.code).toBe(7);
+    expect(failing.stdout).toBe("suite-out\n");
+    expect(failing.stderr).toBe("HELPER_TIMING_JSON {}\nsuite-err\n");
+    expect(failing.log).toBe("HELPER_TIMING_JSON {}\nsuite-err\n");
+    expect(failing.env).toBe("1\n");
 
-  const passing = await runSuiteTail(0);
-  expect(passing.code).toBe(0);
-  expect(passing.log).toContain("HELPER_TIMING_JSON {}");
-});
+    const passing = await runSuiteTail(0, "none", shell);
+    expect(passing.code).toBe(0);
+    expect(passing.log).toContain("HELPER_TIMING_JSON {}");
+  },
+);
 
-// Kills: a capture failure (log path unusable, directory uncreatable) failing a passing suite, hiding a failing one, or swallowing stderr.
-test.each(["directory-is-file", "log-is-directory"] as const)(
-  "the suite's exit status and stderr survive a capture that cannot write (%s)",
-  async (sabotage) => {
-    const passing = await runSuiteTail(0, sabotage);
+// Kills: a capture failure (log path unusable, directory uncreatable, tee and its fallback exiting non-zero) failing a passing suite, replacing a failing one's status, or swallowing stderr.
+test.each(
+  shellModes.flatMap((shell) =>
+    (["directory-is-file", "log-is-directory", "capture-exits-non-zero"] as const).map(
+      (sabotage) => [sabotage, shell] as const,
+    ),
+  ),
+)(
+  "the suite's exit status survives a capture that cannot write (%s, bash %p)",
+  async (sabotage, shell) => {
+    const passing = await runSuiteTail(0, sabotage, shell);
     expect(passing.code).toBe(0);
     expect(passing.stdout).toBe("suite-out\n");
     expect(passing.stderr).toContain("suite-err\n");
     expect(passing.stderr).toContain("HELPER_TIMING_JSON {}\n");
     expect(passing.env).toBe("1\n");
-    const failing = await runSuiteTail(7, sabotage);
+    const failing = await runSuiteTail(7, sabotage, shell);
     expect(failing.code).toBe(7);
     expect(failing.stderr).toContain("suite-err\n");
   },
