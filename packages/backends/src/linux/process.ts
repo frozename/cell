@@ -1,6 +1,7 @@
 import { scheduleDeadline, systemClock } from "@cell/executor";
 import { isAbsolute } from "node:path";
 
+import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
 import { MetricsTail } from "./metrics.js";
 
 export interface CommandRequest {
@@ -170,6 +171,18 @@ function isClosedInput(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
 }
 
+function spawnClient(
+  request: StreamCommandRequest,
+): Bun.Subprocess<"ignore" | "pipe", "pipe", "pipe"> {
+  return Bun.spawn({
+    cmd: [...request.argv],
+    env: { ...request.env },
+    stdin: request.stdin === undefined ? "ignore" : "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+}
+
 function bunProcess(request: StreamCommandRequest): {
   readonly stdin?: { write(bytes: Uint8Array): Promise<number>; end(): Promise<void> };
   readonly stdout: ReadableStream<Uint8Array>;
@@ -180,13 +193,9 @@ function bunProcess(request: StreamCommandRequest): {
 } {
   const { signal } = request;
   if (signal?.aborted === true) throw new DOMException("The operation was aborted", "AbortError");
-  const child = Bun.spawn({
-    cmd: [...request.argv],
-    env: { ...request.env },
-    stdin: request.stdin === undefined ? "ignore" : "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const child = helperTimingsActive()
+    ? timedHelperSpawn(request.argv, () => spawnClient(request))
+    : spawnClient(request);
   const stop =
     request.escalateKill === true
       ? escalatingKill(child)

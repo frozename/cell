@@ -588,7 +588,10 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
     settings.cgroupParent === undefined || settings.cgroupParentApplied === false
       ? "libpod-1.scope"
       : `${settings.cgroupParent}/libpod-1.scope`;
+  // A test can hook every call: a `podman-hook` file under the root is sourced first, with the
+  // call's arguments, and may answer the call itself or fall through to the fake below.
   const script = `#!/bin/sh
+if [ -f '${root}/podman-hook' ]; then . '${root}/podman-hook'; fi
 ${scratchCheckCommand(settings, root, scratchLog, callLog)}
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 /usr/bin/printf '%s\\n' "$@" >> '${callLog}'

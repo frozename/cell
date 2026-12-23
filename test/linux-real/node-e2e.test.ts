@@ -54,6 +54,7 @@ import {
   withReap,
 } from "../e2e/reap-report.js";
 import { sequentialLease, type SequentialLease } from "../e2e/sequential.js";
+import { assertWorkspaceRootClean } from "../e2e/workspace-root.js";
 
 const ready = await realPodmanGate();
 const test = realPodmanTest(ready);
@@ -92,6 +93,8 @@ const temporaryPaths: string[] = [];
 beforeAll(async () => {
   if (!ready) return;
   reapCapture = captureReapTimings();
+  // The root outlives each run and this run's GC cannot collect an earlier run's leases: fail here, not at the GC test.
+  await assertWorkspaceRootClean(workspaceRoot);
   for (const path of [workspaceRoot, dependencyRoot, home, configHome])
     await mkdir(path, { recursive: true });
   await writeFile(containersConfig, '[engine]\ncgroup_manager = "systemd"\n');
