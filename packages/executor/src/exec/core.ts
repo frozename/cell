@@ -1,9 +1,15 @@
-import { type DataPlaneError, type DataPlaneErrorCode, StreamResultSchema } from "@cell/contract";
+import {
+  type DataPlaneError,
+  type DataPlaneErrorCode,
+  type ExecPhase,
+  StreamResultSchema,
+} from "@cell/contract";
 import { Buffer } from "node:buffer";
 
 import type {
   ExecClock,
   ExecOptions,
+  ExecPhaseMarks,
   IsolationExit,
   IsolationSpawnOptions,
   StructuredExecResult,
@@ -93,14 +99,27 @@ function unitKiller(options: ExecOptions): (whole: boolean) => Promise<boolean> 
   };
 }
 
+// A launch can settle after the deadline or a cancellation ended the exec; its late mark is dropped.
+function phaseMarks(marks: ExecPhaseMarks | undefined): (phase: ExecPhase) => void {
+  let ended = false;
+  return (phase) => {
+    if (marks === undefined || ended) return;
+    ended = phase === "collect";
+    marks.enter(phase);
+  };
+}
+
 async function waitForExit(
   options: ExecOptions,
   output: ExecOutput,
   signal: AbortSignal,
   observed: (exit: IsolationExit) => void,
+  enter: (phase: ExecPhase) => void,
 ): Promise<End> {
   try {
+    enter("spawn");
     const child = await options.unit.spawn(childOptions(options, signal));
+    enter("run");
     output.attach(child);
     const reported = await child.exited;
     // Backends can report slightly negative or NaN CPU time; treat it as no usage, not a failure.
@@ -191,16 +210,24 @@ async function supervise(
   const stopDeadline = scheduleDeadline(clock, started, options.args.timeoutS * 1000, () => {
     deadline.resolve({ kind: "timeout" });
   });
+  const enter = phaseMarks(options.phases);
   let usage = noUsage;
   try {
     const end = await Promise.race([
-      waitForExit(options, output, controller.signal, (exit) => {
-        usage = exit;
-      }),
+      waitForExit(
+        options,
+        output,
+        controller.signal,
+        (exit) => {
+          usage = exit;
+        },
+        enter,
+      ),
       output.failure.then((): End => ({ kind: "failed" })),
       deadline.promise,
       cancellation.aborted,
     ]);
+    enter("collect");
     stopDeadline();
     const secs = (clock.now() - started) / 1000;
     if (end !== undefined && end.kind !== "exit") {
