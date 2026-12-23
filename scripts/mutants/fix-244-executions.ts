@@ -366,6 +366,8 @@ export const fix244Executions: MutantSet = {
       replace: "",
       change: "stop an invocation that never launched",
       tests: EXEC_TESTS,
+      equivalent:
+        "an invocation that was pending is cancelled and dropped from the lease's map by failInvocation just above, and one that was cancelled was dropped when it was cancelled, so the ownership check that follows throws the same error before any retirement or stop",
     },
     {
       id: "244-242",
