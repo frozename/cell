@@ -1,7 +1,8 @@
 import type { MutantSet } from "./types.js";
 
 // #262 moved the placement waits of 244-201 and 244-230 behind directPlacement and a callback,
-// and made the launch check of 244-236 refuse an aborted exec of every kind.
+// and made the launch check of 244-236 refuse an aborted exec of every kind, which leaves 244-205
+// equivalent.
 const EXEC = "packages/backends/src/linux/executions.ts";
 const ENV_FILE = "packages/backends/src/linux/exec-env-file.ts";
 
@@ -71,6 +72,8 @@ export const fix244Executions: MutantSet = {
       replace: "      this.launch(leaseId, invocation, args.signal);",
       change: "launch a lease spawn whose request was aborted",
       tests: EXEC_TESTS,
+      equivalent:
+        "since #262 launch refuses an aborted request itself, with the same error and no await between the two checks, so the spawn is refused and its invocation failed either way; only a gate that turned busy in that same instant would name its own refusal first",
     },
     {
       id: "244-206",
