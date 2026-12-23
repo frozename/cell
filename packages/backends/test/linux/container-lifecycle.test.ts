@@ -308,6 +308,30 @@ test("a released lease's scratch check stops retrying", async () => {
   expect(f.log.filter((entry) => entry === "scratch")).toHaveLength(checks);
 });
 
+// Kills: a scratch check that keeps retrying a paused unit after a reap restarted the unit and
+// began the restarted unit's own check, which no removal supersedes.
+test("a reap's restart stops the earlier scratch check from retrying", async () => {
+  const f = fixture();
+  f.answer = (argv): Partial<CommandResult> => (verb(argv) === "scratch" ? paused : {});
+  await create(f);
+  await f.lifecycle.start(leaseId);
+  await Bun.sleep(120);
+  const gate = Promise.withResolvers<undefined>();
+  let restarted = false;
+  f.hold = async (argv): Promise<void> => {
+    if (verb(argv) === "start") restarted = true;
+    else if (restarted && verb(argv) === "scratch") await gate.promise;
+  };
+  await f.lifecycle.reap(leaseId);
+  const restart = f.log.lastIndexOf("start");
+  await Bun.sleep(200);
+  expect(f.log.slice(restart)).toEqual(["start", "scratch"]);
+  f.answer = (argv): Partial<CommandResult> =>
+    verb(argv) === "scratch" ? { stdout: encoder.encode(scratchOutput()) } : {};
+  gate.resolve(undefined);
+  await f.lifecycle.assertScratchProven(leaseId);
+});
+
 // Kills: waiting on the scratch proof of the lease that replaced the one being waited for.
 test("a wait for a released lease's scratch proof ignores its replacement's", async () => {
   const f = fixture();
