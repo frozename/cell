@@ -739,6 +739,8 @@ export class ContainerLifecycle implements FetchLease {
       const failure = error instanceof Error ? error : new Error("Podman unit removal failed");
       console.error(failure.message);
       return { removed: false, error: failure };
+    } finally {
+      this.scratchChecks.removalSettled(container);
     }
   }
 }

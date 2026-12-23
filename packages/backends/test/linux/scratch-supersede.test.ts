@@ -226,6 +226,45 @@ test("a scratch check exec that never exits holds podman rm for the 2 s bound on
   }
 });
 
+// Kills: a scratch check that a start outside the teardown queue launches while podman rm runs,
+// whose exec races the removal, or a removal mark left set once rm settles, on success or failure.
+test.each([
+  ["succeeds", result()],
+  ["fails", result({ code: 125, stderr: encoder.encode("unit is busy") })],
+])(
+  "a start while podman rm is held launches no scratch check, and once rm %s a start does",
+  async (_, removal) => {
+    const errors = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const calls: string[] = [];
+      const rm = Promise.withResolvers<CommandResult>();
+      const rmHeld = Promise.withResolvers<undefined>();
+      const lifecycle = fakeLifecycle((request): Promise<CommandResult> => {
+        calls.push(command(request));
+        if (command(request) === "scratch-check")
+          return Promise.resolve(result({ stdout: encoder.encode(proven) }));
+        if (command(request) !== "rm") return Promise.resolve(result());
+        rmHeld.resolve(undefined);
+        return rm.promise;
+      });
+      await startProven(lifecycle);
+      const removed = lifecycle.remove(safeLeaseName(leaseId));
+      await rmHeld.promise;
+      await lifecycle.start(leaseId);
+      await lifecycle.assertScratchProven(leaseId);
+      const whileHeld = calls.slice(calls.lastIndexOf("rm"));
+      rm.resolve(removal);
+      await removed;
+      await lifecycle.start(leaseId);
+      await lifecycle.assertScratchProven(leaseId);
+      expect(whileHeld).toEqual(["rm", "start"]);
+      expect(calls.slice(calls.lastIndexOf("start"))).toEqual(["start", "scratch-check"]);
+    } finally {
+      errors.mockRestore();
+    }
+  },
+);
+
 // Kills: a removal that supersedes the unit's scratch checks outside its try, which a throw there
 // would turn into a release that neither removes the unit nor retires the lease.
 test("a removal whose scratch check supersede throws still retires the lease", async () => {

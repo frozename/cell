@@ -84,17 +84,24 @@ async function runScratchCheck(
 export class ScratchChecks {
   private readonly commands: ScratchCheckCommands;
   private readonly inFlight = new Map<string, Set<ScratchCheckRun>>();
+  /** The removals of each unit between `supersede` and the settling of their `podman rm`. */
+  private readonly removals = new Map<string, number>();
 
   constructor(commands: ScratchCheckCommands) {
     this.commands = commands;
   }
 
-  /** Runs one scratch check of the unit, which `supersede` can stop while it is in flight. */
+  /**
+   * Runs one scratch check of the unit, which `supersede` can stop while it is in flight. A start
+   * outside the teardown queue can land while the unit is being removed; its check is superseded
+   * at once, since an exec it launched would race `podman rm`.
+   */
   async check(
     container: string,
     limits: Resources,
     isLatest: () => boolean,
   ): Promise<ScratchOutcome> {
+    if (this.removals.has(container)) return { outcome: "superseded" };
     const run: ScratchCheckRun = { abort: new AbortController(), exits: [] };
     const runs = this.inFlight.get(container) ?? new Set<ScratchCheckRun>();
     runs.add(run);
@@ -108,12 +115,14 @@ export class ScratchChecks {
   }
 
   /**
-   * Stops the unit's checks in flight and waits, up to SCRATCH_SUPERSEDE_WAIT_MS, for every exec
-   * they launched to exit, so `podman rm` never races one: Podman keeps an exec whose unit is
-   * removed waiting about 5 s for an exit file that never appears. Past the bound the removal goes
-   * ahead and says so; SIGKILL has been sent by then, and removing the unit clears what is left.
+   * Begins a removal of the unit: no check starts in it until `removalSettled`, and the checks in
+   * flight are stopped while this waits, up to SCRATCH_SUPERSEDE_WAIT_MS, for every exec they
+   * launched to exit, so `podman rm` never races one: Podman keeps an exec whose unit is removed
+   * waiting about 5 s for an exit file that never appears. Past the bound the removal goes ahead
+   * and says so; SIGKILL has been sent by then, and removing the unit clears what is left.
    */
   async supersede(container: string): Promise<void> {
+    this.removals.set(container, (this.removals.get(container) ?? 0) + 1);
     const runs = [...(this.inFlight.get(container) ?? [])];
     if (runs.length === 0) return;
     for (const { abort } of runs) abort.abort();
@@ -123,5 +132,12 @@ export class ScratchChecks {
       console.error(
         `a superseded scratch check exec did not exit within ${String(SCRATCH_SUPERSEDE_WAIT_MS)} ms; removing its unit anyway`,
       );
+  }
+
+  /** Ends a removal `supersede` began, once its `podman rm` has settled, whether or not it worked. */
+  removalSettled(container: string): void {
+    const removals = (this.removals.get(container) ?? 0) - 1;
+    if (removals > 0) this.removals.set(container, removals);
+    else this.removals.delete(container);
   }
 }
