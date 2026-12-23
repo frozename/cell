@@ -408,6 +408,8 @@ export const fix244Executions: MutantSet = {
       replace: "    return this.deps.invocations.get(leaseId)?.get(execId) !== undefined;",
       change: "know an exec id of another generation",
       tests: EXEC_TESTS,
+      equivalent:
+        "an old handle's exec id then counts as known, but its stop returns at the generation check in stopLease, and the wait on its own pending release cannot outlast that release, which completes before a later generation can register an exec, so no outcome changes",
     },
     {
       id: "244-247",
@@ -425,6 +427,8 @@ export const fix244Executions: MutantSet = {
         "    if (invocation !== undefined) await this.stopExecution(leaseId, execId, invocation);",
       change: "stop another generation's invocation",
       tests: EXEC_TESTS,
+      equivalent:
+        "stopLease returns above unless the handle's generation is current, and an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and create sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
     },
     {
       id: "244-249",
@@ -442,6 +446,8 @@ export const fix244Executions: MutantSet = {
       replace: "      this.deps.invocations.get(leaseId)?.get(execId) === invocation\n",
       change: "own an invocation of a superseded generation",
       tests: EXEC_TESTS,
+      equivalent:
+        "an invocation enters a lease's map only in the synchronous step that checks its generation is current, release deletes the map in the same step as the generation, and create sets a generation only where none exists, so an invocation in the current map always belongs to the current generation",
     },
     {
       id: "244-251",
