@@ -40,26 +40,31 @@ const PLACE = [
   "set -f",
   "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5",
   "leaf_group=${leaf#/sys/fs/cgroup}",
+  // Each refusal names its step from a fixed set, so a failure explains itself without values.
+  'fail() { echo "cell-cgroup: $1" >&2; exit 1; }',
   'start_time() { stat=$(cat "/proc/$1/stat") || return 1; set -- ${stat##*) }; printf "%s" "${20}"; }',
   'read_group() { IFS= read -r current < "/proc/$1/cgroup"; }',
   'read_children() { children=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null) || [ ! -d "/proc/$pid" ]; }',
   // An exited helper that is not yet reaped keeps its /proc entry but leaves its cgroup and can
-  // never run again, so it counts as gone. A process in any other state must be in the leaf.
-  'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || { [ ! -d "/proc/$1" ]; return; }; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ]; }',
-  'mkdir -- "$leaf" || exit 1',
-  'read_group "$pid" && [ "$current" = "0::$unit" ] || exit 1',
-  '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || exit 1',
-  '[ "$(start_time "$pid")" = "$expected" ] || exit 1',
+  // never run again, so it counts as gone. So does one already inside do_exit (PF_EXITING, 0x4):
+  // it cannot return to user space, and the kernel skips it when it migrates a process, so it stays
+  // in the unit until it is a zombie. A gate sleep exits every 10 ms, and under load that window is
+  // wide enough to be seen. A process in any other state must be in the leaf.
+  'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || { [ ! -d "/proc/$1" ]; return; }; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ] && return 0; case $7 in ""|*[!0-9]*) return 1 ;; esac; [ $(($7 & 4)) -ne 0 ]; }',
+  'mkdir -- "$leaf" || fail "leaf: create failed"',
+  'read_group "$pid" && [ "$current" = "0::$unit" ] || fail "root: not in the unit cgroup"',
+  '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || fail "client: exited"',
+  '[ "$(start_time "$pid")" = "$expected" ] || fail "root: start time changed"',
   // The root can exit as soon as it has moved, so record its helpers first.
-  "read_children || exit 1; helpers=$children",
-  'printf "%s\\n" "$pid" > "$leaf/cgroup.procs" || exit 1',
-  'observed=$(start_time "$pid" 2>/dev/null) || { [ ! -d "/proc/$pid" ] || exit 1; }',
-  'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; exit 1; fi',
+  'read_children || fail "root: children unreadable"; helpers=$children',
+  'printf "%s\\n" "$pid" > "$leaf/cgroup.procs" || fail "root: move failed"',
+  'observed=$(start_time "$pid" 2>/dev/null) || { [ ! -d "/proc/$pid" ] || fail "root: identity unreadable after the move"; }',
+  'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
   // Once the root has moved, any newly forked helper inherits the leaf.
-  "read_children || exit 1",
-  'for child in $helpers $children; do gone "$child" && continue; if ! read_group "$child" 2>/dev/null; then gone "$child" || exit 1; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || exit 1; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || gone "$child" || exit 1; done',
-  "read_children || exit 1",
-  'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || exit 1; else gone "$child" || exit 1; fi; done',
+  'read_children || fail "root: children unreadable"',
+  'for child in $helpers $children; do gone "$child" && continue; if ! read_group "$child" 2>/dev/null; then gone "$child" || fail "helper: cgroup unreadable"; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || fail "helper: outside the unit cgroup"; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || gone "$child" || fail "helper: move failed"; done',
+  'read_children || fail "root: children unreadable"',
+  'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || fail "helper: not in the leaf"; else gone "$child" || fail "helper: cgroup unreadable"; fi; done',
 ].join("; ");
 const KILL = 'printf "1\\n" > "$1/cgroup.kill"';
 // A frozen task cannot exit, so while the leaf is frozen no member can free its PID or its group's
