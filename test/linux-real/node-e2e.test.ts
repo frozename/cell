@@ -15,6 +15,7 @@ import {
   realPodmanGate,
   realPodmanTest,
 } from "../../packages/backends/test/linux-real/preflight.js";
+import { phaseCorpusFailures } from "../e2e/exec-phases.js";
 import {
   type FixtureRegistry,
   openFixtureRegistry,
@@ -131,7 +132,13 @@ beforeAll(async () => {
   const issuer = createIssuer();
   service = await createNodeService(
     nodeDependencies(
-      { backend, databasePath: join(stateDir, "node.db"), prepare: "registry" },
+      {
+        backend,
+        databasePath: join(stateDir, "node.db"),
+        prepare: "registry",
+        // Every run's trailer carries its exec phases, so the overhead report holds the phase corpus.
+        execTimings: "trailer",
+      },
       issuer,
     ),
   );
@@ -303,7 +310,7 @@ async function measureBaseline(): Promise<{ cycleS: number; execS: number }> {
   return { cycleS: percentile(cycles, 0.5), execS: percentile(execs, 0.5) };
 }
 
-// Kills: warming by re-fetching, adding renewals, or regressing warm latency beyond either CI bound.
+// Kills: warming by re-fetching, adding renewals, regressing warm latency beyond either CI bound, or exec phases that are missing or exceed the client's exec span.
 test("warm runs publish overhead before checking the CI bounds", async () => {
   const baseline = await measureBaseline();
   const samples: RunSample[] = [];
@@ -338,6 +345,7 @@ test("warm runs publish overhead before checking the CI bounds", async () => {
       `overheadP50S(one lifecycle, opted in)=${String(report.cellOverheadP50S)} ` +
       `overheadP50S(two lifecycles, default model)=${String(eagerModel.cellOverheadP50S)}`,
   );
+  expect(phaseCorpusFailures(report)).toEqual([]);
   expect(report.totalS.p50S).toBeLessThanOrEqual(ciTotalP50MaxS);
   expect(report.totalS.p90S).toBeLessThanOrEqual(ciTotalP90MaxS);
   expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);

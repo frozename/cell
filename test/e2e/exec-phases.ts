@@ -65,3 +65,32 @@ export function phaseSeries(rows: readonly PhaseRow[]): PhaseSeries {
     phases,
   };
 }
+
+export type PhaseCorpus = Readonly<{
+  samples: number;
+  execPhases?: Readonly<{
+    rows: number;
+    rowsOutsideTolerance: number;
+    phases: Readonly<Partial<Record<ExecPhase, unknown>>>;
+  }>;
+}>;
+
+/**
+ * Why a timed corpus does not meet the phase acceptance: every warm row carries phases, every
+ * row is within the tolerance and a completed exec passes through every phase. Empty when it does.
+ */
+export function phaseCorpusFailures({ samples, execPhases }: PhaseCorpus): readonly string[] {
+  if (execPhases === undefined) return ["no exec phase timings in the corpus"];
+  const { rows, rowsOutsideTolerance, phases } = execPhases;
+  return [
+    ...(rows === samples
+      ? []
+      : [`${String(rows)} of ${String(samples)} warm rows carry phase timings`]),
+    ...(rowsOutsideTolerance === 0
+      ? []
+      : [`${String(rowsOutsideTolerance)} of ${String(rows)} rows outside the phase tolerance`]),
+    ...EXEC_PHASES.filter((phase) => phases[phase] === undefined).map(
+      (phase) => `no row passed through phase ${phase}`,
+    ),
+  ];
+}
