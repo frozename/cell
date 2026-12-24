@@ -13,6 +13,7 @@ Pre-alpha. The package is private and versioned `0.0.0`, and it tracks the draft
 The only entry point is `@cell/sdk` (`src/index.ts`). It exports runtime values in these groups:
 
 - **Client run.** `runClient`, `runClientOutcome`, `createClientDependencies`, `createExchangeConnect`, `DeferError`.
+- **Control client.** `createControlClient`, a pinned HTTPS client for one node's `sandbox.offer` and `sandbox.list` queries and its `sandbox.events` subscription. Every reply is validated against the contract schemas. The event stream caps each SSE frame (`maxEventBytes`, default 64 KiB), drops a silent stream after `idleTimeoutMs`, ends on the caller's abort signal, and after a dropped connection reconnects with `Last-Event-ID` set to the last accepted event, up to `reconnectAttempts` consecutive times. Protocol and authorization failures are never retried.
 - **Wire.** `buildAcquire`, `buildDataRequest`, `buildCliAcquire`, `buildCliExec`, `parseOffer`, `parseHello`, `parseAcquire`, `acquire`, `mapCliClass`, `decodeWireJson`.
 - **Exit interpretation.** `interpretExit`, `interpretRunner`, `isNodeTimeout`.
 - **Version.** `assertContractMatch`, `ContractMismatchError`.
