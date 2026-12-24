@@ -14,10 +14,18 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 
-import { verifySnapshot } from "../scripts/export-snapshot-verify.js";
+import type { SnapshotFile, SnapshotManifest } from "../scripts/export-snapshot-verify.js";
+
+import {
+  comparePaths,
+  sha256,
+  treeDigest,
+  verifySnapshot,
+} from "../scripts/export-snapshot-verify.js";
 import { exportSnapshot, scanSnapshotFile } from "../scripts/export-snapshot.js";
 import { run } from "../scripts/run.js";
 import { MAX_SCAN_BYTES } from "../scripts/scan-plumbing.js";
+import { reproduceSnapshot, snapshotStaleness } from "../scripts/snapshot-check.js";
 
 const ROOT = join(import.meta.dir, "..");
 const PACKAGES = ["backends", "contract", "executor", "node", "sdk"];
@@ -106,33 +114,43 @@ async function fixtureFile(
   await writeFile(absolute, content);
 }
 
+async function commitFixture(repo: string, message: string): Promise<string> {
+  await fixtureGit(repo, "add", ".");
+  await fixtureGit(
+    repo,
+    "-c",
+    "user.name=cell",
+    "-c",
+    "user.email=cell@example.com",
+    "commit",
+    "--quiet",
+    "-m",
+    message,
+  );
+  return await fixtureGit(repo, "rev-parse", "HEAD");
+}
+
+async function seedFixture(repo: string, image: string | Uint8Array): Promise<string> {
+  await mkdir(repo);
+  await fixtureGit(repo, "init", "--quiet", "--initial-branch=main");
+  await fixtureFile(repo, "package.json", '{"packageManager":"bun@1.4.3"}');
+  await fixtureFile(repo, "LICENSE", "snapshot-marker\n");
+  await fixtureFile(repo, "images/Containerfile", image);
+  await fixtureFile(repo, "scripts/export-snapshot-verify.ts", "export {};\n");
+  await fixtureFile(repo, "packages/contract/fixtures/sandbox-v1/exit-table.json", "{}");
+  for (const pkg of PACKAGES) {
+    await fixtureFile(repo, `packages/${pkg}/package.json`, '{"version":"0.0.0"}');
+    await fixtureFile(repo, `packages/${pkg}/src/index.ts`, `export const ${pkg} = 1;\n`);
+  }
+  return await commitFixture(repo, "snapshot fixture");
+}
+
 // Kills: using checkout bytes for a pinned revision, decoding blobs as text, or ignoring operator literals.
 test("exports committed bytes and fails closed on the checkout deny-list", async () => {
   await inTemp(async (temp) => {
     const repo = join(temp, "source");
-    await mkdir(repo);
-    await fixtureGit(repo, "init", "--quiet");
-    await fixtureFile(repo, "package.json", '{"packageManager":"bun@1.4.3"}');
-    await fixtureFile(repo, "LICENSE", "snapshot-marker\n");
     const image = new Uint8Array([0xef, 0xbb, 0xbf, 0xff, 0x0a]);
-    await fixtureFile(repo, "images/Containerfile", image);
-    await fixtureFile(repo, "scripts/export-snapshot-verify.ts", "export {};\n");
-    await fixtureFile(repo, "packages/contract/fixtures/sandbox-v1/exit-table.json", "{}");
-    for (const pkg of PACKAGES) {
-      await fixtureFile(repo, `packages/${pkg}/package.json`, '{"version":"0.0.0"}');
-    }
-    await fixtureGit(repo, "add", ".");
-    await fixtureGit(
-      repo,
-      "-c",
-      "user.name=cell",
-      "-c",
-      "user.email=cell@example.com",
-      "commit",
-      "--quiet",
-      "-m",
-      "snapshot fixture",
-    );
+    await seedFixture(repo, image);
     await fixtureGit(repo, "tag", "pinned");
     await fixtureFile(repo, "LICENSE", "uncommitted\n");
     const snap = join(temp, "snapshot");
@@ -446,3 +464,209 @@ test("a consumer can type-check and bundle all five public entry points offline"
     );
   });
 }, 120_000);
+
+const CHECK = join(ROOT, "scripts/snapshot-check.ts");
+
+// Rewrites the manifest so it agrees with the edited tree, as a hand edit would.
+async function reseal(
+  snap: string,
+  manifest: SnapshotManifest,
+  paths: readonly string[],
+): Promise<string> {
+  const files: SnapshotFile[] = [];
+  for (const path of [...paths].sort(comparePaths)) {
+    const bytes = await readFile(join(snap, path));
+    files.push({ path, sha256: sha256(bytes), size: bytes.byteLength });
+  }
+  const digest = treeDigest(files);
+  const resealed = { ...manifest, files, treeDigest: digest };
+  await writeFile(join(snap, MANIFEST), JSON.stringify(resealed, null, 2) + "\n");
+  expect(await verifySnapshot(snap)).toEqual({ code: 0, lines: [`treeDigest ${digest}`] });
+  return digest;
+}
+
+// Kills: reporting drift on a fresh export, following vendored dependency links, or skipping the CLI.
+test("reproduce reports an identical tree for a fresh export of the recorded commit", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const commit = await seedFixture(repo, "FROM scratch\n");
+    const snap = join(temp, "snapshot");
+    const exported = await runBun(
+      [join(ROOT, COMMAND), "export", "--out", snap, "--commit", commit],
+      repo,
+    );
+    expect(exported.code, exported.output).toBe(0);
+    const { treeDigest: digest } = await exportSnapshot(repo, join(temp, "pin"), commit);
+    const identical = [`identical ${commit} treeDigest ${digest}`];
+    await symlink(join(snap, "packages/contract"), join(snap, "packages/sdk/node_modules"));
+    expect(await reproduceSnapshot(repo, snap)).toEqual({ code: 0, lines: identical });
+    expect(await runBun([CHECK, "reproduce", snap], repo)).toEqual({
+      code: 0,
+      output: `${identical.join("")}\n`,
+    });
+    expect((await readdir(temp)).sort()).toEqual(["pin", "snapshot", "source"]);
+  });
+}, 120_000);
+
+// Kills: trusting a self-consistent manifest, or comparing manifests instead of file bytes.
+test("reproduce fails on a hand edit that verify accepts after resealing", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const commit = await seedFixture(repo, "FROM scratch\n");
+    const snap = join(temp, "snapshot");
+    const manifest = await exportSnapshot(repo, snap, commit);
+    await writeFile(join(snap, "LICENSE"), "edited by hand\n");
+    const forged = await reseal(
+      snap,
+      manifest,
+      manifest.files.map(({ path }) => path),
+    );
+    const lines = [
+      "modified LICENSE",
+      "modified cell-snapshot.json",
+      `treeDigest ${forged} differs from reproduced ${manifest.treeDigest}`,
+    ];
+    expect(await reproduceSnapshot(repo, snap)).toEqual({ code: 1, lines });
+    expect(await runBun([CHECK, "reproduce", snap], repo)).toEqual({
+      code: 1,
+      output: lines.map((line) => `${line}\n`).join(""),
+    });
+  });
+}, 120_000);
+
+// Kills: comparing only the files the vendored manifest lists, in either direction.
+test("reproduce fails on an added file and on a removed file", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const commit = await seedFixture(repo, "FROM scratch\n");
+    const added = join(temp, "added");
+    const manifest = await exportSnapshot(repo, added, commit);
+    const paths = manifest.files.map(({ path }) => path);
+    const extra = "packages/sdk/src/extra.ts";
+    await writeFile(join(added, extra), "export const extra = 1;\n");
+    const addedDigest = await reseal(added, manifest, [...paths, extra]);
+    expect(await reproduceSnapshot(repo, added)).toEqual({
+      code: 1,
+      lines: [
+        "modified cell-snapshot.json",
+        `added ${extra}`,
+        `treeDigest ${addedDigest} differs from reproduced ${manifest.treeDigest}`,
+      ],
+    });
+
+    const removed = join(temp, "removed");
+    await exportSnapshot(repo, removed, commit);
+    await rm(join(removed, "packages/node/src/index.ts"));
+    const removedDigest = await reseal(
+      removed,
+      manifest,
+      paths.filter((path) => path !== "packages/node/src/index.ts"),
+    );
+    expect(await reproduceSnapshot(repo, removed)).toEqual({
+      code: 1,
+      lines: [
+        "modified cell-snapshot.json",
+        "removed packages/node/src/index.ts",
+        `treeDigest ${removedDigest} differs from reproduced ${manifest.treeDigest}`,
+      ],
+    });
+  });
+}, 120_000);
+
+// Kills: reproducing from an unvalidated manifest or a commit the checkout does not have.
+test("reproduce refuses a missing manifest and an unknown commit", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const commit = await seedFixture(repo, "FROM scratch\n");
+    const empty = join(temp, "empty");
+    await mkdir(empty);
+    expect(await runBun([CHECK, "reproduce", empty], repo)).toEqual({
+      code: 2,
+      output: "missing or invalid snapshot manifest\n",
+    });
+    const snap = join(temp, "snapshot");
+    const manifest = await exportSnapshot(repo, snap, commit);
+    const unknown = { ...manifest, commit: "0".repeat(40) };
+    await writeFile(join(snap, MANIFEST), JSON.stringify(unknown, null, 2) + "\n");
+    expect(await runBun([CHECK, "reproduce", snap], repo)).toEqual({
+      code: 2,
+      output: "invalid source commit\n",
+    });
+  });
+}, 120_000);
+
+async function addCommits(repo: string, count: number): Promise<string> {
+  let head = "";
+  for (let i = 1; i <= count; i += 1) {
+    await fixtureFile(repo, "LICENSE", `revision ${String(i)}\n`);
+    head = await commitFixture(repo, `revision ${String(i)}`);
+  }
+  return head;
+}
+
+// Kills: counting from the wrong end, ignoring the ref, dropping the date, or a nonzero count at head.
+test("staleness counts commits behind and ahead of a ref in text and JSON", async () => {
+  await inTemp(async (temp) => {
+    const repo = join(temp, "source");
+    const base = await seedFixture(repo, "FROM scratch\n");
+    const current = join(temp, "current");
+    await exportSnapshot(repo, current, base);
+    const committedAt = await fixtureGit(repo, "log", "-1", "--format=%cI", base);
+    const fresh = await snapshotStaleness(repo, current);
+    expect(fresh).toEqual({
+      schema: "cell-snapshot-staleness/v1",
+      commit: base,
+      committedAt,
+      ref: "HEAD",
+      refCommit: base,
+      behind: 0,
+      ahead: 0,
+    });
+
+    await fixtureGit(repo, "checkout", "--quiet", "-b", "side");
+    const side = await addCommits(repo, 1);
+    await fixtureGit(repo, "checkout", "--quiet", "main");
+    const head = await addCommits(repo, 3);
+    const stale = join(temp, "stale");
+    await exportSnapshot(repo, stale, side);
+    const sideAt = await fixtureGit(repo, "log", "-1", "--format=%cI", side);
+    const report = {
+      schema: "cell-snapshot-staleness/v1",
+      commit: side,
+      committedAt: sideAt,
+      ref: "main",
+      refCommit: head,
+      behind: 3,
+      ahead: 1,
+    };
+    expect(await snapshotStaleness(repo, stale, "main")).toEqual(report);
+    expect(await runBun([CHECK, "staleness", stale, "--ref", "main", "--json"], repo)).toEqual({
+      code: 0,
+      output: `${JSON.stringify(report, null, 2)}\n`,
+    });
+    expect(await runBun([CHECK, "staleness", current], repo)).toEqual({
+      code: 0,
+      output: `snapshot ${base} committed ${committedAt}\nbehind 3, ahead 0 of HEAD at ${head}\n`,
+    });
+  });
+}, 120_000);
+
+// Kills: accepting unknown flags, a missing directory, or an option-shaped ref.
+test("snapshot checks reject malformed arguments as usage errors", async () => {
+  await inTemp(async (temp) => {
+    for (const argv of [
+      [],
+      ["reproduce"],
+      ["reproduce", temp, "--json"],
+      ["staleness"],
+      ["staleness", temp, "--ref"],
+      ["staleness", temp, "--ref", "--all"],
+      ["staleness", temp, "--json", "--json"],
+      ["compare", temp],
+    ]) {
+      const result = await runBun([CHECK, ...argv], ROOT);
+      expect(result.code, argv.join(" ")).toBe(2);
+      expect(result.output).toStartWith("usage: snapshot-check.ts");
+    }
+  });
+});
