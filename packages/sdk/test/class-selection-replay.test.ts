@@ -46,7 +46,7 @@ test("replays recorded metrics through warm-up, an OOM step-up and a return to s
     ...Array.from({ length: 10 }, () => "check-m"),
     ...Array.from({ length: 2 }, () => "check-s"),
   ]);
-  expect(chosen.map(({ reason }) => reason)).toEqual([
+  expect(chosen.map(({ reason }): string => reason)).toEqual([
     ...Array.from({ length: 4 }, () => "insufficient-data"),
     ...Array.from({ length: 3 }, () => "covered"),
     ...Array.from({ length: 6 }, () => "step-up"),

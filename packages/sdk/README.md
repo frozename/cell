@@ -18,6 +18,7 @@ The only entry point is `@cell/sdk` (`src/index.ts`). It exports runtime values 
 - **Exit interpretation.** `interpretExit`, `interpretRunner`, `isNodeTimeout`.
 - **Version.** `assertContractMatch`, `ContractMismatchError`.
 - **Archives.** `prepareArchive`.
+- **Class selection.** `createClassSelector`, an opt-in helper that chooses `acquire.class` from a workload's recent RC trailers: the smallest class of the requested kind and policy whose limits cover the window's p95 memory, CPU and run time plus headroom, stepping above a class that ran out of memory or timed out. It falls back to the requested class with too few samples, keeps a bounded window per workload and a bounded number of workloads, and never returns a class outside the requested class's kind, network policy and flavours or the caller's allow-list. See [ADR 0010](../../docs/adr/0010-select-sandbox-classes-from-rolling-p95-metrics.md).
 - **Terminal output.** `createTerminalSanitizer`, a streaming filter for child output an embedder prints to a terminal: it keeps plain text and SGR colour sequences and drops every other escape sequence.
 
 Types are exported alongside the values and are erased at runtime.
