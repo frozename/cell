@@ -42,6 +42,11 @@ interface Generation {
   readonly ino: bigint;
 }
 
+interface UnitsListed {
+  readonly fetch: boolean;
+  readonly lease: boolean;
+}
+
 type Ownership = "absent" | "ours" | "other" | "uncertain";
 
 const residueName = /^[0-9a-f]{32}$/u;
@@ -78,19 +83,19 @@ export class LinuxRetention implements LinuxDependencyRetention {
   private readonly cache: DependencyCache;
   private readonly serviceUid: bigint;
 
-  private readonly fetchUnitsListed: () => Promise<boolean>;
+  private readonly unitsListed: () => Promise<UnitsListed>;
 
-  /** `fetchUnitsListed` reports whether any fetch unit, which may still mount staging, is listed. */
+  /** `unitsListed` reports whether any fetch unit or lease unit is listed, in any state. */
   constructor(
     cache: DependencyCache,
     id: string,
     serviceUid: number,
-    fetchUnitsListed: () => Promise<boolean>,
+    unitsListed: () => Promise<UnitsListed>,
   ) {
     this.cache = cache;
     this.id = id;
     this.serviceUid = BigInt(serviceUid);
-    this.fetchUnitsListed = fetchUnitsListed;
+    this.unitsListed = unitsListed;
   }
 
   async remove(claim: DependencyRemovalClaim): Promise<"removed" | "unknown"> {
@@ -131,13 +136,14 @@ export class LinuxRetention implements LinuxDependencyRetention {
       preserved: [],
       failed: [],
     };
-    // A listed fetch unit may still have staging mounted until reclaimOrphanedUnits proves it gone.
-    const spareStaging = await this.fetchUnitsListed().catch(() => true);
-    for (const [kind, parent] of [
-      ["staging", staging],
-      ["trash", trash],
+    // A listed fetch unit may still have staging mounted until reclaimOrphanedUnits proves it gone,
+    // and a listed lease unit may still have a replaced or discarded entry in trash bind-mounted.
+    const listed = await this.unitsListed().catch(() => ({ fetch: true, lease: true }));
+    for (const [kind, parent, spared] of [
+      ["staging", staging, listed.fetch],
+      ["trash", trash, listed.lease],
     ] as const) {
-      const sweep = { kind, parent, cutoffMs, dryRun, spared: kind === "staging" && spareStaging };
+      const sweep = { kind, parent, cutoffMs, dryRun, spared };
       if (await this.sweepParent(sweep, report)) await this.cache.syncDirectory(parent);
     }
     return report;

@@ -28,9 +28,9 @@ import {
   FetchRemovalUnproven,
   fetchSettings,
   FetchUnit,
-  fetchUnitsListed,
   type OrphanFetchRemoval,
   sweepDependencyFetchContainers,
+  unitsListed,
 } from "./fetch-unit.js";
 import { text } from "./validation.js";
 
@@ -131,7 +131,7 @@ export class LinuxDependencies {
       this.owner === undefined
         ? undefined
         : new LinuxRetention(this.cache, this.owner, options.serviceUid, () =>
-            fetchUnitsListed(commands),
+            unitsListed(commands),
           );
     this.registry = configuredRegistry(options.registry);
     this.fetcher = options.dependencyFetcher;
@@ -312,7 +312,10 @@ export class LinuxDependencies {
     result: Extract<FillOutcome, { ok: true }>,
   ): Promise<FillOutcome> {
     if (this.owner === undefined) return result;
-    const generation = await this.cache.generation(tuple, result.manifestSha256);
+    // The entry is already published, so a failure to name it leaves the fill successful.
+    const generation = await this.cache
+      .generation(tuple, result.manifestSha256)
+      .catch(() => undefined);
     return generation === undefined
       ? result
       : { ...result, publication: { owner: this.owner, generation } };
