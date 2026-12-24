@@ -1,0 +1,339 @@
+import { expect, test } from "bun:test";
+
+import {
+  DEFAULT_GIT_IMPORT_LIMITS,
+  type GitImportLimits,
+  GitImportRefusal,
+} from "#linux-git-bundle";
+import {
+  type GitObject,
+  importedEntries,
+  isProtectedComponent,
+  parseObjectBatch,
+  treeRows,
+} from "#linux-git-tree";
+
+import { bytes, concat } from "./git-fixture.js";
+
+const oid = (char: string): string => char.repeat(40);
+const head = oid("c");
+const root = oid("d");
+
+type Raw = readonly [mode: string, name: string | Uint8Array, oid: string];
+
+function rawTree(entries: readonly Raw[]): Uint8Array {
+  return concat(
+    ...entries.map(([mode, name, id]) =>
+      concat(
+        bytes(`${mode} `),
+        typeof name === "string" ? bytes(name) : name,
+        new Uint8Array([0]),
+        Uint8Array.from(Buffer.from(id, "hex")),
+      ),
+    ),
+  );
+}
+
+function store(
+  entries: readonly Raw[],
+  extra: readonly (readonly [string, GitObject])[] = [],
+): Map<string, GitObject> {
+  return new Map<string, GitObject>([
+    [head, { type: "commit", data: bytes(`tree ${root}\nauthor x\n\nmsg\n`) }],
+    [root, { type: "tree", data: rawTree(entries) }],
+    [oid("1"), { type: "blob", data: bytes("hello") }],
+    ...extra,
+  ]);
+}
+
+function refusal(run: () => unknown): string {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof GitImportRefusal) return error.reason;
+    throw error;
+  }
+  return "accepted";
+}
+
+function walk(
+  entries: readonly Raw[],
+  extra: readonly (readonly [string, GitObject])[] = [],
+  limits: Partial<GitImportLimits> = {},
+): string {
+  return refusal(() =>
+    treeRows(store(entries, extra), head, "sha1", { ...DEFAULT_GIT_IMPORT_LIMITS, ...limits }),
+  );
+}
+
+// Kills: mapping a raw mode to the wrong kind, dropping a nested row, or misreading a blob size.
+test("regular, executable, link and nested tree rows walk in tree order", () => {
+  const sub = oid("2");
+  const objects = store(
+    [
+      ["100644", "a", oid("1")],
+      ["100755", "b", oid("1")],
+      ["120000", "c", oid("1")],
+      ["40000", "d", sub],
+    ],
+    [[sub, { type: "tree", data: rawTree([["100644", "e", oid("1")]]) }]],
+  );
+  expect(treeRows(objects, head, "sha1", DEFAULT_GIT_IMPORT_LIMITS)).toEqual([
+    { path: "a", kind: "file", oid: oid("1"), size: 5 },
+    { path: "b", kind: "executable", oid: oid("1"), size: 5 },
+    { path: "c", kind: "symlink", oid: oid("1"), size: 5 },
+    { path: "d", kind: "directory", oid: sub, size: 0 },
+    { path: "d/e", kind: "file", oid: oid("1"), size: 5 },
+  ]);
+});
+
+// Kills: accepting a gitlink, canonicalising a mode the way `git ls-tree` prints it, or reading
+// the mode allowlist through an inherited Object.prototype key.
+test.each([
+  "160000",
+  "100664",
+  "100600",
+  "120755",
+  "040000",
+  "40755",
+  "644",
+  "constructor",
+  "__proto__",
+  "toString",
+  "hasOwnProperty",
+  "valueOf",
+])("raw mode %s is refused", (mode) => {
+  expect(walk([[mode, "x", oid("1")]])).toBe("unsafe-entry");
+});
+
+// Kills: letting a traversal, separator, control-character or protected path through.
+test.each([
+  ["..", "unsafe-entry"],
+  [".", "unsafe-entry"],
+  ["", "unsafe-entry"],
+  ["a/b", "unsafe-entry"],
+  ["a\\b", "unsafe-entry"],
+  ["a\u0007b", "unsafe-entry"],
+  ["a\u0085b", "unsafe-entry"],
+  [".git", "denied-path"],
+  [".GIT", "denied-path"],
+  ["node_modules", "denied-path"],
+  [".gitmodules", "denied-path"],
+  ["id_rsa", "denied-path"],
+])("entry %j is refused as %s", (name, reason) => {
+  expect(walk([["100644", name, oid("1")]])).toBe(reason);
+});
+
+// Kills: decoding names lossily, so invalid UTF-8 would be replaced rather than refused.
+test("a non-UTF-8 name is refused", () => {
+  expect(walk([["100644", new Uint8Array([0x61, 0xc0, 0x80]), oid("1")]])).toBe("unsafe-entry");
+});
+
+// Kills: applying the credential filename rule to directories, which the contract exempts.
+test("a directory with a denied file basename is allowed", () => {
+  const sub = oid("2");
+  expect(walk([["40000", ".env", sub]], [[sub, { type: "tree", data: new Uint8Array() }]])).toBe(
+    "accepted",
+  );
+});
+
+// Kills: accepting two entries for one path, which a checkout would silently collapse.
+test("a duplicate entry is refused", () => {
+  expect(
+    walk([
+      ["100644", "a", oid("1")],
+      ["100644", "a", oid("1")],
+    ]),
+  ).toBe("unsafe-entry");
+});
+
+// Kills: trusting an entry's mode without checking the object it names, or a missing object.
+test("entries must name objects of their own type", () => {
+  expect(walk([["40000", "d", oid("1")]])).toBe("integrity");
+  expect(walk([["100644", "a", oid("9")]])).toBe("integrity");
+  expect(refusal(() => treeRows(new Map(), head, "sha1", DEFAULT_GIT_IMPORT_LIMITS))).toBe(
+    "integrity",
+  );
+});
+
+// Kills: comparing `.git` exactly, missing the spellings HFS+ and NTFS resolve to it.
+test.each([
+  ".git",
+  ".GIT",
+  ".g‌it",
+  ".git.",
+  ".git ",
+  "GIT~1",
+  ".git::$INDEX_ALLOCATION",
+  "Node_Modules",
+  "GITMOD~1",
+  "gitmod~4",
+  "GI7EBA~1",
+  "gi7eb~12",
+  "gi7eba~9. ",
+])("%j is a protected component", (component) => {
+  expect(isProtectedComponent(component)).toBe(true);
+});
+
+// Kills: protecting components that only contain `.git` as a substring.
+test.each([".github", "git", ".gitignore", "a.git", "node_modules2", ".gitmodulesx", "gi7ebb~1"])(
+  "%j is not protected",
+  (component) => {
+    expect(isProtectedComponent(component)).toBe(false);
+  },
+);
+
+// Kills: skipping the entry, per-blob, expanded-byte or path-length bounds.
+test("walk bounds refuse oversized trees", () => {
+  const entries: Raw[] = [
+    ["100644", "a", oid("1")],
+    ["100644", "b", oid("1")],
+  ];
+  expect(walk(entries, [], { maxEntries: 1 })).toBe("oversized");
+  expect(walk(entries, [], { maxBlobBytes: 4 })).toBe("oversized");
+  expect(walk(entries, [], { maxExpandedBytes: 9 })).toBe("oversized");
+  expect(walk(entries, [], { maxPathBytes: 0 })).toBe("unsafe-entry");
+  expect(walk(entries)).toBe("accepted");
+});
+
+// Kills: walking a repeated subtree without counting each occurrence against the entry bound.
+test("a subtree repeated through nesting is bounded", () => {
+  const extra: (readonly [string, GitObject])[] = [];
+  let child = oid("1");
+  let mode = "100644";
+  for (const level of ["2", "3", "4", "5", "6", "7", "8"]) {
+    extra.push([
+      oid(level),
+      {
+        type: "tree",
+        data: rawTree([
+          [mode, "x", child],
+          [mode, "y", child],
+        ]),
+      },
+    ]);
+    child = oid(level);
+    mode = "40000";
+  }
+  expect(walk([["40000", "t", child]], extra, { maxEntries: 200 })).toBe("oversized");
+});
+
+// Kills: accepting a truncated raw tree or a commit without a tree line.
+test("malformed raw objects fail integrity", () => {
+  const truncated = rawTree([["100644", "a", oid("1")]]).subarray(0, 10);
+  expect(
+    refusal(() =>
+      treeRows(
+        new Map([...store([]), [root, { type: "tree", data: truncated }]]),
+        head,
+        "sha1",
+        DEFAULT_GIT_IMPORT_LIMITS,
+      ),
+    ),
+  ).toBe("integrity");
+  const commit = new Map([...store([]), [head, { type: "commit", data: bytes("parent x\n") }]]);
+  expect(refusal(() => treeRows(commit, head, "sha1", DEFAULT_GIT_IMPORT_LIMITS))).toBe(
+    "integrity",
+  );
+});
+
+// Kills: reading an object batch past a missing object or an unterminated body.
+test("object batches parse exactly and refuse missing objects", () => {
+  const good = bytes(`${oid("1")} blob 3\nabc\n${oid("2")} tree 0\n\n`);
+  const parsed = parseObjectBatch(good, "sha1");
+  expect(parsed.get(oid("1"))?.type).toBe("blob");
+  expect([...(parsed.get(oid("1"))?.data ?? [])]).toEqual([...bytes("abc")]);
+  expect(refusal(() => parseObjectBatch(bytes(`${oid("1")} missing\n`), "sha1"))).toBe("integrity");
+  expect(refusal(() => parseObjectBatch(bytes(`${oid("1")} blob 3\nabcd`), "sha1"))).toBe(
+    "integrity",
+  );
+  expect(refusal(() => parseObjectBatch(bytes(`${oid("1")} tag 0\n\n`), "sha1"))).toBe("integrity");
+});
+
+// Kills: copying every object out of the batch, which holds a second copy of the output in memory.
+test("parsed objects share the batch output rather than copying it", () => {
+  const batch = bytes(`${oid("1")} blob 3\nabc\n`);
+  expect(parseObjectBatch(batch, "sha1").get(oid("1"))?.data.buffer).toBe(batch.buffer);
+});
+
+function linkEntries(links: readonly (readonly [string, string])[]): string {
+  const objects = new Map<string, GitObject>();
+  const rows = links.map(([path, link], index) => {
+    const id = oid(String(index));
+    objects.set(id, { type: "blob", data: bytes(link) });
+    return { path, kind: "symlink" as const, oid: id, size: bytes(link).byteLength };
+  });
+  return refusal(() => importedEntries(rows, objects));
+}
+
+// Kills: checking each link lexically alone, missing an escape through another link.
+test.each([
+  [[["l", "../x"]], "unsafe-entry"],
+  [[["l", "/etc"]], "unsafe-entry"],
+  [
+    [
+      ["d", "."],
+      ["e", "d/.."],
+    ],
+    "unsafe-entry",
+  ],
+  [
+    [
+      ["a", "b"],
+      ["b", "a"],
+    ],
+    "unsafe-entry",
+  ],
+  [[["l", "sub/.git/hooks"]], "unsafe-entry"],
+  [[["l", "x\u0001"]], "unsafe-entry"],
+  [[["l", "x\\y"]], "unsafe-entry"],
+  [[["l", ""]], "unsafe-entry"],
+  [
+    [
+      ["d", "sub"],
+      ["l", "d/../x"],
+    ],
+    "accepted",
+  ],
+  [[["s/l", "../x"]], "accepted"],
+] as const)("links %j resolve to %s", (links, reason) => {
+  expect(linkEntries(links)).toBe(reason);
+});
+
+// Kills: dropping the credential scan of file content or link targets.
+test("credential content is refused in files and links", () => {
+  const secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+  expect(linkEntries([["l", secret]])).toBe("secret-content");
+  const data = bytes(`token=${secret}\n`);
+  const rows = [{ path: "a", kind: "file" as const, oid: oid("1"), size: data.byteLength }];
+  const objects = new Map([[oid("1"), { type: "blob", data }]]);
+  expect(refusal(() => importedEntries(rows, objects))).toBe("secret-content");
+});
+
+// Kills: trusting the row size instead of the blob actually returned.
+test("a blob whose size differs from its row fails integrity", () => {
+  const rows = [{ path: "a", kind: "file" as const, oid: oid("1"), size: 4 }];
+  expect(
+    refusal(() =>
+      importedEntries(rows, new Map([[oid("1"), { type: "blob", data: bytes("abc") }]])),
+    ),
+  ).toBe("integrity");
+  expect(refusal(() => importedEntries(rows, new Map()))).toBe("integrity");
+});
+
+function deepLinks(count: number): string {
+  const dir = Array.from({ length: 900 }, () => "d").join("/");
+  const target = Array.from({ length: 2040 }, () => "x").join("/");
+  return linkEntries(
+    Array.from({ length: count }, (_, index) => [`${dir}/l${String(index)}`, target]),
+  );
+}
+
+// Kills: link resolution without a total work bound, or re-joining the resolved path on every
+// component, so a small pack of deep links holds the host's event loop for minutes.
+test("link resolution work is bounded across the whole tree", () => {
+  const started = performance.now();
+  expect(deepLinks(1000)).toBe("accepted");
+  expect(deepLinks(2500)).toBe("oversized");
+  expect(performance.now() - started).toBeLessThan(5000);
+}, 10_000);
