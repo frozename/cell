@@ -105,7 +105,9 @@ async function operate(
   return activity.signal.aborted ? failure(errors.lease_invalid) : result;
 }
 
-function observe(input: HandleDataPlaneInput, counter: "syncRejects" | "decodeGuardTrips"): void {
+type Counter = Parameters<NonNullable<HandleDataPlaneInput["deps"]["observeRejection"]>>[0];
+
+function observe(input: HandleDataPlaneInput, counter: Counter): void {
   try {
     input.deps.observeRejection?.(counter);
   } catch {
@@ -133,8 +135,8 @@ type Reservation = { readonly release: () => void } | { readonly refused: Outcom
 
 // Refuse on cheap local state before any body byte is buffered or any budget is held.
 function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Authorized): Reservation {
-  if (args.verb !== "sync-apply") return { release: () => undefined };
-  const { exclusive, requiresReady } = workspacePolicy["sync-apply"];
+  if (args.verb !== "sync-apply" && args.verb !== "git-in") return { release: () => undefined };
+  const { exclusive, requiresReady } = workspacePolicy[args.verb];
   const early = input.deps.leaseStore.precheck(
     {
       leaseId: auth.lease.id,
@@ -142,7 +144,7 @@ function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Author
       exclusive,
       requiresReadyWorkspace: requiresReady,
     },
-    args.args.planId,
+    args.verb === "sync-apply" ? args.args.planId : undefined,
   );
   if (early !== undefined) return { refused: failure(errors[early]) };
   const release = reserveSyncBody(
@@ -165,9 +167,15 @@ async function dispatch(
     observe(input, "decodeGuardTrips");
     return failure(errors.header);
   }
-  const sync = parsed.header.verb === "sync-plan" || parsed.header.verb === "sync-apply";
+  const { verb } = parsed.header;
+  const counter =
+    verb === "sync-plan" || verb === "sync-apply"
+      ? "syncRejects"
+      : verb === "git-in"
+        ? "gitInRejects"
+        : undefined;
   function observed(outcome: Outcome): Outcome {
-    if (sync && isRejection(outcome)) observe(input, "syncRejects");
+    if (counter !== undefined && isRejection(outcome)) observe(input, counter);
     return outcome;
   }
   const auth = authorize(input, parsed.header);

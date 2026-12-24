@@ -1,5 +1,7 @@
 import {
   GcRequestSchema,
+  type GitInRequest,
+  GitInRequestSchema,
   HelloRequestSchema,
   MAX_TRANSFER_BYTES,
   parseExecWireArgs,
@@ -26,7 +28,8 @@ export type ParsedArgs =
   | { verb: "sync-plan"; args: { manifest: unknown[] } }
   | Extract<DataPlaneStructuredRequest, { verb: "prepare" }>
   | DataPlaneExecRequest
-  | { verb: "sync-apply"; args: SyncApply["args"]; archive: ArchiveReader | undefined };
+  | { verb: "sync-apply"; args: SyncApply["args"]; archive: ArchiveReader | undefined }
+  | { verb: "git-in"; args: GitInRequest["args"]; body: Uint8Array | undefined };
 
 type Failure = "reject" | "quota";
 const maxInlineBytes = 1024 * 1024;
@@ -81,6 +84,7 @@ export function exceedsCurrentLimits(args: ParsedArgs, lease: DataPlaneLease): b
     case "sync-plan":
       return manifestBytes(args.args.manifest) > transferLimit(lease);
     case "sync-apply":
+    case "git-in":
       return args.args.bytes > transferLimit(lease);
     case "gc":
     case "hello":
@@ -126,6 +130,14 @@ function syncArgs(
   return parsed.bytes > transferLimit(lease) ? "quota" : { verb, args: parsed, archive: undefined };
 }
 
+function gitInArgs(args: unknown, lease: DataPlaneLease): ParsedArgs | Failure {
+  const parsed = GitInRequestSchema.shape.args.safeParse(args);
+  if (!parsed.success) return "reject";
+  return parsed.data.bytes > transferLimit(lease)
+    ? "quota"
+    : { verb: "git-in", args: parsed.data, body: undefined };
+}
+
 function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failure {
   const { verb, args } = header;
   switch (verb) {
@@ -154,9 +166,10 @@ function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failu
       const parsed = SignalRequestSchema.shape.args.safeParse(args);
       return parsed.success ? { verb, args: parsed.data } : "reject";
     }
+    case "git-in":
+      return gitInArgs(args, lease);
     case "attach":
     case "fs":
-    case "git-in":
     case "sync-out":
       return "reject";
   }
@@ -195,10 +208,13 @@ export async function validateBody(
 ): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota"> {
   let body: Uint8Array | undefined;
   try {
-    body = await pipe.body(args.verb === "sync-apply" ? args.args.bytes : 0);
+    body = await pipe.body(
+      args.verb === "sync-apply" || args.verb === "git-in" ? args.args.bytes : 0,
+    );
   } catch (error) {
     return error instanceof ReadDeadlineExceeded ? "bodyTimeout" : "reject";
   }
   if (body === undefined) return "reject";
+  if (args.verb === "git-in") return { ...args, body };
   return args.verb === "sync-apply" ? await inspectArchive(args, body, lease) : args;
 }

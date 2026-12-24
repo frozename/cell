@@ -22,6 +22,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "exec",
   "run",
   "signal",
+  "git-in",
   "gc",
 ]);
 
@@ -29,6 +30,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
 function implementedFor(verb: DataPlaneVerb, runtime: LeaseRuntime | undefined): boolean {
   if (verb === "prepare") return runtime?.canPrepare() === true;
   if (verb === "signal") return runtime?.canSignal() === true;
+  if (verb === "git-in") return runtime?.canGitIn() === true;
   return implemented.has(verb);
 }
 
@@ -144,6 +146,7 @@ export function createLeaseStoreAdapter(
       const { leaseId: id, exclusive, requiresReadyWorkspace: requiresReady } = operation;
       if (closing.aborted || unavailable({ id, requiresReady, exclusive }, registry, activities))
         return "unavailable";
+      if (planId === undefined) return undefined;
       return registry.get(id)?.hasSyncPlan(planId) === true ? undefined : "reject";
     },
     begin,

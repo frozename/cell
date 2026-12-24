@@ -202,3 +202,13 @@ test("git-in is not implemented for a unit without an importer", async () => {
     });
   });
 });
+
+// Kills: a readiness probe that still drops terminal classes once git-in provisions them.
+test("a node offering only a terminal class is ready once git-in is on", async () => {
+  await withService({}, async (f) => {
+    expect(await f.service.health()).toMatchObject({ ready: false });
+  });
+  await withService({ gitIn: "on" }, async (f) => {
+    expect(await f.service.health()).toEqual({ live: true, ready: true });
+  });
+});

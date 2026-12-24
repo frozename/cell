@@ -13,20 +13,29 @@ import { invalidConfiguration } from "../node-service-error.js";
 import { resolveLeaseRetentionDays } from "../retention.js";
 import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
-import { createHealth, provisionableBackend } from "./health.js";
+import { createHealth, type NodeHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
 import { createObservations } from "./observations.js";
 import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
 import { unitInventory } from "./unit-inventory.js";
 import { parseWorkspaceReuse } from "./workspace-provision.js";
 
-function serviceAdmission(deps: NodeServiceDependencies): ControlPlaneDependencies["admission"] {
+function parseGitIn(value: unknown): boolean {
+  if (value === undefined || value === "off") return false;
+  if (value === "on") return true;
+  throw invalidConfiguration("Invalid git-in mode");
+}
+
+function serviceAdmission(
+  deps: NodeServiceDependencies,
+  gitIn: boolean,
+): ControlPlaneDependencies["admission"] {
   return {
     ...deps.admission,
     catalogue(): AdmissionCatalogue {
       const catalogue = deps.admission.catalogue();
       const classes = catalogue.classes.flatMap<AdmissionCatalogue["classes"][number]>((item) => {
-        if (!canProvision(item.kind)) return [];
+        if (!canProvision(item.kind, gitIn)) return [];
         const [first, ...rest] = item.flavours.filter((flavour) =>
           provisionableBackend(deps.resolveBackend(flavour, item.id)),
         );
@@ -220,13 +229,31 @@ async function recoverServiceState(
   }
 }
 
+function serviceHealth(
+  deps: NodeServiceDependencies,
+  catalogue: () => AdmissionCatalogue,
+  closed: AbortSignal,
+  store: LeaseStore,
+): () => Promise<NodeHealth> {
+  // createNodeService has already refused an invalid git-in mode.
+  return createHealth(
+    catalogue,
+    deps.resolveBackend.bind(deps),
+    closed,
+    store.probeState.bind(store),
+    {
+      gitIn: deps.gitIn === "on",
+    },
+  );
+}
+
 /** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
   const retentionDays = resolveLeaseRetentionDays(deps.leaseRetentionDays);
   const closing = new AbortController();
   const activities = new Activities();
-  const admission = serviceAdmission(deps);
+  const admission = serviceAdmission(deps, parseGitIn(deps.gitIn));
   const now = deps.epochSeconds ?? currentEpochSeconds;
   const { createSettleS, inventoryTimeoutMs } = inventoryLimits(deps);
   const { logger, observations, stateOpened, store } = openObservedStore(deps, now);
@@ -319,12 +346,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
         },
       },
       snapshot: () => observations.snapshot(),
-      health: createHealth(
-        () => catalogue.get(),
-        deps.resolveBackend.bind(deps),
-        controlClosed,
-        store.probeState.bind(store),
-      ),
+      health: serviceHealth(deps, () => catalogue.get(), controlClosed, store),
       async handle(input): Promise<number> {
         const done = observations.start("request");
         try {

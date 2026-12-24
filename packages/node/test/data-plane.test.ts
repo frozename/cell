@@ -131,8 +131,8 @@ test("signed, live and maintenance grants precede implementation and arguments",
     }),
   ])
     expect(codeOf(result)).toBe("reject");
-  for (const verb of ["attach", "git-in", "sync-out", "fs"] as const) {
-    const kind = verb === "git-in" || verb === "sync-out" ? "terminal" : "check";
+  for (const verb of ["attach", "sync-out", "fs"] as const) {
+    const kind = verb === "sync-out" ? "terminal" : "check";
     const supportedGrant = verb !== "attach" && verb !== "fs";
     const signed = token({ kind, verbs: [supportedGrant ? verb : "probe"] });
     const args = [encode(line(verb, null, signed)), encode("unread")];

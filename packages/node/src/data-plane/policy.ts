@@ -3,6 +3,7 @@ import {
   DATA_PLANE_PROTOCOL,
   type DataPlaneVerb,
   GcResponseSchema,
+  GitInResponseSchema,
   hasNoCredentialContent,
   HelloResponseSchema,
   PrepareResponseSchema,
@@ -41,6 +42,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "run",
   "signal",
   "prepare",
+  "git-in",
   "gc",
 ]);
 
@@ -156,6 +158,7 @@ const replySchemas = {
   "sync-apply": SyncApplyResponseSchema,
   prepare: PrepareResponseSchema,
   gc: GcResponseSchema,
+  "git-in": GitInResponseSchema,
 };
 
 async function structured(
@@ -209,5 +212,13 @@ export async function applyPolicy(input: {
     }
     case "gc":
       return await structured({ verb: args.verb, args: {} }, context, handlers);
+    case "git-in":
+      return args.body === undefined
+        ? failure(errors.reject)
+        : await structured(
+            { verb: args.verb, args: args.args, body: args.body },
+            context,
+            handlers,
+          );
   }
 }
