@@ -113,6 +113,27 @@ test("the container is networkless, read-only, hookless and config-isolated", ()
   expect(GIT_IMPORT_ENVIRONMENT).toContain(`GIT_CONFIG_COUNT=${String(pairs.size)}`);
 });
 
+// Kills: a --tmpfs option Podman 4.9.3 refuses (nr_inodes= exits 125 before the container starts,
+// so every import reports unavailable), or a scratch mount that loses its size cap or hardening.
+test("the scratch tmpfs carries only options Podman 4.9.3 accepts for --tmpfs", () => {
+  const argv = gitImportArgv({
+    name: "cell-git-import-x",
+    image,
+    bundle: { format: "sha1", head: "a".repeat(40), pack: new Uint8Array(10) },
+    resources: { memGiB: 1, cpuPct: 100, pids: 64 },
+  });
+  const specs = argv.filter((_, index) => argv[index - 1] === "--tmpfs");
+  expect(specs).toHaveLength(1);
+  const [destination, options] = (specs[0] ?? "").split(":");
+  expect(destination).toBe("/import");
+  const list = (options ?? "").split(",");
+  const accepted = /^(?:rw|nosuid|nodev|noexec|mode=[0-7]{3,4}|size=\d+)$/;
+  expect(list.filter((option) => !accepted.test(option))).toEqual([]);
+  for (const option of ["rw", "nosuid", "nodev", "noexec", "mode=1777"])
+    expect(list).toContain(option);
+  expect(list.filter((option) => /^size=[1-9]\d*$/.test(option))).toHaveLength(1);
+});
+
 // Kills: running Podman for a bundle the host parser already refuses.
 test("a header refusal never starts a container", async () => {
   const before = (await podman.calls()).length;
