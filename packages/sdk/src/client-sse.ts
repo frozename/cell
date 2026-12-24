@@ -9,16 +9,28 @@ export type SseFrame = {
 
 const LF = 0x0a;
 const CR = 0x0d;
-const empty = new Uint8Array(0);
+const BOM = "\uFEFF";
 
-type Lines = { pending: Uint8Array; skipLf: boolean; frameBytes: number; readonly max: number };
+type Lines = {
+  readonly pending: Uint8Array[];
+  pendingBytes: number;
+  skipLf: boolean;
+  started: boolean;
+  frameBytes: number;
+  readonly max: number;
+};
 type Building = { event?: string; id?: string; data?: string[]; fields: number };
 
-function concat(head: Uint8Array, tail: Uint8Array): Uint8Array {
-  if (head.length === 0) return tail.slice();
-  const joined = new Uint8Array(head.length + tail.length);
-  joined.set(head);
-  joined.set(tail, head.length);
+// Parts of an unfinished line are kept apart and joined once, so a long line costs linear time.
+function takeLine(lines: Lines, tail: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(lines.pendingBytes + tail.length);
+  let offset = 0;
+  for (const part of [...lines.pending, tail]) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  lines.pending.length = 0;
+  lines.pendingBytes = 0;
   return joined;
 }
 
@@ -39,15 +51,16 @@ function* splitLines(lines: Lines, chunk: Uint8Array): Generator<Uint8Array> {
       }
     }
     if (byte !== LF && byte !== CR) continue;
-    const line = concat(lines.pending, chunk.subarray(start, index));
-    lines.pending = empty;
+    const line = takeLine(lines, chunk.subarray(start, index));
     lines.skipLf = byte === CR;
     start = index + 1;
     charge(lines, line.length + 1);
     yield line;
   }
-  lines.pending = concat(lines.pending, chunk.subarray(start));
-  if (lines.frameBytes + lines.pending.length > lines.max) throw new DeferError("transport");
+  const rest = chunk.slice(start);
+  lines.pending.push(rest);
+  lines.pendingBytes += rest.length;
+  if (lines.frameBytes + lines.pendingBytes > lines.max) throw new DeferError("transport");
 }
 
 function setOnce(frame: Building, name: "event" | "id", value: string): void {
@@ -78,6 +91,25 @@ function applyField(frame: Building, line: string): void {
   frame.fields++;
 }
 
+function decodeLine(decoder: TextDecoder, lines: Lines, bytes: Uint8Array): string {
+  let line: string;
+  try {
+    line = decoder.decode(bytes);
+  } catch {
+    throw new DeferError("transport");
+  }
+  // The SSE grammar strips one byte order mark at the start of the stream, and only there.
+  const first = !lines.started;
+  lines.started = true;
+  return first && line.startsWith(BOM) ? line.slice(BOM.length) : line;
+}
+
+function dispatched(frame: Building): SseFrame {
+  // An empty event value means the default type, which this profile reads as no event field.
+  const event = frame.event === "" ? undefined : frame.event;
+  return { event, id: frame.id, data: frame.data?.join("\n") };
+}
+
 /**
  * Decode an SSE byte stream into frames. Each frame, including its unfinished line, is capped at
  * `maxFrameBytes`. A trailing frame without its blank line is discarded, as the SSE grammar says.
@@ -87,23 +119,25 @@ export async function* sseFrames(
   maxFrameBytes: number,
 ): AsyncGenerator<SseFrame, void, undefined> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const lines: Lines = { pending: empty, skipLf: false, frameBytes: 0, max: maxFrameBytes };
+  const lines: Lines = {
+    pending: [],
+    pendingBytes: 0,
+    skipLf: false,
+    started: false,
+    frameBytes: 0,
+    max: maxFrameBytes,
+  };
   let frame: Building = { fields: 0 };
   for await (const chunk of chunks) {
     for (const bytes of splitLines(lines, chunk)) {
-      let line: string;
-      try {
-        line = decoder.decode(bytes);
-      } catch {
-        throw new DeferError("transport");
-      }
+      const line = decodeLine(decoder, lines, bytes);
       if (line !== "") {
         applyField(frame, line);
         continue;
       }
       lines.frameBytes = 0;
       if (frame.fields === 0) continue;
-      yield { event: frame.event, id: frame.id, data: frame.data?.join("\n") };
+      yield dispatched(frame);
       frame = { fields: 0 };
     }
   }
