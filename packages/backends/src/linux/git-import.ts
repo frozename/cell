@@ -220,7 +220,8 @@ export class GitBundleImporter {
       await this.remove(name);
       return { ok: false, reason: "unavailable" };
     }
-    if (result.timedOut) await this.remove(name);
+    // The client stopped reading or waiting, so the container may still run: remove it.
+    if (result.timedOut || result.outputLimitReached) await this.remove(name);
     // Podman reserves 125-127 for its own failures; any other exit is the script's refusal.
     if (result.code >= 125 && result.code <= 127 && !result.timedOut)
       return { ok: false, reason: "unavailable" };
