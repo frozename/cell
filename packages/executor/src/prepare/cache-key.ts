@@ -40,7 +40,10 @@ export function derivePrepareNamespace(client: string, kind: SandboxKind): strin
   return hash.digest("hex");
 }
 
-function appendFields(hash: ReturnType<typeof createHash>, fields: readonly Uint8Array[]): void {
+export function appendFields(
+  hash: ReturnType<typeof createHash>,
+  fields: readonly Uint8Array[],
+): void {
   const length = Buffer.alloc(8);
   for (const field of fields) {
     length.writeBigUInt64BE(BigInt(field.byteLength));
