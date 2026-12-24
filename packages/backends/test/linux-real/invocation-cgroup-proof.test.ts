@@ -42,8 +42,14 @@ const WITNESS = `
   kill -0 "$survivor"
   # A process the payload did not scrub still carries the marker, so the matcher has a signal.
   tr '\\0' '\\n' < /proc/self/environ | grep -q '^SANDBOX_INVOCATION=' || exit 10
-  if tr '\\0' '\\n' < "/proc/$survivor/environ" | grep -q '^SANDBOX_INVOCATION='; then exit 11; fi
-  if tr '\\0' '\\n' < "/proc/$survivor/cmdline" | grep -q 'cell-'; then exit 12; fi
+  # Each file is read before it is searched: a read that fails or returns nothing must fail the
+  # witness, not pass it as "marker absent".
+  environ=$(tr '\\0' '\\n' < "/proc/$survivor/environ")
+  [ -n "$environ" ] || exit 14
+  cmdline=$(tr '\\0' '\\n' < "/proc/$survivor/cmdline")
+  [ -n "$cmdline" ] || exit 15
+  if printf '%s\\n' "$environ" | grep -q '^SANDBOX_INVOCATION='; then exit 11; fi
+  if printf '%s\\n' "$cmdline" | grep -q 'cell-'; then exit 12; fi
   set -- $(sed 's/.*) //' "/proc/$survivor/stat")
   [ "$4" = "$survivor" ] || exit 13
   IFS= read -r group < "/proc/$survivor/cgroup"
