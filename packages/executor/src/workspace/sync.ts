@@ -34,7 +34,7 @@ import {
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
-export type { ContentBlob, ContentPin, WorkspaceContentStore } from "./content.js";
+export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
   SyncLeaseInvalid,
   SyncPreempted,
@@ -428,9 +428,21 @@ export class WorkspaceSync {
     return entries;
   }
 
-  // The store is a transfer saving: a failure here must not undo the published snapshot. It runs
-  // after the busy window, so hashing and writing a large upload holds off no plan. A newer apply
-  // or an invalidation meanwhile owns the retained set, so a stale record only stores bytes.
+  // The store is a transfer saving: a failure here must not undo the published snapshot. Runs in
+  // the busy window before the plan's pin is released, so the blobs the store supplied pass from
+  // the pin to the workspace holder with no moment in which nothing holds them.
+  private retainPublished(manifest: readonly ManifestEntry[]): void {
+    try {
+      this.content?.retain(manifestBlobs(manifest));
+    } catch {
+      return;
+    }
+  }
+
+  // Hashing and writing a large upload runs after the busy window, so it holds off no plan. The
+  // ingest holds its blobs until the published manifest's set is retained again with them; when a
+  // newer apply or an invalidation has meanwhile taken over the retained set, they are left
+  // collectable instead.
   private async recordContent(
     plan: Plan,
     entries: readonly ArchiveEntry[],
@@ -445,11 +457,15 @@ export class WorkspaceSync {
       const entry = planned.get(path);
       return entry?.type === "file" && size > 0 ? [{ sha256: entry.sha256, size, data }] : [];
     });
+    if (uploaded.length === 0) return;
     try {
-      if (uploaded.length > 0) await store.ingest(uploaded);
-      if (this.busy || this.generation !== generation || !this.canPublish(leaseState, signal))
-        return;
-      store.retain(manifestBlobs(plan.manifest));
+      const hold = await store.ingest(uploaded);
+      try {
+        if (this.generation === generation && this.canPublish(leaseState, signal))
+          store.retain(manifestBlobs(plan.manifest));
+      } finally {
+        hold.release();
+      }
     } catch {
       return;
     }
@@ -519,6 +535,7 @@ export class WorkspaceSync {
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
+      this.retainPublished(plan.manifest);
       return this.generation;
     } catch (error) {
       try {

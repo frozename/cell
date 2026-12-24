@@ -20,6 +20,12 @@ export interface ContentPin {
   release(): void;
 }
 
+/** Blobs an ingest stored, held against collection until release. */
+export interface ContentHold {
+  /** Idempotent. */
+  release(): void;
+}
+
 /**
  * One lease's view of its client's content store, bound to that client and kind. It must never
  * consult another client's blobs, so what it reports holding reveals nothing about anyone else.
@@ -27,8 +33,11 @@ export interface ContentPin {
 export interface WorkspaceContentStore {
   /** Find which of the blobs this client's store holds and pin them, in one atomic step. */
   pin(blobs: readonly ContentBlob[]): ContentPin;
-  /** Offer validated uploaded bytes. The store recomputes each digest and refuses a mismatch. */
-  ingest(blobs: readonly (ContentBlob & { readonly data: Uint8Array })[]): Promise<void>;
+  /**
+   * Offer validated uploaded bytes. The store recomputes each digest and refuses a mismatch. The
+   * stored blobs stay held until the returned hold is released; a failed ingest holds nothing.
+   */
+  ingest(blobs: readonly (ContentBlob & { readonly data: Uint8Array })[]): Promise<ContentHold>;
   /** Record the blobs the published workspace manifest references, replacing the earlier set. */
   retain(blobs: readonly ContentBlob[]): void;
 }
