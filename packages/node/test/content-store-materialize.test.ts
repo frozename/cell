@@ -148,12 +148,10 @@ test("a relative or unnormalized target is refused", async () => {
 
 // Kills: leaving a target whose bytes do not match the digest, or keeping the corrupt blob indexed.
 test("a materialized file that fails verification is removed and the blob dropped", async () => {
-  await using f = await contentFixture({
-    clone: async (_source, stage): Promise<void> => {
-      await writeFile(stage, bytes("alphb"));
-    },
-  });
+  await using f = await contentFixture();
   await f.store.upload("client-a", "check", alpha, alpha.data);
+  // The stored blob rots on disk after upload, so its clone carries the same wrong bytes.
+  await writeFile(blobPath(f.root, f.blobFiles()), bytes("alphb"));
   const target = join(f.root, "out");
   expect(
     await refusal(f.store.materialize("client-a", "check", alpha.sha256, target)),
