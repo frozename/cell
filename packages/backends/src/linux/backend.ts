@@ -40,7 +40,7 @@ import {
 import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { FirstUse } from "./first-use.js";
-import { InvocationBoundary } from "./invocation-boundary.js";
+import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
@@ -206,6 +206,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     const invocationBoundary = new InvocationBoundary(
       management,
       new InvocationCgroup({ ...management, ...internals.invocationProc }),
+      placementBudgetFromEnv(),
     );
     this.invocationBoundary = invocationBoundary;
     this.lifecycle = new ContainerLifecycle({
