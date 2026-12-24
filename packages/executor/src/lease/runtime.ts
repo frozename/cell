@@ -13,6 +13,7 @@ import type {
   ExecClock,
   ExecOptions,
   ExecSignal,
+  GitImportEntry,
   IsolationChild,
   IsolationLeaseOptions,
   IsolationUnit,
@@ -42,6 +43,7 @@ import {
   type WorkspacePublisher,
   WorkspaceSync,
 } from "../workspace/sync.js";
+import { gitRefusal, gitWorkspace, permitsGitIn } from "./git-in.js";
 
 type Termination = Exclude<LeaseState["state"], "active">;
 type WorkspaceOrigin =
@@ -139,11 +141,7 @@ export class LeaseRuntime {
   }
 
   canGitIn(): boolean {
-    return false;
-  }
-
-  gitIn(_input: LeaseRuntimeGitInInput): Promise<LeaseRuntimeResult<GitInResponse>> {
-    return Promise.resolve(failed(execErrors.unavailable));
+    return this.unit?.gitImport !== undefined && permitsGitIn(this.options.kind);
   }
 
   canSignal(): boolean {
@@ -241,10 +239,10 @@ export class LeaseRuntime {
     } = this.options;
     const refusal = this.inactive();
     if (refusal !== undefined) return failed(refusal);
-    if (!permitsSync(kind)) {
+    if (!permitsSync(kind) && !permitsGitIn(kind)) {
       return failed({
         ...execErrors.unavailable,
-        message: "Lease runtime requires a workspace sync kind",
+        message: "Lease runtime requires a workspace kind",
       });
     }
     if (backend.createLease === undefined) {
@@ -418,7 +416,12 @@ export class LeaseRuntime {
   syncPlan(manifest: ManifestEntry[]): Promise<LeaseRuntimeResult<SyncPlanResponse>> {
     const { sync, applier } = this;
     const refusal = this.conflict();
-    if (refusal !== undefined || sync === undefined || applier === undefined)
+    if (
+      refusal !== undefined ||
+      sync === undefined ||
+      applier === undefined ||
+      !permitsSync(this.options.kind)
+    )
       return Promise.resolve(failed(refusal ?? execErrors.unavailable));
     return this.run(async () => {
       try {
@@ -478,18 +481,13 @@ export class LeaseRuntime {
   ): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
     const { sync } = this;
     const refusal = this.conflict();
-    if (refusal !== undefined || sync === undefined) {
+    if (refusal !== undefined || sync === undefined || !permitsSync(this.options.kind)) {
       return Promise.resolve(failed(refusal ?? execErrors.unavailable));
     }
     return this.run(async () => {
       try {
         const { planId, bytes } = input;
-        const dependencies = this.unit?.dependencies;
-        const views = dependencies?.currentViews();
-        if (views !== null && views !== undefined && views.members.length > 0) {
-          await dependencies?.expose(null);
-          this.options.dependencyCache?.store.setView(this.options.leaseId, null);
-        }
+        await this.detachDependencyViews();
         const reply = await sync.apply(
           this.options.leaseId,
           this.leaseState,
@@ -506,6 +504,74 @@ export class LeaseRuntime {
         return failed(this.leaseError() ?? syncError(error));
       }
     });
+  }
+
+  private async detachDependencyViews(): Promise<void> {
+    const dependencies = this.unit?.dependencies;
+    const views = dependencies?.currentViews();
+    if (views !== null && views !== undefined && views.members.length > 0) {
+      await dependencies?.expose(null);
+      this.options.dependencyCache?.store.setView(this.options.leaseId, null);
+    }
+  }
+
+  /**
+   * Imports a `git-in` bundle: the unit's hardened importer checks it and returns the head's
+   * tree, which then publishes through the same plan and apply as a client sync, so the
+   * workspace's own validation, quota and readiness fencing all apply to it.
+   */
+  gitIn(input: LeaseRuntimeGitInInput): Promise<LeaseRuntimeResult<GitInResponse>> {
+    const { sync, applier, unit } = this;
+    const gitImport = unit?.gitImport?.bind(unit);
+    const refusal = this.conflict();
+    if (
+      refusal !== undefined ||
+      sync === undefined ||
+      applier === undefined ||
+      gitImport === undefined ||
+      !permitsGitIn(this.options.kind)
+    )
+      return Promise.resolve(failed(refusal ?? execErrors.unavailable));
+    return this.run(async () => {
+      try {
+        const imported = await gitImport(input.head, input.body);
+        const before = this.leaseError();
+        if (before !== undefined) return failed(before);
+        if (!imported.ok) return failed(gitRefusal(imported.reason));
+        await this.publishImport(sync, applier, imported.entries, input.body.byteLength);
+        const ended = this.leaseError();
+        return ended === undefined ? { ok: true, reply: { head: imported.head } } : failed(ended);
+      } catch (error) {
+        if (needsRetirement(error)) this.retire("Dependency view detach could not be proven");
+        return failed(this.leaseError() ?? syncError(error));
+      }
+    });
+  }
+
+  private async publishImport(
+    sync: WorkspaceSync,
+    applier: WorkspaceApplier,
+    imported: readonly GitImportEntry[],
+    bytes: number,
+  ): Promise<void> {
+    const { manifest, archive } = gitWorkspace(imported);
+    const plan = await this.planWorkspace(sync, applier, manifest);
+    const entries = plan.need.flatMap((path) => {
+      const entry = archive.get(path);
+      return entry === undefined ? [] : [entry];
+    });
+    await this.detachDependencyViews();
+    await sync.apply(
+      this.options.leaseId,
+      this.leaseState,
+      this.lifetime.signal,
+      plan.planId,
+      bytes,
+      {
+        read: () => Promise.resolve({ bytes, entries }),
+      },
+    );
+    this.inspectedWanted = undefined;
   }
 
   /** Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. */
