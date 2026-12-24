@@ -1,4 +1,4 @@
-import type { ManifestEntry } from "@cell/contract";
+import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
 import {
   type ArchiveEntry,
@@ -268,4 +268,46 @@ test("supplied files count against the remaining workspace storage", async () =>
     ),
   ).toBeInstanceOf(SyncQuota);
   expect(installed).toEqual([]);
+});
+
+// Kills: hashing and storing uploaded bytes while the workspace is busy, so a large upload holds
+// off every plan, or a slow record of an older apply overwriting a newer apply's retained set.
+test("recording uploaded content happens after the busy window and never retains a stale set", async () => {
+  const store = fakeStore();
+  const gate = Promise.withResolvers<undefined>();
+  const started = Promise.withResolvers<undefined>();
+  const ingest = store.ingest.bind(store);
+  let ingests = 0;
+  store.ingest = async (uploaded): Promise<void> => {
+    ingests += 1;
+    if (ingests === 1) {
+      started.resolve(undefined);
+      await gate.promise;
+    }
+    await ingest(uploaded);
+  };
+  const { sync } = workspace(store);
+  const signal = new AbortController().signal;
+  const first = sync.plan(lease, active, [file("a", "alpha")]);
+  const applying = sync.apply(
+    lease,
+    active,
+    signal,
+    first.planId,
+    1024,
+    reader([archived("a", "alpha")]),
+  );
+  await started.promise;
+  const planned: { second?: SyncPlanResponse } = {};
+  expect(() => {
+    planned.second = sync.plan(lease, active, [file("b", "bravo")]);
+  }).not.toThrow();
+  const { second } = planned;
+  if (second === undefined) throw new Error("no second plan");
+  expect(second.need).toEqual(["b"]);
+  await sync.apply(lease, active, signal, second.planId, 1024, reader([archived("b", "bravo")]));
+  gate.resolve(undefined);
+  expect(await applying).toEqual({ applied: 1, bytes: 1024 });
+  expect(store.ingested).toEqual([sha(encoder.encode("bravo")), sha(encoder.encode("alpha"))]);
+  expect(store.retained).toEqual([[{ sha256: sha(encoder.encode("bravo")), size: 5 }]]);
 });
