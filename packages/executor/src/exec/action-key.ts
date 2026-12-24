@@ -21,7 +21,11 @@ export interface ActionDependencyView {
   readonly namespace: string;
   /** Lowercase hex sha256 prepare cache key, covering the lockfile, patches and registry. */
   readonly cacheKey: string;
-  /** Lowercase hex sha256 of the filled tree's manifest, as the cache store recorded it. */
+  /**
+   * Lowercase hex sha256 of the filled tree's manifest, as the cache store recorded it for the
+   * entry that was mounted. A refill that does not reproduce exactly keeps the prepare key but
+   * records a different manifest, so it never reuses a pass recorded against the earlier fill.
+   */
   readonly manifestSha256: string;
   readonly members: readonly string[];
 }
@@ -65,7 +69,14 @@ function byName<T>(left: readonly [string, T], right: readonly [string, T]): num
 function dependencyFields(view: ActionDependencyView | null): Uint8Array[] {
   if (view === null) return [count(0)];
   const members = view.members.map(text).sort((left, right) => Buffer.compare(left, right));
-  return [count(1), text(view.namespace), text(view.cacheKey), count(members.length), ...members];
+  return [
+    count(1),
+    text(view.namespace),
+    text(view.cacheKey),
+    text(view.manifestSha256),
+    count(members.length),
+    ...members,
+  ];
 }
 
 // Each list is preceded by its length so that adjacent lists cannot trade elements.
@@ -98,19 +109,28 @@ function complete(input: ActionKeyInputs): boolean {
   return (
     SHA256_HEX.test(input.inputTreeDigest) &&
     input.scope !== "" &&
-    (input.dependencies === null || SHA256_HEX.test(input.dependencies.cacheKey)) &&
+    (input.dependencies === null ||
+      (SHA256_HEX.test(input.dependencies.cacheKey) &&
+        SHA256_HEX.test(input.dependencies.manifestSha256))) &&
     [bun, imageDigest, os, arch].every((value) => value !== "") &&
     Object.values(input.limits).every((value) => value === undefined || Number.isFinite(value))
   );
 }
 
 /**
- * Derive the v1 action key of a hermetic check, or undefined when an input is missing or malformed.
- * Undefined means the result must not be looked up or recorded.
+ * Derive the v2 action key of a hermetic check, or undefined when an input is missing or malformed.
+ * Undefined means the result must not be looked up or recorded. v2 added the dependency view's
+ * recorded manifest digest.
+ *
+ * The host kernel and CPU are outside the key, as in most action caches: a check that reads /proc,
+ * runs uname or depends on CPU features is not hermetic and must not be cached. The cache is held
+ * in the memory of one executor process and is never persisted or shared between nodes, so every
+ * entry was recorded on the kernel and CPU that serve it. A kernel upgrade needs a reboot, which
+ * empties the cache; a live migration of the host to a different CPU is not detected.
  */
 export function deriveActionKey(input: ActionKeyInputs): string | undefined {
   if (!complete(input)) return undefined;
-  const hash = createHash("sha256").update("cell.exec.actionKey.v1\0");
+  const hash = createHash("sha256").update("cell.exec.actionKey.v2\0");
   appendFields(hash, fields(input));
   return hash.digest("hex");
 }

@@ -173,14 +173,17 @@ function capture(options: ExecOptions, maxBytes: number): Capture {
   };
 }
 
+// A mounted view with no recorded manifest digest is known only by its prepare inputs, which a
+// refill that does not reproduce exactly keeps, so the run is not cached.
 function dependencyView(options: ExecOptions): ActionDependencyView | null | undefined {
   const dependencies = options.unit.dependencies;
   if (dependencies === undefined) return null;
   try {
     const views = dependencies.currentViews();
-    return views === null
-      ? null
-      : { ...views, manifestSha256: views.manifestSha256 ?? "", members: [...views.members] };
+    if (views === null) return null;
+    const { namespace, cacheKey, manifestSha256, members } = views;
+    if (manifestSha256 === undefined) return undefined;
+    return { namespace, cacheKey, manifestSha256, members: [...members] };
   } catch {
     return undefined;
   }
