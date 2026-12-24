@@ -67,11 +67,14 @@ export const ACTIVE_POOL_USAGE = `SELECT COUNT(*) AS slots, TOTAL(memGiB) AS mem
 export const BIND_EXEC_VERBS = `UPDATE leases SET execVerbs = $verbs ${LIVE_LEASE}
          AND limits IS NOT NULL AND execVerbs IS NULL`;
 
-// A ready manifest of an owned, unclaimed tree survives the lease end as the
-// reuse revalidation hint; adoption, quarantine and GC reaping drop it.
-export const END_WORKSPACE = `DELETE FROM workspaces WHERE leaseId = $id AND NOT (ready = 1
-  AND EXISTS (SELECT 1 FROM leases WHERE id = $id AND state <> 'active' AND workspaceOwned = 1
-    AND movedTo IS NULL AND (tainted IS NULL OR tainted = 0)))`;
+// The last committed manifest of an owned, unclaimed tree survives the lease end
+// as the reuse revalidation hint, also when a later exec or sync left the row
+// unready: every exec fences readiness off, and revalidation recomputes the tree
+// from disk and only compares it with the hint. Adoption, quarantine and GC
+// reaping drop it.
+export const END_WORKSPACE = `DELETE FROM workspaces WHERE leaseId = $id AND NOT EXISTS (
+  SELECT 1 FROM leases WHERE id = $id AND state <> 'active' AND workspaceOwned = 1
+    AND movedTo IS NULL AND (tainted IS NULL OR tainted = 0))`;
 
 // A retained row also keeps every member view its lease bound, together with
 // any it inherited by adoption: their empty mountpoints stay on disk after the
