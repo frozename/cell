@@ -12,8 +12,10 @@ export const DEFAULT_GIT_IMPORT_CONCURRENCY = 2;
  */
 export class GitImportGate {
   private running = 0;
+  private readonly limit: number;
 
-  constructor(private readonly limit: number) {
+  constructor(limit: number) {
+    this.limit = limit;
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new Error("gitImportConcurrency must be a positive integer");
   }
