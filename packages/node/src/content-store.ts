@@ -2,7 +2,7 @@ import type { SandboxKind } from "@cell/contract";
 import type { ContentBlob } from "@cell/executor";
 
 import { deriveContentNamespace } from "@cell/executor";
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 
@@ -16,7 +16,9 @@ export type ContentRefusalCode =
   | "not-found"
   | "corrupt"
   | "invalid-target"
-  | "target-changed";
+  | "target-changed"
+  | "not-regular"
+  | "store-in-use";
 
 const REFUSALS: Record<ContentRefusalCode, string> = {
   "invalid-digest": "Content digest must be 64 lowercase hex SHA-256 characters",
@@ -26,6 +28,8 @@ const REFUSALS: Record<ContentRefusalCode, string> = {
   corrupt: "Stored content failed verification and was dropped",
   "invalid-target": "Materialization target must be a normalized absolute path",
   "target-changed": "Materialized file changed before it was verified and was removed",
+  "not-regular": "Stored content must be a regular file",
+  "store-in-use": "Content store root is already open",
 };
 
 /** A refused content operation. The message names the failure; it never echoes a value. */
@@ -39,7 +43,7 @@ export class ContentStoreRefusal extends Error {
   }
 }
 
-/** Who holds a blob. Every holder lives as long as this process: open() releases them all. */
+/** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
 export interface ContentHolder {
   readonly holder: string;
   /** Groups holders so that one call releases every hold a lease took. */
@@ -102,6 +106,23 @@ function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
   return [...unique.values()];
 }
 
+// The root's owner holds an exclusive SQLite lock on a file of its own for as long as the store is
+// open. The operating system drops the lock when the owner dies, so a crash never strands the root.
+function claimRoot(root: string): Database {
+  const lock = new Database(join(root, "content.lock"), { create: true, strict: true });
+  try {
+    lock.run("PRAGMA locking_mode = EXCLUSIVE");
+    lock.run("BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (error instanceof SQLiteError && (error.errno & 0xff) === 5) {
+      throw new ContentStoreRefusal("store-in-use");
+    }
+    throw error;
+  }
+}
+
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
@@ -117,20 +138,26 @@ interface BlobRow {
  * namespaces, nothing is deduplicated across them, and an absent digest and another client's
  * digest are refused alike. Blobs are reference counted by holder rows; collect() deletes only
  * blobs no holder references, deciding and unlinking in a crash-safe order. One process owns a
- * store root at a time and opens it once.
+ * store root at a time: open() refuses a root that another open store, in this process or any other,
+ * still owns, so startup recovery never releases a live owner's holds.
  */
 export class ClientContentStore {
   private readonly db: Database;
+  private readonly lock: Database;
   private readonly root: string;
   private readonly files: ContentFiles;
 
-  private constructor(db: Database, root: string, files: ContentFiles) {
+  private constructor(db: Database, lock: Database, root: string, files: ContentFiles) {
     this.db = db;
+    this.lock = lock;
     this.root = root;
     this.files = files;
   }
 
-  /** `files` replaces filesystem steps; only tests pass it. */
+  /**
+   * Refuses with `store-in-use` while another open store owns the root. `files` replaces
+   * filesystem steps; only tests pass it.
+   */
   static async open(
     options: { readonly root: string },
     files: Partial<ContentFiles> = {},
@@ -141,22 +168,30 @@ export class ClientContentStore {
     }
     const steps = { ...nodeContentFiles, ...files };
     await steps.makeDirectory(join(root, "blobs"));
-    const db = new Database(join(root, "content.sqlite"), { create: true, strict: true });
+    const lock = claimRoot(root);
+    let db: Database | undefined;
     try {
+      db = new Database(join(root, "content.sqlite"), { create: true, strict: true });
       db.run("PRAGMA journal_mode = WAL");
       db.run("PRAGMA busy_timeout = 5000");
       db.run(SCHEMA);
-      const store = new ClientContentStore(db, root, steps);
+      const store = new ClientContentStore(db, lock, root, steps);
       await store.recover();
       return store;
     } catch (error) {
-      db.close();
+      db?.close();
+      lock.close();
       throw error;
     }
   }
 
+  /** Closes the database and hands the root over to the next open. */
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } finally {
+      this.lock.close();
+    }
   }
 
   private namespace(client: string, kind: SandboxKind): string {
@@ -170,8 +205,9 @@ export class ClientContentStore {
     return join(this.root, "blobs", namespace, file);
   }
 
-  // Holders do not outlive the process, and an unfinished write or unlink left by a crash is
-  // finished here, before any caller can pin, so nothing is in flight.
+  // Holders do not outlive their store, and the root lock proves no other store is open, so every
+  // remaining hold is dead. An unfinished write or unlink left by a crash is finished here, before
+  // any caller can pin, so nothing is in flight.
   private async recover(): Promise<void> {
     const pending = immediate(this.db, () => {
       this.db.run("DELETE FROM content_refs");
