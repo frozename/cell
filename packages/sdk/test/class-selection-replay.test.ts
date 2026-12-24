@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 
 import { CLASSES, oom, sample } from "./class-selection-fixtures.js";
 
-const request = { kind: "check", class: "check-m" } as const;
+const request = { kind: "check", class: "check-m", requirements: {} } as const;
 
 type Step = Readonly<{ memGiB: number; cpuPct: number; runS: number; oom?: true }>;
 

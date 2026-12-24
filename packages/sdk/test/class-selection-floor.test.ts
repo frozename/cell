@@ -1,4 +1,4 @@
-import type { SandboxClass } from "@cell/contract";
+import type { AcquireRequest, SandboxClass } from "@cell/contract";
 
 import { type ClassSample, createClassSelector } from "@cell/sdk";
 import { expect, test } from "bun:test";
@@ -17,8 +17,8 @@ function times(count: number, item: ClassSample): ClassSample[] {
   return Array.from({ length: count }, () => item);
 }
 
-function check(classId: string): Readonly<{ kind: "check"; class: string }> {
-  return { kind: "check", class: classId };
+function check(classId: string): Pick<AcquireRequest, "kind" | "class" | "requirements"> {
+  return { kind: "check", class: classId, requirements: {} };
 }
 
 // Kills: an OOM floor that follows the candidate order, so a class with more CPU but the same

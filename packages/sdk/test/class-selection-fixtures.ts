@@ -65,7 +65,7 @@ export function sample(
     peakRssKiB: Math.round(usage.memGiB * KIB_PER_GIB),
     phases: { request: 0.001, admit: 0.001, spawn: 0.05, run: usage.runS, collect: 0.002 },
   };
-  return { classId, trailer, timedOut: false, ...extra };
+  return { classId, trailer, timedOut: false, request: { requirements: {} }, ...extra };
 }
 
 export function oom(classId: string, usage: Usage): ClassSample {

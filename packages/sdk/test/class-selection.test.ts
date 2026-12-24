@@ -6,7 +6,7 @@ import { CLASSES, oom, sample } from "./class-selection-fixtures.js";
 type Usage = Readonly<{ memGiB: number; cpuPct: number; runS: number }>;
 
 const SMALL = { memGiB: 1, cpuPct: 50, runS: 10 };
-const request = { kind: "check", class: "check-m" } as const;
+const request = { kind: "check", class: "check-m", requirements: {} } as const;
 
 function filled(
   samples: readonly ClassSample[],
@@ -152,7 +152,12 @@ test("chooses only among the classes the caller allows", () => {
 // Kills: dropping the flavour filter for an explicit flavour.
 test("keeps an explicit flavour's classes only", () => {
   const selector = filled(times(8, sample("check-m", SMALL)));
-  const darwin = { kind: "check", class: "check-m", flavour: "darwin-native" } as const;
+  const darwin = {
+    kind: "check",
+    class: "check-m",
+    flavour: "darwin-native",
+    requirements: {},
+  } as const;
   expect(selector.select({ workload: "repo-a", request: darwin, classes: CLASSES }).classId).toBe(
     "check-m",
   );
@@ -161,7 +166,7 @@ test("keeps an explicit flavour's classes only", () => {
 // Kills: selecting from samples when the requested class is not offered.
 test("returns an unoffered requested class unchanged", () => {
   const selector = filled(times(8, sample("check-m", SMALL)));
-  const unknown = { kind: "check", class: "check-gone" } as const;
+  const unknown = { kind: "check", class: "check-gone", requirements: {} } as const;
   expect(selector.select({ workload: "repo-a", request: unknown, classes: CLASSES })).toEqual({
     classId: "check-gone",
     reason: "requested",
@@ -229,7 +234,7 @@ test.each([
 /** Runs `steps` execs, each on the class chosen before it, using what `usage` says for that class. */
 function settle(start: string, steps: number, usage: (classId: string) => Usage): string[] {
   const selector = createClassSelector({ minSamples: 3 });
-  const begin = { kind: "check", class: start } as const;
+  const begin = { kind: "check", class: start, requirements: {} } as const;
   const chosen: string[] = [];
   for (let step = 0; step < steps; step += 1) {
     const { classId } = selector.select({ workload: "repo-a", request: begin, classes: CLASSES });
@@ -302,7 +307,7 @@ test("accepts a window smaller than the default minimum sample count", () => {
 // Kills: ignoring a failure on a class that is offered but no longer a candidate.
 test("keeps the floor of a failed class the allow-list no longer includes", () => {
   const selector = filled([...times(7, sample("check-s", SMALL)), oom("check-s", SMALL)]);
-  const large = { kind: "check", class: "check-l" } as const;
+  const large = { kind: "check", class: "check-l", requirements: {} } as const;
   const selection = selector.select({
     workload: "repo-a",
     request: large,
