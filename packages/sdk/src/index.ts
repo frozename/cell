@@ -1,4 +1,13 @@
 export * from "./archive-writer.js";
+export {
+  type ClassSample,
+  type ClassSelection,
+  type ClassSelectionInput,
+  type ClassSelectionReason,
+  type ClassSelector,
+  type ClassSelectorOptions,
+  createClassSelector,
+} from "./class-selection.js";
 export { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
 export {
   type ControlClient,

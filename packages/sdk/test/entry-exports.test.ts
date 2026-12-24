@@ -13,6 +13,7 @@ test("the @cell/sdk entry point exports exactly this runtime surface", () => {
     "buildCliAcquire",
     "buildCliExec",
     "buildDataRequest",
+    "createClassSelector",
     "createClientDependencies",
     "createControlClient",
     "createExchangeConnect",
