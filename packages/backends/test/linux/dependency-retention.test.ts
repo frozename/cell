@@ -328,6 +328,59 @@ test("a sweep preserves trash while a lease unit is listed and still reclaims st
   }
 });
 
+/**
+ * Makes the fake list containers as real Podman does: a unit is listed from its create until its
+ * removal, so a lease suspended for a fill, whose unit is removed, lists nothing.
+ */
+function inventoryHook(units: string): string {
+  return [
+    'case "$5" in',
+    `  create) : > '${units}/'"$7" ;;`,
+    `  rm) /bin/rm -f -- '${units}/'"\${10}" ;;`,
+    `  ps) if [ "$8" = '{{.Names}}' ]; then /bin/ls -1 '${units}'; exit 0; fi ;;`,
+    "esac",
+    "",
+  ].join("\n");
+}
+
+// Kills: sweeping trash that a lease unit exposed again after its fill may have bind-mounted, or keeping trash while the only lease is suspended with its unit removed.
+test("trash is kept while a lease unit is listed and reclaimed while the lease is suspended", async () => {
+  const state = await dependencyHarness({
+    dependencyOptions: { dependencyFetcher: built, dependencyRetention: { id } },
+  });
+  const units = join(state.root, "units");
+  try {
+    await mkdir(units);
+    await writeFile(join(state.root, "podman-hook"), inventoryHook(units));
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    expect((await dependencies.fill(tuple, inputs, signal)).ok).toBe(true);
+    expect(await readdir(units)).toEqual([]);
+    await dependencies.expose(null);
+    expect(await readdir(units)).toEqual(["cell-dependency-lease"]);
+    await dependencies.discard(tuple);
+    const [trashed] = await readdir(cache(state.root, "trash"));
+    const label = `trash/${String(trashed)}`;
+    const owner = restarted(state.root);
+    expect(await owner.sweep({ minimumAgeS: 0 })).toEqual({
+      candidates: [],
+      removed: [],
+      preserved: [label],
+      failed: [],
+    });
+    await dependencies.suspend();
+    expect(await readdir(units)).toEqual([]);
+    expect(await owner.sweep({ minimumAgeS: 0 })).toEqual({
+      candidates: [label],
+      removed: [label],
+      preserved: [],
+      failed: [],
+    });
+  } finally {
+    await release(state);
+  }
+});
+
 // Kills: reporting a removal, or finishing a sweep, before the renames and unlinks are made durable.
 test("removal and sweep sync the cache directories they changed", async () => {
   const { state, fill } = await retained();
