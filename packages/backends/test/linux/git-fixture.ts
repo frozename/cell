@@ -122,6 +122,15 @@ export class FixtureRepo {
     return line(this.dir, args);
   }
 
+  /** Writes a commit object exactly as given, bypassing every check `git commit-tree` would make. */
+  rawCommit(text: string): Promise<string> {
+    return line(
+      this.dir,
+      ["hash-object", "-t", "commit", "--literally", "-w", "--stdin"],
+      bytes(text),
+    );
+  }
+
   /** A self-contained pack of everything reachable from `head`, minus anything below `exclude`. */
   pack(head: string, exclude: readonly string[] = []): Promise<Uint8Array> {
     const input = [head, ...exclude.map((oid) => "^" + oid)].join("\n") + "\n";

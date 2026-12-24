@@ -386,6 +386,54 @@ async function treeCases(repo: FixtureRepo): Promise<CorpusCase[]> {
   return cases;
 }
 
+const SIGNATURE = "cell <cell@example.com> 1700000000 +0000";
+
+/** A head commit over a clean tree whose parent carries `entries`, all in a repository of its own. */
+async function historyCase(parent: FixtureRepo, name: string, build: Build): Promise<CorpusCase> {
+  const repo = await parent.fresh();
+  const old = await repo.commit(await repo.tree(await build(repo, await repo.blob("old\n"))));
+  const clean = await repo.tree([{ mode: FILE, name: "a", oid: await repo.blob("a\n") }]);
+  const head = await repo.commit(clean, [old]);
+  return {
+    name,
+    head,
+    body: crafted(repo.format, head, await repo.everything()),
+    reason: "integrity",
+  };
+}
+
+const unsafeGitmodules: Build = async (repo) => [
+  {
+    mode: FILE,
+    name: ".gitmodules",
+    oid: await repo.blob('[submodule "../../escape"]\n\tpath = x\n\turl = https://example.com/x\n'),
+  },
+];
+
+/**
+ * Bundles the host tree policy never sees a reason to refuse, because the fault lies in an object
+ * it does not read: only Git's strict object checks refuse them.
+ */
+export async function buildStrictCases(parent: FixtureRepo): Promise<CorpusCase[]> {
+  const repo = await parent.fresh();
+  const tree = await repo.tree([{ mode: FILE, name: "a", oid: await repo.blob("a\n") }]);
+  const head = await repo.rawCommit(
+    `tree ${tree}\nauthor no-email 1700000000 +0000\ncommitter ${SIGNATURE}\n\nfixture\n`,
+  );
+  return [
+    {
+      name: "malformed head commit header",
+      head,
+      body: crafted(repo.format, head, await repo.everything()),
+      reason: "integrity",
+    },
+    await historyCase(parent, "unsafe .gitmodules in history", unsafeGitmodules),
+    await historyCase(parent, "zero-padded mode in history", async (inner, blob) => [
+      { mode: "040000", name: "d", oid: await inner.tree([{ mode: FILE, name: "x", oid: blob }]) },
+    ]),
+  ];
+}
+
 /** Every malicious bundle the importer must refuse, built with host Git in `repo`. */
 export async function buildCorpus(repo: FixtureRepo): Promise<CorpusCase[]> {
   const blob = await repo.blob("content\n");
@@ -396,6 +444,7 @@ export async function buildCorpus(repo: FixtureRepo): Promise<CorpusCase[]> {
     ...(await prerequisiteCases(repo)),
     ...(await objectCases(repo)),
     ...(await treeCases(repo)),
+    ...(await buildStrictCases(repo)),
   ];
 }
 
