@@ -141,6 +141,28 @@ test("a timed-out import is refused and its container removed", async () => {
   expect(await Bun.file(log).text()).toBe("run\nrm\n");
 }, 30_000);
 
+// Kills: leaving a container behind after its output overran the bound, or importing the output.
+test("an import whose output overruns the bound is refused and its container removed", async () => {
+  const dir = await mkdtemp(join(root, "flood-"));
+  const log = join(dir, "calls");
+  const flood = join(dir, "podman");
+  await writeFile(
+    flood,
+    `#!/bin/sh\necho "$1" >> '${log}'\n[ "$1" = rm ] && exit 0\nexec head -c 40000000 /dev/zero\n`,
+  );
+  await chmod(flood, 0o755);
+  const trip = trips.get("sha1");
+  if (trip === undefined) throw new Error("missing round trip");
+  const result = await new GitBundleImporter({
+    podman: [flood],
+    podmanEnv: {},
+    image,
+    limits: { maxExpandedBytes: 1024 },
+  }).import(trip.head, trip.body);
+  expect(result).toEqual({ ok: false, reason: "oversized" });
+  expect(await Bun.file(log).text()).toBe("run\nrm\n");
+}, 30_000);
+
 // Kills: a Podman failure that is read as the bundle's refusal or as an import.
 test("a Podman failure reports unavailable", async () => {
   const dir = await mkdtemp(join(root, "broken-"));
