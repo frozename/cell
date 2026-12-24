@@ -32,14 +32,17 @@ export interface ContentFixture {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
-export async function contentFixture(files: Partial<ContentFiles> = {}): Promise<ContentFixture> {
+export async function contentFixture(
+  files: Partial<ContentFiles> = {},
+  options: { readonly maxBytes?: number } = {},
+): Promise<ContentFixture> {
   const root = mkdtempSync(join(tmpdir(), "cell-content-"));
   const fixture: ContentFixture = {
     root,
-    store: await ClientContentStore.open({ root }, files),
+    store: await ClientContentStore.open({ ...options, root }, files),
     async reopen(replacement: Partial<ContentFiles> = {}): Promise<ClientContentStore> {
       fixture.store.close();
-      fixture.store = await ClientContentStore.open({ root }, replacement);
+      fixture.store = await ClientContentStore.open({ ...options, root }, replacement);
       return fixture.store;
     },
     blobFiles(): string[] {
