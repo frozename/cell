@@ -166,12 +166,17 @@ test.each([
   "GIT~1",
   ".git::$INDEX_ALLOCATION",
   "Node_Modules",
+  "GITMOD~1",
+  "gitmod~4",
+  "GI7EBA~1",
+  "gi7eb~12",
+  "gi7eba~9. ",
 ])("%j is a protected component", (component) => {
   expect(isProtectedComponent(component)).toBe(true);
 });
 
 // Kills: protecting components that only contain `.git` as a substring.
-test.each([".github", "git", ".gitignore", "a.git", "node_modules2"])(
+test.each([".github", "git", ".gitignore", "a.git", "node_modules2", ".gitmodulesx", "gi7ebb~1"])(
   "%j is not protected",
   (component) => {
     expect(isProtectedComponent(component)).toBe(false);
@@ -245,6 +250,12 @@ test("object batches parse exactly and refuse missing objects", () => {
   expect(refusal(() => parseObjectBatch(bytes(`${oid("1")} tag 0\n\n`), "sha1"))).toBe("integrity");
 });
 
+// Kills: copying every object out of the batch, which holds a second copy of the output in memory.
+test("parsed objects share the batch output rather than copying it", () => {
+  const batch = bytes(`${oid("1")} blob 3\nabc\n`);
+  expect(parseObjectBatch(batch, "sha1").get(oid("1"))?.data.buffer).toBe(batch.buffer);
+});
+
 function linkEntries(links: readonly (readonly [string, string])[]): string {
   const objects = new Map<string, GitObject>();
   const rows = links.map(([path, link], index) => {
@@ -309,3 +320,20 @@ test("a blob whose size differs from its row fails integrity", () => {
   ).toBe("integrity");
   expect(refusal(() => importedEntries(rows, new Map()))).toBe("integrity");
 });
+
+function deepLinks(count: number): string {
+  const dir = Array.from({ length: 900 }, () => "d").join("/");
+  const target = Array.from({ length: 2040 }, () => "x").join("/");
+  return linkEntries(
+    Array.from({ length: count }, (_, index) => [`${dir}/l${String(index)}`, target]),
+  );
+}
+
+// Kills: link resolution without a total work bound, or re-joining the resolved path on every
+// component, so a small pack of deep links holds the host's event loop for minutes.
+test("link resolution work is bounded across the whole tree", () => {
+  const started = performance.now();
+  expect(deepLinks(1000)).toBe("accepted");
+  expect(deepLinks(2500)).toBe("oversized");
+  expect(performance.now() - started).toBeLessThan(5000);
+}, 10_000);
