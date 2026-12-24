@@ -260,6 +260,58 @@ test("aborting the signal ends the iteration without reconnecting", async () => 
   }
 });
 
+// Kills: delivering frames already decoded from the current chunk after the caller aborts.
+test("aborting stops delivery of frames that arrived in the same chunk", async () => {
+  const hold = new AbortController();
+  const stop = new AbortController();
+  const log = ["e1", "e2", "e3"].map(released);
+  try {
+    await eventsWith(
+      () => sse([connected + log.map(message).join("")], hold.signal),
+      async (node, seen) => {
+        const events: SandboxEvent[] = [];
+        for await (const next of createControlClient(node, fast).events({ signal: stop.signal })) {
+          events.push(next);
+          stop.abort();
+        }
+        expect(events).toEqual(log.slice(0, 1));
+        expect(seen).toHaveLength(1);
+      },
+    );
+  } finally {
+    hold.abort();
+  }
+});
+
+// Kills: dropping the caller's JSON cursor when a stream drops before its first event.
+test("a drop before the first event reconnects with the caller's cursor", async () => {
+  const event = released("e1");
+  await eventsWith(
+    (_request, index) => sse(index === 0 ? [connected] : [connected, message(event), ended]),
+    async (node, seen) => {
+      expect(await collect(node, fast, { lastEventId: "e0" })).toEqual([event]);
+      expect(seen.map(({ lastEventId, input }) => [lastEventId, input])).toEqual([
+        [null, '{"lastEventId":"e0"}'],
+        [null, '{"lastEventId":"e0"}'],
+      ]);
+    },
+  );
+});
+
+// Kills: keeping a leading byte order mark, or treating an empty event field as an unknown type.
+test.each([
+  ["a leading byte order mark", "\uFEFF" + connected],
+  ["an empty event field", connected + "event:\n"],
+])("%s is accepted as the SSE grammar says", async (_name, prefix) => {
+  const event = released("e1");
+  await eventsWith(
+    () => sse([prefix + message(event), ended]),
+    async (node) => {
+      expect(await collect(node).catch((error: unknown) => error)).toEqual([event]);
+    },
+  );
+});
+
 // Kills: sending a malformed cursor to the node instead of refusing it locally.
 test("a malformed lastEventId is client_error before any request", async () => {
   await eventsWith(
