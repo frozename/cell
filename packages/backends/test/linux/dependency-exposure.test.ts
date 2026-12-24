@@ -113,6 +113,26 @@ test("failed removal retires the lease", async () => {
   }
 });
 
+// Kills: a writable dependency mount. The check cache keys the mounted view by its prepare key and
+// members alone, which holds only while no exec in the lease can write the mounted tree.
+test("every dependency view mount is read-only", async () => {
+  const state = await exposureFixture();
+  try {
+    const { dependencies, unit } = await stagedLease(state);
+    await writeFile(state.argvLog, "");
+    await dependencies.expose(views);
+    const binds = (await readFile(state.argvLog, "utf8"))
+      .split("\n")
+      .filter((arg) => arg.includes(":/workspace/") && arg.includes("/node_modules"));
+    expect(binds).toHaveLength(3);
+    for (const bind of binds) expect(bind).toEndWith("/node_modules:ro,nosuid,nodev");
+    await unit.cleanup();
+  } finally {
+    await relax(join(state.root, "dependency-cache"));
+    await cleanup(state.root);
+  }
+});
+
 // Kills: binding absent member sources, re-exposing an already-mounted tree or recreating after cleanup.
 test("exposure orders removal, mountpoint reconciliation and replacement", async () => {
   const state = await exposureFixture();

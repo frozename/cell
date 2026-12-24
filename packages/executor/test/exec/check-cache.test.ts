@@ -11,6 +11,7 @@ import {
   type ExecOptions,
   type InspectedEntry,
   type IsolationUnit,
+  type RevalidationRow,
   runCachedCheck,
   type ShadowOutcome,
   type StructuredExecResult,
@@ -51,8 +52,8 @@ interface Request {
   readonly kind?: ExecOptions["kind"];
   /** A dependency preparer to mount on the unit; null mounts none. Defaults to a detached one. */
   readonly mount?: { readonly dependencies: DependencyPreparer } | null;
-  /** The workspace the unit inspects; null gives the unit no inspector. */
-  readonly workspace?: WorkspaceApplier["inspect"] | readonly InspectedEntry[] | null;
+  /** The workspace the unit inspects completely; null gives the unit no complete inspector. */
+  readonly workspace?: WorkspaceApplier["inspectComplete"] | readonly RevalidationRow[] | null;
   readonly env?: Readonly<Record<string, string>>;
   readonly outputMaxBytes?: number;
   readonly signal?: AbortSignal;
@@ -97,13 +98,19 @@ function preparer(views: DependencyViews | null, platform: Platform): Dependency
   };
 }
 
+// The sync inspector drops protected components, so the cache must never key on it.
+function syncInspect(): Promise<readonly InspectedEntry[]> {
+  return Promise.resolve(workspace);
+}
+
 function applier(inspected: Request["workspace"]): { workspaceApplier?: WorkspaceApplier } {
-  if (inspected === null) return {};
-  const inspect =
+  const base = { inspect: syncInspect, removeEntries: unavailable, installEntries: unavailable };
+  if (inspected === null) return { workspaceApplier: base };
+  const inspectComplete =
     typeof inspected === "function"
       ? inspected
-      : (): Promise<readonly InspectedEntry[]> => Promise.resolve(inspected ?? workspace);
-  return { workspaceApplier: { inspect, removeEntries: unavailable, installEntries: unavailable } };
+      : (): Promise<readonly RevalidationRow[]> => Promise.resolve(inspected ?? workspace);
+  return { workspaceApplier: { ...base, inspectComplete } };
 }
 
 function isolation(unit: FakeBackend["unit"], request: Request): IsolationUnit {
@@ -255,7 +262,7 @@ test.each<[string, readonly InspectedEntry[]]>([
 
 // Kills: caching when the unit cannot report the tree the check reads.
 test.each<[string, Request["workspace"]]>([
-  ["no inspector", null],
+  ["only a sync inspector, which leaves out .git and node_modules", null],
   ["a failing inspector", (): Promise<never> => Promise.reject(new Error("inspect failed"))],
   ["an entry it cannot describe", [...workspace, { path: "fifo", type: "other" }]],
 ])("a unit with %s disables the cache", async (_name, inspected) => {
@@ -263,6 +270,62 @@ test.each<[string, Request["workspace"]]>([
   await check(serve(cache), {}, { workspace: inspected });
   expect((await check(serve(cache), {}, { workspace: inspected })).spawned).toBe(1);
   expect(cache.size).toBe(0);
+});
+
+type Protected = Extract<RevalidationRow, { type: "protected" }>;
+
+function protectedDir(path: string, empty: boolean): Protected {
+  return { path, type: "protected", node: "directory", empty };
+}
+
+const memberView: DependencyViews = { ...view, members: [".", "packages/a"] };
+
+// Kills: digesting only the sync inspection, which drops .git and node_modules at any depth, so a
+// file changed under them reuses the pass recorded before the change.
+test.each<[string, RevalidationRow]>([
+  ["a .git directory", protectedDir(".git", false)],
+  ["an empty .git directory", protectedDir(".git", true)],
+  [
+    "a nested .git file",
+    { path: "packages/a/.git", type: "protected", node: "file", empty: false },
+  ],
+  ["a non-empty root node_modules", protectedDir("node_modules", false)],
+  ["a non-empty member node_modules", protectedDir("packages/a/node_modules", false)],
+  ["a node_modules outside every member", protectedDir("packages/b/node_modules", true)],
+  [
+    "a node_modules symlink",
+    { path: "node_modules", type: "protected", node: "symlink", empty: false },
+  ],
+  ["a differently cased node_modules", protectedDir("Node_Modules", true)],
+  ["a hardlinked file", { path: "linked.ts", type: "hardlink" }],
+])("a workspace holding %s disables the cache", async (_name, row) => {
+  const cache = store();
+  const request: Request = { mount: mount(memberView), workspace: [...workspace, row] };
+  await check(serve(cache), {}, request);
+  expect((await check(serve(cache), {}, request)).spawned).toBe(1);
+  expect(cache.size).toBe(0);
+});
+
+// Kills: refusing every tree with a dependency mount point, which would leave nothing cacheable.
+test("empty dependency mount points at the root and each member are cached", async () => {
+  const cache = store();
+  const rows = [
+    ...workspace,
+    protectedDir("node_modules", true),
+    protectedDir("packages/a/node_modules", true),
+  ];
+  const request: Request = { mount: mount(memberView), workspace: rows };
+  await check(serve(cache), {}, request);
+  expect((await check(serve(cache), {}, request)).spawned).toBe(0);
+});
+
+// Kills: leaving the mount points out of the key, so a tree that gains one reuses a pass.
+test("a tree that gains a dependency mount point runs the check again", async () => {
+  const cache = store();
+  const request: Request = { mount: mount(memberView) };
+  await check(serve(cache), {}, request);
+  const rows = [...workspace, protectedDir("packages/a/node_modules", true)];
+  expect((await check(serve(cache), {}, { ...request, workspace: rows })).spawned).toBe(1);
 });
 
 // Kills: a key that omits the mounted dependency view, so a lease without prepare reuses a pass.
