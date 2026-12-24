@@ -11,6 +11,7 @@ import type {
 import { registryIdentity } from "@cell/executor";
 
 import type { ContainerLifecycle } from "./container.js";
+import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
@@ -100,6 +101,7 @@ interface PreparationLease {
 }
 
 export class LinuxDependencies {
+  readonly retention: LinuxDependencyRetention | undefined = undefined;
   private readonly cache: DependencyCache;
   private readonly registry: ReturnType<typeof configuredRegistry>;
   private readonly fetcher: DependencyFetcher | undefined;

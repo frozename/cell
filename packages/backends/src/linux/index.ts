@@ -20,6 +20,12 @@ export type {
   DependencyFetchOutcome,
   DependencyFetchRequest,
 } from "./dependency-preparer.js";
+export type {
+  DependencyRemovalClaim,
+  DependencyResidueReport,
+  DependencyResidueSweep,
+  LinuxDependencyRetention,
+} from "./dependency-retention.js";
 export { isAllowedCommandEnvironment, isHostAffectingEnvironmentKey } from "./environment.js";
 export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";
 export {

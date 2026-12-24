@@ -31,6 +31,12 @@ export interface LinuxBackendOptions {
   readonly dependencyFetchControlRoot?: string;
   /** Deadline for one fetch unit run (`podman start --attach`). Default 600_000 ms. */
   readonly dependencyFetchTimeoutMs?: number;
+  /**
+   * Opt in to dependency retention: published entries carry a publication for this owner id, and
+   * the backend exposes `dependencyRetention` for the node service. Nothing is removed unless the
+   * embedder runs collection or a residue sweep. Default off.
+   */
+  readonly dependencyRetention?: { readonly id: string };
   readonly imageAllowlist: readonly string[];
   readonly podmanPath: string;
   /** Launch helpers through the host entry point instead of from source. */
