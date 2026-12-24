@@ -63,6 +63,12 @@ On Linux, targeted invocation stop requires a readable host Yama `/proc/sys/kern
 | [`workspaceReuse`](../packages/node/src/node-service/types.ts)        | Cross-lease workspace reuse: `off` (default), `revalidate-only` or `on`.                                                                                                                                                  |
 | [`workspaceReuseStorage`](../packages/node/src/node-service/types.ts) | Storage isolation gate for reuse. Absent means report mode, where reuse is allowed. See [Key shapes](#key-shapes).                                                                                                        |
 
+On Linux, each invocation is placed in its own cgroup before its command runs. The backend allows
+20 seconds from the exec client's start until it finds the invocation's process, and a fixed 4
+seconds for the placement write after that. On a host that starts many invocations at once under
+heavy load, set `CELL_INVOCATION_DISCOVERY_TIMEOUT_MS` in the node process environment to an
+integer from 1000 to 300000 milliseconds; any other value fails backend construction.
+
 ### Retention
 
 | Key                                                                 | Meaning                                                                                                                |
