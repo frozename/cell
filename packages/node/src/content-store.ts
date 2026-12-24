@@ -6,7 +6,13 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 
-import { cannotClone, type ContentFiles, nodeContentFiles, swappedEntry } from "./content-files.js";
+import {
+  cannotClone,
+  type ContentFiles,
+  nodeContentFiles,
+  occupiedDirectory,
+  swappedEntry,
+} from "./content-files.js";
 import { immediate } from "./lease-transactions.js";
 
 export type ContentRefusalCode =
@@ -464,7 +470,7 @@ export class ClientContentStore {
     try {
       const how = await this.place(namespace, row, sha256, target);
       if (!(await this.placedIntact(target, row.size, sha256))) {
-        await this.files.remove(target);
+        await this.removeChanged(target);
         // Only a stored blob that itself fails verification is dropped: a target rewritten in its
         // directory after placement must not evict an intact blob.
         await this.verified(namespace, row, sha256);
@@ -473,6 +479,16 @@ export class ClientContentStore {
       return how;
     } finally {
       this.release(client, kind, holder.holder);
+    }
+  }
+
+  // A target the workspace swapped for a directory is removed only while empty: removing one with
+  // entries would walk a tree the workspace controls, so it is left in place and still refused.
+  private async removeChanged(target: string): Promise<void> {
+    try {
+      await this.files.remove(target);
+    } catch (error) {
+      if (!occupiedDirectory(error)) throw error;
     }
   }
 
@@ -521,10 +537,9 @@ export class ClientContentStore {
     // A clone opens its source by path, so a stored entry already swapped for a FIFO or a symlink
     // is dropped here rather than blocking the clone or redirecting it. A swap between this check
     // and the clone is not caught; the store root is private to the node, so only the node itself
-    // could make one.
-    if (!(await this.files.regular(source).catch(() => false))) {
-      throw this.drop(namespace, sha256, row.file);
-    }
+    // could make one. Only an entry that is gone or not a regular file is dropped; an I/O or
+    // permission error leaves the intact blob indexed and surfaces as itself.
+    if (!(await this.sourceRegular(source))) throw this.drop(namespace, sha256, row.file);
     try {
       await this.files.clone(source, stage);
     } catch (error) {
@@ -543,6 +558,15 @@ export class ClientContentStore {
       return "copy";
     }
     return "reflink";
+  }
+
+  private async sourceRegular(source: string): Promise<boolean> {
+    try {
+      return await this.files.regular(source);
+    } catch (error) {
+      if (swappedEntry(error)) return false;
+      throw error;
+    }
   }
 
   private recordWrite(namespace: string, file: string): void {

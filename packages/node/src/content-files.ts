@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
-import { copyFile, lstat, mkdir, open, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, rename, rm, rmdir } from "node:fs/promises";
 
-const fs = { copyFile, lstat, mkdir, open, rename, rm };
+const fs = { copyFile, lstat, mkdir, open, rename, rm, rmdir };
 
 // A swapped-in symlink fails to open instead of redirecting the read, and a FIFO opens at once
 // instead of waiting for a writer; the type check then refuses it before any byte is read.
@@ -27,7 +27,10 @@ export interface ContentFiles {
   read(path: string): Promise<Uint8Array>;
   /** Whether the entry itself, not anything it links to, is a regular file. */
   regular(path: string): Promise<boolean>;
-  /** Succeeds when the file is already gone. */
+  /**
+   * Succeeds when the file is already gone. Removes an empty directory too, but never descends into
+   * one: a directory with entries fails with ENOTEMPTY or EEXIST.
+   */
   remove(path: string): Promise<void>;
   /**
    * Share the source's extents (reflink) into a new file. Fails when the filesystem cannot; never
@@ -65,7 +68,12 @@ export const nodeContentFiles: ContentFiles = {
     return (await fs.lstat(path)).isFile();
   },
   async remove(path): Promise<void> {
-    await fs.rm(path, { force: true });
+    try {
+      await fs.rm(path, { force: true });
+    } catch (error) {
+      if (!hasCode(error, DIRECTORY)) throw error;
+      await fs.rmdir(path);
+    }
   },
   async clone(source, target): Promise<void> {
     await fs.copyFile(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
@@ -86,17 +94,29 @@ export const nodeContentFiles: ContentFiles = {
   },
 };
 
+function hasCode(error: unknown, codes: ReadonlySet<string>): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    codes.has(error.code)
+  );
+}
+
+const DIRECTORY = new Set(["EISDIR", "ERR_FS_EISDIR"]);
+const OCCUPIED = new Set(["ENOTEMPTY", "EEXIST"]);
+
+/** The errors remove reports for a directory that still has entries. */
+export function occupiedDirectory(error: unknown): boolean {
+  return hasCode(error, OCCUPIED);
+}
+
 // The errors a filesystem without extent sharing reports for a forced clone. Anything else (a
 // permission error, an existing target, a full disk) is a real failure and is not retried.
 const NO_CLONE = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
 export function cannotClone(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "string" &&
-    NO_CLONE.has(error.code)
-  );
+  return hasCode(error, NO_CLONE);
 }
 
 // The errors read reports for an entry that is no longer the regular file placed there: a symlink
@@ -105,10 +125,5 @@ export function cannotClone(error: unknown): boolean {
 const SWAPPED = new Set(["ELOOP", "EMLINK", "EFTYPE", "ENOENT", "ENOTDIR", "ENXIO", "EOPNOTSUPP"]);
 
 export function swappedEntry(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "string" &&
-    SWAPPED.has(error.code)
-  );
+  return hasCode(error, SWAPPED);
 }
