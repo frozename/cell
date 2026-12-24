@@ -4,8 +4,11 @@ import {
   type CachedCheck,
   type CheckCacheOptions,
   CheckResultCache,
+  type DependencyPreparer,
+  type DependencyViews,
   deriveActionKey,
   type ExecOptions,
+  type IsolationUnit,
   runCachedCheck,
   type ShadowOutcome,
   type StructuredExecResult,
@@ -30,8 +33,12 @@ interface Child {
   readonly rc?: number;
 }
 
+type Platform = DependencyPreparer["platform"];
+
 interface Request {
   readonly kind?: ExecOptions["kind"];
+  /** A dependency preparer to mount on the unit. */
+  readonly mount?: { readonly dependencies: DependencyPreparer };
   readonly env?: Readonly<Record<string, string>>;
   readonly outputMaxBytes?: number;
   readonly signal?: AbortSignal;
@@ -40,14 +47,55 @@ interface Request {
 interface Run {
   readonly result: StructuredExecResult;
   readonly spawned: number;
+  readonly kills: readonly (string | undefined)[];
   readonly stdout: string;
   readonly stderr: string;
+}
+
+const view: DependencyViews = { namespace: "ns", cacheKey: "e".repeat(64), members: ["."] };
+
+function unavailable(): Promise<never> {
+  return Promise.reject(new Error("not used by the check cache"));
+}
+
+const linux: Platform = { imageDigest: toolchain.imageDigest, os: "linux", arch: "x64" };
+
+function mount(
+  views: DependencyViews | null,
+  platform: Platform = linux,
+): { readonly dependencies: DependencyPreparer } {
+  return { dependencies: preparer(views, platform) };
+}
+
+function preparer(views: DependencyViews | null, platform: Platform): DependencyPreparer {
+  return {
+    platform,
+    registryIdentity: "registry",
+    registryOrigins: [],
+    fetchPermitted: false,
+    readInputs: unavailable,
+    checkEntry: unavailable,
+    discard: unavailable,
+    suspend: unavailable,
+    fill: unavailable,
+    expose: unavailable,
+    currentViews: () => views,
+  };
+}
+
+function isolation(unit: FakeBackend["unit"], request: Request): IsolationUnit {
+  const base: IsolationUnit = {
+    spawn: (spawn) => unit.spawn(spawn),
+    kill: (execId) => unit.kill(execId),
+    cleanup: () => unit.cleanup(),
+  };
+  return { ...base, ...request.mount };
 }
 
 function options(unit: FakeBackend["unit"], request: Request, out: Uint8Array[][]): ExecOptions {
   const outputMaxBytes = request.outputMaxBytes ?? 1000;
   return {
-    unit,
+    unit: isolation(unit, request),
     kind: request.kind ?? "check",
     clock: new FakeClock(),
     signal: request.signal ?? new AbortController().signal,
@@ -83,24 +131,31 @@ async function check(
 ): Promise<Run> {
   const unit = new FakeBackend().unit;
   const out: Uint8Array[][] = [[], []];
-  const pending = runCachedCheck(options(unit, request, out), cache);
-  await Bun.sleep(0);
-  if (unit.spawns.length > 0) {
-    unit.stdout.controller.enqueue(encoder.encode(child.stdout ?? "pass\n"));
-    unit.stderr.controller.enqueue(encoder.encode(child.stderr ?? "log\n"));
-    unit.closePipes();
-    unit.exit(child.rc ?? 0);
-  }
-  const result = await pending;
-  return { result, spawned: unit.spawns.length, stdout: text(out[0]), stderr: text(out[1]) };
+  // The child's output is queued before the run starts; a served hit never reads it.
+  unit.stdout.controller.enqueue(encoder.encode(child.stdout ?? "pass\n"));
+  unit.stderr.controller.enqueue(encoder.encode(child.stderr ?? "log\n"));
+  unit.closePipes();
+  unit.exit(child.rc ?? 0);
+  const result = await runCachedCheck(options(unit, request, out), cache);
+  return {
+    result,
+    spawned: unit.spawns.length,
+    kills: [...unit.kills],
+    stdout: text(out[0]),
+    stderr: text(out[1]),
+  };
 }
 
 function store(limits = { maxEntries: 8, maxBytes: 1 << 20 }): CheckResultCache {
   return new CheckResultCache(limits);
 }
 
-function serve(cache: CheckResultCache, inputTreeDigest = tree): CheckCacheOptions {
-  return { cache, mode: "serve", toolchain, inputTreeDigest };
+function serve(
+  cache: CheckResultCache,
+  inputTreeDigest = tree,
+  scope = "client-a",
+): CheckCacheOptions {
+  return { cache, mode: "serve", toolchain, inputTreeDigest, scope };
 }
 
 function shadow(cache: CheckResultCache, outcomes: ShadowOutcome[]): CheckCacheOptions {
@@ -109,6 +164,7 @@ function shadow(cache: CheckResultCache, outcomes: ShadowOutcome[]): CheckCacheO
     mode: "shadow",
     toolchain,
     inputTreeDigest: tree,
+    scope: "client-a",
     onShadow: (outcome): void => {
       outcomes.push(outcome);
     },
@@ -149,11 +205,97 @@ test("a failing check is never recorded", async () => {
   expect(cache.size).toBe(0);
 });
 
+// Kills: deriving a key without a client scope.
+test("an empty scope disables the cache", async () => {
+  const cache = store();
+  await check(serve(cache, tree, ""));
+  expect((await check(serve(cache, tree, ""))).spawned).toBe(1);
+  expect(cache.size).toBe(0);
+});
+
 // Kills: a key that omits the input tree, so a changed workspace reuses a stale pass.
 test("a different input tree runs the check again", async () => {
   const cache = store();
   await check(serve(cache));
   expect((await check(serve(cache, "c".repeat(64)))).spawned).toBe(1);
+});
+
+// Kills: a key that omits the mounted dependency view, so a lease without prepare reuses a pass.
+test.each<[string, Request, Request]>([
+  ["a view against none", { mount: mount(view) }, {}],
+  ["a view against a detached one", { mount: mount(view) }, { mount: mount(null) }],
+  [
+    "two different views",
+    { mount: mount(view) },
+    { mount: mount({ ...view, cacheKey: "f".repeat(64) }) },
+  ],
+])("%s runs the check again", async (_name, first, second) => {
+  const cache = store();
+  await check(serve(cache), {}, first);
+  expect((await check(serve(cache), {}, first)).spawned).toBe(0);
+  expect((await check(serve(cache), {}, second)).spawned).toBe(1);
+});
+
+// Kills: caching when the mounted dependency view cannot be read.
+test("an unreadable dependency view disables the cache", async () => {
+  const cache = store();
+  const dependencies: DependencyPreparer = {
+    ...preparer(null, linux),
+    currentViews: () => {
+      throw new Error("view state lost");
+    },
+  };
+  await check(serve(cache), {}, { mount: { dependencies } });
+  expect((await check(serve(cache), {}, { mount: { dependencies } })).spawned).toBe(1);
+  expect(cache.size).toBe(0);
+});
+
+// Kills: sharing one cache across clients, so one client's transcript is served to another.
+test("a different scope runs the check again", async () => {
+  const cache = store();
+  await check(serve(cache, tree, "client-a"));
+  expect((await check(serve(cache, tree, "client-b"))).spawned).toBe(1);
+});
+
+// Kills: trusting a caller toolchain that disagrees with the platform the unit reports.
+test.each<[string, Platform]>([
+  ["image", { imageDigest: "sha256:" + "c".repeat(64), os: "linux", arch: "x64" }],
+  ["arch", { imageDigest: toolchain.imageDigest, os: "linux", arch: "arm64" }],
+])("a toolchain whose %s disagrees with the unit disables the cache", async (_name, platform) => {
+  const cache = store();
+  await check(serve(cache), {}, { mount: mount(null, platform) });
+  expect((await check(serve(cache), {}, { mount: mount(null, platform) })).spawned).toBe(1);
+  expect(cache.size).toBe(0);
+});
+
+// Kills: refusing to cache when the unit reports a platform that matches the caller toolchain.
+test("a toolchain that matches the unit platform is cached", async () => {
+  const cache = store();
+  await check(serve(cache), {}, { mount: mount(null) });
+  expect((await check(serve(cache), {}, { mount: mount(null) })).spawned).toBe(0);
+});
+
+// Kills: a served hit skipping the whole-unit stop a fresh check performs at its end.
+test("a served hit stops the whole unit like a fresh check", async () => {
+  const cache = store();
+  const fresh = await check(serve(cache));
+  const served = await check(serve(cache));
+  expect(served.spawned).toBe(0);
+  expect(served.kills).toStrictEqual(fresh.kills);
+  expect(served.kills).toStrictEqual([undefined]);
+});
+
+// Kills: replaying a cached pass after the unit could not be stopped.
+test("a served hit whose unit stop fails is refused and retires the slot", async () => {
+  const cache = store();
+  await check(serve(cache));
+  const unit = new FakeBackend().unit;
+  const out: Uint8Array[][] = [[], []];
+  const base = options(unit, {}, out);
+  const broken: IsolationUnit = { ...base.unit, kill: () => Promise.reject(new Error("stuck")) };
+  const run = await runCachedCheck({ ...base, unit: broken }, serve(cache));
+  expect(run).toMatchObject({ ok: false, retireSlot: true });
+  expect([unit.spawns.length, text(out[0])]).toEqual([0, ""]);
 });
 
 // Kills: caching kinds other than check, whose results are not hermetic.
@@ -183,6 +325,8 @@ function keyFor(env: Readonly<Record<string, string>>, outputMaxBytes = 1000): s
       limits: { memGiB: 1, cpuPct: 100, pids: 10, timeoutS: 5, outputMaxBytes },
       toolchain,
       inputTreeDigest: tree,
+      scope: "client-a",
+      dependencies: null,
     }) ?? ""
   );
 }

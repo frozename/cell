@@ -10,7 +10,11 @@ const base: ActionKeyInputs = {
   limits: { memGiB: 1, cpuPct: 100, pids: 10, timeoutS: 5, outputMaxBytes: 1000 },
   toolchain: { bun: "1.4.3", imageDigest: "sha256:" + "a".repeat(64), os: "linux", arch: "x64" },
   inputTreeDigest: "b".repeat(64),
+  scope: "client-a",
+  dependencies: null,
 };
+
+const view = { namespace: "ns", cacheKey: "e".repeat(64), members: ["packages/a", "packages/b"] };
 
 function keyOf(overrides: Partial<ActionKeyInputs>): string | undefined {
   return deriveActionKey({ ...base, ...overrides });
@@ -19,7 +23,7 @@ function keyOf(overrides: Partial<ActionKeyInputs>): string | undefined {
 // Kills: a changed domain tag, version, field order or framing that does not bump the key version.
 test("the v1 action key is pinned", () => {
   expect(deriveActionKey(base)).toBe(
-    "59f20ffb1d677db83dde8744bfa3204cd72a762815929b5e0aac2883b47549d9",
+    "e9441b8a15fc912734438c8a10821c3af2c066d3d3eca7490bfdde10e9af4bb0",
   );
 });
 
@@ -41,6 +45,11 @@ test.each<[string, Partial<ActionKeyInputs>]>([
   ["os", { toolchain: { ...base.toolchain, os: "darwin" } }],
   ["arch", { toolchain: { ...base.toolchain, arch: "arm64" } }],
   ["input tree", { inputTreeDigest: "d".repeat(64) }],
+  ["scope", { scope: "client-b" }],
+  ["mounted dependency view", { dependencies: view }],
+  ["dependency namespace", { dependencies: { ...view, namespace: "other" } }],
+  ["dependency cache key", { dependencies: { ...view, cacheKey: "f".repeat(64) } }],
+  ["dependency members", { dependencies: { ...view, members: ["packages/a"] } }],
 ])("a different %s gives a different key", (_name, overrides) => {
   const key = keyOf(overrides);
   expect(key).toMatch(/^[0-9a-f]{64}$/);
@@ -52,11 +61,27 @@ test("environment order does not change the key", () => {
   expect(keyOf({ env: { LANG: "C", MODE: "ci" } })).toBe(deriveActionKey(base));
 });
 
+// Kills: hashing dependency members in mount order instead of as a set.
+test("dependency member order does not change the key", () => {
+  const reversed = { ...view, members: [...view.members].reverse() };
+  expect(keyOf({ dependencies: reversed })).toBe(keyOf({ dependencies: view }));
+});
+
 // Kills: concatenating fields without length and count framing.
 test.each<[string, Partial<ActionKeyInputs>, Partial<ActionKeyInputs>]>([
   ["argv boundary", { argv: ["ab", "c"] }, { argv: ["a", "bc"] }],
   ["argv into cwd", { argv: ["bun", "test"], cwd: "x" }, { argv: ["bun", "test", "x"], cwd: "" }],
   ["env name into value", { env: { AB: "c" } }, { env: { A: "Bc" } }],
+  [
+    "dependency member boundary",
+    { dependencies: { ...view, members: ["ab", "c"] } },
+    { dependencies: { ...view, members: ["a", "bc"] } },
+  ],
+  [
+    "empty view against no view",
+    { dependencies: { namespace: "", cacheKey: "e".repeat(64), members: [] } },
+    { dependencies: null },
+  ],
 ])("%s is unambiguous", (_name, left, right) => {
   expect(keyOf(left)).not.toBe(keyOf(right));
 });
@@ -70,6 +95,8 @@ test.each<[string, Partial<ActionKeyInputs>]>([
   ["empty image", { toolchain: { ...base.toolchain, imageDigest: "" } }],
   ["empty os", { toolchain: { ...base.toolchain, os: "" } }],
   ["empty arch", { toolchain: { ...base.toolchain, arch: "" } }],
+  ["empty scope", { scope: "" }],
+  ["malformed dependency cache key", { dependencies: { ...view, cacheKey: "E".repeat(64) } }],
   ["non-finite limit", { limits: { ...base.limits, memGiB: Number.NaN } }],
 ])("%s gives no key", (_name, overrides) => {
   expect(keyOf(overrides)).toBeUndefined();
