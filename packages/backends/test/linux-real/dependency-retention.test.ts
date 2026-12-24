@@ -2,7 +2,7 @@ import type { DependencyFetcher, LinuxDependencyRetention } from "@cell/backends
 import type { DependencyPreparer, FillOutcome } from "@cell/executor";
 
 import { afterAll, beforeAll, expect } from "bun:test";
-import { chmod, lstat, mkdir, readdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readdir, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
@@ -92,6 +92,15 @@ async function preparer(leaseId: string): Promise<DependencyPreparer> {
   return unit.dependencies;
 }
 
+/** Removes every lease unit this file created, so no listed lease can still mount trash. */
+async function releaseLeases(): Promise<void> {
+  for (const leaseId of leases) {
+    await service.releaseUnit(leaseId);
+    await service.removeWorkspaceTree(leaseId);
+    leases.delete(leaseId);
+  }
+}
+
 async function fill(
   dependencies: DependencyPreparer,
   cacheKey: string,
@@ -136,10 +145,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!ready) return;
-  for (const leaseId of leases) {
-    await service.releaseUnit(leaseId);
-    await service.removeWorkspaceTree(leaseId);
-  }
+  await releaseLeases();
   await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", cacheRoot]);
 }, 120_000);
 
@@ -200,7 +206,7 @@ test("a restarted sweep reclaims the residue of a fill that never finished", asy
   }
 }, 120_000);
 
-// Kills: removing a tampered generation or residue the cache did not name, or a dry run that deletes.
+// Kills: removing a tampered generation or residue the cache did not name, a dry run that deletes, or sweeping trash while a real lease unit that may mount it is listed.
 test("uncertain ownership is preserved and a dry run deletes nothing", async () => {
   const cacheKey = "3".repeat(64);
   const dependencies = await preparer("retention-ownership");
@@ -217,6 +223,13 @@ test("uncertain ownership is preserved and a dry run deletes nothing", async () 
     /^[0-9a-f]{32}$/u.test(name),
   );
   const owner = restarted();
+  expect(await owner.sweep({ minimumAgeS: 0 })).toEqual({
+    candidates: [],
+    removed: [],
+    preserved: [`trash/${String(trashed)}`, "trash/operator-notes"].sort(),
+    failed: [],
+  });
+  await releaseLeases();
   expect(await owner.sweep({ minimumAgeS: 0, dryRun: true })).toEqual({
     candidates: [`trash/${String(trashed)}`],
     removed: [],
@@ -231,6 +244,7 @@ test("uncertain ownership is preserved and a dry run deletes nothing", async () 
     preserved: ["trash/operator-notes"],
   });
   expect(await readdir(join(cacheRoot, "trash"))).toEqual(["operator-notes"]);
+  await rmdir(join(cacheRoot, "trash", "operator-notes"));
 }, 120_000);
 
 // Kills: sweeping staging while a real Podman fetch unit, which may still mount it, is listed.
