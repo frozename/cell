@@ -3,6 +3,8 @@ import type { ManifestEntry } from "@cell/contract";
 import { SyncPlanResponseSchema } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 
 import type { ClientContentStore } from "../src/content-store.js";
 
@@ -127,4 +129,34 @@ test("a live lease keeps its blobs and its release lets collection take them", a
   expect(await content.store.collect()).toEqual({ removed: 0, bytes: 0 });
   await release(f, first.leaseId);
   expect(await content.store.collect()).toEqual({ removed: 1, bytes: 1 });
+});
+
+// Kills: a blob indexed after its file vanished being planned as held forever, so every apply of
+// a manifest containing it fails and the client is never asked for the bytes again.
+test("a vanished stored blob costs one apply, and the next plan asks for the file", async () => {
+  await using content = await contentFixture();
+  await using f = await service(content.store);
+  const first = await sync(f, "client");
+  await release(f, first.leaseId);
+  rmSync(join(content.root, "blobs"), { recursive: true, force: true });
+  const grant = await lease(f.service, f, { ...acquireInput, client: "client" });
+  const plan = async (): Promise<{ planId: string; need: string[] }> => {
+    const planned = await exchange(
+      f.service,
+      grant,
+      "sync-plan",
+      { manifest },
+      undefined,
+      "client",
+    );
+    return SyncPlanResponseSchema.parse(JSON.parse(planned.stdout.toString()));
+  };
+  const apply = (planId: string, body: Uint8Array): ReturnType<typeof exchange> =>
+    exchange(f.service, grant, "sync-apply", { planId, bytes: body.length }, body, "client");
+  const stale = await plan();
+  expect(stale.need).toEqual([]);
+  expect((await apply(stale.planId, new Uint8Array(1024))).sshExit).not.toBe(0);
+  const fresh = await plan();
+  expect(fresh.need).toEqual(["source"]);
+  expect(await apply(fresh.planId, singleFileArchive())).toMatchObject({ sshExit: 0, stderr: "" });
 });
