@@ -79,6 +79,9 @@ function claimRoot(root: string): Database {
   }
 }
 
+/** SQLite's LIMIT for no limit. */
+const UNBOUNDED = -1;
+
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
@@ -342,10 +345,12 @@ export class ClientContentStore {
   }
 
   // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
-  // another, so an upload that still does not fit is refused instead.
+  // another, so an upload that still does not fit is refused instead. Only as many bytes as the
+  // upload lacks are collected, so an upload during another lease's busy window adds collection
+  // work in proportion to its own size, never a sweep of the whole root.
   private async makeRoom(size: number): Promise<void> {
-    if (this.fits(size)) return;
-    await this.collect();
+    if (this.maxBytes === undefined || this.fits(size)) return;
+    await this.sweep(UNBOUNDED, this.indexed() + size - this.maxBytes);
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
   }
 
@@ -615,15 +620,24 @@ export class ClientContentStore {
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
       throw new RangeError("Content collection limit must be a positive safe integer");
     }
+    return await this.sweep(limit ?? UNBOUNDED, Number.MAX_SAFE_INTEGER);
+  }
+
+  // Unindex at most `limit` unreferenced blobs, stopping at the first one that brings the bytes
+  // freed to at least `bytes`, then unlink every file recorded for dropping.
+  private async sweep(limit: number, bytes: number): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
       const rows = this.db
-        .query<{ namespace: string; size: number; file: string }, [number]>(
-          `SELECT b.namespace, b.size, b.file FROM content_blobs b
-           WHERE NOT EXISTS (
-             SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
-           ) LIMIT ?`,
+        .query<{ namespace: string; size: number; file: string }, [number, number]>(
+          `SELECT namespace, size, file FROM (
+             SELECT b.namespace, b.size, b.file, SUM(b.size) OVER (ORDER BY b.rowid) AS freed
+             FROM content_blobs b
+             WHERE NOT EXISTS (
+               SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
+             )
+           ) WHERE freed - size < ? LIMIT ?`,
         )
-        .all(limit ?? -1);
+        .all(bytes, limit);
       for (const { namespace, file } of rows) {
         this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
           namespace,
