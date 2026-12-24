@@ -44,8 +44,12 @@ export {
   type HandleDataPlaneInput,
 } from "./data-plane/index.js";
 export type {
+  DependencyCollectionCandidate,
+  DependencyCollectionOptions,
   DependencyCollectionResult,
   DependencyRetentionOwner,
+  DependencyUsage,
+  DependencyWatermarks,
 } from "./dependency-collection.js";
 export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
 export type { NodeLog } from "./lease-journal.js";

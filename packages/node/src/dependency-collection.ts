@@ -1,3 +1,5 @@
+import type { CacheTuple } from "@cell/executor";
+
 import { Database, SQLiteError } from "bun:sqlite";
 
 import type {
@@ -19,14 +21,39 @@ export interface DependencyRetentionOwner {
   remove(claim: DependencyCollectionClaim): Promise<"removed" | "unknown">;
 }
 
+export interface DependencyUsage {
+  readonly bytes: number;
+  readonly inodes: number;
+}
+
+/** Collection runs only above `high` (bytes or inodes) and stops once both are at or below `low`. */
+export interface DependencyWatermarks {
+  readonly high: DependencyUsage;
+  readonly low: DependencyUsage;
+}
+
+export interface DependencyCollectionOptions {
+  /** Report the entries collection would remove, least recently used first, and change nothing. */
+  readonly dryRun?: boolean;
+  readonly watermarks?: DependencyWatermarks;
+}
+
+export type DependencyCollectionCandidate = CacheTuple &
+  DependencyUsage & { readonly lastUsedAtS: number };
+
 export interface DependencyCollectionResult {
-  readonly status: "complete" | "busy";
+  readonly status: "complete" | "busy" | "below-watermark";
   readonly removed: number;
   readonly deferred: number;
+  /** Set by a dry run only. */
+  readonly candidates?: readonly DependencyCollectionCandidate[];
 }
 
 interface DependencyCollection {
-  readonly collect: (minimumAgeS: number) => Promise<DependencyCollectionResult>;
+  readonly collect: (
+    minimumAgeS: number,
+    options?: DependencyCollectionOptions,
+  ) => Promise<DependencyCollectionResult>;
   readonly settled: () => Promise<void>;
 }
 
