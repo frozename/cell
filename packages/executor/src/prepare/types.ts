@@ -54,7 +54,7 @@ export type FillOutcome =
       inodes: number;
       publication?: DependencyCachePublication;
     }
-  | { ok: false; reason: "build_failed" | "aborted" | "unavailable"; detail: string };
+  | { ok: false; reason: "build_failed" | "aborted" | "unavailable" | "quota"; detail: string };
 
 export interface DependencyPreparer {
   readonly platform: { readonly imageDigest: string; readonly os: "linux"; readonly arch: string };

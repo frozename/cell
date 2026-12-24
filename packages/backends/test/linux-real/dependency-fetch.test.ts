@@ -485,6 +485,32 @@ test(
   leaseTimeout,
 );
 
+// Kills: publishing a real fixture lockfile's tree over the fill cap, quarantining the breach, or reporting it as unavailable.
+test(
+  "a real fixture lockfile whose tree exceeds the fill cap fails with quota and publishes nothing",
+  async () => {
+    const quotaCacheRoot = join(root, "dependency-cache-fetch-quota");
+    const capped = new LinuxContainerBackend({
+      ...options,
+      dependencyCacheRoot: quotaCacheRoot,
+      dependencyCaps: { fillBytes: 1 },
+    });
+    try {
+      const lease = await start("7", "normal", capped);
+      expect(await runPrepare(lease.context)).toMatchObject({
+        ok: false,
+        error: { code: "quota", sshExit: 65 },
+      });
+      expect(lease.quarantines).toEqual([]);
+      await noEntry(quotaCacheRoot, lease.context.namespace);
+      await noResidue([quotaCacheRoot]);
+    } finally {
+      await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", quotaCacheRoot]);
+    }
+  },
+  leaseTimeout,
+);
+
 // Kills: residue after failed fills.
 test(
   "the fetch namespace and both staging roots are empty",

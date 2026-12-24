@@ -37,6 +37,15 @@ export interface LinuxBackendOptions {
    * embedder runs collection or a residue sweep. Default off.
    */
   readonly dependencyRetention?: { readonly id: string };
+  /**
+   * Opt in to dependency cache caps. `fillBytes` and `fillInodes` bound the tree one fill
+   * publishes; `namespaceBytes` and `namespaceInodes` bound every tree published in one client
+   * namespace, the tree being published included and the entry it replaces excluded. Bytes are
+   * regular-file sizes and inodes are published entries, as the fill reports them. A breach fails
+   * the fill with `quota` and publishes nothing. Each cap is a positive safe integer. Default
+   * unset: no cap.
+   */
+  readonly dependencyCaps?: DependencyCaps;
   readonly imageAllowlist: readonly string[];
   readonly podmanPath: string;
   /** Launch helpers through the host entry point instead of from source. */
@@ -87,6 +96,13 @@ export interface LinuxBackendOptions {
    * later. Default false: payloads launch as before and no unit offers signal delivery.
    */
   readonly execSignals?: boolean;
+}
+
+export interface DependencyCaps {
+  readonly fillBytes?: number;
+  readonly fillInodes?: number;
+  readonly namespaceBytes?: number;
+  readonly namespaceInodes?: number;
 }
 
 export interface CreateUnitArgs {

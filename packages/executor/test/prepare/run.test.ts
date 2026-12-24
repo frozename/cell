@@ -87,6 +87,20 @@ test("build may fetch and an unavailable fill restores the previous views withou
   expect(store.failures.size).toBe(0);
 });
 
+// Kills: reporting a dependency cache quota breach as unavailable, or quarantining it as a failed build.
+test("a fill over a dependency cache cap returns quota and restores views without quarantine", async () => {
+  const { calls, ctx, preparer, store, views } = scenario();
+  preparer.views = views;
+  preparer.outcome = { ok: false, reason: "quota", detail: "Dependency tree exceeds the fill cap" };
+  expect(await runPrepare(ctx)).toEqual({
+    ok: false,
+    error: { code: "quota", sshExit: 65, message: "Dependency tree exceeds the cache quota" },
+  });
+  expect(calls).toEqual(["readInputs", "suspend", "fill", "expose"]);
+  expect(preparer.exposed).toEqual([views]);
+  expect(store.failures.size).toBe(0);
+});
+
 // Kills: leaving the lease suspended after a thrown fill or skipping exposure of a different warm view.
 test("a thrown fill restores mounted views and a subsequent warm prepare exposes its views", async () => {
   const { calls, ctx, preparer, retired, store, tuple, views } = scenario();
