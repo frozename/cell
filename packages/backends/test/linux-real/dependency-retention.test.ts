@@ -232,3 +232,24 @@ test("uncertain ownership is preserved and a dry run deletes nothing", async () 
   });
   expect(await readdir(join(cacheRoot, "trash"))).toEqual(["operator-notes"]);
 }, 120_000);
+
+// Kills: sweeping staging while a real Podman fetch unit, which may still mount it, is listed.
+test("a sweep preserves staging while a fetch unit is listed", async () => {
+  const unit = "cell.fetch-retention-held";
+  const residue = "d".repeat(32);
+  await podman(["create", "--name", unit, "--entrypoint", "/bin/true", image]);
+  try {
+    await mkdir(join(cacheRoot, "staging", residue), { mode: 0o700 });
+    expect(await restarted().sweep({ minimumAgeS: 0 })).toMatchObject({
+      removed: [],
+      preserved: [`staging/${residue}`],
+    });
+  } finally {
+    await podman(["rm", "--force", "--volumes", unit]);
+  }
+  expect(await restarted().sweep({ minimumAgeS: 0 })).toMatchObject({
+    removed: [`staging/${residue}`],
+    preserved: [],
+  });
+  expect(await readdir(join(cacheRoot, "staging"))).toEqual([]);
+}, 120_000);
