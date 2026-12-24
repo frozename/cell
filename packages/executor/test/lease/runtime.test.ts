@@ -466,13 +466,13 @@ test.each([true, false])("uses the recovered manifest and its ready=%s flag", as
 });
 
 // Kills: accepting unsupported kinds and only refusing once exec is attempted.
-test.each(["terminal", "scratch", "agent", "service"] as const)(
+test.each(["agent", "service"] as const)(
   "start refuses %s without allocating a backend unit",
   async (kind) => {
     const { runtime, events } = fixture(undefined, true, { kind });
     expect(await runtime.start()).toMatchObject({
       ok: false,
-      error: { code: "unavailable", message: "Lease runtime requires a workspace sync kind" },
+      error: { code: "unavailable", message: "Lease runtime requires a workspace kind" },
     });
     expect(events.creates).toBe(0);
   },

@@ -32,6 +32,8 @@ export type {
   ExecOptions,
   ExecPhaseMarks,
   ExecSignal,
+  GitImportEntry,
+  GitImportOutcome,
   IsolationChild,
   IsolationExit,
   IsolationLeaseOptions,
@@ -42,6 +44,7 @@ export type {
 } from "./exec/types.js";
 export {
   LeaseRuntime,
+  type LeaseRuntimeGitInInput,
   type LeaseRuntimeOptions,
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";

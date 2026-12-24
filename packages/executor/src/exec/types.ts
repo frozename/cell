@@ -60,9 +60,34 @@ export interface IsolationChild {
   readonly exited: Promise<IsolationExit>;
 }
 
+/** One checked entry of an imported Git tree. Paths are workspace-relative. */
+export type GitImportEntry =
+  | { readonly path: string; readonly type: "directory" }
+  | {
+      readonly path: string;
+      readonly type: "file";
+      readonly mode: number;
+      readonly data: Uint8Array;
+    }
+  | { readonly path: string; readonly type: "symlink"; readonly link: string };
+
+/**
+ * A refusal names its reason as a short lowercase code the client may see; `unavailable` means
+ * the importer itself could not run, not that the bundle failed policy.
+ */
+export type GitImportOutcome =
+  | { readonly ok: true; readonly head: string; readonly entries: readonly GitImportEntry[] }
+  | { readonly ok: false; readonly reason: string };
+
 export interface IsolationUnit {
   readonly dependencies?: DependencyPreparer;
   readonly workspaceApplier?: WorkspaceApplier;
+  /**
+   * Checks an untrusted `git-in` bundle in the backend's hardened importer and returns the head
+   * commit's tree, without touching the workspace. A unit without a hardened importer omits it,
+   * and the node then leaves git-in unimplemented for its lease.
+   */
+  gitImport?(head: string, body: Uint8Array): Promise<GitImportOutcome>;
   spawn(options: IsolationSpawnOptions): Promise<IsolationChild>;
   /**
    * Kill the registered invocation with the given ID, or stop the whole unit when no ID is given.

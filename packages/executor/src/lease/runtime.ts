@@ -1,5 +1,6 @@
 import type {
   DataPlaneError,
+  GitInResponse,
   ManifestEntry,
   PrepareRequest,
   PrepareResponse,
@@ -80,6 +81,7 @@ type SyncApplyFields = { readonly planId: string; readonly bytes: number };
 export type LeaseRuntimeSyncApplyInput = SyncApplyFields & {
   readonly entries: readonly ArchiveEntry[];
 };
+export type LeaseRuntimeGitInInput = { readonly head: string; readonly body: Uint8Array };
 export type LeaseRuntimeOwnedSyncApplyInput = SyncApplyFields & {
   readonly archive: ArchiveReader;
 };
@@ -134,6 +136,14 @@ export class LeaseRuntime {
 
   canPrepare(): boolean {
     return this.unit?.dependencies !== undefined && this.options.dependencyCache !== undefined;
+  }
+
+  canGitIn(): boolean {
+    return false;
+  }
+
+  gitIn(_input: LeaseRuntimeGitInInput): Promise<LeaseRuntimeResult<GitInResponse>> {
+    return Promise.resolve(failed(execErrors.unavailable));
   }
 
   canSignal(): boolean {
