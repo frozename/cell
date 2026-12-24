@@ -1,11 +1,17 @@
+import { randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
+
 import {
   DEFAULT_GIT_IMPORT_LIMITS,
   type GitImportLimits,
+  GitImportRefusal,
   type GitImportRefusalReason,
   type ParsedGitBundle,
   parseGitBundle,
 } from "./git-bundle.js";
 import { importedEntries, type ImportedEntry, parseObjectBatch, treeRows } from "./git-tree.js";
+import { type CommandResult, runPodmanProcess } from "./process.js";
+import { isDigestImage } from "./validation.js";
 
 export type GitImportResult =
   | { readonly ok: true; readonly head: string; readonly entries: readonly ImportedEntry[] }
@@ -30,6 +36,7 @@ export interface GitImporterOptions {
 
 const DEFAULT_RESOURCES: GitImportResources = Object.freeze({ memGiB: 1, cpuPct: 100, pids: 64 });
 const DEFAULT_TIMEOUT_MS = 120_000;
+const REMOVE_TIMEOUT_MS = 30_000;
 const LISTING_SLACK_BYTES = 16 * 1024 * 1024;
 
 /**
@@ -137,6 +144,22 @@ export function gitImportArgv(args: {
   ];
 }
 
+function positive(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function settle(
+  result: CommandResult,
+  bundle: ParsedGitBundle,
+  limits: GitImportLimits,
+): ImportedEntry[] {
+  if (result.timedOut) throw new GitImportRefusal("resource-limit");
+  if (result.outputLimitReached) throw new GitImportRefusal("oversized");
+  if (result.code !== 0) throw new GitImportRefusal("integrity");
+  const objects = parseObjectBatch(result.stdout, bundle.format);
+  return importedEntries(treeRows(objects, bundle.head, bundle.format, limits), objects);
+}
+
 /**
  * Imports an untrusted `git-in` bundle in a short-lived, networkless, read-only container and
  * returns the head commit's checkout as entries, without ever materialising a work tree. Every
@@ -153,13 +176,67 @@ export class GitBundleImporter {
     this.limits = { ...DEFAULT_GIT_IMPORT_LIMITS, ...options.limits };
     this.resources = options.resources ?? DEFAULT_RESOURCES;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!isAbsolute(options.podman[0] ?? "")) throw new Error("Podman path must be absolute");
+    if (!isDigestImage(options.image)) throw new Error("Git import image must be digest-pinned");
+    const { limits, resources } = this;
+    const bounds = [
+      limits.maxBundleBytes,
+      limits.maxHeaderBytes,
+      limits.maxObjects,
+      limits.maxEntries,
+      limits.maxBlobBytes,
+      limits.maxExpandedBytes,
+      limits.maxPathBytes,
+      resources.memGiB,
+      resources.cpuPct,
+      resources.pids,
+      this.timeoutMs,
+    ];
+    if (!bounds.every(positive)) throw new Error("Git import bounds must be positive integers");
   }
 
   async import(head: string, body: Uint8Array): Promise<GitImportResult> {
-    const bundle = parseGitBundle(body, head, this.limits);
-    const objects = parseObjectBatch(bundle.pack, bundle.format);
-    const rows = treeRows(objects, head, bundle.format, this.limits);
-    await Promise.resolve(this.options.podman.length + this.resources.pids + this.timeoutMs);
-    return { ok: true, head, entries: importedEntries(rows, objects) };
+    let bundle: ParsedGitBundle;
+    try {
+      bundle = parseGitBundle(body, head, this.limits);
+    } catch (error) {
+      if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
+      throw error;
+    }
+    const name = "cell-git-import-" + randomBytes(12).toString("hex");
+    let result: CommandResult;
+    try {
+      result = await runPodmanProcess({
+        argv: [
+          ...this.options.podman,
+          ...gitImportArgv({ name, image: this.options.image, bundle, resources: this.resources }),
+        ],
+        stdin: bundle.pack,
+        env: this.options.podmanEnv,
+        timeoutMs: this.timeoutMs,
+        outputMaxBytes: this.limits.maxExpandedBytes + LISTING_SLACK_BYTES,
+      });
+    } catch {
+      await this.remove(name);
+      return { ok: false, reason: "unavailable" };
+    }
+    if (result.timedOut) await this.remove(name);
+    // Podman reserves 125-127 for its own failures; any other exit is the script's refusal.
+    if (result.code >= 125 && result.code <= 127 && !result.timedOut)
+      return { ok: false, reason: "unavailable" };
+    try {
+      return { ok: true, head: bundle.head, entries: settle(result, bundle, this.limits) };
+    } catch (error) {
+      if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
+      throw error;
+    }
+  }
+
+  private async remove(name: string): Promise<void> {
+    await runPodmanProcess({
+      argv: [...this.options.podman, "rm", "--force", "--ignore", "--time", "0", name],
+      env: this.options.podmanEnv,
+      timeoutMs: REMOVE_TIMEOUT_MS,
+    }).catch(() => undefined);
   }
 }
