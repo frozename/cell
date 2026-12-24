@@ -142,7 +142,8 @@ function fakeBackend(state: BackendState): IsolationBackend {
       state.leaseOptions.push(options);
       state.roots.push(workspaceRoot);
       if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
-      const exited = Promise.withResolvers<IsolationExit>();
+      // Each spawn gets its own exit, so a kill that ends one exec leaves the next one running.
+      let exited = Promise.withResolvers<IsolationExit>();
       return Promise.resolve({
         ...(state.dependencies === undefined ? {} : { dependencies: state.dependencies }),
         ...(state.signal === undefined ? {} : { signal: state.signal }),
@@ -160,6 +161,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
         async spawn(options: IsolationSpawnOptions): Promise<IsolationChild> {
           const bytes = new Uint8Array(await new Response(options.stdin).arrayBuffer());
           state.received.push([...bytes]);
+          exited = Promise.withResolvers<IsolationExit>();
           state.spawned.resolve(undefined);
           return {
             stdout: new Response(bytes).body ?? emptyStream(),

@@ -1,6 +1,7 @@
 import type {
   BackendProbe,
   ExecSignal,
+  InspectedEntry,
   IsolationExit,
   IsolationSpawnOptions,
   IsolationUnit,
@@ -90,6 +91,7 @@ function fixture(unit: IsolationUnit): { runtime: LeaseRuntime; state: LeaseStat
           cleanup: unit.cleanup.bind(unit),
           ...(unit.signal === undefined ? {} : { signal: unit.signal.bind(unit) }),
           workspaceApplier: {
+            inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve([]),
             removeEntries: (): Promise<void> => Promise.resolve(),
             installEntries: (): Promise<void> => Promise.resolve(),
           },

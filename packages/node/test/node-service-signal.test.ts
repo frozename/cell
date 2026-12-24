@@ -67,6 +67,8 @@ test("a signal for a finished exec never reaches the exec that follows it", asyn
   const grant = await lease(f.service, f);
   await ready(f.service, grant);
   expect((await run(f.service, grant, "earlier")).sshExit).toBe(7);
+  // An exec fences off readiness; the next one needs a fresh synchronization.
+  await ready(f.service, grant);
   const hold = Promise.withResolvers<undefined>();
   f.controls.spawnHold = hold;
   f.controls.spawned = Promise.withResolvers<undefined>();
@@ -77,6 +79,9 @@ test("a signal for a finished exec never reaches the exec that follows it", asyn
     expect(reply).toMatchObject({ sshExit: 0, stderr: "" });
     expect(reply.stdout.toString()).toBe('{"signalled":false}\n');
     expect(delivered).toEqual([]);
+    const current = await exchange(f.service, grant, "signal", { execId: "later", sig: "SIGTERM" });
+    expect(current.stdout.toString()).toBe('{"signalled":true}\n');
+    expect(delivered).toEqual([{ execId: "later", sig: "SIGTERM" }]);
   } finally {
     hold.resolve(undefined);
   }
