@@ -25,6 +25,11 @@ export interface InvocationCgroupOptions {
   readonly readText?: (path: string) => Promise<string>;
   readonly listProc?: () => Promise<readonly string[]>;
   readonly clock?: ExecClock;
+  /**
+   * Stop a leaf on a kernel without `cgroup.kill` (before 5.14) by freezing it and sending each
+   * member SIGKILL. Default false: such a stop fails, so the probe reports the boundary unavailable.
+   */
+  readonly freezeKill?: boolean;
 }
 
 export interface ExecRoot {
@@ -66,10 +71,12 @@ const PLACE = [
   'read_children || fail "root: children unreadable"',
   'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || fail "helper: not in the leaf"; else gone "$child" || fail "helper: cgroup unreadable"; fi; done',
 ].join("; ");
+// Without cgroup.kill the write would fail on cgroupfs; checking first keeps that refusal explicit.
+const KILL = 'leaf=$1; [ -e "$leaf/cgroup.kill" ] || exit 1; printf "1\\n" > "$leaf/cgroup.kill"';
 // Kernels before 5.14 have no cgroup.kill. A frozen leaf cannot fork, so one pass over its members
 // then reaches every process in it, and a fatal signal still ends a frozen task. Every exit thaws
 // the leaf; the caller proves the stop only by reading the leaf empty afterwards.
-const KILL = [
+const FREEZE_KILL = [
   "leaf=$1",
   'if [ -e "$leaf/cgroup.kill" ]; then printf "1\\n" > "$leaf/cgroup.kill"; exit; fi',
   "trap 'printf 0 > \"$leaf/cgroup.freeze\"' EXIT",
@@ -240,6 +247,9 @@ export class InvocationCgroup {
   private readonly readText: NonNullable<InvocationCgroupOptions["readText"]>;
   private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
   private readonly clock: ExecClock;
+  private readonly freezeKill: boolean;
+  /** The last freezer operation on each leaf; see `exclusive`. */
+  private readonly freezing = new Map<string, Promise<void>>();
   private monitorScan: Promise<Map<string, number[]>> | undefined;
 
   constructor(options: InvocationCgroupOptions) {
@@ -248,6 +258,7 @@ export class InvocationCgroup {
     this.readText = options.readText ?? ((path): Promise<string> => Bun.file(path).text());
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
     this.clock = options.clock ?? systemClock;
+    this.freezeKill = options.freezeKill === true;
   }
 
   async resolveUnitCgroup(pid: number, containerId: string): Promise<UnitCgroup> {
@@ -337,7 +348,9 @@ export class InvocationCgroup {
       const path = leafPath(leaf);
       return await this.byDeadline(deadline, async (): Promise<"proven"> => {
         await this.requirePtraceScope();
-        await this.unshare(deadline, KILL, path);
+        await (this.freezeKill
+          ? this.exclusive(path, () => this.unshare(deadline, FREEZE_KILL, path))
+          : this.unshare(deadline, KILL, path));
         while (this.remaining(deadline) > 0) {
           if (!populated(await this.readText(`${path}/cgroup.events`))) {
             await this.requirePtraceScope();
@@ -375,15 +388,47 @@ export class InvocationCgroup {
     if (name === undefined) throw new Error("invalid invocation signal");
     if (!pidValid(root.pid) || !/^\d+$/.test(root.startTime))
       throw new Error("invalid exec root identity");
-    const reply = await this.command(deadline, SIGNAL, path, String(root.pid), root.startTime, name)
-      .then((result) =>
-        result.code === 0 && !result.timedOut ? new TextDecoder().decode(result.stdout) : "",
+    const reply = await this.exclusive(path, async () => {
+      const answer = await this.command(
+        deadline,
+        SIGNAL,
+        path,
+        String(root.pid),
+        root.startTime,
+        name,
       )
-      .catch(() => "");
+        .then((result) =>
+          result.code === 0 && !result.timedOut ? new TextDecoder().decode(result.stdout) : "",
+        )
+        .catch(() => "");
+      if (answer !== "signalled\n" && answer !== "none\n")
+        await this.unshare(this.clock.now() + MANAGEMENT_MS, THAW, path).catch(() => undefined);
+      return answer;
+    });
     if (reply === "signalled\n") return true;
     if (reply === "none\n") return false;
-    await this.unshare(this.clock.now() + MANAGEMENT_MS, THAW, path).catch(() => undefined);
     throw new Error("invocation signal delivery was not confirmed");
+  }
+
+  /**
+   * With `freezeKill`, both a signal and a stop freeze the leaf and thaw it on exit, so either one's
+   * thaw could release the other's frozen members early; this backend runs them on a leaf one at a
+   * time. Without it a stop writes `cgroup.kill`, which ends frozen members too, and needs no turn.
+   */
+  private async exclusive<T>(path: string, work: () => Promise<T>): Promise<T> {
+    if (!this.freezeKill) return await work();
+    const previous = this.freezing.get(path) ?? Promise.resolve();
+    const current = previous.then(work);
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.freezing.set(path, settled);
+    try {
+      return await current;
+    } finally {
+      if (this.freezing.get(path) === settled) this.freezing.delete(path);
+    }
   }
 
   /**
@@ -585,7 +630,7 @@ export class InvocationCgroup {
       });
     } finally {
       // An outstanding placement or removal must not cross a unit lifecycle transition.
-      if (script !== KILL) await exit;
+      if (script !== KILL && script !== FREEZE_KILL) await exit;
     }
     return result;
   }
