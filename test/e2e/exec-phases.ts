@@ -65,3 +65,20 @@ export function phaseSeries(rows: readonly PhaseRow[]): PhaseSeries {
     phases,
   };
 }
+
+export type PhaseCorpus = Readonly<{
+  samples: number;
+  execPhases?: Readonly<{
+    rows: number;
+    rowsOutsideTolerance: number;
+    phases: Readonly<Partial<Record<ExecPhase, unknown>>>;
+  }>;
+}>;
+
+/**
+ * Why a timed corpus does not meet the phase acceptance: every warm row carries phases, every
+ * row is within the tolerance and a completed exec passes through every phase. Empty when it does.
+ */
+export function phaseCorpusFailures(_corpus: PhaseCorpus): readonly string[] {
+  return [];
+}

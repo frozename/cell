@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { checkPhaseRow, phaseRoundingS } from "./e2e/exec-phases.js";
+import { checkPhaseRow, phaseCorpusFailures, phaseRoundingS } from "./e2e/exec-phases.js";
 import { fakeBackend } from "./e2e/fake-backend.js";
 import { tempDirectory, writeClientState, writeFixtureRepo } from "./e2e/fixture.js";
 import {
@@ -152,4 +152,34 @@ test("the overhead report aggregates exec phases over the warm samples", () => {
   expect(() => overheadReport([...prefix, ...warm.slice(1), sample(0.2)], baseline, host)).toThrow(
     "Missing warm-run measurement: execPhasesS",
   );
+});
+
+// Kills: accepting a corpus without phase timings, with rows missing phases, with rows outside the tolerance, or with a phase no row passed through.
+test("a timed corpus meets the phase acceptance only when every warm row is complete and within tolerance", () => {
+  const phases = { request: 0.001, admit: 0, spawn: 0.05, run: 0.1, collect: 0.002, finish: 0 };
+  const prefix = [sample(9, phases), sample(9, phases)];
+  const warm = Array.from({ length: 10 }, () => sample(0.2, phases));
+  expect(phaseCorpusFailures(overheadReport([...prefix, ...warm], baseline, host))).toEqual([]);
+  expect(
+    phaseCorpusFailures(
+      overheadReport([...prefix, ...warm.map(() => sample(0.2))], baseline, host),
+    ),
+  ).toEqual(["no exec phase timings in the corpus"]);
+  expect(
+    phaseCorpusFailures(
+      overheadReport([...prefix, ...warm.slice(1), sample(0.1, phases)], baseline, host),
+    ),
+  ).toEqual(["1 of 10 rows outside the phase tolerance"]);
+  const { finish: _finish, ...partial } = phases;
+  expect(
+    phaseCorpusFailures(
+      overheadReport([...prefix, ...warm.map(() => sample(0.2, partial))], baseline, host),
+    ),
+  ).toEqual(["no row passed through phase finish"]);
+  expect(
+    phaseCorpusFailures({
+      samples: 10,
+      execPhases: { rows: 9, rowsOutsideTolerance: 0, phases },
+    }),
+  ).toEqual(["9 of 10 warm rows carry phase timings"]);
 });
