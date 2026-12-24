@@ -29,7 +29,7 @@ interface BackendFixture {
 }
 
 export async function createBackendFixture(
-  options: Pick<LinuxBackendOptions, "execSignals"> = {},
+  options: Pick<LinuxBackendOptions, "execSignals" | "dependencyCacheRoot"> = {},
 ): Promise<BackendFixture> {
   const ready = await realPodmanGate();
   const test = realPodmanTest(ready);

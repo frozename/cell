@@ -157,6 +157,16 @@ export async function runPlacementShell(
   mode: string,
   options: PlacementCase = {},
 ): Promise<{ code: number; writes: string }> {
+  const { code, writes } = await runPlacementShellWithStderr(script, mode, options);
+  return { code, writes };
+}
+
+/** As runPlacementShell, and also returns what the writer printed on stderr. */
+export async function runPlacementShellWithStderr(
+  script: string,
+  mode: string,
+  options: PlacementCase = {},
+): Promise<{ code: number; writes: string; stderr: string }> {
   const base = await mkdtemp(join(tmpdir(), "cell-placement-"));
   const unit = `${base}/sys/fs/cgroup${group}`;
   const procDir = `${base}/proc`;
@@ -196,6 +206,15 @@ export async function runPlacementShell(
           live-elsewhere:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; mode=stranded ;;
           unreadable:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; chmod 000 "$base/proc/32/stat"; mode=stranded ;;
           cgroup-unreadable:31) /bin/rm -- "$base/proc/32/cgroup" ;;
+          # The helper is inside do_exit (PF_EXITING, 0x4) and still running: the kernel accepts
+          # its write but skips the move, so it stays in the unit until it becomes a zombie.
+          exiting-unmoved:31)
+            command printf '32 (sleep) R 31 0 0 0 0 4 ${"0 ".repeat(12)}123 0\\n' > "$base/proc/32/stat"
+            mode=stranded ;;
+          # A live helper whose flags carry other bits, but not PF_EXITING.
+          flagged-live:31)
+            command printf '32 (sleep) S 31 0 0 0 0 4194368 ${"0 ".repeat(12)}123 0\\n' > "$base/proc/32/stat"
+            mode=stranded ;;
         esac
       }
       # A leaf whose cgroup.procs cannot be opened for writing, as when the kernel refuses the move.
@@ -219,13 +238,13 @@ export async function runPlacementShell(
         options.client ?? "",
         group,
       ],
-      stderr: "ignore",
+      stderr: "pipe",
     });
-    const code = await child.exited;
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
     const writes = await Bun.file(`${base}/writes`)
       .text()
       .catch(() => "");
-    return { code, writes };
+    return { code, writes, stderr };
   } finally {
     await rm(base, { recursive: true, force: true });
   }
