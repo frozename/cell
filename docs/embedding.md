@@ -40,6 +40,16 @@ when a container exists: a lease that is acquired and never used creates no cont
 first exec pays the create. Enable it when leases normally prepare dependencies and the
 per-lease create latency matters; leave it off to keep the container present from acquire.
 
+The `signal` verb is off by default. Set `execSignals: true` in the Linux options to offer it for
+kinds whose invocations run in their own cgroup leaf (not `check` or `build`), and list `signal` in
+`describeDataPlane(...).implementedVerbs`. The node implements the verb for a lease only when its
+unit can deliver exactly, and `hello` advertises it only then. With the option on, each such
+payload leads its own session and process group with SIGINT and SIGQUIT at their defaults, so the
+image must provide util-linux `setsid` and GNU coreutils `env` 8.31 or later. A signal freezes the
+invocation's leaf, delivers once to the payload's process group and thaws it. It targets only the
+live exec with that ID, never a later one, and answers `signalled: false` once that exec has
+finished or for an ID the lease never ran.
+
 If a lazy lease's first create or start fails, the backend removes that attempt's container and
 the lease goes back to having none, so its next first use creates again. When the removal cannot
 be proven, or a Podman command of the attempt could not be proven to have exited, the lease is

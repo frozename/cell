@@ -62,6 +62,7 @@ import {
 import { LeaseTeardown } from "./teardown.js";
 import { UncreatedLeases } from "./uncreated-leases.js";
 import {
+  assertValidExecId,
   confinedWorkspace,
   isDigestImage,
   makeWorkspaceDirectory,
@@ -115,6 +116,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceStagingTimeoutMs: number;
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly lazyLeaseContainer: boolean;
+  private readonly execSignals: boolean;
   private readonly kinds = new Map<string, SandboxKind>();
   /** Per-lease disk budgets, kept so a direct invocation can report a breach after it exits. */
   private readonly diskBudgets = new Map<string, LeaseDiskBudget>();
@@ -160,6 +162,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.workspaceInspectionTimeoutMs = settings.workspaceInspectionTimeoutMs;
     this.helperLauncher = settings.helperLauncher;
     this.lazyLeaseContainer = options.lazyLeaseContainer === true;
+    this.execSignals = options.execSignals === true;
     this.storageIsolation = settings.storageIsolation;
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
@@ -243,6 +246,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       execEnvDir: settings.execEnvDir,
       childEnvironment: this.childEnvironment,
       envAllowlist: settings.envAllowlist,
+      signallable: this.execSignals,
       base: (argv): CommandRequest => this.base(argv),
       run: this.run,
       workspaceQuotaBreached: (leaseId, budget, code): Promise<boolean> =>
@@ -360,6 +364,12 @@ export class LinuxContainerBackend implements IsolationBackend {
         if (this.lifecycle.isCurrentGeneration(leaseId, generation))
           await this.releaseUnit(leaseId);
       },
+      ...(this.signalsKind(kind)
+        ? {
+            signal: (id: string, sig: ExecSignal): Promise<boolean> =>
+              this.executions.signalExecution(leaseId, id, sig, generation),
+          }
+        : {}),
       ...this.dependencies.attach(this.lifecycle, args, workspace, generation, () => {
         this.assertWorkspaceAvailable(leaseId);
       }),
@@ -642,8 +652,17 @@ export class LinuxContainerBackend implements IsolationBackend {
     await this.lifecycle.reap(leaseId);
   }
 
-  signalInvocation(_leaseId: string, _execId: string, _sig: ExecSignal): Promise<boolean> {
-    return Promise.reject(new Error("exec signals are unavailable for this lease"));
+  /** Signals one live invocation's payload group inside its lease; see `execSignals`. */
+  async signalInvocation(leaseId: string, execId: string, sig: ExecSignal): Promise<boolean> {
+    safeLeaseName(leaseId);
+    assertValidExecId(execId);
+    if (!this.signalsKind(this.kinds.get(leaseId)))
+      throw new Error("exec signals are unavailable for this lease");
+    return await this.executions.signalExecution(leaseId, execId, sig);
+  }
+
+  private signalsKind(kind: SandboxKind | undefined): boolean {
+    return this.execSignals && kind !== undefined && this.lifecycle.usesInvocationGate(kind);
   }
 
   /** Stops one invocation's process tree inside its lease. */

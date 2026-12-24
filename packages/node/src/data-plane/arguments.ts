@@ -9,6 +9,8 @@ import {
   type ProbeRequest,
   ProbeRequestSchema,
   type RequestHeader,
+  type SignalRequest,
+  SignalRequestSchema,
 } from "@cell/contract";
 import { type ArchiveReader, SyncQuota, SyncReject, TarArchiveReader } from "@cell/executor";
 
@@ -20,6 +22,7 @@ type SyncApply = Extract<DataPlaneStructuredRequest, { verb: "sync-apply" }>;
 export type ParsedArgs =
   | { verb: "hello" | "version" | "gc" }
   | { verb: "probe"; args: ProbeRequest["args"] }
+  | { verb: "signal"; args: SignalRequest["args"] }
   | { verb: "sync-plan"; args: { manifest: unknown[] } }
   | Extract<DataPlaneStructuredRequest, { verb: "prepare" }>
   | DataPlaneExecRequest
@@ -84,6 +87,7 @@ export function exceedsCurrentLimits(args: ParsedArgs, lease: DataPlaneLease): b
     case "version":
     case "prepare":
     case "probe":
+    case "signal":
       return false;
   }
 }
@@ -146,10 +150,13 @@ function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failu
     case "exec":
     case "run":
       return execArgs(verb, args, lease);
+    case "signal": {
+      const parsed = SignalRequestSchema.shape.args.safeParse(args);
+      return parsed.success ? { verb, args: parsed.data } : "reject";
+    }
     case "attach":
     case "fs":
     case "git-in":
-    case "signal":
     case "sync-out":
       return "reject";
   }
