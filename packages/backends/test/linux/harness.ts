@@ -377,7 +377,7 @@ function unshareResponse(settings: HarnessSettings, root: string): string {
   return `
     if [ "$2" = /bin/rm ]; then
       ${settings.probeWorkspaceRemovalFailure === true ? "exit 125;" : ""}
-      case "$6" in */dependency-cache/staging/*)
+      case "$6" in */dependency-cache/staging/*|*/dependency-cache/trash/*)
         if [ -f '${root}/staging-rm-fail' ]; then exit 125; fi
         /bin/chmod -R u+w -- "$6" 2>/dev/null || : ;; esac
     fi

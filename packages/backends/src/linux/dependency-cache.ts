@@ -7,7 +7,7 @@ import type {
 } from "@cell/executor";
 
 import { createHash, randomBytes } from "node:crypto";
-import { constants, type Dirent, type Stats } from "node:fs";
+import { type BigIntStats, constants, type Dirent, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, parse, relative, resolve } from "node:path";
 
@@ -100,7 +100,7 @@ async function privateDirectory(
   return info.dev;
 }
 
-interface Layout {
+export interface Layout {
   readonly root: string;
   readonly entries: string;
   readonly staging: string;
@@ -109,6 +109,8 @@ interface Layout {
 
 export class DependencyCache {
   private readonly verified = new Set<string>();
+  /** Staging directories of fills this process has not finished with. */
+  private readonly live = new Set<string>();
   private ready?: Promise<Layout>;
 
   private readonly root: string;
@@ -165,11 +167,67 @@ export class DependencyCache {
     return join((await this.layout()).entries, ...checkedAddress(t));
   }
 
+  locations(): Promise<Layout> {
+    return this.layout();
+  }
+
+  entryPath(t: CacheAddress): Promise<string> {
+    return this.entry(t);
+  }
+
+  isLive(staging: string): boolean {
+    return this.live.has(staging);
+  }
+
+  async identity(path: string): Promise<BigIntStats> {
+    const { root } = await this.layout();
+    return await confinedIO<Promise<BigIntStats>, [{ bigint: true }]>(root, path, lstat, {
+      bigint: true,
+    });
+  }
+
+  /** Makes completed renames and unlinks in a cache directory durable. */
+  async syncDirectory(path: string): Promise<void> {
+    const { root } = await this.layout();
+    const handle = await confinedIO(
+      root,
+      path,
+      open,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** Names a published entry by its inode, which a move to trash keeps. */
+  async generation(t: CacheAddress, manifestSha256: string): Promise<string | undefined> {
+    const entry = await this.entry(t);
+    try {
+      const info = await this.identity(entry);
+      if (!info.isDirectory() || (await this.manifestDigest(entry)) !== manifestSha256)
+        return undefined;
+      return `linux-v1:${String(info.dev)}:${String(info.ino)}`;
+    } catch (error) {
+      // A concurrent discard can remove the entry after it was published.
+      if (missing(error)) return undefined;
+      throw error;
+    }
+  }
+
   async stage(assertOpen: () => void = () => undefined): Promise<string> {
     const { staging } = await this.layout();
     assertOpen();
     const path = join(staging, randomBytes(16).toString("hex"));
-    await confinedIO(staging, path, mkdir, { mode: 0o700, recursive: false });
+    this.live.add(path);
+    try {
+      await confinedIO(staging, path, mkdir, { mode: 0o700, recursive: false });
+    } catch (error) {
+      this.live.delete(path);
+      throw error;
+    }
     return path;
   }
 
@@ -234,7 +292,7 @@ export class DependencyCache {
         if (!info.isDirectory() || info.uid !== this.serviceUid || fileMode(info.mode) !== 0o555)
           return "corrupt";
       }
-      return (await this.matchesManifest(entry, hash)) ? "valid" : "corrupt";
+      return (await this.manifestDigest(entry)) === hash ? "valid" : "corrupt";
     } catch (error) {
       if (missing(error)) return "absent";
       if (error instanceof Error && "code" in error && error.code === "ELOOP") return "corrupt";
@@ -242,9 +300,10 @@ export class DependencyCache {
     }
   }
 
-  private async matchesManifest(entry: string, hash: string): Promise<boolean> {
+  /** Undefined unless the manifest is a private read-only file of the service. */
+  async manifestDigest(entry: string): Promise<string | undefined> {
     const path = join(entry, "manifest.json");
-    if (!(await inspect(entry, path)).isFile()) return false;
+    if (!(await inspect(entry, path)).isFile()) return undefined;
     const file = await confinedIO(
       entry,
       path,
@@ -254,10 +313,10 @@ export class DependencyCache {
     try {
       const info = await file.stat();
       if (!info.isFile() || info.uid !== this.serviceUid || fileMode(info.mode) !== 0o444)
-        return false;
+        return undefined;
       const digest = createHash("sha256");
       for await (const chunk of readChunks(file.fd)) digest.update(chunk);
-      return digest.digest("hex") === hash;
+      return digest.digest("hex");
     } finally {
       await file.close();
     }
@@ -277,22 +336,33 @@ export class DependencyCache {
       await this.removeStage(staging);
     } catch {
       console.error("Dependency staging removal failed");
+    } finally {
+      this.live.delete(staging);
     }
   }
 
   async removeStage(staging: string): Promise<void> {
     const { staging: stagingRoot } = await this.layout();
-    if (!confinedPath(staging, stagingRoot) || dirname(staging) !== stagingRoot)
-      throw new Error("Invalid dependency staging path");
-    await assertDirectoryChain(stagingRoot);
+    await this.removeChild(stagingRoot, staging, "staging");
+    this.live.delete(staging);
+  }
+
+  async removeTrash(path: string): Promise<void> {
+    await this.removeChild((await this.layout()).trash, path, "trash");
+  }
+
+  private async removeChild(parent: string, path: string, kind: string): Promise<void> {
+    if (!confinedPath(path, parent) || dirname(path) !== parent)
+      throw new Error(`Invalid dependency ${kind} path`);
+    await assertDirectoryChain(parent);
     const result = await this.commands.run(
-      this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", staging], {
+      this.commands.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
         outputMaxBytes: 4096,
         timeoutMs: 60_000,
       }),
     );
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
-      throw new Error("Dependency staging removal failed");
+      throw new Error(`Dependency ${kind} removal failed`);
   }
 
   async publish(
@@ -319,6 +389,7 @@ export class DependencyCache {
       return { ok: false, reason: "build_failed", detail: "Invalid prepared dependency tree" };
     if (result.code !== dependencyExit.ok)
       return { ok: false, reason: "unavailable", detail: "Dependency publish unavailable" };
+    this.live.delete(staging);
     return publishResult(result.stdout);
   }
 

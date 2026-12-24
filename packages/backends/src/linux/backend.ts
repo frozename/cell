@@ -12,6 +12,7 @@ import type {
 import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
 import { join } from "node:path";
 
+import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { ExecutionArgs } from "./execution.js";
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
 import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
@@ -265,6 +266,11 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   readonly listLiveLeaseIds = (): Promise<ReadonlySet<string>> =>
     listLiveLeaseIds(this.run, this.base.bind(this), this.uncreatedLeases);
+
+  /** Set only when `dependencyRetention` is configured. */
+  get dependencyRetention(): LinuxDependencyRetention | undefined {
+    return this.dependencies.retention;
+  }
 
   readonly reclaimOrphanedUnits = (): Promise<void> =>
     this.dependencies.reclaimOrphanedUnits((name) => this.lifecycle.removeOrphanFetchUnit(name));

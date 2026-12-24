@@ -32,7 +32,12 @@ import {
   removeFetchSandboxTmpfsVolumes,
   sandboxTmpfsVolumes,
 } from "./tmpfs-volumes.js";
-import { LEASE_UNIT_PREFIX, leaseIdFromFetchUnitName, text } from "./validation.js";
+import {
+  LEASE_UNIT_PREFIX,
+  leaseIdFromFetchUnitName,
+  leaseIdFromUnitName,
+  text,
+} from "./validation.js";
 
 export type OrphanFetchRemovalResult = "removed" | "owned" | "skipped" | "unproven";
 export type OrphanFetchRemoval = (name: string) => Promise<OrphanFetchRemovalResult>;
@@ -249,18 +254,33 @@ async function attemptOrphanRemoval(
   });
 }
 
-async function sweepFetchContainers(
-  commands: DependencyCommands,
-  removeOrphan: OrphanFetchRemoval,
-  skipLiveLeaseUnits = false,
-): Promise<void> {
+async function unitNames(commands: DependencyCommands): Promise<Set<string>> {
   const listed = await commands.run(
     commands.base(["ps", "--all", "--format", "{{.Names}}"], {
       outputMaxBytes: 1024 * 1024,
     }),
   );
   if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
-  const units = new Set(text(listed.stdout).split(/\r?\n/u));
+  return new Set(text(listed.stdout).split(/\r?\n/u));
+}
+
+/** Which kinds of unit are listed, in any state. Rejects when the listing fails. */
+export async function unitsListed(
+  commands: DependencyCommands,
+): Promise<{ readonly fetch: boolean; readonly lease: boolean }> {
+  const names = [...(await unitNames(commands))];
+  return {
+    fetch: names.some((name) => leaseIdFromFetchUnitName(name) !== undefined),
+    lease: names.some((name) => leaseIdFromUnitName(name) !== undefined),
+  };
+}
+
+async function sweepFetchContainers(
+  commands: DependencyCommands,
+  removeOrphan: OrphanFetchRemoval,
+  skipLiveLeaseUnits = false,
+): Promise<void> {
+  const units = await unitNames(commands);
   const failures: SweepFailure[] = [];
   for (const name of units) {
     const leaseId = leaseIdFromFetchUnitName(name);

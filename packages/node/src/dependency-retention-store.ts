@@ -34,6 +34,12 @@ const eligible = `
 
 type Candidate = Omit<DependencyCollectionClaim, "claimId"> & { claimId: string | null };
 
+export type RetentionCandidate = CacheTuple & {
+  readonly bytes: number;
+  readonly inodes: number;
+  readonly lastUsedAtS: number;
+};
+
 export class DependencyRetentionStore {
   private readonly db: Database;
 
@@ -164,12 +170,29 @@ export class DependencyRetentionStore {
     );
   }
 
-  candidates(owner: string, cutoffS: number): CacheTuple[] {
+  /** Least recently used first. */
+  candidates(owner: string, cutoffS: number): RetentionCandidate[] {
     return this.db
-      .query<CacheTuple, [string, number]>(
-        `SELECT r.client, r.namespace, r.cacheKey ${eligible} ORDER BY r.namespace, r.cacheKey`,
+      .query<RetentionCandidate, [string, number]>(
+        `SELECT r.client, r.namespace, r.cacheKey, e.bytes, e.inodes,
+           MAX(e.createdAtS, e.lastUsedAtS) AS lastUsedAtS ${eligible}
+         ORDER BY lastUsedAtS, r.namespace, r.cacheKey`,
       )
       .all(owner, cutoffS);
+  }
+
+  /** Each on-disk address counts once, however many clients record it. */
+  usage(): { bytes: number; inodes: number } {
+    return (
+      this.db
+        .query<{ bytes: number; inodes: number }, []>(
+          `SELECT COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(inodes), 0) AS inodes FROM (
+             SELECT MAX(bytes) AS bytes, MAX(inodes) AS inodes
+             FROM dependency_entries GROUP BY namespace, cacheKey
+           )`,
+        )
+        .get() ?? { bytes: 0, inodes: 0 }
+    );
   }
 
   claim(tuple: CacheTuple, owner: string, cutoffS: number): DependencyCollectionClaim | undefined {

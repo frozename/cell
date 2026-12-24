@@ -8,6 +8,7 @@ import type {
 } from "../control-plane/types.js";
 import type { DataPlaneDependencies, HandleDataPlaneInput } from "../data-plane/types.js";
 import type {
+  DependencyCollectionOptions,
   DependencyCollectionResult,
   DependencyRetentionOwner,
 } from "../dependency-collection.js";
@@ -96,6 +97,10 @@ export type NodeService = {
   health(): Promise<NodeHealth>;
   /** Until runtime rehydration lands, a restored workspace alone cannot serve probe or workspace operations. */
   handle(input: Omit<HandleDataPlaneInput, "deps">): Promise<number>;
-  readonly collectDependencies?: (minimumAgeS: number) => Promise<DependencyCollectionResult>;
+  /** Manual and opt-in: nothing collects unless the embedder calls this. */
+  readonly collectDependencies?: (
+    minimumAgeS: number,
+    options?: DependencyCollectionOptions,
+  ) => Promise<DependencyCollectionResult>;
   close(): Promise<void>;
 };
