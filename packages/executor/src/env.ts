@@ -49,7 +49,7 @@ export const ENV = {
   },
   CELL_CONTENT_COLLECT_INTERVAL_S: {
     description:
-      "Positive integer seconds between automatic collections of unreferenced blobs in the node's content store. Each pass is bounded and skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS.",
+      "Positive integer seconds, at most 2147483 (about 24.8 days), between automatic collections of unreferenced blobs in the node's content store. Each pass is bounded and skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS.",
     sensitive: false,
   },
   CELL_HELPER_TIMINGS: {

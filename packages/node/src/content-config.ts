@@ -24,16 +24,23 @@ export function resolveContentMaxBytes(
 }
 
 /**
- * Seconds between automatic content collections; falls back to CELL_CONTENT_COLLECT_INTERVAL_S,
- * otherwise the node never collects on its own.
+ * The longest collection interval one timer can wait: a timer delay past 2^31 - 1 ms is clamped to
+ * 1 ms by the runtime, which would turn a rare schedule into a loop.
+ */
+export const MAX_CONTENT_COLLECT_INTERVAL_S = Math.floor((2 ** 31 - 1) / 1000);
+
+/**
+ * Seconds between automatic content collections, at most MAX_CONTENT_COLLECT_INTERVAL_S; falls back
+ * to CELL_CONTENT_COLLECT_INTERVAL_S, otherwise the node never collects on its own.
  */
 export function resolveContentCollectIntervalS(
   configured: number | undefined,
   source?: EnvSource,
 ): number | undefined {
-  return positive(
-    configured,
-    readEnv("CELL_CONTENT_COLLECT_INTERVAL_S", source),
-    "Content collection interval seconds",
-  );
+  const what = "Content collection interval seconds";
+  const value = positive(configured, readEnv("CELL_CONTENT_COLLECT_INTERVAL_S", source), what);
+  if (value !== undefined && value > MAX_CONTENT_COLLECT_INTERVAL_S) {
+    throw invalidConfiguration(`${what} must be at most ${String(MAX_CONTENT_COLLECT_INTERVAL_S)}`);
+  }
+  return value;
 }

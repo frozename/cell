@@ -1,5 +1,7 @@
 import type { ClientContentStore } from "./content-store.js";
 
+import { MAX_CONTENT_COLLECT_INTERVAL_S } from "./content-config.js";
+
 /** The most blobs one scheduled pass unlinks; the rest wait for the next pass. */
 export const CONTENT_COLLECTION_BATCH = 256;
 
@@ -11,13 +13,24 @@ export interface ContentCollectionSchedule {
 /**
  * Collect unreferenced blobs every `intervalS` seconds, one bounded pass at a time. A pass that
  * meets an open sync busy window is skipped, not queued, and a failed pass is reported and retried
- * on the next tick, so collection never adds work to an apply.
+ * on the next tick, so collection never adds work to an apply. `intervalS` is a positive integer of
+ * at most MAX_CONTENT_COLLECT_INTERVAL_S; anything else is a RangeError, since the runtime clamps a
+ * longer timer to 1 ms.
  */
 export function scheduleContentCollection(
   store: ClientContentStore,
   intervalS: number,
   signal: AbortSignal,
 ): ContentCollectionSchedule {
+  if (
+    !Number.isSafeInteger(intervalS) ||
+    intervalS <= 0 ||
+    intervalS > MAX_CONTENT_COLLECT_INTERVAL_S
+  ) {
+    throw new RangeError(
+      `Content collection interval must be a positive integer of at most ${String(MAX_CONTENT_COLLECT_INTERVAL_S)} seconds`,
+    );
+  }
   let running: Promise<void> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pass = async (): Promise<void> => {

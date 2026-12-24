@@ -81,8 +81,8 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    */
   readonly contentStore?: ClientContentStore;
   /**
-   * Positive integer seconds between automatic, bounded collections of `contentStore`'s
-   * unreferenced blobs, skipped while any sync apply is in its busy window. Falls back to
+   * Positive integer seconds, at most 2147483 (about 24.8 days), between automatic, bounded
+   * collections of `contentStore`'s unreferenced blobs, skipped while any sync apply is in its busy window. Falls back to
    * CELL_CONTENT_COLLECT_INTERVAL_S; unset, the node never collects on its own. Ignored without a
    * `contentStore`.
    */
