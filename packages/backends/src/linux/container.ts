@@ -8,7 +8,9 @@ import type {
   OrphanFetchRemovalResult,
 } from "./fetch-unit.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
+import type { DependencyBindSources } from "./paths.js";
 import type { ReapTimer, ReapTimings } from "./reap-timings.js";
+import type { RuntimeDialect } from "./runtime-dialect.js";
 import type { ScratchOutcome } from "./scratch-check.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
@@ -17,7 +19,7 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
 import { FetchLifecycle } from "./fetch-lifecycle.js";
 import { cancelPending, completedInvocations, type InvocationState } from "./invocation-state.js";
-import { type DependencyBindSources, podmanCreateArgv } from "./paths.js";
+import { podmanDialect } from "./podman-dialect.js";
 import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { timedProof } from "./reap-timings.js";
 import { ScratchChecks } from "./scratch-proof.js";
@@ -28,7 +30,7 @@ import {
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
 import { awaitInvocationClients, startUnit, stopUnit } from "./unit-restart.js";
-import { assertValidExecId, safeLeaseName, safeToRemove, text } from "./validation.js";
+import { assertValidExecId, safeLeaseName, text } from "./validation.js";
 
 export type RemovalResult =
   { readonly removed: true } | { readonly removed: false; readonly error: Error };
@@ -36,6 +38,8 @@ export type RemovalResult =
 interface ContainerLifecycleDependencies {
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  /** The container engine's argv and failure mapping; Podman's when absent. */
+  readonly dialect?: RuntimeDialect | undefined;
   readonly invocationBoundary?: InvocationBoundary;
   readonly dependencyRoot: string;
   readonly cgroupParentSlice: string | undefined;
@@ -63,6 +67,7 @@ interface UncreatedUnit {
 
 export class ContainerLifecycle implements FetchLease {
   private readonly dependencies: ContainerLifecycleDependencies;
+  private readonly dialect: RuntimeDialect;
   private readonly fetchLifecycle: FetchLifecycle;
   invocationGateSupported = false;
   private readonly closing = new Set<string>();
@@ -90,6 +95,7 @@ export class ContainerLifecycle implements FetchLease {
 
   constructor(dependencies: ContainerLifecycleDependencies) {
     this.dependencies = dependencies;
+    this.dialect = dependencies.dialect ?? podmanDialect;
     this.scratchChecks = new ScratchChecks(dependencies);
     this.fetchLifecycle = new FetchLifecycle({
       commands: dependencies,
@@ -246,7 +252,7 @@ export class ContainerLifecycle implements FetchLease {
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
     const container = safeLeaseName(args.leaseId);
-    const argv = podmanCreateArgv({
+    const argv = this.dialect.createArgv({
       container,
       image: args.image,
       workspace,
@@ -259,12 +265,12 @@ export class ContainerLifecycle implements FetchLease {
     const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, args.limits);
     if (volumes !== undefined) {
       this.ownedUnits.delete(container);
-      if (/in use|being used/i.test(text(volumes.stderr))) {
+      if (this.dialect.nameConflict("create-volumes", volumes)) {
         throw new UnitNameConflictError(
           `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
         );
       }
-      throw podmanFailure("Podman create isolation unit tmpfs volumes", volumes);
+      throw this.dialect.failure("create-volumes", volumes);
     }
     const created = await this.dependencies.run(this.dependencies.base(argv));
     if (created.code !== 0) throw await this.createFailure(container, created);
@@ -273,7 +279,7 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   /**
-   * The error for a failed podman create. The unit was not created, so nothing holds its volumes:
+   * The error for a failed unit create. The unit was not created, so nothing holds its volumes:
    * they are removed here, and a removal that cannot be proven is logged and named in the error;
    * the next create of the same unit replaces them, and the orphan volume sweep reclaims them.
    */
@@ -281,16 +287,14 @@ export class ContainerLifecycle implements FetchLease {
     const volumesLeft = await removeSandboxTmpfsVolumes(this.dependencies, container);
     this.ownedUnits.delete(container);
     const unproven =
-      volumesLeft === undefined
-        ? ""
-        : podmanFailure("Podman unit tmpfs volume removal", volumesLeft).message;
+      volumesLeft === undefined ? "" : this.dialect.failure("volume-removal", volumesLeft).message;
     if (unproven !== "") console.error(unproven);
     const suffix = unproven === "" ? "" : `; ${unproven}`;
-    if (/already exists|name .* in use/i.test(text(created.stderr)))
+    if (this.dialect.nameConflict("create", created))
       return new UnitNameConflictError(
         `isolation unit name conflict: ${text(created.stderr).slice(0, 4096).trim()}${suffix}`,
       );
-    const failure = podmanFailure("Podman create isolation unit", created);
+    const failure = this.dialect.failure("create", created);
     return suffix === "" ? failure : new Error(failure.message + suffix, { cause: failure });
   }
 
@@ -298,8 +302,10 @@ export class ContainerLifecycle implements FetchLease {
     const container = safeLeaseName(leaseId);
     const generation = this.generations.get(leaseId);
     this.dependencies.invocationBoundary?.invalidate(container);
-    const started = await this.dependencies.run(this.dependencies.base(["start", container]));
-    if (started.code !== 0) throw podmanFailure("Podman start isolation unit", started);
+    const started = await this.dependencies.run(
+      this.dependencies.base(this.dialect.startArgv(container)),
+    );
+    if (started.code !== 0) throw this.dialect.failure("start", started);
     if (this.generations.get(leaseId) !== generation)
       throw new Error("isolation lease is stopping or closed");
     this.scratchProofs.set(leaseId, this.checkScratchMounts(leaseId, container));
@@ -369,12 +375,14 @@ export class ContainerLifecycle implements FetchLease {
 
   /** The unit operations the backend probe uses, bound to this lifecycle. */
   probeHooks(): {
+    readonly dialect: RuntimeDialect;
     readonly remove: (container: string) => Promise<RemovalResult>;
     readonly removeProbeWorkspace: (path: string) => Promise<RemovalResult>;
     readonly claimUnit: (container: string) => () => void;
     readonly sweepOrphanVolumes: () => Promise<VolumeSweepResult>;
   } {
     return {
+      dialect: this.dialect,
       remove: (container) => this.remove(container),
       removeProbeWorkspace: (path) => this.removeProbeWorkspace(path),
       claimUnit: (container) => this.claimUnit(container),
@@ -624,11 +632,12 @@ export class ContainerLifecycle implements FetchLease {
 
   private async restartUnit(container: string, leaseId: string, timer?: ReapTimer): Promise<void> {
     await this.fenceInvocations(leaseId);
-    await stopUnit(this.dependencies, container, timer);
+    const commands = { ...this.dependencies, dialect: this.dialect };
+    await stopUnit(commands, container, timer);
     if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))
       await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
     await this.clearInvocationLeaves(leaseId);
-    await startUnit(this.dependencies, container, timer);
+    await startUnit(commands, container, timer);
   }
 
   private async recoverInvocations(leaseId: string): Promise<void> {
@@ -713,30 +722,26 @@ export class ContainerLifecycle implements FetchLease {
       // A scratch check exec racing the removal would outlive the unit, waiting on it for seconds.
       await this.scratchChecks.supersede(container);
       const removed = await this.dependencies.run(
-        this.dependencies.base(["rm", "--force", "--volumes", "--time", "0", container], {
+        this.dependencies.base(this.dialect.removeArgv(container), {
           timeoutMs: 10_000,
           outputMaxBytes: 4096,
         }),
       );
-      if (
-        !removed.timedOut &&
-        (removed.code === 0 ||
-          (!removed.outputLimitReached && safeToRemove(removed.code, removed.stderr)))
-      ) {
+      if (this.dialect.removed(removed)) {
         const volumes = await removeSandboxTmpfsVolumes(this.dependencies, container);
         if (volumes === undefined) {
           this.ownedUnits.delete(container);
           return { removed: true };
         }
-        const error = podmanFailure("Podman unit tmpfs volume removal", volumes);
+        const error = this.dialect.failure("volume-removal", volumes);
         console.error(error.message);
         return { removed: false, error };
       }
-      const error = podmanFailure("Podman unit removal", removed);
+      const error = this.dialect.failure("remove", removed);
       console.error(error.message);
       return { removed: false, error };
     } catch (error) {
-      const failure = error instanceof Error ? error : new Error("Podman unit removal failed");
+      const failure = error instanceof Error ? error : this.dialect.failure("remove");
       console.error(failure.message);
       return { removed: false, error: failure };
     } finally {

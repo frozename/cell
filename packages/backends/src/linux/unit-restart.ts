@@ -1,12 +1,16 @@
 import type { InvocationState } from "./invocation-state.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 import type { ReapTimer } from "./reap-timings.js";
+import type { RuntimeDialect } from "./runtime-dialect.js";
 
-import { podmanFailure, waitWithin } from "./process.js";
+import { podmanDialect } from "./podman-dialect.js";
+import { waitWithin } from "./process.js";
 
 interface Management {
   readonly base: (argv: readonly string[], extras: Partial<CommandRequest>) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  /** Podman's when absent. */
+  readonly dialect?: RuntimeDialect | undefined;
 }
 
 const STOP_MS = 2_000;
@@ -23,16 +27,16 @@ export async function stopUnit(
   container: string,
   timer?: ReapTimer,
 ): Promise<void> {
+  const dialect = management.dialect ?? podmanDialect;
   timer?.mark();
   const stopped = await management.run(
-    management.base(["stop", "--time", "0", container], {
+    management.base(dialect.restartArgv(container).stop, {
       timeoutMs: STOP_MS,
       outputMaxBytes: 4096,
     }),
   );
   timer?.lap("stop");
-  if (stopped.code !== 0 || stopped.timedOut)
-    throw podmanFailure("Podman stop for lease reaping", stopped);
+  if (stopped.code !== 0 || stopped.timedOut) throw dialect.failure("restart-stop", stopped);
 }
 
 export async function startUnit(
@@ -40,16 +44,16 @@ export async function startUnit(
   container: string,
   timer?: ReapTimer,
 ): Promise<void> {
+  const dialect = management.dialect ?? podmanDialect;
   timer?.mark();
   const started = await management.run(
-    management.base(["start", container], {
+    management.base(dialect.restartArgv(container).start, {
       timeoutMs: START_MS,
       outputMaxBytes: 4096,
     }),
   );
   timer?.lap("start");
-  if (started.code !== 0 || started.timedOut)
-    throw podmanFailure("Podman start for lease reaping", started);
+  if (started.code !== 0 || started.timedOut) throw dialect.failure("restart-start", started);
 }
 
 /** A client still starting an exec must not be able to reach the restarted unit. */

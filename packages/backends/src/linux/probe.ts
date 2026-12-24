@@ -4,6 +4,7 @@ import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { RuntimeDialect } from "./runtime-dialect.js";
 import type {
   LinuxBackendProbe,
   StorageIsolation,
@@ -13,7 +14,6 @@ import type {
 
 import { confinedIO } from "./dependency-cache.js";
 import { EXEC_WRAPPER } from "./exec-wrapper.js";
-import { podmanCreateArgv } from "./paths.js";
 import {
   type Inspection,
   probeCapEffReason,
@@ -53,6 +53,8 @@ interface ProbeOptions {
   readonly images: ReadonlySet<string>;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
+  /** The probe unit is created as the lease units are, so it proves what they will run. */
+  readonly dialect: RuntimeDialect;
   readonly storageRoot: string;
   readonly runRoot: string;
   readonly idSource: () => string;
@@ -243,7 +245,7 @@ export class LinuxProbe {
     }
     const created = await this.options.run(
       this.options.base(
-        podmanCreateArgv({
+        this.options.dialect.createArgv({
           container: unit,
           image,
           workspace,
