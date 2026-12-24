@@ -398,7 +398,7 @@ function bulkNeed(sample: RunSample): number {
 
 // Kills: a reused workspace resending more than the changed file, adoption skipped for a
 // donor that ran an exec, a retained tree drifting so a later lease resends its directory,
-// an adopting acquire launching more than its revalidate and adopt helpers, or reuse
+// an adopting acquire launching more than its one revalidate-and-adopt helper, or reuse
 // regressing warm overhead beyond the CI bound.
 test("C32: warm leases on a reused workspace send one file and publish the warm p50", async () => {
   const files = 1000;
@@ -478,9 +478,9 @@ test("C32: warm leases on a reused workspace send one file and publish the warm 
     await writeFile(join(tmpdir(), "e2e-reuse.json"), json + "\n");
     console.error("E2E_REUSE_JSON " + json);
     expect(phaseCorpusFailures(report)).toEqual([]);
-    // One helper launch checks the donor's marker and walks it, one renames it and sweeps its
-    // stage key; nothing else on an adopting acquire reaches Podman.
-    expect(report.podmanSpawns?.acquire).toEqual({ unshare: 2 });
+    // One helper launch checks the donor's marker, walks it, renames it and sweeps its stage
+    // key; nothing else on an adopting acquire reaches Podman.
+    expect(report.podmanSpawns?.acquire).toEqual({ unshare: 1 });
     expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
   } finally {
     await runCleanups(cleanups);
