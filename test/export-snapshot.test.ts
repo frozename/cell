@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 
 import type { SnapshotFile, SnapshotManifest } from "../scripts/export-snapshot-verify.js";
+import type { StalenessReport } from "../scripts/snapshot-check.js";
 
 import {
   comparePaths,
@@ -595,11 +596,11 @@ test("reproduce refuses a missing manifest and an unknown commit", async () => {
   });
 }, 120_000);
 
-async function addCommits(repo: string, count: number): Promise<string> {
+async function addCommits(repo: string, label: string, count: number): Promise<string> {
   let head = "";
   for (let i = 1; i <= count; i += 1) {
-    await fixtureFile(repo, "LICENSE", `revision ${String(i)}\n`);
-    head = await commitFixture(repo, `revision ${String(i)}`);
+    await fixtureFile(repo, "LICENSE", `${label} ${String(i)}\n`);
+    head = await commitFixture(repo, `${label} ${String(i)}`);
   }
   return head;
 }
@@ -624,13 +625,13 @@ test("staleness counts commits behind and ahead of a ref in text and JSON", asyn
     });
 
     await fixtureGit(repo, "checkout", "--quiet", "-b", "side");
-    const side = await addCommits(repo, 1);
+    const side = await addCommits(repo, "side", 1);
     await fixtureGit(repo, "checkout", "--quiet", "main");
-    const head = await addCommits(repo, 3);
+    const head = await addCommits(repo, "main", 3);
     const stale = join(temp, "stale");
     await exportSnapshot(repo, stale, side);
     const sideAt = await fixtureGit(repo, "log", "-1", "--format=%cI", side);
-    const report = {
+    const report: StalenessReport = {
       schema: "cell-snapshot-staleness/v1",
       commit: side,
       committedAt: sideAt,
