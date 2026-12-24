@@ -176,6 +176,11 @@ function settle(
  * Imports an untrusted `git-in` bundle in a short-lived, networkless, read-only container and
  * returns the head commit's checkout as entries, without ever materialising a work tree. Every
  * bundle, object and entry that fails policy is refused; the importer fails closed.
+ *
+ * Host memory: an import holds the bundle body (at most `maxBundleBytes`) and the container's
+ * object output (at most `maxExpandedBytes` plus 16 MiB) at once, outside any cgroup; parsed
+ * objects and returned entries share the output buffer rather than copy it. A caller that runs
+ * imports concurrently bounds their number by that sum.
  */
 export class GitBundleImporter {
   private readonly limits: GitImportLimits;

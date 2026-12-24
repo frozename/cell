@@ -28,6 +28,8 @@ const NUL = 0x00;
 const LF = 0x0a;
 const MAX_LINK_HOPS = 40;
 const MAX_LINK_BYTES = 4096;
+/** Total link resolution work per tree; a typical tree's links use a small fraction of it. */
+const MAX_LINK_STEPS = 4 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function refuse(reason: GitImportRefusalReason): never {
@@ -71,8 +73,18 @@ export function isProtectedComponent(component: string): boolean {
     folded.startsWith(".git:") ||
     folded === "node_modules" ||
     folded === ".gitmodules" ||
-    folded === "gitmod~1"
+    /^gitmod~[1-4]$/u.test(folded) ||
+    isHashedShortName(folded, "gi7eba")
   );
+}
+
+/**
+ * The fallback NTFS short name Git also protects: up to six characters of the hashed prefix, a
+ * tilde and a number, eight characters in all.
+ */
+function isHashedShortName(folded: string, prefix: string): boolean {
+  const match = /^([^~]{0,6})~[1-9][0-9]*$/u.exec(folded);
+  return folded.length === 8 && match !== null && prefix.startsWith(match[1] ?? "~");
 }
 
 function checkPath(path: string, limits: GitImportLimits): void {
@@ -112,7 +124,7 @@ export function parseObjectBatch(
     const size = Number(match[3]);
     const dataEnd = newline + 1 + size;
     if (!Number.isSafeInteger(size) || bytes[dataEnd] !== LF) refuse("integrity");
-    objects.set(match[1], { type: match[2] ?? "", data: bytes.slice(newline + 1, dataEnd) });
+    objects.set(match[1], { type: match[2] ?? "", data: bytes.subarray(newline + 1, dataEnd) });
     start = dataEnd + 1;
   }
   return objects;
@@ -215,33 +227,86 @@ export function treeRows(
   return walk.rows;
 }
 
-type LinkWalk = { readonly links: ReadonlyMap<string, string>; hops: number };
+/** A trie node for each link and each directory above one; nodes elsewhere are never needed. */
+interface LinkNode {
+  readonly children: Map<string, LinkNode>;
+  link?: string;
+}
 
-function stepLink(resolved: string[], part: string, walk: LinkWalk): boolean {
+/** The directories walked so far; undefined marks one the tree does not hold a link below. */
+type LinkStack = (LinkNode | undefined)[];
+
+interface LinkWalk {
+  readonly root: LinkNode;
+  hops: number;
+  /** Components visited and stack entries built across every link in the tree. */
+  steps: number;
+}
+
+function step(walk: LinkWalk, count: number): void {
+  walk.steps += count;
+  if (walk.steps > MAX_LINK_STEPS) refuse("oversized");
+}
+
+function stepLink(stack: LinkStack, part: string, walk: LinkWalk): boolean {
+  step(walk, 1);
   if (part === "" || part === ".") return true;
-  if (part === "..") return resolved.pop() !== undefined;
+  if (part === "..") return stack.splice(-1, 1).length === 1;
   if (isProtectedComponent(part)) return false;
-  resolved.push(part);
-  const at = resolved.join("/");
-  const next = walk.links.get(at);
-  if (next === undefined) return true;
+  const parent = stack.length === 0 ? walk.root : stack[stack.length - 1];
+  const node = parent?.children.get(part);
+  if (node?.link === undefined) {
+    stack.push(node);
+    return true;
+  }
   walk.hops += 1;
-  if (walk.hops > MAX_LINK_HOPS) return false;
-  const target = resolveLink(at, next, walk);
-  if (target === undefined) return false;
-  resolved.splice(0, resolved.length, ...target);
-  return true;
+  return walk.hops <= MAX_LINK_HOPS && resolveLink(stack, node.link, walk);
 }
 
 /**
- * Resolves `link`, read at `path`, through the imported tree's own links exactly as the kernel
- * would; undefined when it leaves the root, crosses a protected component or does not settle.
+ * Resolves `link`, read in the directory `stack` names, through the imported tree's own links
+ * exactly as the kernel would, leaving the result in `stack`; false when it leaves the root,
+ * crosses a protected component or does not settle. Each component costs constant work.
  */
-function resolveLink(path: string, link: string, walk: LinkWalk): string[] | undefined {
-  if (link.startsWith("/")) return undefined;
-  const resolved = path.split("/").slice(0, -1);
-  for (const part of link.split("/")) if (!stepLink(resolved, part, walk)) return undefined;
-  return resolved;
+function resolveLink(stack: LinkStack, link: string, walk: LinkWalk): boolean {
+  if (link.startsWith("/")) return false;
+  for (const part of link.split("/")) if (!stepLink(stack, part, walk)) return false;
+  return true;
+}
+
+function linkNode(nodes: Map<string, LinkNode>, path: string): LinkNode {
+  const found = nodes.get(path);
+  if (found !== undefined) return found;
+  const slash = path.lastIndexOf("/");
+  const parent = linkNode(nodes, slash === -1 ? "" : path.slice(0, slash));
+  const node: LinkNode = { children: new Map() };
+  parent.children.set(path.slice(slash + 1), node);
+  nodes.set(path, node);
+  return node;
+}
+
+/** The stack of directories that hold the link at `path`. */
+function linkDirectory(path: string, walk: LinkWalk): LinkStack {
+  const stack: LinkStack = [];
+  let node: LinkNode | undefined = walk.root;
+  for (const part of path.split("/").slice(0, -1)) {
+    node = node?.children.get(part);
+    stack.push(node);
+  }
+  step(walk, stack.length + 1);
+  return stack;
+}
+
+/** Refuses the tree when any link escapes the root or reaches a protected component. */
+function checkLinks(links: ReadonlyMap<string, string>): void {
+  const root: LinkNode = { children: new Map() };
+  const nodes = new Map<string, LinkNode>([["", root]]);
+  for (const [path, link] of links) linkNode(nodes, path).link = link;
+  const walk: LinkWalk = { root, hops: 0, steps: 0 };
+  for (const [path, link] of links) {
+    walk.hops = 0;
+    if (!resolveLink(linkDirectory(path, walk), link, walk)) refuse("unsafe-entry");
+  }
 }
 
 function linkTarget(data: Uint8Array): string {
@@ -280,7 +345,6 @@ export function importedEntries(
     if (!hasNoCredentialContent(data)) refuse("secret-content");
     entries.push({ path: row.path, type: "file", mode: row.kind === "file" ? 0o644 : 0o755, data });
   }
-  for (const [path, link] of links)
-    if (resolveLink(path, link, { links, hops: 0 }) === undefined) refuse("unsafe-entry");
+  checkLinks(links);
   return entries;
 }
