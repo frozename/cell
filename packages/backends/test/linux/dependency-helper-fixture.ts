@@ -56,7 +56,12 @@ export function portableDependencyFilesystem(): WorkspaceFilesystem {
       if (!(error instanceof SyncUnavailable) || error.message !== "workspace filesystem: EACCES")
         throw error;
       const fd = fs.childDirectory(parent, name);
-      if (fd === undefined) throw error;
+      if (fd === undefined) {
+        // A concurrent discard moved the entry after the refusal. Asking again gets the answer
+        // podman unshare gets at once, a missing entry, instead of the refusal that went stale.
+        move(parent, name, destination, leaf);
+        return;
+      }
       // Unlike podman unshare, this fixture has no DAC override for a read-only source directory.
       const previousMode = fstatSync(fd).mode & 0o7777;
       try {
