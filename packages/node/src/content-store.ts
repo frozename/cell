@@ -349,6 +349,10 @@ export class ClientContentStore {
       await this.files.makeDirectory(directory);
       await this.files.write(this.path(namespace, file), data);
       await this.files.syncDirectory(directory);
+      // Only a regular file is ever indexed, so no later read or clone can meet another entry.
+      if (!(await this.files.regular(this.path(namespace, file)))) {
+        throw new ContentStoreRefusal("not-regular");
+      }
     } catch (error) {
       // A partial file is never indexed; the recorded unlink removes it now or at the next open.
       await this.unlink([{ namespace, file }]);
@@ -459,8 +463,7 @@ export class ClientContentStore {
     const row = this.holdBlob(namespace, sha256, holder);
     try {
       const how = await this.place(namespace, row, sha256, target);
-      const written = await this.files.read(target);
-      if (written.byteLength !== row.size || sha256Hex(written) !== sha256) {
+      if (!(await this.placedIntact(target, row.size, sha256))) {
         await this.files.remove(target);
         // Only a stored blob that itself fails verification is dropped: a target rewritten in its
         // directory after placement must not evict an intact blob.
@@ -471,6 +474,18 @@ export class ClientContentStore {
     } finally {
       this.release(client, kind, holder.holder);
     }
+  }
+
+  // The workspace may swap the target for a symlink or a FIFO after placement; the read neither
+  // follows nor blocks on it and refuses anything but a regular file.
+  private async placedIntact(target: string, size: number, sha256: string): Promise<boolean> {
+    let written: Uint8Array;
+    try {
+      written = await this.files.read(target);
+    } catch {
+      return false;
+    }
+    return written.byteLength === size && sha256Hex(written) === sha256;
   }
 
   // The clone lands under a fresh name in the store's own directory, and only then is the target
@@ -498,8 +513,14 @@ export class ClientContentStore {
     target: string,
     stage: string,
   ): Promise<Materialization> {
+    const source = this.path(namespace, row.file);
+    // A clone opens its source by path, so a stored entry swapped for a FIFO or a symlink is
+    // dropped here rather than blocking the clone or redirecting it.
+    if (!(await this.files.regular(source).catch(() => false))) {
+      throw this.drop(namespace, sha256, row.file);
+    }
     try {
-      await this.files.clone(this.path(namespace, row.file), stage);
+      await this.files.clone(source, stage);
     } catch (error) {
       if (!cannotClone(error)) throw error;
       await this.files.write(target, await this.verified(namespace, row, sha256));
