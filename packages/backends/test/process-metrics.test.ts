@@ -2,10 +2,15 @@ import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { kill } from "node:process";
 
 import { EXEC_WRAPPER } from "../src/linux/exec-wrapper.js";
 import { MetricsTail } from "../src/linux/metrics.js";
-import { runPodmanProcess, streamPodmanProcess } from "../src/linux/process.js";
+import {
+  runCommandWithExitProof,
+  runPodmanProcess,
+  streamPodmanProcess,
+} from "../src/linux/process.js";
 
 // Kills: metrics extraction decodes and re-encodes arbitrary stderr bytes.
 test("preserves binary stderr when removing metrics", async () => {
@@ -450,4 +455,92 @@ test("rejects an already-aborted request without launching a child", async () =>
   }).catch((error: unknown) => error);
   expect(launched).toBe(false);
   expect(failure).toMatchObject({ name: "AbortError" });
+});
+
+// Kills: cancelling one output stream leaves the other open and still reading the client.
+test("cancelling one output stream closes the other", async () => {
+  const result = streamPodmanProcess({
+    argv: ["/bin/sh", "-c", "echo err >&2; sleep 2"],
+    env: {},
+  });
+  await result.stdout.cancel();
+  const stderr = await Promise.race([
+    new Response(result.stderr).arrayBuffer().then(() => "closed"),
+    Bun.sleep(1_000).then(() => "open"),
+  ]);
+  expect(stderr).toBe("closed");
+  await result.exited.catch(() => undefined);
+});
+
+async function exitedWithin(pid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(50);
+  }
+}
+
+async function stopIfRunning(pid: number | undefined): Promise<void> {
+  if (pid === undefined || (await exitedWithin(pid, 0))) return;
+  kill(pid, "SIGKILL");
+}
+
+// Kills: a cleanup that cannot be proven leaving the client's output pipes open, so a descendant
+// that keeps writing blocks on a full pipe instead of seeing it closed.
+test("an unproven cleanup closes the client's output pipes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cell-unproven-cleanup-"));
+  const pidFile = join(dir, "writer.pid");
+  let writer: number | undefined;
+  try {
+    const result = streamPodmanProcess({
+      argv: ["/bin/sh", "-c", '(while echo x; do :; done) & echo $! > "$0"', pidFile],
+      env: {},
+      afterExit: (): Promise<void> => Promise.reject(new Error("cleanup unproven")),
+    });
+    expect(await result.exited.catch((error: unknown) => error)).toBeInstanceOf(Error);
+    writer = Number(await readFile(pidFile, "utf8"));
+    expect(await exitedWithin(writer, 5_000)).toBe(true);
+  } finally {
+    await stopIfRunning(writer);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Kills: an exit-proven command that keeps the client's exit from the caller's own tracker.
+test("an exit-proven command still reports its client to the caller", async () => {
+  const tracked: number[] = [];
+  const result = await runCommandWithExitProof(runPodmanProcess, {
+    argv: ["/bin/sh", "-c", "exit 0"],
+    env: {},
+    trackExit: (_exit, pid): void => {
+      tracked.push(pid);
+    },
+  });
+  expect(result).toMatchObject({ code: 0, exitProven: true });
+  expect(tracked).toHaveLength(1);
+  expect(tracked[0]).toBeGreaterThan(0);
+});
+
+// Kills: holding a cleanup to the default budget instead of the caller's shorter one, after the
+// client exits or at the host drain bound.
+test.each([
+  ["after the client exits", "exit 0", "afterExit"],
+  ["at the host drain bound", "sleep 2 & exit 0", "onHostDrainBound"],
+] as const)("a cleanup %s is held to the caller's budget", async (_label, script, hook) => {
+  const result = streamPodmanProcess({
+    argv: ["/bin/sh", "-c", script],
+    env: {},
+    cleanupBudgetMs: 100,
+    [hook]: (): Promise<void> => Bun.sleep(1_500),
+  });
+  const outcome = await result.exited.then(
+    () => "resolved",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+  expect(outcome).toContain("cleanup could not be proven: cleanup deadline expired");
 });

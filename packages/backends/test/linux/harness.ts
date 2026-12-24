@@ -69,7 +69,9 @@ type BadInspection =
   | "memory"
   | "pids";
 
-interface HarnessSettings extends ManagementSettings {
+/** `gateFromProbe` leaves the invocation gate to the backend's own default and probe. */
+interface HarnessSettings
+  extends ManagementSettings, Readonly<Partial<Record<"gateFromProbe", boolean>>> {
   readonly helperEntry?: LinuxHelperEntry;
   readonly internals?: LinuxBackendInternals;
   readonly dependencyOptions?: Partial<
@@ -551,7 +553,7 @@ function createHarnessBackend(
       ? options
       : { ...options, helperEntry: settings.helperEntry };
   const internals: LinuxBackendInternals = {
-    invocationGateSupported: true,
+    ...(settings.gateFromProbe === true ? {} : { invocationGateSupported: true }),
     invocationProc: invocationProc(options.root ?? ""),
     storageProber: sameFilesystemProber,
     ...settings.internals,

@@ -151,20 +151,25 @@ test("streams an addressed invocation with time beyond the executor deadline", a
   }
 });
 
-// Kills: abort while spawn is pending still launches the Podman exec.
-test("an aborted launch never reaches Podman", async () => {
-  const state = await harness();
-  try {
-    const unit = await createLease(state, "terminal");
-    const abort = new AbortController();
-    const child = unit.spawn(spawnOptions({ signal: abort.signal }));
-    abort.abort();
-    expect(await rejectionReason(child)).toContain("invocation cancelled before launch");
-    expect(await podmanArgs(state)).not.toContain("\nexec\n");
-  } finally {
-    await cleanup(state.root);
-  }
-});
+// Kills: abort while spawn is pending still launches the Podman exec, for a gated or a whole-unit
+// lease, or leaves the cancelled exec ID registered so it cannot be used again.
+test.each(["terminal", "check"] as const)(
+  "an aborted %s launch never reaches Podman",
+  async (kind) => {
+    const state = await harness();
+    try {
+      const unit = await createLease(state, kind);
+      const abort = new AbortController();
+      const child = unit.spawn(spawnOptions({ signal: abort.signal }));
+      abort.abort();
+      expect(await rejectionReason(child)).toContain("invocation cancelled before launch");
+      expect(await podmanArgs(state)).not.toContain("\nexec\n");
+      expect(await rejectionReason((await unit.spawn(spawnOptions())).exited)).toBe("resolved");
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
 
 // Kills: spawnLease's launch-failure path stops removing the client env file, so an aborted launch leaves it in the state root.
 test("an aborted launch removes the client env file it wrote", async () => {
@@ -356,13 +361,16 @@ test("rejects a symlink escape, an absent workspace and a file before Podman", a
   }
 });
 
-// Kills: a released handle remains usable or concurrent cleanup issues two removals.
+// Kills: a released handle remains usable, a spawn on it is refused by the lease teardown rather
+// than the handle's own closed check, or concurrent cleanup issues two removals.
 test("closes the lease and shares concurrent release", async () => {
   const state = await harness();
   try {
     const unit = await createLease(state, "terminal");
     await Promise.all([unit.cleanup(), unit.cleanup()]);
-    expect(await rejectionReason(unit.spawn(spawnOptions()))).toContain("closed");
+    expect(await rejectionReason(unit.spawn(spawnOptions()))).toBe(
+      "Error: isolation lease is closed",
+    );
     expect(await rejectionReason(unit.kill(execId))).toContain("closed");
     const log = await podmanArgs(state);
     expect(log.match(/\nrm\n/g)).toHaveLength(1);

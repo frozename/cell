@@ -1,114 +1,31 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { pid } from "node:process";
 
 import { InvocationBoundary } from "#linux-invocation-boundary";
-import { InvocationCgroup } from "#linux-invocation-cgroup";
 
-type RunCommand = NonNullable<ConstructorParameters<typeof InvocationCgroup>[0]["run"]>;
-type CommandRequest = Parameters<RunCommand>[0];
-type CommandResult = Awaited<ReturnType<RunCommand>>;
-
-const containerId = "a".repeat(64);
-const group = `/user.slice/label$(false)/libpod-${containerId}.scope`;
-const unitCgroup = { path: `/sys/fs/cgroup${group}`, containerId };
-const leaf = { unitCgroup, leafName: "invoke-abc-123" };
-const leafPath = `${unitCgroup.path}/${leaf.leafName}`;
-const leafGroup = `${group}/${leaf.leafName}`;
-const marker = "per-exec-marker";
-const rootPid = 31;
-const root = { pid: rootPid, startTime: "123" };
-const placeArgs = { ...leaf, root };
-
-function commandResult(code = 0): CommandResult {
-  return {
-    code,
-    stdout: new Uint8Array(),
-    stderr: new Uint8Array(),
-    timedOut: false,
-    outputLimitReached: false,
-    streamsClosedByBound: false,
-    cpuS: 0,
-    peakRssKiB: 0,
-  };
-}
-
-function fixture(): {
-  boundary: InvocationCgroup;
-  files: Map<string, string>;
-  requests: CommandRequest[];
-  onCommand: { run?: (request: CommandRequest) => CommandResult | Promise<CommandResult> };
-  readErrors: Map<string, string>;
-  reads: string[];
-  advance: (ms: number) => void;
-} {
-  const files = new Map([["/proc/sys/kernel/yama/ptrace_scope", "1\n"]]);
-  const requests: CommandRequest[] = [];
-  const reads: string[] = [];
-  const onCommand: { run?: (request: CommandRequest) => CommandResult | Promise<CommandResult> } =
-    {};
-  const readErrors = new Map<string, string>();
-  const timers = new Map<() => void, number>();
-  let now = 0;
-  const boundary = new InvocationCgroup({
-    base: (args): CommandRequest => ({
-      argv: ["/podman", "--root", "/storage", "--runroot", "/run/storage", ...args],
-      env: {},
-    }),
-    run: (request): Promise<CommandResult> => {
-      requests.push(request);
-      return Promise.resolve(onCommand.run?.(request) ?? commandResult());
-    },
-    readText: (path): Promise<string> => {
-      reads.push(path);
-      const value = files.get(path);
-      const code = readErrors.get(path);
-      return value === undefined || code !== undefined
-        ? Promise.reject(Object.assign(new Error("cannot read file"), { code: code ?? "ENOENT" }))
-        : Promise.resolve(value);
-    },
-    listProc: (): Promise<string[]> =>
-      Promise.resolve([...new Set([...files.keys()].map((path) => path.split("/")[2] ?? ""))]),
-    clock: {
-      now: (): number => now,
-      schedule: (ms, callback) => {
-        timers.set(callback, now + ms);
-        return (): void => {
-          timers.delete(callback);
-        };
-      },
-    },
-  });
-  const advance = (ms: number): void => {
-    now += ms;
-    for (const [callback, at] of [...timers]) {
-      if (now < at || !timers.delete(callback)) continue;
-      callback();
-    }
-  };
-  return { boundary, files, requests, onCommand, readErrors, reads, advance };
-}
-
-function proc(files: Map<string, string>, pid: number, parent: number, cgroup = group): void {
-  files.set(
-    `/proc/${String(pid)}/stat`,
-    `${String(pid)} (a tricky ) name) S ${String(parent)} ${"0 ".repeat(17)}123 0\n`,
-  );
-  files.set(`/proc/${String(pid)}/cgroup`, `0::${cgroup}\n`);
-}
-
-function conmon(files: Map<string, string>, pid: number, child: number, session: string): void {
-  const pidFile = `/run/storage/overlay-containers/${containerId}/userdata/${session}/exec_pid`;
-  files.set(
-    `/proc/${String(pid)}/cmdline`,
-    ["/usr/bin/conmon", "-u", session, "-p", pidFile, ""].join("\0"),
-  );
-  files.set(`/proc/${String(pid)}/status`, `NSpid:\t${String(pid)}\n`);
-  files.set(`/proc/${String(pid)}/task/${String(pid)}/children`, `${String(child)} `);
-  proc(files, child, pid);
-  files.set(`/proc/${String(child)}/cmdline`, `/bin/sh\0${marker}\0`);
-}
+import {
+  capturedPlacementScript,
+  type CommandRequest,
+  type CommandResult,
+  commandResult,
+  conmon,
+  containerId,
+  fixture,
+  group,
+  leaf,
+  leafGroup,
+  leafPath,
+  marker,
+  placeArgs,
+  proc,
+  root,
+  rootPid,
+  runPlacementShell,
+  unitCgroup,
+} from "./invocation-cgroup-fixture.js";
 
 // Kills: accepting a foreign, relative, noncanonical, or multi-line cgroup record.
 test("resolves only a canonical unified cgroup for the full container ID", async () => {
@@ -338,85 +255,6 @@ test.each(["success", "timeout", "rejection"] as const)(
   },
 );
 
-async function runPlacementShell(
-  script: string,
-  mode: string,
-): Promise<{ code: number; writes: string }> {
-  const base = await mkdtemp(join(tmpdir(), "cell-placement-"));
-  const unit = `${base}/sys/fs/cgroup${group}`;
-  const procDir = `${base}/proc`;
-  const files = new Map<string, string>();
-  proc(files, rootPid, 1);
-  proc(files, 32, rootPid);
-  files.set(`/proc/31/task/31/children`, "32 33 ");
-  try {
-    await mkdir(unit, { recursive: true });
-    for (const [path, value] of files) {
-      const file = `${base}${path}`;
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, value);
-    }
-    const shell = `
-      base=$1; mode=$2; shift 2
-      printf() {
-        if [ "$#" = 2 ] && [ "$1" = "%s" ]; then command printf "$@"; return; fi
-        builtin_printf=$2
-        command printf '%s\\n' "$builtin_printf" >> "$base/writes"
-        if [ "$builtin_printf" = 31 ] && { [ "$mode" = reuse ] || [ "$mode" = moved ]; }; then
-          command printf '31 (replacement) S 1 ${"0 ".repeat(17)}456 0\\n' > "$base/proc/31/stat"
-        fi
-        if [ "$builtin_printf" != 32 ] || [ "$mode" != stranded ]; then
-          command printf '0::%s\\n' "$group_for_write" > "$base/proc/$builtin_printf/cgroup"
-        fi
-        command printf "$@"
-        case "$mode:$builtin_printf" in
-          reuse:31) group_for_write=$unit ;;
-          moved:31) command printf "0::/elsewhere\n" > "$base/proc/31/cgroup" ;;
-          vanished:31) /bin/rm -r -- "$base/proc/31" ;;
-          exiting:31)
-            command printf '32 (sleep) Z 31 ${"0 ".repeat(17)}123 0\\n' > "$base/proc/32/stat"
-            command printf '0::/\\n' > "$base/proc/32/cgroup" ;;
-          live-elsewhere:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; mode=stranded ;;
-          unreadable:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; chmod 000 "$base/proc/32/stat"; mode=stranded ;;
-        esac
-      }
-      group_for_write="$5/\${1##*/}"
-      ${script.replaceAll("/proc/", `${procDir}/`).replaceAll("/sys/fs/cgroup", `${base}/sys/fs/cgroup`)}
-    `;
-    const child = Bun.spawn({
-      cmd: [
-        "/bin/sh",
-        "-c",
-        shell,
-        "test-place",
-        base,
-        mode,
-        `${unit}/${leaf.leafName}`,
-        "31",
-        "123",
-        "",
-        group,
-      ],
-      stderr: "ignore",
-    });
-    const code = await child.exited;
-    return { code, writes: await Bun.file(`${base}/writes`).text() };
-  } finally {
-    await rm(base, { recursive: true, force: true });
-  }
-}
-
-async function capturedPlacementScript(): Promise<string> {
-  const { boundary, onCommand } = fixture();
-  let script = "";
-  onCommand.run = (request): CommandResult => {
-    script = request.argv.at(-7) ?? "";
-    return commandResult(1);
-  };
-  await boundary.place(placeArgs).catch(String);
-  return script;
-}
-
 // Kills: moving only the root, treating a vanished child as a failure, or accepting a stranded child.
 test("the writer places and verifies current direct gate children", async () => {
   const script = await capturedPlacementScript();
@@ -447,15 +285,55 @@ test("the writer treats an exited helper as gone", async () => {
   expect(result).toEqual({ code: 0, writes: "31\n" });
 });
 
-// Kills: accepting a live helper outside the leaf by mistaking it for an exited one.
+// Kills: accepting a live helper outside the leaf by mistaking it for an exited one, or moving a
+// helper into the leaf from outside the unit.
 test("the writer still refuses a live helper outside the leaf", async () => {
   const result = await runPlacementShell(await capturedPlacementScript(), "live-elsewhere");
+  expect(result.writes).toBe("31\n");
   expect(result.code).not.toBe(0);
 });
 
 // Kills: treating a helper whose state cannot be read, but which still exists, as gone.
 test("the writer refuses a helper whose state cannot be read", async () => {
   const result = await runPlacementShell(await capturedPlacementScript(), "unreadable");
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: moving a root outside the unit, after its client exited, with another start time, or into
+// a leaf that already existed.
+test.each([
+  ["a root outside the unit", { rootGroup: "/elsewhere" }],
+  ["a client that has exited", { client: "2147483647" }],
+  ["a root with another start time", { expected: "999" }],
+  ["a leaf that already exists", { existingLeaf: true }],
+] as const)("the writer moves nothing for %s", async (_name, options) => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "normal", options);
+  expect(result.writes).toBe("");
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: treating a live client as exited.
+test("the writer places while the client is alive", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "normal", {
+    client: String(pid),
+  });
+  expect(result).toEqual({ code: 0, writes: "31\n32\n" });
+});
+
+// Kills: going on after the root could not be written to the leaf.
+test("the writer fails when the root cannot be moved", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "unwritable", {
+    children: "",
+  });
+  expect(result.code).not.toBe(0);
+});
+
+// Kills: passing over a live helper whose cgroup cannot be read instead of failing at it.
+test("the writer stops at a live helper whose cgroup cannot be read", async () => {
+  const result = await runPlacementShell(await capturedPlacementScript(), "cgroup-unreadable", {
+    extraProcs: [33],
+  });
+  expect(result.writes).toBe("31\n");
   expect(result.code).not.toBe(0);
 });
 

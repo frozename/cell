@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { type CommandResult, FETCH_DRIVER_SCRATCH_UNPROVEN } from "#linux-backend";
+import { type CommandResult, FETCH_DRIVER_SCRATCH_UNPROVEN, type FetchLease } from "#linux-backend";
 
 import { fake, leaseId, name, request } from "./fetch-unit-fixture.js";
 
@@ -109,6 +109,21 @@ test("a stale fetch removal waiting on an earlier removal removes nothing", asyn
   }
 });
 
+// Kills: a removal by a caller that is no longer current waiting on, and then claiming, the unit
+// name that a successor owns.
+test("a removal by a superseded caller is refused before it waits on an earlier removal", async (): Promise<void> => {
+  const { exit, fixture, removals } = await unprovenRemoval();
+  try {
+    const stale = failureOf(fixture.realLease.removeFetchUnit(leaseId, () => false)).then(String);
+    const waiting = Bun.sleep(500).then(() => "still waiting on the earlier removal");
+    expect(await Promise.race([stale, waiting])).toBe("Error: isolation lease is closed");
+    expect(removals()).toBe(1);
+  } finally {
+    exit.resolve(0);
+    await fixture.clean();
+  }
+});
+
 // Kills: dispatching a removal after its generation or registration changes during claim acquisition.
 test.each(["generation", "registration"] as const)(
   "a removal claim cannot outlive its %s",
@@ -181,3 +196,49 @@ test.each(["start", "inspect"] as const)(
     }
   },
 );
+
+// Kills: removing the fetch unit by name for a fetch whose lease closed while its control files were
+// written, ahead of the removal the fetch's own end makes.
+test("a fetch whose lease closes after it begins removes nothing before it ends", async (): Promise<void> => {
+  const fixture = await fake();
+  const lease: FetchLease = {
+    ...fixture.lease,
+    beginFetch: async (id): Promise<string> => {
+      const begun = await fixture.lease.beginFetch(id);
+      fixture.scenarios.open = false;
+      return begun;
+    },
+  };
+  try {
+    expect(await fixture.unit.fetch(request, lease)).toMatchObject({
+      ok: false,
+      reason: "aborted",
+    });
+    expect(fixture.lifecycle).toEqual(["begin", "end", "rm"]);
+    expect(fixture.calls.map(({ argv }) => argv[0])).toEqual(["rm"]);
+  } finally {
+    await fixture.clean();
+  }
+});
+
+// Kills: creating the fetch container after the lease closed during its scratch volume create.
+test("a fetch whose lease closes during the volume create never creates its container", async (): Promise<void> => {
+  let open = true;
+  const fixture = await fake({
+    onVolume: (): Partial<CommandResult> => {
+      open = false;
+      return {};
+    },
+  });
+  const lease: FetchLease = { ...fixture.lease, fetchOpen: (): boolean => open };
+  try {
+    expect(await fixture.unit.fetch(request, lease)).toMatchObject({
+      ok: false,
+      reason: "aborted",
+    });
+    expect(fixture.volumes.length).toBeGreaterThan(0);
+    expect(fixture.calls.map(({ argv }) => argv[0])).not.toContain("create");
+  } finally {
+    await fixture.clean();
+  }
+});

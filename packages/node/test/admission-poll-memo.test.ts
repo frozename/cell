@@ -348,3 +348,40 @@ test("a grant clears shared readings and a queued refusal wakes the queue", asyn
   expect(settled[2]).toEqual({ waiter: "secondHi", result: { reason: "ClientQuotaExceeded" } });
   expect(scheduler.wakes).toBe(wakes + 1);
 });
+
+// Kills: keeping the shared readings after a fresh confirmation disagreed, so every later waiter in the window confirms again.
+test("a disagreeing confirmation drops the memo so later waiters do not each confirm again", async () => {
+  const active = { hi: 1 };
+  const reads: string[] = [];
+  const scheduler = new PollingScheduler(50);
+  const { queue, state } = setup({
+    scheduler,
+    activeLeaseCount: (client) => {
+      reads.push(client);
+      return client === "hi" ? active.hi : 0;
+    },
+  });
+  const base = { ...request, waitMs: longWait };
+  const order: string[] = [];
+  const waiting = [0, 1, 2, 3].map(async (i) => {
+    const result = await queue.acquire({ ...base, client: "low" + String(i), priority: 1 });
+    order.push("low");
+    return result;
+  });
+  const hi = queue.acquire({ ...base, client: "hi", priority: 3 }).then((result) => {
+    order.push("hi");
+    return result;
+  });
+  scheduler.advance(50);
+  await settle();
+  active.hi = 0;
+  state.load = 0;
+  reads.length = 0;
+  scheduler.advance(100);
+  await settle();
+  // One confirmation, one fresh shared reading, and hi's own admission and confirmation.
+  expect(order[0]).toBe("hi");
+  expect(reads.filter((client) => client === "hi").length).toBeLessThanOrEqual(4);
+  scheduler.advance(2 * longWait);
+  await Promise.all([...waiting, hi]);
+});

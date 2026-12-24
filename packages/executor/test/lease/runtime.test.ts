@@ -165,6 +165,17 @@ test("start acquires once and refuses unready exec before spawn", async () => {
   await runtime.terminate("released");
 });
 
+// Kills: a runtime with no workspace sync yet reporting a plan id as applicable.
+test("a runtime has no sync plan before start and then only the one it issued", async () => {
+  const { runtime } = fixture();
+  expect(runtime.hasSyncPlan("plan")).toBe(false);
+  expect(await runtime.start()).toMatchObject({ ok: true });
+  expect(runtime.hasSyncPlan("plan")).toBe(false);
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: true, reply: { planId: "plan" } });
+  expect(runtime.hasSyncPlan("plan")).toBe(true);
+  expect(runtime.hasSyncPlan("plan-2")).toBe(false);
+});
+
 // Kills: acquiring without checking createLease support or leaking a unit missing a required applier.
 test("start requires backend support and a sync applier for a sync kind", async () => {
   const { runtime, options, events } = fixture(undefined, false);

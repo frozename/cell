@@ -30,3 +30,25 @@ test("the workload runs with descriptors 3 and 4 closed", async () => {
   const lines = new TextDecoder().decode(result.stdout).trim().split("\n");
   expect(lines).toEqual(["fd3:closed", "fd4:closed"]);
 });
+
+// Kills: starting the workload when the wrapper cannot read its own cgroup (on a host without
+// /proc, such as macOS), or before its process has joined the named leaf (on Linux).
+test("the wrapper never starts a workload outside its leaf", async () => {
+  const result = await runPodmanProcess({
+    argv: [
+      "/bin/sh",
+      "-c",
+      EXEC_WRAPPER,
+      "cell-exec",
+      "marker",
+      "invoke-never-joined",
+      "/bin/sh",
+      "-c",
+      "echo workload-ran",
+    ],
+    env: {},
+    timeoutMs: 20_000,
+  });
+  expect(result.code).toBe(125);
+  expect(new TextDecoder().decode(result.stdout)).not.toContain("workload-ran");
+}, 30_000);

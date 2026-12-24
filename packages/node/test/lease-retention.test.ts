@@ -108,3 +108,15 @@ test("opening the store drops exec ids of ended leases only", () => {
     { leaseId: "b", execId: "live" },
   ]);
 });
+
+// Kills: ending a client's refusal coalescing on another client's lifecycle event.
+test("another client's lifecycle event does not end a client's refusal coalescing", () => {
+  using database = temporaryDatabase();
+  const store = new LeaseStore(database.path, clock);
+  const other = `${grant.client}-other`;
+  const first = store.recordRefusal(other, "Draining");
+  expect(store.acquire(grant, limits).granted).toBe(true);
+  expect(store.recordRefusal(other, "Draining")).toEqual(first);
+  expect(store.readEvents(other, 0, 10)).toEqual([first]);
+  store.close();
+});

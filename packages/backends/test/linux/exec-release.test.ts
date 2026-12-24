@@ -673,6 +673,56 @@ test("rejects oversized direct exec arguments, environment and inline stdin befo
   }
 });
 
+// Kills: refusing input at exactly a bound, or counting argv or environment entries without their
+// terminator and separator bytes.
+test("admits direct exec input at exactly its bounds and refuses one more", async () => {
+  const names = Array.from({ length: 65_536 }, (_, i) => `V${String(i)}`);
+  // Without the invocation gate, so only the input bounds stand between the request and the exec.
+  const state = await harness({
+    envAllowlist: ["CI", ...names],
+    internals: { invocationGateSupported: false },
+  });
+  try {
+    await open(state);
+    const mib16 = 16 * 1024 * 1024;
+    const run = async (patch: object, execId: string): Promise<string> =>
+      await rejectionReason(state.backend.spawnIn({ ...args, execId, ...patch }));
+    const entries = (count: number): Record<string, string> =>
+      Object.fromEntries(names.slice(0, count).map((name) => [name, ""]));
+    expect(await run({ argv: Array<string>(65_536).fill("x") }, "argv-count")).toBe("resolved");
+    expect(await run({ env: entries(65_536) }, "env-count")).toBe("resolved");
+    expect(await run({ env: { CI: "a".repeat(mib16 - 4) } }, "env-bytes")).toBe("resolved");
+    expect(await run({ stdin: new Uint8Array(mib16) }, "stdin-bytes")).toBe("resolved");
+    // The host's own argument limit is lower, so only the bound's verdict is checked here.
+    expect(await run({ argv: ["tool", "a".repeat(mib16 - 6)] }, "argv-bytes")).not.toContain(
+      "argv bytes",
+    );
+    expect(await run({ argv: ["tool", "a".repeat(mib16 - 5)] }, "argv-over")).toContain(
+      "argv bytes",
+    );
+    expect(await run({ env: { CI: "a".repeat(mib16 - 3) } }, "env-over")).toContain(
+      "environment bytes",
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: writing the caller's environment object after validation instead of the validated copy.
+test("the env file holds the environment as it was validated", async () => {
+  const state = await harness();
+  try {
+    await open(state);
+    const env = { CI: "1" };
+    const pending = state.backend.spawnIn({ ...args, execId: "snapshot", env });
+    env.CI = "1\nPATH=/elsewhere";
+    expect(await rejectionReason(pending)).toBe("resolved");
+    expect(await readFile(state.envFileLog, "utf8")).toBe("CI=1\n");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: treating early client exit without a cgroup boundary as proof of workspace exclusivity.
 test("workspace sync waits for whole-unit recovery after early client exit", async () => {
   const stopped = holdCommand((argv) => argv[5] === "stop");
