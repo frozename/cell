@@ -18,12 +18,13 @@ import {
   workspaceMarkerAction,
 } from "./workspace-helper-process.js";
 import { encodeWantedFiles } from "./workspace-inspect-input.js";
-import { runWorkspaceInspection } from "./workspace-inspect-process.js";
+import { runInspectionAction, runWorkspaceInspection } from "./workspace-inspect-process.js";
 import {
   type RemainingStorage,
   type WorkspaceUpload,
   workspaceUpload,
 } from "./workspace-protocol.js";
+import { revalidationRow } from "./workspace-revalidate.js";
 
 const unlimited = Number.MAX_SAFE_INTEGER;
 // Both Podman pause transitions have 2 s management bounds, plus helper shutdown.
@@ -155,6 +156,21 @@ function isolatedInspect(
   };
 }
 
+// The revalidate action walks the tree unhinted and reports protected components and hardlinks,
+// which the sync inspection leaves out. It runs under the same lease gate as inspect.
+function isolatedCompleteInspect(
+  controls: WorkspaceLeaseControls,
+): NonNullable<WorkspaceApplier["inspectComplete"]> {
+  const { leaseId, workspace, gate, command, run, inspectionTimeoutMs } = controls;
+  return async (signal) => {
+    controls.assertAvailable();
+    return await gate.apply(leaseId, signal, async (active) => {
+      const request = command(helperArguments(controls.launcher, "revalidate", workspace, leaseId));
+      return await runInspectionAction(request, run, inspectionTimeoutMs, active, revalidationRow);
+    });
+  };
+}
+
 export function linuxWorkspaceApplier(
   controls: WorkspaceLeaseControls,
   remaining: RemainingStorage | undefined,
@@ -162,6 +178,7 @@ export function linuxWorkspaceApplier(
   return {
     ...workspaceApplier(isolatedBatch(controls), remaining),
     inspect: isolatedInspect(controls),
+    inspectComplete: isolatedCompleteInspect(controls),
   };
 }
 

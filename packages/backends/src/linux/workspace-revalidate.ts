@@ -51,7 +51,7 @@ function isProtectedNode(value: unknown): value is ProtectedNode {
 
 // The revalidate action adds protected and hardlink rows on top of the sync row shapes.
 // Ordinary rows still go through the same strict parser the sync inspector uses.
-function revalidationRow(value: unknown): RevalidationRow {
+export function revalidationRow(value: unknown): RevalidationRow {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SyncReject();
   const row = value as Record<string, unknown>;
   const keys = Object.keys(row).sort().join(",");

@@ -3,6 +3,7 @@ import type {
   ArchiveEntry,
   InspectedEntry,
   IsolationUnit,
+  RevalidationRow,
   WorkspaceStorageBudget,
   WorkspaceTreeUsage,
 } from "@cell/executor";
@@ -13,6 +14,7 @@ import type { RemainingStorage } from "./workspace-protocol.js";
 type WorkspaceApplier = NonNullable<IsolationUnit["workspaceApplier"]>;
 type ManifestEntryHint = Parameters<NonNullable<WorkspaceApplier["inspect"]>>[1];
 type InspectedEntries = readonly InspectedEntry[];
+type RevalidationRows = readonly RevalidationRow[];
 
 const unlimited = Number.MAX_SAFE_INTEGER;
 
@@ -122,6 +124,13 @@ export function withDiskBudgetRefresh(
       const entries = await applier.inspect?.(signal, wanted);
       if (entries === undefined) throw new Error("workspace applier lost its inspector");
       return entries;
+    };
+  }
+  if (applier.inspectComplete !== undefined) {
+    wrapped.inspectComplete = async (signal: AbortSignal): Promise<RevalidationRows> => {
+      const rows = await applier.inspectComplete?.(signal);
+      if (rows === undefined) throw new Error("workspace applier lost its complete inspector");
+      return rows;
     };
   }
   if (applier.applyBatch !== undefined) {

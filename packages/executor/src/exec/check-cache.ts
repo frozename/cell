@@ -2,6 +2,8 @@ import type { StreamResult } from "@cell/contract";
 
 import { Buffer } from "node:buffer";
 
+import type { InspectedEntry } from "../workspace/inspection.js";
+import type { RevalidationRow } from "../workspace/revalidation.js";
 import type { ExecOptions, StructuredExecResult } from "./types.js";
 
 import {
@@ -191,13 +193,47 @@ function platformAgrees(options: ExecOptions, toolchain: ActionToolchain): boole
   );
 }
 
+// A dependency view is bind-mounted read-only on node_modules at the workspace root and in each
+// member, over an empty mount point directory. Those mount points are the only protected rows a
+// cacheable tree may hold: a .git anywhere, or any other or non-empty node_modules, is content the
+// digest cannot see, so the check runs.
+function mountpoints(
+  rows: readonly RevalidationRow[],
+  dependencies: ActionDependencyView | null,
+): string[] | undefined {
+  const allowed = new Set(["node_modules"]);
+  for (const member of dependencies?.members ?? []) {
+    if (member !== ".") allowed.add(`${member}/node_modules`);
+  }
+  const found: string[] = [];
+  for (const row of rows) {
+    if (row.type === "hardlink") return undefined;
+    if (row.type !== "protected") continue;
+    if (row.node !== "directory" || !row.empty || !allowed.has(row.path)) return undefined;
+    found.push(row.path);
+  }
+  return found;
+}
+
+function ordinary(rows: readonly RevalidationRow[]): InspectedEntry[] {
+  return rows.filter(
+    (row): row is InspectedEntry => row.type !== "protected" && row.type !== "hardlink",
+  );
+}
+
 // The tree is inspected at check time, not taken from the last sync: an earlier exec in the lease,
-// or a reused workspace, may have changed files since. Inspection hashes every file.
-async function inputTreeDigest(options: ExecOptions): Promise<string | undefined> {
+// or a reused workspace, may have changed files since. Inspection hashes every file and reports the
+// protected components a sync inspection leaves out; a unit that cannot report them is not cached.
+async function inputTreeDigest(
+  options: ExecOptions,
+  dependencies: ActionDependencyView | null,
+): Promise<string | undefined> {
   const applier = options.unit.workspaceApplier;
-  if (applier?.inspect === undefined) return undefined;
+  if (applier?.inspectComplete === undefined) return undefined;
   try {
-    return deriveInputTreeDigest(await applier.inspect(options.signal));
+    const rows = await applier.inspectComplete(options.signal);
+    const mounts = mountpoints(rows, dependencies);
+    return mounts === undefined ? undefined : deriveInputTreeDigest(ordinary(rows), mounts);
   } catch {
     return undefined;
   }
@@ -211,7 +247,7 @@ async function actionKey(
   const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
   const dependencies = dependencyView(options);
   if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
-  const tree = await inputTreeDigest(options);
+  const tree = await inputTreeDigest(options, dependencies);
   if (tree === undefined || options.signal.aborted) return undefined;
   return deriveActionKey({
     kind: options.kind,

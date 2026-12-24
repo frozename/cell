@@ -135,17 +135,25 @@ function classified(inspected: readonly InspectedEntry[]): ManifestEntry[] | und
 /**
  * Digest the workspace tree a unit inspection reports, or undefined when the inspection holds an
  * entry the manifest cannot describe. Content, size, mode, mtime and symlink targets all count.
+ * mountpoints names the empty dependency mount point directories the inspection reported as
+ * protected rows; they are keyed by path, the views mounted on them by the dependency view.
  */
-export function deriveInputTreeDigest(inspected: readonly InspectedEntry[]): string | undefined {
+export function deriveInputTreeDigest(
+  inspected: readonly InspectedEntry[],
+  mountpoints: readonly string[] = [],
+): string | undefined {
   const entries = classified(inspected);
   if (entries === undefined) return undefined;
   const sorted = entries
     .map((entry): [Uint8Array, ManifestEntry] => [text(entry.path), entry])
     .sort((left, right) => Buffer.compare(left[0], right[0]));
-  const hash = createHash("sha256").update("cell.exec.inputTree.v1\0");
+  const mounts = mountpoints.map(text).sort((left, right) => Buffer.compare(left, right));
+  const hash = createHash("sha256").update("cell.exec.inputTree.v2\0");
   appendFields(hash, [
     count(sorted.length),
     ...sorted.flatMap(([, entry]) => manifestFields(entry)),
+    count(mounts.length),
+    ...mounts,
   ]);
   return hash.digest("hex");
 }

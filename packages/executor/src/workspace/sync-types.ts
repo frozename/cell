@@ -1,6 +1,7 @@
 import type { ManifestEntry } from "@cell/contract";
 
 import type { InspectedEntry } from "./inspection.js";
+import type { RevalidationRow } from "./revalidation.js";
 
 export interface ArchiveEntry {
   path: string;
@@ -56,6 +57,12 @@ export interface WorkspaceApplier {
     signal: AbortSignal,
     wanted?: readonly Pick<ManifestEntry, "path" | "size">[],
   ): Promise<readonly InspectedEntry[]>;
+  /**
+   * Confined, read-only, unhinted inspection under exclusive access that hashes every file and,
+   * unlike inspect, also reports each protected component (".git", "node_modules") as a protected
+   * row without descending into it, and each hardlinked file as a hardlink row.
+   */
+  inspectComplete?(signal: AbortSignal): Promise<readonly RevalidationRow[]>;
   /** Recursive removal of protected descendants in stale directories is not yet supported. */
   removeEntries(paths: readonly string[], signal?: AbortSignal): Promise<void>;
   installEntries(entries: readonly ArchiveEntry[], signal?: AbortSignal): Promise<void>;
