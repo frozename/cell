@@ -4,12 +4,13 @@ import type {
   IsolationBackend,
   IsolationLeaseOptions,
   IsolationUnit,
+  WorkspaceAdoptionAttempt,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceTreeUsage,
 } from "@cell/executor";
 
-import { needsWholeUnit, SyncUnavailable } from "@cell/executor";
+import { needsWholeUnit, revalidateThenAdopt, SyncUnavailable } from "@cell/executor";
 import { join } from "node:path";
 
 import type { LinuxDependencyRetention } from "./dependency-retention.js";
@@ -711,6 +712,18 @@ export class LinuxContainerBackend implements IsolationBackend {
       donorId,
       newLeaseId,
       limits,
+    );
+  }
+
+  async revalidateAndAdoptWorkspaceTree(
+    request: WorkspaceRevalidationRequest,
+    newLeaseId: string,
+    slot?: string,
+    limits?: Resources,
+  ): Promise<WorkspaceAdoptionAttempt> {
+    return await revalidateThenAdopt(
+      () => this.revalidateWorkspace(request),
+      () => this.adoptWorkspaceTree(request.leaseId, newLeaseId, slot, limits),
     );
   }
 
