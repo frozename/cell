@@ -219,7 +219,9 @@ export class GitBundleImporter {
       throw new Error("Git import memory must hold the scratch space of the largest bundle");
   }
 
-  async import(head: string, body: Uint8Array): Promise<GitImportResult> {
+  /** `signal` ends the import early, for example when its lease ends: it then reports `unavailable`. */
+  async import(head: string, body: Uint8Array, signal?: AbortSignal): Promise<GitImportResult> {
+    if (signal?.aborted === true) return { ok: false, reason: "unavailable" };
     let bundle: ParsedGitBundle;
     try {
       bundle = parseGitBundle(body, head, this.limits);
@@ -228,6 +230,25 @@ export class GitBundleImporter {
       throw error;
     }
     const name = "cell-git-import-" + randomBytes(12).toString("hex");
+    const result = await this.run(name, bundle, signal);
+    if (result === "unavailable") return { ok: false, reason: "unavailable" };
+    // Podman reserves 125-127 for its own failures; any other exit is the script's refusal.
+    if (result.code >= 125 && result.code <= 127 && !result.timedOut)
+      return { ok: false, reason: "unavailable" };
+    try {
+      return { ok: true, head: bundle.head, entries: settle(result, bundle, this.limits) };
+    } catch (error) {
+      if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
+      throw error;
+    }
+  }
+
+  /** Runs the import container; a container that may outlive its client is removed. */
+  private async run(
+    name: string,
+    bundle: ParsedGitBundle,
+    signal: AbortSignal | undefined,
+  ): Promise<CommandResult | "unavailable"> {
     let result: CommandResult;
     try {
       result = await runPodmanProcess({
@@ -239,22 +260,16 @@ export class GitBundleImporter {
         env: this.options.podmanEnv,
         timeoutMs: this.timeoutMs,
         outputMaxBytes: this.limits.maxExpandedBytes + LISTING_SLACK_BYTES,
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch {
       await this.remove(name);
-      return { ok: false, reason: "unavailable" };
+      return "unavailable";
     }
-    // The client stopped reading or waiting, so the container may still run: remove it.
-    if (result.timedOut || result.outputLimitReached) await this.remove(name);
-    // Podman reserves 125-127 for its own failures; any other exit is the script's refusal.
-    if (result.code >= 125 && result.code <= 127 && !result.timedOut)
-      return { ok: false, reason: "unavailable" };
-    try {
-      return { ok: true, head: bundle.head, entries: settle(result, bundle, this.limits) };
-    } catch (error) {
-      if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
-      throw error;
-    }
+    const stopped = signal?.aborted === true;
+    // The client stopped reading or waiting, or was stopped, so the container may still run.
+    if (result.timedOut || result.outputLimitReached || stopped) await this.remove(name);
+    return stopped ? "unavailable" : result;
   }
 
   private async remove(name: string): Promise<void> {

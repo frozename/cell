@@ -75,9 +75,9 @@ function gitImportWhileOpen(
   importer: Pick<GitBundleImporter, "import">,
   assertOpen: () => void,
 ): NonNullable<IsolationUnit["gitImport"]> {
-  return async (head, body): Promise<GitImportOutcome> => {
+  return async (head, body, signal): Promise<GitImportOutcome> => {
     assertOpen();
-    return await importer.import(head, body);
+    return await importer.import(head, body, signal);
   };
 }
 
