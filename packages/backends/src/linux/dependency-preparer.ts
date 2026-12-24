@@ -11,7 +11,6 @@ import type {
 import { registryIdentity } from "@cell/executor";
 
 import type { ContainerLifecycle } from "./container.js";
-import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
@@ -20,6 +19,11 @@ import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { decodeDependencyInputs } from "./dependency-inputs.js";
+import {
+  type LinuxDependencyRetention,
+  LinuxRetention,
+  retentionOwnerId,
+} from "./dependency-retention.js";
 import {
   FetchRemovalUnproven,
   fetchSettings,
@@ -101,7 +105,8 @@ interface PreparationLease {
 }
 
 export class LinuxDependencies {
-  readonly retention: LinuxDependencyRetention | undefined = undefined;
+  readonly retention: LinuxDependencyRetention | undefined;
+  private readonly owner: string | undefined;
   private readonly cache: DependencyCache;
   private readonly registry: ReturnType<typeof configuredRegistry>;
   private readonly fetcher: DependencyFetcher | undefined;
@@ -117,6 +122,14 @@ export class LinuxDependencies {
   ) {
     const cache = configuredCacheRoot(root, options);
     this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
+    this.owner =
+      options.dependencyRetention === undefined
+        ? undefined
+        : retentionOwnerId(options.dependencyRetention.id);
+    this.retention =
+      this.owner === undefined
+        ? undefined
+        : new LinuxRetention(this.cache, this.owner, options.serviceUid);
     this.registry = configuredRegistry(options.registry);
     this.fetcher = options.dependencyFetcher;
     const settings = fetchSettings(options);
@@ -281,13 +294,25 @@ export class LinuxDependencies {
       );
       cleanupStage = !result.ok;
       assertFill();
-      return result;
+      return result.ok ? await this.published(tuple, result) : result;
     } catch (error) {
       if (error instanceof FetchRemovalUnproven) cleanupStage = false;
       return fillFailure(error, signal, !lease.isCurrent());
     } finally {
       if (cleanupStage && staging !== undefined) await this.cache.cleanupStage(staging);
     }
+  }
+
+  /** An entry the cache cannot name stays unretained, so collection never reaches it. */
+  private async published(
+    tuple: CacheTuple,
+    result: Extract<FillOutcome, { ok: true }>,
+  ): Promise<FillOutcome> {
+    if (this.owner === undefined) return result;
+    const generation = await this.cache.generation(tuple, result.manifestSha256);
+    return generation === undefined
+      ? result
+      : { ...result, publication: { owner: this.owner, generation } };
   }
 
   private async fetch(

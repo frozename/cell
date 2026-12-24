@@ -262,3 +262,21 @@ test.each([-1, 0.5, Number.NaN])("a sweep refuses minimum age %p", async (minimu
     await release(state);
   }
 });
+
+// Kills: accepting an empty, whitespace or oversized owner id that a node catalogue could not match.
+test.each(["", "has space", "x".repeat(129)])(
+  "owner id %p is refused at construction",
+  async (bad) => {
+    const state = await dependencyHarness();
+    try {
+      const construct = (): LinuxContainerBackend =>
+        new LinuxContainerBackend({
+          ...fixtureOptions(state.root),
+          dependencyRetention: { id: bad },
+        });
+      expect(construct).toThrow("Invalid dependency retention owner");
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
