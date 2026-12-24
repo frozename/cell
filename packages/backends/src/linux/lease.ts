@@ -1,9 +1,12 @@
 import type {
   DependencyPreparer,
   ExecSignal,
+  GitImportOutcome,
   IsolationUnit,
   WorkspaceApplier,
 } from "@cell/executor";
+
+import type { GitBundleImporter } from "./git-import.js";
 
 interface LeaseControls {
   readonly spawn: (
@@ -17,6 +20,8 @@ interface LeaseControls {
   readonly signal?: (execId: string, sig: ExecSignal) => Promise<boolean>;
   readonly dependencies?: (assertOpen: () => void) => DependencyPreparer;
   readonly applier: (assertOpen: () => void) => WorkspaceApplier;
+  /** Present only when git-in is on for the lease's kind. */
+  readonly gitImporter?: Pick<GitBundleImporter, "import">;
 }
 
 export function leaseHandle(controls: LeaseControls): IsolationUnit {
@@ -57,9 +62,22 @@ export function leaseHandle(controls: LeaseControls): IsolationUnit {
       ? {}
       : { signal: signalWhileOpen(controls.signal, () => closed) }),
     workspaceApplier: controls.applier(assertOpen),
+    ...(controls.gitImporter === undefined
+      ? {}
+      : { gitImport: gitImportWhileOpen(controls.gitImporter, assertOpen) }),
     ...(controls.dependencies === undefined
       ? {}
       : { dependencies: controls.dependencies(assertOpen) }),
+  };
+}
+
+function gitImportWhileOpen(
+  importer: Pick<GitBundleImporter, "import">,
+  assertOpen: () => void,
+): NonNullable<IsolationUnit["gitImport"]> {
+  return async (head, body): Promise<GitImportOutcome> => {
+    assertOpen();
+    return await importer.import(head, body);
   };
 }
 
