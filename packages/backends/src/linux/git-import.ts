@@ -137,8 +137,13 @@ export function gitImportArgv(args: {
     `${String(args.resources.memGiB)}g`,
     "--cpus",
     String(args.resources.cpuPct / 100),
+    // Podman 4.9.3 checks --tmpfs options against an allowlist with no nr_inodes=, and an option
+    // outside it fails the run with exit 125 before the container starts. The inode count stays
+    // bounded without it: the script writes a fixed handful of files whatever the bundle holds
+    // (index-pack --stdin writes one pack and its index), and tmpfs inodes are kernel memory
+    // charged to the container's memory cgroup.
     "--tmpfs",
-    `/import:rw,nosuid,nodev,noexec,mode=1777,nr_inodes=4096,size=${String(scratch)}`,
+    `/import:rw,nosuid,nodev,noexec,mode=1777,size=${String(scratch)}`,
     "--workdir",
     "/import",
     "--entrypoint",
