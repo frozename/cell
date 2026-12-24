@@ -1,6 +1,6 @@
 # Pre-production security review record (#62, #166)
 
-**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run. Their fixes #209, #210, #211 and #212 are merged, and so are the written reviews #214, #206 and #227 (see [Merged reviews](#merged-reviews)). Each review is pinned to its own earlier revision. There is no final reviewed commit, no final mutation pass and no sign-off. A local mutation pass over the merged fix code has run. No mutant survives it locally, and one Linux-only mutant still needs a Linux run (see [Mutation pass over fix code](#mutation-pass-over-fix-code)). The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
+**Status: in progress, not complete.** This is a working record, not a completed review. Audit rounds have run. Their fixes #209, #210, #211 and #212 are merged, and so are the written reviews #214, #206 and #227 (see [Merged reviews](#merged-reviews)). Each review is pinned to its own earlier revision. There is no final reviewed commit, no final mutation pass and no sign-off. A local mutation pass over the merged fix code has run. No mutant survives it. Its one Linux-only mutant was run on Ubuntu 24.04 with rootless Podman and is killed. Neither run was on a target host (see [Mutation pass over fix code](#mutation-pass-over-fix-code)). The record states no result for any host and no deployment state. Nothing here certifies the backend or approves its use for untrusted code.
 
 The review covers issue #62. The Linux production gate, issue #166, supplies its adversarial evidence. Neither issue is closed by this file. Evidence is added only from repository source or from a run recorded under [Target-host results](#target-host-results).
 
@@ -99,7 +99,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
 - The credential-policy review below.
 - Open dispositions in the merged reviews, listed under [Merged reviews](#merged-reviews).
-- The final fix round, and the Linux-only mutant of the mutation pass over fix code below, which has not been run.
+- The final fix round, and the final mutation pass over fix code. The pass below ran locally and, for its one Linux-only mutant, on Ubuntu 24.04 with rootless Podman, not on a target host.
 - Any result for a target host. None is recorded.
 
 ## Target-host results
@@ -137,7 +137,7 @@ The table lists only the fixes named in [Audit rounds and fixes](#audit-rounds-a
 
 A mutation pass over the fix code of #209, #210, #211, #212, #244, #247 and #248 is recorded in [mutation-pass.md](mutation-pass.md). It gives the revision, the mutant counts per fix, the test that kills each former survivor, and the equivalent and Linux-only mutants. The runner and the mutant lists are in the repository, so the pass can be run again.
 
-No mutant survives that pass in the local run. The runner counts a kill only when a failed test fails again with the mutant and its file passes without it. One Linux-only mutant has not run, because it needs a Linux host. That pass was a local run under macOS with a fake Podman, not a run on a target host, so the final mutation pass is still pending. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it. The eight-mutant local check noted there covers only the #211 poll memo and is not a result of this pass.
+No mutant survives that pass. The runner counts a kill only when a failed test fails again with the mutant and its file passes without it. The one Linux-only mutant, 244-452, was run on Ubuntu 24.04 with rootless Podman at `main` `062a290e4` and is killed: `the wrapper never starts a workload outside its leaf`, `targeted stop removes only its detached survivor` and `32 simultaneous invocations run in distinct leaves across four units` failed with it and passed without it. The other mutants ran locally under macOS with a fake Podman. Neither run was on a target host, so the final mutation pass is still pending. The individual tests listed under [Audit rounds and fixes](#audit-rounds-and-fixes) do not stand in for it. The eight-mutant local check noted there covers only the #211 poll memo and is not a result of this pass.
 
 ### Partial controller check
 
