@@ -93,6 +93,10 @@ export function invocationManagement(root: string, kill: string): string {
       leaf=\${7##*/}
       dir='${root}/invocation-leaves/'"$leaf"
       case "$5" in
+        *cgroup.kill*)
+          [ -d "$dir" ] || exit 1
+          ${kill}
+          printf 'populated 0\\n' > "$dir/events"; exit 0 ;;
         *cgroup.procs*)
           if [ -f '${root}/fail-placement' ]; then exit 1; fi
           /bin/mkdir "$dir" || exit 1
@@ -102,10 +106,6 @@ export function invocationManagement(root: string, kill: string): string {
           : > "$dir/placed"
           while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
           exit 0 ;;
-        *cgroup.kill*)
-          [ -d "$dir" ] || exit 1
-          ${kill}
-          printf 'populated 0\\n' > "$dir/events"; exit 0 ;;
         "cd -- "*)
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
