@@ -88,6 +88,7 @@ export {
 } from "./tmpfs-volumes.js";
 export type {
   CreateUnitArgs,
+  DependencyCaps,
   InvocationStopResult,
   LinuxBackendOptions,
   LinuxBackendProbe,

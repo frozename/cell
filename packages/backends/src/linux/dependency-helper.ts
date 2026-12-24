@@ -2,8 +2,10 @@ import { PrepareInputError, SyncReject } from "@cell/executor";
 import { rmdir } from "node:fs/promises";
 import { exit } from "node:process";
 
+import { decodeTreeLimits } from "./dependency-caps.js";
 import { collectDependencyInputs, missing, patchPath, record } from "./dependency-inputs.js";
 import {
+  DependencyTreeQuota,
   discardDependencyTree,
   InvalidDependencyTree,
   publishDependencyTree,
@@ -24,6 +26,7 @@ export const dependencyExit = {
   invalidTree: 4,
   absent: 5,
   unavailable: 6,
+  quota: 7,
 } as const;
 
 export type DependencyAction = "inputs" | "publish" | "verify" | "discard" | "mountpoints";
@@ -188,6 +191,7 @@ async function dispatch(
       const plan = {
         inputs: stringList(request["inputs"], preparedInput),
         members: stringList(request["members"], dependencyMemberPath),
+        limits: decodeTreeLimits(request["limits"]),
       };
       const result = await publishDependencyTree(
         fs,
@@ -230,6 +234,7 @@ export async function dependencyHelperMain(
       exit(dependencyExit.reject);
     }
     if (error instanceof InvalidDependencyTree) exit(dependencyExit.invalidTree);
+    if (error instanceof DependencyTreeQuota) exit(dependencyExit.quota);
     if (error instanceof SyncReject && action === "mountpoints") exit(dependencyExit.reject);
     exit(dependencyExit.unavailable);
   }

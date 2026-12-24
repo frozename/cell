@@ -6,14 +6,23 @@ import type {
   ValidatedInputs,
 } from "@cell/executor";
 
+import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, constants, type Dirent, type Stats } from "node:fs";
 import { lstat, mkdir, open, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, parse, relative, resolve } from "node:path";
 
-import type { LinuxBackendOptions } from "./types.js";
+import type { DependencyCaps, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
+import {
+  manifestUsage,
+  namespaceCapped,
+  NamespaceLocks,
+  type TreeLimits,
+  treeLimits,
+  type TreeUsage,
+} from "./dependency-caps.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { missing, patchPath, readChunks, record } from "./dependency-inputs.js";
@@ -112,22 +121,26 @@ export class DependencyCache {
   /** Staging directories of fills this process has not finished with. */
   private readonly live = new Set<string>();
   private ready?: Promise<Layout>;
+  private readonly namespaces = new NamespaceLocks();
 
   private readonly root: string;
   private readonly cacheRoot: string;
   private readonly serviceUid: number;
   private readonly commands: DependencyHelperCommands;
+  private readonly caps: DependencyCaps;
 
   constructor(
     root: string,
     cacheRoot: string,
     serviceUid: number,
     commands: DependencyHelperCommands,
+    caps: DependencyCaps = {},
   ) {
     this.root = root;
     this.cacheRoot = cacheRoot;
     this.serviceUid = serviceUid;
     this.commands = commands;
+    this.caps = caps;
   }
 
   private layout(): Promise<Layout> {
@@ -302,8 +315,17 @@ export class DependencyCache {
 
   /** Undefined unless the manifest is a private read-only file of the service. */
   async manifestDigest(entry: string): Promise<string | undefined> {
+    const digest = createHash("sha256");
+    const read = await this.readManifest(entry, (chunk) => digest.update(chunk));
+    return read ? digest.digest("hex") : undefined;
+  }
+
+  private async readManifest(
+    entry: string,
+    consume: (chunk: Uint8Array) => void,
+  ): Promise<boolean> {
     const path = join(entry, "manifest.json");
-    if (!(await inspect(entry, path)).isFile()) return undefined;
+    if (!(await inspect(entry, path)).isFile()) return false;
     const file = await confinedIO(
       entry,
       path,
@@ -313,13 +335,60 @@ export class DependencyCache {
     try {
       const info = await file.stat();
       if (!info.isFile() || info.uid !== this.serviceUid || fileMode(info.mode) !== 0o444)
-        return undefined;
-      const digest = createHash("sha256");
-      for await (const chunk of readChunks(file.fd)) digest.update(chunk);
-      return digest.digest("hex");
+        return false;
+      for await (const chunk of readChunks(file.fd)) consume(chunk);
+      return true;
     } finally {
       await file.close();
     }
+  }
+
+  /**
+   * Usage of every tree published in the entry's namespace except the entry itself, which the
+   * publish replaces. A tree whose manifest cannot be read has unknown usage, so the publish
+   * fails rather than risk exceeding the cap.
+   */
+  private async namespaceUsage(entry: string): Promise<TreeUsage> {
+    const { root } = await this.layout();
+    const namespace = dirname(entry);
+    let children: Dirent[];
+    try {
+      children = await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(
+        root,
+        namespace,
+        readdir,
+        { withFileTypes: true },
+      );
+    } catch (error) {
+      if (missing(error)) return { bytes: 0, inodes: 0 };
+      throw error;
+    }
+    let bytes = 0;
+    let inodes = 0;
+    for (const child of children) {
+      const sibling = join(namespace, child.name);
+      if (sibling === entry) continue;
+      const chunks: Uint8Array[] = [];
+      if (
+        !child.isDirectory() ||
+        !(await this.readManifest(sibling, (chunk) => chunks.push(chunk)))
+      )
+        throw new Error("Dependency namespace usage unavailable");
+      const usage = manifestUsage(text(Buffer.concat(chunks)));
+      bytes += usage.bytes;
+      inodes += usage.inodes;
+    }
+    return { bytes, inodes };
+  }
+
+  /** Runs one publish under the caps; a namespace cap holds the namespace until it ends. */
+  private async capped<T>(entry: string, publish: (limits: TreeLimits) => Promise<T>): Promise<T> {
+    if (!namespaceCapped(this.caps))
+      return await publish(treeLimits(this.caps, { bytes: 0, inodes: 0 }));
+    return await this.namespaces.run(
+      dirname(entry),
+      async () => await publish(treeLimits(this.caps, await this.namespaceUsage(entry))),
+    );
   }
 
   async discard(t: CacheTuple, assertOpen: () => void = () => undefined): Promise<void> {
@@ -377,14 +446,20 @@ export class DependencyCache {
     const { trash } = await this.layout();
     assertOpen();
     this.verified.delete(entry);
-    const result = await runDependencyHelper(
-      this.commands,
-      "publish",
-      [staging, dirname(entry), t.cacheKey, trash],
-      { signal, body: { inputs: paths, members } },
+    const result = await this.capped(entry, (limits) =>
+      runDependencyHelper(this.commands, "publish", [staging, dirname(entry), t.cacheKey, trash], {
+        signal,
+        body: { inputs: paths, members, limits },
+      }),
     );
     if (signal.aborted)
       return { ok: false, reason: "aborted", detail: "Dependency fill was aborted" };
+    if (result.code === dependencyExit.quota)
+      return {
+        ok: false,
+        reason: "quota",
+        detail: "Dependency tree exceeds the dependency cache cap",
+      };
     if (result.code === dependencyExit.invalidTree)
       return { ok: false, reason: "build_failed", detail: "Invalid prepared dependency tree" };
     if (result.code !== dependencyExit.ok)

@@ -15,6 +15,7 @@ import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
 import { configuredCacheRoot, DependencyCache, stageInputs } from "./dependency-cache.js";
+import { dependencyCaps } from "./dependency-caps.js";
 import { dependencyExposure } from "./dependency-exposure.js";
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
@@ -122,7 +123,13 @@ export class LinuxDependencies {
     commands: DependencyHelperCommands,
   ) {
     const cache = configuredCacheRoot(root, options);
-    this.cache = new DependencyCache(root, cache, options.serviceUid, commands);
+    this.cache = new DependencyCache(
+      root,
+      cache,
+      options.serviceUid,
+      commands,
+      dependencyCaps(options.dependencyCaps),
+    );
     this.owner =
       options.dependencyRetention === undefined
         ? undefined

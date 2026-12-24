@@ -48,6 +48,12 @@ type PreparedRun = WithPreparer & {
 const quarantineS = 600;
 const unavailable = { ...execErrors.unavailable, message: "Dependency prepare unavailable" };
 const unprovenSlot = "Dependency prepare could not prove slot state";
+// A cap breach is a storage limit, not a failed build: it is not quarantined, so the tuple can
+// fill again once collection frees its namespace.
+const dependencyQuota = {
+  ...execErrors.quota,
+  message: "Dependency tree exceeds the cache quota",
+} as const;
 
 function failed(error: DataPlaneError): PrepareResult {
   return { ok: false, error };
@@ -155,7 +161,7 @@ async function fill(ctx: PreparedRun): Promise<PrepareResult> {
       store.quarantine(tuple, nowS() + quarantineS, result.reason);
     await preparer.expose(previous);
     ctx.retention.mayHaveView = false;
-    return failed(unavailable);
+    return failed(result.reason === "quota" ? dependencyQuota : unavailable);
   } catch (error) {
     // A sandbox-caused input rejection after proven recovery is reported, not retired.
     if (error instanceof PrepareStopped || error instanceof PrepareInputError) throw error;
