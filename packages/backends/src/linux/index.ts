@@ -46,7 +46,8 @@ export {
 } from "./fetch-unit.js";
 export { createHelperLauncher, type HelperRuntime } from "./helper-launcher.js";
 export { dispatchCellHelper } from "./helper-wiring.js";
-export { leaseMountsReason, podmanCreateArgv, probeMountsReason } from "./paths.js";
+export { leaseMountsReason, probeMountsReason } from "./paths.js";
+export { podmanCreateArgv } from "./podman-dialect.js";
 export { runPodmanProcess } from "./process.js";
 export type {
   CommandRequest,

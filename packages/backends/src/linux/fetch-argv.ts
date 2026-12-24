@@ -2,7 +2,8 @@ import type { Resources } from "@cell/contract";
 
 import { isAbsolute } from "node:path";
 
-import { dependencyMemberPath, sandboxHardeningArgs } from "./paths.js";
+import { dependencyMemberPath } from "./paths.js";
+import { sandboxHardeningArgs } from "./podman-dialect.js";
 import { FETCH_UNIT_PREFIX, isDigestImage, isSafeId } from "./validation.js";
 
 export { FETCH_UNIT_PREFIX } from "./validation.js";

@@ -50,6 +50,7 @@ import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
+import { podmanDialect } from "./podman-dialect.js";
 import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
@@ -229,6 +230,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
+      dialect: podmanDialect,
       dependencyRoot: this.dependencyRoot,
       cgroupParentSlice: this.cgroupParentSlice,
       kinds: this.kinds,

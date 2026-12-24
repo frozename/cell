@@ -146,10 +146,6 @@ export function safeVolumeSource(path: string): boolean {
   );
 }
 
-export function safeToRemove(code: number, stderr: Uint8Array): boolean {
-  return code === 0 || /no such container|container .* not found/i.test(text(stderr));
-}
-
 export function runtimeUnavailableReason(
   info: PodmanInfo,
   storageRoot: string,
