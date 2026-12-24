@@ -1,7 +1,7 @@
-import type { DataPlaneVerb, ExecPhase, ExecPhaseTimings } from "@cell/contract";
+import type { DataPlaneVerb, ExecPhase, ExecPhaseTimings, RcTrailer } from "@cell/contract";
 import type { ControlPlane, ControlResult, NodeService } from "@cell/node";
 
-import { parseMarkers } from "@cell/contract";
+import { parseMarkers, parseRcTrailer } from "@cell/contract";
 import {
   createClientDependencies,
   createExchangeConnect,
@@ -14,6 +14,7 @@ import { statSync } from "node:fs";
 import { chmod, mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { phaseRoundingS, phaseSeries } from "./exec-phases.js";
 import { bulkDirectory, commitFixture, fixtureFs } from "./fixture.js";
 
 export const clientId = "e2e-client";
@@ -74,6 +75,7 @@ export type Recorder = {
   readonly clock: Clock;
   readonly spans: SpawnSpan[];
   childS?: number;
+  execPhasesS?: ExecPhaseTimings;
   syncApplyBytes?: number;
 };
 
@@ -167,25 +169,13 @@ export function controlAdapter(
   };
 }
 
+function execTrailer(stderr: string): RcTrailer | undefined {
+  if (!stderr.endsWith("\n")) return undefined;
+  return parseRcTrailer((stderr.slice(0, -1).split("\n").at(-1) ?? "") + "\n");
+}
+
 export function childSeconds(stderr: string): number | undefined {
-  const line = stderr.replace(/\n$/u, "").split("\n").at(-1) ?? "";
-  const fields = line.split(" ");
-  const [prefix, rc, secs, cpuS, rss] = fields;
-  const decimal = /^(?:\d+|\d+\.\d+)$/u;
-  if (
-    fields.length !== 5 ||
-    prefix !== "@@SANDBOX-RC" ||
-    rc === undefined ||
-    !/^\d+$/u.test(rc) ||
-    secs === undefined ||
-    !decimal.test(secs) ||
-    cpuS === undefined ||
-    !decimal.test(cpuS) ||
-    rss === undefined ||
-    !/^\d+@@$/u.test(rss)
-  )
-    return undefined;
-  return Number(secs);
+  return execTrailer(stderr)?.secs;
 }
 
 export function nodeExchange(service: NodeService, client: string, record: Recorder): DataExchange {
@@ -203,8 +193,9 @@ export function nodeExchange(service: NodeService, client: string, record: Recor
     });
     const err = Buffer.concat(stderr);
     if (verb === "exec") {
-      const seconds = childSeconds(err.toString());
-      if (seconds !== undefined) record.childS = seconds;
+      const trailer = execTrailer(err.toString());
+      if (trailer !== undefined) record.childS = trailer.secs;
+      if (trailer?.phases !== undefined) record.execPhasesS = trailer.phases;
     }
     return { rc, stdout: Buffer.concat(stdout), stderr: err };
   };
@@ -298,6 +289,7 @@ export async function recordRun(
     exchanges: record.exchanges,
     ...(spawns === undefined ? {} : { spawns }),
     ...(record.childS === undefined ? {} : { childS: record.childS }),
+    ...(record.execPhasesS === undefined ? {} : { execPhasesS: record.execPhasesS }),
     ...(record.syncApplyBytes === undefined ? {} : { syncApplyBytes: record.syncApplyBytes }),
     ...(cacheHit === undefined ? {} : { cacheHit }),
   };
@@ -343,7 +335,8 @@ type Stats = { p50S: number; p90S: number; maxS: number };
 type Baseline = { cycleS: number; execS: number };
 type Host = { parallelism: number; podman: string };
 // v2 keeps every v1 field with the same meaning and adds the p90 overhead number, the two
-// p90 gates and the per-verb podman spawn counts.
+// p90 gates and the per-verb podman spawn counts. execPhases is optional and appears only when
+// the node puts exec phase timings in the RC trailer, so an untimed run's report is unchanged.
 type OverheadReport = {
   schema: "cell-e2e-overhead/v2";
   samples: number;
@@ -392,6 +385,11 @@ function metric(value: number | undefined, name: string): number {
   return value;
 }
 
+function metricPhases(value: ExecPhaseTimings | undefined): ExecPhaseTimings {
+  if (value === undefined) throw new Error("Missing warm-run measurement: execPhasesS");
+  return value;
+}
+
 function warmSpawns(
   warm: readonly RunSample[],
 ): Partial<Record<WarmVerb, Record<string, number>>> | undefined {
@@ -417,6 +415,26 @@ function warmSpawns(
   return spawns;
 }
 
+function warmPhases(warm: readonly RunSample[]): ExecPhaseStats | undefined {
+  if (!warm.some((sample) => sample.execPhasesS !== undefined)) return undefined;
+  const series = phaseSeries(
+    warm.map((sample) => ({
+      execS: metric(sample.verbs.exec, "exec"),
+      phasesS: metricPhases(sample.execPhasesS),
+    })),
+  );
+  return {
+    tolerancePerPhaseS: phaseRoundingS,
+    rows: series.rows,
+    rowsOutsideTolerance: series.rowsOutsideTolerance,
+    phaseSumS: stats(series.phaseSumS),
+    execResidualS: stats(series.execResidualS),
+    phases: Object.fromEntries(
+      Object.entries(series.phases).map(([phase, values]) => [phase, stats(values)]),
+    ),
+  };
+}
+
 export function overheadReport(
   samples: readonly RunSample[],
   baseline: Baseline,
@@ -433,6 +451,7 @@ export function overheadReport(
   );
   const totalS = stats(warm.map((sample) => sample.totalS));
   const podmanSpawns = warmSpawns(warm);
+  const execPhases = warmPhases(warm);
   return {
     schema: "cell-e2e-overhead/v2",
     samples: warm.length,
@@ -453,6 +472,7 @@ export function overheadReport(
     cellOverheadP50S: roundS(totalS.p50S - (lifecyclesPerRun * baseline.cycleS + baseline.execS)),
     cellOverheadP90S: roundS(totalS.p90S - (lifecyclesPerRun * baseline.cycleS + baseline.execS)),
     ...(podmanSpawns === undefined ? {} : { podmanSpawns }),
+    ...(execPhases === undefined ? {} : { execPhases }),
     gates: {
       ciTotalP50MaxS,
       ciCellOverheadP50MaxS,

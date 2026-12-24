@@ -82,12 +82,13 @@ const dataVerbs: readonly DataPlaneVerb[] = [
 ];
 
 export function nodeDependencies(
-  { backend, databasePath, prepare }: NodeOptions,
+  { backend, databasePath, prepare, execTimings }: NodeOptions,
   issuer: Issuer,
 ): NodeServiceDependencies {
   return {
     node: nodeId,
     databasePath,
+    ...(execTimings === undefined ? {} : { execTimings }),
     admission: {
       catalogue: () => ({
         enabled: true,
