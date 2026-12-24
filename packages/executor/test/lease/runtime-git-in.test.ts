@@ -229,7 +229,8 @@ test.each([
   },
 );
 
-// Kills: re-uploading unchanged entries on a later import, or leaving deleted entries behind.
+// Kills: re-uploading unchanged entries on a later import, leaving deleted entries behind, or
+// finishing the changed file's kept directory with anything but its imported mode and mtime 0.
 test("a second import installs only what changed and removes what is gone", async () => {
   let entries = tree;
   const f = fixture("terminal", (requested) =>
@@ -240,7 +241,17 @@ test("a second import installs only what changed and removes what is gone", asyn
   entries = [{ path: "src", type: "directory" }, file("src/main.ts", "export const a = 1;\n")];
   const next = "b".repeat(40);
   expect(await f.runtime.gitIn({ head: next, body })).toEqual({ ok: true, reply: { head: next } });
-  expect(f.installed.at(-1)?.map(({ path }) => path)).toEqual(["src/main.ts"]);
+  // The kept "src" arrives only as the header-only entry that finishes its listing's mtime.
+  expect(f.installed.at(-1)?.map(({ path }) => path)).toEqual(["src", "src/main.ts"]);
+  expect(f.installed.at(-1)?.[0]).toEqual({
+    path: "src",
+    type: "directory",
+    size: 0,
+    mtime: "0.000",
+    mode: 0o755,
+    data: new Uint8Array(),
+    sparse: false,
+  });
   expect(f.removed.at(-1)).toEqual(["main", "run.sh"]);
   expect(f.runtime.isReady()).toBe(true);
 });
