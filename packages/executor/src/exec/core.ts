@@ -42,7 +42,7 @@ function abortCode(signal: AbortSignal): CancellationCode {
   return reason === "preempted" || reason === "lease_invalid" ? reason : "unavailable";
 }
 
-function rejected(options: ExecOptions): ErrorCode | undefined {
+export function rejected(options: ExecOptions): ErrorCode | undefined {
   const { args, limits } = options;
   if (args.timeoutS > limits.timeoutS || args.outputMaxBytes > limits.outputMaxBytes) {
     return "quota";

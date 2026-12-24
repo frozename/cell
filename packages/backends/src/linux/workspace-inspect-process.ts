@@ -78,26 +78,27 @@ export function parseInspectionRows<T extends { readonly path: string }>(
   return entries;
 }
 
-function parseInspection(bytes: Uint8Array): InspectedEntry[] {
-  return parseInspectionRows(bytes, entry);
-}
-
-function inspectResult(result: CommandResult): InspectedEntry[] {
+function inspectResult<T extends { readonly path: string }>(
+  result: CommandResult,
+  parse: (value: unknown) => T,
+): T[] {
   if (result.outputLimitReached) throw new SyncQuota();
   if (result.timedOut) throw new SyncUnavailable("Linux workspace inspection timed out");
   if (result.code === batchExit.reject) throw new SyncReject();
   if (result.code === batchExit.quota) throw new SyncQuota();
   if (result.code === batchExit.cancelled) throw new SyncLeaseInvalid();
   if (result.code !== 0) throw new SyncUnavailable("Linux workspace inspection failed");
-  return parseInspection(result.stdout);
+  return parseInspectionRows(result.stdout, parse);
 }
 
-export async function runWorkspaceInspection(
+/** Run a helper inspection action and check each row it reports with parse. */
+export async function runInspectionAction<T extends { readonly path: string }>(
   request: CommandRequest,
   run: (request: CommandRequest) => Promise<CommandResult>,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<InspectedEntry[]> {
+  parse: (value: unknown) => T,
+): Promise<T[]> {
   const result = await run({
     ...request,
     timeoutMs,
@@ -108,5 +109,14 @@ export async function runWorkspaceInspection(
     throw new SyncUnavailable("Linux workspace inspection failed", { cause });
   });
   checkWorkspaceLease(signal);
-  return inspectResult(result);
+  return inspectResult(result, parse);
+}
+
+export async function runWorkspaceInspection(
+  request: CommandRequest,
+  run: (request: CommandRequest) => Promise<CommandResult>,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<InspectedEntry[]> {
+  return await runInspectionAction(request, run, timeoutMs, signal, entry);
 }
