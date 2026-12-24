@@ -3,9 +3,10 @@ import type { ContentBlob } from "@cell/executor";
 
 import { deriveContentNamespace } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 
+import { resolveContentMaxBytes } from "./content-config.js";
 import {
   cannotClone,
   type ContentFiles,
@@ -13,41 +14,14 @@ import {
   occupiedDirectory,
   swappedEntry,
 } from "./content-files.js";
+import {
+  checkBlob,
+  ContentStoreRefusal,
+  DIGEST,
+  sha256Hex,
+  uniqueBlobs,
+} from "./content-refusal.js";
 import { immediate } from "./lease-transactions.js";
-
-export type ContentRefusalCode =
-  | "invalid-digest"
-  | "size-mismatch"
-  | "digest-mismatch"
-  | "not-found"
-  | "corrupt"
-  | "invalid-target"
-  | "target-changed"
-  | "not-regular"
-  | "store-in-use";
-
-const REFUSALS: Record<ContentRefusalCode, string> = {
-  "invalid-digest": "Content digest must be 64 lowercase hex SHA-256 characters",
-  "size-mismatch": "Content length does not match the declared size",
-  "digest-mismatch": "Content bytes do not match the declared digest",
-  "not-found": "Content is not available to this client",
-  corrupt: "Stored content failed verification and was dropped",
-  "invalid-target": "Materialization target must be a normalized absolute path",
-  "target-changed": "Materialized file changed before it was verified and was removed",
-  "not-regular": "Stored content must be a regular file",
-  "store-in-use": "Content store root is already open",
-};
-
-/** A refused content operation. The message names the failure; it never echoes a value. */
-export class ContentStoreRefusal extends Error {
-  readonly code: ContentRefusalCode;
-
-  constructor(code: ContentRefusalCode) {
-    super(REFUSALS[code]);
-    this.name = "ContentStoreRefusal";
-    this.code = code;
-  }
-}
 
 /** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
 export interface ContentHolder {
@@ -87,30 +61,6 @@ CREATE TABLE IF NOT EXISTS content_unlinks (
   PRIMARY KEY (namespace, file)
 ) STRICT;
 `;
-
-const DIGEST = /^[0-9a-f]{64}$/u;
-
-function sha256Hex(data: Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
-function checkBlob(blob: ContentBlob): void {
-  if (typeof blob.sha256 !== "string" || !DIGEST.test(blob.sha256)) {
-    throw new ContentStoreRefusal("invalid-digest");
-  }
-  if (!Number.isSafeInteger(blob.size) || blob.size < 0) {
-    throw new ContentStoreRefusal("size-mismatch");
-  }
-}
-
-function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
-  const unique = new Map<string, ContentBlob>();
-  for (const blob of blobs) {
-    checkBlob(blob);
-    unique.set(`${blob.sha256}:${String(blob.size)}`, { sha256: blob.sha256, size: blob.size });
-  }
-  return [...unique.values()];
-}
 
 // The root's owner holds an exclusive SQLite lock on a file of its own for as long as the store is
 // open. The operating system drops the lock when the owner dies, so a crash never strands the root.
@@ -152,26 +102,36 @@ export class ClientContentStore {
   private readonly lock: Database;
   private readonly root: string;
   private readonly files: ContentFiles;
+  private readonly maxBytes: number | undefined;
 
-  private constructor(db: Database, lock: Database, root: string, files: ContentFiles) {
+  private constructor(
+    db: Database,
+    lock: Database,
+    root: string,
+    files: ContentFiles,
+    maxBytes: number | undefined,
+  ) {
     this.db = db;
     this.lock = lock;
     this.root = root;
     this.files = files;
+    this.maxBytes = maxBytes;
   }
 
   /**
-   * Refuses with `store-in-use` while another open store owns the root. `files` replaces
-   * filesystem steps; only tests pass it.
+   * Refuses with `store-in-use` while another open store owns the root. `maxBytes` caps the bytes
+   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. `files`
+   * replaces filesystem steps; only tests pass it.
    */
   static async open(
-    options: { readonly root: string },
+    options: { readonly root: string; readonly maxBytes?: number },
     files: Partial<ContentFiles> = {},
   ): Promise<ClientContentStore> {
     const { root } = options;
     if (!isAbsolute(root) || normalize(root) !== root) {
       throw new ContentStoreRefusal("invalid-target");
     }
+    const maxBytes = resolveContentMaxBytes(options.maxBytes);
     const steps = { ...nodeContentFiles, ...files };
     await steps.makeDirectory(join(root, "blobs"));
     const lock = claimRoot(root);
@@ -181,7 +141,7 @@ export class ClientContentStore {
       db.run("PRAGMA journal_mode = WAL");
       db.run("PRAGMA busy_timeout = 5000");
       db.run(SCHEMA);
-      const store = new ClientContentStore(db, lock, root, steps);
+      const store = new ClientContentStore(db, lock, root, steps, maxBytes);
       await store.recover();
       return store;
     } catch (error) {
@@ -348,6 +308,7 @@ export class ClientContentStore {
       return true;
     });
     if (present) return "present";
+    await this.makeRoom(blob.size);
     const file = `${blob.sha256}.${randomBytes(8).toString("hex")}`;
     this.recordWrite(namespace, file);
     const directory = join(this.root, "blobs", namespace);
@@ -367,21 +328,42 @@ export class ClientContentStore {
     return await this.index(namespace, blob, file, holder);
   }
 
+  private indexed(): number {
+    return (
+      this.db
+        .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
+        .get()?.bytes ?? 0
+    );
+  }
+
+  private fits(size: number): boolean {
+    return this.maxBytes === undefined || this.indexed() + size <= this.maxBytes;
+  }
+
+  // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
+  // another, so an upload that still does not fit is refused instead.
+  private async makeRoom(size: number): Promise<void> {
+    if (this.fits(size)) return;
+    await this.collect();
+    if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
+  }
+
   private async index(
     namespace: string,
     blob: ContentBlob,
     file: string,
     holder: ContentHolder | undefined,
   ): Promise<"stored" | "present"> {
-    const stored = immediate(this.db, () => {
-      const existing = this.blob(namespace, blob) !== undefined;
-      if (existing) {
-        // A concurrent upload indexed the same digest first; this copy becomes garbage.
-        this.db.run("UPDATE content_unlinks SET reason = 'drop' WHERE namespace = ? AND file = ?", [
-          namespace,
-          file,
-        ]);
-      } else {
+    const outcome = immediate(this.db, () => {
+      // The cap is decided again where the blob is indexed, since a concurrent upload may have
+      // taken the room the earlier check saw.
+      const verdict =
+        this.blob(namespace, blob) !== undefined
+          ? "present"
+          : this.fits(blob.size)
+            ? "stored"
+            : "full";
+      if (verdict === "stored") {
         this.db.run(
           "INSERT INTO content_blobs (namespace, sha256, size, file) VALUES (?, ?, ?, ?)",
           [namespace, blob.sha256, blob.size, file],
@@ -390,13 +372,20 @@ export class ClientContentStore {
           namespace,
           file,
         ]);
+      } else {
+        // A concurrent upload indexed the same digest first, or took the room; this copy is garbage.
+        this.db.run("UPDATE content_unlinks SET reason = 'drop' WHERE namespace = ? AND file = ?", [
+          namespace,
+          file,
+        ]);
       }
-      if (holder !== undefined) this.hold(namespace, blob.sha256, holder);
-      return !existing;
+      if (verdict !== "full" && holder !== undefined) this.hold(namespace, blob.sha256, holder);
+      return verdict;
     });
-    if (stored) return "stored";
+    if (outcome === "stored") return outcome;
     await this.unlink([{ namespace, file }]);
-    return "present";
+    if (outcome === "full") throw new ContentStoreRefusal("store-full");
+    return outcome;
   }
 
   private holdBlob(namespace: string, sha256: string, holder: ContentHolder): BlobRow {

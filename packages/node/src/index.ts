@@ -11,12 +11,11 @@ export {
   createAdmission,
 } from "./admission-service.js";
 export type { AdmissionOptions, AdmissionResult } from "./admission.js";
+export { type ContentRefusalCode, ContentStoreRefusal } from "./content-refusal.js";
 export {
   ClientContentStore,
   type ContentCollection,
   type ContentHolder,
-  type ContentRefusalCode,
-  ContentStoreRefusal,
   type Materialization,
 } from "./content-store.js";
 export { createControlPlane } from "./control-plane/index.js";

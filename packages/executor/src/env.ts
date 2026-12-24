@@ -42,6 +42,16 @@ export const ENV = {
       "Positive integer days to retain ended lease history; unset disables pruning. Recommended: 30.",
     sensitive: false,
   },
+  CELL_CONTENT_MAX_BYTES: {
+    description:
+      "Positive integer bytes one per-client content store root may index. An upload past it first collects unreferenced blobs, then is refused with store-full; a held blob is never evicted. Unset means unbounded. Ignored when the embedder passes maxBytes.",
+    sensitive: false,
+  },
+  CELL_CONTENT_COLLECT_INTERVAL_S: {
+    description:
+      "Positive integer seconds between automatic collections of unreferenced blobs in the node's content store. Each pass is bounded and skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS.",
+    sensitive: false,
+  },
   CELL_HELPER_TIMINGS: {
     description:
       'Set to "1" to write one HELPER_TIMING_JSON line to stderr per Linux helper launch: launch mode, identity check, process start, first byte and exit times, and exit status. Off by default; unset means no timing code runs.',
