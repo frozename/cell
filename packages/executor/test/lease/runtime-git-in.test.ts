@@ -38,7 +38,7 @@ const tree: readonly GitImportEntry[] = [
   { path: "main", type: "symlink", link: "src/main.ts" },
 ];
 
-type Import = (head: string, body: Uint8Array) => Promise<GitImportOutcome>;
+type Import = (head: string, body: Uint8Array, signal?: AbortSignal) => Promise<GitImportOutcome>;
 
 interface Fixture {
   readonly runtime: LeaseRuntime;
@@ -79,9 +79,13 @@ function fixture(kind: SandboxKind, gitImport: Import | undefined): Fixture {
     ...(gitImport === undefined
       ? {}
       : {
-          gitImport: (requested: string, bytes: Uint8Array): Promise<GitImportOutcome> => {
+          gitImport: (
+            requested: string,
+            bytes: Uint8Array,
+            signal?: AbortSignal,
+          ): Promise<GitImportOutcome> => {
             imports.push({ head: requested, bytes: bytes.byteLength });
-            return gitImport(requested, bytes);
+            return gitImport(requested, bytes, signal);
           },
         }),
   };
@@ -287,3 +291,54 @@ test.each(["terminal", "scratch"] satisfies SandboxKind[])(
     expect(f.published).toEqual([]);
   },
 );
+
+// Kills: an import that ignores the lease's end, so a release waits for the importer to finish.
+test.each(["released", "expired", "preempted"] as const)(
+  "a lease %s during the import aborts the importer",
+  async (reason) => {
+    const signals: AbortSignal[] = [];
+    const f = fixture("terminal", (_requested, _bytes, signal) => {
+      if (signal !== undefined) signals.push(signal);
+      // An importer that only ever ends when it is aborted.
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => {
+          resolve({ ok: false, reason: "unavailable" });
+        });
+      });
+    });
+    expect(await f.runtime.start()).toMatchObject({ ok: true });
+    const importing = f.runtime.gitIn({ head, body });
+    await Bun.sleep(0);
+    expect(signals).toHaveLength(1);
+    f.state.state = reason;
+    await f.runtime.terminate(reason);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(await importing).toMatchObject({ ok: false });
+    expect(f.installed).toEqual([]);
+  },
+);
+
+// Kills: hashing a large imported tree in one synchronous pass that blocks every other lease.
+test("hashing a large import yields the event loop between files", async () => {
+  const large = (path: string): GitImportEntry => ({
+    path,
+    type: "file",
+    mode: 0o644,
+    data: new Uint8Array(9 * 1024 * 1024),
+  });
+  const f = fixture("terminal", (requested) =>
+    Promise.resolve({ ok: true, head: requested, entries: [large("a"), large("b")] }),
+  );
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  const order: string[] = [];
+  const ticked = Promise.withResolvers<undefined>();
+  // Queued before the import starts; it runs first only if the hashing yields the event loop.
+  setImmediate(() => {
+    order.push("tick");
+    ticked.resolve(undefined);
+  });
+  expect(await f.runtime.gitIn({ head, body })).toMatchObject({ ok: true });
+  order.push("imported");
+  await ticked.promise;
+  expect(order).toEqual(["tick", "imported"]);
+});
