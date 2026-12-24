@@ -48,9 +48,12 @@ export type ClassSelector = Readonly<{
   workloads(): number;
 }>;
 
+/** How an exec failed on its class: out of memory, or over the class's timeout. */
+type Failure = "oom" | "timeout";
+
 type Measurement = Readonly<{
   classId: string;
-  failed: boolean;
+  failure: Failure | undefined;
   /** Undefined when the trailer reported zero, which the contract uses for "unavailable". */
   memKiB: number | undefined;
   cpuPct: number | undefined;
@@ -58,6 +61,12 @@ type Measurement = Readonly<{
 }>;
 
 type Need = Readonly<{ memKiB: number; cpuPct: number; runS: number }>;
+
+/**
+ * The largest `memGiB` a sample in the window ran out of memory on and the largest `timeoutS`
+ * one timed out on; negative infinity on an axis nothing failed on.
+ */
+type Floor = Readonly<{ memGiB: number; timeoutS: number }>;
 
 const KIB_PER_GIB = 1024 * 1024;
 /** The child's rc after the kernel's OOM killer (sandbox-v1 §4.4). */
@@ -82,7 +91,7 @@ function measure({ classId, trailer, timedOut }: ClassSample): Measurement {
   }
   return {
     classId,
-    failed: timedOut || trailer.rc === OOM_RC,
+    failure: timedOut ? "timeout" : trailer.rc === OOM_RC ? "oom" : undefined,
     memKiB: trailer.peakRssKiB > 0 ? trailer.peakRssKiB : undefined,
     cpuPct: trailer.cpuS > 0 && runS > 0 ? (trailer.cpuS / runS) * 100 : undefined,
     runS,
@@ -104,9 +113,32 @@ function compareClasses(left: SandboxClass, right: SandboxClass): number {
   );
 }
 
+/** `value` is at least `floor`, where an absent value is unbounded (a disk budget, an idle TTL). */
+function atLeast(value: number | undefined, floor: number | undefined): boolean {
+  return (value ?? Number.POSITIVE_INFINITY) >= (floor ?? Number.POSITIVE_INFINITY);
+}
+
+/**
+ * Every limit the selector does not measure is at least the requested class's, so a smaller
+ * class never trades a measured saving for an unrecorded failure (pids, output, disk, TTL).
+ */
+function keepsUnmeasured(item: SandboxClass, requested: SandboxClass): boolean {
+  const { limits } = item;
+  const wanted = requested.limits;
+  return (
+    limits.pids >= wanted.pids &&
+    limits.outputMaxBytes >= wanted.outputMaxBytes &&
+    atLeast(limits.diskGiB, wanted.diskGiB) &&
+    atLeast(limits.inodes, wanted.inodes) &&
+    item.maxTtlS >= requested.maxTtlS &&
+    atLeast(item.idleTtlS, requested.idleTtlS)
+  );
+}
+
 /**
  * Classes the caller could request in place of `requested` without widening anything: same kind
- * and network policy, no flavour the requested class lacks, and the explicit flavour if any.
+ * and network policy, no flavour the requested class lacks, the explicit flavour if any, and no
+ * unmeasured limit below the requested class's.
  */
 function candidates(input: ClassSelectionInput, requested: SandboxClass): SandboxClass[] {
   const { request, classes, allowed } = input;
@@ -118,7 +150,8 @@ function candidates(input: ClassSelectionInput, requested: SandboxClass): Sandbo
         item.network.prepare === requested.network.prepare &&
         item.flavours.every((flavour) => requested.flavours.includes(flavour)) &&
         (request.flavour === undefined || item.flavours.includes(request.flavour)) &&
-        (allowed === undefined || item.id === requested.id || allowed.includes(item.id)),
+        (allowed === undefined || item.id === requested.id || allowed.includes(item.id)) &&
+        keepsUnmeasured(item, requested),
     )
     .toSorted(compareClasses);
 }
@@ -151,7 +184,9 @@ function needs(
     const value = item[axis];
     if (value === undefined) return [];
     const need = value * headroom;
-    return [item.failed ? need : Math.min(need, limitOf(offered.get(item.classId), axis))];
+    return [
+      item.failure !== undefined ? need : Math.min(need, limitOf(offered.get(item.classId), axis)),
+    ];
   });
 }
 
@@ -172,34 +207,65 @@ function needOf(
   };
 }
 
-/**
- * The largest class a sample in the window failed on, whether or not it is still a candidate;
- * null when a failed class is no longer offered, so its size is unknown.
- */
+/** The window's failure floor, or null when a failed class is no longer offered, so its size is unknown. */
 function failedFloor(
   window: readonly Measurement[],
   offered: ReadonlyMap<string, SandboxClass>,
-): SandboxClass | undefined | null {
-  let floor: SandboxClass | undefined;
-  for (const { classId, failed } of window) {
-    if (!failed) continue;
+): Floor | null {
+  let memGiB = Number.NEGATIVE_INFINITY;
+  let timeoutS = Number.NEGATIVE_INFINITY;
+  for (const { classId, failure } of window) {
+    if (failure === undefined) continue;
     const item = offered.get(classId);
     if (item === undefined) return null;
-    if (floor === undefined || compareClasses(item, floor) > 0) floor = item;
+    if (failure === "oom") memGiB = Math.max(memGiB, item.limits.memGiB);
+    else timeoutS = Math.max(timeoutS, item.limits.timeoutS);
   }
-  return floor;
+  return { memGiB, timeoutS };
+}
+
+/** More memory than any class that ran out of it, and a longer timeout than any that timed out. */
+function above(item: SandboxClass, floor: Floor): boolean {
+  return item.limits.memGiB > floor.memGiB && item.limits.timeoutS > floor.timeoutS;
+}
+
+function raised(floor: Floor): boolean {
+  return floor.memGiB > Number.NEGATIVE_INFINITY || floor.timeoutS > Number.NEGATIVE_INFINITY;
+}
+
+function noSmaller(item: SandboxClass, requested: SandboxClass): boolean {
+  return (
+    item.limits.memGiB >= requested.limits.memGiB &&
+    item.limits.cpuPct >= requested.limits.cpuPct &&
+    item.limits.timeoutS >= requested.limits.timeoutS
+  );
+}
+
+/**
+ * Without a p95, keep the requested class unless it is at or below the failure floor; then take
+ * the smallest candidate above the floor that is no smaller than the requested class on any axis.
+ */
+function withoutData(
+  ordered: readonly SandboxClass[],
+  requested: SandboxClass,
+  floor: Floor,
+): ClassSelection {
+  const up = above(requested, floor)
+    ? undefined
+    : ordered.find((item) => above(item, floor) && noSmaller(item, requested));
+  return up === undefined
+    ? { classId: requested.id, reason: "insufficient-data" }
+    : { classId: up.id, reason: "step-up" };
 }
 
 function choose(
   ordered: readonly SandboxClass[],
-  floor: SandboxClass | undefined,
+  floor: Floor,
   need: Need,
 ): ClassSelection | undefined {
-  const above =
-    floor === undefined ? ordered : ordered.filter((item) => compareClasses(item, floor) > 0);
-  const fit = above.find((item) => covers(item, need));
-  if (fit !== undefined)
-    return { classId: fit.id, reason: floor === undefined ? "covered" : "step-up" };
+  const step = raised(floor);
+  const fit = ordered.find((item) => (!step || above(item, floor)) && covers(item, need));
+  if (fit !== undefined) return { classId: fit.id, reason: step ? "step-up" : "covered" };
   const largest = ordered.at(-1);
   return largest === undefined ? undefined : { classId: largest.id, reason: "uncovered" };
 }
@@ -241,11 +307,11 @@ export function createClassSelector(options: ClassSelectorOptions = {}): ClassSe
       const offered = new Map(classes.map((item) => [item.id, item]));
       const need = needOf(window, offered, headroom, minSamples);
       const floor = failedFloor(window, offered);
-      if (need === undefined || floor === null) {
-        return { classId: request.class, reason: "insufficient-data" };
-      }
+      if (floor === null) return { classId: request.class, reason: "insufficient-data" };
+      const ordered = candidates(input, requested);
+      if (need === undefined) return withoutData(ordered, requested, floor);
       return (
-        choose(candidates(input, requested), floor, need) ?? {
+        choose(ordered, floor, need) ?? {
           classId: request.class,
           reason: "requested",
         }
