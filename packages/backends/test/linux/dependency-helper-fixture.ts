@@ -39,7 +39,7 @@ function emulateSpecialModes(fs: WorkspaceFilesystem, setgidTree: boolean): void
   };
 }
 
-function portableDependencyFilesystem(): WorkspaceFilesystem {
+export function portableDependencyFilesystem(): WorkspaceFilesystem {
   const fs = portableWorkspaceFilesystem();
   const [, , action, staging] = Bun.argv;
   emulateSpecialModes(
@@ -91,7 +91,9 @@ function dependencyFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
-const uid = getuid?.();
-const gid = getgid?.();
-if (uid === undefined || gid === undefined) throw new Error("test service identity unavailable");
-await dependencyHelperMain(dependencyFilesystem, { owner: { uid, gid }, syncfs: false });
+if (import.meta.main) {
+  const uid = getuid?.();
+  const gid = getgid?.();
+  if (uid === undefined || gid === undefined) throw new Error("test service identity unavailable");
+  await dependencyHelperMain(dependencyFilesystem, { owner: { uid, gid }, syncfs: false });
+}
