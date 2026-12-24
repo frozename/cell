@@ -83,12 +83,13 @@ function checkPath(path: string, limits: GitImportLimits): void {
 
 // Raw tree modes exactly as Git writes them. `git ls-tree` canonicalises a mode such as 100664 or
 // 040000 when it prints it, so the walk reads raw tree objects and never trusts a listing.
-const kinds: Readonly<Record<string, GitTreeRow["kind"]>> = {
-  "100644": "file",
-  "100755": "executable",
-  "120000": "symlink",
-  "40000": "directory",
-};
+// A Map, so a mode spelled as an Object.prototype key never finds an inherited value.
+const kinds: ReadonlyMap<string, GitTreeRow["kind"]> = new Map([
+  ["100644", "file"],
+  ["100755", "executable"],
+  ["120000", "symlink"],
+  ["40000", "directory"],
+]);
 
 export interface GitObject {
   readonly type: string;
@@ -175,7 +176,7 @@ interface Walk {
 
 function entryRow(entry: RawTreeEntry, prefix: string, walk: Walk): GitTreeRow {
   // Gitlinks (160000), zero-padded or unusual modes and every other type are refused.
-  const kind = kinds[entry.mode];
+  const kind = kinds.get(entry.mode);
   if (kind === undefined || entry.name.includes("/")) refuse("unsafe-entry");
   const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
   checkPath(path, walk.limits);

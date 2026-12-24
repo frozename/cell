@@ -34,10 +34,19 @@ export interface GitImporterOptions {
   readonly timeoutMs?: number;
 }
 
-const DEFAULT_RESOURCES: GitImportResources = Object.freeze({ memGiB: 1, cpuPct: 100, pids: 64 });
+const DEFAULT_RESOURCES: GitImportResources = Object.freeze({ memGiB: 2, cpuPct: 100, pids: 64 });
 const DEFAULT_TIMEOUT_MS = 120_000;
 const REMOVE_TIMEOUT_MS = 30_000;
 const LISTING_SLACK_BYTES = 16 * 1024 * 1024;
+const GIB = 1024 * 1024 * 1024;
+/** Memory Git itself needs beside the tmpfs, whose pages count against the same memory cgroup. */
+const GIT_HEADROOM_BYTES = 512 * 1024 * 1024;
+/** The exit Podman reports when the kernel SIGKILLs the container, as the cgroup OOM killer does. */
+const KILLED_EXIT = 137;
+
+function scratchBytes(packBytes: number): number {
+  return 2 * packBytes + LISTING_SLACK_BYTES;
+}
 
 /**
  * Git reads no system, global, XDG or repository config the bundle could influence: the only
@@ -94,7 +103,9 @@ export const GIT_IMPORT_SCRIPT = [
   'git --git-dir=repo index-pack --stdin --strict --check-self-contained-and-connected --max-input-size="$3" >/dev/null',
   '[ "$(git --git-dir=repo cat-file -t "$1")" = commit ]',
   'git --git-dir=repo fsck --strict --full --no-dangling --no-reflogs --no-progress "$1" >&2',
-  'git --git-dir=repo rev-list --objects --no-object-names "$1" | git --git-dir=repo cat-file --batch',
+  // POSIX sh has no portable pipefail, so a rev-list failure leaves a marker the last line checks.
+  '{ git --git-dir=repo rev-list --objects --no-object-names "$1" || : >rev-list.failed; } | git --git-dir=repo cat-file --batch',
+  "[ ! -e rev-list.failed ]",
 ].join("\n");
 
 export function gitImportArgv(args: {
@@ -104,7 +115,7 @@ export function gitImportArgv(args: {
   readonly resources: GitImportResources;
 }): string[] {
   const { pack, format, head } = args.bundle;
-  const scratchBytes = 2 * pack.byteLength + LISTING_SLACK_BYTES;
+  const scratch = scratchBytes(pack.byteLength);
   return [
     "run",
     "--rm",
@@ -127,7 +138,7 @@ export function gitImportArgv(args: {
     "--cpus",
     String(args.resources.cpuPct / 100),
     "--tmpfs",
-    `/import:rw,nosuid,nodev,noexec,mode=1777,nr_inodes=4096,size=${String(scratchBytes)}`,
+    `/import:rw,nosuid,nodev,noexec,mode=1777,nr_inodes=4096,size=${String(scratch)}`,
     "--workdir",
     "/import",
     "--entrypoint",
@@ -155,6 +166,7 @@ function settle(
 ): ImportedEntry[] {
   if (result.timedOut) throw new GitImportRefusal("resource-limit");
   if (result.outputLimitReached) throw new GitImportRefusal("oversized");
+  if (result.code === KILLED_EXIT) throw new GitImportRefusal("resource-limit");
   if (result.code !== 0) throw new GitImportRefusal("integrity");
   const objects = parseObjectBatch(result.stdout, bundle.format);
   return importedEntries(treeRows(objects, bundle.head, bundle.format, limits), objects);
@@ -193,6 +205,8 @@ export class GitBundleImporter {
       this.timeoutMs,
     ];
     if (!bounds.every(positive)) throw new Error("Git import bounds must be positive integers");
+    if (scratchBytes(limits.maxBundleBytes) + GIT_HEADROOM_BYTES > resources.memGiB * GIB)
+      throw new Error("Git import memory must hold the scratch space of the largest bundle");
   }
 
   async import(head: string, body: Uint8Array): Promise<GitImportResult> {
