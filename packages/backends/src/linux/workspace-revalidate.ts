@@ -13,12 +13,8 @@ import type { CommandRequest, CommandResult } from "./process.js";
 
 import { realPath, safeLeaseName } from "./validation.js";
 import { revalidateArguments } from "./workspace-helper-process.js";
-import {
-  entry,
-  inspectionOutputMaxBytes,
-  parseInspectionRows,
-} from "./workspace-inspect-process.js";
-import { batchExit } from "./workspace-protocol.js";
+import { entry, parseInspectionRows } from "./workspace-inspect-process.js";
+import { batchExit, inspectionOutputMaxBytes } from "./workspace-protocol.js";
 import { protectedComponent } from "./workspace-source.js";
 
 type ProtectedNode = Extract<RevalidationRow, { type: "protected" }>["node"];
@@ -75,6 +71,25 @@ export function revalidationRow(value: unknown): RevalidationRow {
 
 function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
   return { verdict: "unproven", reason };
+}
+
+/**
+ * The verdict over a revalidation walk's output. The revalidate-adopt helper runs it over its
+ * own rows with an empty manifest, which decides only whether the tree is suspect; the node
+ * runs it over the same rows with the stored manifest for the verdict it binds.
+ */
+export function revalidationVerdict(
+  output: Uint8Array,
+  manifest: unknown,
+  managedViews: readonly string[],
+): WorkspaceRevalidation {
+  let rows: RevalidationRow[];
+  try {
+    rows = parseInspectionRows(output, revalidationRow);
+  } catch {
+    return unproven("inspector-failed");
+  }
+  return revalidateWorkspaceTree(rows, manifest, managedViews, protectedComponent);
 }
 
 /**
@@ -147,17 +162,6 @@ export class WorkspaceRevalidator {
     if (result.outputLimitReached || result.code === batchExit.quota)
       return unproven("budget-exceeded");
     if (result.code !== 0) return unproven("inspector-failed");
-    let rows: RevalidationRow[];
-    try {
-      rows = parseInspectionRows(result.stdout, revalidationRow);
-    } catch {
-      return unproven("inspector-failed");
-    }
-    return revalidateWorkspaceTree(
-      rows,
-      request.manifest,
-      request.managedViews,
-      protectedComponent,
-    );
+    return revalidationVerdict(result.stdout, request.manifest, request.managedViews);
   }
 }

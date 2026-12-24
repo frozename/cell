@@ -10,7 +10,8 @@ import { confinedIO } from "./dependency-cache.js";
 import { podmanFailure } from "./process.js";
 import { realPath, safeLeaseName, text } from "./validation.js";
 import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
-import { commandMoveRunner, type MoveRunner } from "./workspace-move-process.js";
+import { commandMoveRunner, type MoveExit, type MoveRunner } from "./workspace-move-process.js";
+import { inspectionOutputMaxBytes } from "./workspace-protocol.js";
 import { absentTreeExit } from "./workspace-tree.js";
 
 /** Where a lease's tree lives: the parent directory and the walked directory name. */
@@ -270,6 +271,31 @@ export class WorkspaceRemoval {
     const parent = await realPath(this.workspaceRoot);
     await this.move("Podman workspace adoption", "adopt-tree", parent, donorId, newLeaseId);
     return join(this.workspaceRoot, newLeaseId);
+  }
+
+  /**
+   * The adopting acquire's one launch on a plain layout: the helper checks the donor's publish
+   * marker, walks it, and renames it to the new lease name only when its own walk holds no
+   * taint, sweeping the donor's stage key once the rename lands. `input` carries the donor's
+   * managed views. The outcome is the move runner's, with the walk on stdout.
+   */
+  async revalidateAdopt(
+    donorId: string,
+    newLeaseId: string,
+    input: Uint8Array,
+    timeoutMs: number,
+  ): Promise<MoveExit> {
+    safeLeaseName(donorId);
+    safeLeaseName(newLeaseId);
+    const parent = await realPath(this.workspaceRoot);
+    return await this.runMove({
+      ...this.command(
+        helperArguments(this.launcher, "revalidate-adopt", parent, donorId, donorId, newLeaseId),
+      ),
+      stdin: input,
+      timeoutMs,
+      outputMaxBytes: inspectionOutputMaxBytes,
+    });
   }
 
   /**

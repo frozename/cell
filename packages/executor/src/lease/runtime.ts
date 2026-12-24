@@ -40,6 +40,7 @@ import {
   SyncUnavailable,
   validateDesiredManifest,
   type WorkspaceApplier,
+  type WorkspaceContentStore,
   type WorkspacePublisher,
   WorkspaceSync,
 } from "../workspace/sync.js";
@@ -67,6 +68,8 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
   readonly isCredentialValue: ExecOptions["isCredentialValue"];
   readonly clock?: ExecClock;
   readonly onRetire?: (reason: string) => void;
+  /** Opt-in per-client content store for FindMissing-style sync planning; absent means off. */
+  readonly content?: WorkspaceContentStore;
   readonly dependencyCache?: {
     readonly client: string;
     readonly store: DependencyCacheStore;
@@ -286,7 +289,7 @@ export class LeaseRuntime {
   }
 
   private createSync(applier: WorkspaceApplier): WorkspaceSync {
-    const { now, nextId, publish, workspace, beforeMutation, workspaceStorageRemaining } =
+    const { now, nextId, publish, workspace, beforeMutation, workspaceStorageRemaining, content } =
       this.options;
     const remainingStorage =
       workspaceStorageRemaining === undefined
@@ -300,6 +303,7 @@ export class LeaseRuntime {
         publish,
         ...(remainingStorage === undefined ? {} : { remainingStorage }),
         ...(beforeMutation === undefined ? {} : { beforeMutation }),
+        ...(content === undefined ? {} : { content }),
       });
     }
     return new WorkspaceSync(
@@ -311,6 +315,7 @@ export class LeaseRuntime {
       false,
       remainingStorage,
       beforeMutation,
+      content,
     );
   }
 

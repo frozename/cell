@@ -3,7 +3,11 @@ export {
   isAdoptionPreChange,
   isMoveUnsettled,
   type IsolationBackend,
+  type ReusableRevalidation,
+  revalidateThenAdopt,
   selectBackend,
+  type SuspectRevalidation,
+  type WorkspaceAdoptionAttempt,
   WorkspaceAdoptionPreChange,
   WorkspaceMoveUnsettled,
   WorkspaceQuotaBreach,
@@ -49,6 +53,7 @@ export {
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";
 export {
+  deriveContentNamespace,
   derivePrepareNamespace,
   type RegistryConfig,
   registryIdentity,

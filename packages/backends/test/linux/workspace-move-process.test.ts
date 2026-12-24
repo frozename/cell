@@ -78,6 +78,7 @@ test("a helper that exits within its deadline is reported as it exited", async (
   expect(await runMoveProcess(request, host, bounds)).toEqual({
     kind: "exited",
     code: 1,
+    stdout: new Uint8Array(),
     stderr: new TextEncoder().encode("diag"),
     outputLimitReached: false,
   });
@@ -181,6 +182,29 @@ test("only an unconfirmed helper makes a move unsettled", async () => {
   outcome = { kind: "unconfirmed" };
   expect(await unsettled(removal.adopt("donor", "adopted"))).toBe(true);
   expect(await unsettled(removal.quarantine("donor"))).toBe(true);
-  outcome = { kind: "exited", code: 0, stderr: new Uint8Array(), outputLimitReached: false };
+  outcome = {
+    kind: "exited",
+    code: 0,
+    stdout: new Uint8Array(),
+    stderr: new Uint8Array(),
+    outputLimitReached: false,
+  };
   expect(await removal.adopt("donor", "adopted")).toBe("/adopted");
+});
+
+// Kills: a move helper that never receives its stdin input, or a stdout cap that drops the
+// revalidate-adopt walk at the 4 KiB diagnostic cap or silently truncates it past the request's.
+test("a move helper reads its stdin and reports stdout up to the request's cap", async () => {
+  const input = new TextEncoder().encode("0123456789");
+  const whole = await runMoveProcess({ ...request, argv: ["/bin/cat"], stdin: input });
+  expect(whole).toMatchObject({ kind: "exited", code: 0, outputLimitReached: false });
+  expect(whole.kind === "exited" && new TextDecoder().decode(whole.stdout)).toBe("0123456789");
+  const capped = await runMoveProcess({
+    ...request,
+    argv: ["/bin/cat"],
+    stdin: input,
+    outputMaxBytes: 4,
+  });
+  expect(capped).toMatchObject({ kind: "exited", code: 0, outputLimitReached: true });
+  expect(capped.kind === "exited" && new TextDecoder().decode(capped.stdout)).toBe("0123");
 });

@@ -22,15 +22,55 @@ export function encodeWantedFiles(wanted: readonly WantedFile[]): Uint8Array {
   return Buffer.concat(chunks, bytes);
 }
 
-async function readHeader(): Promise<Buffer | undefined> {
+async function readHeader(
+  stream: ReadableStream<Uint8Array> = Bun.stdin.stream(),
+): Promise<Buffer | undefined> {
   const chunks: Uint8Array[] = [];
   let bytes = 0;
-  for await (const chunk of Bun.stdin.stream()) {
+  for await (const chunk of stream) {
     bytes += chunk.byteLength;
     if (bytes > maxHeaderBytes) throw new SyncQuota();
     chunks.push(chunk);
   }
   return bytes === 0 ? undefined : Buffer.concat(chunks, bytes);
+}
+
+function decodeHeader(header: Buffer): unknown {
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(header));
+  } catch {
+    throw new SyncReject();
+  }
+}
+
+/** The revalidate-adopt input: the donor's managed views, which the walk's verdict needs. */
+export function encodeManagedViews(managedViews: readonly string[]): Uint8Array | undefined {
+  const input = new TextEncoder().encode(JSON.stringify({ managedViews }));
+  return input.byteLength > maxHeaderBytes ? undefined : input;
+}
+
+/**
+ * Reads the revalidate-adopt input. A missing or malformed list fails closed before the walk:
+ * judging without the views would taint every member view mount point, and judging with a
+ * guessed list could accept a member node_modules no view manages.
+ */
+export async function readManagedViews(
+  stream: ReadableStream<Uint8Array>,
+): Promise<readonly string[]> {
+  const header = await readHeader(stream);
+  if (header === undefined) throw new SyncReject();
+  const value = decodeHeader(header);
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SyncReject();
+  const { managedViews } = value as Record<string, unknown>;
+  if (
+    Object.keys(value).length !== 1 ||
+    !Array.isArray(managedViews) ||
+    managedViews.length > maxBatchEntries
+  )
+    throw new SyncReject();
+  const views: unknown[] = managedViews;
+  if (!views.every((view): view is string => typeof view === "string")) throw new SyncReject();
+  return views;
 }
 
 function wantedFile(value: unknown): WantedFile {
@@ -51,12 +91,7 @@ function wantedFile(value: unknown): WantedFile {
 export async function readWantedFiles(): Promise<ReadonlyMap<string, number> | undefined> {
   const header = await readHeader();
   if (header === undefined) return undefined;
-  let value: unknown;
-  try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(header));
-  } catch {
-    throw new SyncReject();
-  }
+  const value = decodeHeader(header);
   if (!Array.isArray(value)) throw new SyncReject();
   if (value.length > maxBatchEntries) throw new SyncQuota();
   const files = new Map<string, number>();

@@ -5,10 +5,13 @@ import { setImmediate } from "node:timers/promises";
 import type { Identity, WorkspaceFilesystem } from "./workspace-fs.js";
 import type { InstallEntry, WorkspaceBatch } from "./workspace-protocol.js";
 
+import { isSafeId } from "./validation.js";
 import { linuxWorkspaceFilesystem } from "./workspace-fs.js";
 import { WorkspaceInput } from "./workspace-input.js";
+import { readManagedViews } from "./workspace-inspect-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
-import { batchExit, stagingReadyByte } from "./workspace-protocol.js";
+import { batchExit, inspectionOutputMaxBytes, stagingReadyByte } from "./workspace-protocol.js";
+import { revalidationVerdict } from "./workspace-revalidate.js";
 import { WorkspaceRemovalTree } from "./workspace-source.js";
 import {
   runTreeCommand,
@@ -442,16 +445,15 @@ async function sweepAdoptedDonor(
 
 /**
  * The revalidate action's publish-marker check, run in the same launch before the tree walk:
- * the first id names the directory whose stage holds the lease's marker, and none means the
+ * `markerParent` names the directory whose stage holds the lease's marker, and none means the
  * lease has no tree position, so it has no marker either. A marker that is present, or that
  * cannot be checked, reports pending: an unproven marker is never read as absent.
  */
 async function publishPending(
   fs: WorkspaceFilesystem,
-  ids: readonly string[],
+  markerParent: string | undefined,
   key: string,
 ): Promise<boolean> {
-  const [markerParent] = ids;
   if (markerParent === undefined) return false;
   if (!markerParent.startsWith("/")) throw new SyncReject();
   try {
@@ -473,7 +475,7 @@ async function inspectAction(
   action: "inspect" | "revalidate",
   inspect: typeof inspectWorkspace,
 ): Promise<number> {
-  if (action === "revalidate" && (await publishPending(fs, ids, key))) return batchExit.pending;
+  if (action === "revalidate" && (await publishPending(fs, ids[0], key))) return batchExit.pending;
   await inspect(fs, path, undefined, undefined, action === "revalidate" ? "revalidate" : "sync");
   return 0;
 }
@@ -489,6 +491,69 @@ async function moveAction(
   const code = await workspaceMoveAction(fs, parentFd, path, action, ids, command);
   if (action === "adopt-tree") await sweepAdoptedDonor(fs, parentFd, key);
   return code;
+}
+
+/** The revalidation walk, held in memory so its verdict is known before anything moves. */
+async function walkedRows(
+  fs: WorkspaceFilesystem,
+  path: string,
+  inspect: typeof inspectWorkspace,
+): Promise<string> {
+  const chunks: string[] = [];
+  let bytes = 0;
+  const hold = (chunk: string): Promise<void> => {
+    bytes += Buffer.byteLength(chunk);
+    // A walk the node could not read back in full is never renamed.
+    if (bytes > inspectionOutputMaxBytes) throw new SyncQuota();
+    chunks.push(chunk);
+    return Promise.resolve();
+  };
+  await inspect(fs, path, undefined, hold, "revalidate");
+  return chunks.join("");
+}
+
+/**
+ * The adopting acquire's one launch: the revalidate action's publish-marker check and
+ * no-follow walk, then, only when the walk's own rows hold no taint and no unproven row, the
+ * adopt-tree action's exclusive rename and donor sweep. The rows reach stdout before the
+ * rename so the node recomputes the verdict against the stored manifest, which only decides
+ * clean against drift. Every exit before the rename (pending, a walk failure, a refusal)
+ * proves nothing moved; a failed rename exits adoptFailed, because it may have landed before
+ * it reported. The marker is checked under the move's parent, the only layout this serves.
+ */
+async function revalidateAdoptAction(
+  fs: WorkspaceFilesystem,
+  parentFd: number,
+  { path, key, ids }: { readonly path: string; readonly key: string; readonly ids: string[] },
+  command: TreeCommand,
+  {
+    inspect,
+    input,
+  }: { readonly inspect: typeof inspectWorkspace; readonly input: ReadableStream<Uint8Array> },
+): Promise<number> {
+  const [from, to] = ids;
+  if (
+    ids.length !== 2 ||
+    from === undefined ||
+    to === undefined ||
+    !isSafeId(from) ||
+    !isSafeId(to)
+  )
+    throw new SyncReject();
+  const managedViews = await readManagedViews(input);
+  if (await publishPending(fs, path, key)) return batchExit.pending;
+  const rows = await walkedRows(fs, `${path}/${from}`, inspect);
+  await Bun.write(Bun.stdout, rows);
+  const verdict = revalidationVerdict(Buffer.from(rows), [], managedViews);
+  if (verdict.verdict === "tainted" || verdict.verdict === "unproven") return batchExit.refused;
+  try {
+    await workspaceMoveAction(fs, parentFd, path, "adopt-tree", [from, to], command);
+  } catch (error) {
+    reportDiagnostic(error);
+    return batchExit.adoptFailed;
+  }
+  await sweepAdoptedDonor(fs, parentFd, key);
+  return 0;
 }
 
 async function run(
@@ -521,6 +586,11 @@ async function run(
       );
     if (action === "adopt-tree" || action === "quarantine-tree")
       return await moveAction(fs, parentFd, { path, key, ids }, action, command);
+    if (action === "revalidate-adopt")
+      return await revalidateAdoptAction(fs, parentFd, { path, key, ids }, command, {
+        inspect,
+        input: options.readInput?.() ?? Bun.stdin.stream(),
+      });
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();

@@ -1,6 +1,7 @@
 import type { DataPlaneVerb, Flavour, Toolchains } from "@cell/contract";
 import type { IsolationBackend, IsolationLeaseOptions, PrepareNetwork } from "@cell/executor";
 
+import type { ClientContentStore } from "../content-store.js";
 import type {
   ControlPlane,
   ControlPlaneDependencies,
@@ -71,6 +72,13 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   readonly workspaceReuse?: WorkspaceReuse;
   /** Storage isolation gate for reuse (#151); absent means report mode, reuse allowed. */
   readonly workspaceReuseStorage?: WorkspaceReuseStorageGate;
+  /**
+   * Per-client content store, default off. When set, sync-plan omits from `need` every file whose
+   * digest the same client's store already holds and the node supplies it; uploaded files are
+   * stored for the client's later leases. Absent, every transfer is exactly as without it.
+   * Nothing collects unless the embedder calls the store's collect().
+   */
+  readonly contentStore?: ClientContentStore;
   /** Node-internal adoption telemetry; never a lease event or wire event. */
   readonly onWorkspaceAdopt?: (event: WorkspaceAdoptEvent) => void;
   /**
