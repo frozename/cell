@@ -7,6 +7,7 @@ import type {
   DependencyCollectionClaim,
   DependencyCollectionOptions,
   DependencyCollectionResult,
+  DependencyWatermarks,
   NodeService,
 } from "../src/index.js";
 
@@ -154,6 +155,24 @@ test.each([
   using db = temporaryDatabase();
   const { service, removals } = await seeded(db.path);
   try {
+    const error = await collect(service, { watermarks }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ message: "Invalid dependency collection watermarks" });
+    expect(removals).toEqual([]);
+  } finally {
+    await service.close();
+  }
+});
+
+// Kills: a raw TypeError instead of the validation error when an embedder omits a watermark.
+test.each([
+  ["empty", {}],
+  ["missing low", { high: { bytes: 1, inodes: 1 } }],
+  ["null usage", { high: null, low: { bytes: 0, inodes: 0 } }],
+] as const)("watermarks that are %s are refused", async (_name, shape) => {
+  using db = temporaryDatabase();
+  const { service, removals } = await seeded(db.path);
+  try {
+    const watermarks = shape as unknown as DependencyWatermarks;
     const error = await collect(service, { watermarks }).catch((caught: unknown) => caught);
     expect(error).toMatchObject({ message: "Invalid dependency collection watermarks" });
     expect(removals).toEqual([]);

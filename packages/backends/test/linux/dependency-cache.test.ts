@@ -234,3 +234,27 @@ test.each([
     await cleanup(f.root);
   }
 });
+
+// Kills: failing a fill that already published when its entry vanishes before the cache names its generation.
+test("an entry that vanished has no generation", async () => {
+  const f = await dependencyHarness();
+  try {
+    const root = await realpath(f.root);
+    const options = fixtureOptions(root);
+    const cache = new DependencyCache(root, join(root, "dependency-cache"), options.serviceUid, {
+      base: (argv): CommandRequest => ({ argv, env: {} }),
+      run: (): Promise<never> => Promise.reject(new Error("must not dispatch")),
+      launcher: {
+        argv: (): never => {
+          throw new Error("unexpected helper");
+        },
+      },
+    });
+    await cache.stage();
+    expect(await cache.generation(tuple, "0".repeat(64))).toBeUndefined();
+    await mkdir(join(root, "dependency-cache", "entries", tuple.namespace), { mode: 0o700 });
+    expect(await cache.generation(tuple, "0".repeat(64))).toBeUndefined();
+  } finally {
+    await cleanup(f.root);
+  }
+});

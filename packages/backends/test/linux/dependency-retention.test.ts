@@ -1,11 +1,12 @@
 import type { DependencyFetcher, LinuxDependencyRetention } from "@cell/backends";
 import type { FillOutcome } from "@cell/executor";
 
-import { expect, test } from "bun:test";
-import { chmod, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { expect, spyOn, test } from "bun:test";
+import { chmod, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { LinuxContainerBackend } from "#linux-backend";
+import { DependencyCache } from "#linux-dependency-cache";
 
 import {
   dependencyHarness,
@@ -217,6 +218,84 @@ test("anything of uncertain ownership is preserved", async () => {
     );
     expect((await readdir(cache(state.root, "trash"))).length).toBe(4);
   } finally {
+    await release(state);
+  }
+});
+
+// Kills: classing the claimed tree as a different one after a remount renumbers the device, and reporting it removed.
+test.each(["in place", "already moved to trash"] as const)(
+  "a generation whose device changed is kept and reported unknown %s",
+  async (stage) => {
+    const { state, fill } = await retained();
+    try {
+      const claim = claimFor(await fill());
+      const info = await lstat(entry(state.root), { bigint: true });
+      const remounted = `linux-v1:${String(info.dev + 1n)}:${String(info.ino)}`;
+      if (stage === "already moved to trash") {
+        const { dependencies } = await openLease(state, "interrupted-collector");
+        await dependencies.discard(tuple);
+      }
+      const trashed = await readdir(cache(state.root, "trash"));
+      expect(await restarted(state.root).remove({ ...claim, generation: remounted })).toBe(
+        "unknown",
+      );
+      expect(await exists(join(entry(state.root), "manifest.json"))).toBe(stage === "in place");
+      expect(await readdir(cache(state.root, "trash"))).toEqual(trashed);
+      expect(await restarted(state.root).remove(claim)).toBe("removed");
+    } finally {
+      await release(state);
+    }
+  },
+);
+
+// Kills: sweeping staging an orphaned fetch unit may still have mounted, before reclaimOrphanedUnits proves it gone.
+test("a sweep preserves staging while a fetch unit is listed and still reclaims trash", async () => {
+  const { state, fill } = await retained();
+  try {
+    await fill();
+    const { dependencies } = await openLease(state, "discarding-lease");
+    await dependencies.discard(tuple);
+    const [trashed] = await readdir(cache(state.root, "trash"));
+    const kept = "d".repeat(32);
+    await mkdir(cache(state.root, "staging", kept), { mode: 0o700 });
+    await writeFile(
+      join(state.root, "podman-hook"),
+      `if [ "$5" = ps ]; then /usr/bin/printf '%s\\n' cell.fetch-orphan; exit 0; fi\n`,
+    );
+    const owner = restarted(state.root);
+    expect(await owner.sweep({ minimumAgeS: 0 })).toEqual({
+      candidates: [`trash/${String(trashed)}`],
+      removed: [`trash/${String(trashed)}`],
+      preserved: [`staging/${kept}`],
+      failed: [],
+    });
+    await writeFile(join(state.root, "podman-hook"), `if [ "$5" = ps ]; then exit 125; fi\n`);
+    expect((await owner.sweep({ minimumAgeS: 0 })).preserved).toEqual([`staging/${kept}`]);
+    await rm(join(state.root, "podman-hook"));
+    expect((await owner.sweep({ minimumAgeS: 0 })).removed).toEqual([`staging/${kept}`]);
+  } finally {
+    await release(state);
+  }
+});
+
+// Kills: reporting a removal, or finishing a sweep, before the renames and unlinks are made durable.
+test("removal and sweep sync the cache directories they changed", async () => {
+  const { state, fill } = await retained();
+  const synced = spyOn(DependencyCache.prototype, "syncDirectory");
+  try {
+    const claim = claimFor(await fill());
+    const root = await realpath(state.root);
+    synced.mockClear();
+    expect(await restarted(state.root).remove(claim)).toBe("removed");
+    const removal = synced.mock.calls.map(([path]) => path);
+    expect(removal).toContain(cache(root, "entries", tuple.namespace));
+    expect(removal).toContain(cache(root, "trash"));
+    await mkdir(cache(state.root, "staging", "d".repeat(32)), { mode: 0o700 });
+    synced.mockClear();
+    expect((await restarted(state.root).sweep({ minimumAgeS: 0 })).removed).toHaveLength(1);
+    expect(synced.mock.calls.map(([path]) => path)).toEqual([cache(root, "staging")]);
+  } finally {
+    synced.mockRestore();
     await release(state);
   }
 });
