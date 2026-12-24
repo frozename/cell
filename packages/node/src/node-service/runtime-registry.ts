@@ -28,8 +28,16 @@ function requireBackendWorkspace(
   };
 }
 
-export function canProvision(kind: SandboxKind): boolean {
+/** Terminal and scratch workspaces arrive only through git-in, so they need it on. */
+export function canProvision(kind: SandboxKind, gitIn: boolean): boolean {
+  if (kind === "terminal" || kind === "scratch") return gitIn;
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
+}
+
+/** A kind whose workspace arrives only through git-in needs a backend whose units import. */
+export function backendServesKind(backend: IsolationBackend, kind: SandboxKind): boolean {
+  if (kind !== "terminal" && kind !== "scratch") return true;
+  return backend.offersGitImport?.(kind) === true;
 }
 
 type Termination = Parameters<ControlUnits["terminate"]>[1];
@@ -104,9 +112,10 @@ export class RuntimeRegistry {
     const { leaseId, kind, limits, flavour, class: classId } = lease;
     const backend = this.deps.resolveBackend(flavour, classId);
     if (
-      !canProvision(kind) ||
+      !canProvision(kind, this.deps.gitIn === "on") ||
       backend?.createWorkspace === undefined ||
-      backend.createLease === undefined
+      backend.createLease === undefined ||
+      !backendServesKind(backend, kind)
     ) {
       return { ok: false } as const;
     }

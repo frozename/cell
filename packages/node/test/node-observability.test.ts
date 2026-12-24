@@ -32,6 +32,7 @@ test("scrapes independent incident counters and phase timings without resetting 
       orphanUnits: 1,
       leakedSlots: 0,
       syncRejects: 0,
+      gitInRejects: 0,
       decodeGuardTrips: 0,
     });
     const granted = await lease(service, f);
@@ -64,6 +65,7 @@ test("scrapes independent incident counters and phase timings without resetting 
       orphanUnits: 1,
       leakedSlots: 1,
       syncRejects: 2,
+      gitInRejects: 0,
       decodeGuardTrips: 1,
     });
     expect(snapshot.phases.stateOpen.count).toBe(1);

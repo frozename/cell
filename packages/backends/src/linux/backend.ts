@@ -43,6 +43,8 @@ import {
 import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { FirstUse } from "./first-use.js";
+import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate.js";
+import { GitBundleImporter } from "./git-import.js";
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
@@ -120,6 +122,8 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly workspaceInspectionTimeoutMs: number;
   private readonly lazyLeaseContainer: boolean;
   private readonly execSignals: boolean;
+  private readonly gitImport: boolean;
+  private readonly gitImportGate: GitImportGate;
   private readonly kinds = new Map<string, SandboxKind>();
   /** Per-lease disk budgets, kept so a direct invocation can report a breach after it exits. */
   private readonly diskBudgets = new Map<string, LeaseDiskBudget>();
@@ -166,6 +170,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.helperLauncher = settings.helperLauncher;
     this.lazyLeaseContainer = options.lazyLeaseContainer === true;
     this.execSignals = options.execSignals === true;
+    this.gitImport = options.gitImport === true;
+    this.gitImportGate = new GitImportGate(
+      options.gitImportConcurrency ?? DEFAULT_GIT_IMPORT_CONCURRENCY,
+    );
     this.storageIsolation = settings.storageIsolation;
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
@@ -255,6 +263,24 @@ export class LinuxContainerBackend implements IsolationBackend {
       workspaceQuotaBreached: (leaseId, budget, code): Promise<boolean> =>
         this.workspaceQuotaBreached(leaseId, budget, code),
     });
+  }
+
+  /**
+   * The importer runs its own short-lived container, never the lease's, with the lease's image,
+   * behind the backend-wide import bound.
+   */
+  private gitImporter(image: string): Pick<GitBundleImporter, "import"> {
+    return this.gitImportGate.wrap(
+      new GitBundleImporter({
+        podman: this.base([]).argv,
+        podmanEnv: this.childEnvironment,
+        image,
+      }),
+    );
+  }
+
+  offersGitImport(kind: SandboxKind): boolean {
+    return this.gitImport && (kind === "terminal" || kind === "scratch");
   }
 
   private base(argv: readonly string[], extras: Partial<CommandRequest> = {}): CommandRequest {
@@ -378,6 +404,7 @@ export class LinuxContainerBackend implements IsolationBackend {
               this.executions.signalExecution(leaseId, id, sig, generation),
           }
         : {}),
+      ...(this.offersGitImport(kind) ? { gitImporter: this.gitImporter(image) } : {}),
       ...this.dependencies.attach(this.lifecycle, args, workspace, generation, () => {
         this.assertWorkspaceAvailable(leaseId);
       }),

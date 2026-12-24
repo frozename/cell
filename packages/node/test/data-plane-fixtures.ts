@@ -201,7 +201,9 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
       precheck(operation, planId): ReturnType<DataPlaneDependencies["leaseStore"]["precheck"]> {
         calls.push("precheck");
         if (conflicts(options, operation)) return "unavailable";
-        return options.plans === undefined || options.plans.includes(planId) ? undefined : "reject";
+        return planId === undefined || options.plans === undefined || options.plans.includes(planId)
+          ? undefined
+          : "reject";
       },
       begin(operation, check): ReturnType<DataPlaneDependencies["leaseStore"]["begin"]> {
         admitting = true;

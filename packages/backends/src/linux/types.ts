@@ -96,6 +96,21 @@ export interface LinuxBackendOptions {
    * later. Default false: payloads launch as before and no unit offers signal delivery.
    */
   readonly execSignals?: boolean;
+  /**
+   * Opt in to the `git-in` importer for terminal and scratch leases. Each import runs once in a
+   * short-lived, networkless, read-only container of the lease's image with Git's hooks and
+   * config disabled and strict object checks, and nothing from the bundle is checked out by Git:
+   * the host walks the checked tree itself. The image must provide `/bin/sh` and `git` on
+   * `/usr/bin`. Default false: no unit offers an importer and git-in stays unimplemented.
+   */
+  readonly gitImport?: boolean;
+  /**
+   * The most `git-in` imports this backend runs at once, default 2. Each import holds its bundle
+   * and up to `maxExpandedBytes` plus 16 MiB of importer output in the node process, outside any
+   * cgroup, and runs its own 2 GiB, one-CPU container outside the lease's limits; an import past
+   * the bound is refused as `unavailable`. Must be a positive integer.
+   */
+  readonly gitImportConcurrency?: number;
 }
 
 export interface DependencyCaps {

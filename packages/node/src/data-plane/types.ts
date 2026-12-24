@@ -5,6 +5,8 @@ import type {
   Flavour,
   GcRequest,
   GcResponse,
+  GitInRequest,
+  GitInResponse,
   PrepareRequest,
   PrepareResponse,
   Resources,
@@ -61,7 +63,8 @@ export interface DataPlaneLeaseStore {
   // Read-only, advisory refusal before a request body is read. It takes no activity and
   // reserves nothing; begin() stays the authority after the body. "unavailable" reports a
   // workspace that begin() would refuse; "reject" a planId that no apply could match.
-  precheck(operation: DataPlaneOperation, planId: string): "unavailable" | "reject" | undefined;
+  // A git-in body passes no planId and is refused only for an unavailable workspace.
+  precheck(operation: DataPlaneOperation, planId?: string): "unavailable" | "reject" | undefined;
   // Under the same exclusion as lease transitions, pass the current record to check before
   // testing readiness/conflicts. Read live workspace readiness from the persisted row under
   // that exclusion. WorkspaceSync's cache may only be stricter. Then reject a reused execId as
@@ -80,9 +83,11 @@ export interface DataPlaneLeaseStore {
 type Args<T> = T extends { verb: infer V; args: infer A } ? { verb: V; args: A } : never;
 export type DataPlaneStructuredRequest =
   | Args<SyncPlanRequest | PrepareRequest | GcRequest>
-  | (Args<SyncApplyRequest> & { readonly archive: ArchiveReader });
+  | (Args<SyncApplyRequest> & { readonly archive: ArchiveReader })
+  | (Args<GitInRequest> & { readonly body: Uint8Array });
 
-type StructuredReply = SyncPlanResponse | SyncApplyResponse | PrepareResponse | GcResponse;
+type StructuredReply =
+  SyncPlanResponse | SyncApplyResponse | PrepareResponse | GcResponse | GitInResponse;
 type Result<T> =
   { readonly ok: true; readonly reply: T } | { readonly ok: false; readonly error: DataPlaneError };
 type Sink = (bytes: Uint8Array) => void;
@@ -115,8 +120,10 @@ export type DataPlaneDependencies = {
   readonly hasMaintenanceGrant: (clientId: string) => boolean;
   readonly handlers: DataPlaneVerbHandlers;
   /** Internal request-boundary observations; never part of the protocol reply. */
-  readonly observeRejection?: (counter: "syncRejects" | "decodeGuardTrips") => void;
-  /** Node-wide limit on reserved sync-apply wire bytes, held through dispatch. Defaults to 1 GiB. */
+  readonly observeRejection?: (
+    counter: "syncRejects" | "gitInRejects" | "decodeGuardTrips",
+  ) => void;
+  /** Node-wide limit on reserved sync-apply and git-in wire bytes, held through dispatch. Defaults to 1 GiB. */
   readonly bodyBudgetBytes?: number;
   /** Reserved sync-body bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
   readonly bodyBudgetPerClientBytes?: number;

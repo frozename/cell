@@ -1,4 +1,4 @@
-import type { Flavour, Resources } from "@cell/contract";
+import type { Flavour, Resources, SandboxKind } from "@cell/contract";
 
 import type { IsolationLeaseOptions, IsolationUnit } from "./exec/types.js";
 import type {
@@ -63,6 +63,12 @@ export interface IsolationBackend {
   createWorkspace?(leaseId: string, slot?: string): Promise<string>;
   /** Required to admit leases. Pending probe-only backends leave this undefined. */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
+  /**
+   * Whether this backend's units for `kind` offer the hardened `git-in` importer. The node offers
+   * a kind whose workspace arrives only through git-in just when this is true for it; omitted
+   * means no unit imports.
+   */
+  offersGitImport?(kind: SandboxKind): boolean;
   /**
    * Required when createLease provides an applier with applyBatch. Recovery cannot
    * create or inspect a new lease to discover its applier, so a lease-creating backend

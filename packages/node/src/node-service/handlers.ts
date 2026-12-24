@@ -31,6 +31,8 @@ export function createHandlers(
           return await runtime.syncApplyOwnedArchive({ ...request.args, archive: request.archive });
         }
         if (request.verb === "prepare") return await runtime.prepare(request.args);
+        if (request.verb === "git-in")
+          return await runtime.gitIn({ head: request.args.head, body: request.body });
         return { ok: false, error: errors.implementation };
       },
     ),

@@ -26,9 +26,13 @@ export function provisionableBackend(
   return backend?.createWorkspace !== undefined && backend.createLease !== undefined;
 }
 
-function offeredClasses(catalogue: AdmissionCatalogue): AdmissionCatalogue["classes"] {
+function offeredClasses(
+  catalogue: AdmissionCatalogue,
+  gitIn: boolean,
+): AdmissionCatalogue["classes"] {
   return catalogue.classes.filter(
-    ({ kind, network }) => canProvision(kind) && isOfferedKind(kind) && network.runtime === "none",
+    ({ kind, network }) =>
+      canProvision(kind, gitIn) && isOfferedKind(kind) && network.runtime === "none",
   );
 }
 
@@ -38,9 +42,9 @@ type OfferedBackends = ReadonlyMap<string, BackendArgs>;
 type ResolvedBackends = ReadonlyMap<string, IsolationBackend | undefined>;
 type StillOffered = (key: string) => boolean;
 
-function backendKeys(catalogue: AdmissionCatalogue): OfferedBackends {
+function backendKeys(catalogue: AdmissionCatalogue, gitIn: boolean): OfferedBackends {
   const enabledFlavours = new Set(catalogue.flavours.map(({ flavour }) => flavour));
-  const backends = offeredClasses(catalogue).flatMap(({ id, flavours }) =>
+  const backends = offeredClasses(catalogue, gitIn).flatMap(({ id, flavours }) =>
     flavours
       .filter((flavour) => enabledFlavours.has(flavour))
       .map((flavour): [string, BackendArgs] => [JSON.stringify([flavour, id]), [flavour, id]]),
@@ -78,6 +82,8 @@ const MAX_INVALIDATED_OFFERINGS = 64;
 
 type ScheduleDeadline = (expire: () => void, ms: number) => () => void;
 type ProbeOptions = {
+  /** The node's git-in mode is on, so terminal and scratch classes are provisioned. */
+  readonly gitIn?: boolean;
   /**
    * Freshness of a settled verdict; a negative verdict is also the retry backoff. It is neither
    * clamped nor validated: zero, a negative value or NaN leaves every verdict stale. Each scrape
@@ -568,12 +574,13 @@ export function createHealth(
   function stillOffered(key: string): boolean {
     try {
       const current = catalogue();
-      return current.enabled && !current.draining && backendKeys(current).has(key);
+      return current.enabled && !current.draining && backendKeys(current, gitIn).has(key);
     } catch {
       return false;
     }
   }
   const probeTimeoutMs = clampedProbeTimeout(options.probeTimeoutMs);
+  const gitIn = options.gitIn === true;
   const probes = createBackendProbeCache(stillOffered, { ...options, probeTimeoutMs });
   const { scheduleProbeDeadline = scheduleDeadline } = options;
   let scrapeSequence = 0;
@@ -586,7 +593,7 @@ export function createHealth(
     const current = catalogue();
     if (!current.enabled) return { live: true, ready: false, reason: "disabled" };
     if (current.draining) return { live: true, ready: false, reason: "draining" };
-    return backendKeys(current);
+    return backendKeys(current, gitIn);
   }
   function observeState(): { readonly sequence: number; readonly ready: boolean } {
     scrapeSequence += 1;

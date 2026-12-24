@@ -86,6 +86,12 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    * (sandbox-v1 §4.4); enable it only once every client parses that field.
    */
   readonly execTimings?: ExecTimingsMode;
+  /**
+   * The `git-in` import, default `off`. `on` provisions terminal and scratch leases, whose
+   * workspace arrives only through git-in, and serves git-in for a lease whose backend unit offers
+   * a hardened importer; without one the verb stays unimplemented.
+   */
+  readonly gitIn?: "off" | "on";
   /** Monotonic milliseconds for exec timings; defaults to `performance.now`. Tests inject it. */
   readonly monotonicMs?: () => number;
 } & Pick<

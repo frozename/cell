@@ -557,9 +557,8 @@ export class LeaseStore {
 
   /**
    * Run after restart reconciliation and before serving workspace operations. A pending
-   * publish or other unprovable state ends the lease. Production v1 is check/build
-   * only: a missing row also ends terminal, scratch and git-in leases that never sync.
-   * Revisit the missing-row policy when git-in or ready-at-grant lands.
+   * publish or other unprovable state ends the lease. A missing row also ends a
+   * terminal or scratch lease that has not imported through git-in yet.
    */
   async recoverWorkspaces(
     resolveBackend: ResolveBackend,
