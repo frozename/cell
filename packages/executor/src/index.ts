@@ -10,7 +10,12 @@ export {
   type WorkspaceTreeUsage,
 } from "./backend.js";
 export { ENV, type EnvEntry, type EnvName, type EnvSource, readEnv, resolveRoot } from "./env.js";
-export { type ActionKeyInputs, type ActionToolchain, deriveActionKey } from "./exec/action-key.js";
+export {
+  type ActionDependencyView,
+  type ActionKeyInputs,
+  type ActionToolchain,
+  deriveActionKey,
+} from "./exec/action-key.js";
 export {
   type CachedCheck,
   type CheckCacheLimits,

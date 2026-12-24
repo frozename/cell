@@ -13,6 +13,14 @@ export interface ActionToolchain {
   readonly arch: string;
 }
 
+/** The prepared dependency view mounted into the unit beside the synced workspace. */
+export interface ActionDependencyView {
+  readonly namespace: string;
+  /** Lowercase hex sha256 prepare cache key, covering the lockfile, patches and registry. */
+  readonly cacheKey: string;
+  readonly members: readonly string[];
+}
+
 export interface ActionKeyInputs {
   readonly kind: SandboxKind;
   readonly argv: readonly [string, ...string[]];
@@ -24,8 +32,12 @@ export interface ActionKeyInputs {
   /** The effective limits the child runs under, including the requested deadline and output cap. */
   readonly limits: Readonly<Resources>;
   readonly toolchain: ActionToolchain;
-  /** Lowercase hex sha256 of the workspace input tree the check reads. */
+  /** Lowercase hex sha256 of the synced workspace input tree the check reads. */
   readonly inputTreeDigest: string;
+  /** The client or tenant the result belongs to. Results are never shared across scopes. */
+  readonly scope: string;
+  /** The dependency view mounted into the unit, or null when none is mounted. */
+  readonly dependencies: ActionDependencyView | null;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -42,6 +54,13 @@ function count(length: number): Uint8Array {
 
 function byName<T>(left: readonly [string, T], right: readonly [string, T]): number {
   return Buffer.compare(text(left[0]), text(right[0]));
+}
+
+// A missing view and a present one are tagged apart, so no view can collide with an empty one.
+function dependencyFields(view: ActionDependencyView | null): Uint8Array[] {
+  if (view === null) return [count(0)];
+  const members = view.members.map(text).sort((left, right) => Buffer.compare(left, right));
+  return [count(1), text(view.namespace), text(view.cacheKey), count(members.length), ...members];
 }
 
 // Each list is preceded by its length so that adjacent lists cannot trade elements.
@@ -64,6 +83,8 @@ function fields(input: ActionKeyInputs): Uint8Array[] {
     ...limits.flatMap(([name, value]) => [text(name), text(String(value))]),
     ...[bun, imageDigest, os, arch].map(text),
     text(input.inputTreeDigest),
+    text(input.scope),
+    ...dependencyFields(input.dependencies),
   ];
 }
 
@@ -71,6 +92,8 @@ function complete(input: ActionKeyInputs): boolean {
   const { bun, imageDigest, os, arch } = input.toolchain;
   return (
     SHA256_HEX.test(input.inputTreeDigest) &&
+    input.scope !== "" &&
+    (input.dependencies === null || SHA256_HEX.test(input.dependencies.cacheKey)) &&
     [bun, imageDigest, os, arch].every((value) => value !== "") &&
     Object.values(input.limits).every((value) => value === undefined || Number.isFinite(value))
   );

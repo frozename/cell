@@ -4,8 +4,8 @@ import { Buffer } from "node:buffer";
 
 import type { ExecOptions, StructuredExecResult } from "./types.js";
 
-import { type ActionToolchain, deriveActionKey } from "./action-key.js";
-import { rejected, runStructuredExec } from "./core.js";
+import { type ActionDependencyView, type ActionToolchain, deriveActionKey } from "./action-key.js";
+import { execErrors, rejected, runStructuredExec } from "./core.js";
 
 export interface CheckCacheLimits {
   /** Most entries kept; the least recently used is evicted first. */
@@ -108,11 +108,22 @@ export type ShadowOutcome = "miss" | "match" | "mismatch";
 
 export interface CheckCacheOptions {
   readonly cache: CheckResultCache;
-  /** shadow runs every check and compares it with the cached result; serve replays a cached pass. */
+  /**
+   * shadow runs every check and compares it with the cached result; serve replays a cached pass.
+   * A served hit stops the whole unit as a fresh check does, but spawns nothing: it does not
+   * recreate per-exec scratch, mark exec phases or write workspace files. Serve only checks whose
+   * single effect is their result.
+   */
   readonly mode: "shadow" | "serve";
+  /** Must agree with the platform the unit's dependency preparer reports, or nothing is cached. */
   readonly toolchain: ActionToolchain;
-  /** Lowercase hex sha256 of the workspace input tree the check reads. */
+  /**
+   * Lowercase hex sha256 of the synced workspace input tree the check reads. The mounted
+   * dependency view is read from the unit and keyed separately.
+   */
   readonly inputTreeDigest: string;
+  /** The client or tenant the lease serves. A shared cache never serves one scope to another. */
+  readonly scope: string;
   /** Shadow mode only: how the fresh result compared with the cached one. */
   readonly onShadow?: (outcome: ShadowOutcome) => void;
 }
@@ -153,8 +164,32 @@ function capture(options: ExecOptions, maxBytes: number): Capture {
   };
 }
 
+function dependencyView(options: ExecOptions): ActionDependencyView | null | undefined {
+  const dependencies = options.unit.dependencies;
+  if (dependencies === undefined) return null;
+  try {
+    const views = dependencies.currentViews();
+    return views === null ? null : { ...views, members: [...views.members] };
+  } catch {
+    return undefined;
+  }
+}
+
+function platformAgrees(options: ExecOptions, toolchain: ActionToolchain): boolean {
+  const platform = options.unit.dependencies?.platform;
+  return (
+    platform === undefined ||
+    (platform.imageDigest === toolchain.imageDigest &&
+      platform.os === toolchain.os &&
+      platform.arch === toolchain.arch)
+  );
+}
+
+// Undefined, which disables the cache for this run, when any input cannot be established.
 function actionKey(options: ExecOptions, cache: CheckCacheOptions): string | undefined {
   const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
+  const dependencies = dependencyView(options);
+  if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
   return deriveActionKey({
     kind: options.kind,
     argv,
@@ -164,10 +199,26 @@ function actionKey(options: ExecOptions, cache: CheckCacheOptions): string | und
     limits: { ...options.limits, timeoutS, outputMaxBytes },
     toolchain: cache.toolchain,
     inputTreeDigest: cache.inputTreeDigest,
+    scope: cache.scope,
+    dependencies,
   });
 }
 
-function replay(options: ExecOptions, entry: CachedCheck): StructuredExecResult {
+async function stopsUnit(options: ExecOptions): Promise<boolean> {
+  try {
+    await options.unit.kill();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A fresh check ends by stopping the whole unit; a served hit does the same before replaying, and a
+// unit that cannot be proven stopped is refused exactly as a fresh run would be.
+async function replay(options: ExecOptions, entry: CachedCheck): Promise<StructuredExecResult> {
+  if (!(await stopsUnit(options))) {
+    return { ok: false, error: execErrors.unavailable, outputLimited: false, retireSlot: true };
+  }
   if (entry.stdout.byteLength > 0) options.stdout(entry.stdout);
   if (entry.stderr.byteLength > 0) options.stderr(entry.stderr);
   return { ok: true, result: entry.result, outputLimited: false, retireSlot: false };
@@ -210,7 +261,7 @@ export async function runCachedCheck(
   const key = doubtful ? undefined : actionKey(options, cache);
   if (cache === undefined || key === undefined) return await runStructuredExec(options, disconnect);
   const cached = cache.cache.get(key);
-  if (cache.mode === "serve" && cached !== undefined) return replay(options, cached);
+  if (cache.mode === "serve" && cached !== undefined) return await replay(options, cached);
   const tee = capture(options, cache.cache.maxBytes);
   const run = await runStructuredExec(tee.options, disconnect);
   const fresh = freshEntry(run, tee);
