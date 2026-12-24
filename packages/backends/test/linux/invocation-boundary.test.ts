@@ -24,6 +24,8 @@ class FakeCgroups extends InvocationCgroup {
   roots: (Root | undefined)[] = [root];
   onFind: (call: number) => void = () => undefined;
   onPlace: () => Promise<void> = () => Promise.resolve();
+  /** The write deadline the boundary handed the last placement. */
+  writeDeadline: number | undefined;
   ptrace: () => Promise<void> = () => Promise.resolve();
   killResult: "proven" | "unproven" = "proven";
   reclaimResult: () => Promise<boolean> = () => Promise.resolve(true);
@@ -44,8 +46,9 @@ class FakeCgroups extends InvocationCgroup {
     return Promise.resolve(this.roots[Math.min(call, this.roots.length - 1)]);
   }
 
-  override async place(leaf: Leaf): Promise<Leaf> {
+  override async place(leaf: Parameters<InvocationCgroup["place"]>[0]): Promise<Leaf> {
     this.calls.place += 1;
+    this.writeDeadline = leaf.deadline;
     await this.onPlace();
     return { unitCgroup: leaf.unitCgroup, leafName: leaf.leafName };
   }
@@ -84,7 +87,7 @@ interface Setup {
   inspect: () => Promise<CommandResult>;
 }
 
-function setup(): Setup {
+function setup(budget?: { readonly discoveryMs: number }): Setup {
   const cgroups = new FakeCgroups();
   const inspects = { count: 0 };
   const state: Setup = {
@@ -100,6 +103,7 @@ function setup(): Setup {
         },
       },
       cgroups,
+      budget,
     ),
   };
   return state;
@@ -247,6 +251,48 @@ test("discovery stops at the placement deadline", async () => {
     cgroups.roots = [undefined];
     cgroups.onFind = (): void => {
       skew = 60_000;
+    };
+    expect(await placeFailure(boundary.place(placeArgs(placement())))).toBe(
+      "placement deadline expired",
+    );
+    expect(cgroups.calls.place).toBe(0);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+// Kills: charging the exec client's start and root discovery to the write budget, so a burst of
+// simultaneous invocations on a loaded host fails placement before any write starts.
+test("an exec root found after the write budget still gets a full write budget", async () => {
+  const { boundary, cgroups } = setup();
+  const now = systemClock.now.bind(systemClock);
+  let skew = 0;
+  const clock = spyOn(systemClock, "now").mockImplementation(() => now() + skew);
+  try {
+    cgroups.roots = [undefined, root];
+    cgroups.onFind = (call): void => {
+      if (call === 0) skew = 6_000;
+    };
+    const target = placement();
+    expect(await failure(boundary.place(placeArgs(target)))).toBe("resolved");
+    expect(target.verified).toBe(true);
+    expect((cgroups.writeDeadline ?? 0) - systemClock.now()).toBeGreaterThan(3_000);
+    expect((cgroups.writeDeadline ?? 0) - systemClock.now()).toBeLessThanOrEqual(4_000);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+// Kills: ignoring the configured discovery budget, so discovery runs to the default instead.
+test("a configured discovery budget bounds discovery", async () => {
+  const { boundary, cgroups } = setup({ discoveryMs: 1_000 });
+  const now = systemClock.now.bind(systemClock);
+  let skew = 0;
+  const clock = spyOn(systemClock, "now").mockImplementation(() => now() + skew);
+  try {
+    cgroups.roots = [undefined, root];
+    cgroups.onFind = (call): void => {
+      if (call === 0) skew = 2_000;
     };
     expect(await placeFailure(boundary.place(placeArgs(placement())))).toBe(
       "placement deadline expired",
