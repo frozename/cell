@@ -84,12 +84,15 @@ export function failedTests(output: string): string[] {
   return failures(output).map((failure) => failure.name);
 }
 
-/** Each failed test with the file bun printed it under, or "" before any file header. */
+/**
+ * Each failed test with the file bun printed it under, or "" before any file header. Under GitHub
+ * Actions bun opens each file's header with a `::group::` workflow command.
+ */
 export function failures(output: string): { readonly file: string; readonly name: string }[] {
   const found: { file: string; name: string }[] = [];
   let file = "";
   for (const line of output.split("\n")) {
-    const header = /^(\S+\.[cm]?[jt]sx?):$/.exec(line);
+    const header = /^(?:::group::)?(\S+\.[cm]?[jt]sx?):$/.exec(line);
     if (header !== null) file = header[1] ?? "";
     if (line.startsWith("(fail) "))
       found.push({ file, name: line.slice("(fail) ".length).replace(/ \[[\d.]+m?s\]$/, "") });

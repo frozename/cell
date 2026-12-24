@@ -12,6 +12,7 @@ import {
   baselineFailures,
   checkMutant,
   failedTests,
+  failures,
   groupAlreadyGone,
   parses,
   type PassOptions,
@@ -163,6 +164,22 @@ test("a mutant replaces its single match literally and refuses zero or several",
 test("kill evidence is the names of the failed tests", () => {
   const output = ["(pass) kept [1.00ms]", "(fail) first [2.50ms]", "(fail) second", ""].join("\n");
   expect(failedTests(output)).toEqual(["first", "second"]);
+});
+
+// Kills: reading a header as a file only without the `::group::` bun prints under GitHub Actions,
+// which reruns every test file of a failed run instead of the one that failed.
+test("a failure is placed under its file with or without a workflow group header", () => {
+  const output = [
+    "::group::a.test.ts:",
+    "(fail) first",
+    "::endgroup::",
+    "b.test.ts:",
+    "(fail) second",
+  ];
+  expect(failures(output.join("\n"))).toEqual([
+    { file: "a.test.ts", name: "first" },
+    { file: "b.test.ts", name: "second" },
+  ]);
 });
 
 // Kills: running a mutant that does not parse, which every test would fail for the wrong reason.
