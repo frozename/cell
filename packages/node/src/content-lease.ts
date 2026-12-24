@@ -5,6 +5,13 @@ import { randomBytes } from "node:crypto";
 
 import type { ClientContentStore } from "./content-store.js";
 
+import { ContentStoreRefusal } from "./content-refusal.js";
+
+function skipFull(error: unknown): undefined {
+  if (error instanceof ContentStoreRefusal && error.code === "store-full") return undefined;
+  throw error;
+}
+
 /** One lease's view of the content store; close() drops every hold the lease took. */
 export interface LeaseContentStore extends WorkspaceContentStore {
   close(): void;
@@ -45,7 +52,8 @@ export function leaseContentStore(
       };
       try {
         for (const { sha256, size, data } of blobs) {
-          await store.upload(client, kind, { sha256, size }, data, holder);
+          // A blob the cap refuses holds nothing, and a smaller later blob may still fit.
+          await store.upload(client, kind, { sha256, size }, data, holder).catch(skipFull);
           // Recording runs outside the busy window, so the lease may close mid-upload; nothing
           // more is recorded for it and the hold that upload took must not outlive it.
           if (lifetime.closed) break;
