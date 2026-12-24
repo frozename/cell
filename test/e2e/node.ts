@@ -1,6 +1,6 @@
 import type { AcquireRequest, DataPlaneVerb, GcResponse } from "@cell/contract";
 import type { IsolationBackend } from "@cell/executor";
-import type { NodeService, NodeServiceDependencies } from "@cell/node";
+import type { ExecTimingsMode, NodeService, NodeServiceDependencies } from "@cell/node";
 import type { ClientGrant } from "@cell/sdk";
 
 import { GcResponseSchema } from "@cell/contract";
@@ -65,6 +65,8 @@ type NodeOptions = {
   backend: IsolationBackend;
   databasePath: string;
   prepare: "registry" | "none";
+  /** Diagnostic exec phase timings on the node, off unless a run opts in. */
+  execTimings?: ExecTimingsMode;
 };
 
 const dataVerbs: readonly DataPlaneVerb[] = [
@@ -80,12 +82,13 @@ const dataVerbs: readonly DataPlaneVerb[] = [
 ];
 
 export function nodeDependencies(
-  { backend, databasePath, prepare }: NodeOptions,
+  { backend, databasePath, prepare, execTimings }: NodeOptions,
   issuer: Issuer,
 ): NodeServiceDependencies {
   return {
     node: nodeId,
     databasePath,
+    ...(execTimings === undefined ? {} : { execTimings }),
     admission: {
       catalogue: () => ({
         enabled: true,
