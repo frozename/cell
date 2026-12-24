@@ -80,6 +80,13 @@ export interface LinuxBackendOptions {
    * anything creates no container, and the first exec pays the create.
    */
   readonly lazyLeaseContainer?: boolean;
+  /**
+   * Opt in to the signal verb for kinds whose invocations run in their own cgroup leaf. Each
+   * such payload then leads its own session and process group with SIGINT and SIGQUIT at their
+   * defaults, and the image must provide util-linux `setsid` and GNU coreutils `env` 8.31 or
+   * later. Default false: payloads launch as before and no unit offers signal delivery.
+   */
+  readonly execSignals?: boolean;
 }
 
 export interface CreateUnitArgs {

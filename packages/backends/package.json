@@ -17,6 +17,7 @@
     "#linux-reap-timings": "./src/linux/reap-timings.ts",
     "#linux-unit-restart": "./src/linux/unit-restart.ts",
     "#linux-execution": "./src/linux/execution.ts",
+    "#linux-exec-wrapper": "./src/linux/exec-wrapper.ts",
     "#linux-exec-env-file": "./src/linux/exec-env-file.ts",
     "#linux-dependency-cache": "./src/linux/dependency-cache.ts",
     "#linux-helper-timing": "./src/linux/helper-timing.ts",

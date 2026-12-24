@@ -8,6 +8,8 @@ import type {
   PrepareRequest,
   PrepareResponse,
   Resources,
+  SignalRequest,
+  SignalResponse,
   StreamResult,
   SyncApplyRequest,
   SyncApplyResponse,
@@ -94,6 +96,8 @@ export interface DataPlaneVerbHandlers {
     request: DataPlaneStructuredRequest,
     context: Context,
   ): Promise<Result<StructuredReply>>;
+  // Deliver one signal to the lease's live exec with this ID; never another exec.
+  signal(request: SignalRequest["args"], context: Context): Promise<Result<SignalResponse>>;
   // Stream capped child output and pass any discarded stderr suffix separately for classification.
   // The dispatcher owns stderr escaping, authoritative protocol trailers and SSH exit status.
   // `phases`, present only when exec timings are on, takes the executor's phase boundaries.

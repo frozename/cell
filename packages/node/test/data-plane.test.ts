@@ -131,7 +131,7 @@ test("signed, live and maintenance grants precede implementation and arguments",
     }),
   ])
     expect(codeOf(result)).toBe("reject");
-  for (const verb of ["signal", "attach", "git-in", "sync-out", "fs"] as const) {
+  for (const verb of ["attach", "git-in", "sync-out", "fs"] as const) {
     const kind = verb === "git-in" || verb === "sync-out" ? "terminal" : "check";
     const supportedGrant = verb !== "attach" && verb !== "fs";
     const signed = token({ kind, verbs: [supportedGrant ? verb : "probe"] });
@@ -185,7 +185,7 @@ test("discovery returns verified metadata and never requires exclusive ready wor
     flavour: lease.flavour,
     root: lease.root,
     toolchains: lease.toolchains,
-    verbs: ["hello", "version", "probe"],
+    verbs: ["hello", "version", "probe", "signal"],
   };
   for (const command of ["hello", "version"] as const) {
     const header = encode(line(command));

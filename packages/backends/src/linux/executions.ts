@@ -1,5 +1,5 @@
 import type { SandboxKind } from "@cell/contract";
-import type { IsolationChild, IsolationSpawnOptions } from "@cell/executor";
+import type { ExecSignal, IsolationChild, IsolationSpawnOptions } from "@cell/executor";
 
 import { needsWholeUnit, WorkspaceQuotaBreach } from "@cell/executor";
 import { Buffer } from "node:buffer";
@@ -50,6 +50,8 @@ interface ExecutionDependencies {
   readonly execEnvDir: string;
   readonly childEnvironment: Readonly<Record<string, string>>;
   readonly envAllowlist: ReadonlySet<string>;
+  /** Launch gated payloads so the signal verb can target their process group. */
+  readonly signallable: boolean;
   readonly base: (argv: readonly string[]) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly workspaceQuotaBreached: (
@@ -217,6 +219,7 @@ export class LinuxExecutions {
       envAllowlist,
       envFilePath,
       lifecycle.usesInvocationGate(scope.kind),
+      this.deps.signallable,
     );
     const entries = invocations.get(leaseId) ?? new Map<string, InvocationState>();
     if (entries.has(execId)) throw new Error("duplicate exec id");
@@ -425,6 +428,27 @@ export class LinuxExecutions {
     )
       await this.stopExecution(args.leaseId, args.execId, invocation);
     throw error;
+  }
+
+  /**
+   * Signals only the launched, not yet exited invocation registered under this ID in the lease's
+   * current unit; a finished, cancelled or unknown one, or one of another generation, is false.
+   */
+  async signalExecution(
+    leaseId: string,
+    execId: string,
+    sig: ExecSignal,
+    generation?: symbol,
+  ): Promise<boolean> {
+    const invocation = this.deps.invocations.get(leaseId)?.get(execId);
+    if (
+      invocation?.placement === undefined ||
+      invocation.state !== "launched" ||
+      (generation !== undefined && invocation.generation !== generation) ||
+      !this.ownsInvocation(leaseId, execId, invocation)
+    )
+      return false;
+    return await this.deps.invocationBoundary.signal(invocation.placement, sig);
   }
 
   knowsExec(leaseId: string, generation: symbol, execId: string): boolean {

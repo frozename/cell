@@ -34,6 +34,11 @@ export function createHandlers(
         return { ok: false, error: errors.implementation };
       },
     ),
+    async signal({ execId, sig }, { lease }): ReturnType<DataPlaneVerbHandlers["signal"]> {
+      const runtime = registry.get(lease.id);
+      if (runtime === undefined) return { ok: false, error: errors.backend };
+      return await runtime.signal(execId, sig);
+    },
     async exec(
       { args },
       { lease, stdout, stderr, signal, phases },

@@ -74,15 +74,8 @@ interface HarnessSettings
   extends ManagementSettings, Readonly<Partial<Record<"gateFromProbe", boolean>>> {
   readonly helperEntry?: LinuxHelperEntry;
   readonly internals?: LinuxBackendInternals;
-  readonly dependencyOptions?: Partial<
-    Pick<
-      LinuxBackendOptions,
-      | Extract<keyof LinuxBackendOptions, `dependency${string}`>
-      | "registry"
-      | "serviceUid"
-      | "lazyLeaseContainer"
-    >
-  >;
+  /** Backend options the harness passes through unchanged. */
+  readonly dependencyOptions?: Partial<LinuxBackendOptions>;
   readonly dependencyArchitecture?: string;
   readonly malformedDependencyFrame?: boolean;
   readonly workspaceSync?: boolean;

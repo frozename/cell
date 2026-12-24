@@ -5,7 +5,7 @@ import type { StreamCommandRequest } from "./process.js";
 import type { SpawnInArgs } from "./types.js";
 
 import { INVOCATION_ENVIRONMENT_NAME, isAllowedCommandEnvironment } from "./environment.js";
-import { EXEC_WRAPPER } from "./exec-wrapper.js";
+import { EXEC_WRAPPER, SIGNALLABLE_EXEC_WRAPPER } from "./exec-wrapper.js";
 import { containerCwd } from "./paths.js";
 
 type StreamInput = NonNullable<StreamCommandRequest["stdin"]>;
@@ -24,6 +24,7 @@ export function execCommand(
   envAllowlist: ReadonlySet<string>,
   envFile: string,
   gated: boolean,
+  signallable = false,
 ): Pick<StreamCommandRequest, "argv" | "env" | "metricsMarker" | "streamsClosedMarker"> & {
   leafName: string;
 } {
@@ -48,7 +49,8 @@ export function execCommand(
     "setsid",
     "/bin/sh",
     "-c",
-    EXEC_WRAPPER,
+    // Without a leaf there is nothing to confine a signal to, so only a gated exec is signallable.
+    gated && signallable ? SIGNALLABLE_EXEC_WRAPPER : EXEC_WRAPPER,
     "cell-exec",
     metricsMarker,
     leafName,

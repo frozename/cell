@@ -4,6 +4,7 @@ import type {
   ExecRequest,
   Resources,
   SandboxKind,
+  SignalRequest,
   StreamResult,
 } from "@cell/contract";
 
@@ -47,6 +48,9 @@ export interface IsolationSpawnOptions {
   readonly signal: AbortSignal;
 }
 
+/** A signal a client may send to a live invocation through the signal verb. */
+export type ExecSignal = SignalRequest["args"]["sig"];
+
 export type IsolationExit = Readonly<Pick<StreamResult, "rc" | "cpuS" | "peakRssKiB">>;
 
 export interface IsolationChild {
@@ -66,6 +70,14 @@ export interface IsolationUnit {
    * Resolve only when the target is stopped, without waiting for inherited pipe EOF.
    */
   kill(execId?: string): Promise<void>;
+  /**
+   * Deliver `sig` once to the live process group of the registered invocation `execId`, and never
+   * to another invocation, a later one included. Resolve false when that group is not live, as for
+   * an unknown, pending or finished invocation. Reject when delivery cannot be confirmed: the
+   * caller never retries, so a rejection may follow a delivery. A unit that cannot target exactly
+   * omits this method, and the node then leaves the signal verb unimplemented for its lease.
+   */
+  signal?(execId: string, sig: ExecSignal): Promise<boolean>;
   /** Release the isolation resources permanently. May repeat cleanup, but never spawn or kill again. */
   cleanup(): Promise<void>;
 }

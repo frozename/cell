@@ -7,6 +7,7 @@ import {
   HelloResponseSchema,
   PrepareResponseSchema,
   ProbeResponseSchema,
+  SignalResponseSchema,
   SyncApplyResponseSchema,
   SyncPlanRequestSchema,
   SyncPlanResponseSchema,
@@ -38,6 +39,7 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "sync-apply",
   "exec",
   "run",
+  "signal",
   "prepare",
   "gc",
 ]);
@@ -199,6 +201,12 @@ export async function applyPolicy(input: {
       return context.lease.toolchains.bun.includes(args.args.bun)
         ? await structured(args, context, handlers)
         : failure(errors.tool);
+    case "signal": {
+      const result = await handlers.signal(args.args, context);
+      return result.ok
+        ? checked(SignalResponseSchema.safeParse(result.reply))
+        : failure(result.error);
+    }
     case "gc":
       return await structured({ verb: args.verb, args: {} }, context, handlers);
   }
