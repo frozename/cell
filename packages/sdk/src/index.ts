@@ -1,6 +1,12 @@
 export * from "./archive-writer.js";
 export { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
 export {
+  type ControlClient,
+  type ControlClientOptions,
+  type ControlEventsOptions,
+  createControlClient,
+} from "./client-control-client.js";
+export {
   type ClientDependencyOptions,
   type ClientNode,
   createClientDependencies,
