@@ -1,4 +1,10 @@
-import type { AcquireRequest, AcquireResponse, DataPlaneVerb, Resources } from "@cell/contract";
+import type {
+  AcquireRequest,
+  AcquireResponse,
+  DataPlaneVerb,
+  Resources,
+  SandboxKind,
+} from "@cell/contract";
 import type {
   ArchiveEntry,
   BackendProbe,
@@ -38,7 +44,8 @@ const verbs: readonly DataPlaneVerb[] = [
 ];
 const stash = { bytes: 4096, inodes: 2 };
 
-function offered(state: { offerSignal?: boolean }): DataPlaneVerb[] {
+function offered(state: { offerSignal?: boolean; verbs?: DataPlaneVerb[] }): DataPlaneVerb[] {
+  if (state.verbs !== undefined) return [...state.verbs];
   return state.offerSignal === true ? [...verbs, "signal"] : [...verbs];
 }
 
@@ -94,6 +101,12 @@ type BackendState = {
   offerSignal?: boolean;
   /** The unit's exact signal delivery; absent means the unit cannot signal. */
   signal?: NonNullable<IsolationUnit["signal"]>;
+  /** The unit's hardened git-in importer; absent means the unit cannot import. */
+  gitImport?: NonNullable<IsolationUnit["gitImport"]>;
+  /** The kind of the catalogue's one class; check by default. */
+  classKind?: SandboxKind;
+  /** Replaces the granted and configured verbs, signal included. */
+  verbs?: DataPlaneVerb[];
 };
 
 function adoptTree(
@@ -147,6 +160,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
       return Promise.resolve({
         ...(state.dependencies === undefined ? {} : { dependencies: state.dependencies }),
         ...(state.signal === undefined ? {} : { signal: state.signal }),
+        ...(state.gitImport === undefined ? {} : { gitImport: state.gitImport }),
         workspaceApplier: {
           inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve(state.inspected ?? []),
           removeEntries(paths): Promise<void> {
@@ -294,6 +308,7 @@ export function configure(databasePath: string): {
         classes: [
           {
             ...selectedClass,
+            kind: controls.classKind ?? selectedClass.kind,
             network: {
               ...selectedClass.network,
               prepare: controls.classPrepareNetwork ?? selectedClass.network.prepare,

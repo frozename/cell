@@ -9,6 +9,8 @@ export type NodeCounters = Readonly<{
   leakedSlots: number;
   /** Decoded sync requests with a reject or quota outcome; excludes terminal lease states. */
   syncRejects: number;
+  /** Decoded git-in requests with a reject or quota outcome, bundle refusals included. */
+  gitInRejects: number;
   /** Requests refused by header, duplicate-key, body framing or archive decode guards. */
   decodeGuardTrips: number;
 }>;
@@ -34,7 +36,13 @@ export function createObservations(execTimings = false): {
   cleanup(pool: string, slot: string, stopped: { cleaned: boolean; retire?: string }): void;
   unresolvedCleanupCount(): number;
 } {
-  const counters = { orphanUnits: 0, leakedSlots: 0, syncRejects: 0, decodeGuardTrips: 0 };
+  const counters = {
+    orphanUnits: 0,
+    leakedSlots: 0,
+    syncRejects: 0,
+    gitInRejects: 0,
+    decodeGuardTrips: 0,
+  };
   const phases = {
     stateOpen: emptyTiming(),
     workspaceRecovery: emptyTiming(),
