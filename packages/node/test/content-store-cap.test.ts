@@ -67,3 +67,18 @@ test("a store without a cap stays unbounded", async () => {
   }
   expect(f.blobFiles()).toHaveLength(4);
 });
+
+// Kills: making room with an unbounded collection, which unlinks every unreferenced blob in the
+// root (possibly during another lease's busy window) when one blob's worth would do.
+test("an ingest over the cap collects only as many unreferenced bytes as it needs", async () => {
+  await using f = await contentFixture({}, { maxBytes: 15 });
+  for (const entry of [alpha, bravo, chars]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect(await f.store.upload("client-a", "check", delta, delta.data, holder("delta"))).toBe(
+    "stored",
+  );
+  expect(f.store.findMissing("client-a", "check", [alpha, bravo, chars])).toHaveLength(1);
+  expect(f.table("content_blobs")).toHaveLength(3);
+  expect(f.blobFiles()).toHaveLength(3);
+});

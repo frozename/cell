@@ -47,3 +47,18 @@ test("idle collection waits out every open busy window", async () => {
   expect(await f.store.collectWhenIdle()).toEqual({ removed: 1, bytes: alpha.size });
   expect(f.blobFiles()).toEqual([]);
 });
+
+// Kills: stopping an ingest at the first blob the cap refuses, so one large file keeps every later
+// file of the same apply out of the store.
+test("a blob the cap refuses does not keep the later blobs of an ingest out", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  const large = blob("a blob larger than the cap");
+  const lease = leaseContentStore(f.store, "client-a", "check", "lease-1");
+  const hold = await lease.ingest([large, alpha, bravo]);
+  expect(f.store.findMissing("client-a", "check", [large, alpha, bravo])).toEqual([
+    { sha256: large.sha256, size: large.size },
+  ]);
+  expect(f.table("content_refs")).toHaveLength(2);
+  hold.release();
+  expect(f.table("content_refs")).toEqual([]);
+});
