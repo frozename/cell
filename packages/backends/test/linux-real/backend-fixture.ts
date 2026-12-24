@@ -29,7 +29,8 @@ interface BackendFixture {
 }
 
 export async function createBackendFixture(
-  options: Pick<LinuxBackendOptions, "execSignals" | "dependencyCacheRoot"> = {},
+  options: Pick<LinuxBackendOptions, "execSignals" | "dependencyCacheRoot" | "gitImport"> &
+    Partial<Pick<LinuxBackendOptions, "imageAllowlist">> = {},
 ): Promise<BackendFixture> {
   const ready = await realPodmanGate();
   const test = realPodmanTest(ready);
@@ -38,7 +39,6 @@ export async function createBackendFixture(
     root,
     workspaceRoot,
     dependencyRoot,
-    imageAllowlist: [image],
     podmanPath: "/usr/bin/podman",
     home: join(root, "podman", "home"),
     configHome: join(root, "podman", "config"),
@@ -49,6 +49,7 @@ export async function createBackendFixture(
     // An explicitly empty env allowlist is a valid deny-all policy, not an unconfigured backend.
     envAllowlist: ["CI"],
     ...options,
+    imageAllowlist: options.imageAllowlist ?? [image],
   });
   const leases = new Set<string>();
 

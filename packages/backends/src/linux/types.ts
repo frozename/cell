@@ -96,6 +96,14 @@ export interface LinuxBackendOptions {
    * later. Default false: payloads launch as before and no unit offers signal delivery.
    */
   readonly execSignals?: boolean;
+  /**
+   * Opt in to the `git-in` importer for terminal and scratch leases. Each import runs once in a
+   * short-lived, networkless, read-only container of the lease's image with Git's hooks and
+   * config disabled and strict object checks, and nothing from the bundle is checked out by Git:
+   * the host walks the checked tree itself. The image must provide `/bin/sh` and `git` on
+   * `/usr/bin`. Default false: no unit offers an importer and git-in stays unimplemented.
+   */
+  readonly gitImport?: boolean;
 }
 
 export interface DependencyCaps {
