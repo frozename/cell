@@ -263,7 +263,7 @@ function inspectionFault(fs: WorkspaceFilesystem, scenario: string | undefined):
 const inspectScenario = (): string | undefined =>
   Bun.argv[5]?.startsWith("/") === true ? Bun.argv[6] : Bun.argv[5];
 
-const portableInspect: typeof inspectWorkspace = async (fs, path, _budget, _write, mode) => {
+const portableInspect: typeof inspectWorkspace = async (fs, path, _budget, write, mode) => {
   const scenario = inspectScenario();
   inspectionFault(fs, scenario);
   if (scenario === "inspection-device" || scenario === "inspection-mount") {
@@ -295,7 +295,7 @@ const portableInspect: typeof inspectWorkspace = async (fs, path, _budget, _writ
           );
           await Bun.write(Bun.stdout, chunk);
         }
-      : undefined,
+      : write,
     mode,
   );
 };

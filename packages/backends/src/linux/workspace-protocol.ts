@@ -41,7 +41,12 @@ export interface WorkspaceUpload {
   readonly bytes: number;
 }
 
-/** `pending` is the revalidate action's exit for a publish marker that is present or uncheckable. */
+/**
+ * `pending` is the revalidate and revalidate-adopt actions' exit for a publish marker that is
+ * present or uncheckable. `refused` is revalidate-adopt's exit for a walk whose own rows hold a
+ * taint or an unproven row, and `adoptFailed` its exit for a rename that failed after a clean
+ * walk and may have landed before it reported.
+ */
 export const batchExit = {
   reject: 20,
   quota: 21,
@@ -49,7 +54,11 @@ export const batchExit = {
   unavailable: 23,
   unproven: 25,
   pending: 26,
+  refused: 27,
+  adoptFailed: 28,
 };
+/** The most inspection output the node reads back; a walk past it is never trusted. */
+export const inspectionOutputMaxBytes = 32 * 1024 * 1024;
 export const maxBatchEntries = 100_000;
 export const maxHeaderBytes = 32 * 1024 * 1024;
 export const publicationPermitByte = 1;

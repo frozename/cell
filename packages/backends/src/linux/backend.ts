@@ -73,6 +73,7 @@ import {
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
 import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
+import { revalidateAndAdoptTree } from "./workspace-revalidate-adopt.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
 import {
   adoptWorkspaceTree,
@@ -721,9 +722,21 @@ export class LinuxContainerBackend implements IsolationBackend {
     slot?: string,
     limits?: Resources,
   ): Promise<WorkspaceAdoptionAttempt> {
-    return await revalidateThenAdopt(
-      () => this.revalidateWorkspace(request),
-      () => this.adoptWorkspaceTree(request.leaseId, newLeaseId, slot, limits),
+    const separately = (): Promise<WorkspaceAdoptionAttempt> =>
+      revalidateThenAdopt(
+        () => this.revalidateWorkspace(request),
+        () => this.adoptWorkspaceTree(request.leaseId, newLeaseId, slot, limits),
+      );
+    // A slot layout adopts by transferring the donor's binding, a node-side write the helper
+    // cannot make, so only a plain layout walks and renames in one launch.
+    if (this.slots !== undefined) return await separately();
+    return await revalidateAndAdoptTree(
+      this.workspaceRemoval,
+      this.workspaceRoot,
+      request,
+      newLeaseId,
+      this.workspaceInspectionTimeoutMs,
+      separately,
     );
   }
 

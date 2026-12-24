@@ -13,6 +13,7 @@ export type MoveExit =
   | {
       readonly kind: "exited";
       readonly code: number;
+      readonly stdout: Uint8Array;
       readonly stderr: Uint8Array;
       readonly outputLimitReached: boolean;
     }
@@ -55,7 +56,7 @@ function spawnMove(request: MoveRequest): MoveProcess {
     cmd: [...request.argv],
     env: { ...request.env },
     cwd: "/",
-    stdin: "ignore",
+    stdin: request.stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
     // A new process group, so the helper inside the wrapper dies with it.
@@ -107,7 +108,10 @@ function signalGroup(host: MoveHost, pid: number, signal: "SIGTERM" | "SIGKILL")
   }
 }
 
-function capture(stream: ReadableStream<Uint8Array>): {
+function capture(
+  stream: ReadableStream<Uint8Array>,
+  cap: number,
+): {
   readonly done: Promise<void>;
   bytes(): Uint8Array;
   readonly limit: { reached: boolean };
@@ -118,7 +122,7 @@ function capture(stream: ReadableStream<Uint8Array>): {
   const reader = stream.getReader();
   const read = async (): Promise<void> => {
     for (let next = await reader.read(); !next.done; next = await reader.read()) {
-      const room = OUTPUT_CAP - size;
+      const room = cap - size;
       if (next.value.byteLength > room) limit.reached = true;
       const kept = next.value.subarray(0, Math.max(room, 0));
       chunks.push(kept);
@@ -187,8 +191,9 @@ export async function runMoveProcess(
     // Nothing started, so nothing can rename.
     return { kind: "stopped" };
   }
-  const stdout = capture(child.stdout);
-  const stderr = capture(child.stderr);
+  // A revalidate-adopt helper reports its walk on stdout; every other move prints nothing there.
+  const stdout = capture(child.stdout, request.outputMaxBytes ?? OUTPUT_CAP);
+  const stderr = capture(child.stderr, OUTPUT_CAP);
   const exit = { observed: false, code: -1 };
   const exited = child.exited.then(
     (code) => {
@@ -215,6 +220,7 @@ export async function runMoveProcess(
   return {
     kind: "exited",
     code: exit.code,
+    stdout: stdout.bytes(),
     stderr: stderr.bytes(),
     outputLimitReached: stdout.limit.reached || stderr.limit.reached,
   };
@@ -231,7 +237,7 @@ export function commandMoveRunner(
   return async (request) => {
     let result: CommandResult;
     try {
-      result = await run({ ...request, outputMaxBytes: OUTPUT_CAP });
+      result = await run({ ...request, outputMaxBytes: request.outputMaxBytes ?? OUTPUT_CAP });
     } catch {
       return { kind: "unconfirmed" };
     }
@@ -239,6 +245,7 @@ export function commandMoveRunner(
     return {
       kind: "exited",
       code: result.code,
+      stdout: result.stdout,
       stderr: result.stderr,
       outputLimitReached: result.outputLimitReached,
     };

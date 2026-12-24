@@ -6,9 +6,7 @@ import { SyncLeaseInvalid, SyncQuota, SyncReject, SyncUnavailable } from "@cell/
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { checkWorkspaceLease } from "./workspace-helper-process.js";
-import { batchExit, maxBatchEntries } from "./workspace-protocol.js";
-
-export const inspectionOutputMaxBytes = 32 * 1024 * 1024;
+import { batchExit, inspectionOutputMaxBytes, maxBatchEntries } from "./workspace-protocol.js";
 
 function validPath(path: unknown): path is string {
   return SyncPlanResponseSchema.shape.remove.safeParse([path]).success;

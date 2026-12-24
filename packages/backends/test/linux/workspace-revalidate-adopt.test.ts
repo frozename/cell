@@ -285,3 +285,28 @@ test.each<[string, Partial<CommandResult>, unknown]>([
     await cleanup(state.root);
   }
 });
+
+// Kills: renaming a slot-layout donor in one launch, which would move its tree across a
+// project-quota boundary, instead of revalidating it and transferring its binding in place.
+test("a slot-layout donor is revalidated, then adopted by its binding transfer", async () => {
+  const state = await harness({ workspaceSlots: ["slot-0", "slot-1"], workspaceSync: true });
+  try {
+    for (const slot of ["slot-0", "slot-1"])
+      await mkdir(join(state.root, "workspaces", slot), { recursive: true });
+    await state.backend.createWorkspace("donor", "slot-0");
+    await writeFile(state.argvLog, "");
+    expect(
+      await state.backend.revalidateAndAdoptWorkspaceTree(request(), "taker", "slot-1"),
+    ).toEqual({
+      kind: "adopted",
+      verdict: { verdict: "clean", manifest: [] },
+      workspaceRoot: join(state.root, "workspaces", "slot-0", "workspace"),
+    });
+    const log = await readFile(state.argvLog, "utf8");
+    expect(log).toContain("\nrevalidate\n");
+    expect(log).not.toContain("revalidate-adopt");
+    expect(await state.backend.measureWorkspaceTree("taker")).toBeDefined();
+  } finally {
+    await cleanup(state.root);
+  }
+});
