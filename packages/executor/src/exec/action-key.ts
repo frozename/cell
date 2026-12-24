@@ -21,6 +21,8 @@ export interface ActionDependencyView {
   readonly namespace: string;
   /** Lowercase hex sha256 prepare cache key, covering the lockfile, patches and registry. */
   readonly cacheKey: string;
+  /** Lowercase hex sha256 of the filled tree's manifest, as the cache store recorded it. */
+  readonly manifestSha256: string;
   readonly members: readonly string[];
 }
 

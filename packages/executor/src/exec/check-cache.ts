@@ -178,7 +178,9 @@ function dependencyView(options: ExecOptions): ActionDependencyView | null | und
   if (dependencies === undefined) return null;
   try {
     const views = dependencies.currentViews();
-    return views === null ? null : { ...views, members: [...views.members] };
+    return views === null
+      ? null
+      : { ...views, manifestSha256: views.manifestSha256 ?? "", members: [...views.members] };
   } catch {
     return undefined;
   }

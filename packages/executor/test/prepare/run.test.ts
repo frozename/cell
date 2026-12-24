@@ -40,6 +40,24 @@ test("a permitted miss suspends, fills, records, exposes and registers the view 
   expect(store.views.get(ctx.leaseId)).toEqual({ ...tuple, members: memberPaths });
 });
 
+// Kills: exposing a warm view without the manifest digest the store recorded for its entry.
+test("a warm hit exposes the view with the manifest digest the store recorded", async () => {
+  const { preparer, ctx, store, tuple, views } = scenario();
+  const recorded = { ...stored, manifestSha256: "d".repeat(64) };
+  store.recordEntry(tuple, recorded, 0);
+  await runPrepare({ ...ctx, prepareNetwork: "none" });
+  expect(preparer.exposed).toEqual([{ ...views, manifestSha256: recorded.manifestSha256 }]);
+});
+
+// Kills: exposing a filled view without the manifest digest the fill recorded.
+test("a fill exposes the view with the manifest digest it recorded", async () => {
+  const { preparer, ctx, store, tuple, views } = scenario();
+  preparer.outcome = { ...built, manifestSha256: "f".repeat(64) };
+  await runPrepare(ctx);
+  expect(store.entry(tuple)).toEqual({ ...stored, manifestSha256: "f".repeat(64) });
+  expect(preparer.exposed).toEqual([{ ...views, manifestSha256: "f".repeat(64) }]);
+});
+
 const disabled = [
   { prepareNetwork: "none", fetchPermitted: true, kind: "check" },
   { prepareNetwork: "registry", fetchPermitted: false, kind: "check" },

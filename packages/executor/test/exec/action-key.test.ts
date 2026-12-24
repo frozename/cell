@@ -19,16 +19,21 @@ const base: ActionKeyInputs = {
   dependencies: null,
 };
 
-const view = { namespace: "ns", cacheKey: "e".repeat(64), members: ["packages/a", "packages/b"] };
+const view = {
+  namespace: "ns",
+  cacheKey: "e".repeat(64),
+  manifestSha256: "c".repeat(64),
+  members: ["packages/a", "packages/b"],
+};
 
 function keyOf(overrides: Partial<ActionKeyInputs>): string | undefined {
   return deriveActionKey({ ...base, ...overrides });
 }
 
 // Kills: a changed domain tag, version, field order or framing that does not bump the key version.
-test("the v1 action key is pinned", () => {
+test("the v2 action key is pinned", () => {
   expect(deriveActionKey(base)).toBe(
-    "e9441b8a15fc912734438c8a10821c3af2c066d3d3eca7490bfdde10e9af4bb0",
+    "1a7bf298c30983e9844aafecb7398f4c65f2092e9bdf65bfdb84bde36ef4ce6c",
   );
 });
 
@@ -61,6 +66,14 @@ test.each<[string, Partial<ActionKeyInputs>]>([
   expect(key).not.toBe(deriveActionKey(base));
 });
 
+// Kills: keying the dependency view by its prepare inputs alone, so a refill that recorded different
+// content under the same prepare key reuses a pass recorded against the earlier fill.
+test("a different recorded manifest under the same prepare key gives a different key", () => {
+  const refilled = keyOf({ dependencies: { ...view, manifestSha256: "f".repeat(64) } });
+  expect(refilled).toMatch(/^[0-9a-f]{64}$/);
+  expect(refilled).not.toBe(keyOf({ dependencies: view }));
+});
+
 // Kills: hashing the environment in insertion order instead of a canonical order.
 test("environment order does not change the key", () => {
   expect(keyOf({ env: { LANG: "C", MODE: "ci" } })).toBe(deriveActionKey(base));
@@ -84,7 +97,7 @@ test.each<[string, Partial<ActionKeyInputs>, Partial<ActionKeyInputs>]>([
   ],
   [
     "empty view against no view",
-    { dependencies: { namespace: "", cacheKey: "e".repeat(64), members: [] } },
+    { dependencies: { ...view, namespace: "", members: [] } },
     { dependencies: null },
   ],
 ])("%s is unambiguous", (_name, left, right) => {
@@ -102,6 +115,11 @@ test.each<[string, Partial<ActionKeyInputs>]>([
   ["empty arch", { toolchain: { ...base.toolchain, arch: "" } }],
   ["empty scope", { scope: "" }],
   ["malformed dependency cache key", { dependencies: { ...view, cacheKey: "E".repeat(64) } }],
+  ["empty dependency manifest digest", { dependencies: { ...view, manifestSha256: "" } }],
+  [
+    "malformed dependency manifest digest",
+    { dependencies: { ...view, manifestSha256: "C".repeat(64) } },
+  ],
   ["non-finite limit", { limits: { ...base.limits, memGiB: Number.NaN } }],
 ])("%s gives no key", (_name, overrides) => {
   expect(keyOf(overrides)).toBeUndefined();
