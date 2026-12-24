@@ -9,6 +9,7 @@ import type {
 } from "./fetch-unit.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { ReapTimer, ReapTimings } from "./reap-timings.js";
+import type { RuntimeDialect } from "./runtime-dialect.js";
 import type { ScratchOutcome } from "./scratch-check.js";
 import type { LeaseTeardown } from "./teardown.js";
 import type { CreateUnitArgs, InvocationStopResult } from "./types.js";
@@ -36,6 +37,8 @@ export type RemovalResult =
 interface ContainerLifecycleDependencies {
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  /** The container engine's argv and failure mapping; Podman's when absent. */
+  readonly dialect?: RuntimeDialect | undefined;
   readonly invocationBoundary?: InvocationBoundary;
   readonly dependencyRoot: string;
   readonly cgroupParentSlice: string | undefined;
