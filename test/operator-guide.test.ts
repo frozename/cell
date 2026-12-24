@@ -49,6 +49,7 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   workspaceReuseStorage: SERVICE,
   onWorkspaceAdopt: SERVICE,
   contentStore: SERVICE,
+  contentCollectIntervalS: SERVICE,
   execTimings: SERVICE,
   gitIn: SERVICE,
   monotonicMs: SERVICE,

@@ -524,6 +524,7 @@ export class WorkspaceSync {
     signal: AbortSignal,
   ): Promise<number> {
     this.busy = true;
+    const idle = this.content?.busy();
     try {
       // Without supplied files nothing is awaited, so the default path is unchanged.
       const supplied =
@@ -548,6 +549,7 @@ export class WorkspaceSync {
       throw error;
     } finally {
       plan.pin?.release();
+      idle?.();
       this.ids.delete(plan.response.planId);
       this.current = undefined;
       this.busy = false;

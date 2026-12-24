@@ -103,6 +103,7 @@ export class ClientContentStore {
   private readonly root: string;
   private readonly files: ContentFiles;
   private readonly maxBytes: number | undefined;
+  private busyWindows = 0;
 
   private constructor(
     db: Database,
@@ -581,22 +582,48 @@ export class ClientContentStore {
     return data;
   }
 
+  /** Open a sync apply's busy window; the returned call closes it and is idempotent. */
+  busyWindow(): () => void {
+    this.busyWindows += 1;
+    let open = true;
+    return (): void => {
+      if (!open) return;
+      open = false;
+      this.busyWindows -= 1;
+    };
+  }
+
   /**
-   * Delete every blob no holder references. The decision is one transaction that unindexes the
-   * blobs and records their files for unlinking, so a concurrent pin sees each blob either held
-   * or absent, a concurrent upload of the same digest indexes a new file that is never unlinked,
-   * and a crash before the unlinks finish is completed by the next open.
+   * Collect as collect() does, unless a sync apply is in its busy window, in which case nothing is
+   * decided and undefined is returned. The decision is synchronous, so no window opens before it.
    */
-  async collect(): Promise<ContentCollection> {
+  async collectWhenIdle(
+    options: { readonly limit?: number } = {},
+  ): Promise<ContentCollection | undefined> {
+    if (this.busyWindows > 0) return undefined;
+    return await this.collect(options);
+  }
+
+  /**
+   * Delete every blob no holder references, or at most `limit` of them. The decision is one
+   * transaction that unindexes the blobs and records their files for unlinking, so a concurrent pin
+   * sees each blob either held or absent, a concurrent upload of the same digest indexes a new file
+   * that is never unlinked, and a crash before the unlinks finish is completed by the next open.
+   */
+  async collect(options: { readonly limit?: number } = {}): Promise<ContentCollection> {
+    const { limit } = options;
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+      throw new RangeError("Content collection limit must be a positive safe integer");
+    }
     const doomed = immediate(this.db, () => {
       const rows = this.db
-        .query<{ namespace: string; size: number; file: string }, []>(
+        .query<{ namespace: string; size: number; file: string }, [number]>(
           `SELECT b.namespace, b.size, b.file FROM content_blobs b
            WHERE NOT EXISTS (
              SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
-           )`,
+           ) LIMIT ?`,
         )
-        .all();
+        .all(limit ?? -1);
       for (const { namespace, file } of rows) {
         this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
           namespace,

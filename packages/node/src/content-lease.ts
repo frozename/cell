@@ -61,6 +61,9 @@ export function leaseContentStore(
       if (lifetime.closed) return;
       store.retain(client, kind, blobs, workspace);
     },
+    busy(): () => void {
+      return store.busyWindow();
+    },
     close(): void {
       lifetime.closed = true;
       store.releaseScope(client, kind, leaseId);

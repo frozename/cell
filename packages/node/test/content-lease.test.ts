@@ -28,3 +28,22 @@ test("an ingest that outlives its lease leaves no hold behind", async () => {
   expect(f.table("content_refs")).toEqual([]);
   expect((await f.store.collect()).removed).toBeGreaterThan(0);
 });
+
+// Kills: automatic collection deciding while a lease's sync apply is in its busy window, or a
+// closed window that never reopens collection.
+test("idle collection waits out every open busy window", async () => {
+  await using f = await contentFixture();
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  const first = leaseContentStore(f.store, "client-a", "check", "lease-1");
+  const second = leaseContentStore(f.store, "client-b", "check", "lease-2");
+  const closeFirst = first.busy();
+  const closeSecond = second.busy();
+  expect(await f.store.collectWhenIdle()).toBeUndefined();
+  closeFirst();
+  closeFirst();
+  expect(await f.store.collectWhenIdle()).toBeUndefined();
+  expect(f.blobFiles()).toHaveLength(1);
+  closeSecond();
+  expect(await f.store.collectWhenIdle()).toEqual({ removed: 1, bytes: alpha.size });
+  expect(f.blobFiles()).toEqual([]);
+});
