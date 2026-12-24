@@ -21,8 +21,19 @@ export type EventStreamTiming = {
   readonly reconnectDelayMs: number;
 };
 
-type Outcome = "return" | "dropped" | "aborted";
+type Outcome = "return" | "dropped" | "idle" | "aborted";
 type Session = { lastId: string | undefined; failures: number };
+// Per connection: whether `connected` arrived, and whether the idle timer is what ended it.
+type Liveness = { opened: boolean; idled: boolean };
+
+// A transport-class tRPC error: the node answered but asks to be tried again later.
+class Transient extends Error {
+  override readonly name = "Transient";
+}
+
+function classified(reason: DeferError["reason"]): Error {
+  return reason === "transport" ? new Transient() : new DeferError(reason);
+}
 type Connection = {
   readonly node: ClientNode;
   readonly timing: EventStreamTiming;
@@ -63,7 +74,8 @@ function step(frame: SseFrame): SandboxEvent | "ping" | "return" {
       if (frame.id !== undefined || frame.data !== "") throw new DeferError("transport");
       return frame.event;
     case "serialized-error":
-      throw new DeferError(frame.id === undefined ? errorReason(decoded(frame.data)) : "transport");
+      if (frame.id !== undefined) throw new DeferError("transport");
+      throw classified(errorReason(decoded(frame.data)));
     default:
       throw new DeferError("transport");
   }
@@ -105,8 +117,11 @@ async function open(connection: Connection, signal: AbortSignal): Promise<Respon
   });
   const type = response.headers.get("content-type") ?? "";
   if (response.status !== 200 || !/^text\/event-stream\s*(?:;|$)/i.test(type)) {
-    // A tRPC error envelope classifies itself; any other reply is a protocol failure.
-    await responseData(response);
+    // A tRPC error envelope classifies itself, and a transport-class one is retried like a drop.
+    // A successful result on a non-stream reply is a protocol failure.
+    await responseData(response).catch((error: unknown) => {
+      throw error instanceof DeferError ? classified(error.reason) : error;
+    });
     throw new DeferError("transport");
   }
   return response;
@@ -115,19 +130,19 @@ async function open(connection: Connection, signal: AbortSignal): Promise<Respon
 async function* frames(
   connection: Connection,
   body: ReadableStream<Uint8Array>,
-  drop: () => void,
+  liveness: Liveness,
+  idle: () => void,
 ): AsyncGenerator<SandboxEvent, Outcome, undefined> {
   const { timing, session } = connection;
-  let opened = false;
   for await (const frame of sseFrames(
-    bodyChunks(body, timing.idleTimeoutMs, drop),
+    bodyChunks(body, timing.idleTimeoutMs, idle),
     timing.maxEventBytes,
   )) {
     // Frames decoded from one chunk arrive without another read, so the abort is checked per frame.
     if (connection.signal?.aborted === true) return "aborted";
-    if (!opened) {
+    if (!liveness.opened) {
       requireConnected(frame);
-      opened = true;
+      liveness.opened = true;
       continue;
     }
     const next = step(frame);
@@ -145,6 +160,11 @@ async function* connect(connection: Connection): AsyncGenerator<SandboxEvent, Ou
   const drop = (): void => {
     local.abort();
   };
+  const liveness: Liveness = { opened: false, idled: false };
+  const idle = (): void => {
+    liveness.idled = true;
+    local.abort();
+  };
   const signal =
     connection.signal === undefined
       ? local.signal
@@ -154,11 +174,12 @@ async function* connect(connection: Connection): AsyncGenerator<SandboxEvent, Ou
     const response = await open(connection, signal);
     clearTimeout(deadline);
     if (response.body === null) return "dropped";
-    return yield* frames(connection, response.body, drop);
+    return yield* frames(connection, response.body, liveness, idle);
   } catch (error: unknown) {
     if (connection.signal?.aborted === true) return "aborted";
     if (error instanceof DeferError) throw error;
-    return "dropped";
+    // Silence on an established subscription is normal: `ping` is optional in the profile.
+    return liveness.opened && liveness.idled ? "idle" : "dropped";
   } finally {
     clearTimeout(deadline);
     local.abort();
@@ -181,9 +202,12 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
  * Follow `sandbox.events`, reconnecting with `Last-Event-ID` after a dropped connection. Before
  * the first event is accepted the reconnect carries the caller's `lastEventId`; with no cursor at
  * all the node starts again at its current tail, so events written during that gap are missed. A
- * dropped connection is a network failure, an idle stream or an end without `return`; protocol
- * and authorization failures end the iteration with a DeferError and are never retried. Up to
- * `reconnectAttempts` consecutive reconnects are made; each data or ping frame resets the count.
+ * dropped connection is a network failure, an end without `return`, a stream silent before its
+ * `connected` frame, or a transport-class tRPC error (an HTTP envelope or a `serialized-error`).
+ * Up to `reconnectAttempts` consecutive reconnects are made after drops; each data or ping frame
+ * resets the count. An established stream that stays silent for `idleTimeoutMs` is reconnected
+ * without counting against the limit. Protocol, authorization and contract failures end the
+ * iteration with a DeferError and are never retried.
  */
 export async function* followEvents(
   node: ClientNode,
@@ -200,9 +224,15 @@ export async function* followEvents(
   };
   while (signal?.aborted !== true) {
     const outcome = yield* connect(connection);
-    if (outcome !== "dropped") return;
-    if (connection.session.failures >= timing.reconnectAttempts) throw new DeferError("transport");
-    connection.session.failures++;
+    if (outcome === "idle") {
+      connection.session.failures = 0;
+    } else {
+      if (outcome !== "dropped") return;
+      if (connection.session.failures >= timing.reconnectAttempts) {
+        throw new DeferError("transport");
+      }
+      connection.session.failures++;
+    }
     await pause(timing.reconnectDelayMs, signal);
   }
 }

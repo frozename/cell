@@ -30,7 +30,10 @@ export type ControlClientOptions = {
   readonly maxEventBytes?: number;
   /** An event stream silent for this long is dropped and resumed, in milliseconds (default 120000). */
   readonly idleTimeoutMs?: number;
-  /** Consecutive reconnects after a dropped event stream before failing (default 3, 0 disables). */
+  /**
+   * Consecutive reconnects after a dropped event stream before failing (default 3, 0 disables).
+   * Reconnecting an established stream that went idle does not count.
+   */
   readonly reconnectAttempts?: number;
   /** Wait before each reconnect, in milliseconds (default 1000). */
   readonly reconnectDelayMs?: number;

@@ -323,6 +323,25 @@ test("a quiet stream outlasting the reconnect budget keeps following", async () 
   }
 });
 
+// Kills: charging the reconnect after an idle established stream to reconnectAttempts.
+test("an idle established stream reconnects even with reconnectAttempts 0", async () => {
+  const hold = new AbortController();
+  const event = released("e1");
+  try {
+    await eventsWith(
+      (_request, index) =>
+        index === 0 ? sse([connected], hold.signal) : sse([connected, message(event), ended]),
+      async (node, seen) => {
+        const options = { ...fast, idleTimeoutMs: 100, reconnectAttempts: 0 };
+        expect(await collect(node, options)).toEqual([event]);
+        expect(seen).toHaveLength(2);
+      },
+    );
+  } finally {
+    hold.abort();
+  }
+});
+
 // Kills: treating a silent stream that never sent connected as healthy.
 test("a stream silent before connected still counts against reconnectAttempts", async () => {
   const hold = new AbortController();
