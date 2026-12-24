@@ -1,5 +1,6 @@
 export * from "./archive-writer.js";
 export {
+  type ClassRequirements,
   type ClassSample,
   type ClassSelection,
   type ClassSelectionInput,
