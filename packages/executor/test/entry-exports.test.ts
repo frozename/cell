@@ -33,6 +33,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "readEnv",
     "registryIdentity",
     "resolveRoot",
+    "revalidateThenAdopt",
     "revalidateWorkspaceTree",
     "runCachedCheck",
     "runPrepare",

@@ -1,6 +1,7 @@
 import type { Flavour, ManifestEntry } from "@cell/contract";
 import type {
   IsolationBackend,
+  WorkspaceAdoptionAttempt,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceStorageBudget,
@@ -9,7 +10,7 @@ import type {
   WorkspaceUnprovenReason,
 } from "@cell/executor";
 
-import { isAdoptionPreChange, isMoveUnsettled } from "@cell/executor";
+import { isAdoptionPreChange, isMoveUnsettled, WorkspaceMoveUnsettled } from "@cell/executor";
 
 import type { ControlUnitLease } from "../control-plane/types.js";
 import type { LeaseStore } from "../lease-store.js";
@@ -68,6 +69,9 @@ type ReuseBackend = Pick<
   readonly revalidateWorkspace?: (
     request: WorkspaceRevalidationRequest,
   ) => Promise<WorkspaceRevalidation | undefined>;
+  readonly revalidateAndAdoptWorkspaceTree?: NonNullable<
+    IsolationBackend["revalidateAndAdoptWorkspaceTree"]
+  >;
 };
 
 export type WorkspaceAdoptDeps = {
@@ -106,7 +110,8 @@ type AdoptionBackend = Required<
     | "removeQuarantinedTree"
     | "sweepWorkspaceStage"
   >
->;
+> &
+  Pick<ReuseBackend, "revalidateAndAdoptWorkspaceTree">;
 type WorkspaceCommitter = NonNullable<WorkspaceAdoptDeps["workspaces"]>;
 type ReuseClaim = NonNullable<ReturnType<WorkspaceReuseStore["claimForReuse"]>>;
 type EmitAdoption = (
@@ -168,7 +173,14 @@ export async function provisionFresh(
   return { workspaceRoot, origin: "fresh" };
 }
 
-function verdictLabel(verdict: WorkspaceRevalidation): WorkspaceAdoptVerdict {
+function verdictLabel(verdict: WorkspaceRevalidation): WorkspaceAdoptVerdict;
+function verdictLabel(
+  verdict: WorkspaceRevalidation | undefined,
+): WorkspaceAdoptVerdict | undefined;
+function verdictLabel(
+  verdict: WorkspaceRevalidation | undefined,
+): WorkspaceAdoptVerdict | undefined {
+  if (verdict === undefined) return undefined;
   switch (verdict.verdict) {
     case "clean":
     case "drift":
@@ -327,13 +339,14 @@ function recordOverQuota(
  * A donor measured over budget within the cache window is skipped without
  * another tree walk; the cached size is checked against the current budget, so
  * a larger budget falls through to a fresh measurement before any adoption.
+ * Undefined means no budget rejects the donor and it goes on to revalidation.
  */
-async function donorVerdict(
+async function donorBudget(
   deps: WorkspaceAdoptDeps,
   backend: AdoptionBackend,
   reuseStore: WorkspaceReuseStore,
   donorId: string,
-): Promise<WorkspaceRevalidation | "over-quota"> {
+): Promise<SuspectVerdict | "over-quota" | undefined> {
   const remaining = deps.workspaceStorageRemaining?.();
   if (overBudget(reuseStore.recentDonorUsage(donorId), remaining)) return "over-quota";
   // Without a budget no size can reject the donor, and a missing tree fails the revalidation
@@ -350,14 +363,29 @@ async function donorVerdict(
       return { verdict: "unproven", reason: "inspector-failed" };
     }
   }
+  return undefined;
+}
+
+// Only the member views the donor recorded at its end may leave an empty
+// <member>/node_modules mountpoint behind; the root view is always managed.
+function donorRequest(
+  reuseStore: WorkspaceReuseStore,
+  donorId: string,
+): WorkspaceRevalidationRequest {
+  return {
+    leaseId: donorId,
+    manifest: reuseStore.donorManifest(donorId),
+    managedViews: reuseStore.donorViews(donorId),
+  };
+}
+
+async function revalidateDonor(
+  backend: AdoptionBackend,
+  reuseStore: WorkspaceReuseStore,
+  donorId: string,
+): Promise<WorkspaceRevalidation> {
   try {
-    // Only the member views the donor recorded at its end may leave an empty
-    // <member>/node_modules mountpoint behind; the root view is always managed.
-    const verdict = await backend.revalidateWorkspace({
-      leaseId: donorId,
-      manifest: reuseStore.donorManifest(donorId),
-      managedViews: reuseStore.donorViews(donorId),
-    });
+    const verdict = await backend.revalidateWorkspace(donorRequest(reuseStore, donorId));
     return verdict ?? { verdict: "unproven", reason: "inspector-failed" };
   } catch {
     return { verdict: "unproven", reason: "inspector-failed" };
@@ -417,7 +445,7 @@ type Adoption = {
  */
 async function recoverFailedAdopt(
   { deps, backend, reuseStore, leaseId, slot, donorId, emit }: Adoption,
-  verdict: ReusableVerdict,
+  verdict: ReusableVerdict | undefined,
   unsettled: boolean,
 ): Promise<Provisioned | undefined> {
   const target = unsettled ? "unknown" : await locate(() => backend.measureWorkspaceTree(leaseId));
@@ -441,12 +469,29 @@ function restoredManifest(verdict: ReusableVerdict): readonly ManifestEntry[] {
   return verdict.verdict === "drift" && (verdict.stale?.length ?? 0) > 0 ? [] : verdict.manifest;
 }
 
+async function failedAdoption(
+  adoption: Adoption,
+  verdict: ReusableVerdict | undefined,
+  error: unknown,
+): Promise<Provisioned | undefined> {
+  const { deps, reuseStore, leaseId, slot, donorId, emit } = adoption;
+  if (isAdoptionPreChange(error)) {
+    // An in-place adoption refused before any change: no binding, tree, or rename was
+    // touched, and no helper is left that could touch them. The donor keeps its claim
+    // released untainted and its normal non-reuse path; this lease provisions fresh.
+    reuseStore.releaseClaim(donorId, leaseId, { tainted: false });
+    emit("fallback-fresh", donorId, verdictLabel(verdict));
+    return await provisionFresh(deps, leaseId, slot);
+  }
+  return await recoverFailedAdopt(adoption, verdict, isMoveUnsettled(error));
+}
+
 async function adoptValidatedDonor(
   adoption: Adoption,
   verdict: ReusableVerdict,
   fence: number,
 ): Promise<Provisioned | undefined> {
-  const { deps, backend, reuseStore, workspaces, leaseId, slot, limits, donorId, emit } = adoption;
+  const { deps, backend, reuseStore, leaseId, slot, limits, donorId } = adoption;
   deps.setOwned(leaseId, false);
   let workspaceRoot: string;
   try {
@@ -454,16 +499,19 @@ async function adoptValidatedDonor(
       backend.adoptWorkspaceTree(donorId, leaseId, slot, limits),
     );
   } catch (error) {
-    if (isAdoptionPreChange(error)) {
-      // An in-place adoption refused before any change: no binding, tree, or rename was
-      // touched, and no helper is left that could touch them. The donor keeps its claim
-      // released untainted and its normal non-reuse path; this lease provisions fresh.
-      reuseStore.releaseClaim(donorId, leaseId, { tainted: false });
-      emit("fallback-fresh", donorId, verdictLabel(verdict));
-      return await provisionFresh(deps, leaseId, slot);
-    }
-    return await recoverFailedAdopt(adoption, verdict, isMoveUnsettled(error));
+    return await failedAdoption(adoption, verdict, error);
   }
+  return await bindAdopted(adoption, verdict, fence, workspaceRoot);
+}
+
+/** The adoption landed: the tree is bound to this lease, or quarantined if its fence moved. */
+async function bindAdopted(
+  adoption: Adoption,
+  verdict: ReusableVerdict,
+  fence: number,
+  workspaceRoot: string,
+): Promise<Provisioned | undefined> {
+  const { deps, backend, reuseStore, workspaces, leaseId, slot, donorId, emit } = adoption;
   // The backend's adoption swept the donor's stage residue and publish marker by the donor key
   // with the rename; anything it left is swept by the stale-claim pass before settling.
   reuseStore.markAdopted(donorId, leaseId);
@@ -496,12 +544,81 @@ type Prepared =
       readonly verdict?: WorkspaceRevalidation;
     }
   | { readonly kind: "suspect"; readonly verdict: SuspectVerdict }
-  | { readonly kind: "adopt"; readonly verdict: ReusableVerdict; readonly fence: number };
+  | { readonly kind: "adopt"; readonly verdict: ReusableVerdict; readonly fence: number }
+  | {
+      readonly kind: "attempted";
+      readonly attempt: Exclude<WorkspaceAdoptionAttempt, { readonly kind: "refused" }>;
+      readonly fence: number;
+    };
+
+type OneStepBackend = AdoptionBackend &
+  Required<Pick<ReuseBackend, "revalidateAndAdoptWorkspaceTree">>;
+
+function offersOneStep(backend: AdoptionBackend): backend is OneStepBackend {
+  return backend.revalidateAndAdoptWorkspaceTree !== undefined;
+}
+
+/** An unsettled attempt, rethrown through reservedMove so that its names stay reserved. */
+class UnsettledAttempt extends WorkspaceMoveUnsettled {
+  readonly attempt: WorkspaceAdoptionAttempt;
+
+  constructor(attempt: WorkspaceAdoptionAttempt) {
+    super("workspace adoption helper exit could not be confirmed");
+    this.attempt = attempt;
+  }
+}
+
+/**
+ * Run the one-step adoption with both names reserved, since it may rename. The reservation
+ * outlives an attempt whose helper exit was never confirmed, exactly as for a separate adopt.
+ * A step that rejects may have renamed too, so it is a failed attempt, never a refusal.
+ */
+async function reservedAttempt(
+  reuseStore: WorkspaceReuseStore,
+  ids: readonly string[],
+  step: () => Promise<WorkspaceAdoptionAttempt>,
+): Promise<WorkspaceAdoptionAttempt> {
+  try {
+    return await reservedMove(reuseStore, ids, async () => {
+      const attempt = await step();
+      if (attempt.kind === "failed" && isMoveUnsettled(attempt.error))
+        throw new UnsettledAttempt(attempt);
+      return attempt;
+    });
+  } catch (error) {
+    return error instanceof UnsettledAttempt ? error.attempt : { kind: "failed", error };
+  }
+}
+
+/**
+ * Revalidate and adopt in the backend's one step. A refusal moved nothing and is handled as
+ * the separate revalidation's suspect verdict; anything else may have renamed and is settled
+ * after the claim, exactly as a separate adopt is.
+ */
+async function attemptAdoption(
+  adoption: Adoption,
+  backend: OneStepBackend,
+  fence: number,
+  evidence: DonorEvidence,
+): Promise<Prepared> {
+  const { deps, reuseStore, leaseId, slot, limits, donorId } = adoption;
+  const request = donorRequest(reuseStore, donorId);
+  deps.setOwned(leaseId, false);
+  const attempt = await reservedAttempt(reuseStore, [donorId, leaseId], () =>
+    backend.revalidateAndAdoptWorkspaceTree(request, leaseId, slot, limits),
+  );
+  if (attempt.kind !== "refused") return { kind: "attempted", attempt, fence };
+  evidence.suspect = true;
+  reuseStore.taintClaim(donorId, leaseId);
+  return { kind: "suspect", verdict: attempt.verdict };
+}
 
 // Everything between the claim and the first rename. Each exit that does not
 // rename releases the claim, so a donor is never left pointing at this lease.
 // Only donor-side evidence (a suspect verdict) taints it; a failure on the
-// adopter's side releases it untainted with its manifest hint kept.
+// adopter's side releases it untainted with its manifest hint kept. The one-step
+// adoption is the exception that may rename here: it never throws once its step has
+// run, so a throw that reaches the caller still proves nothing moved.
 async function prepareAdoption(adoption: Adoption, evidence: DonorEvidence): Promise<Prepared> {
   const { deps, backend, reuseStore, workspaces, leaseId, donorId } = adoption;
   const release = (tainted: boolean): void => {
@@ -512,12 +629,16 @@ async function prepareAdoption(adoption: Adoption, evidence: DonorEvidence): Pro
     release(false);
     return { kind: "done", outcome: "fallback-fresh" };
   }
-  const verdict = await donorVerdict(deps, backend, reuseStore, donorId);
-  if (verdict !== "over-quota") evidence.suspect = suspect(verdict);
-  if (verdict === "over-quota") {
+  const budget = await donorBudget(deps, backend, reuseStore, donorId);
+  if (budget === "over-quota") {
     release(false);
     return { kind: "done", outcome: "skipped:over-quota" };
   }
+  // Revalidate-only never renames, so it keeps the separate revalidation.
+  if (budget === undefined && deps.reuse !== "revalidate-only" && offersOneStep(backend))
+    return await attemptAdoption(adoption, backend, fence, evidence);
+  const verdict = budget ?? (await revalidateDonor(backend, reuseStore, donorId));
+  evidence.suspect = suspect(verdict);
   if (deps.reuse === "revalidate-only") {
     release(suspect(verdict));
     return { kind: "done", outcome: "skipped:revalidate-only", verdict };
@@ -579,16 +700,21 @@ export async function provisionWithReuse(
   }
   switch (prepared.kind) {
     case "done":
-      emit(
-        prepared.outcome,
-        donorId,
-        prepared.verdict === undefined ? undefined : verdictLabel(prepared.verdict),
-      );
+      emit(prepared.outcome, donorId, verdictLabel(prepared.verdict));
       return await fresh();
     case "suspect":
       await rejectSuspectDonor(backend, reuseStore, leaseId, donorId, prepared.verdict, emit);
       return await fresh();
     case "adopt":
       return await adoptValidatedDonor(adoption, prepared.verdict, prepared.fence);
+    case "attempted":
+      return prepared.attempt.kind === "adopted"
+        ? await bindAdopted(
+            adoption,
+            prepared.attempt.verdict,
+            prepared.fence,
+            prepared.attempt.workspaceRoot,
+          )
+        : await failedAdoption(adoption, prepared.attempt.verdict, prepared.attempt.error);
   }
 }

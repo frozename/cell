@@ -4,6 +4,7 @@ import type {
   IsolationExit,
   IsolationUnit,
   RevalidationRow,
+  WorkspaceAdoptionAttempt,
   WorkspaceApplier,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
@@ -12,7 +13,7 @@ import type {
 import type { BigIntStats } from "node:fs";
 
 import { protectedComponent } from "@cell/backends";
-import { revalidateWorkspaceTree } from "@cell/executor";
+import { revalidateThenAdopt, revalidateWorkspaceTree } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
@@ -152,6 +153,37 @@ export function fakeBackend(options: FakeOptions = {}): {
   const pendingPublish = (): Promise<boolean> => Promise.resolve(false);
   const root = options.disk === true ? options.workspaceRoot : undefined;
   const trees = root === undefined ? undefined : diskTrees(root);
+  const revalidate = async (
+    request: WorkspaceRevalidationRequest,
+  ): Promise<WorkspaceRevalidation> => {
+    const root = options.workspaceRoot;
+    if (root === undefined) return { verdict: "unproven", reason: "inspector-failed" };
+    try {
+      if (await pendingPublish()) return { verdict: "unproven", reason: "publish-pending" };
+    } catch {
+      return { verdict: "unproven", reason: "publish-pending" };
+    }
+    const rows: RevalidationRow[] = [];
+    try {
+      await walkRows(join(root, request.leaseId), "", rows);
+    } catch {
+      return { verdict: "unproven", reason: "inspector-failed" };
+    }
+    return revalidateWorkspaceTree(
+      rows,
+      request.manifest,
+      request.managedViews,
+      protectedComponent,
+    );
+  };
+  const adopt = async (donorId: string, newLeaseId: string): Promise<string> => {
+    if (!workspaces.has(donorId) || workspaces.has(newLeaseId))
+      throw new Error("workspace adoption refused");
+    await trees?.adopt(donorId, newLeaseId);
+    workspaces.delete(donorId);
+    workspaces.add(newLeaseId);
+    return "/workspace/" + newLeaseId;
+  };
   return {
     workspaces,
     quarantined,
@@ -180,37 +212,13 @@ export function fakeBackend(options: FakeOptions = {}): {
         await trees?.remove(id);
         workspaces.delete(id);
       },
-      async revalidateWorkspace(
-        request: WorkspaceRevalidationRequest,
-      ): Promise<WorkspaceRevalidation> {
-        const root = options.workspaceRoot;
-        if (root === undefined) return { verdict: "unproven", reason: "inspector-failed" };
-        try {
-          if (await pendingPublish()) return { verdict: "unproven", reason: "publish-pending" };
-        } catch {
-          return { verdict: "unproven", reason: "publish-pending" };
-        }
-        const rows: RevalidationRow[] = [];
-        try {
-          await walkRows(join(root, request.leaseId), "", rows);
-        } catch {
-          return { verdict: "unproven", reason: "inspector-failed" };
-        }
-        return revalidateWorkspaceTree(
-          rows,
-          request.manifest,
-          request.managedViews,
-          protectedComponent,
-        );
-      },
-      async adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
-        if (!workspaces.has(donorId) || workspaces.has(newLeaseId))
-          throw new Error("workspace adoption refused");
-        await trees?.adopt(donorId, newLeaseId);
-        workspaces.delete(donorId);
-        workspaces.add(newLeaseId);
-        return "/workspace/" + newLeaseId;
-      },
+      revalidateWorkspace: revalidate,
+      adoptWorkspaceTree: adopt,
+      revalidateAndAdoptWorkspaceTree: (request, newLeaseId): Promise<WorkspaceAdoptionAttempt> =>
+        revalidateThenAdopt(
+          () => revalidate(request),
+          () => adopt(request.leaseId, newLeaseId),
+        ),
       async quarantineWorkspaceTree(id): Promise<void> {
         if (!workspaces.has(id)) throw new Error("no such workspace");
         await trees?.quarantine(id);

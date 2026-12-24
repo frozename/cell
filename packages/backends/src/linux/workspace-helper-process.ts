@@ -51,6 +51,7 @@ export function helperArguments(
     | "remove-tree"
     | "adopt-tree"
     | "quarantine-tree"
+    | "revalidate-adopt"
     | "inspect"
     | "revalidate",
   path: string,
@@ -66,13 +67,14 @@ export function helperArguments(
    */
   targetParent?: string,
 ): string[] {
-  if (action === "adopt-tree" && targetId === undefined)
+  const adoption = action === "adopt-tree" || action === "revalidate-adopt";
+  if (adoption && targetId === undefined)
     throw new TypeError("workspace adoption needs a target lease id");
   const key = batchKey(leaseId);
   const tree =
     action === "measure-tree" || action === "remove-tree" || action === "quarantine-tree";
   const args = [path, key, ...(tree ? [treeName ?? leaseId] : [])];
-  if (action === "adopt-tree") args.push(treeName ?? leaseId, String(targetId));
+  if (adoption) args.push(treeName ?? leaseId, String(targetId));
   if (action === "quarantine-tree" && targetId !== undefined) args.push(targetId);
   if (action === "quarantine-tree" && targetParent !== undefined) args.push(targetParent);
   return launcher.argv("workspace", action, args);

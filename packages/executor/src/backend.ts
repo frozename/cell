@@ -11,6 +11,25 @@ export interface BackendProbe {
   readonly detail: string;
 }
 
+export type ReusableRevalidation = Extract<
+  WorkspaceRevalidation,
+  { readonly verdict: "clean" } | { readonly verdict: "drift" }
+>;
+export type SuspectRevalidation = Extract<
+  WorkspaceRevalidation,
+  { readonly verdict: "tainted" } | { readonly verdict: "unproven" }
+>;
+
+/** The outcome of one revalidate-and-adopt step; see revalidateAndAdoptWorkspaceTree. */
+export type WorkspaceAdoptionAttempt =
+  | { readonly kind: "refused"; readonly verdict: SuspectRevalidation }
+  | {
+      readonly kind: "adopted";
+      readonly verdict: ReusableRevalidation;
+      readonly workspaceRoot: string;
+    }
+  | { readonly kind: "failed"; readonly verdict?: ReusableRevalidation; readonly error: unknown };
+
 export interface WorkspaceTreeUsage {
   readonly bytes: number;
   readonly inodes: number;
@@ -93,6 +112,24 @@ export interface IsolationBackend {
     limits?: Resources,
   ): Promise<string>;
   /**
+   * Optional: revalidateWorkspace and adoptWorkspaceTree as one step, for a backend that can
+   * walk, judge and rename the donor's tree in a single helper process. `request.leaseId` is
+   * the donor. The result is exactly what the two steps would have produced: "refused" carries
+   * the tainted or unproven verdict and proves nothing was renamed; "adopted" carries the clean
+   * or drift verdict and the adopted path; "failed" carries the adoption's own error, with the
+   * same WorkspaceMoveUnsettled and WorkspaceAdoptionPreChange meanings adoptWorkspaceTree
+   * gives it, and the verdict when the walk produced one. The rename lands only on a clean or
+   * drift verdict computed from the walk of this same call. Never rejects for a helper or
+   * content failure; a caller treats a rejection as a failed attempt whose rename may have
+   * landed. Without this method the caller runs the two steps itself.
+   */
+  revalidateAndAdoptWorkspaceTree?(
+    request: WorkspaceRevalidationRequest,
+    newLeaseId: string,
+    slot?: string,
+    limits?: Resources,
+  ): Promise<WorkspaceAdoptionAttempt>;
+  /**
    * Renames the lease's tree — wherever the backend places it — to
    * `<workspaceRoot>/.quarantine/<leaseId>`, creating `.quarantine` mode 0700
    * when missing, on the same device. Fails rather than copies on EXDEV or a
@@ -158,6 +195,25 @@ export function isAdoptionPreChange(error: unknown): boolean {
     "adoptionPreChange" in error &&
     error.adoptionPreChange === true
   );
+}
+
+/**
+ * The one-step adoption composed from the two separate steps, for a backend whose adoption
+ * cannot share the revalidation's helper process: the adoption runs only after a clean or
+ * drift verdict, and its failure is reported with that verdict instead of rejecting.
+ */
+export async function revalidateThenAdopt(
+  revalidate: () => Promise<WorkspaceRevalidation>,
+  adopt: () => Promise<string>,
+): Promise<WorkspaceAdoptionAttempt> {
+  const verdict = await revalidate();
+  if (verdict.verdict === "tainted" || verdict.verdict === "unproven")
+    return { kind: "refused", verdict };
+  try {
+    return { kind: "adopted", verdict, workspaceRoot: await adopt() };
+  } catch (error) {
+    return { kind: "failed", verdict, error };
+  }
 }
 
 /**
