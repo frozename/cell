@@ -87,13 +87,24 @@ test("regular, executable, link and nested tree rows walk in tree order", () => 
   ]);
 });
 
-// Kills: accepting a gitlink, or canonicalising a mode the way `git ls-tree` prints it.
-test.each(["160000", "100664", "100600", "120755", "040000", "40755", "644"])(
-  "raw mode %s is refused",
-  (mode) => {
-    expect(walk([[mode, "x", oid("1")]])).toBe("unsafe-entry");
-  },
-);
+// Kills: accepting a gitlink, canonicalising a mode the way `git ls-tree` prints it, or reading
+// the mode allowlist through an inherited Object.prototype key.
+test.each([
+  "160000",
+  "100664",
+  "100600",
+  "120755",
+  "040000",
+  "40755",
+  "644",
+  "constructor",
+  "__proto__",
+  "toString",
+  "hasOwnProperty",
+  "valueOf",
+])("raw mode %s is refused", (mode) => {
+  expect(walk([[mode, "x", oid("1")]])).toBe("unsafe-entry");
+});
 
 // Kills: letting a traversal, separator, control-character or protected path through.
 test.each([

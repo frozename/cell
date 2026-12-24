@@ -3,7 +3,12 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { GIT_IMPORT_ENVIRONMENT, GitBundleImporter, gitImportArgv } from "#linux-git-import";
+import {
+  GIT_IMPORT_ENVIRONMENT,
+  GIT_IMPORT_SCRIPT,
+  GitBundleImporter,
+  gitImportArgv,
+} from "#linux-git-import";
 
 import { buildCorpus, buildRoundTrip, type CorpusCase, type RoundTrip } from "./git-corpus.js";
 import { type FakePodman, fakePodman, FixtureRepo, type Format } from "./git-fixture.js";
@@ -176,6 +181,72 @@ test("a Podman failure reports unavailable", async () => {
     trip.body,
   );
   expect(result).toEqual({ ok: false, reason: "unavailable" });
+});
+
+// Kills: reading a container the kernel killed (the memory cgroup's OOM kill) as a bad bundle.
+test("a killed import is refused as a resource limit", async () => {
+  const dir = await mkdtemp(join(root, "killed-"));
+  const killed = join(dir, "podman");
+  await writeFile(killed, '#!/bin/sh\n[ "$1" = rm ] && exit 0\nexit 137\n');
+  await chmod(killed, 0o755);
+  const trip = trips.get("sha1");
+  if (trip === undefined) throw new Error("missing round trip");
+  const result = await new GitBundleImporter({ podman: [killed], podmanEnv: {}, image }).import(
+    trip.head,
+    trip.body,
+  );
+  expect(result).toEqual({ ok: false, reason: "resource-limit" });
+});
+
+// Kills: a pipeline whose status is only the last command's, so a failed rev-list is ignored.
+test("the import script fails when rev-list fails", async () => {
+  const dir = await mkdtemp(join(root, "revlist-"));
+  const bin = join(dir, "bin");
+  const work = join(dir, "work");
+  await Bun.write(join(work, ".keep"), "");
+  const git = join(bin, "git");
+  await Bun.write(
+    git,
+    [
+      "#!/bin/sh",
+      '[ "$1" = init ] && exit 0',
+      'case "$2" in',
+      "  index-pack) cat >/dev/null ;;",
+      '  cat-file) if [ "$3" = -t ]; then echo commit; else cat; fi ;;',
+      "  rev-list) echo partial; exit 1 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+  );
+  await chmod(git, 0o755);
+  const child = Bun.spawn(
+    ["/bin/sh", "-c", GIT_IMPORT_SCRIPT, "cell-git-import", "a".repeat(40), "sha1", "1"],
+    { cwd: work, env: { PATH: `${bin}:/usr/bin:/bin` }, stdin: "ignore", stdout: "pipe" },
+  );
+  const stdout = await new Response(child.stdout).text();
+  expect(stdout).toBe("partial\n");
+  expect(await child.exited).not.toBe(0);
+});
+
+// Kills: a default memory cap too small for the tmpfs a bundle at the size bound needs.
+test("the memory cap must hold the scratch space of the largest bundle", () => {
+  const resources = { memGiB: 1, cpuPct: 100, pids: 64 };
+  expect(
+    () => new GitBundleImporter({ podman: [podman.path], podmanEnv: {}, image }),
+  ).not.toThrow();
+  expect(
+    () => new GitBundleImporter({ podman: [podman.path], podmanEnv: {}, image, resources }),
+  ).toThrow();
+  expect(
+    () =>
+      new GitBundleImporter({
+        podman: [podman.path],
+        podmanEnv: {},
+        image,
+        resources,
+        limits: { maxBundleBytes: 128 * 1024 * 1024 },
+      }),
+  ).not.toThrow();
 });
 
 // Kills: accepting a relative Podman path, an unpinned image or a non-positive bound.
