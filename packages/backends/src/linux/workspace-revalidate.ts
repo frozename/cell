@@ -12,7 +12,7 @@ import type { HelperLauncher } from "./helper-launcher.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 
 import { realPath, safeLeaseName } from "./validation.js";
-import { helperArguments } from "./workspace-helper-process.js";
+import { revalidateArguments } from "./workspace-helper-process.js";
 import {
   entry,
   inspectionOutputMaxBytes,
@@ -77,13 +77,16 @@ function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
   return { verdict: "unproven", reason };
 }
 
-/** Backend-level revalidation: launches the no-follow helper and folds failures into verdicts. */
+/**
+ * Backend-level revalidation: launches the no-follow helper, which checks the lease's publish
+ * marker before it walks, and folds failures into verdicts.
+ */
 export class WorkspaceRevalidator {
   private readonly launcher: HelperLauncher;
   private readonly command: (argv: readonly string[]) => CommandRequest;
   private readonly run: (request: CommandRequest) => Promise<CommandResult>;
   private readonly timeoutMs: number;
-  private readonly pendingPublish: (leaseId: string) => Promise<boolean>;
+  private readonly markerParent: (leaseId: string) => Promise<string | undefined>;
   private readonly workspaceOf: (leaseId: string) => Promise<string>;
 
   constructor(
@@ -91,7 +94,8 @@ export class WorkspaceRevalidator {
     launcher: HelperLauncher,
     command: (argv: readonly string[]) => CommandRequest,
     run: (request: CommandRequest) => Promise<CommandResult>,
-    pendingPublish: (leaseId: string) => Promise<boolean>,
+    /** The directory whose stage holds the lease's publish marker; undefined for no tree position. */
+    markerParent: (leaseId: string) => Promise<string | undefined>,
     timeoutMs = 30_000,
     workspaceOf?: (leaseId: string) => Promise<string>,
   ) {
@@ -100,18 +104,21 @@ export class WorkspaceRevalidator {
     this.launcher = launcher;
     this.command = command;
     this.run = run;
-    this.pendingPublish = pendingPublish;
+    this.markerParent = markerParent;
     this.timeoutMs = timeoutMs;
     this.workspaceOf =
       workspaceOf ??
       (async (leaseId: string): Promise<string> => join(await realPath(workspaceRoot), leaseId));
   }
 
-  private async inspect(leaseId: string): Promise<CommandResult | undefined> {
+  private async inspect(
+    leaseId: string,
+    markerParent: string | undefined,
+  ): Promise<CommandResult | undefined> {
     try {
       const workspace = await this.workspaceOf(leaseId);
       return await this.run({
-        ...this.command(helperArguments(this.launcher, "revalidate", workspace, leaseId)),
+        ...this.command(revalidateArguments(this.launcher, workspace, leaseId, markerParent)),
         timeoutMs: this.timeoutMs,
         outputMaxBytes: inspectionOutputMaxBytes,
       });
@@ -126,14 +133,17 @@ export class WorkspaceRevalidator {
     } catch {
       return unproven("inspector-failed");
     }
+    let markerParent: string | undefined;
     try {
-      if (await this.pendingPublish(request.leaseId)) return unproven("publish-pending");
+      markerParent = await this.markerParent(request.leaseId);
     } catch {
       return unproven("publish-pending");
     }
-    const result = await this.inspect(request.leaseId);
+    // One launch checks the publish marker and, only when none is pending, walks the tree.
+    const result = await this.inspect(request.leaseId, markerParent);
     if (result === undefined) return unproven("inspector-failed");
     if (result.timedOut) return unproven("inspector-timeout");
+    if (result.code === batchExit.pending) return unproven("publish-pending");
     if (result.outputLimitReached || result.code === batchExit.quota)
       return unproven("budget-exceeded");
     if (result.code !== 0) return unproven("inspector-failed");

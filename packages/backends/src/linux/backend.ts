@@ -197,7 +197,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.helperLauncher,
       (argv) => this.base(argv),
       this.run,
-      (leaseId) => this.hasUnfinishedWorkspacePublish(leaseId),
+      (leaseId) => this.workspaceRemoval.markerParent(leaseId),
       this.workspaceInspectionTimeoutMs,
       (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );

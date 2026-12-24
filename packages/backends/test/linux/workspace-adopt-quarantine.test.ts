@@ -165,6 +165,35 @@ test("a stage sweep clears only that id's residue and never removes a tree", asy
   }
 });
 
+const launches = (log: string): number =>
+  log.split("\n").filter((line) => line === "unshare").length;
+
+// Kills: an adoption that leaves the donor's stage residue or publish marker behind, sweeps
+// another lease's stage key, or spends extra helper launches on acquire to sweep the donor.
+test("a plain adoption sweeps the donor's stage key in its one helper launch", async () => {
+  const { root, backend, argvLog } = await harness({ workspaceSync: true });
+  try {
+    const parent = await realpath(join(root, "workspaces"));
+    await mkdir(join(parent, "donor"));
+    await writeFile(join(parent, "donor", "keep"), "kept");
+    await mkdir(join(parent, ".stage", key("donor")), { recursive: true, mode: 0o700 });
+    await writeFile(join(parent, ".stage", key("donor"), "residue"), "x");
+    await writeFile(join(parent, ".stage", `${key("donor")}.publish`), "", { mode: 0o600 });
+    await mkdir(join(parent, ".stage", key("other")), { mode: 0o700 });
+    await writeFile(join(parent, ".stage", key("other"), "residue"), "y");
+    await writeFile(argvLog, "");
+    expect(await backend.adoptWorkspaceTree("donor", "adopted")).toBe(
+      join(root, "workspaces", "adopted"),
+    );
+    expect(launches(await readFile(argvLog, "utf8"))).toBe(1);
+    expect(await Bun.file(join(parent, "adopted", "keep")).text()).toBe("kept");
+    expect((await readdir(join(parent, ".stage"))).sort()).toEqual([key("other")]);
+    expect(await readdir(join(parent, ".stage", key("other")))).toEqual(["residue"]);
+  } finally {
+    await cleanup(root);
+  }
+});
+
 // Kills: a plain renameat that replaces an empty directory created after the
 // target probe, so a late adopt helper could replace a fresh workspace.
 test("the adopt rename never replaces a target that appears after the probe", async () => {

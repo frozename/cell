@@ -403,7 +403,7 @@ function unshareResponse(settings: HarnessSettings, root: string): string {
         if [ "$6" = revalidate ]; then ${settings.workspaceRevalidateScript ?? ":"}; fi
         if [ "$6" = clear ]; then ${settings.workspaceClearScript ?? ":"}; fi
         if [ "$6" = sweep ]; then ${settings.workspaceSweepScript ?? ":"}; fi
-        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" "$9" \${10:+"\${10}"} \${11:+"\${11}"} ;;
+        exec "$3" "$4" '${fixture}' "$6" "$7" "$8" \${9:+"$9"} \${10:+"\${10}"} \${11:+"\${11}"} ;;
     esac
     shift 2; exec "$@"`;
 }

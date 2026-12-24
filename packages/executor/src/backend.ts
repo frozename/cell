@@ -81,7 +81,10 @@ export interface IsolationBackend {
    * existing target, and must not follow links. Returns the adopted path, the
    * same value createWorkspace would return for the new id. Never copies a tree.
    * A helper that may still be running when this rejects must reject with
-   * WorkspaceMoveUnsettled.
+   * WorkspaceMoveUnsettled. Once the rename or transfer has landed, the
+   * implementation sweeps the donor's staging residue and publish marker by the
+   * donor id, never the new lease's; a failed sweep never fails the adoption,
+   * because the stale-claim pass sweeps the donor id again before settling it.
    */
   adoptWorkspaceTree?(
     donorId: string,
@@ -104,8 +107,9 @@ export interface IsolationBackend {
   removeQuarantinedTree?(leaseId: string): Promise<void>;
   /**
    * Sweeps only this lease id's staging residue and clears its publish marker,
-   * never a tree. Used for a donor whose tree was renamed away by adoption, so
-   * its own removal never runs. Idempotent; resolves when nothing is left.
+   * never a tree. Used by the stale-claim pass for a donor whose tree was renamed
+   * away by adoption, so its own removal never runs. Idempotent; resolves when
+   * nothing is left.
    */
   sweepWorkspaceStage?(leaseId: string): Promise<void>;
   /**

@@ -259,19 +259,6 @@ async function locate(measure: () => Promise<WorkspaceTreeUsage | undefined>): P
 }
 
 /**
- * The donor's own removal never runs once its tree is renamed away, so its
- * stage residue and publish marker are swept here, by the donor key only. A
- * failure is left to the stale-claim pass, which sweeps before settling.
- */
-async function sweepDonorStage(backend: AdoptionBackend, donorId: string): Promise<void> {
-  try {
-    await backend.sweepWorkspaceStage(donorId);
-  } catch {
-    // Retried by the stale-claim pass once the adopter ends.
-  }
-}
-
-/**
  * Run one tree move with every name it touches reserved. The reservation is
  * dropped only once the helper's exit is confirmed (it returned, or failed
  * with a settled error); an unsettled helper may still rename later, so GC
@@ -349,15 +336,19 @@ async function donorVerdict(
 ): Promise<WorkspaceRevalidation | "over-quota"> {
   const remaining = deps.workspaceStorageRemaining?.();
   if (overBudget(reuseStore.recentDonorUsage(donorId), remaining)) return "over-quota";
-  try {
-    const usage = await backend.measureWorkspaceTree(donorId);
-    if (usage === undefined) return { verdict: "unproven", reason: "inspector-failed" };
-    if (overBudget(usage, remaining)) {
-      recordOverQuota(reuseStore, donorId, usage);
-      return "over-quota";
+  // Without a budget no size can reject the donor, and a missing tree fails the revalidation
+  // walk below as inspector-failed, so only a budgeted lease pays for the measurement walk.
+  if (remaining !== undefined) {
+    try {
+      const usage = await backend.measureWorkspaceTree(donorId);
+      if (usage === undefined) return { verdict: "unproven", reason: "inspector-failed" };
+      if (overBudget(usage, remaining)) {
+        recordOverQuota(reuseStore, donorId, usage);
+        return "over-quota";
+      }
+    } catch {
+      return { verdict: "unproven", reason: "inspector-failed" };
     }
-  } catch {
-    return { verdict: "unproven", reason: "inspector-failed" };
   }
   try {
     // Only the member views the donor recorded at its end may leave an empty
@@ -473,9 +464,10 @@ async function adoptValidatedDonor(
     }
     return await recoverFailedAdopt(adoption, verdict, isMoveUnsettled(error));
   }
+  // The backend's adoption swept the donor's stage residue and publish marker by the donor key
+  // with the rename; anything it left is swept by the stale-claim pass before settling.
   reuseStore.markAdopted(donorId, leaseId);
   deps.setOwned(leaseId, true);
-  await sweepDonorStage(backend, donorId);
   const ready = verdict.verdict === "clean";
   if (
     ready &&

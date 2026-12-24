@@ -207,14 +207,19 @@ export class WorkspaceRemoval {
     return await this.measureAt(position, leaseId);
   }
 
+  /** The lease's own staging parent, whose stage holds its publish marker; undefined for no tree. */
+  async markerParent(leaseId: string): Promise<string | undefined> {
+    return (await this.place(leaseId))?.parent;
+  }
+
   /** True when the lease's own staging parent holds an unfinished publish marker. */
   async hasUnfinishedPublish(leaseId: string, stageTimeoutMs: number): Promise<boolean> {
-    const position = await this.place(leaseId);
-    if (position === undefined) return false;
+    const parent = await this.markerParent(leaseId);
+    if (parent === undefined) return false;
     return await workspaceMarkerAction(
       this.launcher,
       "pending",
-      position.parent,
+      parent,
       leaseId,
       this.command,
       this.run,
