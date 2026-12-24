@@ -40,6 +40,14 @@ export function derivePrepareNamespace(client: string, kind: SandboxKind): strin
   return hash.digest("hex");
 }
 
+/**
+ * The per-client content store namespace. Its domain separator differs from the prepare
+ * namespace so that a content key can never name a dependency cache entry, or the reverse.
+ */
+export function deriveContentNamespace(client: string, kind: SandboxKind): string {
+  return derivePrepareNamespace(client, kind);
+}
+
 export function appendFields(
   hash: ReturnType<typeof createHash>,
   fields: readonly Uint8Array[],

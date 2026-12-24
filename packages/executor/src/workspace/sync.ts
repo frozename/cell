@@ -12,6 +12,13 @@ import type {
   WorkspacePublisher,
 } from "./sync-types.js";
 
+import {
+  manifestBlobs,
+  planWithContent,
+  suppliedBytes,
+  suppliedEntries,
+  type WorkspaceContentStore,
+} from "./content.js";
 import { withChangedParents } from "./parent-times.js";
 import { calculatePlan } from "./plan.js";
 import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./sync-errors.js";
@@ -22,10 +29,12 @@ import {
   reject,
   validateArchive,
   validateDesiredManifest,
+  validateSupplied,
 } from "./sync-input.js";
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
+export type { ContentBlob, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
   SyncLeaseInvalid,
   SyncPreempted,
@@ -42,6 +51,10 @@ export type {
   WorkspaceApplier,
   WorkspacePublisher,
 } from "./sync-types.js";
+
+function byteOrder(left: ArchiveEntry, right: ArchiveEntry): number {
+  return Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
+}
 
 /**
  * Synchronizes plain data decoded by the node wire decoder. Wire bytes are untrusted;
@@ -73,6 +86,7 @@ export class WorkspaceSync {
   private readonly remainingStorage: () => number;
   private readonly beforeMutation: ((lease: string) => void) | undefined;
   private mutationFence: number | undefined;
+  private readonly content: WorkspaceContentStore | undefined;
 
   constructor(
     now: () => number,
@@ -83,7 +97,9 @@ export class WorkspaceSync {
     ready = false,
     remainingStorage: () => number = () => Number.MAX_SAFE_INTEGER,
     beforeMutation?: (lease: string) => number,
+    content?: WorkspaceContentStore,
   ) {
+    this.content = content;
     this.remainingStorage = remainingStorage;
     this.now = now;
     this.nextId = nextId;
@@ -109,6 +125,8 @@ export class WorkspaceSync {
       publish: WorkspacePublisher;
       remainingStorage?: () => number;
       beforeMutation?: (lease: string) => number;
+      /** Opt-in per-client content store; absent leaves every transfer as before. */
+      content?: WorkspaceContentStore;
     },
   ): WorkspaceSync {
     const sync = new WorkspaceSync(
@@ -120,6 +138,7 @@ export class WorkspaceSync {
       snapshot.ready,
       options.remainingStorage,
       options.beforeMutation,
+      options.content,
     );
     // Recovery's fallback does not attest that the retained tree is empty.
     if (!snapshot.ready && snapshot.manifest.length === 0) sync.snapshot = undefined;
@@ -177,13 +196,17 @@ export class WorkspaceSync {
       }
       const expiry = this.checkLease(leaseState);
       this.ids.set(id, expiry);
+      const content = planWithContent(response, manifest, this.content);
+      this.current?.pin?.release();
       this.current = {
         lease,
         generation: this.generation,
-        response,
+        response: content.response,
         manifest,
+        supplied: content.supplied,
+        pin: content.pin,
       };
-      return structuredClone(response);
+      return structuredClone(content.response);
     } catch (error) {
       this.checkLease(leaseState);
       throw error;
@@ -195,6 +218,7 @@ export class WorkspaceSync {
     this.ready = false;
     this.generation += 1;
     this.needsInspection = true;
+    this.current?.pin?.release();
     this.beforeMutation?.(lease);
   }
 
@@ -270,12 +294,14 @@ export class WorkspaceSync {
     signal: AbortSignal,
     leaseState: () => LeaseState,
     bytes: number,
+    supplied: number,
   ): Promise<ArchiveEntry[]> {
     const canonical = await this.canonicalReaderArchive(reader, signal, leaseState);
     if (!Number.isSafeInteger(canonical.bytes) || canonical.bytes < 0) reject();
     if (canonical.bytes > maxArchiveWireBytes) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();
-    let total = 0;
+    // Supplied files land in the workspace too, so they count against the same budgets.
+    let total = supplied;
     for (const entry of canonical.entries as unknown[]) {
       if (
         typeof entry !== "object" ||
@@ -353,7 +379,13 @@ export class WorkspaceSync {
   ): Promise<void> {
     this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
-    const install = withChangedParents(plan.manifest, entries, plan.response.remove);
+    const supplied = await this.readSupplied(plan, signal);
+    this.checkLease(leaseState, signal);
+    const install = withChangedParents(
+      plan.manifest,
+      supplied.length === 0 ? entries : [...entries, ...supplied].sort(byteOrder),
+      plan.response.remove,
+    );
     if (this.applier.applyBatch !== undefined) {
       await this.applier.applyBatch(plan.response.remove, install, signal, async (active) => {
         const manifest = await this.stageManifest(plan, leaseState, active, fence);
@@ -376,6 +408,38 @@ export class WorkspaceSync {
     if (!manifest.commit()) reject();
   }
 
+  private async readSupplied(plan: Plan, signal: AbortSignal): Promise<ArchiveEntry[]> {
+    const { supplied = [], pin } = plan;
+    if (supplied.length === 0) return [];
+    let entries: ArchiveEntry[];
+    try {
+      entries = await this.untilTermination(suppliedEntries(supplied, pin), signal);
+      validateSupplied(plan, entries);
+    } catch (error) {
+      if (error instanceof SyncLeaseInvalid) throw error;
+      // The store failed the node, not the client: a fresh plan asks for the bytes instead.
+      throw new SyncUnavailable();
+    }
+    return entries;
+  }
+
+  // The store is a transfer saving: a failure here must not undo the published snapshot.
+  private async recordContent(plan: Plan, entries: readonly ArchiveEntry[]): Promise<void> {
+    const store = this.content;
+    if (store === undefined) return;
+    const planned = new Map(plan.manifest.map((entry) => [entry.path, entry]));
+    const uploaded = entries.flatMap(({ path, size, data }) => {
+      const entry = planned.get(path);
+      return entry?.type === "file" && size > 0 ? [{ sha256: entry.sha256, size, data }] : [];
+    });
+    try {
+      if (uploaded.length > 0) await store.ingest(uploaded);
+      store.retain(manifestBlobs(plan.manifest));
+    } catch {
+      return;
+    }
+  }
+
   async apply(
     lease: string,
     leaseState: () => LeaseState,
@@ -386,9 +450,14 @@ export class WorkspaceSync {
   ): Promise<{ applied: number; bytes: number }> {
     this.checkLease(leaseState, signal);
     this.validateRequest(planId, bytes);
+    const pending = this.current;
+    const supplied =
+      pending?.response.planId === planId && pending.lease === lease
+        ? suppliedBytes(pending.supplied ?? [])
+        : 0;
     let entries: ArchiveEntry[];
     try {
-      entries = await this.readArchive(reader, signal, leaseState, bytes);
+      entries = await this.readArchive(reader, signal, leaseState, bytes, supplied);
     } catch (error) {
       try {
         this.checkLease(leaseState, signal);
@@ -419,6 +488,7 @@ export class WorkspaceSync {
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
+      await this.recordContent(plan, entries);
       return { applied: entries.length, bytes };
     } catch (error) {
       try {
@@ -430,6 +500,7 @@ export class WorkspaceSync {
       }
       throw error;
     } finally {
+      plan.pin?.release();
       this.ids.delete(plan.response.planId);
       this.current = undefined;
       this.busy = false;

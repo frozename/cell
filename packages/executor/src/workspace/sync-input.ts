@@ -6,6 +6,7 @@ import {
 } from "@cell/contract";
 import { createHash } from "node:crypto";
 
+import type { ContentPin } from "./content.js";
 import type { ArchiveEntry } from "./sync-types.js";
 
 import { paxMilliseconds } from "./mtime.js";
@@ -16,6 +17,9 @@ export interface Plan {
   generation: number;
   response: SyncPlanResponse;
   manifest: ManifestEntry[];
+  /** Files the node supplies from the client's content store; absent when the store is off. */
+  supplied?: readonly Extract<ManifestEntry, { type: "file" }>[];
+  pin?: ContentPin | undefined;
 }
 
 export function reject(): never {
@@ -60,6 +64,16 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
     (sha256Hex(entry.data) !== planned.sha256 || !hasNoCredentialContent(entry.data))
   ) {
     reject();
+  }
+}
+
+/** Supplied entries are checked exactly as uploaded ones are, so a store cannot widen a plan. */
+export function validateSupplied(plan: Plan, entries: readonly ArchiveEntry[]): void {
+  const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
+  for (const entry of entries) {
+    const expected = manifest.get(entry.path);
+    if (expected === undefined) reject();
+    validateEntry(entry, expected);
   }
 }
 

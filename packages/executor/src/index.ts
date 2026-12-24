@@ -50,6 +50,7 @@ export {
   type LeaseRuntimeResult,
 } from "./lease/runtime.js";
 export {
+  deriveContentNamespace,
   derivePrepareNamespace,
   type RegistryConfig,
   registryIdentity,
