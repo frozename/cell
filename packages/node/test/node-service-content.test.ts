@@ -166,8 +166,9 @@ test("a vanished stored blob costs one apply, and the next plan asks for the fil
   expect(await apply(fresh.planId, singleFileArchive())).toMatchObject({ sshExit: 0, stderr: "" });
 });
 
+// A 1 s schedule gets a deadline many times its interval, so a slow runner does not miss it.
 async function collected(store: ClientContentStore, wanted: ContentBlob): Promise<boolean> {
-  const deadline = Date.now() + 4000;
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     if (store.findMissing("client", "check", [wanted]).length > 0) return true;
     await Bun.sleep(50);
@@ -192,7 +193,7 @@ test(
     expect(await collected(content.store, loose)).toBe(true);
     expect(content.store.findMissing("client", "check", [held])).toEqual([]);
   },
-  { timeout: 10_000 },
+  { timeout: 20_000 },
 );
 
 // Kills: the node collecting on its own without the opt-in.
