@@ -249,18 +249,29 @@ async function attemptOrphanRemoval(
   });
 }
 
-async function sweepFetchContainers(
-  commands: DependencyCommands,
-  removeOrphan: OrphanFetchRemoval,
-  skipLiveLeaseUnits = false,
-): Promise<void> {
+async function unitNames(commands: DependencyCommands): Promise<Set<string>> {
   const listed = await commands.run(
     commands.base(["ps", "--all", "--format", "{{.Names}}"], {
       outputMaxBytes: 1024 * 1024,
     }),
   );
   if (commandFailed(listed)) throw new Error("Dependency fetch sweep unavailable");
-  const units = new Set(text(listed.stdout).split(/\r?\n/u));
+  return new Set(text(listed.stdout).split(/\r?\n/u));
+}
+
+/** Whether any fetch unit is listed, in any state. Rejects when the listing fails. */
+export async function fetchUnitsListed(commands: DependencyCommands): Promise<boolean> {
+  return [...(await unitNames(commands))].some(
+    (name) => leaseIdFromFetchUnitName(name) !== undefined,
+  );
+}
+
+async function sweepFetchContainers(
+  commands: DependencyCommands,
+  removeOrphan: OrphanFetchRemoval,
+  skipLiveLeaseUnits = false,
+): Promise<void> {
+  const units = await unitNames(commands);
   const failures: SweepFailure[] = [];
   for (const name of units) {
     const leaseId = leaseIdFromFetchUnitName(name);

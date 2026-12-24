@@ -205,10 +205,16 @@ export class DependencyCache {
   /** Names a published entry by its inode, which a move to trash keeps. */
   async generation(t: CacheAddress, manifestSha256: string): Promise<string | undefined> {
     const entry = await this.entry(t);
-    const info = await this.identity(entry);
-    if (!info.isDirectory() || (await this.manifestDigest(entry)) !== manifestSha256)
-      return undefined;
-    return `linux-v1:${String(info.dev)}:${String(info.ino)}`;
+    try {
+      const info = await this.identity(entry);
+      if (!info.isDirectory() || (await this.manifestDigest(entry)) !== manifestSha256)
+        return undefined;
+      return `linux-v1:${String(info.dev)}:${String(info.ino)}`;
+    } catch (error) {
+      // A concurrent discard can remove the entry after it was published.
+      if (missing(error)) return undefined;
+      throw error;
+    }
   }
 
   async stage(assertOpen: () => void = () => undefined): Promise<string> {

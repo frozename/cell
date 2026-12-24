@@ -63,10 +63,18 @@ function bound(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function checkedWatermarks(watermarks: DependencyWatermarks | undefined): void {
+function usage(value: unknown): value is DependencyUsage {
+  return typeof value === "object" && value !== null && "bytes" in value && "inodes" in value;
+}
+
+/** Embedders may call from JavaScript, so the shape is checked too. */
+function checkedWatermarks(watermarks: unknown): void {
   if (watermarks === undefined) return;
-  const { high, low } = watermarks;
+  const { high, low }: { high?: unknown; low?: unknown } =
+    typeof watermarks === "object" && watermarks !== null ? watermarks : {};
   if (
+    !usage(high) ||
+    !usage(low) ||
     ![high.bytes, high.inodes, low.bytes, low.inodes].every(bound) ||
     low.bytes > high.bytes ||
     low.inodes > high.inodes

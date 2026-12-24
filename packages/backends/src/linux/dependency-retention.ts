@@ -78,10 +78,19 @@ export class LinuxRetention implements LinuxDependencyRetention {
   private readonly cache: DependencyCache;
   private readonly serviceUid: bigint;
 
-  constructor(cache: DependencyCache, id: string, serviceUid: number) {
+  private readonly fetchUnitsListed: () => Promise<boolean>;
+
+  /** `fetchUnitsListed` reports whether any fetch unit, which may still mount staging, is listed. */
+  constructor(
+    cache: DependencyCache,
+    id: string,
+    serviceUid: number,
+    fetchUnitsListed: () => Promise<boolean>,
+  ) {
     this.cache = cache;
     this.id = id;
     this.serviceUid = BigInt(serviceUid);
+    this.fetchUnitsListed = fetchUnitsListed;
   }
 
   async remove(claim: DependencyRemovalClaim): Promise<"removed" | "unknown"> {
@@ -122,21 +131,43 @@ export class LinuxRetention implements LinuxDependencyRetention {
       preserved: [],
       failed: [],
     };
+    // A listed fetch unit may still have staging mounted until reclaimOrphanedUnits proves it gone.
+    const spareStaging = await this.fetchUnitsListed().catch(() => true);
     for (const [kind, parent] of [
       ["staging", staging],
       ["trash", trash],
     ] as const) {
-      for (const name of await this.names(parent, true)) {
-        const path = join(parent, name);
-        const label = `${kind}/${name}`;
-        const outcome = (await this.reclaimable(path, name, cutoffMs))
-          ? await this.reclaim(kind, path, dryRun)
-          : "preserved";
-        if (outcome !== "preserved") report.candidates.push(label);
-        if (outcome !== "candidates") report[outcome].push(label);
-      }
+      const sweep = { kind, parent, cutoffMs, dryRun, spared: kind === "staging" && spareStaging };
+      if (await this.sweepParent(sweep, report)) await this.cache.syncDirectory(parent);
     }
     return report;
+  }
+
+  /** Whether anything under `parent` was removed. */
+  private async sweepParent(
+    sweep: {
+      readonly kind: "staging" | "trash";
+      readonly parent: string;
+      readonly cutoffMs: number;
+      readonly dryRun: boolean;
+      readonly spared: boolean;
+    },
+    report: Record<keyof DependencyResidueReport, string[]>,
+  ): Promise<boolean> {
+    const { kind, parent, cutoffMs, dryRun, spared } = sweep;
+    let changed = false;
+    for (const name of await this.names(parent, true)) {
+      const path = join(parent, name);
+      const label = `${kind}/${name}`;
+      const outcome =
+        !spared && (await this.reclaimable(path, name, cutoffMs))
+          ? await this.reclaim(kind, path, dryRun)
+          : "preserved";
+      if (outcome !== "preserved") report.candidates.push(label);
+      if (outcome !== "candidates") report[outcome].push(label);
+      changed ||= outcome === "removed";
+    }
+    return changed;
   }
 
   private async reclaim(
@@ -178,7 +209,9 @@ export class LinuxRetention implements LinuxDependencyRetention {
   ): Promise<Ownership> {
     const info = await absentAsUndefined(this.cache.identity(path));
     if (info === undefined) return "absent";
-    if (info.dev !== generation.dev || info.ino !== generation.ino) return "other";
+    if (info.ino !== generation.ino) return "other";
+    // A remount can renumber the device, so the same inode on another device may be the same tree.
+    if (info.dev !== generation.dev) return "uncertain";
     if (!info.isDirectory() || info.uid !== this.serviceUid) return "uncertain";
     const digest = await absentAsUndefined(this.cache.manifestDigest(path));
     if (digest !== undefined) return digest === manifestSha256 ? "ours" : "uncertain";

@@ -28,6 +28,7 @@ import {
   FetchRemovalUnproven,
   fetchSettings,
   FetchUnit,
+  fetchUnitsListed,
   type OrphanFetchRemoval,
   sweepDependencyFetchContainers,
 } from "./fetch-unit.js";
@@ -129,7 +130,9 @@ export class LinuxDependencies {
     this.retention =
       this.owner === undefined
         ? undefined
-        : new LinuxRetention(this.cache, this.owner, options.serviceUid);
+        : new LinuxRetention(this.cache, this.owner, options.serviceUid, () =>
+            fetchUnitsListed(commands),
+          );
     this.registry = configuredRegistry(options.registry);
     this.fetcher = options.dependencyFetcher;
     const settings = fetchSettings(options);
