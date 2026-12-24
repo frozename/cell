@@ -1,7 +1,7 @@
 import { systemClock } from "@cell/executor";
 import { expect, spyOn, test } from "bun:test";
 
-import { InvocationBoundary } from "#linux-invocation-boundary";
+import { InvocationBoundary, placementBudgetFromEnv } from "#linux-invocation-boundary";
 import { InvocationCgroup } from "#linux-invocation-cgroup";
 
 import { type CommandResult, commandResult, containerId } from "./invocation-cgroup-fixture.js";
@@ -302,6 +302,30 @@ test("a configured discovery budget bounds discovery", async () => {
     clock.mockRestore();
   }
 });
+
+// Kills: ignoring the environment, or a default that charges a loaded burst to the write budget.
+test("the discovery budget comes from the environment, with a default above the write budget", () => {
+  expect(placementBudgetFromEnv({})).toEqual({ discoveryMs: 20_000 });
+  expect(placementBudgetFromEnv({ CELL_INVOCATION_DISCOVERY_TIMEOUT_MS: "45000" })).toEqual({
+    discoveryMs: 45_000,
+  });
+  expect(placementBudgetFromEnv({ CELL_INVOCATION_DISCOVERY_TIMEOUT_MS: "1000" })).toEqual({
+    discoveryMs: 1_000,
+  });
+  expect(placementBudgetFromEnv({ CELL_INVOCATION_DISCOVERY_TIMEOUT_MS: "300000" })).toEqual({
+    discoveryMs: 300_000,
+  });
+});
+
+// Kills: accepting an unbounded, fractional, signed or non-numeric discovery budget.
+test.each(["999", "300001", "1500.5", "-2000", "+2000", "2e4", "20s", " 2000"])(
+  "a discovery budget of %p is refused",
+  (value) => {
+    expect(() => placementBudgetFromEnv({ CELL_INVOCATION_DISCOVERY_TIMEOUT_MS: value })).toThrow(
+      "CELL_INVOCATION_DISCOVERY_TIMEOUT_MS must be an integer from 1000 to 300000",
+    );
+  },
+);
 
 // Kills: a discovery loop that keeps polling after cancellation, a client exit, or without any
 // readiness check between polls.
