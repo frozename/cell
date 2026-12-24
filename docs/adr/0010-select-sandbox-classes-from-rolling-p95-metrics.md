@@ -1,0 +1,59 @@
+# 0010. Select sandbox classes from rolling p95 metrics on the client
+
+- Status: proposed
+- Date: 2026-12-23
+- Note: `docs/adr/` ends at 0009. This decision takes the next free number at merge; if another ADR merges first, renumber this file and its references.
+
+## Context
+
+Clients pick `acquire.class` by hand. A class that is too small ends in an OOM kill (rc 137) or a node timeout; a class that is too large holds pool memory and CPU quota a workload never uses. Nothing learns from what a workload actually used. Issue #135 asks for automatic class selection from a rolling p95 of the metrics a workload produced.
+
+The metrics a client has are the RC trailer fields (sandbox-v1 §4.4): `secs`, `cpuS`, `peakRssKiB` and, since ADR 0009, the optional per-phase timings. The contract and `packages/backends/README.md` call all of them diagnostic: they "must not drive security or protocol decisions", and a client "never uses their values for a protocol, retry, placement or security decision". The sandbox can influence `cpuS` and `peakRssKiB` (the Linux backend parses them from a stderr tail) and, by how long it runs, every timing.
+
+Constraints:
+
+- The contract says `acquire.class` names one class and the node grants exactly that class or refuses. A node that substituted another class would change the acquire reply's meaning for every client, which is a contract change.
+- Selection must never widen the kind's allowed flavours or network policy (§3.1) and must never reach a class the caller may not request.
+- New behaviour ships off.
+
+## Decision
+
+### Where selection runs
+
+Selection is a client-side, opt-in helper in `@cell/sdk`: `createClassSelector`. A caller that wants it records each finished exec and asks the selector which class to put in `acquire.class` before the next acquire. The node, the contract and the acquire reply are unchanged; nothing calls the selector unless the caller does.
+
+### Trust model
+
+Selection is not a security or protocol decision. Every class it can return is one the caller could already have named by hand: a class the node offers, of the requested kind, with the requested class's network policy, no flavour the requested class lacks, the caller's explicit flavour when it gave one, and, when the caller passes an allow-list, only a listed class or the requested class itself. The node still checks every acquire against its own policy and the pool's accounting.
+
+So the sandbox influencing its own metrics can do no more than the caller could do directly. Under-reporting memory makes its next class smaller, and the resulting OOM steps it back up. Over-reporting, or exiting 137 on purpose, makes it larger, up to the largest class the caller may request. A workload's samples feed only that workload's window in that caller's process; one client's sandboxes cannot move another client's selection.
+
+This relaxes the diagnostic-only rule exactly that far. `secs`, `cpuS`, `peakRssKiB`, the phase timings, a verified node timeout and an rc of 137 may drive this client-side class choice. They still must not drive a verdict, a retry, placement across nodes, or any node-side or security decision.
+
+### Selection
+
+- **Window.** Per workload key (chosen by the caller, for example kind and repository key), the last `window` samples (default 32, at most 1024). At most `maxWorkloads` keys are kept (default 256, at most 4096); recording a new key past the cap drops the least recently recorded one. Memory is therefore bounded by `window * maxWorkloads` samples.
+- **Measurements.** Memory is `peakRssKiB`. Run time is the `run` phase when the trailer carries phases, else `secs`. CPU is `cpuS` over that run time, in percent of one CPU.
+- **Insufficient data.** With fewer than `minSamples` (default 5) samples, or when the requested class is not offered, the selector returns the requested class unchanged.
+- **Cover.** A class covers the window when its `memGiB`, `cpuPct` and `timeoutS` are each at least the nearest-rank p95 of the matching measurement times `headroom` (default 1.25, at least 1).
+- **Order.** Candidates are ordered by `memGiB`, then `cpuPct`, then `timeoutS`, then class ID, so ties resolve the same way on every run.
+- **Step-up.** A sample that ended with rc 137 or a verified node timeout marks its class as failed. While such a sample is in the window, only candidates strictly above the highest failed class are considered. When it leaves the window, the floor goes with it.
+- **Choice.** The smallest candidate above the floor that covers the window. If none covers it, the largest candidate.
+
+The selection is a pure function of the window's contents: it reads no clock and does not depend on the order samples were recorded in.
+
+### Contract and backend text
+
+The sandbox-v1 sentence on phase timings and the `packages/backends/README.md` rule on `cpuS` and `peakRssKiB` gain a reference to this ADR's exception. This is an editorial revision of the unpublished draft; no wire byte, schema or exit code changes, so `CONTRACT_VERSION` stays `v1`.
+
+## Consequences
+
+A caller can let a workload settle on the smallest class that fits it and step up after an OOM or timeout, without the node or the contract changing. The cost is one SDK helper and a narrow, written exception to the diagnostic-only rule. A selection is advisory: the node may still refuse the chosen class (for example `ClassUnknown` if the offer changed), and the caller keeps the existing rule not to substitute another ID on refusal. Memory is not measured authoritatively, so a workload whose reported peak is far below its real need may OOM once per window before stepping up; the step-up bounds the cost to that one failure. Reverting is a revert: nothing uses the selector unless a caller opts in.
+
+## Alternatives considered
+
+- **Node-side substitution at admission.** Rejected: the node would grant a class the client did not name, which changes the acquire reply and the §3.1 class rule, and every client would have to learn it. A client-side choice keeps the wire as it is.
+- **Selection from the node's metrics snapshot (ADR 0009).** Rejected as the input: the snapshot aggregates every exec on the node into fixed histograms with no workload key, so it cannot tell one repository's needs from another's. It stays the operator's attribution tool.
+- **Mean or maximum instead of p95.** The mean undersizes for the tail that causes OOMs; the maximum lets a single outlier pin a workload to a large class for the whole window.
+- **A time-decayed window.** Rejected: it would read a clock and make a selection depend on when it was asked, not only on what was recorded.
+- **Waiting for trusted memory metrics (#79).** Not required for a choice the caller could make by hand; when trusted metrics land, the selector can take them as its memory input without changing this trust model.
