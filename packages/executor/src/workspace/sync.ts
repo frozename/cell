@@ -428,8 +428,16 @@ export class WorkspaceSync {
     return entries;
   }
 
-  // The store is a transfer saving: a failure here must not undo the published snapshot.
-  private async recordContent(plan: Plan, entries: readonly ArchiveEntry[]): Promise<void> {
+  // The store is a transfer saving: a failure here must not undo the published snapshot. It runs
+  // after the busy window, so hashing and writing a large upload holds off no plan. A newer apply
+  // or an invalidation meanwhile owns the retained set, so a stale record only stores bytes.
+  private async recordContent(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    generation: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<void> {
     const store = this.content;
     if (store === undefined) return;
     const planned = new Map(plan.manifest.map((entry) => [entry.path, entry]));
@@ -439,6 +447,8 @@ export class WorkspaceSync {
     });
     try {
       if (uploaded.length > 0) await store.ingest(uploaded);
+      if (this.busy || this.generation !== generation || !this.canPublish(leaseState, signal))
+        return;
       store.retain(manifestBlobs(plan.manifest));
     } catch {
       return;
@@ -484,6 +494,19 @@ export class WorkspaceSync {
     )
       reject();
     this.checkLease(leaseState, signal);
+    const generation = await this.applyBusy(plan, entries, bytes, leaseState, signal);
+    await this.recordContent(plan, entries, generation, leaseState, signal);
+    return { applied: entries.length, bytes };
+  }
+
+  /** Apply and publish the plan; returns the published generation. */
+  private async applyBusy(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    bytes: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<number> {
     this.busy = true;
     try {
       // Without supplied files nothing is awaited, so the default path is unchanged.
@@ -496,8 +519,7 @@ export class WorkspaceSync {
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
-      await this.recordContent(plan, entries);
-      return { applied: entries.length, bytes };
+      return this.generation;
     } catch (error) {
       try {
         this.checkLease(leaseState, signal);

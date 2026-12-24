@@ -18,6 +18,7 @@ export function leaseContentStore(
 ): LeaseContentStore {
   // The workspace holder keeps the blobs of the lease's published manifest while the lease lives.
   const workspace = { holder: `workspace:${leaseId}`, scope: leaseId };
+  const lifetime = { closed: false };
   return {
     pin(blobs: readonly ContentBlob[]): ContentPin {
       const holder = { holder: `plan:${randomBytes(12).toString("hex")}`, scope: leaseId };
@@ -36,12 +37,19 @@ export function leaseContentStore(
     async ingest(blobs): Promise<void> {
       for (const { sha256, size, data } of blobs) {
         await store.upload(client, kind, { sha256, size }, data, workspace);
+        // Recording runs outside the busy window, so the lease may close mid-upload; the hold that
+        // upload took must not outlive it, and nothing more is recorded for it.
+        if (lifetime.closed) {
+          store.releaseScope(client, kind, leaseId);
+          return;
+        }
       }
     },
     retain(blobs): void {
       store.retain(client, kind, blobs, workspace);
     },
     close(): void {
+      lifetime.closed = true;
       store.releaseScope(client, kind, leaseId);
     },
   };
