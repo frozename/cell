@@ -175,3 +175,25 @@ test("a target rewritten before verification is removed but the intact blob is k
   expect(f.store.findMissing("client-a", "check", [alpha])).toEqual([]);
   expect(await f.store.read("client-a", "check", alpha.sha256)).toEqual(alpha.data);
 });
+
+// Kills: reporting every failure to read the placed target back as a workspace race, so an I/O or
+// permission error surfaces as target-changed instead of as itself.
+test.each(["EIO", "EACCES"])(
+  "a %s reading the placed target back surfaces as itself",
+  async (code) => {
+    await using f = await contentFixture({
+      read: async (path): Promise<Uint8Array> =>
+        path.endsWith("/out")
+          ? await Promise.reject(errno(code))
+          : await nodeContentFiles.read(path),
+    });
+    await f.store.upload("client-a", "check", alpha, alpha.data);
+    const target = join(f.root, "out");
+    expect(
+      await refusal(f.store.materialize("client-a", "check", alpha.sha256, target)),
+    ).toMatchObject({ code });
+    // A target that could not be verified is still never left behind.
+    expect(await refusal(stat(target))).toMatchObject({ code: "ENOENT" });
+    expect(f.store.findMissing("client-a", "check", [alpha])).toEqual([]);
+  },
+);
