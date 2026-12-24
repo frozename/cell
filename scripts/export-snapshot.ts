@@ -92,7 +92,7 @@ export async function readDenyLiterals(root: string): Promise<string[]> {
   }
 }
 
-async function resolveCommit(root: string, rev: string): Promise<string> {
+export async function resolveCommit(root: string, rev: string): Promise<string> {
   // Git normalizes full object IDs, so check their spelling before resolution.
   if (COMMIT_SHA.test(rev.toLowerCase()) && !COMMIT_SHA.test(rev)) {
     throw new ExportError(2, "source commit SHA must be lowercase");

@@ -109,6 +109,11 @@ async function readManifest(dir: string): Promise<unknown> {
   return JSON.parse(await readFile(path, "utf8"));
 }
 
+export async function readSnapshotManifest(dir: string): Promise<SnapshotManifest | undefined> {
+  const manifest = await readManifest(dir).catch(() => null);
+  return isManifest(manifest) ? manifest : undefined;
+}
+
 interface Walk {
   readonly pending: Map<string, SnapshotFile>;
   readonly changes: Map<string, string>;
@@ -149,8 +154,8 @@ export async function verifySnapshot(
   expectedCommit?: string,
   expectedTreeDigest?: string,
 ): Promise<VerifyResult> {
-  const manifest = await readManifest(dir).catch(() => null);
-  if (!isManifest(manifest)) return { code: 2, lines: ["missing or invalid snapshot manifest"] };
+  const manifest = await readSnapshotManifest(dir);
+  if (manifest === undefined) return { code: 2, lines: ["missing or invalid snapshot manifest"] };
   if (expectedCommit !== undefined && manifest.commit !== expectedCommit) {
     return { code: 2, lines: ["manifest commit mismatch"] };
   }

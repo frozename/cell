@@ -199,6 +199,8 @@ bun scripts/export-snapshot.ts export --out <snapshot-dir> --commit <cell-sha>
 bun verify-snapshot.ts . --commit <cell-sha> --tree-digest <tree-digest>
 ```
 
+To check that a vendored snapshot matches the cell commit it records, and how far that commit is behind, run `bun scripts/snapshot-check.ts reproduce <snapshot-dir>` and `bun scripts/snapshot-check.ts staleness <snapshot-dir> [--ref <rev>] [--json]` from a cell checkout; see [Reproducing a snapshot and checking its age](./docs/embedding.md#reproducing-a-snapshot-and-checking-its-age).
+
 To see what a pin change would bring in, compare two commits with `bun scripts/snapshot-impact.ts compare <base-sha> <head-sha> [--json]`. It classifies each changed snapshot path by package and impact level; see [Comparing two snapshots](./docs/embedding.md#comparing-two-snapshots). The level does not show whether the contract changed; [Checking the contract effect](./docs/embedding.md#checking-the-contract-effect) lists the read-only checks.
 
 The snapshot contains `cell-snapshot.json` (schema `cell-snapshot/v1`), `verify-snapshot.ts`, `LICENSE`, `images/Containerfile`, the runtime packages `@cell/backends`, `@cell/contract`, `@cell/executor`, `@cell/node`, and `@cell/sdk`, plus `packages/contract/fixtures/sandbox-v1/exit-table.json`. It excludes `@cell/conformance`. Consumers pin Bun 1.4.3 and `zod` exactly 4.6.6.

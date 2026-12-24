@@ -419,6 +419,95 @@ attestation because both the manifest and the verifier live inside the snapshot.
 ignores `node_modules` directories and links at every depth and does not vouch for dependency
 resolution.
 
+### Reproducing a snapshot and checking its age
+
+The verifier cannot catch a hand edit whose author also regenerated the manifest. To catch it,
+re-derive the snapshot from cell itself. From a cell checkout that contains the recorded commit,
+run:
+
+```sh
+bun scripts/snapshot-check.ts reproduce <snapshot-dir>
+```
+
+The command reads `commit` from the snapshot's `cell-snapshot.json`, exports that commit into a
+temporary directory and compares both trees byte for byte, manifest included. Exit 0 prints
+`identical <cell-sha> treeDigest <hex>`. Exit 1 lists every differing path as `added`, `removed`
+or `modified`, relative to the vendored directory, and adds a `treeDigest` line when the digests
+differ. Exit 2 means invalid usage, an absent or malformed manifest, or a commit that the checkout
+does not have. Exit 3 means the checkout could not export the recorded commit at all: the deny list
+in its `.private-identifiers` matched, a required file is missing, or Git failed. Exit 3 prints
+`cannot export <cell-sha> with this checkout` and the reasons to stderr, and no per-path diff. Like
+the verifier, it skips `node_modules` directories and links. It reads only local Git objects and
+needs no network or `bun install`.
+
+The command runs the exporter from the current checkout on the old commit, not the exporter as it
+was at that commit. Its include rules, package list, manifest format and deny list all come from
+the checkout. A later change to any of them can make an older snapshot report drift (exit 1) or fail
+to export (exit 3) even though nobody edited it. When that happens, rerun the check from a cell
+checkout at the recorded commit to see whether the snapshot itself changed.
+
+To see how far a snapshot has fallen behind, run:
+
+```sh
+bun scripts/snapshot-check.ts staleness <snapshot-dir> [--ref <rev>] [--json]
+```
+
+`--ref` defaults to `HEAD`, which is the default branch in a fresh clone. The text output names
+the recorded commit and its committer date, then the number of commits it is behind and ahead of
+the ref:
+
+```text
+snapshot <cell-sha> committed 2027-01-15T09:30:00+00:00
+behind 12, ahead 0 of HEAD at <ref-sha>
+```
+
+`--json` prints the same data under the schema `cell-snapshot-staleness/v1` with the fields
+`commit`, `committedAt`, `ref`, `refCommit`, `behind` and `ahead`. A snapshot of the ref itself
+reports `behind 0`. A nonzero `ahead` means the recorded commit is not on the ref, for example a
+snapshot of a branch that was never merged. The command exits 0 whatever the counts are; the
+embedder decides what is too old.
+
+This sample weekly job for GitHub Actions runs both checks against a snapshot vendored under
+`vendor/cell`. It fails when the snapshot does not reproduce or is more than 50 commits behind.
+Adjust the path and the threshold, and pin the actions as your repository does:
+
+```yaml
+name: cell snapshot
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: embedder
+      - uses: actions/checkout@v7
+        with:
+          repository: frozename/cell
+          path: cell
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Reproduce the vendored snapshot
+        working-directory: cell
+        run: bun scripts/snapshot-check.ts reproduce ../embedder/vendor/cell
+      - name: Report snapshot age
+        working-directory: cell
+        run: |
+          bun scripts/snapshot-check.ts staleness ../embedder/vendor/cell
+          behind=$(bun scripts/snapshot-check.ts staleness ../embedder/vendor/cell --json | jq .behind)
+          test "$behind" -le 50
+```
+
+`fetch-depth: 0` is required: both checks need the recorded commit and, for `staleness`, the
+history between it and the ref.
+
 Use Bun 1.4.3, `@types/bun` 1.4.3 or newer, and a TypeScript configuration with Bun types that
 covers the vendored files. Older Bun types do not accept the SDK's `proxy: false` fetch option.
 Pin zod to exactly 4.6.6 to share one copy and preserve schema identity and `ZodError`
