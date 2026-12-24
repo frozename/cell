@@ -8,6 +8,10 @@ type Shape = Readonly<{
   kind?: SandboxClass["kind"];
   flavours?: SandboxClass["flavours"];
   prepare?: SandboxClass["network"]["prepare"];
+  /** Limits the selector does not measure, over the defaults below. */
+  limits?: Partial<SandboxClass["limits"]>;
+  maxTtlS?: number;
+  idleTtlS?: number;
 }>;
 
 export function sandboxClass(id: string, shape: Shape): SandboxClass {
@@ -21,8 +25,10 @@ export function sandboxClass(id: string, shape: Shape): SandboxClass {
       pids: 512,
       timeoutS: shape.timeoutS,
       outputMaxBytes: 1_048_576,
+      ...shape.limits,
     },
-    maxTtlS: 900,
+    maxTtlS: shape.maxTtlS ?? 900,
+    ...(shape.idleTtlS === undefined ? {} : { idleTtlS: shape.idleTtlS }),
     network: { runtime: "none", prepare: shape.prepare ?? "none" },
   };
 }
