@@ -33,6 +33,12 @@ export function canProvision(kind: SandboxKind, gitIn: boolean): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
 }
 
+/** A kind whose workspace arrives only through git-in needs a backend whose units import. */
+export function backendServesKind(backend: IsolationBackend, kind: SandboxKind): boolean {
+  if (kind !== "terminal" && kind !== "scratch") return true;
+  return backend.offersGitImport?.(kind) === true;
+}
+
 type Termination = Parameters<ControlUnits["terminate"]>[1];
 type Stopped = Awaited<ReturnType<ControlUnits["terminate"]>>;
 type Entry = { runtime: LeaseRuntime; retire?: string };
@@ -107,7 +113,8 @@ export class RuntimeRegistry {
     if (
       !canProvision(kind, this.deps.gitIn === "on") ||
       backend?.createWorkspace === undefined ||
-      backend.createLease === undefined
+      backend.createLease === undefined ||
+      !backendServesKind(backend, kind)
     ) {
       return { ok: false } as const;
     }

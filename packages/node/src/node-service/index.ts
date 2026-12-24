@@ -16,7 +16,12 @@ import { createHandlers } from "./handlers.js";
 import { createHealth, type NodeHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
 import { createObservations } from "./observations.js";
-import { canProvision, resolveLeaseBackend, RuntimeRegistry } from "./runtime-registry.js";
+import {
+  backendServesKind,
+  canProvision,
+  resolveLeaseBackend,
+  RuntimeRegistry,
+} from "./runtime-registry.js";
 import { unitInventory } from "./unit-inventory.js";
 import { parseWorkspaceReuse } from "./workspace-provision.js";
 
@@ -36,9 +41,10 @@ function serviceAdmission(
       const catalogue = deps.admission.catalogue();
       const classes = catalogue.classes.flatMap<AdmissionCatalogue["classes"][number]>((item) => {
         if (!canProvision(item.kind, gitIn)) return [];
-        const [first, ...rest] = item.flavours.filter((flavour) =>
-          provisionableBackend(deps.resolveBackend(flavour, item.id)),
-        );
+        const [first, ...rest] = item.flavours.filter((flavour) => {
+          const backend = deps.resolveBackend(flavour, item.id);
+          return provisionableBackend(backend) && backendServesKind(backend, item.kind);
+        });
         return first === undefined ? [] : [{ ...item, flavours: [first, ...rest] }];
       });
       return {
