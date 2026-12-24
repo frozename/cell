@@ -121,7 +121,7 @@ export interface CheckCacheOptions {
    * Lowercase hex sha256 of the synced workspace input tree the check reads. The mounted
    * dependency view is read from the unit and keyed separately.
    */
-  readonly inputTreeDigest: string;
+  readonly inputTreeDigest?: string;
   /** The client or tenant the lease serves. A shared cache never serves one scope to another. */
   readonly scope: string;
   /** Shadow mode only: how the fresh result compared with the cached one. */
@@ -198,7 +198,7 @@ function actionKey(options: ExecOptions, cache: CheckCacheOptions): string | und
     stdin,
     limits: { ...options.limits, timeoutS, outputMaxBytes },
     toolchain: cache.toolchain,
-    inputTreeDigest: cache.inputTreeDigest,
+    inputTreeDigest: cache.inputTreeDigest ?? "",
     scope: cache.scope,
     dependencies,
   });

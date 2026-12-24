@@ -15,6 +15,7 @@ export {
   type ActionKeyInputs,
   type ActionToolchain,
   deriveActionKey,
+  deriveInputTreeDigest,
 } from "./exec/action-key.js";
 export {
   type CachedCheck,

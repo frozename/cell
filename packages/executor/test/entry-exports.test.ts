@@ -22,6 +22,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "WorkspaceSync",
     "calculatePlan",
     "deriveActionKey",
+    "deriveInputTreeDigest",
     "derivePrepareNamespace",
     "expandMembers",
     "isAdoptionPreChange",

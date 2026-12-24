@@ -7,11 +7,14 @@ import {
   type DependencyPreparer,
   type DependencyViews,
   deriveActionKey,
+  deriveInputTreeDigest,
   type ExecOptions,
+  type InspectedEntry,
   type IsolationUnit,
   runCachedCheck,
   type ShadowOutcome,
   type StructuredExecResult,
+  type WorkspaceApplier,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
 
@@ -25,7 +28,16 @@ const toolchain = {
   os: "linux",
   arch: "x64",
 };
-const tree = "b".repeat(64);
+const synced = {
+  path: "a.test.ts",
+  type: "file",
+  size: 4,
+  mtimeNs: 0n,
+  mode: 0o644,
+  sha256: "b".repeat(64),
+} as const satisfies InspectedEntry;
+const workspace: readonly InspectedEntry[] = [synced];
+const tree = deriveInputTreeDigest(workspace) ?? "";
 
 interface Child {
   readonly stdout?: string;
@@ -37,8 +49,10 @@ type Platform = DependencyPreparer["platform"];
 
 interface Request {
   readonly kind?: ExecOptions["kind"];
-  /** A dependency preparer to mount on the unit. */
-  readonly mount?: { readonly dependencies: DependencyPreparer };
+  /** A dependency preparer to mount on the unit; null mounts none. Defaults to a detached one. */
+  readonly mount?: { readonly dependencies: DependencyPreparer } | null;
+  /** The workspace the unit inspects; null gives the unit no inspector. */
+  readonly workspace?: WorkspaceApplier["inspect"] | readonly InspectedEntry[] | null;
   readonly env?: Readonly<Record<string, string>>;
   readonly outputMaxBytes?: number;
   readonly signal?: AbortSignal;
@@ -83,13 +97,23 @@ function preparer(views: DependencyViews | null, platform: Platform): Dependency
   };
 }
 
+function applier(inspected: Request["workspace"]): { workspaceApplier?: WorkspaceApplier } {
+  if (inspected === null) return {};
+  const inspect =
+    typeof inspected === "function"
+      ? inspected
+      : (): Promise<readonly InspectedEntry[]> => Promise.resolve(inspected ?? workspace);
+  return { workspaceApplier: { inspect, removeEntries: unavailable, installEntries: unavailable } };
+}
+
 function isolation(unit: FakeBackend["unit"], request: Request): IsolationUnit {
   const base: IsolationUnit = {
     spawn: (spawn) => unit.spawn(spawn),
     kill: (execId) => unit.kill(execId),
     cleanup: () => unit.cleanup(),
   };
-  return { ...base, ...request.mount };
+  const mounted = request.mount === undefined ? mount(null) : request.mount;
+  return { ...base, ...mounted, ...applier(request.workspace) };
 }
 
 function options(unit: FakeBackend["unit"], request: Request, out: Uint8Array[][]): ExecOptions {
@@ -150,12 +174,8 @@ function store(limits = { maxEntries: 8, maxBytes: 1 << 20 }): CheckResultCache 
   return new CheckResultCache(limits);
 }
 
-function serve(
-  cache: CheckResultCache,
-  inputTreeDigest = tree,
-  scope = "client-a",
-): CheckCacheOptions {
-  return { cache, mode: "serve", toolchain, inputTreeDigest, scope };
+function serve(cache: CheckResultCache, scope = "client-a"): CheckCacheOptions {
+  return { cache, mode: "serve", toolchain, scope };
 }
 
 function shadow(cache: CheckResultCache, outcomes: ShadowOutcome[]): CheckCacheOptions {
@@ -163,7 +183,6 @@ function shadow(cache: CheckResultCache, outcomes: ShadowOutcome[]): CheckCacheO
     cache,
     mode: "shadow",
     toolchain,
-    inputTreeDigest: tree,
     scope: "client-a",
     onShadow: (outcome): void => {
       outcomes.push(outcome);
@@ -208,8 +227,8 @@ test("a failing check is never recorded", async () => {
 // Kills: deriving a key without a client scope.
 test("an empty scope disables the cache", async () => {
   const cache = store();
-  await check(serve(cache, tree, ""));
-  expect((await check(serve(cache, tree, ""))).spawned).toBe(1);
+  await check(serve(cache, ""));
+  expect((await check(serve(cache, ""))).spawned).toBe(1);
   expect(cache.size).toBe(0);
 });
 
@@ -217,12 +236,37 @@ test("an empty scope disables the cache", async () => {
 test("a different input tree runs the check again", async () => {
   const cache = store();
   await check(serve(cache));
-  expect((await check(serve(cache, "c".repeat(64)))).spawned).toBe(1);
+  const edited = [{ ...synced, sha256: "c".repeat(64) }];
+  expect((await check(serve(cache), {}, { workspace: edited })).spawned).toBe(1);
+});
+
+// Kills: keying on a caller-supplied synced digest, so files an earlier exec changed after sync
+// reuse the pass recorded for the synced tree.
+test.each<[string, readonly InspectedEntry[]]>([
+  ["a written file", [...workspace, { ...synced, path: "b.test.ts" }]],
+  ["a deleted file", []],
+  ["a touched file", [{ ...synced, mtimeNs: 5_000_000n }]],
+])("%s after sync runs the check again", async (_name, changed) => {
+  const cache = store();
+  await check(serve(cache));
+  expect((await check(serve(cache), {}, { workspace: changed })).spawned).toBe(1);
+  expect((await check(serve(cache), {}, { workspace: changed })).spawned).toBe(0);
+});
+
+// Kills: caching when the unit cannot report the tree the check reads.
+test.each<[string, Request["workspace"]]>([
+  ["no inspector", null],
+  ["a failing inspector", (): Promise<never> => Promise.reject(new Error("inspect failed"))],
+  ["an entry it cannot describe", [...workspace, { path: "fifo", type: "other" }]],
+])("a unit with %s disables the cache", async (_name, inspected) => {
+  const cache = store();
+  await check(serve(cache), {}, { workspace: inspected });
+  expect((await check(serve(cache), {}, { workspace: inspected })).spawned).toBe(1);
+  expect(cache.size).toBe(0);
 });
 
 // Kills: a key that omits the mounted dependency view, so a lease without prepare reuses a pass.
 test.each<[string, Request, Request]>([
-  ["a view against none", { mount: mount(view) }, {}],
   ["a view against a detached one", { mount: mount(view) }, { mount: mount(null) }],
   [
     "two different views",
@@ -253,8 +297,16 @@ test("an unreadable dependency view disables the cache", async () => {
 // Kills: sharing one cache across clients, so one client's transcript is served to another.
 test("a different scope runs the check again", async () => {
   const cache = store();
-  await check(serve(cache, tree, "client-a"));
-  expect((await check(serve(cache, tree, "client-b"))).spawned).toBe(1);
+  await check(serve(cache, "client-a"));
+  expect((await check(serve(cache, "client-b"))).spawned).toBe(1);
+});
+
+// Kills: trusting the caller toolchain on a unit that reports no platform to check it against.
+test("a unit without a dependency preparer disables the cache", async () => {
+  const cache = store();
+  await check(serve(cache), {}, { mount: null });
+  expect((await check(serve(cache), {}, { mount: null })).spawned).toBe(1);
+  expect(cache.size).toBe(0);
 });
 
 // Kills: trusting a caller toolchain that disagrees with the platform the unit reports.
@@ -303,14 +355,6 @@ test("only the check kind is cached", async () => {
   const cache = store();
   await check(serve(cache), {}, { kind: "build" });
   expect((await check(serve(cache), {}, { kind: "build" })).spawned).toBe(1);
-  expect(cache.size).toBe(0);
-});
-
-// Kills: caching under a key derived from a malformed input digest.
-test("a malformed input digest disables the cache", async () => {
-  const cache = store();
-  await check(serve(cache, "not a digest"));
-  expect((await check(serve(cache, "not a digest"))).spawned).toBe(1);
   expect(cache.size).toBe(0);
 });
 
@@ -398,6 +442,21 @@ test("a fresh failure in shadow mode is a mismatch and evicts the cached pass", 
   const failed = await check(shadow(cache, outcomes), { rc: 1 });
   expect(failed.result).toMatchObject({ ok: true, result: { rc: 1 } });
   expect(outcomes).toEqual(["miss", "mismatch"]);
+  expect(cache.size).toBe(0);
+});
+
+// Kills: letting a throwing diagnostic hook lose the exec result or skip the cache update.
+test("a throwing shadow hook keeps the result and still updates the cache", async () => {
+  const cache = store();
+  const throwing: CheckCacheOptions = {
+    ...shadow(cache, []),
+    onShadow: (): void => {
+      throw new Error("metrics down");
+    },
+  };
+  await check(throwing);
+  const failed = await check(throwing, { rc: 1 });
+  expect(failed.result).toMatchObject({ ok: true, result: { rc: 1 } });
   expect(cache.size).toBe(0);
 });
 

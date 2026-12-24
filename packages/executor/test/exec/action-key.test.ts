@@ -1,4 +1,9 @@
-import { type ActionKeyInputs, deriveActionKey } from "@cell/executor";
+import {
+  type ActionKeyInputs,
+  deriveActionKey,
+  deriveInputTreeDigest,
+  type InspectedEntry,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
 
 const base: ActionKeyInputs = {
@@ -100,4 +105,52 @@ test.each<[string, Partial<ActionKeyInputs>]>([
   ["non-finite limit", { limits: { ...base.limits, memGiB: Number.NaN } }],
 ])("%s gives no key", (_name, overrides) => {
   expect(keyOf(overrides)).toBeUndefined();
+});
+
+const file = {
+  path: "src/a.ts",
+  type: "file",
+  size: 3,
+  mtimeNs: 1_000_000n,
+  mode: 0o644,
+  sha256: "a".repeat(64),
+} as const satisfies InspectedEntry;
+const directory = { path: "src", type: "directory", mtimeNs: 1_000_000n, mode: 0o755 } as const;
+const link = { path: "link", type: "symlink", mtimeNs: 1_000_000n, link: "src/a.ts" } as const;
+const tree: readonly InspectedEntry[] = [directory, file, link];
+
+// Kills: a changed domain tag, version, entry order or framing that does not bump the digest version.
+test("the v1 input tree digest is pinned", () => {
+  expect(deriveInputTreeDigest(tree)).toBe(
+    "53844788e0fa1d6cbff629990f85416809fd910353a3ddf4da9e0b7a244d24a4",
+  );
+});
+
+// Kills: dropping any inspected property from the tree digest, so an edited workspace keeps its key.
+test.each<[string, readonly InspectedEntry[]]>([
+  ["file content", [directory, { ...file, sha256: "b".repeat(64) }, link]],
+  ["file size", [directory, { ...file, size: 4 }, link]],
+  ["file mode", [directory, { ...file, mode: 0o755 }, link]],
+  ["file mtime", [directory, { ...file, mtimeNs: 2_000_000n }, link]],
+  ["file path", [directory, { ...file, path: "src/b.ts" }, link]],
+  ["symlink target", [directory, file, { ...link, link: "src" }]],
+  ["missing entry", [directory, file]],
+])("a different %s gives a different input tree digest", (_name, changed) => {
+  const digest = deriveInputTreeDigest(changed);
+  expect(digest).toMatch(/^[0-9a-f]{64}$/);
+  expect(digest).not.toBe(deriveInputTreeDigest(tree));
+});
+
+// Kills: hashing entries in inspection order instead of a canonical order.
+test("inspection order does not change the input tree digest", () => {
+  expect(deriveInputTreeDigest([...tree].reverse())).toBe(deriveInputTreeDigest(tree));
+});
+
+// Kills: digesting a tree that holds entries the manifest cannot describe, instead of refusing.
+test.each<[string, readonly InspectedEntry[]]>([
+  ["special file", [...tree, { path: "fifo", type: "other" }]],
+  ["setuid file", [directory, { ...file, mode: 0o4755 }]],
+  ["duplicate path", [...tree, file]],
+])("a tree with a %s gives no input tree digest", (_name, inspected) => {
+  expect(deriveInputTreeDigest(inspected)).toBeUndefined();
 });

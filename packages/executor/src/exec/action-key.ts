@@ -3,6 +3,8 @@ import type { Resources, SandboxKind } from "@cell/contract";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
+import type { InspectedEntry } from "../workspace/inspection.js";
+
 import { appendFields } from "../prepare/cache-key.js";
 
 /** Identity of everything outside the workspace that the check runs with. */
@@ -108,4 +110,9 @@ export function deriveActionKey(input: ActionKeyInputs): string | undefined {
   const hash = createHash("sha256").update("cell.exec.actionKey.v1\0");
   appendFields(hash, fields(input));
   return hash.digest("hex");
+}
+
+/** Digest the workspace tree a unit inspection reports. Not yet implemented: never digests. */
+export function deriveInputTreeDigest(_inspected: readonly InspectedEntry[]): string | undefined {
+  return undefined;
 }
