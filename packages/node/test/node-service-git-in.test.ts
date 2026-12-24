@@ -180,26 +180,14 @@ test.each([
   });
 });
 
-// Kills: advertising or serving git-in for a unit that has no hardened importer.
-test("git-in is not implemented for a unit without an importer", async () => {
+// Kills: offering terminal classes, and reporting them ready, when gitIn is on but the backend's
+// units offer no hardened importer, so every lease's workspace could never arrive.
+test("git-in on without a backend importer offers no terminal class and is not ready", async () => {
   await withService({ gitIn: "on", outcome: "none" }, async (f) => {
-    const grant = await lease(f.service, f, terminalInput);
-    const hello = await exchange(f.service, grant, "hello");
-    expect(HelloResponseSchema.parse(JSON.parse(hello.stdout.toString())).verbs).not.toContain(
-      "git-in",
-    );
-    const reply = await exchange(
-      f.service,
-      grant,
-      "git-in",
-      { head, bytes: body.byteLength },
-      body,
-    );
-    expect(decodeDataPlaneError(reply.stderr, reply.sshExit)).toEqual({
-      code: "unavailable",
-      sshExit: 69,
-      message: "Verb not implemented",
-    });
+    const result = data(await f.service.control.acquire(f.base.auth(terminalInput)));
+    expect(result.ok).toBe(false);
+    expect(f.controls.leaseOptions).toEqual([]);
+    expect(await f.service.health()).toMatchObject({ ready: false });
   });
 });
 

@@ -141,6 +141,8 @@ function fakeBackend(state: BackendState): IsolationBackend {
   return {
     flavour: "linux-container",
     probe: (): Promise<BackendProbe> => Promise.resolve({ available: true, detail: "ready" }),
+    offersGitImport: (kind): boolean =>
+      state.gitImport !== undefined && (kind === "terminal" || kind === "scratch"),
     async createWorkspace(id): Promise<string> {
       state.beforeMkdir?.(id);
       if (state.failMkdir || state.workspaces.has(id)) {
