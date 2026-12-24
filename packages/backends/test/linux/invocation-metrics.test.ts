@@ -2,7 +2,14 @@ import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, limits } from "./harness.js";
+import {
+  argumentLogged,
+  cleanup,
+  harness,
+  limits,
+  SLEEP_LONG_ENTERED,
+  SLEEP_LONG_RELEASE,
+} from "./harness.js";
 import { FORGE_METRICS, LEAF_CPU_STAT, PLACEMENT_WAIT } from "./invocation-fixture.js";
 
 const leaseId = "invocation-metrics";
@@ -104,6 +111,26 @@ test("a placed exec whose cgroup counter is unreadable reports no CPU", async ()
     expect(result.code).toBe(0);
     expect(result.cpuS).toBe(0);
   } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a targeted stop that removes the leaf before reading its counter, so the stopped
+// invocation's result can no longer report the CPU it used.
+test("a stopped exec reports the CPU its leaf counted before the stop removed it", async () => {
+  const state = await harness({ sleepLongGate: true });
+  let pending: ReturnType<State["backend"]["spawnIn"]> | undefined;
+  try {
+    await open(state);
+    await forgingWorkload(state);
+    pending = state.backend.spawnIn({ ...args, argv: ["sleep-long"] });
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+    expect(await state.backend.stopInvocation(leaseId, args.execId)).toBe("proven");
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    expect((await pending).cpuS).toBe(0.25);
+  } finally {
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    await pending?.catch(() => undefined);
     await cleanup(state.root);
   }
 });

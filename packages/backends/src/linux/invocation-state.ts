@@ -16,6 +16,8 @@ export interface InvocationPlacement {
   /** The exec root the placement moved into the leaf. */
   root?: ExecRoot;
   verified: boolean;
+  /** The leaf's CPU counter, read once before the leaf can be removed. */
+  cpuUsec?: number;
   reclaiming?: Promise<void>;
 }
 

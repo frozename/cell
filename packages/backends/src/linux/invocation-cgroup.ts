@@ -206,6 +206,16 @@ function parseStat(pid: number, text: string): ExecRoot {
   return { pid, startTime };
 }
 
+function usageUsec(text: string): number {
+  const rows = text.split("\n").filter((row) => row.startsWith("usage_usec "));
+  const value = rows.length === 1 ? rows[0]?.slice("usage_usec ".length) : undefined;
+  if (value === undefined || !/^\d{1,20}$/.test(value))
+    throw new Error("invalid cgroup CPU record");
+  const usec = Number(value);
+  if (!Number.isSafeInteger(usec)) throw new Error("invalid cgroup CPU record");
+  return usec;
+}
+
 function populated(text: string): boolean {
   const rows = text.split("\n").filter((row) => /^populated\b/.test(row));
   if (rows.length === 1 && rows[0] === "populated 0") return false;
@@ -363,6 +373,18 @@ export class InvocationCgroup {
     if (reply === "none\n") return false;
     await this.unshare(this.clock.now() + MANAGEMENT_MS, THAW, path).catch(() => undefined);
     throw new Error("invocation signal delivery was not confirmed");
+  }
+
+  /**
+   * The CPU time the kernel charged to the leaf, in microseconds. The host reads it directly, so
+   * nothing running inside the unit can change what it reports; the leaf holds only the
+   * invocation's own processes, so a concurrent invocation's CPU is never counted.
+   */
+  async cpuUsec(leaf: InvocationLeaf, deadline: number): Promise<number> {
+    const path = leafPath(leaf);
+    return await this.byDeadline(deadline, async () =>
+      usageUsec(await this.readText(`${path}/cpu.stat`)),
+    );
   }
 
   async remove(leaf: InvocationLeaf, deadline = this.clock.now() + MANAGEMENT_MS): Promise<void> {
