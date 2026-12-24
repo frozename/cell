@@ -4,7 +4,12 @@ import { Buffer } from "node:buffer";
 
 import type { ExecOptions, StructuredExecResult } from "./types.js";
 
-import { type ActionDependencyView, type ActionToolchain, deriveActionKey } from "./action-key.js";
+import {
+  type ActionDependencyView,
+  type ActionToolchain,
+  deriveActionKey,
+  deriveInputTreeDigest,
+} from "./action-key.js";
 import { execErrors, rejected, runStructuredExec } from "./core.js";
 
 export interface CheckCacheLimits {
@@ -112,19 +117,21 @@ export interface CheckCacheOptions {
    * shadow runs every check and compares it with the cached result; serve replays a cached pass.
    * A served hit stops the whole unit as a fresh check does, but spawns nothing: it does not
    * recreate per-exec scratch, mark exec phases or write workspace files. Serve only checks whose
-   * single effect is their result.
+   * single effect is their result. A hit replays the recorded stdout, then the recorded stderr, one
+   * chunk each, with the recorded timings: the original interleaving of the two streams is not
+   * kept, and shadow comparison ignores it.
    */
   readonly mode: "shadow" | "serve";
-  /** Must agree with the platform the unit's dependency preparer reports, or nothing is cached. */
-  readonly toolchain: ActionToolchain;
   /**
-   * Lowercase hex sha256 of the synced workspace input tree the check reads. The mounted
-   * dependency view is read from the unit and keyed separately.
+   * The image, OS and architecture must agree with the platform the unit's dependency preparer
+   * reports, and a unit without a preparer is never cached. The unit reports no Bun version, so
+   * bun is the caller's assertion; it is keyed, and the mounted dependency view's prepare key
+   * covers it as well.
    */
-  readonly inputTreeDigest?: string;
+  readonly toolchain: ActionToolchain;
   /** The client or tenant the lease serves. A shared cache never serves one scope to another. */
   readonly scope: string;
-  /** Shadow mode only: how the fresh result compared with the cached one. */
+  /** Shadow mode only: how the fresh result compared with the cached one. A throw is ignored. */
   readonly onShadow?: (outcome: ShadowOutcome) => void;
 }
 
@@ -178,18 +185,34 @@ function dependencyView(options: ExecOptions): ActionDependencyView | null | und
 function platformAgrees(options: ExecOptions, toolchain: ActionToolchain): boolean {
   const platform = options.unit.dependencies?.platform;
   return (
-    platform === undefined ||
-    (platform.imageDigest === toolchain.imageDigest &&
-      platform.os === toolchain.os &&
-      platform.arch === toolchain.arch)
+    platform?.imageDigest === toolchain.imageDigest &&
+    platform.os === toolchain.os &&
+    platform.arch === toolchain.arch
   );
 }
 
+// The tree is inspected at check time, not taken from the last sync: an earlier exec in the lease,
+// or a reused workspace, may have changed files since. Inspection hashes every file.
+async function inputTreeDigest(options: ExecOptions): Promise<string | undefined> {
+  const applier = options.unit.workspaceApplier;
+  if (applier?.inspect === undefined) return undefined;
+  try {
+    return deriveInputTreeDigest(await applier.inspect(options.signal));
+  } catch {
+    return undefined;
+  }
+}
+
 // Undefined, which disables the cache for this run, when any input cannot be established.
-function actionKey(options: ExecOptions, cache: CheckCacheOptions): string | undefined {
+async function actionKey(
+  options: ExecOptions,
+  cache: CheckCacheOptions,
+): Promise<string | undefined> {
   const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
   const dependencies = dependencyView(options);
   if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
+  const tree = await inputTreeDigest(options);
+  if (tree === undefined || options.signal.aborted) return undefined;
   return deriveActionKey({
     kind: options.kind,
     argv,
@@ -198,7 +221,7 @@ function actionKey(options: ExecOptions, cache: CheckCacheOptions): string | und
     stdin,
     limits: { ...options.limits, timeoutS, outputMaxBytes },
     toolchain: cache.toolchain,
-    inputTreeDigest: cache.inputTreeDigest ?? "",
+    inputTreeDigest: tree,
     scope: cache.scope,
     dependencies,
   });
@@ -237,6 +260,14 @@ function shadowOutcome(
   return same ? "match" : "mismatch";
 }
 
+function report(cache: CheckCacheOptions, outcome: ShadowOutcome): void {
+  try {
+    cache.onShadow?.(outcome);
+  } catch {
+    // A diagnostic hook must not cost the caller the exec result or the cache update.
+  }
+}
+
 function freshEntry(run: StructuredExecResult, tee: Capture): CachedCheck | undefined {
   if (!run.ok || run.outputLimited || run.retireSlot) return undefined;
   return tee.entry(run.result);
@@ -245,7 +276,9 @@ function freshEntry(run: StructuredExecResult, tee: Capture): CachedCheck | unde
 /**
  * Run a check through the opt-in result cache. Without cache options, for any kind but check, for a
  * request the executor would refuse, or when the action key cannot be derived, this is exactly
- * runStructuredExec. Only a clean pass is recorded, so a cached failure is never served.
+ * runStructuredExec. Only a clean pass is recorded, so a cached failure is never served. The caller
+ * runs no other exec or sync on the lease meanwhile: the key describes the tree inspected before
+ * the check, and the unit's inspector requires exclusive access.
  */
 export async function runCachedCheck(
   options: ExecOptions,
@@ -258,15 +291,15 @@ export async function runCachedCheck(
     options.signal.aborted ||
     disconnect?.aborted === true ||
     rejected(options) !== undefined;
-  const key = doubtful ? undefined : actionKey(options, cache);
+  const key = doubtful ? undefined : await actionKey(options, cache);
   if (cache === undefined || key === undefined) return await runStructuredExec(options, disconnect);
   const cached = cache.cache.get(key);
   if (cache.mode === "serve" && cached !== undefined) return await replay(options, cached);
   const tee = capture(options, cache.cache.maxBytes);
   const run = await runStructuredExec(tee.options, disconnect);
   const fresh = freshEntry(run, tee);
-  if (cache.mode === "shadow") cache.onShadow?.(shadowOutcome(cached, fresh));
   if (fresh === undefined) cache.cache.delete(key);
   else cache.cache.set(key, fresh);
+  if (cache.mode === "shadow") report(cache, shadowOutcome(cached, fresh));
   return run;
 }

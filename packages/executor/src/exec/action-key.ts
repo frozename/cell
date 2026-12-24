@@ -1,4 +1,4 @@
-import type { Resources, SandboxKind } from "@cell/contract";
+import type { ManifestEntry, Resources, SandboxKind } from "@cell/contract";
 
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import type { InspectedEntry } from "../workspace/inspection.js";
 
 import { appendFields } from "../prepare/cache-key.js";
+import { classifyInspection } from "../workspace/inspection.js";
 
 /** Identity of everything outside the workspace that the check runs with. */
 export interface ActionToolchain {
@@ -34,7 +35,7 @@ export interface ActionKeyInputs {
   /** The effective limits the child runs under, including the requested deadline and output cap. */
   readonly limits: Readonly<Resources>;
   readonly toolchain: ActionToolchain;
-  /** Lowercase hex sha256 of the synced workspace input tree the check reads. */
+  /** Lowercase hex sha256 of the workspace tree the check reads, from deriveInputTreeDigest. */
   readonly inputTreeDigest: string;
   /** The client or tenant the result belongs to. Results are never shared across scopes. */
   readonly scope: string;
@@ -112,7 +113,39 @@ export function deriveActionKey(input: ActionKeyInputs): string | undefined {
   return hash.digest("hex");
 }
 
-/** Digest the workspace tree a unit inspection reports. Not yet implemented: never digests. */
-export function deriveInputTreeDigest(_inspected: readonly InspectedEntry[]): string | undefined {
-  return undefined;
+function manifestFields(entry: ManifestEntry): Uint8Array[] {
+  return [
+    text(entry.path),
+    text(entry.type),
+    ...[entry.size, entry.mtime, entry.mode].map((value) => text(String(value))),
+    text(entry.type === "file" ? entry.sha256 : ""),
+    text(entry.type === "symlink" ? entry.link : ""),
+  ];
+}
+
+function classified(inspected: readonly InspectedEntry[]): ManifestEntry[] | undefined {
+  try {
+    const { entries, stale } = classifyInspection(inspected);
+    return stale.length === 0 ? entries : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Digest the workspace tree a unit inspection reports, or undefined when the inspection holds an
+ * entry the manifest cannot describe. Content, size, mode, mtime and symlink targets all count.
+ */
+export function deriveInputTreeDigest(inspected: readonly InspectedEntry[]): string | undefined {
+  const entries = classified(inspected);
+  if (entries === undefined) return undefined;
+  const sorted = entries
+    .map((entry): [Uint8Array, ManifestEntry] => [text(entry.path), entry])
+    .sort((left, right) => Buffer.compare(left[0], right[0]));
+  const hash = createHash("sha256").update("cell.exec.inputTree.v1\0");
+  appendFields(hash, [
+    count(sorted.length),
+    ...sorted.flatMap(([, entry]) => manifestFields(entry)),
+  ]);
+  return hash.digest("hex");
 }
