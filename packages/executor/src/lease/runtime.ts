@@ -534,7 +534,7 @@ export class LeaseRuntime {
       return Promise.resolve(failed(refusal ?? execErrors.unavailable));
     return this.run(async () => {
       try {
-        const imported = await gitImport(input.head, input.body);
+        const imported = await gitImport(input.head, input.body, this.lifetime.signal);
         const before = this.leaseError();
         if (before !== undefined) return failed(before);
         if (!imported.ok) return failed(gitRefusal(imported.reason));
@@ -554,7 +554,7 @@ export class LeaseRuntime {
     imported: readonly GitImportEntry[],
     bytes: number,
   ): Promise<void> {
-    const { manifest, archive } = gitWorkspace(imported);
+    const { manifest, archive } = await gitWorkspace(imported);
     const plan = await this.planWorkspace(sync, applier, manifest);
     const entries = plan.need.flatMap((path) => {
       const entry = archive.get(path);
