@@ -358,16 +358,19 @@ test("section 8 keeps at most three open items", async () => {
   }
 });
 
+// Kills: leaving the git-in ref name unspecified, or naming a ref the node does not accept.
+test("section 4.5 names the single git-in ref", async () => {
+  const source = await contract.text();
+  const section = source.split("### 4.5")[1]?.split("### 4.6")[0] ?? "";
+  expect(section).toContain("one advertised ref, named exactly `refs/cell/git-in`, at `head`");
+  expect(source.split("## 9. Deferred until after production")[1]).not.toContain("`git-in` ref");
+});
+
 // Kills: dropping a deferred item or its tracking note from section 9, or losing a settlement note.
 test("moved section 8 items stay traceable", async () => {
   const source = await contract.text();
   const deferred = source.split("## 9. Deferred until after production")[1] ?? "";
-  for (const item of [
-    "`git-in` ref",
-    "common-verbs",
-    "AGENTS.md",
-    "testhost executor (interpreter)",
-  ]) {
+  for (const item of ["common-verbs", "AGENTS.md", "testhost executor (interpreter)"]) {
     expect(deferred).toContain(item);
   }
   expect(source).toContain("outside the node contract");

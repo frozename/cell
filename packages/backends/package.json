@@ -20,6 +20,7 @@
     "#linux-exec-wrapper": "./src/linux/exec-wrapper.ts",
     "#linux-exec-env-file": "./src/linux/exec-env-file.ts",
     "#linux-dependency-cache": "./src/linux/dependency-cache.ts",
+    "#linux-git-*": "./src/linux/git-*.ts",
     "#linux-helper-timing": "./src/linux/helper-timing.ts",
     "#linux-workspace-*": "./src/linux/workspace-*.ts"
   },
