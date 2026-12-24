@@ -574,8 +574,9 @@ test("reproduce fails on an added file and on a removed file", async () => {
   });
 }, 120_000);
 
-// Kills: reproducing from an unvalidated manifest or a commit the checkout does not have.
-test("reproduce refuses a missing manifest and an unknown commit", async () => {
+// Kills: reproducing from an unvalidated manifest or a commit the checkout does not have, or
+// reporting a failed export of the recorded commit with the drift exit code.
+test("reproduce refuses a missing manifest, an unknown commit and an unexportable commit", async () => {
   await inTemp(async (temp) => {
     const repo = join(temp, "source");
     const commit = await seedFixture(repo, "FROM scratch\n");
@@ -592,6 +593,14 @@ test("reproduce refuses a missing manifest and an unknown commit", async () => {
     expect(await runBun([CHECK, "reproduce", snap], repo)).toEqual({
       code: 2,
       output: "invalid source commit\n",
+    });
+    await writeFile(join(snap, MANIFEST), JSON.stringify(manifest, null, 2) + "\n");
+    await writeFile(join(repo, ".private-identifiers"), "snapshot-marker\n");
+    const lines = [`cannot export ${commit} with this checkout`, "LICENSE:1 operator-literal"];
+    expect(await reproduceSnapshot(repo, snap)).toEqual({ code: 3, lines });
+    expect(await runBun([CHECK, "reproduce", snap], repo)).toEqual({
+      code: 3,
+      output: lines.map((line) => `${line}\n`).join(""),
     });
   });
 }, 120_000);
