@@ -1,4 +1,4 @@
-import { type ExecClock, scheduleDeadline, systemClock } from "@cell/executor";
+import { type ExecClock, type ExecSignal, scheduleDeadline, systemClock } from "@cell/executor";
 import { readdir } from "node:fs/promises";
 
 import {
@@ -62,6 +62,35 @@ const PLACE = [
   'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || exit 1; else gone "$child" || exit 1; fi; done',
 ].join("; ");
 const KILL = 'printf "1\\n" > "$1/cgroup.kill"';
+// A frozen task cannot exit, so while the leaf is frozen no member can free its PID or its group's
+// ID for reuse: the group is chosen and signalled as one, and only from this invocation's leaf. The
+// payload leader is the wrapper root's child that leads its own session, as the signallable wrapper
+// starts it; the root itself must still be the one placed. Every exit thaws the leaf.
+const SIGNAL = [
+  "set -f",
+  "leaf=$1; root=$2; expected=$3; sig=$4",
+  "leaf_group=${leaf#/sys/fs/cgroup}",
+  'case "$sig" in INT|TERM|KILL) ;; *) exit 1 ;; esac',
+  'fields() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; set -- ${stat##*) }; ppid=$2; pgid=$3; sid=$4; start=${20}; }',
+  'in_leaf() { IFS= read -r current 2>/dev/null < "/proc/$1/cgroup" && [ "$current" = "0::$leaf_group" ]; }',
+  'frozen() { while IFS= read -r line; do [ "$line" != "frozen 1" ] || return 0; done < "$leaf/cgroup.events"; return 1; }',
+  '[ -d "$leaf" ] || { echo none; exit 0; }',
+  "trap 'printf 0 > \"$leaf/cgroup.freeze\"' EXIT",
+  'printf 1 > "$leaf/cgroup.freeze" || exit 1',
+  'i=0; until frozen; do i=$((i+1)); [ "$i" -lt 100 ] || exit 1; sleep 0.01; done',
+  'fields "$root" && [ "$start" = "$expected" ] && in_leaf "$root" || { echo none; exit 0; }',
+  "leader=",
+  'for pid in $(cat "$leaf/cgroup.procs"); do fields "$pid" || continue; [ "$ppid" = "$root" ] && [ "$pid" = "$pgid" ] && [ "$pid" = "$sid" ] && in_leaf "$pid" || continue; [ -z "$leader" ] || exit 1; leader=$pid; done',
+  '[ -n "$leader" ] || { echo none; exit 0; }',
+  'kill -s "$sig" -- "-$leader" || exit 1',
+  "echo signalled",
+].join("; ");
+const THAW = 'printf 0 > "$1/cgroup.freeze"';
+const SIGNAL_NAMES: Readonly<Record<string, string>> = {
+  SIGINT: "INT",
+  SIGTERM: "TERM",
+  SIGKILL: "KILL",
+};
 const REMOVE = 'rmdir -- "$1"';
 // Relative names keep thousands of leaves within one command's argument limit.
 // `exec` makes the tracked process the one that removes them.
@@ -298,6 +327,39 @@ export class InvocationCgroup {
     }
   }
 
+  /**
+   * Delivers `sig` once to the process group the invocation's payload leads, chosen and signalled
+   * while the leaf is frozen. Resolves false when the leaf, its placed root or the payload group is
+   * gone. Rejects when the delivery is not confirmed, after one attempt to thaw the leaf; the
+   * signal command never runs twice, since a failure can follow a delivery.
+   */
+  async signalGroup({
+    leaf,
+    root,
+    sig,
+    deadline,
+  }: {
+    leaf: InvocationLeaf;
+    root: ExecRoot;
+    sig: ExecSignal;
+    deadline: number;
+  }): Promise<boolean> {
+    const path = leafPath(leaf);
+    const name = Object.hasOwn(SIGNAL_NAMES, sig) ? SIGNAL_NAMES[sig] : undefined;
+    if (name === undefined) throw new Error("invalid invocation signal");
+    if (!pidValid(root.pid) || !/^\d+$/.test(root.startTime))
+      throw new Error("invalid exec root identity");
+    const reply = await this.command(deadline, SIGNAL, path, String(root.pid), root.startTime, name)
+      .then((result) =>
+        result.code === 0 && !result.timedOut ? new TextDecoder().decode(result.stdout) : "",
+      )
+      .catch(() => "");
+    if (reply === "signalled\n") return true;
+    if (reply === "none\n") return false;
+    await this.unshare(this.clock.now() + MANAGEMENT_MS, THAW, path).catch(() => undefined);
+    throw new Error("invocation signal delivery was not confirmed");
+  }
+
   async remove(leaf: InvocationLeaf, deadline = this.clock.now() + MANAGEMENT_MS): Promise<void> {
     const path = leafPath(leaf);
     try {
@@ -461,6 +523,16 @@ export class InvocationCgroup {
   }
 
   private async unshare(deadline: number, script: string, ...args: string[]): Promise<void> {
+    const result = await this.command(deadline, script, ...args);
+    if (result.timedOut || result.code !== 0)
+      throw podmanFailure("invocation cgroup command", result);
+  }
+
+  private async command(
+    deadline: number,
+    script: string,
+    ...args: string[]
+  ): Promise<CommandResult> {
     const argv = ["unshare", "--", "/bin/sh", "-c", script, "cell-cgroup", ...args];
     const timeoutMs = Math.ceil(this.remaining(deadline));
     let exit: Promise<number> | undefined;
@@ -477,7 +549,6 @@ export class InvocationCgroup {
       // An outstanding placement or removal must not cross a unit lifecycle transition.
       if (script !== KILL) await exit;
     }
-    if (result.timedOut || result.code !== 0)
-      throw podmanFailure("invocation cgroup command", result);
+    return result;
   }
 }

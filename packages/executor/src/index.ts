@@ -31,6 +31,7 @@ export type {
   ExecClock,
   ExecOptions,
   ExecPhaseMarks,
+  ExecSignal,
   IsolationChild,
   IsolationExit,
   IsolationLeaseOptions,

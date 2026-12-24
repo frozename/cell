@@ -1,4 +1,5 @@
 import type { DataPlaneVerb } from "@cell/contract";
+import type { LeaseRuntime } from "@cell/executor";
 
 import type {
   DataPlaneLease,
@@ -20,8 +21,16 @@ const implemented: ReadonlySet<DataPlaneVerb> = new Set([
   "prepare",
   "exec",
   "run",
+  "signal",
   "gc",
 ]);
+
+// Prepare and signal also need a runtime whose unit supports them; signal is off unless it does.
+function implementedFor(verb: DataPlaneVerb, runtime: LeaseRuntime | undefined): boolean {
+  if (verb === "prepare") return runtime?.canPrepare() === true;
+  if (verb === "signal") return runtime?.canSignal() === true;
+  return implemented.has(verb);
+}
 
 function unavailable(
   lease: { id: string; requiresReady: boolean; exclusive: boolean },
@@ -71,9 +80,7 @@ function describe(
     workspaceKey: grant.workspaceKey,
     limits: grant.limits,
     liveVerbs: grant.execVerbs ?? [],
-    implementedVerbs: config.implementedVerbs.filter(
-      (verb) => implemented.has(verb) && (verb !== "prepare" || runtime?.canPrepare() === true),
-    ),
+    implementedVerbs: config.implementedVerbs.filter((verb) => implementedFor(verb, runtime)),
     canServe: runtime !== undefined && !runtime.isRetired(),
   };
 }

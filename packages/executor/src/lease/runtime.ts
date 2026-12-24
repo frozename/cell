@@ -3,6 +3,7 @@ import type {
   ManifestEntry,
   PrepareRequest,
   PrepareResponse,
+  SignalResponse,
   SyncApplyResponse,
   SyncPlanResponse,
 } from "@cell/contract";
@@ -10,6 +11,7 @@ import type {
 import type {
   ExecClock,
   ExecOptions,
+  ExecSignal,
   IsolationChild,
   IsolationLeaseOptions,
   IsolationUnit,
@@ -120,6 +122,7 @@ export class LeaseRuntime {
   private terminated: Termination | undefined;
   private retired = false;
   private cleanupUnproven = false;
+  private liveExec: string | undefined;
 
   constructor(options: LeaseRuntimeOptions) {
     this.options = options;
@@ -131,6 +134,28 @@ export class LeaseRuntime {
 
   canPrepare(): boolean {
     return this.unit?.dependencies !== undefined && this.options.dependencyCache !== undefined;
+  }
+
+  canSignal(): boolean {
+    return this.unit?.signal !== undefined;
+  }
+
+  /**
+   * Takes no exclusivity, so it runs beside the exec it targets. Only the exec running now is a
+   * target: an earlier ID resolves false here, before the unit is asked, whatever has replaced it.
+   * A delivery the unit could not confirm is reported unavailable and never retried.
+   */
+  async signal(execId: string, sig: ExecSignal): Promise<LeaseRuntimeResult<SignalResponse>> {
+    const refusal = this.inactive();
+    if (refusal !== undefined) return failed(refusal);
+    const { unit } = this;
+    if (unit?.signal === undefined) return failed(execErrors.unavailable);
+    if (this.liveExec !== execId) return { ok: true, reply: { signalled: false } };
+    try {
+      return { ok: true, reply: { signalled: await unit.signal(execId, sig) } };
+    } catch {
+      return failed(execErrors.unavailable);
+    }
   }
 
   isBusy(): boolean {
@@ -300,6 +325,7 @@ export class LeaseRuntime {
       const before = this.leaseError();
       if (before !== undefined)
         return { ...failed(before), outputLimited: false, retireSlot: false };
+      this.liveExec = input.args.execId;
       const completion = await runStructuredExec(
         {
           ...input,
@@ -312,7 +338,9 @@ export class LeaseRuntime {
           ...(clock === undefined ? {} : { clock }),
         },
         input.signal,
-      );
+      ).finally(() => {
+        this.liveExec = undefined;
+      });
       if (completion.retireSlot) this.retire("Execution stop could not be proven");
       const ended = this.leaseError();
       if (ended === undefined) return completion;

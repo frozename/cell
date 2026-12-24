@@ -116,6 +116,32 @@ function conflicts(options: Options, operation: DataPlaneOperation): boolean {
   );
 }
 
+function recordingHandlers(options: Options, calls: string[]): DataPlaneVerbHandlers {
+  return {
+    async structured(request, ctx): ReturnType<DataPlaneVerbHandlers["structured"]> {
+      calls.push(`handle ${request.verb}`);
+      if (options.handlers?.structured !== undefined)
+        return await options.handlers.structured(request, ctx);
+      return { ok: false, error: { code: "reject", sshExit: 65, message: "Policy refused" } };
+    },
+    async signal(request, ctx): ReturnType<DataPlaneVerbHandlers["signal"]> {
+      calls.push("handle signal");
+      if (options.handlers?.signal !== undefined)
+        return await options.handlers.signal(request, ctx);
+      return { ok: false, error: { code: "reject", sshExit: 65, message: "Policy refused" } };
+    },
+    async exec(request, ctx): ReturnType<DataPlaneVerbHandlers["exec"]> {
+      calls.push(`handle ${request.verb}`);
+      if (options.handlers?.exec !== undefined) return await options.handlers.exec(request, ctx);
+      return {
+        ok: false,
+        error: { code: "reject", sshExit: 65, message: "Policy refused" },
+        outputLimited: false,
+      };
+    },
+  };
+}
+
 export async function exchange(options: Options): Promise<ExchangeResult> {
   const calls: string[] = [];
   const stdout: Uint8Array[] = [];
@@ -196,23 +222,7 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
         return { ok: true, signal: new AbortController().signal, finish: () => undefined };
       },
     },
-    handlers: {
-      async structured(request, ctx) {
-        calls.push(`handle ${request.verb}`);
-        if (options.handlers?.structured !== undefined)
-          return await options.handlers.structured(request, ctx);
-        return { ok: false, error: { code: "reject", sshExit: 65, message: "Policy refused" } };
-      },
-      async exec(request, ctx) {
-        calls.push(`handle ${request.verb}`);
-        if (options.handlers?.exec !== undefined) return await options.handlers.exec(request, ctx);
-        return {
-          ok: false,
-          error: { code: "reject", sshExit: 65, message: "Policy refused" },
-          outputLimited: false,
-        };
-      },
-    },
+    handlers: recordingHandlers(options, calls),
   };
   const sshExit = await handleDataPlane({
     clientId: options.clientId ?? claims.client,

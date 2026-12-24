@@ -1,4 +1,4 @@
-import { type EnvSource, readEnv, systemClock } from "@cell/executor";
+import { type EnvSource, type ExecSignal, readEnv, systemClock } from "@cell/executor";
 
 import type { InvocationPlacement, InvocationState } from "./invocation-state.js";
 
@@ -18,6 +18,8 @@ const PLACEMENT_MS = 4_000;
 // invocations and the host's load. Nothing runs until the write succeeds.
 const DISCOVERY_MS = { default: 20_000, min: 1_000, max: 300_000 };
 const STOP_MS = 2_000;
+// Covers the wait for an in-flight placement and the frozen delivery's own freeze bound.
+const SIGNAL_MS = 4_000;
 
 export interface PlacementBudget {
   /** Bound from the exec client's start until its root is found. */
@@ -116,6 +118,7 @@ export class InvocationBoundary {
     const deadline = systemClock.now() + PLACEMENT_MS;
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
+    placement.root = root;
     await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });
     // A short workload can complete as soon as the write succeeds.
     placement.verified = true;
@@ -192,6 +195,24 @@ export class InvocationBoundary {
       throw new Error("invocation cgroup was not proven empty");
     await this.cgroups.remove(leaf, deadline);
     delete placement.leaf;
+  }
+
+  /**
+   * Signals the placed invocation's payload group. A placement still in flight is awaited, since
+   * its gate holds the payload until it lands; one that is unproven, cancelled or reclaimed has no
+   * group to signal.
+   */
+  async signal(placement: InvocationPlacement, sig: ExecSignal): Promise<boolean> {
+    const deadline = systemClock.now() + SIGNAL_MS;
+    try {
+      await this.awaitPlacement(placement, deadline);
+    } catch {
+      return false;
+    }
+    const { leaf, root, verified, cancellation } = placement;
+    if (!verified || leaf === undefined || root === undefined || cancellation.signal.aborted)
+      return false;
+    return await this.cgroups.signalGroup({ leaf, root, sig, deadline });
   }
 
   reclaimEmpty(placement: InvocationPlacement): Promise<void> {
