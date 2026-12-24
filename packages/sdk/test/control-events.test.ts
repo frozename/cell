@@ -183,13 +183,79 @@ test.each([
 test.each([
   ["FORBIDDEN", "client_error"],
   ["NOT_FOUND", "ContractMismatch"],
-  ["TOO_MANY_REQUESTS", "transport"],
 ])("a serialized-error with %s ends the stream as %s", async (code, reason) => {
   const error = JSON.stringify({ message: "fixture", code: -32603, data: { code } });
   await eventsWith(
     () => sse([connected, frame({ event: "serialized-error", data: error })]),
     async (node, seen) => {
       expect(await failureOf(collect(node))).toMatchObject({ reason });
+      expect(seen).toHaveLength(1);
+    },
+  );
+});
+
+function transient(code: string): string {
+  const error = JSON.stringify({ message: "fixture", code: -32603, data: { code } });
+  return frame({ event: "serialized-error", data: error });
+}
+
+// Kills: ending the follow on a transport-class serialized-error instead of reconnecting.
+test.each(["TOO_MANY_REQUESTS", "INTERNAL_SERVER_ERROR"])(
+  "a serialized-error with %s reconnects from the last accepted event",
+  async (code) => {
+    const [first, second] = [released("e1"), released("e2")];
+    await eventsWith(
+      (_request, index) =>
+        sse(
+          index === 0
+            ? [connected, message(first), transient(code)]
+            : [connected, message(second), ended],
+        ),
+      async (node, seen) => {
+        expect(await collect(node)).toEqual([first, second]);
+        expect(seen.map(({ lastEventId }) => lastEventId)).toEqual([null, "e1"]);
+      },
+    );
+  },
+);
+
+// Kills: ending the follow on a transport-class HTTP error envelope instead of reconnecting.
+test("a transport-class HTTP tRPC error on establishment is retried", async () => {
+  const event = released("e1");
+  await eventsWith(
+    (_request, index) =>
+      index === 0 ? trpcError("TOO_MANY_REQUESTS") : sse([connected, message(event), ended]),
+    async (node, seen) => {
+      expect(await collect(node)).toEqual([event]);
+      expect(seen).toHaveLength(2);
+    },
+  );
+});
+
+// Kills: retrying transport-class errors without the reconnectAttempts bound.
+test("transport-class errors that persist end as transport after reconnectAttempts", async () => {
+  await eventsWith(
+    () => trpcError("TOO_MANY_REQUESTS"),
+    async (node, seen) => {
+      expect(await failureOf(collect(node, { ...fast, reconnectAttempts: 2 }))).toMatchObject({
+        reason: "transport",
+      });
+      expect(seen).toHaveLength(3);
+    },
+  );
+});
+
+// Kills: retrying a serialized-error frame that carries an id, which is outside the profile.
+test("a serialized-error carrying an id is transport and is not retried", async () => {
+  const error = JSON.stringify({
+    message: "fixture",
+    code: -32603,
+    data: { code: "TOO_MANY_REQUESTS" },
+  });
+  await eventsWith(
+    () => sse([connected, frame({ event: "serialized-error", id: "e1", data: error })]),
+    async (node, seen) => {
+      expect(await failureOf(collect(node))).toMatchObject({ reason: "transport" });
       expect(seen).toHaveLength(1);
     },
   );
@@ -230,6 +296,43 @@ test("a silent stream is dropped after idleTimeoutMs and resumed", async () => {
       async (node, seen) => {
         expect(await collect(node, { ...fast, idleTimeoutMs: 200 })).toEqual([event]);
         expect(seen.map(({ lastEventId }) => lastEventId)).toEqual([null, "e1"]);
+      },
+    );
+  } finally {
+    hold.abort();
+  }
+});
+
+// Kills: counting idle drops of an established stream against reconnectAttempts.
+test("a quiet stream outlasting the reconnect budget keeps following", async () => {
+  const hold = new AbortController();
+  const event = released("e1");
+  try {
+    await eventsWith(
+      // Four silent windows exceed (reconnectAttempts + 1) * idleTimeoutMs before the event.
+      (_request, index) =>
+        index < 4 ? sse([connected], hold.signal) : sse([connected, message(event), ended]),
+      async (node, seen) => {
+        const options = { ...fast, idleTimeoutMs: 100, reconnectAttempts: 1 };
+        expect(await collect(node, options)).toEqual([event]);
+        expect(seen).toHaveLength(5);
+      },
+    );
+  } finally {
+    hold.abort();
+  }
+});
+
+// Kills: treating a silent stream that never sent connected as healthy.
+test("a stream silent before connected still counts against reconnectAttempts", async () => {
+  const hold = new AbortController();
+  try {
+    await eventsWith(
+      () => sse([":\n"], hold.signal),
+      async (node, seen) => {
+        const options = { ...fast, idleTimeoutMs: 100, reconnectAttempts: 1 };
+        expect(await failureOf(collect(node, options))).toMatchObject({ reason: "transport" });
+        expect(seen).toHaveLength(2);
       },
     );
   } finally {
