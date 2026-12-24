@@ -5,15 +5,19 @@ import { fchmod, fchown } from "node:fs";
 import { basename, dirname } from "node:path";
 import { promisify } from "node:util";
 
+import type { TreeLimits } from "./dependency-caps.js";
 import type { Identity, WorkspaceFilesystem } from "./workspace-fs.js";
 
 import { directoryNames, missing, readChunks } from "./dependency-inputs.js";
 
 export class InvalidDependencyTree extends Error {}
 
+export class DependencyTreeQuota extends Error {}
+
 export interface PublishPlan {
   readonly inputs: readonly string[];
   readonly members: readonly string[];
+  readonly limits?: TreeLimits;
 }
 
 interface TreeContext {
@@ -23,6 +27,9 @@ interface TreeContext {
   readonly mount: string | undefined;
   readonly allowed: ReadonlyMap<string, boolean> | undefined;
   readonly entries: ManifestEntry[];
+  readonly limits: TreeLimits;
+  /** Regular-file bytes walked so far, so a cap stops the walk before it hashes past it. */
+  readonly walked: { bytes: number };
 }
 
 type ManifestEntry = readonly [string, "d" | "f" | "l", number, number, string];
@@ -35,6 +42,10 @@ function invalid(): never {
   throw new InvalidDependencyTree("Invalid prepared dependency tree");
 }
 
+function overQuota(): never {
+  throw new DependencyTreeQuota("Dependency tree exceeds the dependency cache cap");
+}
+
 const modeOf = (mode: bigint): number => Number(mode & 0o7777n);
 
 async function rootContext(
@@ -42,6 +53,7 @@ async function rootContext(
   fd: number,
   owner: Identity,
   allowed?: ReadonlyMap<string, boolean>,
+  limits: TreeLimits = {},
 ): Promise<TreeContext> {
   return {
     fs,
@@ -50,7 +62,19 @@ async function rootContext(
     device: (await fs.entryStat(fd)).dev,
     mount: await fs.mountId(fd),
     entries: [],
+    limits,
+    walked: { bytes: 0 },
   };
+}
+
+function reserveEntry(ctx: TreeContext): void {
+  if (ctx.entries.length >= 1_000_000) invalid();
+  if (ctx.limits.inodes !== undefined && ctx.entries.length >= ctx.limits.inodes) overQuota();
+}
+
+function chargeBytes(ctx: TreeContext, size: bigint): void {
+  ctx.walked.bytes += Number(size);
+  if (ctx.limits.bytes !== undefined && ctx.walked.bytes > ctx.limits.bytes) overQuota();
 }
 
 async function checkedStat(
@@ -122,6 +146,7 @@ async function walkFile(
   try {
     const stat = await checkedStat(ctx, fd);
     if (!stat.isFile()) invalid();
+    chargeBytes(ctx, stat.size);
     await applyMode(ctx, fd, mode);
     const { size, digest } = await hashFile(fd);
     if (BigInt(size) !== stat.size) invalid();
@@ -180,7 +205,7 @@ async function walkDirectory(
   const stat = await checkedStat(ctx, fd);
   if ((modeOf(stat.mode) & 0o6000) !== 0) invalid();
   for await (const raw of directoryNames(ctx.fs, fd)) {
-    if (ctx.entries.length >= 1_000_000) invalid();
+    reserveEntry(ctx);
     const name = decodeName(raw);
     const path = prefix === "" ? name : `${prefix}/${name}`;
     const allowed = ctx.allowed?.get(path);
@@ -281,7 +306,7 @@ async function prepareManifest(
   owner: Identity,
 ): Promise<{ manifestSha256: string; bytes: number; inodes: number }> {
   const allowed = allowedPaths(plan.members);
-  const ctx = await rootContext(fs, dir, owner, allowed);
+  const ctx = await rootContext(fs, dir, owner, allowed, plan.limits);
   if ((modeOf((await fs.entryStat(dir)).mode) & 0o6000) !== 0) invalid();
   await removeTree(ctx, dir, "cache");
   for await (const name of directoryNames(fs, dir)) {

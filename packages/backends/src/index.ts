@@ -11,6 +11,7 @@ export {
   type CommandRequest,
   type CommandResult,
   type CreateUnitArgs,
+  type DependencyCaps,
   type DependencyFetcher,
   type DependencyFetchOutcome,
   type DependencyFetchRequest,

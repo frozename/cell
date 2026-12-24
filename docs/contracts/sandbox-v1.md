@@ -458,6 +458,8 @@ Before publishing a prepared dependency tree, verify every fetched artifact agai
 
 A nonzero fetch unit exit, a fetch timeout, an artifact integrity verification failure, Bun failing to apply a validated patch, or a publish-time tree validation failure is a failed fill. Quarantine the tuple for 600 s and return `unavailable` for the failure and subsequent prepares of that tuple during quarantine. A node-side failure to start the fetch unit returns `unavailable` without quarantine. A fill aborted because its lease terminated is not a failed fill and is not quarantined.
 
+A node may cap the bytes and inodes of the tree one fill publishes and of all trees published in one workspace namespace. A prepared tree that exceeds such a cap returns `quota` and publishes nothing. It is not a failed fill and is not quarantined, because collection can free the namespace.
+
 Other disagreements between the root or member `package.json` and `bun.lock` that cause the frozen install to fail are failed fills and quarantine the tuple for 600 s. For `linux-container`, the manifest files themselves are not `cacheKey` inputs. Update the lockfile to match the manifests and obtain a new `cacheKey`, or wait out the 600 s quarantine before retrying the same tuple.
 
 Expose managed `node_modules` only at the sandbox root from `hello` and directly under package-workspace member directories declared by the root package manifest. Do not treat arbitrary nested directories as members. These trees are not writable by the sandbox identity during `exec`, `run` or `attach` on any flavour, even if a cache is shared across leases. Use read-only mounts or, on `darwin-native`, deny writes to the dependency trees in Seatbelt, including through alternate paths.
@@ -644,6 +646,7 @@ If the lease is preempted while the operation is live, abort it with `preempted`
 | `prepare`                 | Failed fill (nonzero fetch unit exit, timeout or publish-time tree validation failure)                    | `unavailable` (quarantined for 600 s)              |
 | `prepare`                 | Fetched artifact fails integrity verification                                                             | `unavailable` (failed fill, quarantined for 600 s) |
 | `prepare`                 | Node fails to start the fetch unit                                                                        | `unavailable` (not quarantined)                    |
+| `prepare`                 | Prepared tree exceeds a node-configured dependency cache byte or inode cap, per fill or per namespace     | `quota` (not quarantined, nothing published)       |
 | `prepare`                 | Tuple (authenticated client, workspace namespace, `cacheKey`) is under quarantine                         | `unavailable`                                      |
 | `prepare`                 | `linux-container` cache miss without registry permission, or a required registry fetch is not permitted   | `unavailable`                                      |
 | `exec`, `run`, `attach`   | Disallowed environment key, NUL in an environment value, credential content or reused `execId`            | `reject`                                           |
