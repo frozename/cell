@@ -1,4 +1,4 @@
-import type { DataPlaneVerb } from "@cell/contract";
+import type { DataPlaneVerb, ExecPhase, ExecPhaseTimings } from "@cell/contract";
 import type { ControlPlane, ControlResult, NodeService } from "@cell/node";
 
 import { parseMarkers } from "@cell/contract";
@@ -86,6 +86,8 @@ export type RunSample = {
   exchanges: readonly DataPlaneVerb[];
   spawns?: Partial<Record<Verb, Record<string, number>>>;
   childS?: number;
+  /** The exec's phases from the RC trailer, present only when the node puts them there. */
+  execPhasesS?: ExecPhaseTimings;
   syncApplyBytes?: number;
   cacheHit?: boolean;
 };
@@ -355,6 +357,7 @@ type OverheadReport = {
   cellOverheadP50S: number;
   cellOverheadP90S: number;
   podmanSpawns?: Partial<Record<WarmVerb, Record<string, number>>>;
+  execPhases?: ExecPhaseStats;
   gates: {
     ciTotalP50MaxS: number;
     ciCellOverheadP50MaxS: number;
@@ -365,6 +368,15 @@ type OverheadReport = {
     productionP90GateMet: boolean;
   };
   host: Host;
+};
+
+type ExecPhaseStats = {
+  tolerancePerPhaseS: number;
+  rows: number;
+  rowsOutsideTolerance: number;
+  phaseSumS: Stats;
+  execResidualS: Stats;
+  phases: Partial<Record<ExecPhase, Stats>>;
 };
 
 function stats(values: readonly number[]): Stats {
