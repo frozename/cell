@@ -16,7 +16,7 @@ const INVALID_MANIFEST = "missing or invalid snapshot manifest";
 const USAGE = "usage: snapshot-check.ts reproduce <dir> | staleness <dir> [--ref <rev>] [--json]\n";
 
 export interface ReproduceResult {
-  readonly code: 0 | 1 | 2;
+  readonly code: 0 | 1 | 2 | 3;
   readonly lines: readonly string[];
 }
 
@@ -63,7 +63,17 @@ export async function reproduceSnapshot(root: string, dir: string): Promise<Repr
   const temp = await mkdtemp(join(tmpdir(), "cell-reproduce-"));
   try {
     const out = join(temp, "snapshot");
-    const reproduced = await exportSnapshot(root, out, manifest.commit);
+    const reproduced = await exportSnapshot(root, out, manifest.commit).catch((error: unknown) => {
+      // The current exporter and deny list refusing an old commit is not drift.
+      if (error instanceof ExportError && error.code === 1) {
+        return [
+          `cannot export ${manifest.commit} with this checkout`,
+          ...error.message.split("\n"),
+        ];
+      }
+      throw error;
+    });
+    if (Array.isArray(reproduced)) return { code: 3, lines: reproduced };
     const [vendored, fresh] = await Promise.all([readTree(dir), readTree(out)]);
     const lines = diffTrees(vendored, fresh);
     if (manifest.treeDigest !== reproduced.treeDigest) {
@@ -154,7 +164,7 @@ function stalenessOptions(args: readonly string[]): StalenessOptions | undefined
 
 async function reproduceCommand(root: string, dir: string): Promise<number> {
   const { code, lines } = await reproduceSnapshot(root, dir);
-  const stream = code === 2 ? process.stderr : process.stdout;
+  const stream = code >= 2 ? process.stderr : process.stdout;
   for (const line of lines) stream.write(`${line}\n`);
   return code;
 }

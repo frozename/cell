@@ -434,8 +434,17 @@ temporary directory and compares both trees byte for byte, manifest included. Ex
 `identical <cell-sha> treeDigest <hex>`. Exit 1 lists every differing path as `added`, `removed`
 or `modified`, relative to the vendored directory, and adds a `treeDigest` line when the digests
 differ. Exit 2 means invalid usage, an absent or malformed manifest, or a commit that the checkout
-does not have. Like the verifier, it skips `node_modules` directories and links. It reads only
-local Git objects and needs no network or `bun install`.
+does not have. Exit 3 means the checkout could not export the recorded commit at all: the deny list
+in its `.private-identifiers` matched, a required file is missing, or Git failed. Exit 3 prints
+`cannot export <cell-sha> with this checkout` and the reasons to stderr, and no per-path diff. Like
+the verifier, it skips `node_modules` directories and links. It reads only local Git objects and
+needs no network or `bun install`.
+
+The command runs the exporter from the current checkout on the old commit, not the exporter as it
+was at that commit. Its include rules, package list, manifest format and deny list all come from
+the checkout. A later change to any of them can make an older snapshot report drift (exit 1) or fail
+to export (exit 3) even though nobody edited it. When that happens, rerun the check from a cell
+checkout at the recorded commit to see whether the snapshot itself changed.
 
 To see how far a snapshot has fallen behind, run:
 
@@ -448,7 +457,7 @@ the recorded commit and its committer date, then the number of commits it is beh
 the ref:
 
 ```text
-snapshot <cell-sha> committed 2027-01-15T09:30:00Z
+snapshot <cell-sha> committed 2027-01-15T09:30:00+00:00
 behind 12, ahead 0 of HEAD at <ref-sha>
 ```
 
