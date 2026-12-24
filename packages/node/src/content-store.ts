@@ -2,11 +2,11 @@ import type { SandboxKind } from "@cell/contract";
 import type { ContentBlob } from "@cell/executor";
 
 import { deriveContentNamespace } from "@cell/executor";
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 
-import { cannotClone, type ContentFiles, nodeContentFiles } from "./content-files.js";
+import { cannotClone, type ContentFiles, nodeContentFiles, swappedEntry } from "./content-files.js";
 import { immediate } from "./lease-transactions.js";
 
 export type ContentRefusalCode =
@@ -16,7 +16,9 @@ export type ContentRefusalCode =
   | "not-found"
   | "corrupt"
   | "invalid-target"
-  | "target-changed";
+  | "target-changed"
+  | "not-regular"
+  | "store-in-use";
 
 const REFUSALS: Record<ContentRefusalCode, string> = {
   "invalid-digest": "Content digest must be 64 lowercase hex SHA-256 characters",
@@ -26,6 +28,8 @@ const REFUSALS: Record<ContentRefusalCode, string> = {
   corrupt: "Stored content failed verification and was dropped",
   "invalid-target": "Materialization target must be a normalized absolute path",
   "target-changed": "Materialized file changed before it was verified and was removed",
+  "not-regular": "Stored content must be a regular file",
+  "store-in-use": "Content store root is already open",
 };
 
 /** A refused content operation. The message names the failure; it never echoes a value. */
@@ -39,7 +43,7 @@ export class ContentStoreRefusal extends Error {
   }
 }
 
-/** Who holds a blob. Every holder lives as long as this process: open() releases them all. */
+/** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
 export interface ContentHolder {
   readonly holder: string;
   /** Groups holders so that one call releases every hold a lease took. */
@@ -102,6 +106,23 @@ function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
   return [...unique.values()];
 }
 
+// The root's owner holds an exclusive SQLite lock on a file of its own for as long as the store is
+// open. The operating system drops the lock when the owner dies, so a crash never strands the root.
+function claimRoot(root: string): Database {
+  const lock = new Database(join(root, "content.lock"), { create: true, strict: true });
+  try {
+    lock.run("PRAGMA locking_mode = EXCLUSIVE");
+    lock.run("BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (error instanceof SQLiteError && (error.errno & 0xff) === 5) {
+      throw new ContentStoreRefusal("store-in-use");
+    }
+    throw error;
+  }
+}
+
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
@@ -117,20 +138,26 @@ interface BlobRow {
  * namespaces, nothing is deduplicated across them, and an absent digest and another client's
  * digest are refused alike. Blobs are reference counted by holder rows; collect() deletes only
  * blobs no holder references, deciding and unlinking in a crash-safe order. One process owns a
- * store root at a time and opens it once.
+ * store root at a time: open() refuses a root that another open store, in this process or any other,
+ * still owns, so startup recovery never releases a live owner's holds.
  */
 export class ClientContentStore {
   private readonly db: Database;
+  private readonly lock: Database;
   private readonly root: string;
   private readonly files: ContentFiles;
 
-  private constructor(db: Database, root: string, files: ContentFiles) {
+  private constructor(db: Database, lock: Database, root: string, files: ContentFiles) {
     this.db = db;
+    this.lock = lock;
     this.root = root;
     this.files = files;
   }
 
-  /** `files` replaces filesystem steps; only tests pass it. */
+  /**
+   * Refuses with `store-in-use` while another open store owns the root. `files` replaces
+   * filesystem steps; only tests pass it.
+   */
   static async open(
     options: { readonly root: string },
     files: Partial<ContentFiles> = {},
@@ -141,22 +168,30 @@ export class ClientContentStore {
     }
     const steps = { ...nodeContentFiles, ...files };
     await steps.makeDirectory(join(root, "blobs"));
-    const db = new Database(join(root, "content.sqlite"), { create: true, strict: true });
+    const lock = claimRoot(root);
+    let db: Database | undefined;
     try {
+      db = new Database(join(root, "content.sqlite"), { create: true, strict: true });
       db.run("PRAGMA journal_mode = WAL");
       db.run("PRAGMA busy_timeout = 5000");
       db.run(SCHEMA);
-      const store = new ClientContentStore(db, root, steps);
+      const store = new ClientContentStore(db, lock, root, steps);
       await store.recover();
       return store;
     } catch (error) {
-      db.close();
+      db?.close();
+      lock.close();
       throw error;
     }
   }
 
+  /** Closes the database and hands the root over to the next open. */
   close(): void {
-    this.db.close();
+    try {
+      this.db.close();
+    } finally {
+      this.lock.close();
+    }
   }
 
   private namespace(client: string, kind: SandboxKind): string {
@@ -170,8 +205,9 @@ export class ClientContentStore {
     return join(this.root, "blobs", namespace, file);
   }
 
-  // Holders do not outlive the process, and an unfinished write or unlink left by a crash is
-  // finished here, before any caller can pin, so nothing is in flight.
+  // Holders do not outlive their store, and the root lock proves no other store is open, so every
+  // remaining hold is dead. An unfinished write or unlink left by a crash is finished here, before
+  // any caller can pin, so nothing is in flight.
   private async recover(): Promise<void> {
     const pending = immediate(this.db, () => {
       this.db.run("DELETE FROM content_refs");
@@ -313,6 +349,10 @@ export class ClientContentStore {
       await this.files.makeDirectory(directory);
       await this.files.write(this.path(namespace, file), data);
       await this.files.syncDirectory(directory);
+      // Only a regular file is ever indexed, so no later read or clone can meet another entry.
+      if (!(await this.files.regular(this.path(namespace, file)))) {
+        throw new ContentStoreRefusal("not-regular");
+      }
     } catch (error) {
       // A partial file is never indexed; the recorded unlink removes it now or at the next open.
       await this.unlink([{ namespace, file }]);
@@ -423,8 +463,7 @@ export class ClientContentStore {
     const row = this.holdBlob(namespace, sha256, holder);
     try {
       const how = await this.place(namespace, row, sha256, target);
-      const written = await this.files.read(target);
-      if (written.byteLength !== row.size || sha256Hex(written) !== sha256) {
+      if (!(await this.placedIntact(target, row.size, sha256))) {
         await this.files.remove(target);
         // Only a stored blob that itself fails verification is dropped: a target rewritten in its
         // directory after placement must not evict an intact blob.
@@ -435,6 +474,22 @@ export class ClientContentStore {
     } finally {
       this.release(client, kind, holder.holder);
     }
+  }
+
+  // The workspace may swap the target for a symlink, a FIFO, a socket or nothing after placement;
+  // the read neither follows nor blocks on it and refuses anything but a regular file. Only those
+  // refusals mean the target changed. Any other read error is real and surfaces as itself, after
+  // the target it left unverified is removed.
+  private async placedIntact(target: string, size: number, sha256: string): Promise<boolean> {
+    let written: Uint8Array;
+    try {
+      written = await this.files.read(target);
+    } catch (error) {
+      if (swappedEntry(error)) return false;
+      await this.files.remove(target);
+      throw error;
+    }
+    return written.byteLength === size && sha256Hex(written) === sha256;
   }
 
   // The clone lands under a fresh name in the store's own directory, and only then is the target
@@ -462,8 +517,16 @@ export class ClientContentStore {
     target: string,
     stage: string,
   ): Promise<Materialization> {
+    const source = this.path(namespace, row.file);
+    // A clone opens its source by path, so a stored entry already swapped for a FIFO or a symlink
+    // is dropped here rather than blocking the clone or redirecting it. A swap between this check
+    // and the clone is not caught; the store root is private to the node, so only the node itself
+    // could make one.
+    if (!(await this.files.regular(source).catch(() => false))) {
+      throw this.drop(namespace, sha256, row.file);
+    }
     try {
-      await this.files.clone(this.path(namespace, row.file), stage);
+      await this.files.clone(source, stage);
     } catch (error) {
       if (!cannotClone(error)) throw error;
       await this.files.write(target, await this.verified(namespace, row, sha256));

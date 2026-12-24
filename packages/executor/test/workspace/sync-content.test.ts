@@ -1,9 +1,10 @@
-import type { ManifestEntry } from "@cell/contract";
+import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
 import {
   type ArchiveEntry,
   type ArchiveReader,
   type ContentBlob,
+  type ContentHold,
   type ContentPin,
   type LeaseState,
   SyncQuota,
@@ -42,6 +43,8 @@ interface FakeStore extends WorkspaceContentStore {
   readonly releases: number[];
   readonly ingested: string[];
   readonly retained: ContentBlob[][];
+  /** Every pin release, ingest-hold release and retain, in order. */
+  readonly events: string[];
   failPin?: boolean;
   failIngest?: boolean;
   corrupt?: boolean;
@@ -58,6 +61,7 @@ function fakeStore(texts: readonly string[] = []): FakeStore {
     releases: [],
     ingested: [],
     retained: [],
+    events: [],
     pin(wanted): ContentPin {
       if (store.failPin === true) throw new Error("store unavailable");
       store.pinned.push([...wanted]);
@@ -70,19 +74,25 @@ function fakeStore(texts: readonly string[] = []): FakeStore {
         },
         release: (): void => {
           store.releases.push(id);
+          store.events.push(`release pin ${String(id)}`);
         },
       };
     },
-    ingest(uploaded): Promise<void> {
+    ingest(uploaded): Promise<ContentHold> {
       if (store.failIngest === true) return Promise.reject(new Error("disk full"));
       for (const { sha256, data } of uploaded) {
         store.ingested.push(sha256);
         blobs.set(sha256, data);
       }
-      return Promise.resolve();
+      return Promise.resolve({
+        release: (): void => {
+          store.events.push("release ingest");
+        },
+      });
     },
     retain(kept): void {
       store.retained.push([...kept]);
+      store.events.push(`retain ${String(kept.length)}`);
     },
   };
   return store;
@@ -148,9 +158,11 @@ test("FindMissing planning asks only for files whose digest the client's store l
     [archived("a", "alpha"), archived("b", "bravo", 0o755), archived("c", "charlie")],
   ]);
   expect(store.ingested).toEqual([sha(encoder.encode("alpha")), sha(encoder.encode("charlie"))]);
-  expect(store.retained).toHaveLength(1);
-  expect(store.retained[0]?.map(({ size }) => size)).toEqual([5, 5, 7]);
+  expect(store.retained).toHaveLength(2);
+  expect(store.retained[1]?.map(({ size }) => size)).toEqual([5, 5, 7]);
   expect(store.releases).toEqual([1]);
+  // The published set is retained before the pin goes, and again once the uploads are stored.
+  expect(store.events).toEqual(["retain 3", "release pin 1", "retain 3", "release ingest"]);
 });
 
 // Kills: content planning running without a store, changing the off path's plan or install.
@@ -268,4 +280,52 @@ test("supplied files count against the remaining workspace storage", async () =>
     ),
   ).toBeInstanceOf(SyncQuota);
   expect(installed).toEqual([]);
+});
+
+// Kills: hashing and storing uploaded bytes while the workspace is busy, so a large upload holds
+// off every plan, or a slow record of an older apply overwriting a newer apply's retained set.
+test("recording uploaded content happens after the busy window and never retains a stale set", async () => {
+  const store = fakeStore();
+  const gate = Promise.withResolvers<undefined>();
+  const started = Promise.withResolvers<undefined>();
+  const ingest = store.ingest.bind(store);
+  let ingests = 0;
+  store.ingest = async (uploaded): Promise<ContentHold> => {
+    ingests += 1;
+    if (ingests === 1) {
+      started.resolve(undefined);
+      await gate.promise;
+    }
+    return await ingest(uploaded);
+  };
+  const { sync } = workspace(store);
+  const signal = new AbortController().signal;
+  const first = sync.plan(lease, active, [file("a", "alpha")]);
+  const applying = sync.apply(
+    lease,
+    active,
+    signal,
+    first.planId,
+    1024,
+    reader([archived("a", "alpha")]),
+  );
+  await started.promise;
+  const planned: { second?: SyncPlanResponse } = {};
+  expect(() => {
+    planned.second = sync.plan(lease, active, [file("b", "bravo")]);
+  }).not.toThrow();
+  const { second } = planned;
+  if (second === undefined) throw new Error("no second plan");
+  expect(second.need).toEqual(["b"]);
+  await sync.apply(lease, active, signal, second.planId, 1024, reader([archived("b", "bravo")]));
+  gate.resolve(undefined);
+  expect(await applying).toEqual({ applied: 1, bytes: 1024 });
+  expect(store.ingested).toEqual([sha(encoder.encode("bravo")), sha(encoder.encode("alpha"))]);
+  // The stale record retains nothing after the newer apply's set and releases its own hold.
+  expect(store.retained).toEqual([
+    [{ sha256: sha(encoder.encode("alpha")), size: 5 }],
+    [{ sha256: sha(encoder.encode("bravo")), size: 5 }],
+    [{ sha256: sha(encoder.encode("bravo")), size: 5 }],
+  ]);
+  expect(store.events.at(-1)).toBe("release ingest");
 });

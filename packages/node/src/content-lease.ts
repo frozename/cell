@@ -1,5 +1,5 @@
 import type { SandboxKind } from "@cell/contract";
-import type { ContentBlob, ContentPin, WorkspaceContentStore } from "@cell/executor";
+import type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "@cell/executor";
 
 import { randomBytes } from "node:crypto";
 
@@ -18,6 +18,7 @@ export function leaseContentStore(
 ): LeaseContentStore {
   // The workspace holder keeps the blobs of the lease's published manifest while the lease lives.
   const workspace = { holder: `workspace:${leaseId}`, scope: leaseId };
+  const lifetime = { closed: false };
   return {
     pin(blobs: readonly ContentBlob[]): ContentPin {
       const holder = { holder: `plan:${randomBytes(12).toString("hex")}`, scope: leaseId };
@@ -33,15 +34,35 @@ export function leaseContentStore(
         },
       };
     },
-    async ingest(blobs): Promise<void> {
-      for (const { sha256, size, data } of blobs) {
-        await store.upload(client, kind, { sha256, size }, data, workspace);
+    async ingest(blobs): Promise<ContentHold> {
+      // Each ingest holds its uploads under its own holder, so a record that turns out stale
+      // releases exactly what it stored and leaves the workspace holder's set as it was.
+      const holder = { holder: `ingest:${randomBytes(12).toString("hex")}`, scope: leaseId };
+      const hold = {
+        release(): void {
+          store.release(client, kind, holder.holder);
+        },
+      };
+      try {
+        for (const { sha256, size, data } of blobs) {
+          await store.upload(client, kind, { sha256, size }, data, holder);
+          // Recording runs outside the busy window, so the lease may close mid-upload; nothing
+          // more is recorded for it and the hold that upload took must not outlive it.
+          if (lifetime.closed) break;
+        }
+      } catch (error) {
+        hold.release();
+        throw error;
       }
+      if (lifetime.closed) hold.release();
+      return hold;
     },
     retain(blobs): void {
+      if (lifetime.closed) return;
       store.retain(client, kind, blobs, workspace);
     },
     close(): void {
+      lifetime.closed = true;
       store.releaseScope(client, kind, leaseId);
     },
   };

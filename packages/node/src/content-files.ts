@@ -1,7 +1,15 @@
 import { constants } from "node:fs";
-import { copyFile, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, rename, rm } from "node:fs/promises";
 
-const fs = { copyFile, mkdir, open, readFile, rename, rm };
+const fs = { copyFile, lstat, mkdir, open, rename, rm };
+
+// A swapped-in symlink fails to open instead of redirecting the read, and a FIFO opens at once
+// instead of waiting for a writer; the type check then refuses it before any byte is read.
+const READ_ENTRY = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function notRegular(): Error {
+  return Object.assign(new Error("Not a regular file"), { code: "EFTYPE" });
+}
 
 /**
  * The filesystem steps of the content store. Blob paths derive from the embedder-configured store
@@ -15,7 +23,10 @@ export interface ContentFiles {
    * creation fails on any existing entry, a dangling symlink included, and never follows one.
    */
   write(path: string, data: Uint8Array): Promise<void>;
+  /** Read a regular file. Fails on any other entry and never follows a symlink or blocks on a FIFO. */
   read(path: string): Promise<Uint8Array>;
+  /** Whether the entry itself, not anything it links to, is a regular file. */
+  regular(path: string): Promise<boolean>;
   /** Succeeds when the file is already gone. */
   remove(path: string): Promise<void>;
   /**
@@ -42,7 +53,16 @@ export const nodeContentFiles: ContentFiles = {
     }
   },
   async read(path): Promise<Uint8Array> {
-    return new Uint8Array(await fs.readFile(path));
+    const handle = await fs.open(path, READ_ENTRY);
+    try {
+      if (!(await handle.stat()).isFile()) throw notRegular();
+      return new Uint8Array(await handle.readFile());
+    } finally {
+      await handle.close();
+    }
+  },
+  async regular(path): Promise<boolean> {
+    return (await fs.lstat(path)).isFile();
   },
   async remove(path): Promise<void> {
     await fs.rm(path, { force: true });
@@ -76,5 +96,19 @@ export function cannotClone(error: unknown): boolean {
     "code" in error &&
     typeof error.code === "string" &&
     NO_CLONE.has(error.code)
+  );
+}
+
+// The errors read reports for an entry that is no longer the regular file placed there: a symlink
+// refused by no-follow, a FIFO or directory refused by the type check, a socket that cannot be
+// opened, or an entry removed or moved. Anything else (an I/O or permission error) is real.
+const SWAPPED = new Set(["ELOOP", "EMLINK", "EFTYPE", "ENOENT", "ENOTDIR", "ENXIO", "EOPNOTSUPP"]);
+
+export function swappedEntry(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    SWAPPED.has(error.code)
   );
 }

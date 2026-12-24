@@ -34,7 +34,7 @@ import {
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
-export type { ContentBlob, ContentPin, WorkspaceContentStore } from "./content.js";
+export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
   SyncLeaseInvalid,
   SyncPreempted,
@@ -428,8 +428,28 @@ export class WorkspaceSync {
     return entries;
   }
 
-  // The store is a transfer saving: a failure here must not undo the published snapshot.
-  private async recordContent(plan: Plan, entries: readonly ArchiveEntry[]): Promise<void> {
+  // The store is a transfer saving: a failure here must not undo the published snapshot. Runs in
+  // the busy window before the plan's pin is released, so the blobs the store supplied pass from
+  // the pin to the workspace holder with no moment in which nothing holds them.
+  private retainPublished(manifest: readonly ManifestEntry[]): void {
+    try {
+      this.content?.retain(manifestBlobs(manifest));
+    } catch {
+      return;
+    }
+  }
+
+  // Hashing and writing a large upload runs after the busy window, so it holds off no plan. The
+  // ingest holds its blobs until the published manifest's set is retained again with them; when a
+  // newer apply or an invalidation has meanwhile taken over the retained set, they are left
+  // collectable instead.
+  private async recordContent(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    generation: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<void> {
     const store = this.content;
     if (store === undefined) return;
     const planned = new Map(plan.manifest.map((entry) => [entry.path, entry]));
@@ -437,9 +457,15 @@ export class WorkspaceSync {
       const entry = planned.get(path);
       return entry?.type === "file" && size > 0 ? [{ sha256: entry.sha256, size, data }] : [];
     });
+    if (uploaded.length === 0) return;
     try {
-      if (uploaded.length > 0) await store.ingest(uploaded);
-      store.retain(manifestBlobs(plan.manifest));
+      const hold = await store.ingest(uploaded);
+      try {
+        if (this.generation === generation && this.canPublish(leaseState, signal))
+          store.retain(manifestBlobs(plan.manifest));
+      } finally {
+        hold.release();
+      }
     } catch {
       return;
     }
@@ -484,6 +510,19 @@ export class WorkspaceSync {
     )
       reject();
     this.checkLease(leaseState, signal);
+    const generation = await this.applyBusy(plan, entries, bytes, leaseState, signal);
+    await this.recordContent(plan, entries, generation, leaseState, signal);
+    return { applied: entries.length, bytes };
+  }
+
+  /** Apply and publish the plan; returns the published generation. */
+  private async applyBusy(
+    plan: Plan,
+    entries: readonly ArchiveEntry[],
+    bytes: number,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<number> {
     this.busy = true;
     try {
       // Without supplied files nothing is awaited, so the default path is unchanged.
@@ -496,8 +535,8 @@ export class WorkspaceSync {
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
-      await this.recordContent(plan, entries);
-      return { applied: entries.length, bytes };
+      this.retainPublished(plan.manifest);
+      return this.generation;
     } catch (error) {
       try {
         this.checkLease(leaseState, signal);
