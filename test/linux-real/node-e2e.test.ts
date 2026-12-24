@@ -31,7 +31,6 @@ import {
   cli,
   clientId,
   overheadReport,
-  percentile,
   podmanSpawnLog,
   recordRun,
   type RunSample,
@@ -42,6 +41,7 @@ import {
   directControl,
   fetchResidue,
   gc,
+  measurePodmanBaseline,
   nodeDependencies,
   podman,
   resolveImage,
@@ -276,43 +276,9 @@ test("a held slot yields ConcurrencyCap after the SDK admission wait", async () 
   }
 }, 30_000);
 
-async function timePodman(args: string[]): Promise<number> {
-  const start = performance.now();
-  await podmanCommand(args);
-  return (performance.now() - start) / 1000;
-}
-
-async function measureBaseline(): Promise<{ cycleS: number; execS: number }> {
-  const cycles: number[] = [];
-  const execs: number[] = [];
-  for (let index = 0; index < 5; index++) {
-    const name = "e2e-baseline-" + String(index);
-    const createS = await timePodman([
-      "create",
-      "--name",
-      name,
-      "--network=none",
-      "--pull=never",
-      image,
-      "sleep",
-      "60",
-    ]);
-    let startS: number;
-    let removeS: number;
-    try {
-      startS = await timePodman(["start", name]);
-      execs.push(await timePodman(["exec", name, "/bin/true"]));
-    } finally {
-      removeS = await timePodman(["rm", "-f", "-t", "0", name]);
-    }
-    cycles.push(createS + startS + removeS);
-  }
-  return { cycleS: percentile(cycles, 0.5), execS: percentile(execs, 0.5) };
-}
-
 // Kills: warming by re-fetching, adding renewals, regressing warm latency beyond either CI bound, or exec phases that are missing or exceed the client's exec span.
 test("warm runs publish overhead before checking the CI bounds", async () => {
-  const baseline = await measureBaseline();
+  const baseline = await measurePodmanBaseline(podmanCommand, image);
   const samples: RunSample[] = [];
   const reaps: (readonly ReapTiming[])[] = [];
   // One reap follows the exec; its line exists only when CELL_REAP_TIMINGS is set.

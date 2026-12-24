@@ -1,6 +1,11 @@
 import type { AcquireRequest, DataPlaneVerb, GcResponse } from "@cell/contract";
 import type { IsolationBackend } from "@cell/executor";
-import type { ExecTimingsMode, NodeService, NodeServiceDependencies } from "@cell/node";
+import type {
+  AdmissionCatalogue,
+  ExecTimingsMode,
+  NodeService,
+  NodeServiceDependencies,
+} from "@cell/node";
 import type { ClientGrant } from "@cell/sdk";
 
 import { GcResponseSchema } from "@cell/contract";
@@ -8,7 +13,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { getuid } from "node:process";
 
-import { clientId, controlAdapter, nodeExchange, recorder } from "./harness.js";
+import { clientId, controlAdapter, nodeExchange, percentile, recorder } from "./harness.js";
 
 const nodeId = "e2e-node";
 const issuerId = "e2e-issuer";
@@ -67,7 +72,29 @@ type NodeOptions = {
   prepare: "registry" | "none";
   /** Diagnostic exec phase timings on the node, off unless a run opts in. */
   execTimings?: ExecTimingsMode;
+  /** Cross-lease workspace reuse; absent keeps the node default (off). */
+  workspaceReuse?: "off" | "revalidate-only" | "on";
+  /** Seconds a released workspace stays retained; a donor is adoptable only inside it. */
+  retainS?: number;
+  onWorkspaceAdopt?: NodeServiceDependencies["onWorkspaceAdopt"];
+  /** Extra authenticated clients beside the e2e client. */
+  clients?: readonly string[];
 };
+
+const checkLimits = { memGiB: 2, cpuPct: 200, pids: 256, timeoutS: 120, outputMaxBytes: 1_048_576 };
+
+type CatalogueClass = AdmissionCatalogue["classes"][number];
+
+function sandboxClass(id: "check-m" | "build-m", prepare: NodeOptions["prepare"]): CatalogueClass {
+  return {
+    id,
+    kind: id === "check-m" ? "check" : "build",
+    flavours: ["linux-container"],
+    limits: checkLimits,
+    maxTtlS: id === "check-m" ? 900 : 1800,
+    network: { runtime: "none", prepare },
+  };
+}
 
 const dataVerbs: readonly DataPlaneVerb[] = [
   "hello",
@@ -81,28 +108,20 @@ const dataVerbs: readonly DataPlaneVerb[] = [
   "gc",
 ];
 
-export function nodeDependencies(
-  { backend, databasePath, prepare, execTimings }: NodeOptions,
-  issuer: Issuer,
-): NodeServiceDependencies {
+export function nodeDependencies(options: NodeOptions, issuer: Issuer): NodeServiceDependencies {
+  const { backend, databasePath, prepare, execTimings, workspaceReuse, onWorkspaceAdopt } = options;
+  const clients = [clientId, ...(options.clients ?? [])];
   return {
     node: nodeId,
     databasePath,
     ...(execTimings === undefined ? {} : { execTimings }),
+    ...(workspaceReuse === undefined ? {} : { workspaceReuse }),
+    ...(onWorkspaceAdopt === undefined ? {} : { onWorkspaceAdopt }),
     admission: {
       catalogue: () => ({
         enabled: true,
         draining: false,
-        classes: [
-          {
-            id: "check-m",
-            kind: "check",
-            flavours: ["linux-container"],
-            limits: { memGiB: 2, cpuPct: 200, pids: 256, timeoutS: 120, outputMaxBytes: 1_048_576 },
-            maxTtlS: 900,
-            network: { runtime: "none", prepare },
-          },
-        ],
+        classes: [sandboxClass("check-m", prepare), sandboxClass("build-m", prepare)],
         flavours: [{ flavour: "linux-container", bun: ["1.4.3"] }],
       }),
       gateInputs: () => ({ load1: 0, hostMemoryAvailableGiB: 64, swapPct: 0, guardBand: "open" }),
@@ -113,9 +132,7 @@ export function nodeDependencies(
       poolTotals: { memGiB: 8, cpuQuotaPct: 800, slots: 1 },
       selectSlot: () => "slot-0",
     },
-    controlKeys: [
-      { issuer: issuerId, keyId, algorithm: "EdDSA", clients: [clientId], nodes: [nodeId] },
-    ],
+    controlKeys: [{ issuer: issuerId, keyId, algorithm: "EdDSA", clients, nodes: [nodeId] }],
     verifier: issuer.verifier,
     decodeCredential: (bearer) => issuer.decodeCredential(bearer),
     isOperator: (bearer) => issuer.isOperator(bearer),
@@ -141,9 +158,9 @@ export function nodeDependencies(
       implementedVerbs: dataVerbs,
       prepareNetwork: prepare,
     }),
-    hasMaintenanceGrant: (client) => client === clientId,
+    hasMaintenanceGrant: (client) => clients.includes(client),
     allowedEnv: new Set(),
-    workspaceRetention: { retainS: 0, minRetainS: 0 },
+    workspaceRetention: { retainS: options.retainS ?? 0, minRetainS: 0 },
   };
 }
 
@@ -233,6 +250,47 @@ export function podman({ root, home, configHome, containersConfig }: PodmanPaths
     if (code !== 0) throw new Error("Unexpected Podman exit " + String(code) + ": " + err);
     return out;
   };
+}
+
+async function timePodman(
+  command: ReturnType<typeof podman>,
+  args: readonly string[],
+): Promise<number> {
+  const start = performance.now();
+  await command(args);
+  return (performance.now() - start) / 1000;
+}
+
+/** The p50 Podman create, start and remove cycle and the p50 bare exec, over five containers. */
+export async function measurePodmanBaseline(
+  command: ReturnType<typeof podman>,
+  image: string,
+): Promise<{ cycleS: number; execS: number }> {
+  const cycles: number[] = [];
+  const execs: number[] = [];
+  for (let index = 0; index < 5; index++) {
+    const name = "e2e-baseline-" + String(index);
+    const createS = await timePodman(command, [
+      "create",
+      "--name",
+      name,
+      "--network=none",
+      "--pull=never",
+      image,
+      "sleep",
+      "60",
+    ]);
+    let startS: number;
+    let removeS: number;
+    try {
+      startS = await timePodman(command, ["start", name]);
+      execs.push(await timePodman(command, ["exec", name, "/bin/true"]));
+    } finally {
+      removeS = await timePodman(command, ["rm", "-f", "-t", "0", name]);
+    }
+    cycles.push(createS + startS + removeS);
+  }
+  return { cycleS: percentile(cycles, 0.5), execS: percentile(execs, 0.5) };
 }
 
 export async function resolveImage(command: ReturnType<typeof podman>): Promise<string> {

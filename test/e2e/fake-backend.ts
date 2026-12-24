@@ -4,6 +4,7 @@ import type {
   IsolationExit,
   IsolationUnit,
   RevalidationRow,
+  WorkspaceApplier,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceTreeUsage,
@@ -19,6 +20,8 @@ import { join } from "node:path";
 
 import type { SpawnSource } from "./harness.js";
 
+import { diskApplier, diskTrees } from "./fake-disk.js";
+
 function exit(rc: number): IsolationExit {
   return { rc, cpuS: 0, peakRssKiB: 0 };
 }
@@ -31,7 +34,13 @@ function emptyStream(): ReadableStream<Uint8Array> {
   });
 }
 
-function fakeUnit(calls: string[]): IsolationUnit {
+const memoryApplier: WorkspaceApplier = {
+  inspect: () => Promise.resolve([]),
+  removeEntries: () => Promise.resolve(),
+  installEntries: () => Promise.resolve(),
+};
+
+function fakeUnit(calls: string[], workspaceApplier: WorkspaceApplier): IsolationUnit {
   const killed = Promise.withResolvers<IsolationExit>();
   const statuses = new Map([
     ["/bin/true", 0],
@@ -39,11 +48,7 @@ function fakeUnit(calls: string[]): IsolationUnit {
     ["/bin/sh\0-c\0exit 2", 2],
   ]);
   return {
-    workspaceApplier: {
-      inspect: () => Promise.resolve([]),
-      removeEntries: () => Promise.resolve(),
-      installEntries: () => Promise.resolve(),
-    },
+    workspaceApplier,
     async spawn({ argv, stdin }): Promise<IsolationChild> {
       calls.push("exec");
       await new Response(stdin).arrayBuffer();
@@ -128,7 +133,14 @@ async function walkRows(directory: string, prefix: string, rows: RevalidationRow
   }
 }
 
-export function fakeBackend(options: { workspaceRoot?: string } = {}): {
+type FakeOptions = {
+  /** Where revalidation walks retained trees. */
+  workspaceRoot?: string;
+  /** Write each lease's tree under workspaceRoot, so a released tree can be revalidated and adopted. */
+  disk?: boolean;
+};
+
+export function fakeBackend(options: FakeOptions = {}): {
   backend: IsolationBackend;
   workspaces: Set<string>;
   quarantined: Set<string>;
@@ -138,6 +150,8 @@ export function fakeBackend(options: { workspaceRoot?: string } = {}): {
   const quarantined = new Set<string>();
   const calls: string[] = [];
   const pendingPublish = (): Promise<boolean> => Promise.resolve(false);
+  const root = options.disk === true ? options.workspaceRoot : undefined;
+  const trees = root === undefined ? undefined : diskTrees(root);
   return {
     workspaces,
     quarantined,
@@ -148,21 +162,23 @@ export function fakeBackend(options: { workspaceRoot?: string } = {}): {
     backend: {
       flavour: "linux-container",
       probe: () => Promise.resolve({ available: true, detail: "ready" }),
-      createWorkspace(id): Promise<string> {
-        if (workspaces.has(id)) return Promise.reject(new Error("Workspace already exists"));
+      async createWorkspace(id): Promise<string> {
+        if (workspaces.has(id)) throw new Error("Workspace already exists");
+        await trees?.create(id);
         workspaces.add(id);
-        return Promise.resolve("/workspace/" + id);
+        return "/workspace/" + id;
       },
-      createLease: (): Promise<IsolationUnit> => {
+      createLease: ({ leaseId }): Promise<IsolationUnit> => {
         calls.push("create", "start");
-        return Promise.resolve(fakeUnit(calls));
+        const applier = root === undefined ? memoryApplier : diskApplier(join(root, leaseId));
+        return Promise.resolve(fakeUnit(calls, applier));
       },
       hasUnfinishedWorkspacePublish: pendingPublish,
       measureWorkspaceTree: (id): Promise<WorkspaceTreeUsage | undefined> =>
         Promise.resolve(workspaces.has(id) ? { bytes: 4096, inodes: 2 } : undefined),
-      removeWorkspaceTree(id): Promise<void> {
+      async removeWorkspaceTree(id): Promise<void> {
+        await trees?.remove(id);
         workspaces.delete(id);
-        return Promise.resolve();
       },
       async revalidateWorkspace(
         request: WorkspaceRevalidationRequest,
@@ -187,23 +203,25 @@ export function fakeBackend(options: { workspaceRoot?: string } = {}): {
           protectedComponent,
         );
       },
-      adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
+      async adoptWorkspaceTree(donorId, newLeaseId): Promise<string> {
         if (!workspaces.has(donorId) || workspaces.has(newLeaseId))
-          return Promise.reject(new Error("workspace adoption refused"));
+          throw new Error("workspace adoption refused");
+        await trees?.adopt(donorId, newLeaseId);
         workspaces.delete(donorId);
         workspaces.add(newLeaseId);
-        return Promise.resolve("/workspace/" + newLeaseId);
+        return "/workspace/" + newLeaseId;
       },
-      quarantineWorkspaceTree(id): Promise<void> {
-        if (!workspaces.delete(id)) return Promise.reject(new Error("no such workspace"));
+      async quarantineWorkspaceTree(id): Promise<void> {
+        if (!workspaces.has(id)) throw new Error("no such workspace");
+        await trees?.quarantine(id);
+        workspaces.delete(id);
         quarantined.add(id);
-        return Promise.resolve();
       },
       measureQuarantinedTree: (id): Promise<WorkspaceTreeUsage | undefined> =>
         Promise.resolve(quarantined.has(id) ? { bytes: 4096, inodes: 2 } : undefined),
-      removeQuarantinedTree(id): Promise<void> {
+      async removeQuarantinedTree(id): Promise<void> {
+        await trees?.removeQuarantined(id);
         quarantined.delete(id);
-        return Promise.resolve();
       },
       // No staging residue exists in this fake, so the sweep has nothing to clear.
       sweepWorkspaceStage: (): Promise<void> => Promise.resolve(),

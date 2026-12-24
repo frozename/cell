@@ -270,9 +270,10 @@ export async function writeClientState(
   stateDir: string,
   worktree: string,
   client: string,
+  repoKey = "e2e-repo",
 ): Promise<void> {
   await writeFile(
     join(stateDir, "client.json"),
-    JSON.stringify({ client, repositories: [{ worktree, repoKey: "e2e-repo" }] }),
+    JSON.stringify({ client, repositories: [{ worktree, repoKey }] }),
   );
 }
