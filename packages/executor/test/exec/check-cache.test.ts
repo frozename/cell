@@ -67,7 +67,12 @@ interface Run {
   readonly stderr: string;
 }
 
-const view: DependencyViews = { namespace: "ns", cacheKey: "e".repeat(64), members: ["."] };
+const view: DependencyViews = {
+  namespace: "ns",
+  cacheKey: "e".repeat(64),
+  manifestSha256: "c".repeat(64),
+  members: ["."],
+};
 
 function unavailable(): Promise<never> {
   return Promise.reject(new Error("not used by the check cache"));
@@ -336,11 +341,26 @@ test.each<[string, Request, Request]>([
     { mount: mount(view) },
     { mount: mount({ ...view, cacheKey: "f".repeat(64) }) },
   ],
+  [
+    "a refill that recorded a different manifest",
+    { mount: mount(view) },
+    { mount: mount({ ...view, manifestSha256: "f".repeat(64) }) },
+  ],
 ])("%s runs the check again", async (_name, first, second) => {
   const cache = store();
   await check(serve(cache), {}, first);
   expect((await check(serve(cache), {}, first)).spawned).toBe(0);
   expect((await check(serve(cache), {}, second)).spawned).toBe(1);
+});
+
+// Kills: keying a mounted view by its prepare inputs alone when no manifest digest was recorded.
+test("a mounted view without a recorded manifest digest disables the cache", async () => {
+  const cache = store();
+  const { namespace, cacheKey, members } = view;
+  const request: Request = { mount: mount({ namespace, cacheKey, members }) };
+  await check(serve(cache), {}, request);
+  expect((await check(serve(cache), {}, request)).spawned).toBe(1);
+  expect(cache.size).toBe(0);
 });
 
 // Kills: caching when the mounted dependency view cannot be read.

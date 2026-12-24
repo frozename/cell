@@ -182,6 +182,11 @@ export function scenario(): Scenario {
       patchSetDigest: computePatchSetDigest([]),
     }),
   };
-  const views = { namespace: tuple.namespace, cacheKey: tuple.cacheKey, members: memberPaths };
+  const views = {
+    namespace: tuple.namespace,
+    cacheKey: tuple.cacheKey,
+    manifestSha256: stored.manifestSha256,
+    members: memberPaths,
+  };
   return { calls, retired, preparer, store, clock, lease, controller, ctx, tuple, views };
 }

@@ -30,6 +30,11 @@ export interface ValidatedInputs {
 export interface DependencyViews {
   readonly namespace: string;
   readonly cacheKey: CacheKey;
+  /**
+   * The manifest digest the cache store recorded for the entry when it was exposed. Prepare always
+   * sets it; a view without it is not cached by the check-result cache.
+   */
+  readonly manifestSha256?: string;
   readonly members: readonly string[];
 }
 

@@ -105,12 +105,16 @@ function exposed(
   return { ok: true, reply: { cacheKey: tuple.cacheKey, hit } };
 }
 
+// An already-mounted view keeps the digest it was exposed with: that is the content it shows.
 async function hit(ctx: PreparedRun): Promise<PrepareResult> {
   const { preparer, tuple, views, store, nowS } = ctx;
   if (quarantined(ctx)) return failed(unavailable);
   ctx.retention.mayHaveView = true;
   if (!sameViews(preparer.currentViews(), views)) {
-    await preparer.expose(views);
+    const recorded = store.entry(tuple);
+    await preparer.expose(
+      recorded === undefined ? views : { ...views, manifestSha256: recorded.manifestSha256 },
+    );
   }
   requireLive(ctx);
   store.touch(tuple, nowS());
@@ -142,7 +146,7 @@ async function fill(ctx: PreparedRun): Promise<PrepareResult> {
         ctx.retention.pin === undefined ? undefined : result.publication,
       );
       requireLive(ctx);
-      await preparer.expose(views);
+      await preparer.expose({ ...views, manifestSha256 });
       requireLive(ctx);
       return exposed(ctx, false);
     }
