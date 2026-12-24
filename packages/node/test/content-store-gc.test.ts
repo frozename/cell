@@ -194,3 +194,16 @@ test("opening the store releases every holder of the previous process", async ()
   expect(f.table("content_refs")).toEqual([]);
   expect(await store.collect()).toEqual({ removed: 1, bytes: alpha.size });
 });
+
+// Kills: an unbounded pass, which would let one scheduled collection unlink an entire root at once.
+test("a bounded collection removes at most its limit and leaves the rest for the next pass", async () => {
+  await using f = await contentFixture();
+  const charlie = blob("charlie");
+  for (const entry of [alpha, bravo, charlie]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect({ limit: 2 })).removed).toBe(2);
+  expect(f.blobFiles()).toHaveLength(1);
+  expect((await f.store.collect({ limit: 2 })).removed).toBe(1);
+  expect(f.blobFiles()).toEqual([]);
+});
