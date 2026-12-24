@@ -49,6 +49,7 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   workspaceReuseStorage: SERVICE,
   onWorkspaceAdopt: SERVICE,
   execTimings: SERVICE,
+  gitIn: SERVICE,
   monotonicMs: SERVICE,
   bodyBudgetBytes: DATA,
   bodyBudgetPerClientBytes: DATA,
@@ -78,6 +79,7 @@ const COUNTERS: Readonly<Record<keyof NodeSnapshot["counters"], true>> = {
   orphanUnits: true,
   leakedSlots: true,
   syncRejects: true,
+  gitInRejects: true,
   decodeGuardTrips: true,
 };
 const PHASES: Readonly<Record<keyof NodeSnapshot["phases"], true>> = {

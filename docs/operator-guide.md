@@ -62,6 +62,7 @@ On Linux, targeted invocation stop requires a readable host Yama `/proc/sys/kern
 | [`unconfirmedGraceS`](../packages/node/src/control-plane/types.ts)    | Age after which an unbound grant is released and create-inventory doubt ends. The default is 60 seconds. Do not set it below the backend's management timeout; see [After an unclean restart](#after-an-unclean-restart). |
 | [`workspaceReuse`](../packages/node/src/node-service/types.ts)        | Cross-lease workspace reuse: `off` (default), `revalidate-only` or `on`.                                                                                                                                                  |
 | [`workspaceReuseStorage`](../packages/node/src/node-service/types.ts) | Storage isolation gate for reuse. Absent means report mode, where reuse is allowed. See [Key shapes](#key-shapes).                                                                                                        |
+| [`gitIn`](../packages/node/src/node-service/types.ts)                 | The `git-in` import: `off` (default) or `on`. `on` provisions terminal and scratch classes and serves `git-in` for a lease whose backend unit offers a hardened importer. See [Git-in import](#git-in-import).            |
 
 On Linux, each invocation is placed in its own cgroup before its command runs. The backend allows
 20 seconds from the exec client's start until it finds the invocation's process, and a fixed 4
@@ -155,6 +156,18 @@ These are the nested shapes the tables above only name. The source file for each
   - `transferMaxBytes` lowers the per-transfer limit for that lease. It can never raise it above the contract maximum of 512 MiB.
 - **`runtimeOptions(lease)`** may return `image`, which must be on the backend's allowlist and can be omitted only when the allowlist has one entry, and `workspaceStorageRemaining`, a callback returning `{ bytes, entries }` that the backend reads before each workspace installation.
 - **`workspaceReuseStorage(flavour, classId)`** returns `{ required, limit }` or `undefined`. `limit` is `enforced`, `separated`, `unenforced` or `undefined`. Reuse is skipped for the lease only when `required` is true and `limit` is neither `enforced` nor `separated`; returning `undefined` allows reuse.
+
+## Git-in import
+
+`git-in` is off by default and needs three settings, all of them opt-in:
+
+1. `gitIn: "on"` in the node dependencies. Terminal and scratch classes are then provisioned and offered; with it off they are filtered out of the catalogue.
+2. `gitImport: true` in the Linux backend options, so terminal and scratch units offer the hardened importer. The lease image must provide `/bin/sh` and `git` on `/usr/bin`, as the pinned sandbox image does.
+3. `git-in` in `describeDataPlane(...).implementedVerbs` and in the verbs `execVerbs` grants for those kinds.
+
+Each import runs once, outside the lease's container, in a short-lived, networkless, read-only container of the lease's image with no host mount, Git's system, global and repository config and hooks disabled, and `index-pack --strict` and `fsck --strict` over every object. The host parses the bundle header and walks the checked tree itself, and publishes it through the same plan and apply path as a client sync, so the transfer limit, the node body budget, the workspace storage budget and readiness fencing all apply. A refused bundle reaches the client as `reject` with the reason in the message, for example `Git bundle refused: denied-path`, and counts in `gitInRejects`. An importer that cannot run, for example because Podman fails, is `unavailable`. A terminal or scratch lease that has not yet imported has no workspace row, so a node restart ends it.
+
+To turn the import off again, drain the node until no terminal or scratch lease is active, set `gitIn` back to `off` (or omit it) and `gitImport` back to `false`, and restart. Terminal and scratch classes are then no longer offered, and no unit offers an importer.
 
 ## Upgrade
 
@@ -262,6 +275,7 @@ The snapshot has two parts, and a third when exec timings are on.
   - `orphanUnits`: startup inventory units that had no active lease after reconciliation. A nonzero value after a restart means the previous run left units behind; check that the backend reclaimed them.
   - `leakedSlots`: distinct pool and slot pairs whose termination or retirement could not be proven. A retry of the same slot counts once. A nonzero value means capacity is held back; investigate before it grows.
   - `syncRejects`: decoded sync requests refused for a reject or quota outcome.
+  - `gitInRejects`: decoded `git-in` requests refused for a reject or quota outcome, refused bundles included. A rise with no matching client change suggests a client sending malformed or hostile bundles.
   - `decodeGuardTrips`: requests refused by the header, duplicate-key, body framing or archive decode guards. A sudden rise suggests a misbehaving or hostile client.
 - **`phases`**: for each of `stateOpen`, `workspaceRecovery`, `request`, `sweep` and `shutdown`, a `count`, a `totalMs` and a `maxMs`. Divide `totalMs` by `count` for a mean. A large `maxMs` for `stateOpen` or `workspaceRecovery` explains a slow start; a growing `sweep` mean means cleanup retries are piling up.
 - **`exec`**: present only when `execTimings` is `local` or `trailer`. It aggregates every exec that reached a lease; a request refused before its exec token named a lease is not counted, and the counters above cover it.
