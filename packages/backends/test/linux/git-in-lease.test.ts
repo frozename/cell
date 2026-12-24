@@ -44,8 +44,12 @@ async function holdImports(state: State): Promise<{ started: string; release: st
 
 /** Waits until `count` imports have reached their container. */
 async function until(path: string, count = 1): Promise<void> {
-  const file = Bun.file(path);
-  while (!(await file.exists()) || (await file.text()).length < count) await Bun.sleep(10);
+  // A fresh handle each time: a handle made before the file exists keeps reading it as empty.
+  const marks = (): Promise<string> =>
+    Bun.file(path)
+      .text()
+      .catch(() => "");
+  while ((await marks()).length < count) await Bun.sleep(10);
 }
 
 // Kills: exposing the importer without the opt-in, or for a kind whose workspace arrives by sync.
