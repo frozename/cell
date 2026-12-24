@@ -1,7 +1,7 @@
 import type { CacheTuple, DependencyCachePublication } from "@cell/executor";
 
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO, type DependencyCache } from "./dependency-cache.js";
@@ -105,6 +105,8 @@ export class LinuxRetention implements LinuxDependencyRetention {
       if (found === "ours" && !(await this.removeTrashed(path, generation, manifestSha256)))
         return "unknown";
     }
+    await absentAsUndefined(this.cache.syncDirectory(dirname(entry)));
+    await this.cache.syncDirectory(trash);
     return "removed";
   }
 

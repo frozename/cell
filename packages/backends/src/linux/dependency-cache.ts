@@ -186,6 +186,22 @@ export class DependencyCache {
     });
   }
 
+  /** Makes completed renames and unlinks in a cache directory durable. */
+  async syncDirectory(path: string): Promise<void> {
+    const { root } = await this.layout();
+    const handle = await confinedIO(
+      root,
+      path,
+      open,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
   /** Names a published entry by its inode, which a move to trash keeps. */
   async generation(t: CacheAddress, manifestSha256: string): Promise<string | undefined> {
     const entry = await this.entry(t);
