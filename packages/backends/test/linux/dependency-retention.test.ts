@@ -111,6 +111,26 @@ test("only an opted-in backend names the published generation by its entry inode
   }
 });
 
+// Kills: turning a fill whose entry is already published into a failure when naming its generation errors.
+test.each(["EACCES", "ELOOP", "EIO"])(
+  "a published fill stays successful and unretained when naming its generation fails with %s",
+  async (code) => {
+    const { state, fill } = await retained();
+    const named = spyOn(DependencyCache.prototype, "generation").mockRejectedValueOnce(
+      Object.assign(new Error("generation unavailable"), { code }),
+    );
+    try {
+      const result = await fill();
+      expect(named).toHaveBeenCalledTimes(1);
+      expect(result.publication).toBeUndefined();
+      expect(await exists(join(entry(state.root), "manifest.json"))).toBe(true);
+    } finally {
+      named.mockRestore();
+      await release(state);
+    }
+  },
+);
+
 // Kills: failing a retry once the entry is already in trash, leaving the trashed tree behind, or erroring on a concurrent removal.
 test.each(["in place", "already moved to trash"] as const)(
   "concurrent collectors after a restart remove a generation %s exactly once",
@@ -273,6 +293,36 @@ test("a sweep preserves staging while a fetch unit is listed and still reclaims 
     expect((await owner.sweep({ minimumAgeS: 0 })).preserved).toEqual([`staging/${kept}`]);
     await rm(join(state.root, "podman-hook"));
     expect((await owner.sweep({ minimumAgeS: 0 })).removed).toEqual([`staging/${kept}`]);
+  } finally {
+    await release(state);
+  }
+});
+
+// Kills: sweeping a replaced entry from trash while a lease container that may have it bind-mounted is listed.
+test("a sweep preserves trash while a lease unit is listed and still reclaims staging", async () => {
+  const { state, fill } = await retained();
+  try {
+    await fill();
+    const { dependencies } = await openLease(state, "discarding-lease");
+    await dependencies.discard(tuple);
+    const [trashed] = await readdir(cache(state.root, "trash"));
+    const stage = "d".repeat(32);
+    await mkdir(cache(state.root, "staging", stage), { mode: 0o700 });
+    await writeFile(
+      join(state.root, "podman-hook"),
+      `if [ "$5" = ps ]; then /usr/bin/printf '%s\\n' cell-running-lease; exit 0; fi\n`,
+    );
+    const owner = restarted(state.root);
+    expect(await owner.sweep({ minimumAgeS: 0 })).toEqual({
+      candidates: [`staging/${stage}`],
+      removed: [`staging/${stage}`],
+      preserved: [`trash/${String(trashed)}`],
+      failed: [],
+    });
+    await writeFile(join(state.root, "podman-hook"), `if [ "$5" = ps ]; then exit 125; fi\n`);
+    expect((await owner.sweep({ minimumAgeS: 0 })).preserved).toEqual([`trash/${String(trashed)}`]);
+    await rm(join(state.root, "podman-hook"));
+    expect((await owner.sweep({ minimumAgeS: 0 })).removed).toEqual([`trash/${String(trashed)}`]);
   } finally {
     await release(state);
   }
