@@ -6,12 +6,20 @@ export type ClassSample = Readonly<{
   trailer: RcTrailer;
   /** True only for a node timeout the client verified (sandbox-v1 §4.4). */
   timedOut: boolean;
+  /**
+   * True when the caller signalled or cancelled the exec itself. Its rc (137 after SIGKILL) and
+   * its truncated run say nothing about the class, so the sample is checked but not recorded.
+   */
+  cancelled?: boolean;
 }>;
 
 export type ClassSelectorOptions = Readonly<{
   /** Samples kept per workload, newest first out. Defaults to 32, at most 1024. */
   window?: number;
-  /** Samples a workload needs before its window may move it off the requested class. Defaults to 5. */
+  /**
+   * Samples with available memory and CPU readings a workload needs before its window may move
+   * it off the requested class. Defaults to 5, or to `window` when that is smaller; at most `window`.
+   */
   minSamples?: number;
   /** Workloads kept at once; the least recently recorded is dropped. Defaults to 256, at most 4096. */
   maxWorkloads?: number;
@@ -43,8 +51,9 @@ export type ClassSelector = Readonly<{
 type Measurement = Readonly<{
   classId: string;
   failed: boolean;
-  memKiB: number;
-  cpuPct: number;
+  /** Undefined when the trailer reported zero, which the contract uses for "unavailable". */
+  memKiB: number | undefined;
+  cpuPct: number | undefined;
   runS: number;
 }>;
 
@@ -74,8 +83,8 @@ function measure({ classId, trailer, timedOut }: ClassSample): Measurement {
   return {
     classId,
     failed: timedOut || trailer.rc === OOM_RC,
-    memKiB: trailer.peakRssKiB,
-    cpuPct: runS > 0 ? (trailer.cpuS / runS) * 100 : 0,
+    memKiB: trailer.peakRssKiB > 0 ? trailer.peakRssKiB : undefined,
+    cpuPct: trailer.cpuS > 0 && runS > 0 ? (trailer.cpuS / runS) * 100 : undefined,
     runS,
   };
 }
@@ -122,28 +131,75 @@ function covers(item: SandboxClass, need: Need): boolean {
   );
 }
 
-function choose(
-  ordered: readonly SandboxClass[],
+function limitOf(item: SandboxClass | undefined, axis: "memKiB" | "cpuPct"): number {
+  if (item === undefined) return Number.POSITIVE_INFINITY;
+  return axis === "memKiB" ? item.limits.memGiB * KIB_PER_GIB : item.limits.cpuPct;
+}
+
+/**
+ * Each available reading on `axis` times headroom. A successful exec's reading is capped at the
+ * limit of the class it ran on: the class throttled its CPU and its cache filled the memory
+ * limit, and the exec still succeeded there, so that class is enough on this axis.
+ */
+function needs(
   window: readonly Measurement[],
+  offered: ReadonlyMap<string, SandboxClass>,
+  axis: "memKiB" | "cpuPct",
   headroom: number,
-): ClassSelection | undefined {
-  const floor = window.reduce(
-    (highest, { classId, failed }) =>
-      failed
-        ? Math.max(
-            highest,
-            ordered.findIndex(({ id }) => id === classId),
-          )
-        : highest,
-    -1,
-  );
-  const need: Need = {
-    memKiB: p95(window.map(({ memKiB }) => memKiB)) * headroom,
-    cpuPct: p95(window.map(({ cpuPct }) => cpuPct)) * headroom,
+): number[] {
+  return window.flatMap((item) => {
+    const value = item[axis];
+    if (value === undefined) return [];
+    const need = value * headroom;
+    return [item.failed ? need : Math.min(need, limitOf(offered.get(item.classId), axis))];
+  });
+}
+
+/** The window's p95 need, or undefined when either reading is available in too few samples. */
+function needOf(
+  window: readonly Measurement[],
+  offered: ReadonlyMap<string, SandboxClass>,
+  headroom: number,
+  minSamples: number,
+): Need | undefined {
+  const memKiB = needs(window, offered, "memKiB", headroom);
+  const cpuPct = needs(window, offered, "cpuPct", headroom);
+  if (memKiB.length < minSamples || cpuPct.length < minSamples) return undefined;
+  return {
+    memKiB: p95(memKiB),
+    cpuPct: p95(cpuPct),
     runS: p95(window.map(({ runS }) => runS)) * headroom,
   };
-  const fit = ordered.slice(floor + 1).find((item) => covers(item, need));
-  if (fit !== undefined) return { classId: fit.id, reason: floor === -1 ? "covered" : "step-up" };
+}
+
+/**
+ * The largest class a sample in the window failed on, whether or not it is still a candidate;
+ * null when a failed class is no longer offered, so its size is unknown.
+ */
+function failedFloor(
+  window: readonly Measurement[],
+  offered: ReadonlyMap<string, SandboxClass>,
+): SandboxClass | undefined | null {
+  let floor: SandboxClass | undefined;
+  for (const { classId, failed } of window) {
+    if (!failed) continue;
+    const item = offered.get(classId);
+    if (item === undefined) return null;
+    if (floor === undefined || compareClasses(item, floor) > 0) floor = item;
+  }
+  return floor;
+}
+
+function choose(
+  ordered: readonly SandboxClass[],
+  floor: SandboxClass | undefined,
+  need: Need,
+): ClassSelection | undefined {
+  const above =
+    floor === undefined ? ordered : ordered.filter((item) => compareClasses(item, floor) > 0);
+  const fit = above.find((item) => covers(item, need));
+  if (fit !== undefined)
+    return { classId: fit.id, reason: floor === undefined ? "covered" : "step-up" };
   const largest = ordered.at(-1);
   return largest === undefined ? undefined : { classId: largest.id, reason: "uncovered" };
 }
@@ -155,7 +211,7 @@ function choose(
  */
 export function createClassSelector(options: ClassSelectorOptions = {}): ClassSelector {
   const size = count(options.window, 32, 1024, "window");
-  const minSamples = count(options.minSamples, 5, size, "minSamples");
+  const minSamples = count(options.minSamples, Math.min(5, size), size, "minSamples");
   const maxWorkloads = count(options.maxWorkloads, 256, 4096, "maxWorkloads");
   const headroom = options.headroom ?? 1.25;
   if (!Number.isFinite(headroom) || headroom < 1) {
@@ -166,6 +222,7 @@ export function createClassSelector(options: ClassSelectorOptions = {}): ClassSe
   return {
     record(workload, sample): void {
       const measured = measure(sample);
+      if (sample.cancelled === true) return;
       const window = windows.get(workload) ?? [];
       windows.delete(workload);
       window.push(measured);
@@ -181,11 +238,14 @@ export function createClassSelector(options: ClassSelectorOptions = {}): ClassSe
       );
       if (requested === undefined) return { classId: request.class, reason: "requested" };
       const window = windows.get(workload) ?? [];
-      if (window.length < minSamples) {
+      const offered = new Map(classes.map((item) => [item.id, item]));
+      const need = needOf(window, offered, headroom, minSamples);
+      const floor = failedFloor(window, offered);
+      if (need === undefined || floor === null) {
         return { classId: request.class, reason: "insufficient-data" };
       }
       return (
-        choose(candidates(input, requested), window, headroom) ?? {
+        choose(candidates(input, requested), floor, need) ?? {
           classId: request.class,
           reason: "requested",
         }
