@@ -7,7 +7,7 @@ function parentOf(path: string): string | undefined {
   return slash < 0 ? undefined : path.slice(0, slash);
 }
 
-function paxTime(milliseconds: number): string {
+export function paxTime(milliseconds: number): string {
   return `${String(Math.trunc(milliseconds / 1000))}.${String(milliseconds % 1000).padStart(3, "0")}`;
 }
 

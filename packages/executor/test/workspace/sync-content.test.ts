@@ -1,0 +1,271 @@
+import type { ManifestEntry } from "@cell/contract";
+
+import {
+  type ArchiveEntry,
+  type ArchiveReader,
+  type ContentBlob,
+  type ContentPin,
+  type LeaseState,
+  SyncQuota,
+  SyncUnavailable,
+  type WorkspaceContentStore,
+  WorkspaceSync,
+} from "@cell/executor";
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+
+const encoder = new TextEncoder();
+const lease = "lease";
+const active = (): LeaseState => ({ state: "active", expiresAt: 10_000 });
+
+function sha(data: Uint8Array): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function file(path: string, text: string, mode = 0o644): ManifestEntry {
+  const data = encoder.encode(text);
+  return { path, type: "file", size: data.length, mtime: 2000, mode, sha256: sha(data) };
+}
+
+function archived(path: string, text: string, mode = 0o644): ArchiveEntry {
+  const data = encoder.encode(text);
+  return { path, type: "file", size: data.length, mtime: "2.000", mode, data, sparse: false };
+}
+
+function reader(entries: ArchiveEntry[], bytes = 1024): ArchiveReader {
+  return { read: () => Promise.resolve({ entries, bytes }) };
+}
+
+interface FakeStore extends WorkspaceContentStore {
+  readonly blobs: Map<string, Uint8Array>;
+  readonly pinned: ContentBlob[][];
+  readonly releases: number[];
+  readonly ingested: string[];
+  readonly retained: ContentBlob[][];
+  failPin?: boolean;
+  failIngest?: boolean;
+  corrupt?: boolean;
+}
+
+function fakeStore(texts: readonly string[] = []): FakeStore {
+  const blobs = new Map<string, Uint8Array>(
+    texts.map((text) => [sha(encoder.encode(text)), encoder.encode(text)]),
+  );
+  let pins = 0;
+  const store: FakeStore = {
+    blobs,
+    pinned: [],
+    releases: [],
+    ingested: [],
+    retained: [],
+    pin(wanted): ContentPin {
+      if (store.failPin === true) throw new Error("store unavailable");
+      store.pinned.push([...wanted]);
+      const id = ++pins;
+      return {
+        held: new Set(wanted.filter(({ sha256 }) => blobs.has(sha256)).map(({ sha256 }) => sha256)),
+        read: (sha256): Promise<Uint8Array> => {
+          const data = blobs.get(sha256) ?? new Uint8Array();
+          return Promise.resolve(store.corrupt === true ? encoder.encode("tampered") : data);
+        },
+        release: (): void => {
+          store.releases.push(id);
+        },
+      };
+    },
+    ingest(uploaded): Promise<void> {
+      if (store.failIngest === true) return Promise.reject(new Error("disk full"));
+      for (const { sha256, data } of uploaded) {
+        store.ingested.push(sha256);
+        blobs.set(sha256, data);
+      }
+      return Promise.resolve();
+    },
+    retain(kept): void {
+      store.retained.push([...kept]);
+    },
+  };
+  return store;
+}
+
+function workspace(
+  content?: WorkspaceContentStore,
+  remainingStorage?: () => number,
+): { sync: WorkspaceSync; installed: ArchiveEntry[][]; marks: string[] } {
+  let id = 0;
+  const installed: ArchiveEntry[][] = [];
+  const marks: string[] = [];
+  const sync = WorkspaceSync.restore(
+    { manifest: [], ready: true },
+    {
+      now: () => 0,
+      nextId: () => `plan${String(++id)}`,
+      applier: {
+        removeEntries: () => Promise.resolve(),
+        installEntries(entries): Promise<void> {
+          installed.push([...entries]);
+          return Promise.resolve();
+        },
+      },
+      publish: () => Promise.resolve({ commit: () => true }),
+      beforeMutation: (marked): number => {
+        marks.push(marked);
+        return marks.length;
+      },
+      ...(remainingStorage === undefined ? {} : { remainingStorage }),
+      ...(content === undefined ? {} : { content }),
+    },
+  );
+  return { sync, installed, marks };
+}
+
+const manifest = [file("a", "alpha"), file("b", "bravo", 0o755), file("c", "charlie")];
+
+// Kills: planning without consulting the store, or omitting a needed file the store does not hold.
+test("FindMissing planning asks only for files whose digest the client's store lacks", async () => {
+  const store = fakeStore(["bravo"]);
+  const { sync, installed } = workspace(store);
+  const plan = sync.plan(lease, active, manifest);
+  expect(plan.need).toEqual(["a", "c"]);
+  expect(store.pinned).toEqual([
+    [
+      { sha256: sha(encoder.encode("alpha")), size: 5 },
+      { sha256: sha(encoder.encode("bravo")), size: 5 },
+      { sha256: sha(encoder.encode("charlie")), size: 7 },
+    ],
+  ]);
+  const reply = await sync.apply(
+    lease,
+    active,
+    new AbortController().signal,
+    plan.planId,
+    1024,
+    reader([archived("a", "alpha"), archived("c", "charlie")]),
+  );
+  expect(reply).toEqual({ applied: 2, bytes: 1024 });
+  // The supplied file is installed in path order with its planned mode and mtime.
+  expect(installed).toEqual([
+    [archived("a", "alpha"), archived("b", "bravo", 0o755), archived("c", "charlie")],
+  ]);
+  expect(store.ingested).toEqual([sha(encoder.encode("alpha")), sha(encoder.encode("charlie"))]);
+  expect(store.retained).toHaveLength(1);
+  expect(store.retained[0]?.map(({ size }) => size)).toEqual([5, 5, 7]);
+  expect(store.releases).toEqual([1]);
+});
+
+// Kills: content planning running without a store, changing the off path's plan or install.
+test("without a store the plan and the install are exactly as before", async () => {
+  const off = workspace();
+  const empty = fakeStore();
+  const on = workspace(empty);
+  const plain = off.sync.plan(lease, active, manifest);
+  const planned = on.sync.plan(lease, active, manifest);
+  expect(planned).toEqual(plain);
+  expect(plain.need).toEqual(["a", "b", "c"]);
+  const entries = [archived("a", "alpha"), archived("b", "bravo", 0o755), archived("c", "charlie")];
+  const signal = new AbortController().signal;
+  await off.sync.apply(lease, active, signal, plain.planId, 1024, reader(entries));
+  await on.sync.apply(lease, active, signal, planned.planId, 1024, reader(entries));
+  expect(on.installed).toEqual(off.installed);
+  // An unproductive pin is released at once rather than held until apply.
+  expect(empty.releases).toEqual([1]);
+});
+
+// Kills: consulting the store for directories or empty files, which carry no bytes to save.
+test("only non-empty files are looked up", () => {
+  const store = fakeStore([""]);
+  const { sync } = workspace(store);
+  const plan = sync.plan(lease, active, [
+    { path: "d", type: "directory", size: 0, mtime: 0, mode: 0o755 },
+    file("d/empty", ""),
+  ]);
+  expect(plan.need).toEqual(["d", "d/empty"]);
+  expect(store.pinned).toEqual([]);
+});
+
+// Kills: keeping a superseded plan's pin, which would hold its blobs against collection forever.
+test("a replaced plan releases its pin", () => {
+  const store = fakeStore(["alpha"]);
+  const { sync } = workspace(store);
+  sync.plan(lease, active, manifest);
+  expect(store.releases).toEqual([]);
+  sync.plan(lease, active, manifest);
+  expect(store.releases).toEqual([1]);
+  sync.invalidate(lease);
+  expect(store.releases).toEqual([1, 2]);
+});
+
+// Kills: installing store bytes without checking them against the planned digest, or reading
+// them only after the workspace was marked unready, so a store-side failure that changed nothing
+// still costs a ready workspace its readiness and forces a full re-inspection.
+test("supplied bytes that do not match the planned digest are never installed", async () => {
+  const store = fakeStore(["bravo"]);
+  const { sync, installed, marks } = workspace(store);
+  const plan = sync.plan(lease, active, manifest);
+  store.corrupt = true;
+  const applying = sync.apply(
+    lease,
+    active,
+    new AbortController().signal,
+    plan.planId,
+    1024,
+    reader([archived("a", "alpha"), archived("c", "charlie")]),
+  );
+  expect(
+    await applying.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncUnavailable);
+  expect(installed).toEqual([]);
+  expect(marks).toEqual([]);
+  expect(sync.isReady()).toBe(true);
+  expect(sync.requiresInspection()).toBe(false);
+  expect(store.releases).toEqual([1]);
+  expect(sync.hasPlan(lease, plan.planId)).toBe(false);
+});
+
+// Kills: letting a store failure fail planning instead of falling back to a full transfer.
+test("a failing store costs only the saving", async () => {
+  const store = fakeStore(["bravo"]);
+  store.failPin = true;
+  const { sync } = workspace(store);
+  const plan = sync.plan(lease, active, manifest);
+  expect(plan.need).toEqual(["a", "b", "c"]);
+  store.failPin = false;
+  store.failIngest = true;
+  const next = sync.plan(lease, active, manifest);
+  const reply = await sync.apply(
+    lease,
+    active,
+    new AbortController().signal,
+    next.planId,
+    1024,
+    reader([archived("a", "alpha"), archived("c", "charlie")]),
+  );
+  expect(reply).toEqual({ applied: 2, bytes: 1024 });
+  expect(sync.isReady()).toBe(true);
+});
+
+// Kills: leaving supplied bytes out of the storage budget, so a store could overfill a workspace.
+test("supplied files count against the remaining workspace storage", async () => {
+  const store = fakeStore(["charlie"]);
+  const { sync, installed } = workspace(store, () => 11);
+  const plan = sync.plan(lease, active, manifest);
+  expect(plan.need).toEqual(["a", "b"]);
+  const applying = sync.apply(
+    lease,
+    active,
+    new AbortController().signal,
+    plan.planId,
+    1024,
+    reader([archived("a", "alpha"), archived("b", "bravo", 0o755)]),
+  );
+  expect(
+    await applying.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncQuota);
+  expect(installed).toEqual([]);
+});

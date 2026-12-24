@@ -10,6 +10,7 @@ import type { LeaseStore } from "../lease-store.js";
 import type { NodeServiceDependencies } from "./types.js";
 import type { WorkspaceAdoptEvent } from "./workspace-adopt.js";
 
+import { type LeaseContentStore, leaseContentStore } from "../content-lease.js";
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
 import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
@@ -33,7 +34,7 @@ export function canProvision(kind: SandboxKind): boolean {
 
 type Termination = Parameters<ControlUnits["terminate"]>[1];
 type Stopped = Awaited<ReturnType<ControlUnits["terminate"]>>;
-type Entry = { runtime: LeaseRuntime; retire?: string };
+type Entry = { runtime: LeaseRuntime; retire?: string; content?: LeaseContentStore };
 type AbortActivities = (id: string, reason: "preempted" | "lease_invalid") => void;
 type ObserveStop = (lease: StoredLease, stopped: Stopped) => void;
 
@@ -129,7 +130,12 @@ export class RuntimeRegistry {
       lease,
     );
     if (provisioned === undefined) return { ok: false } as const;
+    const content =
+      this.deps.contentStore === undefined
+        ? undefined
+        : leaseContentStore(this.deps.contentStore, lease.client, kind, leaseId);
     const entry: Entry = {
+      ...(content === undefined ? {} : { content }),
       runtime: new LeaseRuntime({
         ...options,
         backend,
@@ -151,6 +157,7 @@ export class RuntimeRegistry {
           locks: this.locks,
           prepareNetwork: this.prepareNetwork(flavour, classId),
         },
+        ...(content === undefined ? {} : { content }),
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
         beforeUnitReplacement: this.store.markUnitReplacement.bind(this.store, leaseId),
@@ -175,6 +182,7 @@ export class RuntimeRegistry {
     const stopping = entry?.runtime.terminate(reason);
     this.abort(id, reason === "preempted" ? "preempted" : "lease_invalid");
     await stopping;
+    this.releaseContent(entry);
     if (entry === undefined) {
       if (this.unconfirmed.has(id)) await this.discardUnused(id);
       return { cleaned: !this.unconfirmed.has(id) };
@@ -200,6 +208,15 @@ export class RuntimeRegistry {
       await resolveLeaseBackend(this.deps, lease)?.discardUnusedLease?.(id);
     } catch {
       // The record stays and the row cleanup-pending; the next sweep's terminate retries.
+    }
+  }
+
+  // A stopped runtime plans and applies nothing more, so its holds only keep garbage alive.
+  private releaseContent(entry: Entry | undefined): void {
+    try {
+      entry?.content?.close();
+    } catch {
+      // An unreleased hold only delays collection until the store is next opened.
     }
   }
 
