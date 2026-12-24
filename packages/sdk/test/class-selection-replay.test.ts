@@ -10,10 +10,10 @@ const request = { kind: "check", class: "check-m" } as const;
 type Step = Readonly<{ memGiB: number; cpuPct: number; runS: number; oom?: true }>;
 
 /**
- * A recorded week of one repository's check runs: light at first, a dependency bump that
- * pushes memory past the small class, one OOM on it, then a return to light runs.
+ * A simulated trace of one repository's check runs, not captured trailers: light at first, a
+ * dependency bump that pushes memory past the small class, one OOM on it, then light runs again.
  */
-const RECORDED: readonly Step[] = [
+const TRACE: readonly Step[] = [
   ...Array.from({ length: 6 }, (_, at) => ({ memGiB: 1 + at * 0.1, cpuPct: 60, runS: 40 })),
   { memGiB: 3, cpuPct: 80, runS: 60, oom: true },
   ...Array.from({ length: 4 }, () => ({ memGiB: 3.7, cpuPct: 80, runS: 70 })),
@@ -24,7 +24,7 @@ const RECORDED: readonly Step[] = [
 function replay(window: number): ClassSelection[] {
   const selector = createClassSelector({ window, minSamples: 4 });
   const chosen: ClassSelection[] = [];
-  for (const step of RECORDED) {
+  for (const step of TRACE) {
     const selection = selector.select({ workload: "repo-a", request, classes: CLASSES });
     chosen.push(selection);
     const usage = { memGiB: step.memGiB, cpuPct: step.cpuPct, runS: step.runS };
@@ -37,8 +37,8 @@ function replay(window: number): ClassSelection[] {
 }
 
 // Kills: no step-up after an OOM, a step-up that outlives the window, or a replay whose
-// choices depend on anything but the recorded window.
-test("replays recorded metrics through warm-up, an OOM step-up and a return to small", () => {
+// choices depend on anything but the window.
+test("replays a simulated metrics trace through warm-up, an OOM step-up and a return to small", () => {
   const chosen = replay(6);
   expect(chosen.map(({ classId }) => classId)).toEqual([
     ...Array.from({ length: 4 }, () => "check-m"),
