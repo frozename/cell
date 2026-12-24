@@ -6,7 +6,7 @@ import { Database, SQLiteError } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 
-import { cannotClone, type ContentFiles, nodeContentFiles } from "./content-files.js";
+import { cannotClone, type ContentFiles, nodeContentFiles, swappedEntry } from "./content-files.js";
 import { immediate } from "./lease-transactions.js";
 
 export type ContentRefusalCode =
@@ -476,14 +476,18 @@ export class ClientContentStore {
     }
   }
 
-  // The workspace may swap the target for a symlink or a FIFO after placement; the read neither
-  // follows nor blocks on it and refuses anything but a regular file.
+  // The workspace may swap the target for a symlink, a FIFO, a socket or nothing after placement;
+  // the read neither follows nor blocks on it and refuses anything but a regular file. Only those
+  // refusals mean the target changed. Any other read error is real and surfaces as itself, after
+  // the target it left unverified is removed.
   private async placedIntact(target: string, size: number, sha256: string): Promise<boolean> {
     let written: Uint8Array;
     try {
       written = await this.files.read(target);
-    } catch {
-      return false;
+    } catch (error) {
+      if (swappedEntry(error)) return false;
+      await this.files.remove(target);
+      throw error;
     }
     return written.byteLength === size && sha256Hex(written) === sha256;
   }
@@ -514,8 +518,10 @@ export class ClientContentStore {
     stage: string,
   ): Promise<Materialization> {
     const source = this.path(namespace, row.file);
-    // A clone opens its source by path, so a stored entry swapped for a FIFO or a symlink is
-    // dropped here rather than blocking the clone or redirecting it.
+    // A clone opens its source by path, so a stored entry already swapped for a FIFO or a symlink
+    // is dropped here rather than blocking the clone or redirecting it. A swap between this check
+    // and the clone is not caught; the store root is private to the node, so only the node itself
+    // could make one.
     if (!(await this.files.regular(source).catch(() => false))) {
       throw this.drop(namespace, sha256, row.file);
     }

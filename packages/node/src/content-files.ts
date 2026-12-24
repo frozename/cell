@@ -98,3 +98,17 @@ export function cannotClone(error: unknown): boolean {
     NO_CLONE.has(error.code)
   );
 }
+
+// The errors read reports for an entry that is no longer the regular file placed there: a symlink
+// refused by no-follow, a FIFO or directory refused by the type check, a socket that cannot be
+// opened, or an entry removed or moved. Anything else (an I/O or permission error) is real.
+const SWAPPED = new Set(["ELOOP", "EMLINK", "EFTYPE", "ENOENT", "ENOTDIR", "ENXIO", "EOPNOTSUPP"]);
+
+export function swappedEntry(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    SWAPPED.has(error.code)
+  );
+}
