@@ -1,7 +1,8 @@
-import { systemClock } from "@cell/executor";
+import { type EnvSource, readEnv, systemClock } from "@cell/executor";
 
 import type { InvocationPlacement, InvocationState } from "./invocation-state.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { type ExecRoot, InvocationCgroup, type UnitCgroup } from "./invocation-cgroup.js";
 import { type CommandRequest, type CommandResult, podmanFailure, waitWithin } from "./process.js";
 import { text } from "./validation.js";
@@ -10,9 +11,31 @@ type Management = Pick<ConstructorParameters<typeof InvocationCgroup>[0], "base"
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 };
 
-// Shorter than the wrapper gate; stop cancels discovery independently of this budget.
+// The write starts its budget once the exec root is found, so it stays shorter than the wrapper
+// gate that root is already waiting in; stop cancels discovery independently of either budget.
 const PLACEMENT_MS = 4_000;
+// Discovery also covers the exec client's start, which grows with the number of simultaneous
+// invocations and the host's load. Nothing runs until the write succeeds.
+const DISCOVERY_MS = { default: 20_000, min: 1_000, max: 300_000 };
 const STOP_MS = 2_000;
+
+export interface PlacementBudget {
+  /** Bound from the exec client's start until its root is found. */
+  readonly discoveryMs: number;
+}
+
+/** The discovery budget from CELL_INVOCATION_DISCOVERY_TIMEOUT_MS, or the default when unset. */
+export function placementBudgetFromEnv(source?: EnvSource): PlacementBudget {
+  const configured = readEnv("CELL_INVOCATION_DISCOVERY_TIMEOUT_MS", source);
+  if (configured === undefined) return { discoveryMs: DISCOVERY_MS.default };
+  const discoveryMs = Number(configured);
+  if (!/^\d+$/.test(configured) || discoveryMs < DISCOVERY_MS.min || discoveryMs > DISCOVERY_MS.max)
+    throw new BackendConfigError(
+      "INVALID_OPTION",
+      "CELL_INVOCATION_DISCOVERY_TIMEOUT_MS must be an integer from 1000 to 300000",
+    );
+  return { discoveryMs };
+}
 
 interface PlaceInvocation {
   readonly container: string;
@@ -27,10 +50,16 @@ export class InvocationBoundary {
   private readonly management: Management;
   private readonly cgroups: InvocationCgroup;
   private readonly units = new Map<string, Promise<UnitCgroup>>();
+  private readonly discoveryMs: number;
 
-  constructor(management: Management, cgroups = new InvocationCgroup(management)) {
+  constructor(
+    management: Management,
+    cgroups = new InvocationCgroup(management),
+    budget: PlacementBudget = { discoveryMs: DISCOVERY_MS.default },
+  ) {
     this.management = management;
     this.cgroups = cgroups;
+    this.discoveryMs = budget.discoveryMs;
   }
 
   place(args: PlaceInvocation): Promise<void> {
@@ -44,16 +73,16 @@ export class InvocationBoundary {
         client.abort();
       },
     );
-    const expiry = AbortSignal.timeout(PLACEMENT_MS);
-    const signal = AbortSignal.any([args.signal, placement.cancellation.signal, expiry]);
-    const discovery = AbortSignal.any([signal, client.signal]);
-    const deadline = systemClock.now() + PLACEMENT_MS;
+    const expiry = AbortSignal.timeout(this.discoveryMs);
+    const signal = AbortSignal.any([args.signal, placement.cancellation.signal]);
+    const discovery = AbortSignal.any([signal, client.signal, expiry]);
+    const deadline = systemClock.now() + this.discoveryMs;
     const assertReady = (): void => {
       discovery.throwIfAborted();
       args.assertCurrent();
       if (systemClock.now() >= deadline) throw new Error("placement deadline expired");
     };
-    const finished = this.placeWithin(args, signal, discovery, deadline, assertReady);
+    const finished = this.placeWithin(args, signal, discovery, assertReady);
     placement.finished = finished;
     return finished;
   }
@@ -62,11 +91,10 @@ export class InvocationBoundary {
     args: PlaceInvocation,
     signal: AbortSignal,
     discovery: AbortSignal,
-    deadline: number,
     assertReady: () => void,
   ): Promise<void> {
     try {
-      await this.placeRoot(args, signal, discovery, deadline, assertReady);
+      await this.placeRoot(args, signal, discovery, assertReady);
     } catch (cause) {
       args.placement.failedAfterAbort = args.signal.aborted;
       throw new Error("invocation placement unavailable", { cause });
@@ -77,7 +105,6 @@ export class InvocationBoundary {
     { container, placement, clientPid, assertCurrent }: PlaceInvocation,
     signal: AbortSignal,
     discovery: AbortSignal,
-    deadline: number,
     assertReady: () => void,
   ): Promise<void> {
     const { group, root } = await untilAborted(discovery, async () => {
@@ -86,6 +113,7 @@ export class InvocationBoundary {
       return { group, root };
     });
     assertReady();
+    const deadline = systemClock.now() + PLACEMENT_MS;
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
     await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });
@@ -120,7 +148,7 @@ export class InvocationBoundary {
     ];
     const result = await this.management.run({
       ...this.management.base(argv),
-      timeoutMs: PLACEMENT_MS,
+      timeoutMs: this.discoveryMs,
       outputMaxBytes: 65_536,
     });
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
