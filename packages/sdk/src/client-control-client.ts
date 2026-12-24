@@ -37,7 +37,10 @@ export type ControlClientOptions = {
 };
 
 export type ControlEventsOptions = {
-  /** Resume strictly after this event ID. */
+  /**
+   * Resume strictly after this event ID. Without one the stream starts at the node's tail, and a
+   * drop before the first event restarts there, missing events written while it was down.
+   */
   readonly lastEventId?: string;
   /** Aborting ends the iteration without an error and without reconnecting. */
   readonly signal?: AbortSignal;

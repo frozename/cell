@@ -123,6 +123,8 @@ async function* frames(
     bodyChunks(body, timing.idleTimeoutMs, drop),
     timing.maxEventBytes,
   )) {
+    // Frames decoded from one chunk arrive without another read, so the abort is checked per frame.
+    if (connection.signal?.aborted === true) return "aborted";
     if (!opened) {
       requireConnected(frame);
       opened = true;
@@ -176,7 +178,9 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
 }
 
 /**
- * Follow `sandbox.events`, reconnecting with `Last-Event-ID` after a dropped connection. A
+ * Follow `sandbox.events`, reconnecting with `Last-Event-ID` after a dropped connection. Before
+ * the first event is accepted the reconnect carries the caller's `lastEventId`; with no cursor at
+ * all the node starts again at its current tail, so events written during that gap are missed. A
  * dropped connection is a network failure, an idle stream or an end without `return`; protocol
  * and authorization failures end the iteration with a DeferError and are never retried. Up to
  * `reconnectAttempts` consecutive reconnects are made; each data or ping frame resets the count.
