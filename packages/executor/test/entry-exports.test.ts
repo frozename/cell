@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
 // Kills: a runtime export of @cell/executor added, renamed or dropped without updating this list.
 test("the @cell/executor entry point exports exactly this runtime surface", () => {
   expect(Object.keys(executor).sort()).toEqual([
+    "CheckResultCache",
     "DEFAULT_DEPENDENCY_INPUT_LIMITS",
     "ENV",
     "LeaseRuntime",
@@ -20,6 +21,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "WorkspaceQuotaBreach",
     "WorkspaceSync",
     "calculatePlan",
+    "deriveActionKey",
     "derivePrepareNamespace",
     "expandMembers",
     "isAdoptionPreChange",
@@ -31,6 +33,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "registryIdentity",
     "resolveRoot",
     "revalidateWorkspaceTree",
+    "runCachedCheck",
     "runPrepare",
     "runStructuredExec",
     "scheduleDeadline",

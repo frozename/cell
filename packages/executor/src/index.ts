@@ -10,6 +10,15 @@ export {
   type WorkspaceTreeUsage,
 } from "./backend.js";
 export { ENV, type EnvEntry, type EnvName, type EnvSource, readEnv, resolveRoot } from "./env.js";
+export { type ActionKeyInputs, type ActionToolchain, deriveActionKey } from "./exec/action-key.js";
+export {
+  type CachedCheck,
+  type CheckCacheLimits,
+  type CheckCacheOptions,
+  CheckResultCache,
+  runCachedCheck,
+  type ShadowOutcome,
+} from "./exec/check-cache.js";
 export { scheduleDeadline, systemClock } from "./exec/clock.js";
 export { needsWholeUnit, runStructuredExec } from "./exec/core.js";
 export type {
