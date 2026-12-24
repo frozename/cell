@@ -7,7 +7,7 @@ import { readEnv } from "@cell/executor";
 import { createNodeService } from "@cell/node";
 import { interpretExit } from "@cell/sdk";
 import { afterAll, beforeAll, expect } from "bun:test";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,6 +23,7 @@ import {
   tempDirectory,
   writeClientState,
   writeFixtureRepo,
+  writeManyFiles,
 } from "../e2e/fixture.js";
 import {
   ciCellOverheadP50MaxS,
@@ -54,6 +55,8 @@ import {
   singleExecReport,
   withReap,
 } from "../e2e/reap-report.js";
+import { runCleanups, startReuseNode } from "../e2e/reuse-node.js";
+import { oneFileArchiveBytes, reuseSeries, reuseWarmOverheadP50MaxS } from "../e2e/reuse.js";
 import { sequentialLease, type SequentialLease } from "../e2e/sequential.js";
 import { assertWorkspaceRootClean } from "../e2e/workspace-root.js";
 
@@ -388,3 +391,94 @@ test(
   },
   leaseTimeout,
 );
+
+function bulkNeed(sample: RunSample): number {
+  return (sample.syncNeed ?? []).filter((path) => path.startsWith("bulk/")).length;
+}
+
+// Kills: a reused workspace resending more than the changed file, adoption skipped for a
+// donor that ran an exec, a retained tree drifting so a later lease resends its directory,
+// or reuse regressing warm overhead beyond the CI bound.
+test("C32: warm leases on a reused workspace send one file and publish the warm p50", async () => {
+  const files = 1000;
+  const paths = { root, home, configHome, containersConfig };
+  const cleanups: (() => Promise<unknown>)[] = [];
+  // This test's own root: its workspaces, views, cache and spawn log never meet the suite's.
+  const own = await mkdtemp(join(root, "reuse-"));
+  // Retained workspaces hold files owned by the sandbox's subordinate identity.
+  cleanups.push(() => podmanCommand(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", own]));
+  try {
+    const reuseRegistry = await openFixtureRegistry();
+    cleanups.push(() => reuseRegistry.close());
+    const reuseWorktree = await tempDirectory("reuse-worktree");
+    cleanups.push(() => rm(reuseWorktree, { force: true, recursive: true }));
+    const reuseState = await tempDirectory("reuse-state");
+    cleanups.push(() => rm(reuseState, { force: true, recursive: true }));
+    for (const path of ["workspaces", "dependencies"]) await mkdir(join(own, path));
+    await writeFixtureRepo(reuseWorktree, reuseRegistry, { lockfile: true });
+    await writeManyFiles(reuseWorktree, files);
+    await writeClientState(reuseState, reuseWorktree, clientId);
+    const events: { outcome: string }[] = [];
+    const node = await startReuseNode(paths, own, {
+      image,
+      stateDir: reuseState,
+      registryHome: reuseRegistry.home,
+      events,
+    });
+    cleanups.push(() => node.service.close());
+    const series = await reuseSeries(
+      reuseWorktree,
+      { service: node.service, stateDir: reuseState, bearer: node.bearer },
+      new Set(),
+      { warm: 12, spawnSource: node.spawns },
+    );
+    expect(series.cold).toMatchObject({ rc: 0, cacheHit: false });
+    expect(bulkNeed(series.cold)).toBe(files);
+    expect(
+      series.warm.map(({ sample }) => ({
+        rc: sample.rc,
+        cacheHit: sample.cacheHit,
+        need: sample.syncNeed,
+        bytes: sample.syncApplyBytes,
+      })),
+    ).toEqual(
+      series.warm.map(({ changed }) => ({
+        rc: 0,
+        cacheHit: true,
+        need: [changed],
+        bytes: oneFileArchiveBytes,
+      })),
+    );
+    expect(events.map(({ outcome }) => outcome)).toEqual([
+      "skipped:no-donor",
+      ...series.warm.map(() => "adopted"),
+    ]);
+    const host = {
+      parallelism: availableParallelism(),
+      podman: (await podmanCommand(["--version"])).trim(),
+    };
+    const baseline = await measurePodmanBaseline(podmanCommand, image);
+    const report = overheadReport(
+      series.warm.map(({ sample }) => sample),
+      baseline,
+      host,
+      1,
+    );
+    const json = JSON.stringify({
+      schema: "cell-e2e-reuse/v1",
+      files,
+      coldSyncApplyBytes: series.cold.syncApplyBytes,
+      warmSyncApplyBytes: oneFileArchiveBytes,
+      warmOverheadP50S: report.cellOverheadP50S,
+      warmOverheadP50MaxS: reuseWarmOverheadP50MaxS,
+      warmOverheadGateMet: report.cellOverheadP50S < reuseWarmOverheadP50MaxS,
+      overhead: report,
+    });
+    await writeFile(join(tmpdir(), "e2e-reuse.json"), json + "\n");
+    console.error("E2E_REUSE_JSON " + json);
+    expect(phaseCorpusFailures(report)).toEqual([]);
+    expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
+  } finally {
+    await runCleanups(cleanups);
+  }
+}, 600_000);
