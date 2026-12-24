@@ -38,6 +38,10 @@ const verbs: readonly DataPlaneVerb[] = [
 ];
 const stash = { bytes: 4096, inodes: 2 };
 
+function offered(state: { offerSignal?: boolean }): DataPlaneVerb[] {
+  return state.offerSignal === true ? [...verbs, "signal"] : [...verbs];
+}
+
 type Latch = ReturnType<typeof Promise.withResolvers<undefined>>;
 type Revalidate = (request: WorkspaceRevalidationRequest) => Promise<WorkspaceRevalidation>;
 type BackendState = {
@@ -86,6 +90,10 @@ type BackendState = {
   failCleanup: boolean;
   failStop: boolean;
   marker(leaseId: string): Promise<boolean>;
+  /** Grants and configures the signal verb alongside the default verbs. */
+  offerSignal?: boolean;
+  /** The unit's exact signal delivery; absent means the unit cannot signal. */
+  signal?: NonNullable<IsolationUnit["signal"]>;
 };
 
 function adoptTree(
@@ -137,6 +145,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
       const exited = Promise.withResolvers<IsolationExit>();
       return Promise.resolve({
         ...(state.dependencies === undefined ? {} : { dependencies: state.dependencies }),
+        ...(state.signal === undefined ? {} : { signal: state.signal }),
         workspaceApplier: {
           inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve(state.inspected ?? []),
           removeEntries(paths): Promise<void> {
@@ -292,12 +301,12 @@ export function configure(databasePath: string): {
         ],
       }),
     },
-    execVerbs: () => [...verbs],
+    execVerbs: () => offered(controls),
     resolveBackend: (flavour) => (flavour === backend.flavour ? backend : undefined),
     describeDataPlane: () => ({
       root: "/workspace",
       toolchains: { bun: ["1.4.3"] },
-      implementedVerbs: verbs,
+      implementedVerbs: offered(controls),
       ...(controls.dataPlanePrepareNetwork === undefined
         ? {}
         : { prepareNetwork: controls.dataPlanePrepareNetwork }),

@@ -1,3 +1,5 @@
+import type { LinuxBackendOptions } from "@cell/backends";
+
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +28,9 @@ interface BackendFixture {
   readonly startLease: (leaseId: string, kind: LeaseKind) => Promise<void>;
 }
 
-export async function createBackendFixture(): Promise<BackendFixture> {
+export async function createBackendFixture(
+  options: Pick<LinuxBackendOptions, "execSignals"> = {},
+): Promise<BackendFixture> {
   const ready = await realPodmanGate();
   const test = realPodmanTest(ready);
   const identity = serviceIdentity();
@@ -44,6 +48,7 @@ export async function createBackendFixture(): Promise<BackendFixture> {
     identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
     // An explicitly empty env allowlist is a valid deny-all policy, not an unconfigured backend.
     envAllowlist: ["CI"],
+    ...options,
   });
   const leases = new Set<string>();
 

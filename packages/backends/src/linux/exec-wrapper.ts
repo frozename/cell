@@ -27,3 +27,5 @@ export const EXEC_WRAPPER = [
   'printf \'\\n%s:metrics:%s:%s\\n\' "$marker" "$cpu_delta" "$peak_bytes" >&2',
   'exit "$result"',
 ].join("; ");
+
+export const SIGNALLABLE_EXEC_WRAPPER = EXEC_WRAPPER;

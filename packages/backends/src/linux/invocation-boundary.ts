@@ -1,4 +1,4 @@
-import { type EnvSource, readEnv, systemClock } from "@cell/executor";
+import { type EnvSource, type ExecSignal, readEnv, systemClock } from "@cell/executor";
 
 import type { InvocationPlacement, InvocationState } from "./invocation-state.js";
 
@@ -192,6 +192,10 @@ export class InvocationBoundary {
       throw new Error("invocation cgroup was not proven empty");
     await this.cgroups.remove(leaf, deadline);
     delete placement.leaf;
+  }
+
+  signal(_placement: InvocationPlacement, _sig: ExecSignal): Promise<boolean> {
+    return Promise.resolve(false);
   }
 
   reclaimEmpty(placement: InvocationPlacement): Promise<void> {

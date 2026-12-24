@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { EXEC_WRAPPER, SIGNALLABLE_EXEC_WRAPPER } from "#linux-exec-wrapper";
 import { execCommand } from "#linux-execution";
 
 import { limits } from "./harness.js";
@@ -55,4 +56,34 @@ test("client argv always follows the fixed container, setsid and wrapper positio
     for (const fixed of ["--user=1000:1000", "--workdir", "--env-file", "--env"])
       expect(options).toContain(fixed);
   }
+});
+
+function wrapperFor(gated: boolean, signallable: boolean): string | undefined {
+  const { argv } = execCommand(
+    {
+      leaseId: "argv-lease",
+      execId: "argv-exec",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    },
+    "cell-lease-container",
+    {},
+    new Set(["CI"]),
+    "/state/exec-env/1-file",
+    gated,
+    signallable,
+  );
+  return argv[argv.indexOf("cell-exec") - 1];
+}
+
+// Kills: launching a signallable payload without its own process group, or giving one to an
+// invocation that has no leaf to confine the signal to.
+test("only a gated, signallable exec uses the signallable wrapper", () => {
+  expect(wrapperFor(true, true)).toBe(SIGNALLABLE_EXEC_WRAPPER);
+  expect(wrapperFor(true, false)).toBe(EXEC_WRAPPER);
+  expect(wrapperFor(false, true)).toBe(EXEC_WRAPPER);
 });

@@ -1,4 +1,4 @@
-import { type ExecClock, scheduleDeadline, systemClock } from "@cell/executor";
+import { type ExecClock, type ExecSignal, scheduleDeadline, systemClock } from "@cell/executor";
 import { readdir } from "node:fs/promises";
 
 import {
@@ -296,6 +296,15 @@ export class InvocationCgroup {
     } catch {
       return "unproven";
     }
+  }
+
+  signalGroup(_args: {
+    leaf: InvocationLeaf;
+    root: ExecRoot;
+    sig: ExecSignal;
+    deadline: number;
+  }): Promise<boolean> {
+    return Promise.reject(new Error("not implemented"));
   }
 
   async remove(leaf: InvocationLeaf, deadline = this.clock.now() + MANAGEMENT_MS): Promise<void> {

@@ -1,6 +1,6 @@
 import type { SandboxKind } from "@cell/contract";
 
-import type { InvocationLeaf } from "./invocation-cgroup.js";
+import type { ExecRoot, InvocationLeaf } from "./invocation-cgroup.js";
 
 export interface InvocationPlacement {
   readonly leafName: string;
@@ -13,6 +13,8 @@ export interface InvocationPlacement {
    */
   failedAfterAbort?: boolean;
   leaf?: InvocationLeaf;
+  /** The exec root the placement moved into the leaf. */
+  root?: ExecRoot;
   verified: boolean;
   reclaiming?: Promise<void>;
 }

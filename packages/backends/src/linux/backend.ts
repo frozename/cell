@@ -1,5 +1,6 @@
 import type { Resources, SandboxKind } from "@cell/contract";
 import type {
+  ExecSignal,
   IsolationBackend,
   IsolationLeaseOptions,
   IsolationUnit,
@@ -639,6 +640,10 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async reap(leaseId: string): Promise<void> {
     await this.lifecycle.reap(leaseId);
+  }
+
+  signalInvocation(_leaseId: string, _execId: string, _sig: ExecSignal): Promise<boolean> {
+    return Promise.reject(new Error("exec signals are unavailable for this lease"));
   }
 
   /** Stops one invocation's process tree inside its lease. */

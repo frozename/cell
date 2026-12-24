@@ -24,6 +24,7 @@ export function execCommand(
   envAllowlist: ReadonlySet<string>,
   envFile: string,
   gated: boolean,
+  _signallable = false,
 ): Pick<StreamCommandRequest, "argv" | "env" | "metricsMarker" | "streamsClosedMarker"> & {
   leafName: string;
 } {

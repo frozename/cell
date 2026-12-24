@@ -3,6 +3,7 @@ import type {
   ManifestEntry,
   PrepareRequest,
   PrepareResponse,
+  SignalResponse,
   SyncApplyResponse,
   SyncPlanResponse,
 } from "@cell/contract";
@@ -10,6 +11,7 @@ import type {
 import type {
   ExecClock,
   ExecOptions,
+  ExecSignal,
   IsolationChild,
   IsolationLeaseOptions,
   IsolationUnit,
@@ -131,6 +133,14 @@ export class LeaseRuntime {
 
   canPrepare(): boolean {
     return this.unit?.dependencies !== undefined && this.options.dependencyCache !== undefined;
+  }
+
+  canSignal(): boolean {
+    return false;
+  }
+
+  signal(_execId: string, _sig: ExecSignal): Promise<LeaseRuntimeResult<SignalResponse>> {
+    return Promise.resolve(failed(execErrors.unavailable));
   }
 
   isBusy(): boolean {

@@ -34,6 +34,8 @@ export function createHandlers(
         return { ok: false, error: errors.implementation };
       },
     ),
+    signal: (): ReturnType<DataPlaneVerbHandlers["signal"]> =>
+      Promise.resolve({ ok: false, error: errors.implementation }),
     async exec(
       { args },
       { lease, stdout, stderr, signal, phases },
