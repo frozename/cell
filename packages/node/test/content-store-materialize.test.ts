@@ -161,3 +161,19 @@ test("a materialized file that fails verification is removed and the blob droppe
   expect(await refusal(stat(target))).toMatchObject({ code: "ENOENT" });
   expect(f.store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
 });
+
+// Kills: dropping an intact stored blob because the target changed after it was placed.
+test("a target rewritten before verification is removed but the intact blob is kept", async () => {
+  await using f = await contentFixture({
+    read: async (path): Promise<Uint8Array> =>
+      path.endsWith("/out") ? bytes("rewritten") : await nodeContentFiles.read(path),
+  });
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  const target = join(f.root, "out");
+  expect(
+    await refusal(f.store.materialize("client-a", "check", alpha.sha256, target)),
+  ).toMatchObject({ code: "target-changed" });
+  expect(await refusal(stat(target))).toMatchObject({ code: "ENOENT" });
+  expect(f.store.findMissing("client-a", "check", [alpha])).toEqual([]);
+  expect(await f.store.read("client-a", "check", alpha.sha256)).toEqual(alpha.data);
+});

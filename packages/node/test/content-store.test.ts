@@ -1,5 +1,7 @@
 import { deriveContentNamespace } from "@cell/executor";
 import { expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 
 import { ContentStoreRefusal } from "../src/content-store.js";
 import { blob, bytes, contentFixture, refusal } from "./content-fixture.js";
@@ -138,6 +140,42 @@ test("a blob whose stored bytes no longer match is dropped and refused", async (
   await using f = await contentFixture();
   await f.store.upload("client-a", "check", alpha, alpha.data);
   const store = await f.reopen({ read: () => Promise.resolve(bytes("alphb")) });
+  expect(await refusal(store.read("client-a", "check", alpha.sha256))).toMatchObject({
+    code: "corrupt",
+  });
+  expect(store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
+  await store.collect();
+  expect(f.blobFiles()).toEqual([]);
+});
+
+// Kills: keeping a blob indexed after its file vanished, so every later plan omits it and every
+// apply fails because the node can never supply it.
+test("a stored blob whose file is gone is dropped, and the next plan asks for it again", async () => {
+  await using f = await contentFixture();
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  rmSync(join(f.root, "blobs", deriveContentNamespace("client-a", "check")), {
+    recursive: true,
+    force: true,
+  });
+  const holder = { holder: "h", scope: "s" };
+  expect(f.store.pin("client-a", "check", [alpha], holder)).toEqual(new Set([alpha.sha256]));
+  expect(await refusal(f.store.read("client-a", "check", alpha.sha256))).toMatchObject({
+    code: "corrupt",
+  });
+  f.store.release("client-a", "check", "h");
+  expect(f.store.pin("client-a", "check", [alpha], holder)).toEqual(new Set());
+  expect(f.store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
+  expect(await f.store.upload("client-a", "check", alpha, alpha.data)).toBe("stored");
+  expect(await f.store.read("client-a", "check", alpha.sha256)).toEqual(alpha.data);
+});
+
+// Kills: letting an I/O error reading a blob propagate while the blob stays indexed as held.
+test("a stored blob that cannot be read is dropped and refused", async () => {
+  await using f = await contentFixture();
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  const store = await f.reopen({
+    read: () => Promise.reject(Object.assign(new Error("EIO"), { code: "EIO" })),
+  });
   expect(await refusal(store.read("client-a", "check", alpha.sha256))).toMatchObject({
     code: "corrupt",
   });

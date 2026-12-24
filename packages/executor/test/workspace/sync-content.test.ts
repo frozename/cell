@@ -91,9 +91,10 @@ function fakeStore(texts: readonly string[] = []): FakeStore {
 function workspace(
   content?: WorkspaceContentStore,
   remainingStorage?: () => number,
-): { sync: WorkspaceSync; installed: ArchiveEntry[][] } {
+): { sync: WorkspaceSync; installed: ArchiveEntry[][]; marks: string[] } {
   let id = 0;
   const installed: ArchiveEntry[][] = [];
+  const marks: string[] = [];
   const sync = WorkspaceSync.restore(
     { manifest: [], ready: true },
     {
@@ -107,11 +108,15 @@ function workspace(
         },
       },
       publish: () => Promise.resolve({ commit: () => true }),
+      beforeMutation: (marked): number => {
+        marks.push(marked);
+        return marks.length;
+      },
       ...(remainingStorage === undefined ? {} : { remainingStorage }),
       ...(content === undefined ? {} : { content }),
     },
   );
-  return { sync, installed };
+  return { sync, installed, marks };
 }
 
 const manifest = [file("a", "alpha"), file("b", "bravo", 0o755), file("c", "charlie")];
@@ -190,10 +195,12 @@ test("a replaced plan releases its pin", () => {
   expect(store.releases).toEqual([1, 2]);
 });
 
-// Kills: installing store bytes without checking them against the planned digest.
+// Kills: installing store bytes without checking them against the planned digest, or reading
+// them only after the workspace was marked unready, so a store-side failure that changed nothing
+// still costs a ready workspace its readiness and forces a full re-inspection.
 test("supplied bytes that do not match the planned digest are never installed", async () => {
   const store = fakeStore(["bravo"]);
-  const { sync, installed } = workspace(store);
+  const { sync, installed, marks } = workspace(store);
   const plan = sync.plan(lease, active, manifest);
   store.corrupt = true;
   const applying = sync.apply(
@@ -204,11 +211,18 @@ test("supplied bytes that do not match the planned digest are never installed", 
     1024,
     reader([archived("a", "alpha"), archived("c", "charlie")]),
   );
-  expect(applying).rejects.toBeInstanceOf(SyncUnavailable);
-  await applying.catch(() => undefined);
+  expect(
+    await applying.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncUnavailable);
   expect(installed).toEqual([]);
-  expect(sync.isReady()).toBe(false);
+  expect(marks).toEqual([]);
+  expect(sync.isReady()).toBe(true);
+  expect(sync.requiresInspection()).toBe(false);
   expect(store.releases).toEqual([1]);
+  expect(sync.hasPlan(lease, plan.planId)).toBe(false);
 });
 
 // Kills: letting a store failure fail planning instead of falling back to a full transfer.
@@ -247,7 +261,11 @@ test("supplied files count against the remaining workspace storage", async () =>
     1024,
     reader([archived("a", "alpha"), archived("b", "bravo", 0o755)]),
   );
-  expect(applying).rejects.toBeInstanceOf(SyncQuota);
-  await applying.catch(() => undefined);
+  expect(
+    await applying.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncQuota);
   expect(installed).toEqual([]);
 });
