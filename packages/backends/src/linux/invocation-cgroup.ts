@@ -66,7 +66,18 @@ const PLACE = [
   'read_children || fail "root: children unreadable"',
   'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || fail "helper: not in the leaf"; else gone "$child" || fail "helper: cgroup unreadable"; fi; done',
 ].join("; ");
-const KILL = 'printf "1\\n" > "$1/cgroup.kill"';
+// Kernels before 5.14 have no cgroup.kill. A frozen leaf cannot fork, so one pass over its members
+// then reaches every process in it, and a fatal signal still ends a frozen task. Every exit thaws
+// the leaf; the caller proves the stop only by reading the leaf empty afterwards.
+const KILL = [
+  "leaf=$1",
+  'if [ -e "$leaf/cgroup.kill" ]; then printf "1\\n" > "$leaf/cgroup.kill"; exit; fi',
+  "trap 'printf 0 > \"$leaf/cgroup.freeze\"' EXIT",
+  'frozen() { while IFS= read -r line; do [ "$line" != "frozen 1" ] || return 0; done < "$leaf/cgroup.events"; return 1; }',
+  'printf 1 > "$leaf/cgroup.freeze" || exit 1',
+  'i=0; until frozen; do i=$((i+1)); [ "$i" -lt 100 ] || exit 1; sleep 0.01; done',
+  'for pid in $(cat "$leaf/cgroup.procs"); do kill -s KILL "$pid" 2>/dev/null || :; done',
+].join("; ");
 // A frozen task cannot exit, so while the leaf is frozen no member can free its PID or its group's
 // ID for reuse: the group is chosen and signalled as one, and only from this invocation's leaf. The
 // payload leader is the wrapper root's child that leads its own session, as the signallable wrapper
