@@ -373,13 +373,13 @@ export class WorkspaceSync {
   private async applyAndPublish(
     plan: Plan,
     entries: readonly ArchiveEntry[],
+    supplied: readonly ArchiveEntry[],
     bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<void> {
     this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
-    const supplied = await this.readSupplied(plan, leaseState, signal);
     const install = withChangedParents(
       plan.manifest,
       supplied.length === 0 ? entries : [...entries, ...supplied].sort(byteOrder),
@@ -407,14 +407,14 @@ export class WorkspaceSync {
     if (!manifest.commit()) reject();
   }
 
-  // Without supplied files this returns at once, so the default path makes no extra lease check.
+  // Runs before the mutation is admitted: a store failure leaves the workspace, its readiness and
+  // its snapshot exactly as they were, and the consumed plan's successor asks for the bytes.
   private async readSupplied(
     plan: Plan,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<ArchiveEntry[]> {
     const { supplied = [], pin } = plan;
-    if (supplied.length === 0) return [];
     let entries: ArchiveEntry[];
     try {
       entries = await this.untilTermination(suppliedEntries(supplied, pin), signal);
@@ -485,9 +485,12 @@ export class WorkspaceSync {
       reject();
     this.checkLease(leaseState, signal);
     this.busy = true;
-    this.ready = false;
     try {
-      await this.applyAndPublish(plan, entries, bytes, leaseState, signal);
+      // Without supplied files nothing is awaited, so the default path is unchanged.
+      const supplied =
+        (plan.supplied ?? []).length === 0 ? [] : await this.readSupplied(plan, leaseState, signal);
+      this.ready = false;
+      await this.applyAndPublish(plan, entries, supplied, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.stale = [];

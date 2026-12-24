@@ -15,7 +15,8 @@ export type ContentRefusalCode =
   | "digest-mismatch"
   | "not-found"
   | "corrupt"
-  | "invalid-target";
+  | "invalid-target"
+  | "target-changed";
 
 const REFUSALS: Record<ContentRefusalCode, string> = {
   "invalid-digest": "Content digest must be 64 lowercase hex SHA-256 characters",
@@ -24,6 +25,7 @@ const REFUSALS: Record<ContentRefusalCode, string> = {
   "not-found": "Content is not available to this client",
   corrupt: "Stored content failed verification and was dropped",
   "invalid-target": "Materialization target must be a normalized absolute path",
+  "target-changed": "Materialized file changed before it was verified and was removed",
 };
 
 /** A refused content operation. The message names the failure; it never echoes a value. */
@@ -364,8 +366,9 @@ export class ClientContentStore {
     });
   }
 
-  // A blob whose bytes no longer match its digest is unindexed at once; its file is unlinked by
-  // the next collection, after any reader that already holds it has finished.
+  // A blob that cannot be read back, or whose bytes no longer match its digest, is unindexed at
+  // once, so the next plan asks the client for it. Its file is unlinked by the next collection
+  // whether or not a holder remains: such a holder can only ever fail verification on it.
   private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
     immediate(this.db, () => {
       const changes = this.db.run(
@@ -423,7 +426,10 @@ export class ClientContentStore {
       const written = await this.files.read(target);
       if (written.byteLength !== row.size || sha256Hex(written) !== sha256) {
         await this.files.remove(target);
-        throw this.drop(namespace, sha256, row.file);
+        // Only a stored blob that itself fails verification is dropped: a target rewritten in its
+        // directory after placement must not evict an intact blob.
+        await this.verified(namespace, row, sha256);
+        throw new ContentStoreRefusal("target-changed");
       }
       return how;
     } finally {
@@ -486,7 +492,13 @@ export class ClientContentStore {
   }
 
   private async verified(namespace: string, row: BlobRow, sha256: string): Promise<Uint8Array> {
-    const data = await this.files.read(this.path(namespace, row.file));
+    let data: Uint8Array;
+    try {
+      data = await this.files.read(this.path(namespace, row.file));
+    } catch {
+      // A missing or unreadable file would otherwise stay indexed as held and never be supplied.
+      throw this.drop(namespace, sha256, row.file);
+    }
     if (data.byteLength !== row.size || sha256Hex(data) !== sha256) {
       throw this.drop(namespace, sha256, row.file);
     }
