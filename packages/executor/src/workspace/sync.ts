@@ -12,6 +12,7 @@ import type {
   WorkspacePublisher,
 } from "./sync-types.js";
 
+import { withChangedParents } from "./parent-times.js";
 import { calculatePlan } from "./plan.js";
 import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./sync-errors.js";
 import {
@@ -352,8 +353,9 @@ export class WorkspaceSync {
   ): Promise<void> {
     this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
+    const install = withChangedParents(plan.manifest, entries, plan.response.remove);
     if (this.applier.applyBatch !== undefined) {
-      await this.applier.applyBatch(plan.response.remove, entries, signal, async (active) => {
+      await this.applier.applyBatch(plan.response.remove, install, signal, async (active) => {
         const manifest = await this.stageManifest(plan, leaseState, active, fence);
         return {
           admit: (): boolean => this.canPublish(leaseState, active),
@@ -368,7 +370,7 @@ export class WorkspaceSync {
     }
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
-    await this.untilTermination(this.applier.installEntries(entries, signal), signal);
+    await this.untilTermination(this.applier.installEntries(install, signal), signal);
     const manifest = await this.stageManifest(plan, leaseState, signal, fence);
     this.checkLease(leaseState, signal);
     if (!manifest.commit()) reject();

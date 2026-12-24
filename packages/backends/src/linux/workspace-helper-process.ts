@@ -34,6 +34,11 @@ const diagnosticCap = 4096;
 
 export class WorkspaceHelperUnproven extends SyncUnavailable {}
 
+/** The helper's batch key: the lease-derived hash every stage and marker name uses. */
+function batchKey(leaseId: string): string {
+  return createHash("sha256").update(leaseId).digest("hex");
+}
+
 export function helperArguments(
   launcher: HelperLauncher,
   action:
@@ -63,7 +68,7 @@ export function helperArguments(
 ): string[] {
   if (action === "adopt-tree" && targetId === undefined)
     throw new TypeError("workspace adoption needs a target lease id");
-  const key = createHash("sha256").update(leaseId).digest("hex");
+  const key = batchKey(leaseId);
   const tree =
     action === "measure-tree" || action === "remove-tree" || action === "quarantine-tree";
   const args = [path, key, ...(tree ? [treeName ?? leaseId] : [])];
@@ -71,6 +76,22 @@ export function helperArguments(
   if (action === "quarantine-tree" && targetId !== undefined) args.push(targetId);
   if (action === "quarantine-tree" && targetParent !== undefined) args.push(targetParent);
   return launcher.argv("workspace", action, args);
+}
+
+/**
+ * The adoption revalidate launch: the walked workspace, then the directory whose stage holds
+ * the lease's publish marker, which the helper checks before the walk. Without a marker
+ * directory the lease has no tree position and the helper walks only.
+ */
+export function revalidateArguments(
+  launcher: HelperLauncher,
+  workspace: string,
+  leaseId: string,
+  markerParent: string | undefined,
+): string[] {
+  const args = [workspace, batchKey(leaseId)];
+  if (markerParent !== undefined) args.push(markerParent);
+  return launcher.argv("workspace", "revalidate", args);
 }
 
 export async function workspaceMarkerAction(

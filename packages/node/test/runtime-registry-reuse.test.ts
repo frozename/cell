@@ -560,9 +560,9 @@ test("a donor with cleanup pending is never claimed or revalidated", async () =>
   ]);
 });
 
-// Kills: leaving the adopted donor's stage residue and publish marker behind,
-// or sweeping the adopter's own stage key.
-test("adoption sweeps the donor's stage key, never the adopter's", async () => {
+// Kills: spending a separate stage sweep on acquire after an adoption whose backend rename
+// already swept the donor's stage key, or sweeping the adopter's own stage key.
+test("adoption leaves the donor's stage key to the backend adoption and sweeps none", async () => {
   await using f = await reuseService("on");
   const donor = await lease(f.service, f, shared());
   await release(f, donor.leaseId);
@@ -570,7 +570,27 @@ test("adoption sweeps the donor's stage key, never the adopter's", async () => {
     Promise.resolve({ verdict: "clean", manifest });
   const grant = await lease(f.service, f, shared());
   expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
-  expect(f.controls.sweeps).toEqual([donor.leaseId]);
+  expect(f.controls.sweeps).toEqual([]);
+  expect(f.events.at(-1)).toMatchObject({ outcome: "adopted" });
+});
+
+// Kills: walking the donor tree for a size no storage budget can reject, a separate helper
+// launch on every adoption the revalidation walk already covers.
+test("without a storage budget the donor is revalidated without a separate measurement", async () => {
+  const measured: string[] = [];
+  await using f = await reuseService("on");
+  const donor = await lease(f.service, f, shared());
+  f.controls.onMeasure = (id): Promise<undefined> => {
+    measured.push(id);
+    return Promise.resolve(undefined);
+  };
+  await release(f, donor.leaseId);
+  f.controls.revalidate = (): Promise<WorkspaceRevalidation> =>
+    Promise.resolve({ verdict: "clean", manifest });
+  const grant = await lease(f.service, f, shared());
+  expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
+  expect(measured).toEqual([]);
+  expect(f.events.at(-1)).toMatchObject({ outcome: "adopted" });
 });
 
 // Kills: adopting a donor placed on another flavour or class, whose tree lives

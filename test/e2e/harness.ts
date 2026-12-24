@@ -1,4 +1,10 @@
-import type { DataPlaneVerb, ExecPhase, ExecPhaseTimings, RcTrailer } from "@cell/contract";
+import type {
+  DataPlaneVerb,
+  ExecPhase,
+  ExecPhaseTimings,
+  RcTrailer,
+  SyncPlanResponse,
+} from "@cell/contract";
 import type { ControlPlane, ControlResult, NodeService } from "@cell/node";
 
 import { parseMarkers, parseRcTrailer } from "@cell/contract";
@@ -77,6 +83,7 @@ export type Recorder = {
   childS?: number;
   execPhasesS?: ExecPhaseTimings;
   syncApplyBytes?: number;
+  syncNeed?: readonly string[];
 };
 
 export type RunSample = {
@@ -91,6 +98,8 @@ export type RunSample = {
   /** The exec's phases from the RC trailer, present only when the node puts them there. */
   execPhasesS?: ExecPhaseTimings;
   syncApplyBytes?: number;
+  /** The paths the node's sync plan asked the client to transfer. */
+  syncNeed?: readonly string[];
   cacheHit?: boolean;
 };
 
@@ -209,7 +218,11 @@ function timedConnect(
     const data = await time(record, "connect", () => connect(grant));
     return {
       hello: (request) => time(record, "hello", () => data.hello(request)),
-      syncPlan: (request) => time(record, "syncPlan", () => data.syncPlan(request)),
+      syncPlan: async (request): Promise<SyncPlanResponse> => {
+        const reply = await time(record, "syncPlan", () => data.syncPlan(request));
+        record.syncNeed = reply.need;
+        return reply;
+      },
       syncApply: (request, archive): Promise<void> => {
         record.syncApplyBytes = request.args.bytes;
         return time(record, "syncApply", () => data.syncApply(request, archive));
@@ -227,11 +240,17 @@ function unrefSleep(ms: number): Promise<void> {
   });
 }
 
-export type ClientConfig = { service: NodeService; stateDir: string; bearer: string };
+export type ClientConfig = {
+  service: NodeService;
+  stateDir: string;
+  bearer: string;
+  /** The authenticated client the node sees on the data plane; defaults to the e2e client. */
+  client?: string;
+};
 type Output = Pick<RunClientDependencies, "writeStdout" | "writeStderr">;
 
 export function clientDependencies(
-  { service, stateDir, bearer }: ClientConfig,
+  { service, stateDir, bearer, client = clientId }: ClientConfig,
   output: Output,
   record: Recorder,
 ): RunClientDependencies {
@@ -248,7 +267,7 @@ export function clientDependencies(
       onSigterm: () => () => undefined,
     }),
     control: controlAdapter(service.control, bearer, record),
-    connect: timedConnect(createExchangeConnect(nodeExchange(service, clientId, record)), record),
+    connect: timedConnect(createExchangeConnect(nodeExchange(service, client, record)), record),
     sleep: unrefSleep,
   };
 }
@@ -291,6 +310,7 @@ export async function recordRun(
     ...(record.childS === undefined ? {} : { childS: record.childS }),
     ...(record.execPhasesS === undefined ? {} : { execPhasesS: record.execPhasesS }),
     ...(record.syncApplyBytes === undefined ? {} : { syncApplyBytes: record.syncApplyBytes }),
+    ...(record.syncNeed === undefined ? {} : { syncNeed: record.syncNeed }),
     ...(cacheHit === undefined ? {} : { cacheHit }),
   };
 }
@@ -575,6 +595,7 @@ export type TwoLeaseRun = {
   rc: number;
   totalS: number;
   syncApplyBytes?: number;
+  syncNeed?: readonly string[];
   spawns?: Partial<Record<Verb, Record<string, number>>>;
 };
 
@@ -589,6 +610,7 @@ function leaseRun(sample: RunSample): TwoLeaseRun {
     rc: sample.rc,
     totalS: sample.totalS,
     ...(sample.syncApplyBytes === undefined ? {} : { syncApplyBytes: sample.syncApplyBytes }),
+    ...(sample.syncNeed === undefined ? {} : { syncNeed: sample.syncNeed }),
     ...(sample.spawns === undefined ? {} : { spawns: sample.spawns }),
   };
 }

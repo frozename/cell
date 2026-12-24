@@ -92,10 +92,11 @@ const QUARANTINE_LEASE = `
   WHERE id = $id AND movedTo IS NULL
 `;
 
-// Only a ready manifest is a hint; LeaseStore keeps it past the end for reuse.
-const DONOR_MANIFEST = `SELECT manifest FROM workspaces WHERE leaseId = $donor AND ready = 1`;
+// A retained row is the hint whether or not an exec made it unready; LeaseStore
+// keeps it past the end for reuse.
+const DONOR_MANIFEST = `SELECT manifest FROM workspaces WHERE leaseId = $donor`;
 const DONOR_VIEWS = `SELECT v.views FROM workspace_views AS v
-  JOIN workspaces AS w ON w.leaseId = v.leaseId WHERE v.leaseId = $donor AND w.ready = 1`;
+  JOIN workspaces AS w ON w.leaseId = v.leaseId WHERE v.leaseId = $donor`;
 const INHERIT_VIEWS = `
   INSERT INTO workspace_views (leaseId, views)
   SELECT $target, d.views FROM workspace_views AS d WHERE d.leaseId = $donor

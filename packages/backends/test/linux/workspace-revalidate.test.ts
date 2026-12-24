@@ -263,35 +263,72 @@ test("reports unproven inspector-failed when the helper launch throws", async ()
   }
 });
 
-// Kills: running the inspector while a publish marker is pending.
-test("reports publish-pending without running the inspector when a marker exists", async () => {
-  await withRevalidator(async ({ backend, root, argvLog }) => {
-    const parent = await realpath(join(root, "workspaces"));
-    const key = createHash("sha256").update("lease").digest("hex");
-    await mkdir(join(parent, ".stage", key), { recursive: true, mode: 0o700 });
-    await writeFile(join(parent, ".stage", `${key}.publish`), "", { mode: 0o600 });
+const launches = (log: string): number =>
+  log.split("\n").filter((line) => line === "unshare").length;
+
+async function stageMarker(root: string): Promise<string> {
+  const parent = await realpath(join(root, "workspaces"));
+  const key = createHash("sha256").update("lease").digest("hex");
+  await mkdir(join(parent, ".stage", key), { recursive: true, mode: 0o700 });
+  return join(parent, ".stage", `${key}.publish`);
+}
+
+// Kills: a separate helper launch for the publish-marker check on every adoption.
+test("a clean revalidation checks the marker and walks the tree in one helper launch", async () => {
+  await withRevalidator(async ({ backend, workspace, argvLog }) => {
+    await writeFile(join(workspace, "kept"), "data");
+    const manifest = [await manifestEntry(workspace, "kept")];
+    await writeFile(argvLog, "");
+    expect(await backend.revalidateWorkspace(request(manifest))).toEqual({
+      verdict: "clean",
+      manifest,
+    });
+    const log = await readFile(argvLog, "utf8");
+    expect(launches(log)).toBe(1);
+    expect(log).not.toContain("\npending\n");
+  });
+});
+
+// Kills: walking a tree whose publish marker is pending, or reporting its walk instead.
+test("reports publish-pending without walking the tree when a marker exists", async () => {
+  await withRevalidator(async ({ backend, root, workspace, argvLog }) => {
+    // A walked tree would report this as tainted, so the verdict proves no walk ran.
+    await mkdir(join(workspace, ".git"));
+    await writeFile(await stageMarker(root), "", { mode: 0o600 });
+    await writeFile(argvLog, "");
     expect(await backend.revalidateWorkspace(request())).toEqual({
       verdict: "unproven",
       reason: "publish-pending",
     });
-    expect(await readFile(argvLog, "utf8")).not.toContain("\nrevalidate\n");
+    expect(launches(await readFile(argvLog, "utf8"))).toBe(1);
   });
 });
 
 // Kills: treating an uncheckable publish marker as proof the tree is reusable.
-test("reports publish-pending without running the inspector when the marker check fails", async () => {
-  const calls: string[] = [];
-  const run = (request: CommandRequest): Promise<CommandResult> => {
-    calls.push(request.argv.includes("revalidate") ? "revalidate" : "marker");
-    return Promise.resolve(result({ code: 23 }));
-  };
+test("reports publish-pending without walking the tree when the marker check fails", async () => {
+  await withRevalidator(async ({ backend, root, workspace }) => {
+    await mkdir(join(workspace, ".git"));
+    const marker = await stageMarker(root);
+    await writeFile(join(root, "outside"), "", { mode: 0o600 });
+    // A hardlinked marker fails the marker check: it is never read as absent.
+    await link(join(root, "outside"), marker);
+    expect(await backend.revalidateWorkspace(request())).toEqual({
+      verdict: "unproven",
+      reason: "publish-pending",
+    });
+  });
+});
+
+// Kills: reading the helper's pending exit as an inspector failure.
+test("maps the helper's pending exit to publish-pending", async () => {
+  // 26 is the workspace helper's publish-pending exit.
+  const run = (): Promise<CommandResult> => Promise.resolve(result({ code: 26 }));
   const state = await harness({ workspaceSync: true, internals: { run } });
   try {
     expect(await state.backend.revalidateWorkspace(request())).toEqual({
       verdict: "unproven",
       reason: "publish-pending",
     });
-    expect(calls).toEqual(["marker"]);
   } finally {
     await cleanup(state.root);
   }

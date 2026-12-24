@@ -8,7 +8,7 @@ import { revalidateWorkspaceTree } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { lease, ready } from "./node-service-fixture.js";
+import { lease, ready, run } from "./node-service-fixture.js";
 import {
   collect,
   type Fixture,
@@ -56,6 +56,30 @@ test("a synced donor is adopted clean through the real end and acquire path", as
   expect(workspaceRow(f.path, grant.leaseId)).toMatchObject({ manifest: "[]", ready: 1 });
   // The spent hint is dropped once the rename landed.
   expect(workspaceRow(f.path, donor.leaseId)).toBeNull();
+});
+
+// Kills: dropping the hint when an exec made the workspace unready, which leaves every
+// donor that ran a command unproven and quarantined, so no real lease is ever reused.
+test("a donor that ran an exec after its sync is still adopted against its last commit", async () => {
+  await using f = await reuseService("on");
+  const donor = await lease(f.service, f, shared());
+  await ready(f.service, donor);
+  // The fixture child exits 7; any completed exec fences readiness off before it spawns.
+  expect((await run(f.service, donor)).sshExit).toBe(7);
+  expect(workspaceRow(f.path, donor.leaseId)).toMatchObject({ manifest: "[]", ready: 0 });
+  await release(f, donor.leaseId);
+  expect(workspaceRow(f.path, donor.leaseId)).toMatchObject({ manifest: "[]", ready: 0 });
+  const seen: unknown[] = [];
+  f.controls.revalidate = (request): Promise<WorkspaceRevalidation> => {
+    seen.push(request.manifest);
+    return Promise.resolve(
+      revalidateWorkspaceTree([], request.manifest, request.managedViews, () => false),
+    );
+  };
+  const grant = await lease(f.service, f, shared());
+  expect(seen).toEqual([[]]);
+  expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
+  expect(f.events.at(-1)).toMatchObject({ outcome: "adopted", verdict: "clean" });
 });
 
 // Kills: a throw between the claim and the rename stranding the donor's movedTo.

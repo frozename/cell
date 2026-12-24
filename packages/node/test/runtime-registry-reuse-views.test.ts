@@ -121,7 +121,7 @@ test.each<[string, RevalidationRow]>([
 
 // Kills: keeping views for a row that is not a retained reuse hint, or reading
 // a non-text entry as a member view.
-test("views are kept only with a ready hint and non-text entries are dropped", async () => {
+test("views are kept only with a retained hint and non-text entries are dropped", async () => {
   await using f = await reuseService("on");
   const unready = await lease(f.service, f, shared());
   bindViews(f, unready.leaseId, ["packages/a"]);

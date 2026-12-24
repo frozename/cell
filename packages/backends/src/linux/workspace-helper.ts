@@ -420,6 +420,77 @@ class WorkspaceTransaction {
   }
 }
 
+/**
+ * A landed adoption renamed the donor's tree away, so the donor's own removal never runs. Its
+ * stage residue and publish marker are swept here by the donor key, the key this launch was
+ * given, in the same helper process as the rename. The rename has already landed, so a failed
+ * sweep never fails the adoption: the stale-claim pass sweeps the donor key again before the
+ * donor's claim turns terminal.
+ */
+async function sweepAdoptedDonor(
+  fs: WorkspaceFilesystem,
+  parentFd: number,
+  key: string,
+): Promise<void> {
+  try {
+    await fs.sweepStage(parentFd, key);
+    await fs.publishMarker(parentFd, key, true);
+  } catch {
+    // Left to the stale-claim pass.
+  }
+}
+
+/**
+ * The revalidate action's publish-marker check, run in the same launch before the tree walk:
+ * the first id names the directory whose stage holds the lease's marker, and none means the
+ * lease has no tree position, so it has no marker either. A marker that is present, or that
+ * cannot be checked, reports pending: an unproven marker is never read as absent.
+ */
+async function publishPending(
+  fs: WorkspaceFilesystem,
+  ids: readonly string[],
+  key: string,
+): Promise<boolean> {
+  const [markerParent] = ids;
+  if (markerParent === undefined) return false;
+  if (!markerParent.startsWith("/")) throw new SyncReject();
+  try {
+    const parentFd = fs.openParent(markerParent);
+    try {
+      return await fs.publishMarker(parentFd, key, false);
+    } finally {
+      fs.closeFd(parentFd);
+    }
+  } catch {
+    return true;
+  }
+}
+
+/** A sync inspection, or a revalidation that first proves no publish marker is pending. */
+async function inspectAction(
+  fs: WorkspaceFilesystem,
+  { path, key, ids }: { readonly path: string; readonly key: string; readonly ids: string[] },
+  action: "inspect" | "revalidate",
+  inspect: typeof inspectWorkspace,
+): Promise<number> {
+  if (action === "revalidate" && (await publishPending(fs, ids, key))) return batchExit.pending;
+  await inspect(fs, path, undefined, undefined, action === "revalidate" ? "revalidate" : "sync");
+  return 0;
+}
+
+/** A tree move; a landed adoption then sweeps the donor's stage key in the same launch. */
+async function moveAction(
+  fs: WorkspaceFilesystem,
+  parentFd: number,
+  { path, key, ids }: { readonly path: string; readonly key: string; readonly ids: string[] },
+  action: "adopt-tree" | "quarantine-tree",
+  command: TreeCommand,
+): Promise<number> {
+  const code = await workspaceMoveAction(fs, parentFd, path, action, ids, command);
+  if (action === "adopt-tree") await sweepAdoptedDonor(fs, parentFd, key);
+  return code;
+}
+
 async function run(
   fs: WorkspaceFilesystem,
   command: TreeCommand,
@@ -433,10 +504,8 @@ async function run(
     await new WorkspaceTransaction(fs, options).apply(path, key, action === "publish");
     return 0;
   }
-  if (action === "inspect" || action === "revalidate") {
-    await inspect(fs, path, undefined, undefined, action === "revalidate" ? "revalidate" : "sync");
-    return 0;
-  }
+  if (action === "inspect" || action === "revalidate")
+    return await inspectAction(fs, { path, key, ids }, action, inspect);
   const parentFd = fs.openParent(path);
   try {
     if (action === "measure-tree" || action === "remove-tree")
@@ -451,7 +520,7 @@ async function run(
         command,
       );
     if (action === "adopt-tree" || action === "quarantine-tree")
-      return await workspaceMoveAction(fs, parentFd, path, action, ids, command);
+      return await moveAction(fs, parentFd, { path, key, ids }, action, command);
     if (action === "pending" || action === "clear")
       return (await fs.publishMarker(parentFd, key, action === "clear")) ? 1 : 0;
     if (action !== "sweep") throw new SyncReject();
