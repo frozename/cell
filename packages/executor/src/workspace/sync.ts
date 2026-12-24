@@ -379,8 +379,7 @@ export class WorkspaceSync {
   ): Promise<void> {
     this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
-    const supplied = await this.readSupplied(plan, signal);
-    this.checkLease(leaseState, signal);
+    const supplied = await this.readSupplied(plan, leaseState, signal);
     const install = withChangedParents(
       plan.manifest,
       supplied.length === 0 ? entries : [...entries, ...supplied].sort(byteOrder),
@@ -408,7 +407,12 @@ export class WorkspaceSync {
     if (!manifest.commit()) reject();
   }
 
-  private async readSupplied(plan: Plan, signal: AbortSignal): Promise<ArchiveEntry[]> {
+  // Without supplied files this returns at once, so the default path makes no extra lease check.
+  private async readSupplied(
+    plan: Plan,
+    leaseState: () => LeaseState,
+    signal: AbortSignal,
+  ): Promise<ArchiveEntry[]> {
     const { supplied = [], pin } = plan;
     if (supplied.length === 0) return [];
     let entries: ArchiveEntry[];
@@ -420,6 +424,7 @@ export class WorkspaceSync {
       // The store failed the node, not the client: a fresh plan asks for the bytes instead.
       throw new SyncUnavailable();
     }
+    this.checkLease(leaseState, signal);
     return entries;
   }
 

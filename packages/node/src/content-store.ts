@@ -1,7 +1,13 @@
 import type { SandboxKind } from "@cell/contract";
 import type { ContentBlob } from "@cell/executor";
 
-import type { ContentFiles } from "./content-files.js";
+import { deriveContentNamespace } from "@cell/executor";
+import { Database } from "bun:sqlite";
+import { createHash, randomBytes } from "node:crypto";
+import { isAbsolute, join, normalize } from "node:path";
+
+import { cannotClone, type ContentFiles, nodeContentFiles } from "./content-files.js";
+import { immediate } from "./lease-transactions.js";
 
 export type ContentRefusalCode =
   | "invalid-digest"
@@ -45,73 +51,485 @@ export interface ContentCollection {
 
 export type Materialization = "reflink" | "copy";
 
-/** Not yet implemented: every operation reports nothing held and stores nothing. */
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS content_blobs (
+  namespace TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  file TEXT NOT NULL,
+  PRIMARY KEY (namespace, sha256)
+) STRICT;
+CREATE TABLE IF NOT EXISTS content_refs (
+  namespace TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  holder TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  PRIMARY KEY (namespace, sha256, holder)
+) STRICT;
+CREATE INDEX IF NOT EXISTS content_refs_holder ON content_refs (namespace, holder);
+CREATE INDEX IF NOT EXISTS content_refs_scope ON content_refs (namespace, scope);
+CREATE TABLE IF NOT EXISTS content_unlinks (
+  namespace TEXT NOT NULL,
+  file TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('write', 'drop')),
+  PRIMARY KEY (namespace, file)
+) STRICT;
+`;
+
+const DIGEST = /^[0-9a-f]{64}$/u;
+
+function sha256Hex(data: Uint8Array): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function checkBlob(blob: ContentBlob): void {
+  if (typeof blob.sha256 !== "string" || !DIGEST.test(blob.sha256)) {
+    throw new ContentStoreRefusal("invalid-digest");
+  }
+  if (!Number.isSafeInteger(blob.size) || blob.size < 0) {
+    throw new ContentStoreRefusal("size-mismatch");
+  }
+}
+
+function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
+  const unique = new Map<string, ContentBlob>();
+  for (const blob of blobs) {
+    checkBlob(blob);
+    unique.set(`${blob.sha256}:${String(blob.size)}`, { sha256: blob.sha256, size: blob.size });
+  }
+  return [...unique.values()];
+}
+
+function transient(kind: string): ContentHolder {
+  return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
+}
+
+interface BlobRow {
+  readonly size: number;
+  readonly file: string;
+}
+
+/**
+ * A per-client content-addressed store. Every key carries the namespace derived from the client
+ * and kind, so one client's blobs are invisible to another: no query ever reads across
+ * namespaces, nothing is deduplicated across them, and an absent digest and another client's
+ * digest are refused alike. Blobs are reference counted by holder rows; collect() deletes only
+ * blobs no holder references, deciding and unlinking in a crash-safe order. One process owns a
+ * store root at a time and opens it once.
+ */
 export class ClientContentStore {
-  static open(
-    _options: { readonly root: string },
-    _files: Partial<ContentFiles> = {},
+  private readonly db: Database;
+  private readonly root: string;
+  private readonly files: ContentFiles;
+
+  private constructor(db: Database, root: string, files: ContentFiles) {
+    this.db = db;
+    this.root = root;
+    this.files = files;
+  }
+
+  /** `files` replaces filesystem steps; only tests pass it. */
+  static async open(
+    options: { readonly root: string },
+    files: Partial<ContentFiles> = {},
   ): Promise<ClientContentStore> {
-    return Promise.resolve(new ClientContentStore());
+    const { root } = options;
+    if (!isAbsolute(root) || normalize(root) !== root) {
+      throw new ContentStoreRefusal("invalid-target");
+    }
+    const steps = { ...nodeContentFiles, ...files };
+    await steps.makeDirectory(join(root, "blobs"));
+    const db = new Database(join(root, "content.sqlite"), { create: true, strict: true });
+    try {
+      db.run("PRAGMA journal_mode = WAL");
+      db.run("PRAGMA busy_timeout = 5000");
+      db.run(SCHEMA);
+      const store = new ClientContentStore(db, root, steps);
+      await store.recover();
+      return store;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
   }
 
   close(): void {
-    return undefined;
+    this.db.close();
   }
 
-  findMissing(_client: string, _kind: SandboxKind, blobs: readonly ContentBlob[]): ContentBlob[] {
-    return [...blobs];
+  private namespace(client: string, kind: SandboxKind): string {
+    if (typeof client !== "string" || client.length === 0) {
+      throw new ContentStoreRefusal("not-found");
+    }
+    return deriveContentNamespace(client, kind);
   }
 
+  private path(namespace: string, file: string): string {
+    return join(this.root, "blobs", namespace, file);
+  }
+
+  // Holders do not outlive the process, and an unfinished write or unlink left by a crash is
+  // finished here, before any caller can pin, so nothing is in flight.
+  private async recover(): Promise<void> {
+    const pending = immediate(this.db, () => {
+      this.db.run("DELETE FROM content_refs");
+      return this.db
+        .query<{ namespace: string; file: string }, []>(
+          "SELECT namespace, file FROM content_unlinks",
+        )
+        .all();
+    });
+    await this.unlink(pending);
+  }
+
+  private async unlink(pending: readonly { namespace: string; file: string }[]): Promise<number> {
+    let unlinked = 0;
+    for (const { namespace, file } of pending) {
+      try {
+        await this.files.remove(this.path(namespace, file));
+      } catch {
+        continue;
+      }
+      this.db.run("DELETE FROM content_unlinks WHERE namespace = ? AND file = ?", [
+        namespace,
+        file,
+      ]);
+      unlinked += 1;
+    }
+    return unlinked;
+  }
+
+  private blob(namespace: string, blob: ContentBlob): BlobRow | undefined {
+    const row = this.db
+      .query<BlobRow, [string, string]>(
+        "SELECT size, file FROM content_blobs WHERE namespace = ? AND sha256 = ?",
+      )
+      .get(namespace, blob.sha256);
+    return row !== null && row.size === blob.size ? row : undefined;
+  }
+
+  private hold(namespace: string, sha256: string, { holder, scope }: ContentHolder): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO content_refs (namespace, sha256, holder, scope) VALUES (?, ?, ?, ?)",
+      [namespace, sha256, holder, scope],
+    );
+  }
+
+  /** The blobs this client's store cannot supply, deduplicated, in first-seen order. */
+  findMissing(client: string, kind: SandboxKind, blobs: readonly ContentBlob[]): ContentBlob[] {
+    const namespace = this.namespace(client, kind);
+    return uniqueBlobs(blobs).filter((blob) => this.blob(namespace, blob) === undefined);
+  }
+
+  /** Atomically find the held blobs and reference them for the holder; returns their digests. */
   pin(
-    _client: string,
-    _kind: SandboxKind,
-    _blobs: readonly ContentBlob[],
-    _holder: ContentHolder,
+    client: string,
+    kind: SandboxKind,
+    blobs: readonly ContentBlob[],
+    holder: ContentHolder,
   ): Set<string> {
-    return new Set();
+    const namespace = this.namespace(client, kind);
+    const wanted = uniqueBlobs(blobs);
+    return immediate(this.db, () => {
+      const held = new Set<string>();
+      for (const blob of wanted) {
+        if (this.blob(namespace, blob) === undefined) continue;
+        this.hold(namespace, blob.sha256, holder);
+        held.add(blob.sha256);
+      }
+      return held;
+    });
   }
 
-  release(_client: string, _kind: SandboxKind, _holder: string): void {
-    return undefined;
+  /** Idempotent. */
+  release(client: string, kind: SandboxKind, holder: string): void {
+    const namespace = this.namespace(client, kind);
+    immediate(this.db, () => {
+      this.db.run("DELETE FROM content_refs WHERE namespace = ? AND holder = ?", [
+        namespace,
+        holder,
+      ]);
+    });
   }
 
-  releaseScope(_client: string, _kind: SandboxKind, _scope: string): void {
-    return undefined;
+  releaseScope(client: string, kind: SandboxKind, scope: string): void {
+    const namespace = this.namespace(client, kind);
+    immediate(this.db, () => {
+      this.db.run("DELETE FROM content_refs WHERE namespace = ? AND scope = ?", [namespace, scope]);
+    });
   }
 
+  /** Replace the holder's references with the held subset of the blobs. */
   retain(
-    _client: string,
-    _kind: SandboxKind,
-    _blobs: readonly ContentBlob[],
-    _holder: ContentHolder,
+    client: string,
+    kind: SandboxKind,
+    blobs: readonly ContentBlob[],
+    holder: ContentHolder,
   ): void {
-    return undefined;
+    const namespace = this.namespace(client, kind);
+    const wanted = uniqueBlobs(blobs);
+    immediate(this.db, () => {
+      this.db.run("DELETE FROM content_refs WHERE namespace = ? AND holder = ?", [
+        namespace,
+        holder.holder,
+      ]);
+      for (const blob of wanted) {
+        if (this.blob(namespace, blob) !== undefined) this.hold(namespace, blob.sha256, holder);
+      }
+    });
   }
 
-  upload(
-    _client: string,
-    _kind: SandboxKind,
-    _blob: ContentBlob,
-    _data: Uint8Array,
-    _holder?: ContentHolder,
+  /**
+   * Store verified bytes. The digest, size and bytes are checked before anything touches disk,
+   * so a mismatching blob is never stored. The file is written under a fresh name and fsynced,
+   * and only then indexed, so a crash leaves either nothing visible or a complete blob. With a
+   * holder, the blob is referenced in the same transaction that indexes it.
+   */
+  async upload(
+    client: string,
+    kind: SandboxKind,
+    blob: ContentBlob,
+    data: Uint8Array,
+    holder?: ContentHolder,
   ): Promise<"stored" | "present"> {
-    return Promise.resolve("stored");
+    checkBlob(blob);
+    if (!(data instanceof Uint8Array) || data.byteLength !== blob.size) {
+      throw new ContentStoreRefusal("size-mismatch");
+    }
+    if (sha256Hex(data) !== blob.sha256) throw new ContentStoreRefusal("digest-mismatch");
+    const namespace = this.namespace(client, kind);
+    const present = immediate(this.db, () => {
+      if (this.blob(namespace, blob) === undefined) return false;
+      if (holder !== undefined) this.hold(namespace, blob.sha256, holder);
+      return true;
+    });
+    if (present) return "present";
+    const file = `${blob.sha256}.${randomBytes(8).toString("hex")}`;
+    this.recordWrite(namespace, file);
+    const directory = join(this.root, "blobs", namespace);
+    try {
+      await this.files.makeDirectory(directory);
+      await this.files.write(this.path(namespace, file), data);
+      await this.files.syncDirectory(directory);
+    } catch (error) {
+      // A partial file is never indexed; the recorded unlink removes it now or at the next open.
+      await this.unlink([{ namespace, file }]);
+      throw error;
+    }
+    return await this.index(namespace, blob, file, holder);
   }
 
-  read(_client: string, _kind: SandboxKind, _sha256: string): Promise<Uint8Array> {
-    return Promise.reject(new ContentStoreRefusal("not-found"));
+  private async index(
+    namespace: string,
+    blob: ContentBlob,
+    file: string,
+    holder: ContentHolder | undefined,
+  ): Promise<"stored" | "present"> {
+    const stored = immediate(this.db, () => {
+      const existing = this.blob(namespace, blob) !== undefined;
+      if (existing) {
+        // A concurrent upload indexed the same digest first; this copy becomes garbage.
+        this.db.run("UPDATE content_unlinks SET reason = 'drop' WHERE namespace = ? AND file = ?", [
+          namespace,
+          file,
+        ]);
+      } else {
+        this.db.run(
+          "INSERT INTO content_blobs (namespace, sha256, size, file) VALUES (?, ?, ?, ?)",
+          [namespace, blob.sha256, blob.size, file],
+        );
+        this.db.run("DELETE FROM content_unlinks WHERE namespace = ? AND file = ?", [
+          namespace,
+          file,
+        ]);
+      }
+      if (holder !== undefined) this.hold(namespace, blob.sha256, holder);
+      return !existing;
+    });
+    if (stored) return "stored";
+    await this.unlink([{ namespace, file }]);
+    return "present";
   }
 
-  materialize(
-    _client: string,
-    _kind: SandboxKind,
-    _sha256: string,
-    _target: string,
+  private holdBlob(namespace: string, sha256: string, holder: ContentHolder): BlobRow {
+    return immediate(this.db, () => {
+      const row = this.db
+        .query<BlobRow, [string, string]>(
+          "SELECT size, file FROM content_blobs WHERE namespace = ? AND sha256 = ?",
+        )
+        .get(namespace, sha256);
+      if (row === null) throw new ContentStoreRefusal("not-found");
+      this.hold(namespace, sha256, holder);
+      return row;
+    });
+  }
+
+  // A blob whose bytes no longer match its digest is unindexed at once; its file is unlinked by
+  // the next collection, after any reader that already holds it has finished.
+  private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
+    immediate(this.db, () => {
+      const changes = this.db.run(
+        "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ?",
+        [namespace, sha256, file],
+      ).changes;
+      if (changes > 0) {
+        this.db.run(
+          "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
+          [namespace, file],
+        );
+      }
+    });
+    return new ContentStoreRefusal("corrupt");
+  }
+
+  /** The verified bytes of one of this client's blobs. Another client's digest reads as absent. */
+  async read(client: string, kind: SandboxKind, sha256: string): Promise<Uint8Array> {
+    if (typeof sha256 !== "string" || !DIGEST.test(sha256)) {
+      throw new ContentStoreRefusal("invalid-digest");
+    }
+    const namespace = this.namespace(client, kind);
+    const holder = transient("read");
+    const row = this.holdBlob(namespace, sha256, holder);
+    try {
+      return await this.verified(namespace, row, sha256);
+    } finally {
+      this.release(client, kind, holder.holder);
+    }
+  }
+
+  /**
+   * Materialize one of this client's blobs as a new file at target: a reflink where the
+   * filesystem shares extents, a byte copy otherwise, and never a hard link, so writing to the
+   * workspace file can never change the stored blob. The target must not exist and is never
+   * followed; the caller confines its directory. The written file is verified against the digest.
+   */
+  async materialize(
+    client: string,
+    kind: SandboxKind,
+    sha256: string,
+    target: string,
   ): Promise<Materialization> {
-    return Promise.reject(new ContentStoreRefusal("not-found"));
+    if (typeof sha256 !== "string" || !DIGEST.test(sha256)) {
+      throw new ContentStoreRefusal("invalid-digest");
+    }
+    if (typeof target !== "string" || !isAbsolute(target) || normalize(target) !== target) {
+      throw new ContentStoreRefusal("invalid-target");
+    }
+    const namespace = this.namespace(client, kind);
+    const holder = transient("materialize");
+    const row = this.holdBlob(namespace, sha256, holder);
+    try {
+      const how = await this.place(namespace, row, sha256, target);
+      const written = await this.files.read(target);
+      if (written.byteLength !== row.size || sha256Hex(written) !== sha256) {
+        await this.files.remove(target);
+        throw this.drop(namespace, sha256, row.file);
+      }
+      return how;
+    } finally {
+      this.release(client, kind, holder.holder);
+    }
   }
 
-  collect(): Promise<ContentCollection> {
-    return Promise.resolve({ removed: 0, bytes: 0 });
+  // The clone lands under a fresh name in the store's own directory, and only then is the target
+  // claimed by exclusive creation and replaced by rename, neither of which follows a symlink. The
+  // stage is recorded first so that a crash mid-clone leaves nothing the next open keeps.
+  private async place(
+    namespace: string,
+    row: BlobRow,
+    sha256: string,
+    target: string,
+  ): Promise<Materialization> {
+    const stage = `.stage-${randomBytes(12).toString("hex")}`;
+    this.recordWrite(namespace, stage);
+    try {
+      return await this.placeStaged(namespace, row, sha256, target, this.path(namespace, stage));
+    } finally {
+      await this.unlink([{ namespace, file: stage }]);
+    }
+  }
+
+  private async placeStaged(
+    namespace: string,
+    row: BlobRow,
+    sha256: string,
+    target: string,
+    stage: string,
+  ): Promise<Materialization> {
+    try {
+      await this.files.clone(this.path(namespace, row.file), stage);
+    } catch (error) {
+      if (!cannotClone(error)) throw error;
+      await this.files.write(target, await this.verified(namespace, row, sha256));
+      return "copy";
+    }
+    await this.files.write(target, new Uint8Array());
+    try {
+      await this.files.rename(stage, target);
+    } catch (error) {
+      // The target is on another filesystem than the store, where no reflink can reach.
+      if (!cannotClone(error)) throw error;
+      await this.files.remove(target);
+      await this.files.write(target, await this.verified(namespace, row, sha256));
+      return "copy";
+    }
+    return "reflink";
+  }
+
+  private recordWrite(namespace: string, file: string): void {
+    immediate(this.db, () => {
+      this.db.run("INSERT INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'write')", [
+        namespace,
+        file,
+      ]);
+    });
+  }
+
+  private async verified(namespace: string, row: BlobRow, sha256: string): Promise<Uint8Array> {
+    const data = await this.files.read(this.path(namespace, row.file));
+    if (data.byteLength !== row.size || sha256Hex(data) !== sha256) {
+      throw this.drop(namespace, sha256, row.file);
+    }
+    return data;
+  }
+
+  /**
+   * Delete every blob no holder references. The decision is one transaction that unindexes the
+   * blobs and records their files for unlinking, so a concurrent pin sees each blob either held
+   * or absent, a concurrent upload of the same digest indexes a new file that is never unlinked,
+   * and a crash before the unlinks finish is completed by the next open.
+   */
+  async collect(): Promise<ContentCollection> {
+    const doomed = immediate(this.db, () => {
+      const rows = this.db
+        .query<{ namespace: string; size: number; file: string }, []>(
+          `SELECT b.namespace, b.size, b.file FROM content_blobs b
+           WHERE NOT EXISTS (
+             SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
+           )`,
+        )
+        .all();
+      for (const { namespace, file } of rows) {
+        this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
+          namespace,
+          file,
+        ]);
+        this.db.run(
+          "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
+          [namespace, file],
+        );
+      }
+      return rows;
+    });
+    const dropped = this.db
+      .query<{ namespace: string; file: string }, []>(
+        "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'",
+      )
+      .all();
+    await this.unlink(dropped);
+    return {
+      removed: doomed.length,
+      bytes: doomed.reduce((total, { size }) => total + size, 0),
+    };
   }
 }

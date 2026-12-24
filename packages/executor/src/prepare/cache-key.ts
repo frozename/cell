@@ -45,7 +45,9 @@ export function derivePrepareNamespace(client: string, kind: SandboxKind): strin
  * namespace so that a content key can never name a dependency cache entry, or the reverse.
  */
 export function deriveContentNamespace(client: string, kind: SandboxKind): string {
-  return derivePrepareNamespace(client, kind);
+  const hash = createHash("sha256").update("cell.content.namespace.v1\0");
+  appendFields(hash, [Buffer.from(client, "utf8"), Buffer.from(kind, "utf8")]);
+  return hash.digest("hex");
 }
 
 export function appendFields(

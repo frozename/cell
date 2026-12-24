@@ -2,6 +2,8 @@ import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
 import type { ArchiveEntry } from "./sync-types.js";
 
+import { paxTime } from "./parent-times.js";
+
 /** A blob named by its SHA-256 digest (64 lowercase hex characters) and its exact byte length. */
 export interface ContentBlob {
   readonly sha256: string;
@@ -40,26 +42,68 @@ export interface ContentPlan {
   readonly pin: ContentPin | undefined;
 }
 
-/** Non-empty planned files whose bytes go into the store once the snapshot is published. */
-export function manifestBlobs(_manifest: readonly ManifestEntry[]): ContentBlob[] {
-  return [];
+function storable(entry: ManifestEntry | undefined): entry is FileEntry {
+  return entry?.type === "file" && entry.size > 0;
 }
 
+function blobsOf(entries: readonly FileEntry[]): ContentBlob[] {
+  const unique = new Map(entries.map(({ sha256, size }) => [sha256, { sha256, size }]));
+  return [...unique.values()];
+}
+
+/** Non-empty planned files whose bytes go into the store once the snapshot is published. */
+export function manifestBlobs(manifest: readonly ManifestEntry[]): ContentBlob[] {
+  return blobsOf(manifest.filter(storable));
+}
+
+/**
+ * FindMissing planning: a needed file whose digest this client's store already holds leaves
+ * `need` and is supplied by the node, so the client uploads only the absent digests. Without a
+ * store the response is returned as is. A store failure only costs the saving.
+ */
 export function planWithContent(
   response: SyncPlanResponse,
-  _manifest: readonly ManifestEntry[],
-  _store: WorkspaceContentStore | undefined,
+  manifest: readonly ManifestEntry[],
+  store: WorkspaceContentStore | undefined,
 ): ContentPlan {
-  return { response, supplied: [], pin: undefined };
+  const unchanged = { response, supplied: [], pin: undefined };
+  if (store === undefined) return unchanged;
+  const planned = new Map(manifest.map((entry) => [entry.path, entry]));
+  const candidates = response.need.map((path) => planned.get(path)).filter(storable);
+  if (candidates.length === 0) return unchanged;
+  let pin: ContentPin;
+  try {
+    pin = store.pin(blobsOf(candidates));
+  } catch {
+    return unchanged;
+  }
+  const supplied = candidates.filter(({ sha256 }) => pin.held.has(sha256));
+  if (supplied.length === 0) {
+    pin.release();
+    return unchanged;
+  }
+  const omitted = new Set(supplied.map(({ path }) => path));
+  return {
+    response: { ...response, need: response.need.filter((path) => !omitted.has(path)) },
+    supplied,
+    pin,
+  };
 }
 
-export function suppliedBytes(_supplied: readonly FileEntry[]): number {
-  return 0;
+export function suppliedBytes(supplied: readonly FileEntry[]): number {
+  return supplied.reduce((total, { size }) => total + size, 0);
 }
 
-export function suppliedEntries(
-  _supplied: readonly FileEntry[],
-  _pin: ContentPin | undefined,
+/** Archive entries for the supplied files, read from the plan's pinned blobs. */
+export async function suppliedEntries(
+  supplied: readonly FileEntry[],
+  pin: ContentPin | undefined,
 ): Promise<ArchiveEntry[]> {
-  return Promise.resolve([]);
+  if (pin === undefined) return [];
+  const entries: ArchiveEntry[] = [];
+  for (const { path, size, mtime, mode, sha256 } of supplied) {
+    const data = await pin.read(sha256);
+    entries.push({ path, type: "file", size, mtime: paxTime(mtime), mode, data, sparse: false });
+  }
+  return entries;
 }
