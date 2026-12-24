@@ -129,18 +129,24 @@ test("real Podman imports Git-written sha1 and sha256 bundles exactly", async ()
   });
 }, 180_000);
 
-// Kills: any refusal layer that the real image's Git or the container boundary bypasses.
+// Kills: any refusal layer that the real image's Git or the container boundary bypasses, and a
+// real Podman run that fails before the script (reported unavailable) or refuses for another reason.
 test("real Podman refuses the whole malicious-bundle corpus", async () => {
   await withImporter("cell-git-import-corpus-", async (importer, repo, real) => {
     const corpus = await buildCorpus(await repo("sha1"));
     const outcomes = [];
     for (const item of corpus) {
       const result = await importer(item.limits).import(item.head, item.body);
-      outcomes.push(`${item.name}: ${result.ok ? "accepted" : result.reason}`);
+      outcomes.push({ item, reason: result.ok ? "accepted" : result.reason });
     }
     expect(corpus.length).toBeGreaterThanOrEqual(70);
     expect(
-      outcomes.filter((line) => line.endsWith(": accepted") || line.endsWith(": unavailable")),
+      outcomes
+        .filter(
+          ({ item, reason }) =>
+            reason === "accepted" || reason === "unavailable" || (item.reason ?? reason) !== reason,
+        )
+        .map(({ item, reason }) => `${item.name}: ${reason}`),
     ).toEqual([]);
     expect(await leftovers(real)).toBe("");
   });
