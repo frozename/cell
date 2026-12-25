@@ -264,11 +264,17 @@ function contentCollection(
   return scheduleContentCollection(deps.contentStore, intervalS, signal);
 }
 
+// A node without a content store ignores the interval, an invalid one included.
+function contentCollectIntervalS(deps: NodeServiceDependencies): number | undefined {
+  if (deps.contentStore === undefined) return undefined;
+  return resolveContentCollectIntervalS(deps.contentCollectIntervalS);
+}
+
 /** Owns restart, workspace recovery and shutdown for one node database. */
 export async function createNodeService(deps: NodeServiceDependencies): Promise<NodeService> {
   const workspaceReuse = parseWorkspaceReuse(deps.workspaceReuse);
   const retentionDays = resolveLeaseRetentionDays(deps.leaseRetentionDays);
-  const contentIntervalS = resolveContentCollectIntervalS(deps.contentCollectIntervalS);
+  const contentIntervalS = contentCollectIntervalS(deps);
   const closing = new AbortController();
   const activities = new Activities();
   const admission = serviceAdmission(deps, parseGitIn(deps.gitIn));
