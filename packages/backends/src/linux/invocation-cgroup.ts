@@ -7,6 +7,7 @@ import {
   podmanFailure,
   runPodmanProcess,
 } from "./process.js";
+import { childCgroups, findUnitWithHome, type ListCgroups } from "./unit-leftover.js";
 
 export interface UnitCgroup {
   readonly path: string;
@@ -24,6 +25,8 @@ export interface InvocationCgroupOptions {
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
   readonly readText?: (path: string) => Promise<string>;
   readonly listProc?: () => Promise<readonly string[]>;
+  /** Names a cgroup's child cgroups; the host's cgroup tree by default. */
+  readonly listDir?: ListCgroups;
   readonly clock?: ExecClock;
   /**
    * Stop a leaf on a kernel without `cgroup.kill` (before 5.14) by freezing it and sending each
@@ -293,6 +296,7 @@ export class InvocationCgroup {
   private readonly run: NonNullable<InvocationCgroupOptions["run"]>;
   private readonly readText: NonNullable<InvocationCgroupOptions["readText"]>;
   private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
+  private readonly listDir: ListCgroups;
   private readonly clock: ExecClock;
   private readonly freezeKill: boolean;
   /** Whether units are delegated so that each leaf has a memory counter of its own. */
@@ -306,6 +310,7 @@ export class InvocationCgroup {
     this.run = options.run ?? runPodmanProcess;
     this.readText = options.readText ?? ((path): Promise<string> => Bun.file(path).text());
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
+    this.listDir = options.listDir ?? childCgroups;
     this.clock = options.clock ?? systemClock;
     this.freezeKill = options.freezeKill === true;
     this.memoryPeak = options.memoryPeak === true;
@@ -581,6 +586,23 @@ export class InvocationCgroup {
       // The deadline can win while a batch is running; the unit must not restart underneath it.
       await batch;
     }
+  }
+
+  /**
+   * Clears the cgroup that a stopped unit of this container left delegated, found by the
+   * container's ID because no placement names it any longer. Returns whether one was found empty
+   * and cleared; a populated one belongs to a running unit and is left as it is.
+   */
+  async clearLeftoverUnit(containerId: string, deadline: number): Promise<boolean> {
+    if (!containerIdValid(containerId)) throw new Error("invalid unit identity");
+    const search = { root: CGROUP_ROOT, containerId, home: UNIT_HOME, list: this.listDir };
+    const path = await this.byDeadline(deadline, () => findUnitWithHome(search));
+    if (path === undefined) return false;
+    const unit = { path, containerId };
+    validateUnitGroup(path.slice(CGROUP_ROOT.length), containerId);
+    const events = await this.byDeadline(deadline, () => this.readUnitEvents(unit));
+    if (events === undefined || populated(events)) return false;
+    return await this.removeLeaves(unit, deadline);
   }
 
   private removeLeaves(unit: UnitCgroup, deadline: number): Promise<boolean> {

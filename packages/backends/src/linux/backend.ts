@@ -95,7 +95,7 @@ import { WorkspaceSlots } from "./workspace-slots.js";
 
 export interface LinuxBackendInternals {
   readonly invocationGateSupported?: boolean;
-  readonly invocationProc?: Pick<InvocationCgroupOptions, "readText" | "listProc">;
+  readonly invocationProc?: Pick<InvocationCgroupOptions, "readText" | "listProc" | "listDir">;
   readonly helperRuntime?: HelperRuntime;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
   /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */

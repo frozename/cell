@@ -68,6 +68,11 @@ interface Unit {
 
 const UNDELEGATED = Promise.resolve(true);
 
+interface UnitIdentity {
+  readonly id: string;
+  readonly pid: number;
+}
+
 export class InvocationBoundary {
   private readonly management: Management;
   private readonly cgroups: InvocationCgroup;
@@ -236,6 +241,12 @@ export class InvocationBoundary {
   }
 
   private async resolveUnit(container: string): Promise<UnitCgroup> {
+    const { id, pid } = await this.identify(container, this.discoveryMs);
+    return await this.cgroups.resolveUnitCgroup(pid, id);
+  }
+
+  /** The container's ID and its init's host PID, which is 0 while the unit is stopped. */
+  private async identify(container: string, timeoutMs: number): Promise<UnitIdentity> {
     const argv = [
       "inspect",
       "--type",
@@ -246,7 +257,7 @@ export class InvocationBoundary {
     ];
     const result = await this.management.run({
       ...this.management.base(argv),
-      timeoutMs: this.discoveryMs,
+      timeoutMs,
       outputMaxBytes: 65_536,
     });
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
@@ -254,7 +265,29 @@ export class InvocationBoundary {
     const [id, pid, ...extra] = text(result.stdout).trim().split(" ");
     if (id === undefined || pid === undefined || !/^\d+$/.test(pid) || extra.length !== 0)
       throw new Error("invalid invocation unit identity");
-    return await this.cgroups.resolveUnitCgroup(Number(pid), id);
+    return { id, pid: Number(pid) };
+  }
+
+  /**
+   * Runs a unit's start and, with the memory peak option, once more after clearing a delegated
+   * cgroup that a stop left behind. Such a cgroup still enables a controller for its children, so
+   * it accepts no process and the runtime cannot put the unit's init back in it; the clearing
+   * after a stop goes by that generation's placements, which may all be gone. Without the option
+   * no cgroup is ever delegated, and a failed start is reported as it is with no further launch.
+   */
+  async startCleared(container: string, start: () => Promise<void>): Promise<void> {
+    try {
+      await start();
+    } catch (error) {
+      if (!this.cgroups.memoryPeak || !(await this.clearLeftover(container).catch(() => false)))
+        throw error;
+      await start();
+    }
+  }
+
+  private async clearLeftover(container: string): Promise<boolean> {
+    const { id } = await this.identify(container, STOP_MS);
+    return await this.cgroups.clearLeftoverUnit(id, systemClock.now() + STOP_MS);
   }
 
   private async findRoot(

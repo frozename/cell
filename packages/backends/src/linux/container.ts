@@ -306,10 +306,12 @@ export class ContainerLifecycle implements FetchLease {
     const container = safeLeaseName(leaseId);
     const generation = this.generations.get(leaseId);
     this.dependencies.invocationBoundary?.invalidate(container);
-    const started = await this.dependencies.run(
-      this.dependencies.base(this.dialect.startArgv(container)),
-    );
-    if (started.code !== 0) throw this.dialect.failure("start", started);
+    await this.startCleared(container, async () => {
+      const started = await this.dependencies.run(
+        this.dependencies.base(this.dialect.startArgv(container)),
+      );
+      if (started.code !== 0) throw this.dialect.failure("start", started);
+    });
     if (this.generations.get(leaseId) !== generation)
       throw new Error("isolation lease is stopping or closed");
     this.scratchProofs.set(leaseId, this.checkScratchMounts(leaseId, container));
@@ -641,7 +643,13 @@ export class ContainerLifecycle implements FetchLease {
     if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))
       await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
     await this.clearInvocationLeaves(leaseId);
-    await startUnit(commands, container, timer);
+    await this.startCleared(container, () => startUnit(commands, container, timer));
+  }
+
+  /** Starts a unit; a boundary that delegates units retries a start their leftover refused. */
+  private async startCleared(container: string, start: () => Promise<void>): Promise<void> {
+    const boundary = this.dependencies.invocationBoundary;
+    await (boundary === undefined ? start() : boundary.startCleared(container, start));
   }
 
   private async recoverInvocations(leaseId: string): Promise<void> {

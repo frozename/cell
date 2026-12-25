@@ -81,6 +81,14 @@ export function fixture(
     },
     listProc: (): Promise<string[]> =>
       Promise.resolve([...new Set([...files.keys()].map((path) => path.split("/")[2] ?? ""))]),
+    // A directory is whatever some file lies below.
+    listDir: (path): Promise<string[]> => {
+      const below = [...files.keys()].filter((file) => file.startsWith(`${path}/`));
+      const names = below.map((file) => file.slice(path.length + 1).split("/"));
+      return Promise.resolve([
+        ...new Set(names.flatMap((parts) => parts.slice(0, -1).slice(0, 1))),
+      ]);
+    },
     clock: {
       now: (): number => now,
       schedule: (ms, callback) => {

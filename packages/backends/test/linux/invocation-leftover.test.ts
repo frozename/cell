@@ -80,6 +80,27 @@ test.each([
   },
 );
 
+// Kills: retrying a start that failed for another reason, where no delegated cgroup was left to
+// clear: the failure must be reported after the one look, with no clearing and no second start.
+test("with invocationMemoryPeak a start that fails with nothing left to clear is reported", async () => {
+  const state = await harness({ dependencyOptions: { invocationMemoryPeak: true } });
+  try {
+    await open(state);
+    await state.backend.reap(leaseId);
+    await Bun.sleep(200);
+    await writeFile(join(state.root, "dependency-start-fail"), "");
+    const before = await counts(state);
+    let failure: unknown;
+    await state.backend.reap(leaseId).catch((error: unknown) => {
+      failure = error;
+    });
+    expect(failure).toBeInstanceOf(Error);
+    expect(added(before, await counts(state))).toEqual({ start: 1, inspect: 1, unshare: 0 });
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: looking for a delegated cgroup after a failed start in a backend that did not opt in,
 // which never delegates one: its failed start must fail as it did before the option existed, with
 // no further launch.

@@ -49,6 +49,12 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
   const dir = join(root, "invocation-proc");
   return {
     listProc: async (): Promise<string[]> => await readdir(dir),
+    // The host's cgroup tree holds the unit's scope, which keeps the unit's home while delegated.
+    listDir: async (path): Promise<string[]> => {
+      if (path === "/sys/fs/cgroup") return [unit.slice(1)];
+      const delegated = await Bun.file(join(root, DELEGATED_LEFTOVER)).exists();
+      return path === scope && delegated ? ["cell-unit"] : [];
+    },
     readText: async (path): Promise<string> => {
       if (path === "/proc/sys/kernel/yama/ptrace_scope") {
         const setting = Bun.file(join(root, "ptrace-scope"));
