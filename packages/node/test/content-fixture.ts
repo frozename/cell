@@ -1,5 +1,6 @@
-import type { ContentBlob } from "@cell/executor";
+import type { SandboxKind } from "@cell/contract";
 
+import { type ContentBlob, deriveContentNamespace } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -23,6 +24,7 @@ export function blob(text: string): ContentBlob & { data: Uint8Array } {
 
 export interface ContentFixture {
   readonly root: string;
+  readonly options: { readonly maxBytes?: number };
   store: ClientContentStore;
   /** Close and reopen the store on the same root, as a restart after a crash would. */
   reopen(files?: Partial<ContentFiles>): Promise<ClientContentStore>;
@@ -32,14 +34,18 @@ export interface ContentFixture {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
-export async function contentFixture(files: Partial<ContentFiles> = {}): Promise<ContentFixture> {
+export async function contentFixture(
+  files: Partial<ContentFiles> = {},
+  options: { readonly maxBytes?: number } = {},
+): Promise<ContentFixture> {
   const root = mkdtempSync(join(tmpdir(), "cell-content-"));
   const fixture: ContentFixture = {
     root,
-    store: await ClientContentStore.open({ root }, files),
+    options,
+    store: await ClientContentStore.open({ ...options, root }, files),
     async reopen(replacement: Partial<ContentFiles> = {}): Promise<ClientContentStore> {
       fixture.store.close();
-      fixture.store = await ClientContentStore.open({ root }, replacement);
+      fixture.store = await ClientContentStore.open({ ...options, root }, replacement);
       return fixture.store;
     },
     blobFiles(): string[] {
@@ -64,6 +70,39 @@ export async function contentFixture(files: Partial<ContentFiles> = {}): Promise
   return fixture;
 }
 
+/**
+ * Index `count` blobs of `size` bytes for the client straight into the database, then reopen the
+ * store so that it counts them. No file is written: removing a missing file succeeds.
+ */
+export async function seedIndex(
+  f: ContentFixture,
+  count: number,
+  size: number,
+  client = "client-a",
+  kind: SandboxKind = "check",
+): Promise<ContentBlob[]> {
+  f.store.close();
+  const namespace = deriveContentNamespace(client, kind);
+  const seeded: ContentBlob[] = [];
+  {
+    using db = new Database(join(f.root, "content.sqlite"));
+    const from =
+      db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM content_blobs").get()?.n ?? 0;
+    const insert = db.query(
+      "INSERT INTO content_blobs (namespace, sha256, size, file) VALUES (?, ?, ?, ?)",
+    );
+    db.transaction(() => {
+      for (let n = from; n < from + count; n += 1) {
+        const sha256 = n.toString(16).padStart(64, "0");
+        insert.run(namespace, sha256, size, `${sha256}.seed`);
+        seeded.push({ sha256, size });
+      }
+    })();
+  }
+  f.store = await ClientContentStore.open({ ...f.options, root: f.root });
+  return seeded;
+}
+
 export async function refusal(operation: Promise<unknown>): Promise<unknown> {
   try {
     await operation;
@@ -71,4 +110,14 @@ export async function refusal(operation: Promise<unknown>): Promise<unknown> {
     return error;
   }
   return undefined;
+}
+
+/** Polls until the check holds. The deadline is many times what a working store needs. */
+export async function settles(check: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(5);
+  }
+  return check();
 }

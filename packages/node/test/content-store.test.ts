@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 
-import { ContentStoreRefusal } from "../src/content-store.js";
+import { ContentStoreRefusal } from "../src/content-refusal.js";
 import { blob, bytes, contentFixture, refusal } from "./content-fixture.js";
 
 const alpha = blob("alpha");

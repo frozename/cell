@@ -94,6 +94,12 @@ function fakeStore(texts: readonly string[] = []): FakeStore {
       store.retained.push([...kept]);
       store.events.push(`retain ${String(kept.length)}`);
     },
+    busy(): () => void {
+      store.events.push("busy");
+      return (): void => {
+        store.events.push("idle");
+      };
+    },
   };
   return store;
 }
@@ -162,7 +168,16 @@ test("FindMissing planning asks only for files whose digest the client's store l
   expect(store.retained[1]?.map(({ size }) => size)).toEqual([5, 5, 7]);
   expect(store.releases).toEqual([1]);
   // The published set is retained before the pin goes, and again once the uploads are stored.
-  expect(store.events).toEqual(["retain 3", "release pin 1", "retain 3", "release ingest"]);
+  // Collection waits out the busy window, which ends only once the pin is released; recording the
+  // uploads runs after it.
+  expect(store.events).toEqual([
+    "busy",
+    "retain 3",
+    "release pin 1",
+    "idle",
+    "retain 3",
+    "release ingest",
+  ]);
 });
 
 // Kills: content planning running without a store, changing the off path's plan or install.
@@ -235,6 +250,31 @@ test("supplied bytes that do not match the planned digest are never installed", 
   expect(sync.requiresInspection()).toBe(false);
   expect(store.releases).toEqual([1]);
   expect(sync.hasPlan(lease, plan.planId)).toBe(false);
+});
+
+// Kills: leaving the store's busy window open after a failed apply, which would hold off automatic
+// collection for good, or opening one for a plan that never applies.
+test("a failed apply still closes the store's busy window and planning opens none", async () => {
+  const store = fakeStore(["bravo"]);
+  const { sync } = workspace(store);
+  const plan = sync.plan(lease, active, manifest);
+  expect(store.events).toEqual([]);
+  store.corrupt = true;
+  const outcome = await sync
+    .apply(
+      lease,
+      active,
+      new AbortController().signal,
+      plan.planId,
+      1024,
+      reader([archived("a", "alpha"), archived("c", "charlie")]),
+    )
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+  expect(outcome).toBeInstanceOf(SyncUnavailable);
+  expect(store.events).toEqual(["busy", "release pin 1", "idle"]);
 });
 
 // Kills: letting a store failure fail planning instead of falling back to a full transfer.

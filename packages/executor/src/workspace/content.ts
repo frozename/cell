@@ -40,6 +40,11 @@ export interface WorkspaceContentStore {
   ingest(blobs: readonly (ContentBlob & { readonly data: Uint8Array })[]): Promise<ContentHold>;
   /** Record the blobs the published workspace manifest references, replacing the earlier set. */
   retain(blobs: readonly ContentBlob[]): void;
+  /**
+   * Open a sync apply's busy window; the returned call closes it and is idempotent. Automatic
+   * collection never starts while any window is open.
+   */
+  busy(): () => void;
 }
 
 type FileEntry = Extract<ManifestEntry, { type: "file" }>;

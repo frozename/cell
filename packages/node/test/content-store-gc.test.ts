@@ -194,3 +194,91 @@ test("opening the store releases every holder of the previous process", async ()
   expect(f.table("content_refs")).toEqual([]);
   expect(await store.collect()).toEqual({ removed: 1, bytes: alpha.size });
 });
+
+// Kills: an unbounded pass, which would let one scheduled collection unlink an entire root at once.
+test("a bounded collection removes at most its limit and leaves the rest for the next pass", async () => {
+  await using f = await contentFixture();
+  const charlie = blob("charlie");
+  for (const entry of [alpha, bravo, charlie]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect({ limit: 2 })).removed).toBe(2);
+  expect(f.blobFiles()).toHaveLength(1);
+  expect((await f.store.collect({ limit: 2 })).removed).toBe(1);
+  expect(f.blobFiles()).toEqual([]);
+});
+
+// Kills: a bounded pass whose unlink step walks every recorded file, so one scheduled pass unlinks
+// a whole backlog of files on top of its limit.
+test("a bounded collection unlinks at most its limit of recorded files", async () => {
+  const disk = { failing: true };
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if (disk.failing) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  for (const entry of [alpha, bravo, blob("charlie")]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect()).removed).toBe(3);
+  expect(f.blobFiles()).toHaveLength(3);
+  disk.failing = false;
+  expect(await f.store.collectWhenIdle({ limit: 2 })).toEqual({ removed: 0, bytes: 0 });
+  expect(f.blobFiles()).toHaveLength(1);
+  expect(await f.store.collect({ limit: 2 })).toEqual({ removed: 0, bytes: 0 });
+  expect(f.blobFiles()).toEqual([]);
+  expect(f.table("content_unlinks")).toEqual([]);
+});
+
+// Kills: spending a bounded pass's unlinks on files recorded earlier before its own, so files
+// whose removal keeps failing hold every newly collected blob's file on disk.
+test("a bounded collection unlinks its own files before ones recorded earlier", async () => {
+  const [stuckOne, stuckTwo, fresh] = [alpha, bravo, blob("charlie")].sort((a, b) =>
+    a.sha256 < b.sha256 ? -1 : 1,
+  );
+  if (stuckOne === undefined || stuckTwo === undefined || fresh === undefined) {
+    throw new Error("three blobs");
+  }
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if ([stuckOne, stuckTwo].some(({ sha256 }) => path.includes(sha256))) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  await f.store.upload("client-a", "check", stuckOne, stuckOne.data);
+  await f.store.upload("client-a", "check", stuckTwo, stuckTwo.data);
+  expect((await f.store.collect()).removed).toBe(2);
+  await f.store.upload("client-a", "check", fresh, fresh.data);
+  expect(await f.store.collect({ limit: 2 })).toEqual({ removed: 1, bytes: fresh.size });
+  expect(f.blobFiles().filter((file) => file.includes(fresh.sha256))).toEqual([]);
+  expect(f.blobFiles()).toHaveLength(2);
+});
+
+// Kills: reading a bounded pass's earlier recorded files from the start every time, so files whose
+// removal keeps failing take every attempt and a removable file recorded behind them never leaves.
+test("bounded collections reach recorded files behind ones whose removal keeps failing", async () => {
+  const [stuckOne, stuckTwo, behind] = [alpha, bravo, blob("charlie")].sort((a, b) =>
+    a.sha256 < b.sha256 ? -1 : 1,
+  );
+  if (stuckOne === undefined || stuckTwo === undefined || behind === undefined) {
+    throw new Error("three blobs");
+  }
+  const disk = { failing: true };
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if (disk.failing || !path.includes(behind.sha256)) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  for (const entry of [stuckOne, stuckTwo, behind]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect()).removed).toBe(3);
+  expect(f.blobFiles()).toHaveLength(3);
+  disk.failing = false;
+  await f.store.collectWhenIdle({ limit: 2 });
+  await f.store.collectWhenIdle({ limit: 2 });
+  expect(f.blobFiles().filter((file) => file.includes(behind.sha256))).toEqual([]);
+  expect(f.blobFiles()).toHaveLength(2);
+});

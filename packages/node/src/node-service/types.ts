@@ -76,9 +76,17 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    * Per-client content store, default off. When set, sync-plan omits from `need` every file whose
    * digest the same client's store already holds and the node supplies it; uploaded files are
    * stored for the client's later leases. Absent, every transfer is exactly as without it.
-   * Nothing collects unless the embedder calls the store's collect().
+   * Nothing collects unless the embedder calls the store's collect(), sets
+   * `contentCollectIntervalS` or opens the store with a size cap.
    */
   readonly contentStore?: ClientContentStore;
+  /**
+   * Positive integer seconds, at most 2147483 (about 24.8 days), between automatic, bounded
+   * collections of `contentStore`'s unreferenced blobs, skipped while any sync apply is in its busy window. Falls back to
+   * CELL_CONTENT_COLLECT_INTERVAL_S; unset, the node never collects on its own. Ignored without a
+   * `contentStore`, an invalid value included.
+   */
+  readonly contentCollectIntervalS?: number;
   /** Node-internal adoption telemetry; never a lease event or wire event. */
   readonly onWorkspaceAdopt?: (event: WorkspaceAdoptEvent) => void;
   /**
