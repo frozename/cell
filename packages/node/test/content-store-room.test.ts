@@ -139,3 +139,19 @@ test("an upload larger than the cap examines nothing", async () => {
   expect(await f.store.collectWhenIdle({ limit: 1, scan: 1 })).toEqual({ removed: 1, bytes: 1 });
   expect(f.store.findMissing("client-a", "check", [oldest])).toEqual([oldest]);
 });
+
+// Kills: refusing an upload larger than the cap in the caller's own turn of the event loop. Such a
+// refusal awaits no I/O either, so an ingest made only of files larger than the cap would run in
+// one turn.
+test("an upload larger than the cap lets the event loop turn before it is refused", async () => {
+  await using f = await contentFixture({}, { maxBytes: 5 });
+  const large = blob("larger");
+  let turned = false;
+  setImmediate(() => {
+    turned = true;
+  });
+  expect(await refusal(f.store.upload("client-a", "check", large, large.data))).toMatchObject({
+    code: "store-full",
+  });
+  expect(turned).toBe(true);
+});
