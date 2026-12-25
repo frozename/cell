@@ -483,11 +483,11 @@ export class ClientContentStore {
   // upload is written, unless a busy window is open: then they wait for the last window to close.
   private async makeRoom(size: number): Promise<void> {
     if (this.maxBytes === undefined || this.fits(size)) return;
+    // A refused upload awaits no I/O, so without this an ingest of refused files would run, and
+    // examine the index for every one of them that could fit, in a single turn of the event loop.
+    await setImmediate();
     // An upload larger than the cap can never fit, so it examines nothing.
     if (size <= this.maxBytes) {
-      // A refused upload awaits no I/O, so without this an ingest of refused files would examine
-      // the index for every one of them in a single turn of the event loop.
-      await setImmediate();
       await this.sweep({
         limit: UNBOUNDED,
         bytes: this.indexedBytes + size - this.maxBytes,
