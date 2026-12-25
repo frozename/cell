@@ -15,6 +15,7 @@
     "#linux-invocation-cgroup": "./src/linux/invocation-cgroup.ts",
     "#linux-invocation-state": "./src/linux/invocation-state.ts",
     "#linux-leaf-timings": "./src/linux/leaf-timings.ts",
+    "#linux-proc-text": "./src/linux/proc-text.ts",
     "#linux-reap-timings": "./src/linux/reap-timings.ts",
     "#linux-unit-restart": "./src/linux/unit-restart.ts",
     "#linux-execution": "./src/linux/execution.ts",

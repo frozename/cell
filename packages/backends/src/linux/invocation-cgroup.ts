@@ -1,6 +1,7 @@
 import { type ExecClock, type ExecSignal, scheduleDeadline, systemClock } from "@cell/executor";
 import { readdir } from "node:fs/promises";
 
+import { readProcText } from "./proc-text.js";
 import {
   type CommandRequest,
   type CommandResult,
@@ -308,7 +309,7 @@ export class InvocationCgroup {
   constructor(options: InvocationCgroupOptions) {
     this.base = options.base;
     this.run = options.run ?? runPodmanProcess;
-    this.readText = options.readText ?? ((path): Promise<string> => Bun.file(path).text());
+    this.readText = options.readText ?? ((path): Promise<string> => readProcText(path));
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
     this.listDir = options.listDir ?? childCgroups;
     this.clock = options.clock ?? systemClock;
