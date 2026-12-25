@@ -99,7 +99,7 @@ test("the coverage runner wires instrumentation, merging and report output toget
   }
 });
 
-// Kills: a runner that writes report files without loading the instrumentation preload or merging its fragment, or a filter that skips the trailer grammar parser.
+// Kills: a runner that writes report files without loading the instrumentation preload or merging its fragment, or a filter that skips the trailer codec file.
 test("measures a fixture test file end to end", async () => {
   const output = await mkdtemp(join(tmpdir(), "cell-parser-coverage-e2e-"));
   try {
@@ -112,7 +112,7 @@ test("measures a fixture test file end to end", async () => {
     expect(exit?.measured).toBe(true);
     expect(exit?.total).toBeGreaterThan(0);
     expect(exit?.covered).toBeGreaterThan(0);
-    // The SDK exit parser delegates the trailer grammar to the contract package.
+    // The SDK exit parser calls parseRcTrailer; the row counts that whole file, encoder included.
     const trailer = report.files.find(
       (file) => file.file === "packages/contract/src/rc-trailer.ts",
     );

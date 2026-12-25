@@ -53,8 +53,8 @@ function fragment(file: string, branches: Record<string, number[]>): Record<stri
   return { [path]: coverageFile(path, branches) };
 }
 
-// Kills: dropping one hostile-input parser from the measurement, such as the trailer grammar parser the SDK exit parser delegates to, or measuring a neighboring implementation module.
-test("targets exactly the five hostile-input parsers", () => {
+// Kills: dropping a file that holds a hostile-input parser from the measurement, such as the trailer codec whose parser the SDK exit parser calls, or measuring a neighboring implementation module.
+test("targets exactly the five files that hold the hostile-input parsers", () => {
   expect([...PARSER_BRANCH_FILES]).toEqual([TAR_READER, TAR_FIELDS, SYNC, EXIT, RC_TRAILER]);
   for (const file of PARSER_BRANCH_FILES) {
     expect(PARSER_BRANCH_FILTER.test(`${ROOT}/${file}`)).toBe(true);

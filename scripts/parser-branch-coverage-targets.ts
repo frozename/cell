@@ -1,3 +1,5 @@
+// Istanbul totals branches per file, so each row is a file-level figure. rc-trailer.ts also holds
+// the trailer encoder: its row mixes encoder branches with those of the grammar parser.
 export const PARSER_BRANCH_FILES = [
   "packages/executor/src/workspace/tar-reader.ts",
   "packages/executor/src/workspace/tar-fields.ts",
