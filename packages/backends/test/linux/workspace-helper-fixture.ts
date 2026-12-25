@@ -1,7 +1,7 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { appendFileSync, constants, fstatSync, openSync } from "node:fs";
+import { appendFileSync, constants, fstatSync, openSync, writeFileSync } from "node:fs";
 import { appendFile, copyFile, link, stat, statfs, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -460,6 +460,29 @@ function tracedRemoval(
   });
 }
 
+// Records how many directories a removal opens in all, and the most it holds open at once.
+function countDirectories(fs: WorkspaceFilesystem): void {
+  const path = Bun.argv[3];
+  if (path === undefined) throw new Error("missing workspace");
+  const open = fs.childDirectory.bind(fs);
+  const close = fs.closeFd.bind(fs);
+  const held = new Set<number>();
+  const counts = { opened: 0, peak: 0 };
+  fs.childDirectory = (parent, name): number | undefined => {
+    const fd = open(parent, name);
+    if (fd === undefined) return undefined;
+    held.add(fd);
+    counts.opened++;
+    counts.peak = Math.max(counts.peak, held.size);
+    writeFileSync(join(dirname(path), "removal-directories"), JSON.stringify(counts));
+    return fd;
+  };
+  fs.closeFd = (fd): void => {
+    held.delete(fd);
+    close(fd);
+  };
+}
+
 // Publication input reaches EOF as soon as a directory takes its final mode, before its fsync.
 function cancelAfterMode(fs: WorkspaceFilesystem, close: () => void): void {
   const directoryMode = fs.directoryMode.bind(fs);
@@ -483,6 +506,7 @@ if (import.meta.main) {
     () => {
       const fs = portableWorkspaceFilesystem();
       if (scenario === "mode-cancel") cancelAfterMode(fs, () => input?.close());
+      else if (scenario === "removal-count") countDirectories(fs);
       else if (input !== undefined || scenario === "removal-trace")
         tracedRemoval(fs, scenario, () => input?.close());
       return fs;

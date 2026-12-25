@@ -1,6 +1,6 @@
 import { calculatePlan, type InspectedEntry } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, realpath, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { cleanup, harness, limits } from "./harness.js";
@@ -21,9 +21,25 @@ async function nest(parent: string, names: readonly string[]): Promise<void> {
   await rename(inner, join(parent, first));
 }
 
+/** The directories a walk reports: all of them up to the first one past the path limit. */
+function reported(names: readonly string[]): string[] {
+  const paths: string[] = [];
+  for (const name of names) {
+    const parent = paths.at(-1);
+    if (parent !== undefined && Buffer.byteLength(parent) > 4095) break;
+    paths.push(parent === undefined ? name : `${parent}/${name}`);
+  }
+  return paths;
+}
+
 // Kills: refusing an inspected or removed path for its length in the row parser, the batch header
-// or the helper, which would leave a tree a workload nested past the limit impossible to sync.
-test("a tree nested past the path limit is inspected and removed", async () => {
+// or the helper; reporting what lies below a directory past the path limit, whose listing passes
+// the inspection output cap in the deepest tree; and refusing to remove a tree nested deeper than
+// the directories the helper holds open. Each would leave the tree impossible to sync.
+test.each([
+  { levels: 24, bytes: 200 },
+  { levels: 600, bytes: 255 },
+])("a tree of $levels names of $bytes bytes is inspected and removed", async (shape) => {
   const state = await harness({ workspaceSync: true });
   try {
     const workspace = join(state.root, "workspaces", "deep");
@@ -35,25 +51,70 @@ test("a tree nested past the path limit is inspected and removed", async () => {
       limits,
     });
     try {
-      const names = Array.from({ length: 24 }, () => "w".repeat(200));
+      const names = Array.from({ length: shape.levels }, () => "w".repeat(shape.bytes));
       await nest(workspace, names);
       const { signal } = new AbortController();
       const rows: readonly InspectedEntry[] =
         (await unit.workspaceApplier?.inspect?.(signal)) ?? [];
-      const paths = names.map((_, depth) => names.slice(0, depth + 1).join("/"));
-      expect(rows.map(({ path }) => path)).toEqual([...paths, `${names.join("/")}/file`]);
+      const paths = reported(names);
+      expect(rows.map(({ path }) => path)).toEqual(paths);
       const { remove } = calculatePlan(
         [],
         [],
         "plan",
         rows.map(({ path }) => path),
       );
-      expect(remove).toHaveLength(names.length + 1);
+      expect(remove).toHaveLength(paths.length);
       await unit.workspaceApplier?.removeEntries(remove, signal);
       expect(await readdir(workspace)).toEqual([]);
     } finally {
       await unit.cleanup();
     }
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: refusing or leaving behind content nested deeper than twice the directories the helper
+// holds open, or removing an entry beside the stale directory.
+test("a stale directory is removed whatever the depth of its content", async () => {
+  const state = await harness({ workspaceSync: true });
+  try {
+    const workspace = join(state.root, "workspaces", "deep");
+    await mkdir(join(workspace, "stale"), { recursive: true });
+    await writeFile(join(workspace, "kept"), "kept");
+    const unit = await state.backend.createLease({
+      leaseId: "deep",
+      workspaceRoot: workspace,
+      kind: "check",
+      limits,
+    });
+    try {
+      const names = Array.from({ length: 700 }, () => "d");
+      await nest(join(workspace, "stale"), ["node_modules", ...names]);
+      await writeFile(join(workspace, "stale", "beside"), "x");
+      await unit.workspaceApplier?.removeEntries(["stale"], new AbortController().signal);
+      expect(await readdir(workspace)).toEqual(["kept"]);
+    } finally {
+      await unit.cleanup();
+    }
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: skipping what lies below a directory past the path limit in a revalidation, which would
+// reuse a tree without having checked all of it.
+test("a revalidation still reports what a tree holds past the path limit", async () => {
+  const state = await harness({ workspaceSync: true });
+  try {
+    const workspace = join(await realpath(join(state.root, "workspaces")), "lease");
+    await mkdir(workspace);
+    const names = [...Array.from({ length: 24 }, () => "w".repeat(200)), "node_modules"];
+    await nest(workspace, names);
+    expect(
+      await state.backend.revalidateWorkspace({ leaseId: "lease", manifest: [], managedViews: [] }),
+    ).toEqual({ verdict: "tainted", reason: "protected-component", path: names.join("/") });
   } finally {
     await cleanup(state.root);
   }

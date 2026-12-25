@@ -420,11 +420,17 @@ test("recursive removal rejects a nested mount without touching its content", as
   );
 });
 
-// Kills: removal-depth-unbounded.
-test("rejects a sticky subtree requiring more than 256 recursive directory opens", async () => {
-  await withInspector(async ({ applier, inspect, root, workspace }) => {
+// Kills: removal-depth-unbounded, refusing a subtree nested past the directories held open at once,
+// or removing anything beside the subtree.
+test("removes a sticky subtree of any depth with a bounded number of open directories", async () => {
+  const removesDeepSubtree: Parameters<typeof withInspector>[0] = async ({
+    applier,
+    inspect,
+    root,
+    workspace,
+  }) => {
     const stale = join(workspace, "stale");
-    const leaf = join(stale, ...Array<string>(256).fill("d"), "leaf");
+    const leaf = join(stale, ...Array<string>(300).fill("d"), "leaf");
     const outside = join(root, "outside");
     const sibling = join(workspace, "sibling");
     const mountPoint = join(workspace, "node_modules");
@@ -440,14 +446,19 @@ test("rejects a sticky subtree requiring more than 256 recursive directory opens
       mode: 0o1755,
     });
     expect(entries.some(({ path }) => path.startsWith("stale/"))).toBe(false);
-    expect(await failure(applier.removeEntries(["stale"]))).toBeInstanceOf(SyncReject);
-    expect(await readFile(leaf, "utf8")).toBe("retained");
+    await applier.removeEntries(["stale"]);
+    expect((await readdir(workspace)).sort()).toEqual(["node_modules", "sibling"]);
     expect(await readFile(sibling, "utf8")).toBe("sibling");
     expect(await readFile(outside, "utf8")).toBe("outside");
     expect(await readdir(mountPoint)).toEqual([]);
-    // The recursive rm in cleanup gets much slower with depth: it measured about 1 s for this tree
-    // on macOS, most of the test, against about 50 ms for the rm utility.
-    expect(await Bun.spawn(["/bin/rm", "-rf", "--", stale]).exited).toBe(0);
+    const counts: unknown = JSON.parse(
+      await readFile(join(dirname(workspace), "removal-directories"), "utf8"),
+    );
+    // 256 levels of the subtree, and the directories that lead to it.
+    expect(counts).toMatchObject({ peak: 258 });
+  };
+  await withInspector(removesDeepSubtree, {
+    workspaceHelperScript: 'set -- "$@" removal-count',
   });
 });
 
