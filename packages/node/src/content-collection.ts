@@ -22,9 +22,10 @@ export interface ContentCollectionSchedule {
 /**
  * Collect unreferenced blobs every `intervalS` seconds, one bounded pass at a time. A pass that
  * meets an open sync busy window is skipped, not queued, and a failed pass is reported and retried
- * on the next tick, so collection never adds work to an apply. `intervalS` is a positive integer of
- * at most MAX_CONTENT_COLLECT_INTERVAL_S; anything else is a RangeError, since the runtime clamps a
- * longer timer to 1 ms.
+ * on the next tick. A pass that runs shares the event loop with every lease, so the blobs it
+ * examines, unindexes and unlinks are all bounded and its cost does not grow with the index.
+ * `intervalS` is a positive integer of at most MAX_CONTENT_COLLECT_INTERVAL_S; anything else is a
+ * RangeError, since the runtime clamps a longer timer to 1 ms.
  */
 export function scheduleContentCollection(
   store: ClientContentStore,

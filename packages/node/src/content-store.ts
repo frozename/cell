@@ -792,7 +792,8 @@ export class ClientContentStore {
 
   // Unindex unreferenced blobs within the bounds and unlink their files, then files recorded for
   // dropping earlier. A sweep with a limit unlinks at most that many files in all, its own first,
-  // so a backlog of recorded files never makes one bounded pass larger than its limit.
+  // so a backlog of recorded files never makes one bounded pass larger than its limit. An upload
+  // making room has no limit on its own files, which its size bounds, and a fixed one on the rest.
   private async sweep(bounds: SweepBounds): Promise<ContentCollection> {
     const { limit, bytes, scan, enough, idle } = bounds;
     const doomed = immediate(this.db, () => {
