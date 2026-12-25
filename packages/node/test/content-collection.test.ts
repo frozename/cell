@@ -34,3 +34,23 @@ test("a failed collection pass logs a fixed line and nothing of the error", asyn
     log.mockRestore();
   }
 });
+
+// Kills: a scheduled pass with no bound on the blobs it examines, which reads past every held blob
+// at the front of a large index on each tick.
+test("a scheduled pass bounds the blobs it unindexes and the blobs it examines", async () => {
+  await using f = await contentFixture();
+  const called = Promise.withResolvers<undefined>();
+  const collect = spyOn(f.store, "collectWhenIdle").mockImplementation(() => {
+    called.resolve(undefined);
+    return Promise.resolve(undefined);
+  });
+  const closing = new AbortController();
+  try {
+    scheduleContentCollection(f.store, 1, closing.signal);
+    await called.promise;
+    expect(collect.mock.calls).toEqual([[{ limit: 256, scan: 4096 }]]);
+  } finally {
+    closing.abort();
+    collect.mockRestore();
+  }
+});
