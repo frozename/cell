@@ -103,8 +103,8 @@ test("without the memory peak option placement writes run together and never del
   expect([first.placement.verified, second.placement.verified]).toEqual([true, true]);
 });
 
-// Kills: an opt-in whose first placement write does not delegate, or whose second write does not
-// wait for it.
+// Kills: an opt-in whose first placement write does not delegate, whose second write does not
+// wait for it, or whose later writes are not told to keep the unit within its accounting budget.
 test("with the memory peak option the first placement write delegates before the next runs", async () => {
   const state = setup(true);
   const release = Promise.withResolvers<undefined>();
@@ -112,10 +112,10 @@ test("with the memory peak option the first placement write delegates before the
   const first = state.place(31);
   const second = state.place(32);
   await settle();
-  expect(state.delegations).toEqual(["1"]);
+  expect(state.delegations).toEqual(["delegate"]);
   release.resolve(undefined);
   await Promise.all([first.done, second.done]);
-  expect(state.delegations).toEqual(["1", ""]);
+  expect(state.delegations).toEqual(["delegate", "keep"]);
 });
 
 /** A placed invocation whose leaf counted 0.25 s of CPU and a 2048 KiB memory peak. */

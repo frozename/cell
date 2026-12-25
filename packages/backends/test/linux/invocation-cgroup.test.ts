@@ -203,7 +203,7 @@ test("unshare receives the path and PID only as positional arguments", async () 
   const positional = ["cell-cgroup", leafPath, String(rootPid), "123", "", group];
   expect(argv?.slice(-7)).toEqual([...positional, ""]);
   await boundary.place({ ...placeArgs, delegate: true });
-  expect(requests[1]?.argv.slice(-7)).toEqual([...positional, "1"]);
+  expect(requests[1]?.argv.slice(-7)).toEqual([...positional, "delegate"]);
   expect(await boundary.place({ ...placeArgs, leafName: "../outside" }).catch(String)).toMatch(
     /invalid .*leaf/,
   );

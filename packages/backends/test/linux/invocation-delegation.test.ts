@@ -20,8 +20,8 @@ import {
 const initPid = 40;
 
 interface UnitCase {
-  /** The sixth argument: whether this write may delegate the unit. */
-  readonly delegate?: boolean;
+  /** The sixth argument: what this write may do to the unit's memory controller. */
+  readonly mode?: "" | "delegate" | "keep";
   /** The unit's `cgroup.controllers`. */
   readonly controllers?: string;
   /** The unit's `cgroup.subtree_control` before the writer runs. */
@@ -34,6 +34,10 @@ interface UnitCase {
   readonly staleMember?: number;
   /** Whether the unit cgroup has a `memory.peak`; a kernel before 5.19 gives it none. */
   readonly peak?: boolean;
+  /** The unit's `memory.max`; no limit when unset. */
+  readonly limit?: number;
+  /** The per-CPU kernel accounting charged to the unit, as its `memory.stat` reports it. */
+  readonly percpu?: number;
 }
 
 interface UnitOutcome {
@@ -72,6 +76,12 @@ async function runWriter(options: UnitCase = {}): Promise<UnitOutcome> {
     await writeFile(`${unit}/cgroup.controllers`, `${options.controllers ?? "cpu memory pids"}\n`);
     await writeFile(`${unit}/cgroup.subtree_control`, `${options.subtree ?? ""}\n`);
     if (options.peak !== false) await writeFile(`${unit}/memory.peak`, "0\n");
+    await writeFile(`${unit}/memory.max`, `${String(options.limit ?? "max")}\n`);
+    if (options.percpu !== undefined)
+      await writeFile(
+        `${unit}/memory.stat`,
+        `anon 4096\npercpu ${String(options.percpu)}\nsock 0\n`,
+      );
     await writeFile(`${unit}/cgroup.procs`, members.map((pid) => `${String(pid)}\n`).join(""));
     const shell = `
       base=$1; refusals=$2; late=$3; shift 3
@@ -86,6 +96,7 @@ async function runWriter(options: UnitCase = {}): Promise<UnitOutcome> {
               return 1
             fi ;;
           %s\\\\n) command printf '%s\\n' "$2" >> "$base/log" ;;
+          %s) [ "$2" != "-memory" ] || command printf '%s\\n' "$2" >> "$base/log" ;;
         esac
         command printf "$@"
       }
@@ -105,7 +116,7 @@ async function runWriter(options: UnitCase = {}): Promise<UnitOutcome> {
         "123",
         "",
         group,
-        options.delegate === false ? "" : "1",
+        options.mode ?? "delegate",
       ],
       stderr: "ignore",
     });
@@ -142,7 +153,7 @@ test("a delegating write moves the unit's processes to its home and enables memo
 // Kills: delegating on every placement write. Two writes that both move the unit's members race:
 // one can move a root back out of the leaf another has just placed it in.
 test("a write that may not delegate leaves the unit as it is", async () => {
-  const outcome = await runWriter({ delegate: false });
+  const outcome = await runWriter({ mode: "" });
   expect(outcome).toEqual({ code: 0, log: [root], subtree: "", children: [leaf.leafName] });
 });
 
@@ -165,6 +176,69 @@ test("a unit without the memory controller is not restructured", async () => {
 test("a unit whose cgroup has no memory.peak is not restructured", async () => {
   const outcome = await runWriter({ peak: false });
   expect(outcome).toEqual({ code: 0, log: [root], subtree: "", children: [leaf.leafName] });
+});
+
+const GIB = 1024 ** 3;
+/** One sixteenth of a 1 GiB limit: the most per-CPU accounting a delegated unit may hold. */
+const BUDGET = GIB / 16;
+
+// Kills: delegating a unit that already holds more per-CPU accounting than its budget, where each
+// further memory cgroup would only add to what the lease has lost of its limit; or treating the
+// budget itself as exceeded.
+test.each([
+  [BUDGET + 1, { log: [root], subtree: "", children: [leaf.leafName] }],
+  [
+    BUDGET,
+    {
+      log: [root, init, "+memory", root],
+      subtree: "+memory",
+      children: ["cell-unit", leaf.leafName],
+    },
+  ],
+] as const)("a delegating write with %d bytes of per-CPU accounting", async (percpu, expected) => {
+  const outcome = await runWriter({ limit: GIB, percpu });
+  expect(outcome).toEqual({
+    code: 0,
+    log: [...expected.log],
+    subtree: expected.subtree,
+    children: [...expected.children],
+  });
+});
+
+// Kills: giving every invocation a memory cgroup however many removed ones the unit still pays
+// for. A file left in a tmpfs mount pins its invocation's memory cgroup, and without swap nothing
+// releases it, so only refusing further ones keeps the accounting from filling the lease's limit.
+test("a later write drops the memory controller from a unit over its accounting budget", async () => {
+  const outcome = await runWriter({
+    mode: "keep",
+    subtree: "memory",
+    limit: GIB,
+    percpu: BUDGET + 1,
+  });
+  expect(outcome).toEqual({
+    code: 0,
+    log: ["-memory", root],
+    subtree: "-memory",
+    children: [leaf.leafName],
+  });
+});
+
+// Kills: dropping the controller from a unit within its budget, or from one that has no memory
+// limit to protect, or when the unit's accounting cannot be read.
+test.each([
+  ["within its budget", { limit: GIB, percpu: BUDGET }],
+  ["without a memory limit", { percpu: 64 * GIB }],
+  ["whose accounting is unreadable", { limit: GIB }],
+] as const)("a later write leaves a delegated unit %s as it is", async (_label, unit) => {
+  const outcome = await runWriter({ mode: "keep", subtree: "memory", ...unit });
+  expect(outcome).toEqual({ code: 0, log: [root], subtree: "memory", children: [leaf.leafName] });
+});
+
+// Kills: applying the budget in a backend that did not opt in, whose writes carry no memory mode
+// and must never write a unit's controllers.
+test("a write without a memory mode never drops the controller", async () => {
+  const outcome = await runWriter({ mode: "", subtree: "memory", limit: GIB, percpu: GIB });
+  expect(outcome).toEqual({ code: 0, log: [root], subtree: "memory", children: [leaf.leafName] });
 });
 
 // Kills: giving up at the first refusal, or retrying the controller write without moving the

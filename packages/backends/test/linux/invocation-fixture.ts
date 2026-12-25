@@ -121,7 +121,7 @@ export function invocationManagement(root: string, kill: string): string {
           printf 'populated 1\\n' > "$dir/events"
           # The write's last argument asks it to delegate the unit; a leaf of a delegated unit
           # has a memory counter.
-          if [ -n "\${12}" ] && [ ! -f '${root}/${NO_MEMORY_PEAK}' ] && [ ! -f '${root}/${REFUSE_DELEGATION}' ]; then
+          if [ "\${12}" = delegate ] && [ ! -f '${root}/${NO_MEMORY_PEAK}' ] && [ ! -f '${root}/${REFUSE_DELEGATION}' ]; then
             printf 'memory\\n' > '${root}/${UNIT_SUBTREE_CONTROL}'
           fi
           [ ! -f '${root}/${LEAF_CPU_STAT}' ] || /bin/cp '${root}/${LEAF_CPU_STAT}' "$dir/cpu.stat"

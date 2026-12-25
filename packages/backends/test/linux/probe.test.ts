@@ -323,9 +323,9 @@ test.each([
       expect(probe.available).toBe(true);
       expect(probe.detail).toBe(`${UNAVAILABLE}exec after cgroup delegation did not complete`);
       expect(await leaseExec(state)).toBe(0);
-      // The probe's first write delegates and its second is placed beside it; the lease's write
-      // is gated but delegates nothing.
-      expect(delegations).toEqual(["1", "", ""]);
+      // The probe's first write delegates and its second keeps the delegated unit as it is; the
+      // lease's write is gated but is told nothing about memory.
+      expect(delegations).toEqual(["delegate", "keep", ""]);
     } finally {
       await cleanup(state.root);
     }
@@ -342,7 +342,7 @@ test("a host whose exec after the delegation cannot be placed leaves units undel
     const probe = await state.backend.probe();
     expect(probe.detail).toBe(`${UNAVAILABLE}exec after cgroup delegation was not placed`);
     expect(await leaseExec(state)).toBe(0);
-    expect(delegations).toEqual(["1", "", ""]);
+    expect(delegations).toEqual(["delegate", "keep", ""]);
   } finally {
     await cleanup(state.root);
   }
@@ -365,7 +365,7 @@ test.each([
     expect(probe.detail).toBe(`${UNAVAILABLE}${why}`);
     expect(await readFile(state.argvLog, "utf8")).not.toContain(DELEGATED_EXEC);
     expect(await leaseExec(state)).toBe(0);
-    expect(delegations).toEqual(["1", ""]);
+    expect(delegations).toEqual(["delegate", ""]);
   } finally {
     await cleanup(state.root);
   }
@@ -381,7 +381,7 @@ test("a host whose invocation cgroup reports no memory peak leaves units undeleg
     const probe = await state.backend.probe();
     expect(probe.detail).toBe(`${UNAVAILABLE}invocation cgroup reported no memory peak`);
     expect(await leaseExec(state)).toBe(0);
-    expect(delegations).toEqual(["1", "", ""]);
+    expect(delegations).toEqual(["delegate", "keep", ""]);
   } finally {
     await cleanup(state.root);
   }
@@ -402,7 +402,7 @@ test("a later probe whose exec after the delegation completes delegates units ag
     expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
     expect(await leaseExec(state)).toBe(0);
     // Each probe delegates its own unit and places a second exec there; then the lease's.
-    expect(delegations).toEqual(["1", "", "1", "", "1"]);
+    expect(delegations).toEqual(["delegate", "keep", "delegate", "keep", "delegate"]);
   } finally {
     await cleanup(state.root);
   }

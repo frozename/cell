@@ -55,7 +55,7 @@ test("by default a placed exec keeps the wrapper's memory figure beside its leaf
   }
 });
 
-/** A runner that records the last argument of each placement write: whether it may delegate. */
+/** A runner that records the last argument of each placement write: what it may do to the unit. */
 function placementRun(): {
   readonly delegations: (string | undefined)[];
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
@@ -70,14 +70,14 @@ function placementRun(): {
 }
 
 // Kills: delegating a unit's cgroup without the opt-in, in the probe's unit or in a lease's; or an
-// opt-in that never delegates. With the option the probe's first write delegates its unit and
-// its second is placed there, then the lease's first write delegates the lease's unit.
+// opt-in that never delegates. With the option the first write in the probe's unit and in the
+// lease's unit delegates it, and each later write keeps the unit delegated within its budget.
 test.each([
   ["by default no placement write", {}, ["", "", ""]],
   [
     "with invocationMemoryPeak a unit's first placement write",
     { invocationMemoryPeak: true },
-    ["1", "", "1", ""],
+    ["delegate", "keep", "delegate", "keep"],
   ],
 ] as const)("%s delegates its unit", async (_label, dependencyOptions, expected) => {
   const { delegations, run } = placementRun();
