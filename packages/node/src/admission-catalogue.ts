@@ -66,7 +66,7 @@ function matchingFlavours(
 // The contract publishes its kind-to-flavour table only through the schemas that enforce it. The
 // node grant is the smallest of them; its node and class fields are placeholders. A string outside
 // the contract's flavour set is an invalid catalogue, not a refusal: it is left to fail validation.
-function withinKindFlavours({ kind, flavours }: SandboxClass): boolean {
+export function withinKindFlavours({ kind, flavours }: SandboxClass): boolean {
   return flavours.every(
     (flavour) =>
       !isFlavour(flavour) ||
