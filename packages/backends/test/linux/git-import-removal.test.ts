@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { GitImportContainer } from "#linux-git-import-container";
 import { GitImportGate } from "#linux-git-import-gate";
 
 import { crafted, fakePodman, FixtureRepo } from "./git-fixture.js";
@@ -158,8 +159,7 @@ test.each(["rm-fails", "rm-lies", "exists-fails", "exists-noisy"] as const)(
   30_000,
 );
 
-// Kills: waiting for a client that ignores its stop, or calling the container gone while that
-// client could still create it.
+// Kills: waiting for a client that ignores its stop.
 test("a client that ignores its stop is ended before its container is proven gone", async () => {
   const gate = new GitImportGate(1);
   await set("ignore-stop");
@@ -170,6 +170,23 @@ test("a client that ignores its stop is ended before its container is proven gon
   expect(errors.mock.calls).toEqual([]);
   await unset("ignore-stop");
   expect(await imported(gate)).toBe(true);
+}, 30_000);
+
+// Kills: calling a container gone because Podman does not know it, while the client that creates
+// it has not exited and could still do so; or never proving it gone once that client has.
+test("a container is not proven gone before its client has exited", async () => {
+  const container = GitImportContainer.create(access());
+  const client = Promise.withResolvers<number>();
+  container.trackClient(client.promise);
+  expect(await containers()).toEqual([]);
+  expect(await container.remove()).toBe(false);
+  expect(errors.mock.calls).toEqual([
+    [`git import container not proven removed: ${container.name}`],
+  ]);
+  await writeFile(join(root, "containers", container.name), "");
+  client.resolve(137);
+  expect(await container.remove()).toBe(true);
+  expect(await containers()).toEqual([]);
 }, 30_000);
 
 // Kills: counting an unproven container against every slot, or not against the bound at all once
