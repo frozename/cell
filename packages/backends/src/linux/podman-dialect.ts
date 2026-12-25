@@ -43,8 +43,8 @@ export interface UnitEngineOptions {
 
 /**
  * The runtime is an option of podman itself, not of create, so it goes before the command. It is
- * a runtime name from containers.conf, never a path: a unit records the name, and every later
- * command on the unit resolves it again.
+ * a runtime name, never a path: a unit records the name, and every later command on the unit
+ * resolves it again, through Podman's built-in table or the backend's own containers.conf.
  */
 export function engineArgs(engine: UnitEngineOptions): string[] {
   return engine.ociRuntime === undefined ? [] : ["--runtime", engine.ociRuntime];

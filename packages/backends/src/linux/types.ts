@@ -126,10 +126,12 @@ export interface LinuxBackendOptions {
    */
   readonly seccompProfiles?: boolean;
   /**
-   * The OCI runtime every unit is created with, by the name `containers.conf` knows it under:
-   * `crun` or `runsc`. The probe is unavailable unless its unit reports that runtime, and no
-   * unit is created under `runsc` until a probe in this process has passed with it. Default
-   * unset: Podman's own default runtime, as before.
+   * The OCI runtime every unit is created with, by name: `crun` or `runsc`. Podman resolves the
+   * name through its built-in runtime table or the `[engine.runtimes]` table of
+   * `containersConfig`; it runs with `CONTAINERS_CONF` set to that file, so the host's own
+   * `containers.conf` is not read. The probe is unavailable unless its unit reports that runtime,
+   * and no unit is created under `runsc` until a probe in this process has passed with it.
+   * Default unset: Podman's own default runtime, as before.
    */
   readonly ociRuntime?: OciRuntime;
 }
