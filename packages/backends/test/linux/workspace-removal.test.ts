@@ -4,6 +4,8 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { TreeUsageCounter } from "#linux-workspace-tree";
+
 import { cleanup, harness, rejectionReason } from "./harness.js";
 
 const key = (id: string): string => createHash("sha256").update(id).digest("hex");
@@ -145,6 +147,30 @@ test("one walk counts allocated blocks per inode and counts every directory entr
   } finally {
     await cleanup(root);
   }
+});
+
+// Kills: remembering every multiply linked inode without a limit, charging an inode past the limit in
+// full on each of its names or not at all, or forgetting an inode remembered before the limit.
+test("past the hardlink limit each name is charged its share of the inode's blocks", () => {
+  const counted = (limit: number, lines: readonly string[]): unknown => {
+    const counter = new TreeUsageCounter(limit);
+    for (const line of lines) counter.add(line);
+    return counter.usage();
+  };
+  const linked = ["f 8:10 2 16", "f 8:11 2 16", "f 8:12 3 16", "f 8:13 1 8"];
+  const lines = ["d 8:2 4 8", ...linked, ...linked.slice(0, 3), "f 8:12 3 16"];
+  // Every inode remembered: 8 + 16 + 16 + 16 + 8 blocks.
+  expect(counted(3, lines)).toEqual({ bytes: 64n * 512n, inodes: 9n });
+  // One remembered: the second inode is charged 8 blocks twice, the third 6 blocks three times.
+  expect(counted(1, lines)).toEqual({ bytes: 66n * 512n, inodes: 9n });
+});
+
+// Kills: identifying an inode by a rounded number, or by its number alone across two devices.
+test("inodes are told apart past the exact number range and across devices", () => {
+  const counter = new TreeUsageCounter();
+  for (const inode of ["8:9007199254740992", "8:9007199254740993", "8:7", "9:7", "8:7"])
+    counter.add(`f ${inode} 2 1`);
+  expect(counter.usage()).toEqual({ bytes: 4n * 512n, inodes: 5n });
 });
 
 // Kills: running the all-slot retention proof during an ordinary unbound removal retry,
