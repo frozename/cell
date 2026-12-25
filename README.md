@@ -263,6 +263,8 @@ cd packages/backends && bun test ./test/linux-real/*.test.ts
 cd test/linux-real && bun test ./node-e2e.test.ts
 ```
 
+The end-to-end suite bounds the warm cell overhead p50 it measures on the shared runner: 1.5 s for a lease on a fresh workspace, and 2.0 s for a lease that adopts a retained workspace, whose `acquire` also launches the adopt helper. These bounds are coarse regression guards, not targets. The production figures in the published reports are stricter and are reported, not enforced, in CI. One more Podman launch costs about 0.1 s, less than the spread between two runners, so the reuse scenario also pins the Podman launch count of every verb of the lease; a change that adds or removes a launch on purpose updates that table in `test/e2e/reuse.ts`.
+
 Every gate blocks; there are no advisory steps. Do not bypass hooks with `--no-verify`.
 
 ## Roadmap
