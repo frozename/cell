@@ -56,6 +56,8 @@ interface PlaceInvocation {
 /** One generation of a unit: a restart replaces the record, and its cgroup, with a new one. */
 interface Unit {
   readonly cgroup: Promise<UnitCgroup>;
+  /** Whether the unit's placement writes delegate its cgroup and keep it within its budget. */
+  readonly delegates: boolean;
   /**
    * The unit's delegating placement write, as whether it completed. Unset until a write takes the
    * turn, and again after one fails; once it is true the unit's writes no longer take turns. A
@@ -165,23 +167,23 @@ export class InvocationBoundary {
     assertReady: () => void,
     request: Parameters<InvocationCgroup["place"]>[0],
   ): Promise<void> {
-    const place = async (delegate: boolean): Promise<void> => {
+    const place = async (memory: "delegate" | "keep"): Promise<void> => {
       assertReady();
       const deadline = systemClock.now() + PLACEMENT_MS;
-      await this.cgroups.place({ ...request, deadline, ...(delegate ? { delegate } : {}) });
+      await this.cgroups.place({ ...request, deadline, ...(unit.delegates ? { memory } : {}) });
     };
     for (;;) {
       const turn = unit.turn;
       if (turn === undefined) break;
       if (await untilAborted(discovery, () => turn)) {
-        await place(false);
+        await place("keep");
         return;
       }
       // The delegating write failed. The first write to resume here takes the turn below before
       // it next yields, so the others find that turn and wait again.
       if (unit.turn === turn) delete unit.turn;
     }
-    const own = place(true);
+    const own = place("delegate");
     unit.turn = own.then(
       () => true,
       () => false,
@@ -220,12 +222,14 @@ export class InvocationBoundary {
   private unit(container: string, trial: boolean): Unit {
     const existing = this.units.get(container);
     if (existing !== undefined) return existing;
+    const delegates = this.delegating || (trial && this.cgroups.memoryPeak);
     const unit: Unit = {
       cgroup: this.resolveUnit(container).catch((error: unknown) => {
         if (this.units.get(container) === unit) this.invalidate(container);
         throw error;
       }),
-      ...(this.delegating || (trial && this.cgroups.memoryPeak) ? {} : { turn: UNDELEGATED }),
+      delegates,
+      ...(delegates ? {} : { turn: UNDELEGATED }),
     };
     this.units.set(container, unit);
     return unit;

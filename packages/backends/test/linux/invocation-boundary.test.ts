@@ -51,7 +51,7 @@ class FakeCgroups extends InvocationCgroup {
 
   override async place(leaf: Parameters<InvocationCgroup["place"]>[0]): Promise<Leaf> {
     this.calls.place += 1;
-    this.delegated.push(leaf.delegate === true);
+    this.delegated.push(leaf.memory === "delegate");
     this.writeDeadline = leaf.deadline;
     await this.onPlace();
     return { unitCgroup: leaf.unitCgroup, leafName: leaf.leafName };

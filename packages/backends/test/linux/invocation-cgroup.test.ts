@@ -202,7 +202,7 @@ test("unshare receives the path and PID only as positional arguments", async () 
   expect(argv?.[prefix.length]).not.toContain(leafPath);
   const positional = ["cell-cgroup", leafPath, String(rootPid), "123", "", group];
   expect(argv?.slice(-7)).toEqual([...positional, ""]);
-  await boundary.place({ ...placeArgs, delegate: true });
+  await boundary.place({ ...placeArgs, memory: "delegate" });
   expect(requests[1]?.argv.slice(-7)).toEqual([...positional, "delegate"]);
   expect(await boundary.place({ ...placeArgs, leafName: "../outside" }).catch(String)).toMatch(
     /invalid .*leaf/,
@@ -219,7 +219,7 @@ test("without the memory peak option no placement write is told to delegate", as
     if (argv.at(-5) === String(rootPid)) proc(files, rootPid, 1, leafGroup);
     return commandResult();
   };
-  await boundary.place({ ...placeArgs, delegate: true });
+  await boundary.place({ ...placeArgs, memory: "delegate" });
   expect(requests[0]?.argv.slice(-2)).toEqual([group, ""]);
 });
 

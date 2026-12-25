@@ -49,9 +49,16 @@ const POLL_MS = 25;
 const YAMA_SCOPE = "/proc/sys/kernel/yama/ptrace_scope";
 /** The child of a delegated unit cgroup that holds the unit's own processes, beside its leaves. */
 const UNIT_HOME = "cell-unit";
+/**
+ * A delegated unit takes further memory cgroups only while the per-CPU kernel accounting charged
+ * to it is at most this share of its memory limit. An invocation cgroup removed while a page is
+ * still charged to it, such as a file left in a tmpfs mount, stays as that accounting, and the
+ * lease pays for it from its own limit.
+ */
+const ACCOUNTING_SHARE = 16;
 const PLACE = [
   "set -f",
-  "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5; delegate=$6",
+  "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5; memory=$6",
   "leaf_group=${leaf#/sys/fs/cgroup}",
   `unit_path=/sys/fs/cgroup$unit; home_group=$unit/${UNIT_HOME}; home=/sys/fs/cgroup$home_group`,
   // Each refusal names its step from a fixed set, so a failure explains itself without values.
@@ -77,9 +84,14 @@ const PLACE = [
   // then unknown no recheck after the move could put it back. A kernel from 5.14 to 5.18 has the
   // controller but no memory.peak, so no leaf there could report a peak: the unit is left as it is.
   'delegate_unit() { has_memory cgroup.subtree_control && return 0; has_memory cgroup.controllers || return 1; [ -e "$unit_path/memory.peak" ] || return 1; mkdir -- "$home" 2>/dev/null || [ -d "$home" ] || return 1; tries=0; while :; do for member in $(cat "$unit_path/cgroup.procs" 2>/dev/null); do read_group "$member" 2>/dev/null && [ "$current" = "0::$unit" ] || continue; printf "%s\\n" "$member" > "$home/cgroup.procs" 2>/dev/null || :; done; printf "+memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null && return 0; tries=$((tries+1)); [ "$tries" -lt 50 ] || return 1; sleep 0.01; done; }',
+  // Whether the unit already holds more per-CPU accounting than its budget. A unit without a
+  // memory limit has nothing to protect, and one whose accounting is unreadable is left as it is.
+  `over_budget() { IFS= read -r limit 2>/dev/null < "$unit_path/memory.max" || return 1; case $limit in ""|*[!0-9]*) return 1 ;; esac; held=; while read -r key value; do [ "$key" != percpu ] || held=$value; done 2>/dev/null < "$unit_path/memory.stat"; case $held in ""|*[!0-9]*) return 1 ;; esac; [ "$held" -gt $((limit / ${String(ACCOUNTING_SHARE)})) ]; }`,
   // A unit that cannot be delegated still isolates and stops the invocation: only the leaf's
-  // memory reading is lost.
-  '[ -z "$delegate" ] || delegate_unit || :',
+  // memory reading is lost. So it is in a unit over its budget, which is not delegated and, once
+  // delegated, has the controller dropped: the leaves made from then on are no memory cgroups
+  // and add nothing to what the unit holds. Dropping it moves no process, so it needs no turn.
+  'case $memory in delegate|keep) if over_budget; then ! has_memory cgroup.subtree_control || printf "%s" "-memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null || :; elif [ "$memory" = delegate ]; then delegate_unit || :; fi ;; esac',
   'mkdir -- "$leaf" || fail "leaf: create failed"',
   'read_group "$pid" && in_unit || fail "root: not in the unit cgroup"',
   "origin=${current#0::}",
@@ -331,10 +343,11 @@ export class InvocationCgroup {
   /**
    * On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit.
    * `signal` only prevents a write that has not started; a started write runs to its deadline.
-   * With `delegate`, and only where `memoryPeak` is on, the write first moves the unit's own
-   * processes to the unit's home and enables the memory controller for its leaves. That move takes
-   * every process it finds in the unit cgroup, so the caller must run no other placement write on
-   * the unit meanwhile.
+   * `memory` applies only where `memoryPeak` is on. With `delegate` the write first moves the
+   * unit's own processes to the unit's home and enables the memory controller for its leaves. That
+   * move takes every process it finds in the unit cgroup, so the caller must run no other
+   * placement write on the unit meanwhile. With `keep` the write restructures nothing. Either
+   * one leaves undelegated, or drops the controller from, a unit over its accounting budget.
    */
   async place({
     unitCgroup,
@@ -342,13 +355,13 @@ export class InvocationCgroup {
     root,
     clientPid,
     signal,
-    delegate,
+    memory,
     deadline = this.clock.now() + MANAGEMENT_MS,
   }: InvocationLeaf & {
     root: ExecRoot;
     clientPid?: number;
     signal?: AbortSignal;
-    delegate?: boolean;
+    memory?: "delegate" | "keep";
     deadline?: number;
   }): Promise<InvocationLeaf> {
     const leaf = { unitCgroup, leafName };
@@ -369,7 +382,7 @@ export class InvocationCgroup {
         root.startTime,
         clientPid === undefined ? "" : String(clientPid),
         unitCgroup.path.slice(CGROUP_ROOT.length),
-        delegate === true && this.memoryPeak ? "1" : "",
+        this.memoryPeak ? (memory ?? "") : "",
       );
       await this.byDeadline(deadline, () => this.verifyPlacement(root, path));
       return leaf;
