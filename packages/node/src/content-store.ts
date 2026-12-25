@@ -432,7 +432,8 @@ export class ClientContentStore {
   // upload lacks are collected, so an upload during another lease's busy window adds collection
   // work in proportion to its own size, never a sweep of the whole root. When every unreferenced
   // blob together would still leave it short, nothing is collected: an upload the cap can never
-  // fit must not empty every client's cache on each attempt.
+  // fit must not empty every client's cache on each attempt. The files are unlinked before the
+  // upload is written, unless a busy window is open: then they wait for the last window to close.
   private async makeRoom(size: number): Promise<void> {
     if (this.maxBytes === undefined || this.fits(size)) return;
     await this.sweep({
@@ -501,7 +502,7 @@ export class ClientContentStore {
   }
 
   // A blob that cannot be read back, or whose bytes no longer match its digest, is unindexed at
-  // once, so the next plan asks the client for it. Its file is unlinked by the next collection
+  // once, so the next plan asks the client for it. Its file is unlinked by a later collection
   // whether or not a holder remains: such a holder can only ever fail verification on it.
   private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
     this.indexedBytes -= immediate(this.db, () => {
