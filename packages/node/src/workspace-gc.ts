@@ -6,20 +6,20 @@ import { SQLiteError } from "bun:sqlite";
 import type { DataPlaneVerbHandlers } from "./data-plane/types.js";
 import type { StoredLease } from "./lease-schema.js";
 import type { LeaseStore } from "./lease-store.js";
-import type { GcCandidate, ReclaimProofCandidate } from "./workspace-gc-store.js";
+import type { GcCandidate, PurgeCandidate, ReclaimProofCandidate } from "./workspace-gc-store.js";
 
 import { type AdmissionThresholds, isCount, isNonnegative } from "./admission-gates.js";
 import { errors } from "./data-plane/result.js";
 import { isText } from "./lease-schema.js";
 import { collectOrphans, collectStaleClaims } from "./workspace-gc-adoption.js";
 import { collectInflightMoves } from "./workspace-gc-moves.js";
-import { collectQuarantined } from "./workspace-gc-quarantine.js";
+import { collectQuarantined, STUCK_RETRIES_PER_PASS } from "./workspace-gc-quarantine.js";
 import {
+  add,
   canAdd,
   type Collection,
-  credit,
   type GcBackend,
-  measureClaim,
+  measureForRemoval,
   type Observers,
 } from "./workspace-gc-shared.js";
 
@@ -61,12 +61,18 @@ async function attempt(
   const measure = backend.measureWorkspaceTree.bind(backend);
   const measurement =
     receipt.state === "claimed"
-      ? await measureClaim(
+      ? await measureForRemoval(
+          store,
+          id,
           () => measure(id),
           () => onDiagnostic?.({ kind: "measurement-failed", leaseId: id }),
         )
       : undefined;
   if (signal.aborted) return { attempted: false };
+  if (receipt.state === "claimed" && measurement === undefined) {
+    store.recordPurgeFailure(id);
+    return { attempted: false };
+  }
   const usage = store.prepareRemoval(id, scope, measurement);
   if (usage === undefined || !canAdd(total, usage)) return { attempted: false };
   try {
@@ -74,12 +80,21 @@ async function attempt(
   } catch {
     // Keep the pre-removal receipt: the backend may already have unlinked part of the tree.
     onDiagnostic?.({ kind: "removal-failed", leaseId: id });
+    store.recordPurgeFailure(id);
     return { attempted: true };
   }
   const credited = store.finishRemoval(id);
   if (credited === undefined) return { attempted: true };
   onEvent?.(credited.event);
   return { attempted: true, usage: credited.usage };
+}
+
+/** Whether a pressure pass has nothing left to do; without a pressure check it never has. */
+async function relieved(
+  signal: AbortSignal,
+  pressure: (() => Promise<boolean>) | undefined,
+): Promise<boolean> {
+  return pressure !== undefined && (!(await pressure()) || signal.aborted);
 }
 
 async function collectRetained(
@@ -89,10 +104,11 @@ async function collectRetained(
 ): Promise<GcResponse> {
   let sum = total;
   let sample = true;
-  let after: GcCandidate | undefined;
+  let after: PurgeCandidate | undefined;
+  let stuckRetries = 0;
   const aborted = (): boolean => input.signal.aborted;
   while (!aborted()) {
-    if (pressure !== undefined && sample && (!(await pressure()) || aborted())) break;
+    if (sample && (await relieved(input.signal, pressure))) break;
     const candidate = input.store.claimRetained(input.scope, after);
     if (candidate === "legacy-units-unproven") {
       input.onDiagnostic?.({ kind: candidate });
@@ -100,9 +116,10 @@ async function collectRetained(
     }
     if (candidate === undefined) break;
     after = candidate;
+    if (candidate.stuck && ++stuckRetries > STUCK_RETRIES_PER_PASS) continue;
     const { attempted, usage } = await attempt(input, candidate, sum);
     sample = attempted;
-    if (usage !== undefined) sum = credit(sum, usage);
+    sum = add(sum, usage);
   }
   return sum;
 }

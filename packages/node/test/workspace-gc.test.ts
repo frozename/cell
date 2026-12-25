@@ -57,6 +57,7 @@ test("retries removing with recorded counts across failure before and after the 
   };
   expect(await collectWorkspaces({ ...f.options, resolveBackend: () => failed })).toEqual(zero);
   expect(f.reap()).toEqual([]);
+  f.advance(60);
   f.restart();
   db.run(`CREATE TRIGGER cut_power BEFORE INSERT ON events WHEN NEW.kind = 'reap'
     BEGIN SELECT RAISE(FAIL, 'event write interrupted'); END`);

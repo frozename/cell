@@ -23,7 +23,9 @@ export type GcCandidate = Position & { readonly lease: StoredLease; readonly rec
 export type ReclaimProofCandidate = Position & {
   readonly lease: StoredLease;
 };
-type Claim = GcCandidate | "legacy-units-unproven" | undefined;
+/** A claimed row and whether its failures have parked it on the slow retry schedule. */
+export type PurgeCandidate = GcCandidate & { readonly stuck: boolean };
+type Claim = PurgeCandidate | "legacy-units-unproven" | undefined;
 
 // A live or incompletely cleaned legacy unit could still mount any direct child. Until
 // those units are gone, no post-migration lease ID proves exclusive ownership either.
@@ -48,6 +50,11 @@ const ELIGIBLE = `
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
   AND l.movedTo IS NULL AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
+const BACKOFF_OVER = `NOT EXISTS (SELECT 1 FROM workspace_purge AS p
+  WHERE p.leaseId = l.id AND p.nextAtS > $now)`;
+// Only the claim waits for the backoff: a pass that already measured the tree may go on to
+// remove it although an overlapping pass failed meanwhile.
+const RETAINED = `${ELIGIBLE} AND ${BACKOFF_OVER}`;
 
 // Quarantined rows have no retention wait: the tree was already judged suspect.
 // A row whose purge keeps failing waits for its backoff; a stuck row is parked
@@ -60,8 +67,7 @@ const QUARANTINED_ROW = `
   AND (l.state <> 'preempted' OR l.expiresAtS <= $now)
   AND ${noInflightMove("l.id")}
   AND NOT ${LEGACY_BLOCKER}`;
-const QUARANTINED = `${QUARANTINED_ROW}
-  AND NOT EXISTS (SELECT 1 FROM workspace_purge AS p WHERE p.leaseId = l.id AND p.nextAtS > $now)`;
+const QUARANTINED = `${QUARANTINED_ROW} AND ${BACKOFF_OVER}`;
 // The quarantine receipt may turn terminal only after the lease-name remainder
 // has its own terminal receipt, so <root>/<id> never leaks behind a reaped row.
 const QUARANTINE_READY = `${QUARANTINED}
@@ -121,7 +127,10 @@ const RECLAIM_PROOF = `
 const MARK_RECLAIM_PROVEN = `INSERT INTO workspace_reclaim_proof (leaseId, atS) VALUES (?, ?)
   ON CONFLICT (leaseId) DO NOTHING`;
 
-/** Failed purge passes before a quarantined tree is parked as stuck. */
+/**
+ * Failed purge passes of one step. The measurement that reaches the cap gives up on the size and
+ * the tree is removed uncredited; the removal that reaches it parks the row as stuck.
+ */
 export const PURGE_ATTEMPT_CAP = 5;
 /** A parked row is retried at most once per this many seconds. */
 export const STUCK_RETRY_S = 86_400;
@@ -133,7 +142,6 @@ export type RemainderReceipt =
   | { readonly state: "none" }
   | { readonly state: "done" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
-export type QuarantineCandidate = GcCandidate & { readonly stuck: boolean };
 
 export type InterruptedAdoption = GcCandidate & { readonly donors: readonly string[] };
 export type StaleClaim = Position & {
@@ -215,8 +223,8 @@ export class WorkspaceGcStore {
 
   claimRetained(scope: GcScope, after: Position | undefined): Claim {
     return immediate(this.db, () => {
-      const claimed = this.claimNext(ELIGIBLE, scope, after);
-      if (claimed !== undefined) return claimed;
+      const claimed = this.claimNext(RETAINED, scope, after);
+      if (claimed !== undefined) return this.withParking(claimed);
       return this.db.query(`SELECT 1 WHERE ${LEGACY_BLOCKER}`).get() === null
         ? undefined
         : "legacy-units-unproven";
@@ -224,15 +232,18 @@ export class WorkspaceGcStore {
   }
 
   /** Quarantined rows follow the same receipt machine; only the eligibility differs. */
-  claimQuarantined(scope: GcScope, after: Position | undefined): QuarantineCandidate | undefined {
+  claimQuarantined(scope: GcScope, after: Position | undefined): PurgeCandidate | undefined {
     return immediate(this.db, () => {
       const claimed = this.claimNext(QUARANTINED, scope, after);
-      if (claimed === undefined) return undefined;
-      const parked = this.db
-        .query("SELECT 1 FROM workspace_purge WHERE leaseId = ? AND stuck = 1")
-        .get(claimed.id);
-      return { ...claimed, stuck: parked !== null };
+      return claimed === undefined ? undefined : this.withParking(claimed);
     });
+  }
+
+  private withParking(claimed: GcCandidate): PurgeCandidate {
+    const parked = this.db
+      .query("SELECT 1 FROM workspace_purge WHERE leaseId = ? AND stuck = 1")
+      .get(claimed.id);
+    return { ...claimed, stuck: parked !== null };
   }
 
   /** Parked quarantined rows in scope still waiting for their slow retry. */
@@ -275,7 +286,7 @@ export class WorkspaceGcStore {
       if (this.current(id, scope, now, QUARANTINED_ROW) === undefined) return undefined;
       if (usage !== undefined && (!isCount(usage.bytes) || !isCount(usage.inodes)))
         return undefined;
-      this.db.run(
+      const { changes } = this.db.run(
         `INSERT INTO workspace_remainder (leaseId, state, bytes, inodes, atS) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (leaseId) DO NOTHING`,
         [
@@ -286,6 +297,7 @@ export class WorkspaceGcStore {
           now,
         ],
       );
+      if (changes === 1) this.clearBackoff(id);
       return this.remainder(id);
     });
   }
@@ -474,12 +486,18 @@ export class WorkspaceGcStore {
     `,
       [usage.bytes, usage.inodes, now, id],
     );
+    this.clearBackoff(id);
     return usage;
   }
 
   /** A terminal receipt spends the manifest hint and any purge backoff. */
   private settle(id: string): void {
     this.db.query<never, Params>(FORGET_MANIFEST).run({ id });
+    this.clearBackoff(id);
+  }
+
+  /** Each durable step (a measurement, then a removal) has the whole backoff to itself. */
+  private clearBackoff(id: string): void {
     this.db.run("DELETE FROM workspace_purge WHERE leaseId = ?", [id]);
   }
 
@@ -526,19 +544,34 @@ export class WorkspaceGcStore {
     return usage;
   }
 
+  /** Whether one more failure reaches the cap. False while an overlapping pass's backoff runs. */
+  lastPurgeAttempt(id: string): boolean {
+    return (
+      this.db
+        .query("SELECT 1 FROM workspace_purge WHERE leaseId = ? AND attempts >= ? AND nextAtS <= ?")
+        .get(id, PURGE_ATTEMPT_CAP - 1, this.clock()) !== null
+    );
+  }
+
   /**
    * Persist a failed purge pass (a measurement or a removal): the row waits out
    * an exponential backoff and, at the cap, is parked as stuck and retried at
-   * most once per STUCK_RETRY_S.
+   * most once per STUCK_RETRY_S. Overlapping passes count one failure, and a row
+   * another pass made terminal gets no backoff, which would outlive its receipt.
    */
   recordPurgeFailure(id: string): "retry" | "stuck" {
     return immediate(this.db, () => {
       const now = this.clock();
       const row = this.db
-        .query<{ attempts: number }, [string]>(
-          "SELECT attempts FROM workspace_purge WHERE leaseId = ?",
+        .query<{ attempts: number; nextAtS: number; stuck: number }, [string]>(
+          "SELECT attempts, nextAtS, stuck FROM workspace_purge WHERE leaseId = ?",
         )
         .get(id);
+      if (row !== null && row.nextAtS > now) return row.stuck === 1 ? "stuck" : "retry";
+      const claimed = this.db
+        .query("SELECT 1 FROM workspace_gc WHERE leaseId = ? AND state IN ('claimed', 'removing')")
+        .get(id);
+      if (claimed === null) return "retry";
       const attempts = (row?.attempts ?? 0) + 1;
       const stuck = attempts >= PURGE_ATTEMPT_CAP;
       const delay = stuck

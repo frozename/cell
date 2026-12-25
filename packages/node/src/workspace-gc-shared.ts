@@ -56,6 +56,29 @@ export function credit(total: GcResponse, usage: WorkspaceTreeUsage): GcResponse
   };
 }
 
+export function add(total: GcResponse, usage: WorkspaceTreeUsage | undefined): GcResponse {
+  return usage === undefined ? total : credit(total, usage);
+}
+
+/** The receipt of a tree removed unmeasured. A measured tree counts at least its own directory. */
+const UNMEASURED: WorkspaceTreeUsage = { bytes: 0, inodes: 0 };
+
+/**
+ * Measure an ended lease's tree before its removal. The attempt that spends the row's backoff
+ * yields the zero receipt instead of failing, so a tree no walk can size is still removed and
+ * credits nothing; undefined is a failure the caller counts against that backoff. Only the
+ * receipt's own eligibility recheck, under the write lock, permits the removal.
+ */
+export async function measureForRemoval(
+  store: WorkspaceGcStore,
+  id: string,
+  measure: () => Promise<WorkspaceTreeUsage | undefined>,
+  failed: () => void,
+): Promise<{ usage: WorkspaceTreeUsage | undefined } | undefined> {
+  const measured = await measureClaim(measure, failed);
+  return measured ?? (store.lastPurgeAttempt(id) ? { usage: UNMEASURED } : undefined);
+}
+
 export async function measureClaim(
   measure: () => Promise<WorkspaceTreeUsage | undefined>,
   failed: () => void,

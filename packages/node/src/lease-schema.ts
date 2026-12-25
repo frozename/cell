@@ -133,7 +133,7 @@ const MIGRATIONS = [
   UPDATE leases SET tainted = 1 WHERE state <> 'active';
   CREATE INDEX leases_reuse ON leases (client, kind, workspaceKey, endedAtS DESC, id DESC)
     WHERE workspaceOwned = 1;`,
-  // Quarantine purge backoff: a tree whose removal keeps failing waits until
+  // GC purge backoff: a tree whose measurement or removal keeps failing waits until
   // nextAtS between passes and is parked as stuck after the attempt cap. A
   // quarantined row's lease-name remainder has its own receipt, credited once.
   // A retained workspaces row keeps the member views its lease last bound, the

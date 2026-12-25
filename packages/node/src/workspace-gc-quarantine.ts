@@ -1,19 +1,19 @@
 import type { GcResponse } from "@cell/contract";
 import type { WorkspaceTreeUsage } from "@cell/executor";
 
-import type { QuarantineCandidate } from "./workspace-gc-store.js";
+import type { PurgeCandidate } from "./workspace-gc-store.js";
 
 import {
+  add,
   canAdd,
   type Collection,
-  credit,
   type GcBackend,
-  measureClaim,
+  measureForRemoval,
 } from "./workspace-gc-shared.js";
 
 /** Removal retries for one quarantined tree within a single collection pass; later passes back off. */
 const QUARANTINE_PURGE_ATTEMPTS = 3;
-/** Parked (stuck) rows retried per pass, so a pile of them cannot stall collection. */
+/** Parked (stuck) rows of one kind retried per pass, so a pile of them cannot stall collection. */
 export const STUCK_RETRIES_PER_PASS = 4;
 /** Parked rows surfaced as diagnostics per pass. */
 const PARKED_REPORT_LIMIT = 32;
@@ -42,10 +42,6 @@ function complete(backend: GcBackend | undefined): backend is QuarantineBackend 
   );
 }
 
-function add(total: GcResponse, usage: WorkspaceTreeUsage | undefined): GcResponse {
-  return usage === undefined ? total : credit(total, usage);
-}
-
 // The lease name may still hold a tree: the fresh tree of a lease that fenced
 // out of adoption, or a suspect tree whose quarantine rename never landed. The
 // row is ended, so nothing mounts it. Its measurement is durable and credited
@@ -60,7 +56,9 @@ async function reapRemainder(
   const { store, scope, signal, onDiagnostic } = input;
   let receipt = store.remainder(id);
   if (receipt.state === "none") {
-    const measured = await measureClaim(
+    const measured = await measureForRemoval(
+      store,
+      id,
       () => backend.measureWorkspaceTree(id),
       () => onDiagnostic?.({ kind: "measurement-failed", leaseId: id }),
     );
@@ -103,13 +101,15 @@ async function purge(
 async function purgeQuarantined(
   input: Collection,
   backend: QuarantineBackend,
-  { id, receipt }: QuarantineCandidate,
+  { id, receipt }: PurgeCandidate,
   total: GcResponse,
 ): Promise<Step> {
   const { store, scope, signal, onDiagnostic, onEvent } = input;
   const measurement =
     receipt.state === "claimed"
-      ? await measureClaim(
+      ? await measureForRemoval(
+          store,
+          id,
           () => backend.measureQuarantinedTree(id),
           () => onDiagnostic?.({ kind: "measurement-failed", leaseId: id }),
         )
@@ -131,12 +131,13 @@ async function purgeQuarantined(
 /**
  * Each tree (the lease-name remainder and the quarantined tree) has its own
  * durable receipt and is credited once. Any failure, measurement included,
- * counts against the persisted backoff; the quarantine receipt never turns
- * terminal before the remainder is gone.
+ * counts against the persisted backoff, and a tree whose measurements spend it
+ * is removed uncredited; the quarantine receipt never turns terminal before the
+ * remainder is gone.
  */
 async function attemptQuarantine(
   input: Collection,
-  candidate: QuarantineCandidate,
+  candidate: PurgeCandidate,
   total: GcResponse,
   reported: Set<string>,
 ): Promise<GcResponse> {
@@ -166,7 +167,7 @@ export async function collectQuarantined(
   total: GcResponse,
 ): Promise<GcResponse> {
   let sum = total;
-  let after: QuarantineCandidate | undefined;
+  let after: PurgeCandidate | undefined;
   let stuckRetries = 0;
   const reported = new Set<string>();
   while (!input.signal.aborted) {
