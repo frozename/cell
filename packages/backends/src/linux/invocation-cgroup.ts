@@ -65,7 +65,10 @@ const PLACE = [
   // cgroup v2 gives a cgroup's children the memory controller only while the cgroup holds no
   // process of its own, so the unit's processes move to a home beside the leaves first. A process
   // that joins the unit meanwhile makes the kernel refuse the controller and is moved on the next
-  // try. The runtime starts later execs in the home, where it then finds the unit's init.
+  // try. The runtime starts later execs in the home, where it then finds the unit's init. The
+  // membership check and the move are adjacent builtins, as they are for a helper below: a PID
+  // reused between them by another of this user's processes is moved too, and as its origin is
+  // then unknown no recheck after the move could put it back.
   'delegate_unit() { has_memory cgroup.subtree_control && return 0; has_memory cgroup.controllers || return 1; mkdir -- "$home" 2>/dev/null || [ -d "$home" ] || return 1; tries=0; while :; do for member in $(cat "$unit_path/cgroup.procs" 2>/dev/null); do read_group "$member" 2>/dev/null && [ "$current" = "0::$unit" ] || continue; printf "%s\\n" "$member" > "$home/cgroup.procs" 2>/dev/null || :; done; printf "+memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null && return 0; tries=$((tries+1)); [ "$tries" -lt 50 ] || return 1; sleep 0.01; done; }',
   // A unit that cannot be delegated still isolates and stops the invocation: only the leaf's
   // memory reading is lost.

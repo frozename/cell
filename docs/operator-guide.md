@@ -78,10 +78,24 @@ limits still apply to all of them. This adds no Podman launch: it is part of the
 the command already makes, and the counters are host files. On a kernel before 5.19, which has no
 `memory.peak`, a placed command reports a `peakRssKiB` of zero. The capability probe runs one more
 exec after its gated one, to check that the container runtime still starts an exec in a unit
-arranged this way (crun does, in the cgroup of the unit's init). If it cannot, the probe reports
-the invocation boundary unavailable and commands run ungated, as described above. Check and build
-commands, and every command on a host without the invocation boundary, report the in-unit
-wrapper's readings instead, which count the whole unit and which sandboxed code can forge.
+arranged this way (crun does, in the cgroup of the unit's init). If it cannot, the backend leaves
+units as they were instead: commands are still placed in their own cgroups, with the targeted stop
+and `cpuS` described above, and report a `peakRssKiB` of zero. The probe's `detail` then reads
+`invocation memory peak unavailable`. Every probe tries again, and a unit keeps the arrangement it
+started with until it restarts. Check and build commands, and every command on a host without the
+invocation boundary, report the in-unit wrapper's readings instead, which count the whole unit and
+which sandboxed code can forge.
+
+An invocation's memory cgroup can outlive the invocation. While a file the command left in `/tmp`
+or `/home/sandbox`, or page cache it was the first to touch, is still charged to that cgroup, the
+kernel keeps the removed cgroup's accounting, which is charged to the unit and counts against the
+lease's memory limit. When the unit comes under memory pressure the kernel reclaims the page
+cache, and swaps out a file in the scratch mounts if the unit has swap to use; without swap such a
+file stays until it is deleted or the unit restarts. On Ubuntu 24.04 with 32 CPUs this measured
+about 70 KB for each such invocation (72 MB after 1,000), all of it released under pressure on
+that host, which has swap, and it grows with the CPU count. A lease accepts at most 4,096
+invocations, so on a host with many CPUs and no swap allow for it in the memory limit of a
+long-lived terminal lease.
 
 ### Retention
 
