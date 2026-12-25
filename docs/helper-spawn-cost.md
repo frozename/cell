@@ -281,14 +281,25 @@ identity threshold is 5% of the smaller of the run's `pending` and `clear` `exit
 1. **Start-up is slow: holds.** The gap is 63.55 to 94.65 ms, at least 50 ms for both actions in all six runs.
    `start p50` is 0.13 to 0.32 ms, so almost all of a launch that does no work is runtime and Podman `unshare`
    start-up.
-2. **Launch dominates a lease: holds.** The `pending` and `clear` `exit p50` is 63.70 to 94.96 ms, at least
-   25 ms in every run. Four launches come to 0.255 to 0.380 s against a `cellOverheadP50S` of 0.615 to 0.83 s:
+2. **Launch dominates a lease: holds.** The `pending` and `clear` `exit p50` is 63.70 to 94.96 ms, at least 25
+   ms in every run. Four launches come to 0.255 to 0.380 s against a `cellOverheadP50S` of 0.615 to 0.83 s:
    37.6% to 45.9% of the overhead, at least 10% in every run. Counting only the two `syncApply` launches still
-   gives 18.8% to 22.9%. One caveat: the end-to-end node configures no `helperEntry`, so its launches are
-   `source`, while the decision rows are `entry-compiled`. The product is an estimate of the launch share, not
-   a measurement of it. The same runs' suite `source` rows for `clear` (85 to 107 launches a run, context only)
-   have an `exit p50` of 72.20 to 107.09 ms, above the benchmark's `clear` in every run, so the compiled figure
-   does not overstate what a `source` launch costs.
+   gives 18.8% to 22.9%. The product is an estimate of the launch share, not a measurement of it. The end-to-end
+   node also starts its helpers differently from the benchmark, in two ways. Neither makes the estimate too
+   high, so the criterion holds with both:
+   - **Launch mode.** The end-to-end node configures no `helperEntry`, so its launches are `source`, while the
+     decision rows are `entry-compiled`. The same runs' suite `source` rows for `clear` (85 to 107 launches a
+     run, context only) have an `exit p50` of 72.20 to 107.09 ms, above the benchmark's `clear` in every run, so
+     the compiled figure does not overstate what a `source` launch costs.
+   - **Logging wrapper.** The end-to-end node makes every Podman call through a `/bin/sh` script that logs the
+     call and then execs `/usr/bin/podman` (`podmanPath` in `test/linux-real/node-e2e.test.ts`, written by
+     `podmanSpawnLog` in `test/e2e/harness.ts`); `podmanSpawns` is counted from that log. The benchmark calls
+     `/usr/bin/podman` directly, and so does the Podman baseline that `cellOverheadP50S` subtracts
+     (`measurePodmanBaseline` in `test/e2e/node.ts`). So the wrapper's time is in the overhead, for each of the
+     15 Podman calls of a warm lease (the sum of the `podmanSpawns` counts, the same in all six runs), and not
+     in the launch cost. That biases the share down: taking the wrapper out of the overhead, or adding it to the
+     four launches, can only raise it. No report times the wrapper, so only the direction of the bias is known,
+     not its size.
 3. **Identity check matters: does not hold.** `identity p90` is 0.03 to 0.06 ms over all 24 decision rows:
    below 1 ms, and below the 5% threshold of 3.19 to 4.70 ms in every run. Caching the identity check is not
    warranted.
