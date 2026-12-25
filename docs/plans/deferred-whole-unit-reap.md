@@ -308,9 +308,11 @@ Whether the outcome still holds on the later figures:
   2026-12-22 stands until the owner reviews it against these figures; phase 1 is still the next
   phase in the order of section 6 if it is resumed.
 
-Scratch-proof samples of about 5 s, seen in the runs outside CI, were not reap cost. They came
-from a race between the scratch proof after a reap and the lease release, tracked in #254 and
-fixed by #260.
+Scratch-proof samples of about 5 s were not reap cost. They were seen in the runs outside CI and in
+one `main` CI run from before #260
+([run 51319284578](https://github.com/frozename/cell/actions/runs/51319284578), one-exec scratch p90
+of 5059 ms). They came from a race between the scratch proof after a reap and the lease release,
+tracked in #254 and fixed by #260.
 
 Scenario (b), several execs on one lease. Each lease runs one sync, one dependency prepare and
 one exec per round, six rounds, two leases, so it yields two first execs and ten repeat execs
