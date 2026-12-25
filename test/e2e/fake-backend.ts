@@ -46,6 +46,7 @@ function fakeUnit(calls: string[], workspaceApplier: WorkspaceApplier): Isolatio
   const statuses = new Map([
     ["/bin/true", 0],
     ["/bin/false", 1],
+    ["/bin/sh\0-c\0exit 0", 0],
     ["/bin/sh\0-c\0exit 2", 2],
   ]);
   return {
