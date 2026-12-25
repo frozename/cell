@@ -25,8 +25,10 @@ import { bulkDirectory, commitFixture, fixtureFs } from "./fixture.js";
 
 export const clientId = "e2e-client";
 export const ciTotalP50MaxS = 5;
-// Shared CI runners measure 1.0-1.4s of warm cell overhead; the operator
-// soak keeps the strict production gates below.
+// The bound for a lease on a fresh workspace, where shared CI runners measure 0.6-0.9s of warm
+// cell overhead. A lease that adopts a retained workspace also pays an adopting acquire and has
+// its own bound, ciReuseCellOverheadP50MaxS. The operator soak keeps the strict production
+// gates below.
 export const ciCellOverheadP50MaxS = 1.5;
 export const ciTotalP90MaxS = 10;
 const productionP50MaxS = 1;

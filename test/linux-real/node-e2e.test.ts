@@ -56,7 +56,7 @@ import {
   withReap,
 } from "../e2e/reap-report.js";
 import { runCleanups, startReuseNode } from "../e2e/reuse-node.js";
-import { oneFileArchiveBytes, reuseSeries, reuseWarmOverheadP50MaxS } from "../e2e/reuse.js";
+import { oneFileArchiveBytes, reuseCiFailures, reuseReport, reuseSeries } from "../e2e/reuse.js";
 import { sequentialLease, type SequentialLease } from "../e2e/sequential.js";
 import { assertWorkspaceRootClean } from "../e2e/workspace-root.js";
 
@@ -398,8 +398,9 @@ function bulkNeed(sample: RunSample): number {
 
 // Kills: a reused workspace resending more than the changed file, adoption skipped for a
 // donor that ran an exec, a retained tree drifting so a later lease resends its directory,
-// an adopting acquire launching more than its one revalidate-and-adopt helper, or reuse
-// regressing warm overhead beyond the CI bound.
+// an adopting acquire launching more than its one revalidate-and-adopt helper, any verb of
+// the lease launching Podman more or fewer times than pinned, or reuse regressing warm
+// overhead beyond its CI bound.
 test("C32: warm leases on a reused workspace send one file and publish the warm p50", async () => {
   const files = 1000;
   const paths = { root, home, configHome, containersConfig };
@@ -465,23 +466,18 @@ test("C32: warm leases on a reused workspace send one file and publish the warm 
       host,
       1,
     );
-    const json = JSON.stringify({
-      schema: "cell-e2e-reuse/v1",
-      files,
-      coldSyncApplyBytes: series.cold.syncApplyBytes,
-      warmSyncApplyBytes: oneFileArchiveBytes,
-      warmOverheadP50S: report.cellOverheadP50S,
-      warmOverheadP50MaxS: reuseWarmOverheadP50MaxS,
-      warmOverheadGateMet: report.cellOverheadP50S < reuseWarmOverheadP50MaxS,
-      overhead: report,
-    });
+    const json = JSON.stringify(
+      reuseReport({ files, coldSyncApplyBytes: series.cold.syncApplyBytes, overhead: report }),
+    );
     await writeFile(join(tmpdir(), "e2e-reuse.json"), json + "\n");
     console.error("E2E_REUSE_JSON " + json);
     expect(phaseCorpusFailures(report)).toEqual([]);
     // One helper launch checks the donor's marker, walks it, renames it and sweeps its stage
     // key; nothing else on an adopting acquire reaches Podman.
     expect(report.podmanSpawns?.acquire).toEqual({ unshare: 1 });
-    expect(report.cellOverheadP50S).toBeLessThanOrEqual(ciCellOverheadP50MaxS);
+    // Every launch of the lease is pinned, so one more in any verb fails on any runner; the
+    // overhead bound behind it allows for the adopting acquire a fresh workspace does not pay.
+    expect(reuseCiFailures(report)).toEqual([]);
   } finally {
     await runCleanups(cleanups);
   }
