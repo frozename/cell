@@ -14,6 +14,8 @@ export const unitCgroup = { path: `/sys/fs/cgroup${group}`, containerId };
 export const leaf = { unitCgroup, leafName: "invoke-abc-123" };
 export const leafPath = `${unitCgroup.path}/${leaf.leafName}`;
 export const leafGroup = `${group}/${leaf.leafName}`;
+/** Where a delegated unit keeps its own processes, beside its leaves. */
+export const homeGroup = `${group}/cell-unit`;
 export const marker = "per-exec-marker";
 export const rootPid = 31;
 export const root = { pid: rootPid, startTime: "123" };
@@ -144,6 +146,8 @@ export interface PlacementCase {
   readonly extraProcs?: readonly number[];
   /** The cgroup the root is in before the writer runs. */
   readonly rootGroup?: string;
+  /** The cgroup the root's helper (PID 32) is in before the writer runs. */
+  readonly helperGroup?: string;
   /** Whether the leaf exists before the writer runs. */
   readonly existingLeaf?: boolean;
 }
@@ -162,22 +166,32 @@ export async function runPlacementShell(
   return { code, writes };
 }
 
+/** As runPlacementShell, and also returns the last PID written to the unit home's cgroup.procs. */
+export async function runPlacementShellWithHome(
+  script: string,
+  mode: string,
+  options: PlacementCase = {},
+): Promise<{ code: number; writes: string; home: string }> {
+  const { code, writes, home } = await runPlacementShellWithStderr(script, mode, options);
+  return { code, writes, home };
+}
+
 /** As runPlacementShell, and also returns what the writer printed on stderr. */
 export async function runPlacementShellWithStderr(
   script: string,
   mode: string,
   options: PlacementCase = {},
-): Promise<{ code: number; writes: string; stderr: string }> {
+): Promise<{ code: number; writes: string; stderr: string; home: string }> {
   const base = await mkdtemp(join(tmpdir(), "cell-placement-"));
   const unit = `${base}/sys/fs/cgroup${group}`;
   const procDir = `${base}/proc`;
   const files = new Map<string, string>();
   proc(files, rootPid, 1, options.rootGroup);
-  proc(files, 32, rootPid);
+  proc(files, 32, rootPid, options.helperGroup);
   for (const pid of options.extraProcs ?? []) proc(files, pid, rootPid);
   files.set(`/proc/31/task/31/children`, options.children ?? "32 33 ");
   try {
-    await mkdir(unit, { recursive: true });
+    await mkdir(`${base}/sys/fs/cgroup${homeGroup}`, { recursive: true });
     if (options.existingLeaf === true) await mkdir(`${unit}/${leaf.leafName}`);
     for (const [path, value] of files) {
       const file = `${base}${path}`;
@@ -245,7 +259,10 @@ export async function runPlacementShellWithStderr(
     const writes = await Bun.file(`${base}/writes`)
       .text()
       .catch(() => "");
-    return { code, writes, stderr };
+    const home = await Bun.file(`${base}/sys/fs/cgroup${homeGroup}/cgroup.procs`)
+      .text()
+      .catch(() => "");
+    return { code, writes, stderr, home };
   } finally {
     await rm(base, { recursive: true, force: true });
   }
@@ -256,7 +273,7 @@ export async function capturedPlacementScript(): Promise<string> {
   const { boundary, onCommand } = fixture();
   let script = "";
   onCommand.run = (request): CommandResult => {
-    script = request.argv.at(-7) ?? "";
+    script = request.argv[request.argv.indexOf("-c") + 1] ?? "";
     return commandResult(1);
   };
   await boundary.place(placeArgs).catch(String);

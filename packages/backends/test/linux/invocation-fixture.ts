@@ -15,6 +15,8 @@ const scope = `/sys/fs/cgroup${unit}`;
 export const PLACEMENT_HOLD = "placement-hold";
 /** When this file exists under the root, each placed leaf reports its content as its `cpu.stat`. */
 export const LEAF_CPU_STAT = "leaf-cpu-stat";
+/** When this file exists under the root, each placed leaf reports its content as its `memory.peak`. */
+export const LEAF_MEMORY_PEAK = "leaf-memory-peak";
 /**
  * When this file exists under the root, a gated exec prints a metrics line of its own as its last
  * stderr bytes, as a workload that reads the wrapper's marker from its argv can.
@@ -102,6 +104,7 @@ export function invocationManagement(root: string, kill: string): string {
           /bin/mkdir "$dir" || exit 1
           printf 'populated 1\\n' > "$dir/events"
           [ ! -f '${root}/${LEAF_CPU_STAT}' ] || /bin/cp '${root}/${LEAF_CPU_STAT}' "$dir/cpu.stat"
+          [ ! -f '${root}/${LEAF_MEMORY_PEAK}' ] || /bin/cp '${root}/${LEAF_MEMORY_PEAK}' "$dir/memory.peak"
           printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
           : > "$dir/placed"
           while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
@@ -109,10 +112,10 @@ export function invocationManagement(root: string, kill: string): string {
         "cd -- "*)
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
-            /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" && /bin/rmdir -- "$dir" || exit 1
+            /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" "$dir/memory.peak" && /bin/rmdir -- "$dir" || exit 1
           done
           exit 0 ;;
-        rmdir*) /bin/rm -f -- "$dir/cpu.stat" && /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
+        rmdir*) /bin/rm -f -- "$dir/cpu.stat" "$dir/memory.peak" && /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
       esac
     fi`;
 }

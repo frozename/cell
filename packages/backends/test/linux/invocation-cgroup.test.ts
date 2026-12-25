@@ -404,27 +404,38 @@ test("a stopped unit is not released while its batch removal is running", async 
   expect(await cleared).toContain("deadline expired");
 });
 
-// Kills: a batch that skips leaves, fails without any, or reports a leftover as removed.
+// Kills: a batch that skips leaves, fails without any, or reports a leftover as removed; one that
+// leaves the unit's home behind; or one that leaves the memory controller enabled, so that the
+// unit cgroup, if it outlives the stop, would refuse the processes of the unit's next start.
 test.each([
-  { leaves: ["invoke-a", "invoke-b"], busy: false, cleared: true },
-  { leaves: [], busy: false, cleared: true },
-  { leaves: ["invoke-a", "invoke-b"], busy: true, cleared: false },
-])("the batch script reports exactly what it removed: %j", async ({ leaves, busy, cleared }) => {
-  const { boundary, files, requests } = fixture();
-  files.set(`${unitCgroup.path}/cgroup.events`, "populated 0\n");
-  await boundary.removeStoppedUnit(unitCgroup, 1_000);
-  const script = requests[0]?.argv.find((arg) => arg.includes("rmdir")) ?? "exit 99";
-  const base = await mkdtemp(join(tmpdir(), "cell-batch-"));
-  try {
-    for (const leaf of leaves) await mkdir(join(base, leaf));
-    if (busy) await writeFile(join(base, "invoke-b", "task"), "");
-    const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base], { stderr: "ignore" });
-    expect((await shell.exited) === 0).toBe(cleared);
-    expect(await readdir(base)).toEqual(busy ? ["invoke-b"] : []);
-  } finally {
-    await rm(base, { recursive: true });
-  }
-});
+  { leaves: ["invoke-a", "invoke-b"], home: true, busy: false, cleared: true },
+  { leaves: [], home: false, busy: false, cleared: true },
+  { leaves: [], home: true, busy: false, cleared: true },
+  { leaves: ["invoke-a", "invoke-b"], home: true, busy: true, cleared: false },
+])(
+  "the batch script reports exactly what it removed: %j",
+  async ({ leaves, home, busy, cleared }) => {
+    const { boundary, files, requests } = fixture();
+    files.set(`${unitCgroup.path}/cgroup.events`, "populated 0\n");
+    await boundary.removeStoppedUnit(unitCgroup, 1_000);
+    const script = requests[0]?.argv.find((arg) => arg.includes("rmdir")) ?? "exit 99";
+    const base = await mkdtemp(join(tmpdir(), "cell-batch-"));
+    try {
+      for (const leaf of leaves) await mkdir(join(base, leaf));
+      if (home) await mkdir(join(base, "cell-unit"));
+      if (busy) await writeFile(join(base, "invoke-b", "task"), "");
+      await writeFile(join(base, "cgroup.subtree_control"), "memory\n");
+      const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base], { stderr: "ignore" });
+      expect((await shell.exited) === 0).toBe(cleared);
+      expect(await readdir(base)).toEqual(
+        busy ? ["cgroup.subtree_control", "invoke-b"] : ["cgroup.subtree_control"],
+      );
+      expect(await Bun.file(join(base, "cgroup.subtree_control")).text()).toBe("-memory");
+    } finally {
+      await rm(base, { recursive: true });
+    }
+  },
+);
 
 // Kills: checking cgroups per leaf after a whole-unit stop, or granting each removal a new budget.
 test.each(["gone", "empty"] as const)(
