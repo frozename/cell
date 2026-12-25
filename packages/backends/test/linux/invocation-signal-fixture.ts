@@ -58,7 +58,10 @@ function statLine(entry: SignalProc): string {
 /**
  * Runs the signal script against a temporary /proc and cgroup tree. A printf override records each
  * freeze write and completes the freeze unless the case says otherwise; a kill override records
- * each delivery with the leaf's freeze state at that moment instead of signalling anything.
+ * each delivery with the leaf's freeze state at that moment instead of signalling anything. The
+ * script's pauses between polls return at once: a freeze that never completes is still polled the
+ * full hundred times, without a hundred `sleep` launches that take longer than a test may on a
+ * slow host.
  */
 export async function runSignalShell(script: string, options: SignalCase): Promise<SignalRun> {
   const base = await mkdtemp(join(tmpdir(), "cell-signal-"));
@@ -91,6 +94,7 @@ export async function runSignalShell(script: string, options: SignalCase): Promi
         command printf "$@"
       }
       kill() { command printf 'kill:%s %s\\n' "$(cat "$leaf/cgroup.freeze")" "$*" >> "$base/log"; }
+      sleep() { :; }
       leaf=$1
       ${script.replaceAll("/proc/", `${base}/proc/`).replaceAll("/sys/fs/cgroup", `${base}/sys/fs/cgroup`)}
     `;
