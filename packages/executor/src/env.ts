@@ -44,12 +44,12 @@ export const ENV = {
   },
   CELL_CONTENT_MAX_BYTES: {
     description:
-      "Positive integer bytes one per-client content store root may index. An upload past it first collects unreferenced blobs, then is refused with store-full; a held blob is never evicted. Unset means unbounded. Ignored when the embedder passes maxBytes.",
+      "Positive integer bytes one per-client content store root may index. An upload past it collects just enough unreferenced blobs when they can make room, and is otherwise refused with store-full without collecting; a held blob is never evicted. The cap bounds indexed bytes, not files awaiting removal. Unset means unbounded. Ignored when the embedder passes maxBytes.",
     sensitive: false,
   },
   CELL_CONTENT_COLLECT_INTERVAL_S: {
     description:
-      "Positive integer seconds, at most 2147483 (about 24.8 days), between automatic collections of unreferenced blobs in the node's content store. Each pass is bounded and skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS.",
+      "Positive integer seconds, at most 2147483 (about 24.8 days), between automatic collections of unreferenced blobs in the node's content store. Each pass unindexes at most 256 blobs, unlinks at most 256 files and is skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS.",
     sensitive: false,
   },
   CELL_HELPER_TIMINGS: {

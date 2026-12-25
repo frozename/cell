@@ -76,8 +76,8 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    * Per-client content store, default off. When set, sync-plan omits from `need` every file whose
    * digest the same client's store already holds and the node supplies it; uploaded files are
    * stored for the client's later leases. Absent, every transfer is exactly as without it.
-   * Nothing collects unless the embedder calls the store's collect() or sets
-   * `contentCollectIntervalS`.
+   * Nothing collects unless the embedder calls the store's collect(), sets
+   * `contentCollectIntervalS` or opens the store with a size cap.
    */
   readonly contentStore?: ClientContentStore;
   /**
