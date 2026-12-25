@@ -1,16 +1,16 @@
-import type { LeaseRuntimeOptions, LeaseState } from "@cell/executor";
-
-import { LeaseRuntime } from "@cell/executor";
 import { expect, test } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, limits, rejectionReason } from "./harness.js";
-
-const leaseId = "failed-create";
-const REMOVED = `rm\n--force\n--volumes\n--time\n0\ncell-${leaseId}\n`;
-
-type State = Awaited<ReturnType<typeof harness>>;
+import {
+  leaseId,
+  removals,
+  repairEngine,
+  runtime,
+  type State,
+  workspace,
+} from "./failed-create-fixture.js";
+import { cleanup, harness, rejectionReason } from "./harness.js";
 
 /** Makes `podman start` and `podman rm` fail until the hook is removed. */
 async function breakEngine({ root }: State): Promise<void> {
@@ -21,38 +21,6 @@ async function breakEngine({ root }: State): Promise<void> {
       exit 125 ;;
     esac\n`,
   );
-}
-
-async function repairEngine({ root }: State): Promise<void> {
-  await rm(join(root, "podman-hook"));
-}
-
-async function workspace({ root }: State): Promise<string> {
-  const workspaceRoot = join(root, "workspaces", leaseId);
-  await mkdir(workspaceRoot, { recursive: true });
-  return workspaceRoot;
-}
-
-async function removals(path: string): Promise<number> {
-  return (await readFile(path, "utf8").catch(() => "")).split(REMOVED).length - 1;
-}
-
-function runtime({ backend }: State, workspaceRoot: string): LeaseRuntime {
-  return new LeaseRuntime({
-    backend,
-    leaseId,
-    kind: "check",
-    limits,
-    workspaceRoot,
-    workspace: { origin: "fresh" },
-    now: (): number => 0,
-    leaseState: (): LeaseState => ({ state: "active", expiresAt: 10_000 }),
-    nextId: (): string => "plan",
-    publish: (): ReturnType<LeaseRuntimeOptions["publish"]> =>
-      Promise.resolve({ commit: (): boolean => true }),
-    allowedEnv: new Set<string>(),
-    isCredentialValue: (): boolean => false,
-  });
 }
 
 // Kills: a creation whose start and removal both failed leaving its container without a way to
