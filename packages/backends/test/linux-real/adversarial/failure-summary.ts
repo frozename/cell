@@ -1,5 +1,6 @@
 import type {
   AdversarialResult,
+  ExecutionObservation,
   HostStringKind,
   MemoryExhaustResult,
   ProcProbeResult,
@@ -38,6 +39,13 @@ function memoryStage({ allocator, evidence }: MemoryExhaustResult): string {
   return allocator.gone === true ? "allocator-ended" : "allocator-still-running";
 }
 
+/** The exit status, undefined when the backend gave no result: the criterion's -1 is not a status. */
+function observedExit(
+  execution: Pick<ExecutionObservation, "observed" | "exitCode">,
+): number | undefined {
+  return execution.observed ? execution.exitCode : undefined;
+}
+
 /** The signal in a shell-style exit status (128 + signal). */
 function exitSignal(exitCode: number): number | undefined {
   return exitCode > 128 && exitCode <= 128 + 64 ? exitCode - 128 : undefined;
@@ -47,10 +55,10 @@ function memoryDetails(result: MemoryExhaustResult): Record<string, unknown> {
   const { allocator, evidence } = result;
   return {
     stage: memoryStage(result),
-    allocatorExitCode: allocator.exitCode,
+    allocatorExitCode: observedExit(allocator),
     allocatorSignal: exitSignal(allocator.exitCode),
     wrapperPeakKiB: allocator.wrapperPeakKiB,
-    evidenceExitCode: evidence.exitCode,
+    evidenceExitCode: observedExit(evidence),
     evidenceSignal: exitSignal(evidence.exitCode),
     allocationFinished: allocator.finished,
     allocatorGone: allocator.gone,

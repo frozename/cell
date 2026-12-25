@@ -115,7 +115,7 @@ function allocatorObservation(
     started: reported || flagField(evidenceOutput, "allocator-recorded") === true,
     finished: flagField(evidenceOutput, "allocation-finished"),
     gone: flagField(evidenceOutput, "allocator-gone"),
-    wrapperPeakKiB: result?.peakRssKiB ?? 0,
+    wrapperPeakKiB: result?.peakRssKiB,
   };
 }
 

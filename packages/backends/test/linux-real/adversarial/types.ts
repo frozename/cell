@@ -170,8 +170,13 @@ export interface AllocatorObservation extends Omit<ExecutionObservation, "comple
   readonly finished: boolean | undefined;
   /** Read by the evidence exec: the recorded allocator process no longer exists. */
   readonly gone: boolean | undefined;
-  /** Diagnostic: the peak the exec wrapper reported; zero when the wrapper did not outlive the exec. */
-  readonly wrapperPeakKiB: number;
+  /**
+   * Diagnostic: the memory peak the exec wrapper reported, undefined when the exec has no result. A
+   * positive value means that the wrapper outlived the allocator. The backend passes on zero both
+   * when no metrics line arrived and when the wrapper could not read its counters, so zero says
+   * nothing about whether the wrapper lived.
+   */
+  readonly wrapperPeakKiB: number | undefined;
 }
 
 export interface MemoryExhaustResult {

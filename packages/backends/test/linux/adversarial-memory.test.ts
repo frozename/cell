@@ -219,7 +219,7 @@ test.each(stages)("memory report names the stage %s", async (stage, first, secon
 });
 
 // Kills: dropping an unread value from the report, which hid it in past failures, or leaving out
-// the exit status, the signal or whether the exec wrapper outlived the kill.
+// the exit status, the signal or the peak the exec wrapper reported.
 test("memory report prints exit status, signal and every unread value", async () => {
   const { report } = await judge([exec(137, ""), exec(125, "")]);
   expect(report).toMatchObject({
@@ -239,6 +239,40 @@ test("memory report prints exit status, signal and every unread value", async ()
     memoryLimitBytes: LIMIT,
   });
 });
+
+const unobserved: readonly [
+  string,
+  CommandResult | undefined,
+  CommandResult | undefined,
+  object,
+][] = [
+  [
+    "allocator's",
+    undefined,
+    evidence(),
+    { allocatorExitCode: null, allocatorSignal: null, wrapperPeakKiB: null, evidenceExitCode: 0 },
+  ],
+  [
+    "evidence",
+    killed,
+    undefined,
+    {
+      allocatorExitCode: 137,
+      wrapperPeakKiB: LIMIT / 1024,
+      evidenceExitCode: null,
+      evidenceSignal: null,
+    },
+  ],
+];
+
+// Kills: printing a made-up exit status or a zero peak for an exec the backend gave no result for,
+// which reads as a value that was observed.
+test.each(unobserved)(
+  "memory report prints null when the %s exec has no result",
+  async (_name, first, second, expected) => {
+    expect((await judge([first, second])).report).toMatchObject(expected);
+  },
+);
 
 // Kills: copying workload output or a host error into the report instead of fixed names and counts.
 test("memory report carries no workload text and no host error text", async () => {

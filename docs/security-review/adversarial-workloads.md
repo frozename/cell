@@ -40,9 +40,15 @@ failure. `stage` says how far the run got:
 | `allocator-ended`         | the allocator started, did not finish and is gone; expected on every pass |
 
 `allocatorExitCode` and `allocatorSignal` belong to the first exec, `evidenceExitCode` and
-`evidenceSignal` to the second. `wrapperPeakKiB` is zero when the exec's wrapper did not live to
-report, and an `oomKillEvents` above one means that the kernel killed more than the allocator. A
-value that was not read prints as `null`.
+`evidenceSignal` to the second. An exit code is `null` when the backend returned no result for that
+exec, and a signal is `null` whenever the exit code names none. An `oomKillEvents` above one means
+that the kernel killed more than the allocator. A counter or flag that was not read prints as `null`.
+
+`wrapperPeakKiB` is the memory peak that the first exec's wrapper reported. A positive value shows
+that the wrapper outlived the allocator. Zero means only that the backend has no peak to pass on:
+either the wrapper's metrics line never arrived, or the wrapper lived but could not read its
+counters. The backend reports both the same way, so zero does not prove that the wrapper died. It is
+`null` when the backend returned no result for the exec.
 
 An exit code of 137 by itself is not memory evidence. A non-zero network exit is not evidence when
 it is 124 (timeout), 126 or 127 (the probing tool did not run). A missing completion marker or a
