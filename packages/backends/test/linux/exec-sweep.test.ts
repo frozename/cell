@@ -38,15 +38,18 @@ async function leaves(argvLog: string): Promise<string[]> {
 }
 
 type ProcReader = Required<
-  Pick<NonNullable<LinuxBackendInternals["invocationProc"]>, "listProc" | "readText">
+  Pick<
+    NonNullable<LinuxBackendInternals["invocationProc"]>,
+    "listProc" | "ownsProcess" | "readText"
+  >
 >;
 
 /** The shared fixture's reader of the fake /proc and cgroup files under `root`. */
 function fixtureProc(root: string): ProcReader {
-  const { listProc, readText } = invocationProc(root);
-  if (listProc === undefined || readText === undefined)
+  const { listProc, ownsProcess, readText } = invocationProc(root);
+  if (listProc === undefined || ownsProcess === undefined || readText === undefined)
     throw new Error("expected the fixture's proc reader");
-  return { listProc, readText };
+  return { listProc, ownsProcess, readText };
 }
 
 interface CountingProc {
@@ -67,14 +70,15 @@ function countingProc(): CountingProc {
     root: "",
     proc: {
       listProc: async () => await fixtureProc(state.root).listProc(),
-      readText: async (path) => {
+      ownsProcess: async (pid) => await fixtureProc(state.root).ownsProcess(pid),
+      readText: async (path, limit) => {
         const leaf = /\/(invoke-[^/]+)\/cgroup\.events$/.exec(path)?.[1] ?? "";
         counts.set(leaf, (counts.get(leaf) ?? 0) + 1);
         const hold = holds.get(leaf);
         holds.delete(leaf);
         hold?.entered();
         await hold?.gate;
-        return await fixtureProc(state.root).readText(path);
+        return await fixtureProc(state.root).readText(path, limit);
       },
     },
     reads: (leaf) => counts.get(leaf) ?? 0,

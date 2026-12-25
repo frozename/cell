@@ -24,7 +24,10 @@ export interface InvocationCgroupOptions {
   /** Build commands with the same storage roots and environment as the unit. */
   readonly base: (argv: readonly string[]) => CommandRequest;
   readonly run?: (request: CommandRequest) => Promise<CommandResult>;
-  readonly readText?: (path: string) => Promise<string>;
+  /** Reads at most the first `maxBytes` bytes of a kernel text file. */
+  readonly readText?: (path: string, maxBytes: number) => Promise<string>;
+  /** Whether a process runs as the service's own user. */
+  readonly ownsProcess?: (pid: number) => Promise<boolean>;
   readonly listProc?: () => Promise<readonly string[]>;
   /** Names a cgroup's child cgroups; the host's cgroup tree by default. */
   readonly listDir?: ListCgroups;
@@ -41,6 +44,12 @@ export interface InvocationCgroupOptions {
    */
   readonly memoryPeak?: boolean;
 }
+
+/** How the boundary looks at the host's processes and cgroups. */
+export type InvocationProc = Pick<
+  InvocationCgroupOptions,
+  "listDir" | "listProc" | "ownsProcess" | "readText"
+>;
 
 export interface ExecRoot {
   readonly pid: number;
@@ -295,7 +304,7 @@ function populated(text: string): boolean {
 export class InvocationCgroup {
   private readonly base: InvocationCgroupOptions["base"];
   private readonly run: NonNullable<InvocationCgroupOptions["run"]>;
-  private readonly readText: NonNullable<InvocationCgroupOptions["readText"]>;
+  private readonly readText: (path: string) => Promise<string>;
   private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
   private readonly listDir: ListCgroups;
   private readonly clock: ExecClock;
@@ -309,7 +318,8 @@ export class InvocationCgroup {
   constructor(options: InvocationCgroupOptions) {
     this.base = options.base;
     this.run = options.run ?? runPodmanProcess;
-    this.readText = options.readText ?? ((path): Promise<string> => readProcText(path));
+    const read = options.readText ?? readProcText;
+    this.readText = (path): Promise<string> => read(path, Number.MAX_SAFE_INTEGER);
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
     this.listDir = options.listDir ?? childCgroups;
     this.clock = options.clock ?? systemClock;
