@@ -32,10 +32,10 @@ interface SourcedFile {
 /**
  * Stages the files of one batch that the content store offers its own file for, by sharing that
  * file's extents. A clone is only a saving of disk space and writes: the entry's verified bytes
- * are sent with every batch, so whenever a clone cannot be made, or what it staged is not a
- * regular file of its own with the planned size and digest, the staged file is removed and the
- * caller writes the bytes exactly as it does for an entry without a source. The result in the
- * workspace is therefore the same either way.
+ * are sent with every batch, so whenever a clone cannot be made, or what it staged cannot be
+ * shown to be a regular file of its own with the planned size and digest, the staged file is
+ * removed and the caller writes the bytes exactly as it does for an entry without a source. The
+ * result in the workspace is therefore the same either way.
  */
 export class StoreClones {
   /** How many files of the batch were staged by sharing extents. */
@@ -80,7 +80,9 @@ export class StoreClones {
 
   // The staged file is opened without following a link and checked through that one descriptor:
   // a regular file with no other link, the planned size and the planned digest. Its final
-  // metadata goes through the same descriptor, so what is published is what was verified.
+  // metadata goes through the same descriptor, so what is published is what was verified. A
+  // staged file that cannot be opened, read or finished is no better than one that fails a
+  // check: the bytes are in hand, and writing them reports whatever is really wrong.
   private async verified(
     batchFd: number,
     name: string,
@@ -99,6 +101,8 @@ export class StoreClones {
       if ((await this.digest(fd, file.size)) !== file.source.sha256) return false;
       await this.fs.finishFile(fd, file.mode, owner, file.mtime);
       return true;
+    } catch {
+      return false;
     } finally {
       this.fs.closeFd(fd);
     }
