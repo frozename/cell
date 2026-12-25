@@ -317,10 +317,10 @@ An ordinary repository stays far below these limits. An unusually large one meet
 first: a directory with many entries is counted again in every commit that changes it, so 20 commits
 that each change a directory of 50,000 files reach the limit. If names average more than about 39
 bytes, the bytes of the trees run out before their entries. Next come the 512 MiB of distinct
-objects, because the files of `base` count too, and the 256 MiB of bases, if many large files
-change. Git writes delta chains of 50 by default, so a node must not raise `pack.depth` above 250.
+objects, because the files of `base` count too, and the 256 MiB of bases, if changed files are
+large: one file over 256 MiB is enough. Git writes delta chains of 50 by default, so a node must not raise `pack.depth` above 250.
 
-At all limits together the call is estimated to need about 2 GB in the client process, besides
+At all limits together the call is estimated to need about 2.5 GB in the client process, besides
 `body`. The memory of the Git processes it starts is not counted in that.
 
 A delta may name its base by object only if the client holds that object, at the size the delta
