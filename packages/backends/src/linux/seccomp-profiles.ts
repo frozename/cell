@@ -9,10 +9,12 @@ import { confinedIO } from "./dependency-cache.js";
 
 /**
  * The seccomp profiles the backend ships. Each is the default profile of containers/common
- * 0.57.4, resolved for a unit that holds no capability, with further denials; every rule that
- * differs from that baseline says why in its `comment`, and `fixtures/seccomp/NOTICE` lists the
- * changes. Both refuse the kernel keyring and new user namespaces with EPERM. `check-build` also
- * refuses to trace another process or touch its memory; `terminal` keeps that for debuggers.
+ * 0.57.4, resolved for a unit that holds no capability, and allows nothing that baseline
+ * refuses; every rule that differs from it says why in its `comment`, and
+ * `fixtures/seccomp/NOTICE` lists the changes. Both refuse the kernel keyring and new user
+ * namespaces with EPERM: of the keyring calls the baseline allows only keyctl and answers
+ * add_key and request_key with ENOSYS. `check-build` also refuses to trace another process or
+ * touch its memory; `terminal` keeps that for debuggers.
  */
 export type SeccompProfileName = keyof typeof SECCOMP_PROFILE_DOCUMENTS;
 
