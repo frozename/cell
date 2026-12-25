@@ -367,9 +367,18 @@ and closes the lease store in `finally`.
 
 The candidate loop belongs outside `runClient`. The independently versioned
 [llamactl placement profile](embedders/llamactl-placement-v1.md) defines candidate order, down
-marks and retry eligibility around the first execution header byte. Placement is not part of the
-node contract. Never retry a final check result or infer that the child did not run from a
-transport failure.
+marks and retry eligibility around the first execution header byte. `runWithCandidates` in
+`@cell/sdk` implements it as an opt-in helper; nothing in cell calls it. The fleet layer supplies
+the candidates in order, and the function never chooses or sorts them. The embedder supplies:
+
+- `attempt`, which runs one candidate from acquire to release and returns its result or failure.
+  A `RunClientOutcome` alone is not enough to build a failure: it reports `client_error` for both
+  retryable and terminal causes, and does not say whether an execution header byte was sent.
+- The current time and the down marks of earlier invocations. The report returns the updated
+  marks to keep in memory, and in `drifted` the nodes to raise a version drift alert for.
+
+`placement.retryAfterExec` is off unless set. Placement is not part of the node contract. Never
+retry a final check result or infer that the child did not run from a transport failure.
 
 ## Not stable yet
 

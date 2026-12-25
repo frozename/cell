@@ -33,6 +33,18 @@ export * from "./exit.js";
 export { decodeWireJson } from "./json.js";
 
 export { runClient, runClientOutcome, type RunClientOutcome } from "./run-client.js";
+export {
+  type DownMark,
+  type PlacementAttempt,
+  type PlacementCandidate,
+  type PlacementFailure,
+  type PlacementInput,
+  type PlacementOffer,
+  type PlacementOutcome,
+  type PlacementProfile,
+  type PlacementReport,
+  runWithCandidates,
+} from "./run-with-candidates.js";
 export { createTerminalSanitizer, type TerminalSanitizer } from "./terminal-sanitizer.js";
 
 export * from "./version.js";
