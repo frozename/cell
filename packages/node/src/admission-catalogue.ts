@@ -5,6 +5,7 @@ import {
   isFlavour,
   isKindPreemptibility,
   isOfferedKind,
+  NodeGrantSchema,
   type NodeSandboxRefusal,
   type SandboxClass,
   SandboxClassSchema,
@@ -62,6 +63,14 @@ function matchingFlavours(
   );
 }
 
+// The contract publishes its kind-to-flavour table only through the schemas that enforce it. The
+// node grant is the smallest of them; its node and class fields are placeholders.
+function withinKindFlavours({ kind, flavours }: SandboxClass): boolean {
+  return flavours.every(
+    (flavour) => NodeGrantSchema.safeParse({ node: "node", kind, class: "class", flavour }).success,
+  );
+}
+
 export function eligibility(request: AcquireRequest, catalogue: AdmissionCatalogue): Eligibility {
   if (typeof catalogue.enabled !== "boolean" || typeof catalogue.draining !== "boolean") {
     throw new TypeError("Invalid admission catalogue state");
@@ -78,7 +87,11 @@ export function eligibility(request: AcquireRequest, catalogue: AdmissionCatalog
     ({ id, kind }) => id === request.class && kind === request.kind,
   );
   if (candidate === undefined) return { reason: "ClassUnknown" };
-  if (candidate.network.runtime !== "none") return { reason: "KindNotOffered" };
+  // ADR 0003: a class listing a flavour its kind may not run on is refused whole, like a class with
+  // a reserved policy. Dropping that flavour and granting on another would be a substitution.
+  if (candidate.network.runtime !== "none" || !withinKindFlavours(candidate)) {
+    return { reason: "KindNotOffered" };
+  }
   const selectedClass = SandboxClassSchema.parse(candidate);
   const flavours = matchingFlavours(request, catalogue, selectedClass);
   if (flavours.length === 0) return { reason: "FlavourUnavailable" };
