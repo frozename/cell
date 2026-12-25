@@ -65,7 +65,7 @@ export const fix248: MutantSet = {
     {
       id: "248-07",
       file: CGROUP,
-      find: '[ "$current" = "0::$unit" ] || fail "helper: outside the unit cgroup"; printf',
+      find: 'in_unit || fail "helper: outside the unit cgroup"; printf',
       replace: "printf",
       change: "move a helper that is not in the unit cgroup",
       tests: CGROUP_TESTS,

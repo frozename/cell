@@ -54,8 +54,8 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-104",
       file: BOUNDARY,
-      find: "    assertReady();\n    const deadline = systemClock.now() + PLACEMENT_MS;",
-      replace: "    const deadline = systemClock.now() + PLACEMENT_MS;",
+      find: "      assertReady();\n      const deadline = systemClock.now() + PLACEMENT_MS;",
+      replace: "      const deadline = systemClock.now() + PLACEMENT_MS;",
       change: "place after discovery was cancelled",
       tests: BOUNDARY_TESTS,
     },
@@ -70,9 +70,9 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-106",
       file: BOUNDARY,
-      find: "    placement.leaf = leaf;\n    placement.root = root;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;",
+      find: "    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;",
       replace:
-        "    placement.leaf = leaf;\n    placement.root = root;\n    placement.verified = true;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });",
+        "    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    placement.verified = true;\n    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });",
       change: "mark a placement verified before it succeeds",
       tests: BOUNDARY_TESTS,
     },

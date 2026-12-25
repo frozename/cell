@@ -401,7 +401,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-049",
       file: CGROUP,
-      find: '\'read_group "$pid" && [ "$current" = "0::$unit" ] || fail "root: not in the unit cgroup"\',',
+      find: '\'read_group "$pid" && in_unit || fail "root: not in the unit cgroup"\',',
       replace: '\'read_group "$pid" || fail "root: not in the unit cgroup"\',',
       change: "place a root that is not in the unit cgroup",
       tests: CGROUP_TESTS,
@@ -441,7 +441,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-054",
       file: CGROUP,
-      find: 'then printf "%s\\\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
+      find: 'then printf "%s\\\\n" "$pid" > "/sys/fs/cgroup$origin/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
       replace: 'then :; fi; fail "root: replaced after the move"; fi',
       change: "leave a reused PID in the leaf",
       tests: CGROUP_TESTS,

@@ -710,6 +710,26 @@ function heldWrites(cgroups: FakeCgroups): ReturnType<typeof Promise.withResolve
   return writes;
 }
 
+// Kills: checking the lease only before the wait for the unit's turn, so a write that waited behind
+// the delegating one still places an invocation whose lease was superseded meanwhile.
+test("a lease superseded while its write waits for the turn is never placed", async () => {
+  const { boundary, cgroups } = setup();
+  const writes = heldWrites(cgroups);
+  let superseded = false;
+  const assertCurrent = (): void => {
+    if (superseded) throw new Error("lease superseded");
+  };
+  const first = boundary.place(placeArgs(placement()));
+  const waiting = placeArgs(placement({ leafName: "inv-second" }), { assertCurrent });
+  const second = boundary.place(waiting);
+  expect(await settledWithin(second, 20)).toBe(false);
+  superseded = true;
+  for (const write of writes) write.resolve(undefined);
+  await first;
+  expect(await placeFailure(second)).toBe("lease superseded");
+  expect(cgroups.calls.place).toBe(1);
+});
+
 // Kills: queueing every placement write behind the one before it for the life of the unit. A
 // burst of simultaneous invocations is then placed one at a time, and the roots at the back of
 // the queue wait in their start gate until it expires.
