@@ -107,7 +107,9 @@ function chainBytes(length: number): number {
   return (length + 1) * BLOCK + (length * (length + 1)) / 2;
 }
 
-async function honestBundle(fixture: Fixture): Promise<{ head: string; body: Uint8Array }> {
+type HonestBundle = { readonly head: string; readonly body: Uint8Array };
+
+async function honestBundle(fixture: Fixture): Promise<HonestBundle> {
   const head = await commitFile(fixture, ["src", "ok"]);
   return { head, body: await bundle(fixture, head) };
 }
@@ -120,8 +122,9 @@ async function storedObjects(client: string): Promise<string> {
 async function applyExtras(
   fixture: Fixture,
   extras: readonly PackObject[],
+  honest?: HonestBundle,
 ): Promise<{ result: WriteBackResult; head: string; bytes: number }> {
-  const { head, body } = await honestBundle(fixture);
+  const { head, body } = honest ?? (await honestBundle(fixture));
   const large = withObjects(body, extras);
   const reply = bundleReply(fixture.base, head, large.byteLength);
   const result = await apply(fixture.client, reply, large);
@@ -172,7 +175,9 @@ test.each([0, 1])(
     await inTemp(async (dir) => {
       const fixture = await repositories(dir);
       const { client, lease, base } = fixture;
-      const { head } = await honestBundle(fixture);
+      // Bundled once: a second commit made in another second would have another name.
+      const honest = await honestBundle(fixture);
+      const { head } = honest;
       const listed = await git(
         lease,
         "rev-list",
@@ -186,10 +191,10 @@ test.each([0, 1])(
         ["cat-file", "--batch-check=%(objectsize)"],
         new TextEncoder().encode(listed + "\n"),
       );
-      const honest = sizes.toString().trim().split("\n").map(Number);
-      const used = honest.reduce((total, size) => total + size, chainBytes(62));
+      const known = sizes.toString().trim().split("\n").map(Number);
+      const used = known.reduce((total, size) => total + size, chainBytes(62));
       const padding = { data: new Uint8Array(MAX_TRANSFER_BYTES - used + excess) };
-      const { result } = await applyExtras(fixture, [...chain(62), padding]);
+      const { result } = await applyExtras(fixture, [...chain(62), padding], honest);
       expect(result).toEqual(
         excess === 0
           ? { outcome: "applied", ref: REF, head }
@@ -216,14 +221,21 @@ test.each([10, 16 * MIB + 1])("refuses a 16 MiB object declared as %d bytes", as
 test.each([
   ["result", { from: BLOCK, to: 5, copy: BLOCK }],
   ["base", { from: 5, to: 6, copy: 5 }],
-])("stores nothing when a delta understates its %s", async (_, lie) => {
+])("stores no object when a delta understates its %s", async (_, lie) => {
   await inTemp(async (dir) => {
     const fixture = await repositories(dir);
-    const before = await storedObjects(fixture.client);
+    const { client } = fixture;
+    const objects = await storedObjects(client);
+    const files = await objectFiles(client);
     const extras = [{ data: new Uint8Array(BLOCK) }, { base: 0, data: delta(lie) }];
     const { result } = await applyExtras(fixture, extras);
     expect(result).toEqual({ outcome: "rejected", reason: "integrity" });
-    expect(await storedObjects(fixture.client)).toEqual(before);
+    expect(await storedObjects(client)).toEqual(objects);
+    // The aborted import may leave Git's own temporary pack, and nothing that a prune would keep.
+    const left = (await objectFiles(client)).filter((name) => !files.includes(name));
+    expect(left.filter((name) => !/^pack\/tmp_pack_\w+$/.test(name))).toEqual([]);
+    await git(client, "prune", "--expire=now");
+    expect(await objectFiles(client)).toEqual(files);
   });
 });
 
