@@ -144,18 +144,22 @@ const DENIED = {
   unshare_files: "ok",
 };
 
-// Kills: turning the profile on for a backend that was not given the option: with it off a unit
-// carries no seccomp option, so the host's default profile applies and the keyring calls the
-// shipped profiles refuse are still not refused.
+// Kills: turning the profile on for a backend that was not given the option. With it off a unit
+// carries no seccomp option and runs under the host's default profile, which on the CI host is
+// the baseline the shipped profiles derive from: keyctl works, and add_key and request_key get
+// that profile's ENOSYS. Of the three keyring calls the option therefore takes away only keyctl;
+// for the other two it changes the errno.
 test("with the option off a lease keeps the host's default profile", async () => {
   const lease = "seccomp-off";
   try {
     await plain.startLease(lease, "check");
     expect((await recorded(lease)).securityOpt).toEqual(["no-new-privileges"]);
-    const observed = await syscalls(plain, lease);
-    expect(observed["keyctl"]).not.toBe(EPERM);
-    expect(observed["add_key"]).not.toBe(EPERM);
-    expect(observed["clone_plain"]).toBe("ok");
+    expect(await syscalls(plain, lease)).toMatchObject({
+      keyctl: "ok",
+      add_key: ENOSYS,
+      request_key: ENOSYS,
+      clone_plain: "ok",
+    });
   } finally {
     await plain.cleanup();
     plain.leases.clear();

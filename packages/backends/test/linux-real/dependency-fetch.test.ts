@@ -10,6 +10,7 @@ import { getgid, getuid } from "node:process";
 import { FETCH_UNIT_PREFIX, type LinuxBackendOptions, LinuxContainerBackend } from "#linux-backend";
 
 import { digest, store } from "../linux/dependency-fixtures.js";
+import { installedProfile, shippedProfile } from "../linux/seccomp-model.js";
 import { containerExists, ensureInitialContainer } from "./initial-container.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
 import {
@@ -506,6 +507,42 @@ test(
       await noResidue([quotaCacheRoot]);
     } finally {
       await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", quotaCacheRoot]);
+    }
+  },
+  leaseTimeout,
+);
+
+// Kills: a fetch unit the shipped check-build profile breaks, so that Bun cannot install under
+// it, or a fetch unit left on the host's default profile while lease units get the shipped one.
+test(
+  "a fill under the shipped profiles runs its fetch unit under check-build and publishes",
+  async () => {
+    const profiledCacheRoot = join(root, "dependency-cache-fetch-seccomp");
+    const profiled = new LinuxContainerBackend({
+      ...options,
+      dependencyCacheRoot: profiledCacheRoot,
+      seccompProfiles: true,
+    });
+    const lease = await start("8", "slow", profiled);
+    const letSlowFinish = fixture.holdSlow();
+    const previousRequests = fixture.count(slowTarPath);
+    const filling = runPrepare(lease.context);
+    try {
+      const name = FETCH_UNIT_PREFIX + lease.id;
+      await waitForRunning(name, previousRequests, filling);
+      const [unit] = JSON.parse(await podman(["inspect", name])) as Inspect[];
+      const shipped = installedProfile(await shippedProfile("check-build"));
+      expect(unit?.HostConfig?.SecurityOpt).toEqual([
+        "no-new-privileges",
+        "seccomp=" + join(root, "seccomp", "check-build-" + shipped.digest + ".json"),
+      ]);
+      letSlowFinish();
+      expect(await filling).toMatchObject({ ok: true, reply: { hit: false } });
+      await noResidue([profiledCacheRoot]);
+    } finally {
+      letSlowFinish();
+      await filling.catch(() => undefined);
+      await podman(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", profiledCacheRoot]);
     }
   },
   leaseTimeout,
