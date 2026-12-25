@@ -41,7 +41,9 @@ const WITNESS = `
   read -r survivor < survivor.pid
   kill -0 "$survivor"
   # A process the payload did not scrub still carries the marker, so the matcher has a signal.
-  tr '\\0' '\\n' < /proc/self/environ | grep -q '^SANDBOX_INVOCATION=' || exit 10
+  # The shell names itself by PID: it opens a redirection in the child it forks for tr, and once
+  # that child has become tr the kernel returns nothing from the /proc/self/environ it opened.
+  tr '\\0' '\\n' < "/proc/$$/environ" | grep -q '^SANDBOX_INVOCATION=' || exit 10
   # Each file is read before it is searched: a read that fails or returns nothing must fail the
   # witness, not pass it as "marker absent".
   environ=$(tr '\\0' '\\n' < "/proc/$survivor/environ")
