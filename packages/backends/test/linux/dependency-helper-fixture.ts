@@ -63,8 +63,10 @@ export function portableDependencyFilesystem(
       const fd = fs.childDirectory(parent, name);
       if (fd === undefined) {
         // A concurrent discard moved the entry after the refusal. Asking again gets the answer
-        // podman unshare gets at once, a missing entry, instead of the refusal that went stale.
-        move(parent, name, destination, leaf);
+        // podman unshare gets at once, instead of the refusal that went stale: a missing entry,
+        // or the move of a read-only entry published at the name since. Only the override can
+        // make that move, so the bare rename here would fail it with a second refusal.
+        fs.moveEntry(parent, name, destination, leaf);
         return;
       }
       // Unlike podman unshare, this fixture has no DAC override for a read-only source directory.
