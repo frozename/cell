@@ -576,6 +576,42 @@ test("leaves entries intact when a directory exceeds the remaining removal budge
   );
 });
 
+// Kills: reopening the path to every entry of a planned subtree, which opens a number of directories
+// quadratic in its depth.
+test("removes a planned subtree with a number of opens linear in its depth", async () => {
+  await withInspector(
+    async ({ applier, inspect, workspace }) => {
+      const levels = 60;
+      const deepest = join(workspace, ...Array<string>(levels).fill("d"));
+      await mkdir(deepest, { recursive: true });
+      await writeFile(join(deepest, "file"), "x");
+      const paths = (await inspect(active(), [])).map(({ path }) => path);
+      expect(paths).toHaveLength(levels + 1);
+      await applier.removeEntries(paths);
+      expect(await readdir(workspace)).toEqual([]);
+      const counts = JSON.parse(
+        await readFile(join(dirname(workspace), "removal-directories"), "utf8"),
+      ) as { opened: number };
+      expect(counts.opened).toBeLessThan(2 * levels);
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-count' },
+  );
+});
+
+// Kills: counting the planned entries of a removed directory against the budget of unplanned ones.
+test("planned entries inside a removed directory leave the removal budget alone", async () => {
+  await withInspector(
+    async ({ applier, workspace }) => {
+      const names = ["a", "b", "c"];
+      await mkdir(join(workspace, "stale"));
+      for (const name of names) await writeFile(join(workspace, "stale", name), name);
+      await applier.removeEntries(["stale", ...names.map((name) => `stale/${name}`)]);
+      expect(await readdir(workspace)).toEqual([]);
+    },
+    { workspaceHelperScript: 'set -- "$@" removal-cap' },
+  );
+});
+
 // Kills: opendir-not-closed.
 test("closes every directory stream before recursing", async () => {
   await withInspector(
