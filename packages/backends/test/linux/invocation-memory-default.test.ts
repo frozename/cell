@@ -169,7 +169,8 @@ test("with invocationMemoryPeak only the probe and a whole-unit stop launch more
   try {
     expect(await verbLaunches(state)).toEqual({
       ...DEFAULT_LAUNCHES,
-      probe: { ...DEFAULT_LAUNCHES.probe, exec: 11 },
+      // The exec in the delegated unit, its placement write and the removal of its leaf.
+      probe: { ...DEFAULT_LAUNCHES.probe, exec: 11, unshare: 6 },
       reap: { ...DEFAULT_LAUNCHES.reap, unshare: 1 },
     });
   } finally {

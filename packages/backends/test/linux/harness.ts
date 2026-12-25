@@ -523,7 +523,7 @@ case "$1" in
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     ${invocationGate(root)}
-    case "$*" in *cell-probe-boundary*) printf invocation-ready; exit 0 ;; esac
+    case "$*" in *cell-probe-*) printf invocation-ready; exit 0 ;; esac
     if [ -f '${root}/exec-fail' ]; then exit 1; fi
     case "$*" in
       *stream-output*)

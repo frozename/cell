@@ -29,6 +29,15 @@ export const FORGE_METRICS = "forge-metrics";
  * a placement the fake fails never lands.
  */
 export const PLACEMENT_WAIT = "placement-wait";
+/**
+ * While this file exists under the root, the unit's cgroup has no `memory.peak`, as on a kernel
+ * before 5.19: no placement write delegates the unit, and no leaf gets a memory counter.
+ */
+export const NO_MEMORY_PEAK = "no-memory-peak";
+/** While this file exists under the root, the kernel refuses every write that delegates a unit. */
+export const REFUSE_DELEGATION = "refuse-delegation";
+/** Exists under the root, holding the unit's `cgroup.subtree_control`, while the unit is delegated. */
+const UNIT_SUBTREE_CONTROL = "unit-subtree-control";
 
 export function invocationProc(root: string): NonNullable<LinuxBackendInternals["invocationProc"]> {
   const dir = join(root, "invocation-proc");
@@ -40,6 +49,13 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
         return (await setting.exists()) ? await setting.text() : "1\n";
       }
       if (path === `/proc/${initPid}/cgroup`) return `0::${unit}\n`;
+      if (path === `${scope}/cgroup.subtree_control`)
+        return await readFile(join(root, UNIT_SUBTREE_CONTROL), "utf8").catch(() => "\n");
+      if (path === `${scope}/memory.peak`) {
+        if (await Bun.file(join(root, NO_MEMORY_PEAK)).exists())
+          throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+        return "0\n";
+      }
       // Only read once the unit is stopped, when its cgroup can briefly outlive its processes.
       if (path === `${scope}/cgroup.events`) return "populated 0\n";
       if (path.startsWith(`${scope}/`)) {
@@ -103,13 +119,20 @@ export function invocationManagement(root: string, kill: string): string {
           if [ -f '${root}/fail-placement' ]; then exit 1; fi
           /bin/mkdir "$dir" || exit 1
           printf 'populated 1\\n' > "$dir/events"
+          # The write's last argument asks it to delegate the unit; a leaf of a delegated unit
+          # has a memory counter.
+          if [ -n "\${12}" ] && [ ! -f '${root}/${NO_MEMORY_PEAK}' ] && [ ! -f '${root}/${REFUSE_DELEGATION}' ]; then
+            printf 'memory\\n' > '${root}/${UNIT_SUBTREE_CONTROL}'
+          fi
           [ ! -f '${root}/${LEAF_CPU_STAT}' ] || /bin/cp '${root}/${LEAF_CPU_STAT}' "$dir/cpu.stat"
-          [ ! -f '${root}/${LEAF_MEMORY_PEAK}' ] || /bin/cp '${root}/${LEAF_MEMORY_PEAK}' "$dir/memory.peak"
+          if [ -f '${root}/${LEAF_MEMORY_PEAK}' ]; then /bin/cp '${root}/${LEAF_MEMORY_PEAK}' "$dir/memory.peak"
+          elif [ -f '${root}/${UNIT_SUBTREE_CONTROL}' ]; then printf '1048576\\n' > "$dir/memory.peak"; fi
           printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
           : > "$dir/placed"
           while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
           exit 0 ;;
         "cd -- "*)
+          [ -z "$8" ] || /bin/rm -f -- '${root}/${UNIT_SUBTREE_CONTROL}'
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
             /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" "$dir/memory.peak" && /bin/rmdir -- "$dir" || exit 1

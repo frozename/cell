@@ -14,6 +14,7 @@ import {
   FORGE_METRICS,
   LEAF_CPU_STAT,
   LEAF_MEMORY_PEAK,
+  NO_MEMORY_PEAK,
   PLACEMENT_WAIT,
 } from "./invocation-fixture.js";
 
@@ -129,6 +130,7 @@ test("a placed exec whose cgroup counters are unreadable reports neither figure"
   try {
     await open(state);
     await writeFile(join(state.root, FORGE_METRICS), "");
+    await writeFile(join(state.root, NO_MEMORY_PEAK), "");
     const result = await state.backend.spawnIn(args);
     expect(result.code).toBe(0);
     expect({ cpuS: result.cpuS, peakRssKiB: result.peakRssKiB }).toEqual({
@@ -147,6 +149,7 @@ test("a placed exec whose leaf has no memory.peak reports no peak and still its 
   try {
     await open(state);
     await writeFile(join(state.root, FORGE_METRICS), "");
+    await writeFile(join(state.root, NO_MEMORY_PEAK), "");
     await leafCpu(state);
     const result = await state.backend.spawnIn(args);
     expect(result.code).toBe(0);

@@ -32,6 +32,8 @@ interface UnitCase {
   readonly lateMember?: number;
   /** A PID the unit still lists although its process now lives elsewhere. */
   readonly staleMember?: number;
+  /** Whether the unit cgroup has a `memory.peak`; a kernel before 5.19 gives it none. */
+  readonly peak?: boolean;
 }
 
 interface UnitOutcome {
@@ -69,6 +71,7 @@ async function runWriter(options: UnitCase = {}): Promise<UnitOutcome> {
     }
     await writeFile(`${unit}/cgroup.controllers`, `${options.controllers ?? "cpu memory pids"}\n`);
     await writeFile(`${unit}/cgroup.subtree_control`, `${options.subtree ?? ""}\n`);
+    if (options.peak !== false) await writeFile(`${unit}/memory.peak`, "0\n");
     await writeFile(`${unit}/cgroup.procs`, members.map((pid) => `${String(pid)}\n`).join(""));
     const shell = `
       base=$1; refusals=$2; late=$3; shift 3
@@ -114,7 +117,7 @@ async function runWriter(options: UnitCase = {}): Promise<UnitOutcome> {
       code,
       log: log.split("\n").filter((line) => line !== ""),
       subtree: (await Bun.file(`${unit}/cgroup.subtree_control`).text()).trim(),
-      children: (await readdir(unit)).filter((name) => !name.startsWith("cgroup.")).sort(),
+      children: (await readdir(unit)).filter((name) => !/^(?:cgroup|memory)\./.test(name)).sort(),
     };
   } finally {
     await rm(base, { recursive: true, force: true });
@@ -153,6 +156,14 @@ test("a delegating write leaves an already delegated unit as it is", async () =>
 // where no leaf could gain a memory counter from the move.
 test("a unit without the memory controller is not restructured", async () => {
   const outcome = await runWriter({ controllers: "cpu pids" });
+  expect(outcome).toEqual({ code: 0, log: [root], subtree: "", children: [leaf.leafName] });
+});
+
+// Kills: restructuring a unit on a kernel that has the memory controller but no memory.peak (5.14
+// to 5.18). No leaf there could report a peak, so the unit would pay for the move, the turn and
+// a memory cgroup per invocation and gain nothing.
+test("a unit whose cgroup has no memory.peak is not restructured", async () => {
+  const outcome = await runWriter({ peak: false });
   expect(outcome).toEqual({ code: 0, log: [root], subtree: "", children: [leaf.leafName] });
 });
 

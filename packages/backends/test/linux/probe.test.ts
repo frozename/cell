@@ -5,10 +5,25 @@ import { join } from "node:path";
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
 
 import { cleanup, harness, image, limits } from "./harness.js";
-import { PLACEMENT_WAIT } from "./invocation-fixture.js";
+import {
+  LEAF_MEMORY_PEAK,
+  NO_MEMORY_PEAK,
+  PLACEMENT_WAIT,
+  REFUSE_DELEGATION,
+} from "./invocation-fixture.js";
 
 const PROBE_EXEC = "cell-probe-boundary";
-const DELEGATED_EXEC = ": cell-probe-delegated";
+const DELEGATED_EXEC = "cell-probe-delegated";
+const FAILED: CommandResult = {
+  code: 1,
+  stdout: new Uint8Array(),
+  stderr: new Uint8Array(),
+  timedOut: false,
+  outputLimitReached: false,
+  streamsClosedByBound: false,
+  cpuS: 0,
+  peakRssKiB: 0,
+};
 
 // Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
 test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
@@ -256,21 +271,27 @@ async function leaseExec(state: State): Promise<number> {
 }
 
 /**
- * A runner that records whether each placement write was told to delegate its unit, and patches
- * the result of the probe's exec after the delegation while `failing` holds one.
+ * A runner that records whether each placement write was told to delegate its unit, patches the
+ * result of the probe's exec in the delegated unit while `failing` holds one, and fails the
+ * placement write `failing.write` counts to without running it.
  */
-function delegationRun(failing: { exec?: Partial<CommandResult> }): {
+function delegationRun(failing: { exec?: Partial<CommandResult>; write?: number }): {
   readonly delegations: (string | undefined)[];
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 } {
   const delegations: (string | undefined)[] = [];
   const run = async (request: CommandRequest): Promise<CommandResult> => {
-    if (isPlacementWrite(request.argv)) delegations.push(request.argv.at(-1));
+    if (isPlacementWrite(request.argv)) {
+      delegations.push(request.argv.at(-1));
+      if (delegations.length === failing.write) return FAILED;
+    }
     const result = await runPodmanProcess(request);
     return request.argv.includes(DELEGATED_EXEC) ? { ...result, ...failing.exec } : result;
   };
   return { delegations, run };
 }
+
+const UNAVAILABLE = "rootless Podman with cgroup v2; invocation memory peak unavailable: ";
 
 // Kills: a probe that delegates its unit, or runs the exec that checks a delegated unit, for a
 // backend that did not opt in to the leaf's memory peak.
@@ -280,14 +301,14 @@ test("by default the probe neither delegates its unit nor runs an exec after its
   try {
     expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
     expect(delegations).toEqual([""]);
-    expect(await readFile(state.argvLog, "utf8")).not.toContain("cell-probe-delegated");
+    expect(await readFile(state.argvLog, "utf8")).not.toContain(DELEGATED_EXEC);
   } finally {
     await cleanup(state.root);
   }
 });
 
 // Kills: giving up the whole invocation boundary, or still delegating lease units, on a host whose
-// runtime cannot start an exec in a unit whose cgroup a placement delegated. Only the memory
+// runtime cannot complete an exec in a unit whose cgroup a placement delegated. Only the memory
 // reading has to go there: a lease's commands stay gated, with their proven stop and own CPU figure.
 test.each([
   ["fails", { code: 126 }],
@@ -300,17 +321,71 @@ test.each([
     try {
       const probe = await state.backend.probe();
       expect(probe.available).toBe(true);
-      expect(probe.detail).toBe(
-        "rootless Podman with cgroup v2; invocation memory peak unavailable: exec after cgroup delegation did not complete",
-      );
+      expect(probe.detail).toBe(`${UNAVAILABLE}exec after cgroup delegation did not complete`);
       expect(await leaseExec(state)).toBe(0);
-      // The probe's own write tries the delegation; the lease's write is gated but does not.
-      expect(delegations).toEqual(["1", ""]);
+      // The probe's first write delegates and its second is placed beside it; the lease's write
+      // is gated but delegates nothing.
+      expect(delegations).toEqual(["1", "", ""]);
     } finally {
       await cleanup(state.root);
     }
   },
 );
+
+// Kills: a check that only sees the exec after the delegation start and exit. The placement write
+// refuses a root outside the unit cgroup and its home, so on a runtime that starts such an exec
+// anywhere else every command after a lease's first would fail to place.
+test("a host whose exec after the delegation cannot be placed leaves units undelegated", async () => {
+  const { delegations, run } = delegationRun({ write: 2 });
+  const state = await harness({ ...optIn, gateFromProbe: true, internals: { run } });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.detail).toBe(`${UNAVAILABLE}exec after cgroup delegation was not placed`);
+    expect(await leaseExec(state)).toBe(0);
+    expect(delegations).toEqual(["1", "", ""]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: passing the check when the probe's own unit was never delegated, where the exec after
+// its gated one proves nothing about a delegated unit; running that exec there anyway; or
+// delegating lease units on a kernel whose cgroups have no memory.peak, which would restructure
+// every unit for a reading no leaf can give.
+test.each([
+  [NO_MEMORY_PEAK, "unit cgroup has no memory.peak"],
+  [REFUSE_DELEGATION, "unit cgroup could not be delegated"],
+] as const)("a host with %s leaves units undelegated without a further exec", async (flag, why) => {
+  const { delegations, run } = delegationRun({});
+  const state = await harness({ ...optIn, gateFromProbe: true, internals: { run } });
+  try {
+    await writeFile(join(state.root, flag), "");
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(true);
+    expect(probe.detail).toBe(`${UNAVAILABLE}${why}`);
+    expect(await readFile(state.argvLog, "utf8")).not.toContain(DELEGATED_EXEC);
+    expect(await leaseExec(state)).toBe(0);
+    expect(delegations).toEqual(["1", ""]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: delegating lease units on a host where the leaf of an exec placed in a delegated unit
+// still gives the host no memory peak to read.
+test("a host whose invocation cgroup reports no memory peak leaves units undelegated", async () => {
+  const { delegations, run } = delegationRun({});
+  const state = await harness({ ...optIn, gateFromProbe: true, internals: { run } });
+  try {
+    await writeFile(join(state.root, LEAF_MEMORY_PEAK), "unknown\n");
+    const probe = await state.backend.probe();
+    expect(probe.detail).toBe(`${UNAVAILABLE}invocation cgroup reported no memory peak`);
+    expect(await leaseExec(state)).toBe(0);
+    expect(delegations).toEqual(["1", "", ""]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
 
 // Kills: leaving units undelegated after a later probe whose exec in the delegated unit completes,
 // so one transient failure costs every later invocation its memory reading until the node restarts;
@@ -326,7 +401,8 @@ test("a later probe whose exec after the delegation completes delegates units ag
     await rm(join(state.root, "workspaces", "probe-fake-probe"), { recursive: true });
     expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
     expect(await leaseExec(state)).toBe(0);
-    expect(delegations).toEqual(["1", "1", "1"]);
+    // Each probe delegates its own unit and places a second exec there; then the lease's.
+    expect(delegations).toEqual(["1", "", "1", "", "1"]);
   } finally {
     await cleanup(state.root);
   }
