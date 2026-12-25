@@ -5,7 +5,7 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncUnavailable } from "@cell/executor";
+import { SyncQuota, SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -25,7 +25,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { batchExit, frameLength, publicationPermitByte } from "#linux-workspace-protocol";
+import {
+  batchExit,
+  batchHeader,
+  frameLength,
+  maxHeaderBytes,
+  parseBatch,
+  publicationPermitByte,
+  workspaceUpload,
+} from "#linux-workspace-protocol";
 
 import { cleanup, failure, harness, limits } from "./harness.js";
 
@@ -371,6 +379,72 @@ test("only offered files with a well-formed source carry one to the helper", asy
     await cleanup(state.root);
   }
 });
+
+/** Which entries of a header, read as the helper reads it, carry a source. */
+function carried(frame: Uint8Array): boolean[] {
+  const header: unknown = JSON.parse(new TextDecoder().decode(frame));
+  return parseBatch(header).install.map(
+    (entry) => entry.type === "file" && entry.source !== undefined,
+  );
+}
+
+// Kills: refusing a batch as over quota for the store paths its header carries when the same
+// batch fits without them, sending a header past the cap, or leaving out a source that fits.
+test("sources are carried only while the batch header stays within its cap", () => {
+  const entries = ["a", "b", "c", "d"].map((path) => file(path, "first"));
+  const remaining = (): { entries: number; bytes: number } => ({ entries: 8, bytes: 64 });
+  const source = { file: `/store/${sha("first")}`, sha256: sha("first") };
+  const { supplied } = offer({});
+  const sources = new Map(entries.map(({ path }) => [path, source]));
+  const offered = workspaceUpload([], entries, remaining, { ...supplied, sources });
+  const plain = batchHeader(workspaceUpload([], entries, remaining), []);
+  const whole = batchHeader(offered, []);
+  const each = (whole.length - plain.length) / entries.length;
+  expect(carried(whole)).toEqual([true, true, true, true]);
+  const two = batchHeader(offered, [], plain.length + 2 * each);
+  expect([two.length, carried(two)]).toEqual([plain.length + 2 * each, [true, true, false, false]]);
+  expect(carried(batchHeader(offered, [], plain.length + 2 * each - 1))).toEqual([
+    true,
+    false,
+    false,
+    false,
+  ]);
+  // With room for none, the header is byte for byte the one the batch has without an offer.
+  expect(batchHeader(offered, [], plain.length)).toEqual(plain);
+  // A batch too large without sources is refused the same with them.
+  expect(() => batchHeader(offered, [], plain.length - 1)).toThrow(SyncQuota);
+  expect(() => batchHeader(workspaceUpload([], entries, remaining), [], plain.length - 1)).toThrow(
+    SyncQuota,
+  );
+});
+
+// Kills: applying the header cap to what the offer adds, so that turning the option on fails a
+// sync as over quota that succeeds with it off. The store paths here are longer than the cap
+// allows together, and the entries are few and small enough to fit many times over without them.
+test(
+  "a batch whose store paths outgrow the header cap is applied, its files copied",
+  async () => {
+    const state = await fixture();
+    try {
+      const count = Math.ceil(maxHeaderBytes / 4000) + 8;
+      const deep = `/${Array.from({ length: 20 }, () => "s".repeat(200)).join("/")}`;
+      const entries = Array.from({ length: count }, (_, n) =>
+        file(`f${String(n).padStart(5, "0")}`, "first"),
+      );
+      const { supplied, reported } = offer({});
+      const sources = new Map(
+        entries.map(({ path }) => [path, { file: `${deep}/${path}`, sha256: sha("first") }]),
+      );
+      await state.applier.installEntries(entries, undefined, { ...supplied, sources });
+      expect(reported).toEqual([0]);
+      expect((await readdir(state.workspace)).sort()).toEqual(entries.map(({ path }) => path));
+      expect(await readFile(join(state.workspace, "f00000"), "utf8")).toBe("first");
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+  { timeout: 120_000 },
+);
 
 function batchFrame(header: unknown, ...rest: Uint8Array[]): Uint8Array {
   const text = Buffer.from(JSON.stringify(header));
