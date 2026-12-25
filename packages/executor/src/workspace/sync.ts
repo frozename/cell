@@ -8,15 +8,20 @@ import type {
   ArchiveEntry,
   ArchiveReader,
   LeaseState,
+  PrepareWorkspacePublication,
   WorkspaceApplier,
   WorkspacePublisher,
 } from "./sync-types.js";
 
 import {
+  type ContentOffer,
   manifestBlobs,
+  NOTHING_SUPPLIED,
+  offerSources,
   planWithContent,
   suppliedBytes,
-  suppliedEntries,
+  type SuppliedFiles,
+  suppliedFiles,
   type WorkspaceContentStore,
 } from "./content.js";
 import { withChangedParents } from "./parent-times.js";
@@ -381,7 +386,7 @@ export class WorkspaceSync {
   private async applyAndPublish(
     plan: Plan,
     entries: readonly ArchiveEntry[],
-    supplied: readonly ArchiveEntry[],
+    supplied: { readonly entries: readonly ArchiveEntry[]; readonly offer: ContentOffer },
     bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
@@ -390,11 +395,13 @@ export class WorkspaceSync {
     const fence = this.mutationFence;
     const install = withChangedParents(
       plan.manifest,
-      supplied.length === 0 ? entries : [...entries, ...supplied].sort(byteOrder),
+      supplied.entries.length === 0 ? entries : [...entries, ...supplied.entries].sort(byteOrder),
       plan.response.remove,
     );
+    // Without an offer the applier is called exactly as before, with no further argument.
+    const offered = supplied.offer.content === undefined ? [] : [supplied.offer.content];
     if (this.applier.applyBatch !== undefined) {
-      await this.applier.applyBatch(plan.response.remove, install, signal, async (active) => {
+      const prepare: PrepareWorkspacePublication = async (active) => {
         const manifest = await this.stageManifest(plan, leaseState, active, fence);
         return {
           admit: (): boolean => this.canPublish(leaseState, active),
@@ -404,12 +411,13 @@ export class WorkspaceSync {
             return Promise.resolve();
           },
         };
-      });
+      };
+      await this.applier.applyBatch(plan.response.remove, install, signal, prepare, ...offered);
       return;
     }
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
-    await this.untilTermination(this.applier.installEntries(install, signal), signal);
+    await this.untilTermination(this.applier.installEntries(install, signal, ...offered), signal);
     const manifest = await this.stageManifest(plan, leaseState, signal, fence);
     this.checkLease(leaseState, signal);
     if (!manifest.commit()) reject();
@@ -421,19 +429,31 @@ export class WorkspaceSync {
     plan: Plan,
     leaseState: () => LeaseState,
     signal: AbortSignal,
-  ): Promise<ArchiveEntry[]> {
+  ): Promise<SuppliedFiles> {
     const { supplied = [], pin } = plan;
-    let entries: ArchiveEntry[];
+    let files: SuppliedFiles;
     try {
-      entries = await this.untilTermination(suppliedEntries(supplied, pin), signal);
-      validateSupplied(plan, entries);
+      files = await this.untilTermination(suppliedFiles(supplied, pin), signal);
+      validateSupplied(plan, files.entries);
     } catch (error) {
       if (error instanceof SyncLeaseInvalid) throw error;
       // The store failed the node, not the client: a fresh plan asks for the bytes instead.
       throw new SyncUnavailable();
     }
     this.checkLease(leaseState, signal);
-    return entries;
+    return files;
+  }
+
+  // Counts for the operator, so a failure to take them must not undo the published snapshot. Told
+  // only once the snapshot is published: a batch that failed placed nothing that stays.
+  private reportPlaced(offer: ContentOffer): void {
+    const placements = offer.placements();
+    if (placements === undefined) return;
+    try {
+      this.content?.placed?.(placements);
+    } catch {
+      return;
+    }
   }
 
   // The store is a transfer saving: a failure here must not undo the published snapshot. Runs in
@@ -536,15 +556,20 @@ export class WorkspaceSync {
     try {
       // Without supplied files nothing is awaited, so the default path is unchanged.
       const supplied =
-        (plan.supplied ?? []).length === 0 ? [] : await this.readSupplied(plan, leaseState, signal);
+        (plan.supplied ?? []).length === 0
+          ? NOTHING_SUPPLIED
+          : await this.readSupplied(plan, leaseState, signal);
+      const offer = offerSources(supplied.sources);
       this.ready = false;
-      await this.applyAndPublish(plan, entries, supplied, bytes, leaseState, signal);
+      const placing = { entries: supplied.entries, offer };
+      await this.applyAndPublish(plan, entries, placing, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
       this.retainPublished(plan.manifest);
+      this.reportPlaced(offer);
       return this.generation;
     } catch (error) {
       try {

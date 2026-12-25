@@ -1,6 +1,6 @@
 import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
-import type { ArchiveEntry } from "./sync-types.js";
+import type { ArchiveEntry, ContentSource, SuppliedContent } from "./sync-types.js";
 
 import { paxTime } from "./parent-times.js";
 
@@ -127,16 +127,70 @@ export function suppliedBytes(supplied: readonly FileEntry[]): number {
   return supplied.reduce((total, { size }) => total + size, 0);
 }
 
-/** Archive entries for the supplied files, read from the plan's pinned blobs. */
-export async function suppliedEntries(
+/** The supplied files of one apply: their entries, and the store files offered for them by path. */
+export interface SuppliedFiles {
+  readonly entries: ArchiveEntry[];
+  readonly sources: ReadonlyMap<string, ContentSource>;
+}
+
+export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], sources: new Map() };
+
+// The lookup is only a saving: the verified bytes are already in hand, so a store that cannot name
+// its file costs that entry its clone and nothing else.
+function sourceOf(pin: ContentPin, sha256: string): string | undefined {
+  try {
+    return pin.source?.(sha256);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Archive entries for the supplied files, read from the plan's pinned blobs, and the store's own
+ * file for each blob it offers. Every entry carries its verified bytes whether or not a file is
+ * offered, so an applier that does not clone installs exactly what it would without the offer.
+ */
+export async function suppliedFiles(
   supplied: readonly FileEntry[],
   pin: ContentPin | undefined,
-): Promise<ArchiveEntry[]> {
-  if (pin === undefined) return [];
+): Promise<SuppliedFiles> {
+  if (pin === undefined) return NOTHING_SUPPLIED;
   const entries: ArchiveEntry[] = [];
+  const sources = new Map<string, ContentSource>();
   for (const { path, size, mtime, mode, sha256 } of supplied) {
     const data = await pin.read(sha256);
     entries.push({ path, type: "file", size, mtime: paxTime(mtime), mode, data, sparse: false });
+    const file = sourceOf(pin, sha256);
+    if (typeof file === "string") sources.set(path, { file, sha256 });
   }
-  return entries;
+  return { entries, sources };
+}
+
+/** The store files offered to an applier for one apply, and how it said it placed them. */
+export interface ContentOffer {
+  /** What the applier is passed; undefined when the store offers no file. */
+  readonly content: SuppliedContent | undefined;
+  /**
+   * How the offered files were placed; undefined when none was offered. A file counts as shared
+   * only if the applier reported it, and never more files than were offered.
+   */
+  placements(): ContentPlacements | undefined;
+}
+
+export function offerSources(sources: ReadonlyMap<string, ContentSource>): ContentOffer {
+  if (sources.size === 0) return { content: undefined, placements: () => undefined };
+  let reported = 0;
+  return {
+    content: {
+      sources,
+      placed(reflinked): void {
+        reported = reflinked;
+      },
+    },
+    placements(): ContentPlacements {
+      const reflink =
+        Number.isSafeInteger(reported) && reported > 0 ? Math.min(reported, sources.size) : 0;
+      return { reflink, copy: sources.size - reflink };
+    },
+  };
 }
