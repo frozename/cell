@@ -189,13 +189,19 @@ function dependencyView(options: ExecOptions): ActionDependencyView | null | und
   }
 }
 
+// A preparer may throw while it does not know its platform: the Linux one learns the image's
+// architecture from the lease's first prepare. The run is then not cached.
 function platformAgrees(options: ExecOptions, toolchain: ActionToolchain): boolean {
-  const platform = options.unit.dependencies?.platform;
-  return (
-    platform?.imageDigest === toolchain.imageDigest &&
-    platform.os === toolchain.os &&
-    platform.arch === toolchain.arch
-  );
+  try {
+    const platform = options.unit.dependencies?.platform;
+    return (
+      platform?.imageDigest === toolchain.imageDigest &&
+      platform.os === toolchain.os &&
+      platform.arch === toolchain.arch
+    );
+  } catch {
+    return false;
+  }
 }
 
 // A dependency view is bind-mounted read-only on node_modules at the workspace root and in each

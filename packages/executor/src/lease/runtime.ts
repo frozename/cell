@@ -24,6 +24,7 @@ import type { TupleLocks } from "../prepare/locks.js";
 import type { DependencyCacheStore, PrepareNetwork } from "../prepare/types.js";
 
 import { type IsolationBackend, needsRetirement } from "../backend.js";
+import { type CheckCacheOptions, runCachedCheck } from "../exec/check-cache.js";
 import { systemClock } from "../exec/clock.js";
 import { execErrors, runStructuredExec } from "../exec/core.js";
 import { derivePrepareNamespace } from "../prepare/cache-key.js";
@@ -70,6 +71,11 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
   readonly onRetire?: (reason: string) => void;
   /** Opt-in per-client content store for FindMissing-style sync planning; absent means off. */
   readonly content?: WorkspaceContentStore;
+  /**
+   * Opt-in result cache for a check lease's execs; absent means off, and any other kind ignores
+   * it. Its scope must be the lease's client.
+   */
+  readonly checkCache?: CheckCacheOptions;
   readonly dependencyCache?: {
     readonly client: string;
     readonly store: DependencyCacheStore;
@@ -114,6 +120,17 @@ function syncError(error: unknown): DataPlaneError {
 
 function permitsSync(kind: IsolationLeaseOptions["kind"]): boolean {
   return kind === "check" || kind === "build" || kind === "eval" || kind === "macos-ui";
+}
+
+/** What the check cache keys on beside the request: the unit's platform, views and inspector. */
+function cacheInputs({
+  dependencies,
+  workspaceApplier,
+}: IsolationUnit): Pick<IsolationUnit, "dependencies" | "workspaceApplier"> {
+  return {
+    ...(dependencies === undefined ? {} : { dependencies }),
+    ...(workspaceApplier === undefined ? {} : { workspaceApplier }),
+  };
 }
 
 /** Owns one lease's local resources. The node supplies authoritative state and drives termination. */
@@ -335,22 +352,26 @@ export class LeaseRuntime {
     }
     return this.run(async (): Promise<StructuredExecResult> => {
       const { kind, limits, allowedEnv, isCredentialValue, clock } = this.options;
+      const checkCache = kind === "check" ? this.options.checkCache : undefined;
       const before = this.leaseError();
       if (before !== undefined)
         return { ...failed(before), outputLimited: false, retireSlot: false };
       this.liveExec = input.args.execId;
-      const completion = await runStructuredExec(
-        {
-          ...input,
-          unit: this.execUnit(unit, sync),
-          kind,
-          limits,
-          allowedEnv,
-          isCredentialValue,
-          signal: this.lifetime.signal,
-          ...(clock === undefined ? {} : { clock }),
-        },
-        input.signal,
+      const fenced = this.execUnit(unit, sync);
+      const options: ExecOptions = {
+        ...input,
+        unit: checkCache === undefined ? fenced : { ...fenced, ...cacheInputs(unit) },
+        kind,
+        limits,
+        allowedEnv,
+        isCredentialValue,
+        signal: this.lifetime.signal,
+        ...(clock === undefined ? {} : { clock }),
+      };
+      const completion = await (
+        checkCache === undefined
+          ? runStructuredExec(options, input.signal)
+          : runCachedCheck(options, checkCache, input.signal)
       ).finally(() => {
         this.liveExec = undefined;
       });
