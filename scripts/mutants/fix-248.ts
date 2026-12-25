@@ -15,16 +15,16 @@ export const fix248: MutantSet = {
     {
       id: "248-01",
       file: CGROUP,
-      find: '[ "$1" = Z ] || [ "$1" = X ]; }',
-      replace: '[ "$1" = X ]; }',
+      find: '[ "$1" = Z ] || [ "$1" = X ] && return 0;',
+      replace: '[ "$1" = X ] && return 0;',
       change: "count an exited, unreaped helper as live",
       tests: CGROUP_TESTS,
     },
     {
       id: "248-02",
       file: CGROUP,
-      find: '[ "$1" = Z ] || [ "$1" = X ]; }',
-      replace: '[ "$1" = Z ] || [ "$1" = X ] || [ "$1" = S ]; }',
+      find: '[ "$1" = Z ] || [ "$1" = X ] && return 0;',
+      replace: '[ "$1" = Z ] || [ "$1" = X ] || [ "$1" = S ] && return 0;',
       change: "count a sleeping helper as gone",
       tests: CGROUP_TESTS,
     },
@@ -57,7 +57,7 @@ export const fix248: MutantSet = {
     {
       id: "248-06",
       file: CGROUP,
-      find: 'then gone "$child" || exit 1; continue; fi;',
+      find: 'then gone "$child" || fail "helper: cgroup unreadable"; continue; fi;',
       replace: "then continue; fi;",
       change: "skip a helper whose cgroup cannot be read",
       tests: CGROUP_TESTS,
@@ -65,7 +65,7 @@ export const fix248: MutantSet = {
     {
       id: "248-07",
       file: CGROUP,
-      find: '[ "$current" = "0::$unit" ] || exit 1; printf',
+      find: '[ "$current" = "0::$unit" ] || fail "helper: outside the unit cgroup"; printf',
       replace: "printf",
       change: "move a helper that is not in the unit cgroup",
       tests: CGROUP_TESTS,
@@ -73,7 +73,7 @@ export const fix248: MutantSet = {
     {
       id: "248-08",
       file: CGROUP,
-      find: '> "$leaf/cgroup.procs" || gone "$child" || exit 1; done',
+      find: '> "$leaf/cgroup.procs" || gone "$child" || fail "helper: move failed"; done',
       replace: '> "$leaf/cgroup.procs" || true; done',
       change: "ignore a failed helper move",
       tests: CGROUP_TESTS,
@@ -83,7 +83,7 @@ export const fix248: MutantSet = {
     {
       id: "248-09",
       file: CGROUP,
-      find: 'then [ "$current" = "0::$leaf_group" ] || gone "$child" || exit 1;',
+      find: 'then [ "$current" = "0::$leaf_group" ] || gone "$child" || fail "helper: not in the leaf";',
       replace: "then true;",
       change: "accept a live helper outside the leaf",
       tests: CGROUP_TESTS,

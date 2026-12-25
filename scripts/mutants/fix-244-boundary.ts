@@ -4,6 +4,7 @@ const BOUNDARY = "packages/backends/src/linux/invocation-boundary.ts";
 const PROBE = "packages/backends/src/linux/invocation-probe.ts";
 const STATE = "packages/backends/src/linux/invocation-state.ts";
 const RESTART = "packages/backends/src/linux/unit-restart.ts";
+const DIALECT = "packages/backends/src/linux/podman-dialect.ts";
 
 const BOUNDARY_TESTS = [
   "packages/backends/test/linux/invocation-cgroup.test.ts",
@@ -53,8 +54,8 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-104",
       file: BOUNDARY,
-      find: "    assertReady();\n    const leaf = { unitCgroup: group, leafName: placement.leafName };",
-      replace: "    const leaf = { unitCgroup: group, leafName: placement.leafName };",
+      find: "    assertReady();\n    const deadline = systemClock.now() + PLACEMENT_MS;",
+      replace: "    const deadline = systemClock.now() + PLACEMENT_MS;",
       change: "place after discovery was cancelled",
       tests: BOUNDARY_TESTS,
     },
@@ -69,9 +70,9 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-106",
       file: BOUNDARY,
-      find: "    placement.leaf = leaf;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;",
+      find: "    placement.leaf = leaf;\n    placement.root = root;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;",
       replace:
-        "    placement.leaf = leaf;\n    placement.verified = true;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });",
+        "    placement.leaf = leaf;\n    placement.root = root;\n    placement.verified = true;\n    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });",
       change: "mark a placement verified before it succeeds",
       tests: BOUNDARY_TESTS,
     },
@@ -413,36 +414,32 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-161",
       file: RESTART,
-      find: '  if (stopped.code !== 0 || stopped.timedOut)\n    throw podmanFailure("Podman stop for lease reaping", stopped);',
-      replace:
-        '  if (stopped.timedOut)\n    throw podmanFailure("Podman stop for lease reaping", stopped);',
+      find: '  if (stopped.code !== 0 || stopped.timedOut) throw dialect.failure("restart-stop", stopped);',
+      replace: '  if (stopped.timedOut) throw dialect.failure("restart-stop", stopped);',
       change: "ignore a failed unit stop",
       tests: RESTART_TESTS,
     },
     {
       id: "244-162",
       file: RESTART,
-      find: '  if (stopped.code !== 0 || stopped.timedOut)\n    throw podmanFailure("Podman stop for lease reaping", stopped);',
-      replace:
-        '  if (stopped.code !== 0)\n    throw podmanFailure("Podman stop for lease reaping", stopped);',
+      find: '  if (stopped.code !== 0 || stopped.timedOut) throw dialect.failure("restart-stop", stopped);',
+      replace: '  if (stopped.code !== 0) throw dialect.failure("restart-stop", stopped);',
       change: "ignore a timed-out unit stop",
       tests: RESTART_TESTS,
     },
     {
       id: "244-163",
       file: RESTART,
-      find: '  if (started.code !== 0 || started.timedOut)\n    throw podmanFailure("Podman start for lease reaping", started);',
-      replace:
-        '  if (started.timedOut)\n    throw podmanFailure("Podman start for lease reaping", started);',
+      find: '  if (started.code !== 0 || started.timedOut) throw dialect.failure("restart-start", started);',
+      replace: '  if (started.timedOut) throw dialect.failure("restart-start", started);',
       change: "ignore a failed unit start",
       tests: RESTART_TESTS,
     },
     {
       id: "244-164",
       file: RESTART,
-      find: '  if (started.code !== 0 || started.timedOut)\n    throw podmanFailure("Podman start for lease reaping", started);',
-      replace:
-        '  if (started.code !== 0)\n    throw podmanFailure("Podman start for lease reaping", started);',
+      find: '  if (started.code !== 0 || started.timedOut) throw dialect.failure("restart-start", started);',
+      replace: '  if (started.code !== 0) throw dialect.failure("restart-start", started);',
       change: "ignore a timed-out unit start",
       tests: RESTART_TESTS,
     },
@@ -456,9 +453,9 @@ export const fix244Boundary: MutantSet = {
     },
     {
       id: "244-166",
-      file: RESTART,
-      find: '["stop", "--time", "0", container]',
-      replace: '["stop", "--time", "10", container]',
+      file: DIALECT,
+      find: 'stop: ["stop", "--time", "0", container]',
+      replace: 'stop: ["stop", "--time", "10", container]',
       change: "give the workload a stop grace period",
       tests: RESTART_TESTS,
     },

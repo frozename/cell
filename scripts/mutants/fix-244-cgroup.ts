@@ -183,8 +183,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-022",
       file: CGROUP,
-      find: '    if (!pidValid(root.pid) || !/^\\d+$/.test(root.startTime))\n      throw new Error("invalid exec root identity");\n',
-      replace: "",
+      find: '    if (!pidValid(root.pid) || !/^\\d+$/.test(root.startTime))\n      throw new Error("invalid exec root identity");\n    if (clientPid !== undefined',
+      replace: "    if (clientPid !== undefined",
       change: "place an invalid exec root identity",
       tests: CGROUP_TESTS,
     },
@@ -223,8 +223,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-027",
       file: CGROUP,
-      find: "        await this.requirePtraceScope();\n        await this.unshare(deadline, KILL, path);",
-      replace: "        await this.unshare(deadline, KILL, path);",
+      find: "        await this.requirePtraceScope();\n        await (this.freezeKill",
+      replace: "        await (this.freezeKill",
       change: "kill without reading the ptrace scope first",
       tests: CGROUP_TESTS,
     },
@@ -239,7 +239,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-029",
       file: CGROUP,
-      find: "        await this.unshare(deadline, KILL, path);\n",
+      find: "        await (this.freezeKill\n          ? this.exclusive(path, () => this.unshare(deadline, FREEZE_KILL, path))\n          : this.unshare(deadline, KILL, path));\n",
       replace: "",
       change: "prove a stop without writing cgroup.kill",
       tests: CGROUP_TESTS,
@@ -359,7 +359,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-044",
       file: CGROUP,
-      find: "      if (script !== KILL) await exit;\n",
+      find: "      if (script !== KILL && script !== FREEZE_KILL) await exit;\n",
       replace: "",
       change: "settle a placement or removal before its writer exits",
       tests: CGROUP_TESTS,
@@ -384,8 +384,9 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-047",
       file: CGROUP,
-      find: 'const KILL = \'printf "1\\\\n" > "$1/cgroup.kill"\';',
-      replace: 'const KILL = \'printf "0\\\\n" > "$1/cgroup.kill"\';',
+      find: 'const KILL = \'leaf=$1; [ -e "$leaf/cgroup.kill" ] || exit 1; printf "1\\\\n" > "$leaf/cgroup.kill"\';',
+      replace:
+        'const KILL = \'leaf=$1; [ -e "$leaf/cgroup.kill" ] || exit 1; printf "0\\\\n" > "$leaf/cgroup.kill"\';',
       change: "write 0 to cgroup.kill",
       tests: CGROUP_TESTS,
     },
@@ -400,15 +401,15 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-049",
       file: CGROUP,
-      find: '\'read_group "$pid" && [ "$current" = "0::$unit" ] || exit 1\',',
-      replace: "'read_group \"$pid\" || exit 1',",
+      find: '\'read_group "$pid" && [ "$current" = "0::$unit" ] || fail "root: not in the unit cgroup"\',',
+      replace: '\'read_group "$pid" || fail "root: not in the unit cgroup"\',',
       change: "place a root that is not in the unit cgroup",
       tests: CGROUP_TESTS,
     },
     {
       id: "244-050",
       file: CGROUP,
-      find: '\'[ -z "$client" ] || kill -0 "$client" 2>/dev/null || exit 1\',',
+      find: '\'[ -z "$client" ] || kill -0 "$client" 2>/dev/null || fail "client: exited"\',',
       replace: "'true',",
       change: "place after the Podman client has exited",
       tests: CGROUP_TESTS,
@@ -416,7 +417,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-051",
       file: CGROUP,
-      find: '\'[ "$(start_time "$pid")" = "$expected" ] || exit 1\',',
+      find: '\'[ "$(start_time "$pid")" = "$expected" ] || fail "root: start time changed"\',',
       replace: "'true',",
       change: "place a PID whose start time does not match",
       tests: CGROUP_TESTS,
@@ -424,7 +425,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-052",
       file: CGROUP,
-      find: '"read_children || exit 1; helpers=$children",',
+      find: "'read_children || fail \"root: children unreadable\"; helpers=$children',",
       replace: '"helpers=",',
       change: "forget the helpers recorded before the root moves",
       tests: CGROUP_TESTS,
@@ -432,7 +433,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-053",
       file: CGROUP,
-      find: '\'printf "%s\\\\n" "$pid" > "$leaf/cgroup.procs" || exit 1\',',
+      find: '\'printf "%s\\\\n" "$pid" > "$leaf/cgroup.procs" || fail "root: move failed"\',',
       replace: '\'printf "%s\\\\n" "$pid" > "$leaf/cgroup.procs"\',',
       change: "ignore a failed root move",
       tests: CGROUP_TESTS,
@@ -440,8 +441,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-054",
       file: CGROUP,
-      find: 'then printf "%s\\\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; exit 1; fi',
-      replace: "then :; fi; exit 1; fi",
+      find: 'then printf "%s\\\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
+      replace: 'then :; fi; fail "root: replaced after the move"; fi',
       change: "leave a reused PID in the leaf",
       tests: CGROUP_TESTS,
     },
@@ -456,8 +457,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-056",
       file: CGROUP,
-      find: "'mkdir -- \"$leaf\" || exit 1',",
-      replace: "'mkdir -p -- \"$leaf\" || exit 1',",
+      find: '\'mkdir -- "$leaf" || fail "leaf: create failed"\',',
+      replace: '\'mkdir -p -- "$leaf" || fail "leaf: create failed"\',',
       change: "reuse a leaf that already exists",
       tests: CGROUP_TESTS,
     },

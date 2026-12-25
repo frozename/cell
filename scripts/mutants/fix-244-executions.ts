@@ -41,8 +41,8 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-202",
       file: EXEC,
-      find: "      await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);\n      return result;",
-      replace: "      return result;",
+      find: "      await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);\n      return metered;",
+      replace: "      return metered;",
       change: "skip the quota check after a direct exec",
       tests: EXEC_TESTS,
     },
