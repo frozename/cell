@@ -7,6 +7,7 @@ export {
   revalidateThenAdopt,
   selectBackend,
   type SuspectRevalidation,
+  UnitRemovalUnproven,
   type WorkspaceAdoptionAttempt,
   WorkspaceAdoptionPreChange,
   WorkspaceMoveUnsettled,

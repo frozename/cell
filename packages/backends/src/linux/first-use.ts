@@ -1,3 +1,5 @@
+import { UnitRemovalUnproven } from "@cell/executor";
+
 import type { ContainerLifecycle } from "./container.js";
 import type { CreateUnitArgs } from "./types.js";
 import type { UncreatedLeases } from "./uncreated-leases.js";
@@ -94,11 +96,13 @@ export class FirstUse {
   }
 
   async releaseFailedStart(leaseId: string, startup: unknown): Promise<void> {
+    const generation = this.lifecycle.currentGeneration(leaseId);
     try {
       await this.release(leaseId);
     } catch (cleanup) {
-      throw new AggregateError([startup, cleanup], "slot must be retired: failed lease release", {
-        cause: cleanup,
+      throw new UnitRemovalUnproven(startup, cleanup, async () => {
+        // Another caller's release ends the generation, and has then proven the removal itself.
+        if (this.lifecycle.currentGeneration(leaseId) === generation) await this.release(leaseId);
       });
     }
   }

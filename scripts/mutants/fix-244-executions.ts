@@ -22,6 +22,7 @@ const EXEC_TESTS = [
   "packages/backends/test/linux/exec-teardown.test.ts",
   "packages/backends/test/linux/exec-sweep.test.ts",
   "packages/backends/test/linux/lease-spawn-refusal.test.ts",
+  "packages/backends/test/linux/restart-exec-client.test.ts",
 ];
 
 export const fix244Executions: MutantSet = {
@@ -229,9 +230,9 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-225",
       file: EXEC,
-      find: "...(needsWholeUnit(invocation.kind) ? {} : { signal }),",
-      replace: "...{},",
-      change: "do not abort the client when placement fails",
+      find: "      escalateKill: true,\n      signal,\n",
+      replace: "      escalateKill: true,\n",
+      change: "never abort an exec's client",
       tests: EXEC_TESTS,
     },
     {
@@ -245,7 +246,7 @@ export const fix244Executions: MutantSet = {
     {
       id: "244-227",
       file: EXEC,
-      find: "        if (!needsWholeUnit(invocation.kind)) invocation.client = client;\n",
+      find: "        invocation.client = client;\n",
       replace: "",
       change: "never record the client to abort on teardown",
       tests: EXEC_TESTS,

@@ -270,7 +270,8 @@ test("retention-enabled gc proves failed provisioning artifacts without touching
   }
 });
 
-// Kills: marking an unproven cleanup as clean on release or a later sweep, even after an earlier stop failure.
+// Kills: marking an unproven cleanup as clean on release or a later sweep, even after an earlier stop
+// failure, or a sweep that does not try the removal again.
 test("cleanup stays pending after runtime retirement and repeated sweeps", async () => {
   await using f = await setup();
   const granted = await lease(f.service, f);
@@ -286,7 +287,7 @@ test("cleanup stays pending after runtime retirement and repeated sweeps", async
   expect(db.query("SELECT reason FROM retired").all()).toEqual([
     { reason: "Execution stop could not be proven" },
   ]);
-  expect(f.controls.cleanups).toEqual([granted.leaseId]);
+  expect(f.controls.cleanups).toEqual([granted.leaseId, granted.leaseId]);
 });
 
 // Kills: trusting runtime readiness alone, claiming IDs on refusal, or committing the ID before the busy update.

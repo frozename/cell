@@ -373,7 +373,8 @@ test("termination waits for in-flight creation and retires on cleanup failure", 
   expect(runtime.isRetired()).toBe(true);
   expect(runtime.isCleanupUnproven()).toBe(true);
   expect(events.retired).toHaveLength(1);
-  expect(events).toMatchObject({ cleanups: 1 });
+  // Creation's own cleanup failed, so the termination that waited for it made another attempt.
+  expect(events).toMatchObject({ cleanups: 2 });
 });
 
 // Kills: consulting only local readiness and failing to recheck the injected live lease.

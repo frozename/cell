@@ -98,6 +98,8 @@ type BackendState = {
   spawned: Latch;
   failMkdir: boolean;
   failCreate: boolean;
+  /** Whether a failed create hands over its unit's removal, which then counts as a cleanup. */
+  removableCreate: boolean;
   failCleanup: boolean;
   failStop: boolean;
   marker(leaseId: string): Promise<boolean>;
@@ -150,6 +152,16 @@ function completeInspection(state: BackendState): Promise<readonly InspectedEntr
   return Promise.resolve(state.inspected ?? []);
 }
 
+function cleanUnit(state: BackendState, leaseId: string): Promise<void> {
+  state.cleanups.push(leaseId);
+  return state.failCleanup ? Promise.reject(new Error("unit cleanup failed")) : Promise.resolve();
+}
+
+function createFailure(state: BackendState, removeUnit: () => Promise<void>): Error {
+  const failure = new Error("slot must be retired: test setup");
+  return state.removableCreate ? Object.assign(failure, { removeUnit }) : failure;
+}
+
 function fakeBackend(state: BackendState): IsolationBackend {
   return {
     flavour: "linux-container",
@@ -169,7 +181,8 @@ function fakeBackend(state: BackendState): IsolationBackend {
       const { leaseId, workspaceRoot } = options;
       state.leaseOptions.push(options);
       state.roots.push(workspaceRoot);
-      if (state.failCreate) return Promise.reject(new Error("slot must be retired: test setup"));
+      const cleanup = (): Promise<void> => cleanUnit(state, leaseId);
+      if (state.failCreate) return Promise.reject(createFailure(state, cleanup));
       // Each spawn gets its own exit, so a kill that ends one exec leaves the next one running.
       let exited = Promise.withResolvers<IsolationExit>();
       return Promise.resolve({
@@ -208,12 +221,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
           exited.resolve({ rc: 137, cpuS: 0, peakRssKiB: 0 });
           return state.failStop ? Promise.reject(new Error("unit stop failed")) : Promise.resolve();
         },
-        cleanup(): Promise<void> {
-          state.cleanups.push(leaseId);
-          return state.failCleanup
-            ? Promise.reject(new Error("unit cleanup failed"))
-            : Promise.resolve();
-        },
+        cleanup,
       });
     },
     hasUnfinishedWorkspacePublish: (id): Promise<boolean> => state.marker(id),
@@ -308,6 +316,7 @@ export function configure(databasePath: string): {
     spawned: Promise.withResolvers<undefined>(),
     failMkdir: false,
     failCreate: false,
+    removableCreate: false,
     failCleanup: false,
     failStop: false,
     marker: () => Promise.resolve(false),

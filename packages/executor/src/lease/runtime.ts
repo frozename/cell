@@ -23,7 +23,7 @@ import type { DependencyInputLimits } from "../prepare/lockfile.js";
 import type { TupleLocks } from "../prepare/locks.js";
 import type { DependencyCacheStore, PrepareNetwork } from "../prepare/types.js";
 
-import { type IsolationBackend, needsRetirement } from "../backend.js";
+import { type IsolationBackend, isUnitRemovalUnproven, needsRetirement } from "../backend.js";
 import { type CheckCacheOptions, runCachedCheck } from "../exec/check-cache.js";
 import { systemClock } from "../exec/clock.js";
 import { execErrors, runStructuredExec } from "../exec/core.js";
@@ -138,6 +138,8 @@ export class LeaseRuntime {
   private readonly options: LeaseRuntimeOptions;
   private readonly lifetime = new AbortController();
   private unit: IsolationUnit | undefined;
+  /** Removes whatever unit this lease may still have; undefined once there is none to remove. */
+  private removeUnit: (() => Promise<void>) | undefined;
   private sync: WorkspaceSync | undefined;
   private inspectedWanted: ReadonlyMap<string, number> | undefined;
   private applier: WorkspaceApplier | undefined;
@@ -187,7 +189,9 @@ export class LeaseRuntime {
   }
 
   isBusy(): boolean {
-    return this.operation !== undefined || (this.closing !== undefined && this.unit !== undefined);
+    return (
+      this.operation !== undefined || (this.closing !== undefined && this.removeUnit !== undefined)
+    );
   }
 
   hasSyncPlan(planId: string): boolean {
@@ -268,8 +272,9 @@ export class LeaseRuntime {
     if (backend.createLease === undefined) {
       return failed({ ...execErrors.unavailable, message: "Backend does not support createLease" });
     }
+    let unit: IsolationUnit;
     try {
-      this.unit = await backend.createLease({
+      unit = await backend.createLease({
         leaseId,
         workspaceRoot,
         kind,
@@ -279,18 +284,17 @@ export class LeaseRuntime {
         ...(beforeUnitReplacement === undefined ? {} : { beforeUnitReplacement }),
       });
     } catch (error) {
-      if (needsRetirement(error)) {
-        this.cleanupUnproven = true;
-        this.retire("Lease creation cleanup could not be proven");
-      }
+      this.creationFailed(error);
       return failed(this.leaseError() ?? execErrors.unavailable);
     }
+    this.unit = unit;
+    this.removeUnit = (): Promise<void> => unit.cleanup();
     const liveError = this.leaseError();
     if (liveError !== undefined) {
       await this.cleanup();
       return failed(liveError);
     }
-    const { workspaceApplier } = this.unit;
+    const { workspaceApplier } = unit;
     if (workspaceApplier === undefined) {
       await this.cleanup();
       return failed(
@@ -303,6 +307,13 @@ export class LeaseRuntime {
     this.applier = workspaceApplier;
     this.sync = this.createSync(workspaceApplier);
     return { ok: true, reply: undefined };
+  }
+
+  private creationFailed(error: unknown): void {
+    if (!needsRetirement(error)) return;
+    this.cleanupUnproven = true;
+    if (isUnitRemovalUnproven(error)) this.removeUnit = (): Promise<void> => error.removeUnit();
+    this.retire("Lease creation cleanup could not be proven");
   }
 
   private createSync(applier: WorkspaceApplier): WorkspaceSync {
@@ -600,17 +611,25 @@ export class LeaseRuntime {
     this.inspectedWanted = undefined;
   }
 
-  /** Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. */
+  /**
+   * Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. Callers
+   * share a running attempt and a proven one stays final; after an attempt that left the unit
+   * unproven, `isCleanupUnproven` is true and the next call tries the removal again. That covers
+   * the unit of a failed creation whose backend rejected with UnitRemovalUnproven; any other
+   * creation that needs retirement leaves nothing to retry and stays unproven.
+   */
   terminate(reason: Termination): Promise<void> {
     if (this.closing !== undefined) return this.closing;
-    this.terminated = reason;
+    this.terminated ??= reason;
     const pending = this.operation;
     this.closing = Promise.resolve().then(async () => {
+      // cleanup permanently closes the unit. Let a live exec's required kill settle first; its
+      // failure belongs to its own caller and does not decide whether the unit is gone.
+      await Promise.allSettled([pending]);
       try {
-        // cleanup permanently closes the unit. Let a live exec's required kill settle first.
-        await pending;
-      } finally {
         await this.cleanup();
+      } finally {
+        if (this.removeUnit !== undefined) this.closing = undefined;
       }
     });
     this.lifetime.abort(reason === "preempted" ? "preempted" : "lease_invalid");
@@ -618,14 +637,18 @@ export class LeaseRuntime {
   }
 
   private async cleanup(): Promise<void> {
-    if (this.unit === undefined) return;
+    if (this.removeUnit === undefined) return;
     try {
-      await this.unit.cleanup();
+      await this.removeUnit();
+      this.unit = undefined;
+      this.removeUnit = undefined;
+      this.cleanupUnproven = false;
     } catch {
+      // Keep the removal: a later attempt has no other way to reach the unit. The retirement
+      // stays even if that attempt succeeds.
       this.cleanupUnproven = true;
       this.retire("Lease cleanup could not be proven");
     } finally {
-      this.unit = undefined;
       this.sync = undefined;
     }
   }
