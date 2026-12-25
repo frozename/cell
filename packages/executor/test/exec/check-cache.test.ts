@@ -577,6 +577,25 @@ test("entries are evicted to stay within the byte limit", () => {
   expect(cache.get("b")).toBeDefined();
 });
 
+// Kills: letting a platform the unit does not know yet escape as an error, which would fail the
+// exec: the Linux preparer throws until a prepare has read the image's architecture.
+test("a unit that cannot name its platform yet runs uncached", async () => {
+  const cache = store();
+  const outcomes: ShadowOutcome[] = [];
+  const dependencies: DependencyPreparer = {
+    ...preparer(null, linux),
+    get platform(): Platform {
+      throw new Error("architecture is unknown");
+    },
+  };
+  const run = await check(shadow(cache, outcomes), {}, { mount: { dependencies } }).catch(
+    (error: unknown) => error,
+  );
+  expect(run).toMatchObject({ result: { ok: true, result: { rc: 0 } }, spawned: 1 });
+  expect(outcomes).toEqual([]);
+  expect(cache.size).toBe(0);
+});
+
 // Kills: storing an entry larger than the whole cache, or evicting everything to make room for it.
 test("an entry larger than the byte limit is refused and evicts nothing", () => {
   const cache = store({ maxEntries: 8, maxBytes: 700 });

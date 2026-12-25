@@ -34,6 +34,7 @@ On Linux, targeted invocation stop requires a readable host Yama `/proc/sys/kern
 | [`onDiagnostic`](../packages/node/src/control-plane/types.ts)    | Optional sink for node diagnostics such as a failed acquire rollback. Alert on it.                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | [`onWorkspaceAdopt`](../packages/node/src/node-service/types.ts) | Optional node-internal telemetry for workspace reuse. It is not a lease event and not part of the wire protocol.                                                                                                                                                                                                                                                                                                                                                                                      |
 | [`execTimings`](../packages/node/src/node-service/types.ts)      | Diagnostic per-phase exec timings: `off` (default), `local` or `trailer`. `local` adds an `exec` line per exec to `onLog` and the `exec` section to the snapshot (see [Reading the snapshot](#reading-the-snapshot)). `trailer` also appends the phases to every RC trailer ([§4.4](contracts/sandbox-v1.md#44-execution-attachment-and-cancellation)). Enable `trailer` only once every client of the node parses that field: an older client rejects the trailer and defers the run as `transport`. |
+| [`checkCache`](../packages/node/src/node-service/types.ts)       | Shadow run of the check-result cache, off by default: `{ mode: "shadow", maxEntries, maxBytes }`, both limits positive integers. Every check still runs and no cached result is served. See [Shadowing the check cache](#shadowing-the-check-cache).                                                                                                                                                                                                                                                  |
 | [`monotonicMs`](../packages/node/src/node-service/types.ts)      | Optional monotonic clock in milliseconds for exec timings. It defaults to `performance.now`. Leave it unset outside tests.                                                                                                                                                                                                                                                                                                                                                                            |
 
 ### Authentication and grants
@@ -239,6 +240,21 @@ These are the nested shapes the tables above only name. The source file for each
 - **`runtimeOptions(lease)`** may return `image`, which must be on the backend's allowlist and can be omitted only when the allowlist has one entry, and `workspaceStorageRemaining`, a callback returning `{ bytes, entries }` that the backend reads before each workspace installation.
 - **`workspaceReuseStorage(flavour, classId)`** returns `{ required, limit }` or `undefined`. `limit` is `enforced`, `separated`, `unenforced` or `undefined`. Reuse is skipped for the lease only when `required` is true and `limit` is neither `enforced` nor `separated`; returning `undefined` allows reuse.
 
+## Shadowing the check cache
+
+`checkCache: { mode: "shadow", maxEntries, maxBytes }` measures whether the result of a check could be reused when none of its inputs changed. It is off by default, and `shadow` is the only mode a node accepts: every check runs as it does without the option, its client receives the fresh result, and nothing is ever served from the cache. Any other mode, a limit that is not a positive integer or an unknown field fails node construction.
+
+The node keeps one in-memory cache for its `check` leases. It holds only passing results, with their output, evicts the least recently used one past `maxEntries` or `maxBytes`, and starts empty after a restart. `maxBytes` bounds the memory the results take in the node process; each running shadowed check buffers its output on top of that. A result is keyed by the client, the command, its working directory, environment names and values, stdin and limits, the content and metadata of every workspace file, the mounted dependency view and the toolchain, so one client's results are never compared with another's.
+
+The outcomes are counted in the snapshot's `checkCache` section (see [Reading the snapshot](#reading-the-snapshot)). A check whose inputs cannot all be established runs normally and is not counted. If all three counts stay at zero, look for one of these:
+
+- `runtimeOptions` returns no `image` for the lease, or one without an `@sha256:` digest. The node must state the image itself, even when the backend's allowlist has a single entry.
+- The image digest, `hostReport().os` or `hostReport().arch` disagrees with the platform the backend reports for the unit. `x64` and `x86_64` count as `amd64`, and `aarch64` as `arm64`.
+- The backend has no dependency preparer, or the lease has not run `prepare` yet. The Linux backend learns the image's architecture from the first prepare.
+- The workspace holds a `.git`, a `node_modules` that is not an empty mount point, or a hardlinked file.
+
+Each shadowed check first waits for an inspection that hashes the whole workspace, which adds to its latency (to the `admit` phase of `execTimings`) but not to its `timeoutS`. A run whose output varies, for example one that prints durations or timestamps, counts as a `mismatch` although its verdict is the same, so read `mismatch` against what the check prints. A repeated check that was cancelled, for example because its client disconnected or its lease ended, or whose output was truncated, also counts as a `mismatch`. To turn the cache off again, remove the key and restart the node; it leaves no state behind.
+
 ## Git-in import
 
 `git-in` is off by default and needs three settings, all of them opt-in:
@@ -379,7 +395,7 @@ Response:
 
 `service.snapshot()` returns the process-local, cumulative observations of a running node. Reading it does not probe a backend and does not reset anything, so you can scrape it as often as you like. It resets only when the process restarts. Pair it with `service.health()` (see [Reading health](#reading-health)), which reports advisory liveness and readiness and does not gate requests.
 
-The snapshot has two parts, a third when exec timings are on and a fourth when the content store places supplied files by reflink.
+The snapshot always has two parts, `counters` and `phases`. The `exec`, `checkCache` and `content` sections appear only when the option each one reports on is set.
 
 - **`counters`**: cumulative integers.
   - `orphanUnits`: startup inventory units that had no active lease after reconciliation. A nonzero value after a restart means the previous run left units behind; check that the backend reclaimed them.
@@ -393,6 +409,10 @@ The snapshot has two parts, a third when exec timings are on and a fourth when t
   - `wall`: a histogram of each exec's wall time on the node, from receiving the request to composing its final line.
   - `phases`: one histogram for each exec phase, `request`, `admit`, `spawn`, `run`, `collect` and `finish`, as [§4.4](contracts/sandbox-v1.md#44-execution-attachment-and-cancellation) defines them. A phase's histogram counts only the execs that passed through it, so a refused exec adds to `request` and `admit` but not to `run`. The phases of one exec add up to its wall time.
   - `boundsMs`: the upper bucket bounds every histogram shares, a 1-2-5 series from 1 ms to 500 s. Each histogram has a `count`, a `totalMs`, a `maxMs` and `counts`: `counts[i]` holds the durations above `boundsMs[i - 1]` and at most `boundsMs[i]`, and the last entry holds every longer one.
+- **`checkCache`**: present only when the node's `checkCache` is set. It counts the checks the shadow cache could key; see [Shadowing the check cache](#shadowing-the-check-cache).
+  - `miss`: no pass was recorded for the same inputs, or it had been evicted.
+  - `match`: the fresh run gave the same exit code, stdout and stderr as the recorded pass.
+  - `mismatch`: the fresh run did not reproduce the recorded pass. A run that was cut short counts here too.
 - **`content`**: present only when the node's `contentStore` was opened with `reflink` (or `CELL_CONTENT_REFLINK=1`). It counts the supplied files that sync offered to the installer for a clone since the store was opened; a file a client uploaded is not offered and not counted.
   - `reflinked`: installed by sharing the store file's extents.
   - `copied`: installed by writing their verified bytes, because the clone was refused, failed its checks, or the backend does not clone. The installed file is the same in both cases; a nonzero `copied` with `reflinked` at zero means the store root and the workspaces are not on one reflink-capable filesystem.

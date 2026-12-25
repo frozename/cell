@@ -69,6 +69,10 @@ type BackendState = {
   installed: ArchiveEntry[];
   /** What the unit's workspace inspection reports; empty by default. */
   inspected?: readonly InspectedEntry[];
+  /** How often a unit was asked for the complete inspection that only the check cache needs. */
+  completeInspections: number;
+  /** The exit code of every spawned child; 7 by default. */
+  exitRc?: number;
   /** Every path list the unit's applier was asked to remove. */
   entryRemovals: string[][];
   onMeasure?: (id: string) => Promise<undefined>;
@@ -137,6 +141,15 @@ function adoptTree(
   return Promise.resolve(`/workspace/${newLeaseId}`);
 }
 
+function childExit({ exitRc = 7 }: BackendState): IsolationExit {
+  return { rc: exitRc, cpuS: 0, peakRssKiB: 0 };
+}
+
+function completeInspection(state: BackendState): Promise<readonly InspectedEntry[]> {
+  state.completeInspections += 1;
+  return Promise.resolve(state.inspected ?? []);
+}
+
 function fakeBackend(state: BackendState): IsolationBackend {
   return {
     flavour: "linux-container",
@@ -165,6 +178,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
         ...(state.gitImport === undefined ? {} : { gitImport: state.gitImport }),
         workspaceApplier: {
           inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve(state.inspected ?? []),
+          inspectComplete: () => completeInspection(state),
           removeEntries(paths): Promise<void> {
             state.entryRemovals.push([...paths]);
             return Promise.resolve();
@@ -179,16 +193,14 @@ function fakeBackend(state: BackendState): IsolationBackend {
           state.received.push([...bytes]);
           exited = Promise.withResolvers<IsolationExit>();
           state.spawned.resolve(undefined);
+          const exit = childExit(state);
           return {
             stdout: new Response(bytes).body ?? emptyStream(),
             stderr: emptyStream(),
             exited:
               state.spawnHold === undefined
-                ? Promise.resolve({ rc: 7, cpuS: 0, peakRssKiB: 0 })
-                : Promise.race([
-                    exited.promise,
-                    state.spawnHold.promise.then(() => ({ rc: 7, cpuS: 0, peakRssKiB: 0 })),
-                  ]),
+                ? Promise.resolve(exit)
+                : Promise.race([exited.promise, state.spawnHold.promise.then(() => exit)]),
           };
         },
         kill(id?: string): Promise<void> {
@@ -290,6 +302,7 @@ export function configure(databasePath: string): {
     adoptLimits: [],
     lateMoves: [],
     installed: [],
+    completeInspections: 0,
     entryRemovals: [],
     received: [],
     spawned: Promise.withResolvers<undefined>(),

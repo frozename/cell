@@ -1,3 +1,5 @@
+import type { ShadowOutcome } from "@cell/executor";
+
 import type { ExecTiming } from "../data-plane/exec-timeline.js";
 
 import { createExecObservations, type NodeExecTimings } from "./exec-observations.js";
@@ -23,6 +25,16 @@ export type NodeContentPlacements = Readonly<{
   copied: number;
 }>;
 
+/** How checks compared with the recorded pass for the same inputs. A check no key covers is not counted. */
+export type NodeCheckCacheOutcomes = Readonly<{
+  /** No pass was recorded for the inputs. */
+  miss: number;
+  /** The same exit, stdout and stderr as the recorded pass. */
+  match: number;
+  /** Any difference from the recorded pass, a failure or a refused run included. */
+  mismatch: number;
+}>;
+
 type Phase = "stateOpen" | "workspaceRecovery" | "request" | "sweep" | "shutdown";
 export type NodePhaseTiming = Readonly<{ count: number; totalMs: number; maxMs: number }>;
 export type NodeSnapshot = Readonly<{
@@ -30,6 +42,8 @@ export type NodeSnapshot = Readonly<{
   phases: Readonly<Record<Phase, NodePhaseTiming>>;
   /** Exec phase timings; present only when `execTimings` is `local` or `trailer`. */
   exec?: NodeExecTimings;
+  /** Shadow check-cache comparisons; present only when `checkCache` is set. */
+  checkCache?: NodeCheckCacheOutcomes;
   /** Present only when the node's content store was opened with `reflink`. */
   content?: NodeContentPlacements;
 }>;
@@ -47,10 +61,14 @@ function emptyTiming(): NodePhaseTiming {
   return { count: 0, totalMs: 0, maxMs: 0 };
 }
 
-export function createObservations(execTimings = false): {
+export function createObservations(
+  execTimings = false,
+  shadowsChecks = false,
+): {
   snapshot(): NodeSnapshot;
   increment(counter: keyof NodeCounters, by?: number): void;
   recordExec(timing: ExecTiming): void;
+  recordShadow(outcome: ShadowOutcome): void;
   start(phase: Phase): () => void;
   cleanup(pool: string, slot: string, stopped: { cleaned: boolean; retire?: string }): void;
   unresolvedCleanupCount(): number;
@@ -70,6 +88,7 @@ export function createObservations(execTimings = false): {
     shutdown: emptyTiming(),
   };
   const unresolved = new Set<string>();
+  const shadow = { miss: 0, match: 0, mismatch: 0 };
   const exec = execTimings ? createExecObservations() : undefined;
 
   return {
@@ -77,12 +96,16 @@ export function createObservations(execTimings = false): {
       counters: { ...counters },
       phases: structuredClone(phases),
       ...(exec === undefined ? {} : { exec: exec.snapshot() }),
+      ...(shadowsChecks ? { checkCache: { ...shadow } } : {}),
     }),
     increment: (counter, by = 1): void => {
       counters[counter] += by;
     },
     recordExec: (timing): void => {
       exec?.record(timing);
+    },
+    recordShadow: (outcome): void => {
+      shadow[outcome] += 1;
     },
     start: (phase): (() => void) => {
       const started = performance.now();
