@@ -27,6 +27,7 @@ export class UnitCreation {
    */
   private outputHeldBy: "nobody" | "survivor" | "unknown" = "unknown";
   private refused = false;
+  private ended = false;
 
   async run(
     run: (request: CommandRequest) => Promise<CommandResult>,
@@ -43,13 +44,22 @@ export class UnitCreation {
       if (!result.timedOut) this.exit ??= Promise.resolve(result.code);
       if (!result.streamsClosedByBound) this.outputHeldBy = "nobody";
       else if (!result.timedOut) this.outputHeldBy = "survivor";
-      this.refused = !result.timedOut && REFUSED_EXIT_CODES.has(result.code);
+      this.ended = !result.timedOut && !result.streamsClosedByBound;
+      this.refused = this.ended && REFUSED_EXIT_CODES.has(result.code);
       return result;
     } catch (error) {
       // The runner exposes the exit as soon as the client exists, so without one none ever did.
       this.refused = this.exit === undefined;
       throw error;
     }
+  }
+
+  /**
+   * Whether the client exited by its deadline and left no process holding its output. Only then
+   * are its exit code and its messages the engine's final word on the create.
+   */
+  get answered(): boolean {
+    return this.ended;
   }
 
   /** Whether a create that failed may still have made the container, or may yet make it. */

@@ -244,6 +244,7 @@ test.each([
   ["faults", leavesAProcess("kill -SEGV $$"), engine],
   ["crashes", leavesAProcess("exit 2"), engine],
   ["fails", leavesAProcess("exit 1"), engine],
+  ["exits like a refusal", leavesAProcess("exit 125"), engine],
   ["is stopped at its deadline", STOPS_WITHOUT_ITS_PROCESS, stuckEngine],
 ] as const)(
   "a process that outlives a client that %s keeps the removal unproven",
@@ -290,6 +291,42 @@ test(
       expect(lease.isCleanupUnproven()).toBe(false);
     } finally {
       await cleanup(root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);
+
+const MENTIONS_A_NAME = "echo 'warning: layer already exists' >&2";
+
+// Kills: taking an unrelated message of a creation that can still finish for the answer that
+// another container holds the name, so that nothing removes the container it creates.
+test.each([
+  [
+    "has not ended",
+    (root: string): string => `${MENTIONS_A_NAME}; ${FINISHES_LATE(root)}`,
+    stuckEngine,
+  ],
+  [
+    "has only closed its output",
+    (root: string): string => `${MENTIONS_A_NAME}; exec > /dev/null 2>&1; ${FINISHES_LATE(root)}`,
+    stuckEngine,
+  ],
+  ["left a process", leavesAProcess(`${MENTIONS_A_NAME}; exit 1`), engine],
+] as const)(
+  "a creation that %s is no name conflict, whatever it printed",
+  async (_case, create, start) => {
+    const state = await start(create);
+    try {
+      const lease = runtime(state, await workspace(state));
+      expect(await lease.start()).toMatchObject({ ok: false });
+      expect(await removals(state.argvLog)).toBe(1);
+      expect(lease.isRetired()).toBe(true);
+      expect(lease.isCleanupUnproven()).toBe(true);
+      await finish(state);
+      await lease.terminate("released");
+      expect(await published(state)).toBe(false);
+    } finally {
+      await cleanup(state.root);
     }
   },
   TEST_TIMEOUT_MS,

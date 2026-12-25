@@ -317,7 +317,7 @@ export class ContainerLifecycle implements FetchLease {
       throw error;
     }
     if (created.code === 0) return;
-    if (!creation.ambiguous || this.dialect.nameConflict("create", created))
+    if (!creation.ambiguous || (creation.answered && this.dialect.nameConflict("create", created)))
       throw await this.createFailure(container, created);
     this.ambiguousCreations.set(leaseId, creation);
     throw this.dialect.failure("create", created);
