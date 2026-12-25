@@ -1,7 +1,7 @@
 import { type ExecClock, type ExecSignal, scheduleDeadline, systemClock } from "@cell/executor";
 import { readdir } from "node:fs/promises";
 
-import { readProcText } from "./proc-text.js";
+import { ownsProcess, PROC_TEXT_MAX_BYTES, readProcText } from "./proc-text.js";
 import {
   type CommandRequest,
   type CommandResult,
@@ -59,6 +59,10 @@ export interface ExecRoot {
 const CGROUP_ROOT = "/sys/fs/cgroup";
 const MANAGEMENT_MS = 3_000;
 const POLL_MS = 25;
+/** Holds any program name a process was started with: the kernel's longest path, with its NUL. */
+const NAME_MAX_BYTES = 4_096;
+/** The most text one scan of the host's processes reads, which only the service's own can add to. */
+const SCAN_MAX_BYTES = 67_108_864;
 const YAMA_SCOPE = "/proc/sys/kernel/yama/ptrace_scope";
 /** The child of a delegated unit cgroup that holds the unit's own processes, beside its leaves. */
 const UNIT_HOME = "cell-unit";
@@ -237,9 +241,17 @@ function optionValue(argv: readonly string[], option: string): string | undefine
   return index < 0 || index !== argv.lastIndexOf(option) ? undefined : argv[index + 1];
 }
 
-function execConmonUnit(text: string): string | undefined {
-  const argv = text.split("\0");
-  if (argv[0]?.split("/").at(-1) !== "conmon") return undefined;
+/** The arguments a command line's start holds in full; each ends with NUL, so a cut one is left out. */
+function wholeArguments(text: string): string[] {
+  return text.split("\0").slice(0, -1);
+}
+
+function namesConmon(argv: readonly string[]): boolean {
+  return argv[0]?.split("/").at(-1) === "conmon";
+}
+
+/** The runtime passes the session and its pid file ahead of the options that can grow long. */
+function execConmonUnit(argv: readonly string[]): string | undefined {
   const session = optionValue(argv, "-u");
   const pidFile = optionValue(argv, "-p");
   if (
@@ -304,7 +316,8 @@ function populated(text: string): boolean {
 export class InvocationCgroup {
   private readonly base: InvocationCgroupOptions["base"];
   private readonly run: NonNullable<InvocationCgroupOptions["run"]>;
-  private readonly readText: (path: string) => Promise<string>;
+  private readonly readHead: NonNullable<InvocationCgroupOptions["readText"]>;
+  private readonly ownsProcess: NonNullable<InvocationCgroupOptions["ownsProcess"]>;
   private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
   private readonly listDir: ListCgroups;
   private readonly clock: ExecClock;
@@ -318,8 +331,9 @@ export class InvocationCgroup {
   constructor(options: InvocationCgroupOptions) {
     this.base = options.base;
     this.run = options.run ?? runPodmanProcess;
-    const read = options.readText ?? readProcText;
-    this.readText = (path): Promise<string> => read(path, Number.MAX_SAFE_INTEGER);
+    this.readHead =
+      options.readText ?? ((path, limit): Promise<string> => readProcText(path, limit));
+    this.ownsProcess = options.ownsProcess ?? ((pid): Promise<boolean> => ownsProcess(pid));
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
     this.listDir = options.listDir ?? childCgroups;
     this.clock = options.clock ?? systemClock;
@@ -638,12 +652,20 @@ export class InvocationCgroup {
     }));
   }
 
+  /**
+   * The exec monitors on the host, by the unit they belong to. A process that is not the service's
+   * own costs one lookup and none of its text, so no unit's process adds to what a scan reads. A
+   * scan that reaches its total fails: a partial one could overlook a second match.
+   */
   private async scanMonitors(): Promise<Map<string, number[]>> {
     const monitors = new Map<string, number[]>();
+    let total = 0;
     for (const entry of await this.listProc()) {
       const pid = pidFrom(entry);
       if (pid === undefined) continue;
-      const unit = execConmonUnit(await this.readProc(`/proc/${entry}/cmdline`, true));
+      const { unit, bytes } = await this.monitoredUnit(pid);
+      total += bytes;
+      if (total > SCAN_MAX_BYTES) throw new Error("too much process text for one monitor scan");
       if (unit === undefined) continue;
       const pids = monitors.get(unit) ?? [];
       pids.push(pid);
@@ -652,13 +674,48 @@ export class InvocationCgroup {
     return monitors;
   }
 
-  private async readProc(path: string, skipInaccessible = false): Promise<string> {
+  /**
+   * The unit whose exec a process monitors, and the bytes read to tell. The runtime runs a monitor
+   * as the service's user, and a unit's user namespace gives its processes other users, so the
+   * owner is checked before any text that a unit's process could have written. One scan serves
+   * every search, so a process that cannot be examined is passed over; a search that finds no root
+   * is repeated.
+   */
+  private async monitoredUnit(
+    pid: number,
+  ): Promise<{ readonly unit?: string | undefined; readonly bytes: number }> {
+    const path = `/proc/${String(pid)}/cmdline`;
+    let bytes = 0;
     try {
-      return await this.readText(path);
+      if (!(await this.ownsProcess(pid))) return { bytes };
+      let text = await this.readHead(path, NAME_MAX_BYTES);
+      bytes = Buffer.byteLength(text);
+      if (!namesConmon(wholeArguments(text))) return { bytes };
+      if (bytes >= NAME_MAX_BYTES) {
+        text = await this.readHead(path, PROC_TEXT_MAX_BYTES);
+        bytes += Buffer.byteLength(text);
+      }
+      return { unit: execConmonUnit(wholeArguments(text)), bytes };
+    } catch {
+      return { bytes };
+    }
+  }
+
+  /** Reads a whole record. One that fills the limit may be cut short, so it is refused. */
+  private async readText(path: string): Promise<string> {
+    const text = await this.readHead(path, PROC_TEXT_MAX_BYTES);
+    if (Buffer.byteLength(text) >= PROC_TEXT_MAX_BYTES)
+      throw new Error("kernel record is too long");
+    return text;
+  }
+
+  /** A process that is gone has no text. */
+  private async readProc(path: string, whole = true): Promise<string> {
+    try {
+      return await (whole ? this.readText(path) : this.readHead(path, PROC_TEXT_MAX_BYTES));
     } catch (error) {
       const code = errorCode(error);
-      if (code === "ENOENT" || code === "ESRCH" || (skipInaccessible && code === "EACCES"))
-        return "";
+      if (code === "ENOENT" || code === "ESRCH") return "";
       throw error;
     }
   }
@@ -668,19 +725,21 @@ export class InvocationCgroup {
     marker: string,
     containerId: string,
   ): Promise<ExecRoot[]> {
-    if (execConmonUnit(await this.readProc(`/proc/${String(pid)}/cmdline`, true)) !== containerId)
-      return [];
+    if ((await this.monitoredUnit(pid)).unit !== containerId) return [];
     // Only a conmon in the host PID namespace can identify a host-launched exec.
-    const status = await this.readProc(`/proc/${String(pid)}/status`);
-    const ns = status.split("\n").find((line) => line.startsWith("NSpid:"));
+    const status = await this.readProc(`/proc/${String(pid)}/status`, false);
+    // Only whole lines count: a record cut inside this one could hide the PID of a namespace.
+    const lines = status.split("\n").slice(0, -1);
+    const ns = lines.find((line) => line.startsWith("NSpid:"));
     if (ns?.slice(6).trim() !== String(pid)) return [];
     const path = `/proc/${String(pid)}/task/${String(pid)}/children`;
     const matches: ExecRoot[] = [];
     for (const child of parseChildren(await this.readProc(path))) {
       const root = await this.identity(child);
       if (root === undefined) continue;
-      const argv = await this.readProc(`/proc/${String(child)}/cmdline`);
-      if (argv.split("\0").includes(marker)) matches.push(root);
+      // The marker comes before the command, whose length the caller chooses.
+      const argv = wholeArguments(await this.readProc(`/proc/${String(child)}/cmdline`, false));
+      if (argv.includes(marker)) matches.push(root);
     }
     if (matches.length === 0) return [];
     const current = new Set(parseChildren(await this.readProc(path)));

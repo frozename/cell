@@ -1,4 +1,5 @@
 import { type FileHandle, open, stat } from "node:fs/promises";
+import { getuid } from "node:process";
 
 /** The most any read of a kernel text file takes. */
 export const PROC_TEXT_MAX_BYTES = 16_384;
@@ -23,28 +24,35 @@ function inKernelTree<T, Args extends unknown[]>(
   return operation(path, ...args);
 }
 
-/** Reads a kernel text file. These files report size 0, so only the bytes read show their end. */
+/**
+ * Reads at most the first `maxBytes` bytes of a kernel text file. These files report size 0 and can
+ * return a record in pieces, so the limit is on the bytes read and only an empty read is the end.
+ */
 export async function readProcText(
   path: string,
-  _maxBytes: number,
+  maxBytes: number,
   openFile: OpenProcFile = open,
 ): Promise<string> {
+  const text = Buffer.alloc(Math.min(maxBytes, PROC_TEXT_MAX_BYTES));
   const file = await inKernelTree(path, openFile, "r");
   try {
-    const chunks: Buffer[] = [];
-    for (;;) {
-      const chunk = Buffer.alloc(PROC_TEXT_MAX_BYTES);
-      const { bytesRead } = await file.read(chunk, 0, chunk.byteLength, null);
-      if (bytesRead === 0) return Buffer.concat(chunks).toString("utf8");
-      chunks.push(chunk.subarray(0, bytesRead));
+    let length = 0;
+    while (length < text.byteLength) {
+      const { bytesRead } = await file.read(text, length, text.byteLength - length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
     }
+    return text.toString("utf8", 0, length);
   } finally {
     await file.close();
   }
 }
 
-/** Whether the process runs as the service's own user. */
+/**
+ * Whether the process runs as the service's own user. The kernel gives the process directory the
+ * effective user of the process, whatever the process does to its other records.
+ */
 export async function ownsProcess(pid: number, lookUp: LookUpOwner = stat): Promise<boolean> {
-  await inKernelTree(`/proc/${String(pid)}`, lookUp);
-  return true;
+  const { uid } = await inKernelTree(`/proc/${String(pid)}`, lookUp);
+  return uid === getuid?.();
 }

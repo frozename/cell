@@ -3,6 +3,8 @@ import type { CommandResult } from "@cell/backends";
 import { beforeAll, expect } from "bun:test";
 import { join } from "node:path";
 
+import { ownsProcess, readProcText } from "#linux-proc-text";
+
 import { capturedPlacementScript } from "../linux/invocation-cgroup-fixture.js";
 import { createBackendFixture, limits, podman, root } from "./backend-fixture.js";
 import { linuxHost, realPodmanTest } from "./preflight.js";
@@ -48,6 +50,25 @@ kernelTest("the writer reads task state and flags from the real kernel's stat la
       `${definitions} sleep 30 & live=$!; gone "$live" && exit 3; kill "$live"; wait "$live"; gone "$live" || exit 4; exit 0`,
     ),
   ).toBe(0);
+});
+
+// Kills: a reader that relies on a size the kernel does not report, passes its limit on a real
+// record, or cannot tell the service's own process from another user's.
+kernelTest("the bounded reader and the owner check hold on the real /proc", async () => {
+  const long = "x".repeat(100_000);
+  const child = Bun.spawn({ cmd: ["/bin/sh", "-c", "sleep 30 & wait", long], stdout: "ignore" });
+  try {
+    const proc = `/proc/${String(child.pid)}`;
+    const cmdline = await readProcText(`${proc}/cmdline`, 4_096);
+    expect(Buffer.byteLength(cmdline)).toBe(4_096);
+    expect(cmdline.startsWith("/bin/sh\0-c\0sleep 30 & wait\0xxx")).toBe(true);
+    expect(await readProcText(`${proc}/status`, 16_384)).toMatch(/^NSpid:\t.*\n/mu);
+    expect(await ownsProcess(child.pid)).toBe(true);
+    expect(await ownsProcess(1)).toBe(false);
+  } finally {
+    child.kill();
+    await child.exited;
+  }
 });
 
 // Kills: a placement that refuses an exiting gate helper, which fails one invocation of a burst.
