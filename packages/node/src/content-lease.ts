@@ -50,10 +50,14 @@ export function leaseContentStore(
           store.release(client, kind, holder.holder);
         },
       };
+      let refused = 0;
       try {
         for (const { sha256, size, data } of blobs) {
           // A blob the cap refuses holds nothing, and a smaller later blob may still fit.
-          await store.upload(client, kind, { sha256, size }, data, holder).catch(skipFull);
+          const outcome = await store
+            .upload(client, kind, { sha256, size }, data, holder)
+            .catch(skipFull);
+          if (outcome === undefined) refused += 1;
           // Recording runs outside the busy window, so the lease may close mid-upload; nothing
           // more is recorded for it and the hold that upload took must not outlive it.
           if (lifetime.closed) break;
@@ -61,6 +65,13 @@ export function leaseContentStore(
       } catch (error) {
         hold.release();
         throw error;
+      }
+      // The refusals are swallowed here, so this line is the only sign that the cap is too small
+      // for what clients upload. One line an ingest, counts only: never a digest or a path.
+      if (refused > 0) {
+        console.error(
+          `Content store cap refused ${String(refused)} of ${String(blobs.length)} uploaded blobs`,
+        );
       }
       if (lifetime.closed) hold.release();
       return hold;
