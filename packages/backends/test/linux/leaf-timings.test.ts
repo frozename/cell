@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { LinuxBackendInternals } from "#linux-backend";
+import { type LinuxBackendInternals, runPodmanProcess, SCRATCH_CHECK_NAME } from "#linux-backend";
 import { LEAF_TIMINGS_PREFIX, leafTimingsFromEnv } from "#linux-leaf-timings";
 
 import { fakeCalls } from "./fake-calls.js";
@@ -12,6 +12,7 @@ import {
   FAKE_LOG_TEST_TIMEOUT_MS,
   harness,
   limits,
+  scratchChecksLogged,
   SLEEP_LONG_ENTERED,
 } from "./harness.js";
 import { PLACEMENT_WAIT } from "./invocation-fixture.js";
@@ -36,11 +37,11 @@ const uptimeS = (): Promise<number> => Promise.resolve(2);
 
 /** A lease on a backend with these timings; a finished command leaves its leaf empty by default. */
 async function open(
-  leafTimings: LinuxBackendInternals["leafTimings"],
+  internals: Pick<LinuxBackendInternals, "leafTimings" | "run">,
   kind: Kind,
   emptyOnExit = true,
 ): Promise<State> {
-  const state = await harness({ delaySeconds: 1, internals: { leafTimings } });
+  const state = await harness({ delaySeconds: 1, internals });
   const workspaceRoot = join(state.root, "workspaces", leaseId);
   await mkdir(workspaceRoot, { recursive: true });
   await writeFile(join(state.root, PLACEMENT_WAIT), "");
@@ -79,37 +80,56 @@ test("timings exist only when CELL_LEAF_TIMINGS is set to a value", () => {
   expect(leafTimingsFromEnv(on)).toBeDefined();
 });
 
-/** Every Podman call of one exec and its lease's release, with each per-run name replaced. */
+/**
+ * Sourced by the fake Podman before it handles a call. A gated exec's client and the read of its
+ * unit's identity run side by side, so the fake holds the read until it has recorded the exec.
+ */
+function execBeforeIdentity({ root, callLog }: State): string {
+  return `case "$*" in *' inspect --type container '*)
+  while [ -d '${root}' ] && ! /usr/bin/grep -qx cell-exec '${callLog}'; do /bin/sleep 0.01; done ;;
+esac
+`;
+}
+
+/** Every Podman call of one exec and its lease's release, in order, each per-run name replaced. */
 async function launches(
   leafTimings: LinuxBackendInternals["leafTimings"],
   kind: Kind,
 ): Promise<string[][]> {
-  const state = await open(leafTimings, kind);
+  let scratchChecks = 0;
+  const run: LinuxBackendInternals["run"] = (request) => {
+    if (request.argv.at(-1) === SCRATCH_CHECK_NAME) scratchChecks += 1;
+    return runPodmanProcess(request);
+  };
+  const state = await open({ leafTimings, run }, kind);
   try {
+    await writeFile(join(state.root, "podman-hook"), execBeforeIdentity(state));
     expect((await state.backend.spawnIn(args)).code).toBe(0);
+    // A check exec ends with a restart of its unit, whose own scratch check runs in the background.
+    // A release stops a check still in flight, which the fake may not have recorded by then, so
+    // the release waits until every check the backend launched is recorded.
+    await scratchChecksLogged(state.callLog, scratchChecks);
     await state.backend.releaseUnit(leaseId);
     const calls = await fakeCalls(state.callLog);
-    // The background scratch check lands anywhere among the calls, so the order is not compared.
-    return calls
-      .map((call) =>
-        call.map((word) =>
-          word
-            .replaceAll(state.root, "ROOT")
-            .replaceAll(/[\da-f]{8}-[\da-f-]{27}/g, "UUID")
-            .replaceAll(/\b\d{2,}\b/g, "N"),
-        ),
-      )
-      .toSorted((a, b) => a.join("\0").localeCompare(b.join("\0")));
+    return calls.map((call) =>
+      call.map((word) =>
+        word
+          .replaceAll(state.root, "ROOT")
+          .replaceAll(/[\da-f]{8}-[\da-f-]{27}/g, "UUID")
+          .replaceAll(/\b\d{2,}\b/g, "N"),
+      ),
+    );
   } finally {
     await cleanup(state.root);
   }
 }
 
 // Kills: a line written or a Podman call added, dropped or changed while timing is not opted into;
-// an opt-in that launches anything of its own; or one that puts a check exec behind the gate.
+// an opt-in that adds, drops, changes or reorders a Podman call, a background scratch check
+// included; or one that puts a check exec behind the gate.
 test.each([
-  ["terminal", { exec: 1, unshare: 2 }],
-  ["check", { exec: 1, unshare: 0 }],
+  ["terminal", { exec: 1, unshare: 2, scratch: 1 }],
+  ["check", { exec: 1, unshare: 0, scratch: 2 }],
 ] as const)(
   "a %s exec launches the same Podman commands with timings unset and set",
   async (kind, expected) => {
@@ -121,6 +141,8 @@ test.each([
       const gated = off.filter((call) => call.includes("cell-exec"));
       expect(gated).toHaveLength(expected.exec);
       expect(off.filter(([name]) => name === "unshare")).toHaveLength(expected.unshare);
+      const checks = off.filter((call) => call.at(-1) === SCRATCH_CHECK_NAME);
+      expect(checks).toHaveLength(expected.scratch);
       expect(measured).toEqual(off);
       expect(lines).toHaveLength(kind === "terminal" ? 1 : 0);
       expect(stderr).not.toHaveBeenCalled();
@@ -136,7 +158,10 @@ test.each([
 // id, the exec id, the leaf's name or a path.
 test("a finished exec writes one line with its leaf's stages and no identifiers", async () => {
   const { lines, write, written } = sink();
-  const state = await open(leafTimingsFromEnv(on, write, { clock: () => 0, uptimeS }), "terminal");
+  const state = await open(
+    { leafTimings: leafTimingsFromEnv(on, write, { clock: () => 0, uptimeS }) },
+    "terminal",
+  );
   try {
     await state.backend.spawnIn(args);
     await written;
@@ -164,7 +189,11 @@ test(
   "a stopped exec's line carries the kill and the removal",
   async () => {
     const { lines, write, written } = sink();
-    const state = await open(leafTimingsFromEnv(on, write, { uptimeS }), "terminal", false);
+    const state = await open(
+      { leafTimings: leafTimingsFromEnv(on, write, { uptimeS }) },
+      "terminal",
+      false,
+    );
     try {
       const running = await state.backend.spawnInStream({ ...args, argv: ["sleep-long"] });
       await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);

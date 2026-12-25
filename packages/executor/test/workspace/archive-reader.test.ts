@@ -533,8 +533,19 @@ test("reads the payload directly into a single buffer", async () => {
 });
 
 async function* directoryHeaders(count: number): AsyncGenerator<Uint8Array> {
-  for (let index = 0; index < count; index += 1)
-    yield await Promise.resolve(tarHeader(String(index), "5"));
+  // Headers differ only in name and checksum. Building each one with tarHeader costs about as
+  // much as a third of parsing it.
+  const encoder = new TextEncoder();
+  const template = tarHeader("", "5");
+  const unnamedSum = Number.parseInt(new TextDecoder().decode(template.subarray(148, 155)), 8);
+  for (let index = 0; index < count; index += 1) {
+    const header = template.slice();
+    const name = encoder.encode(String(index));
+    const sum = name.reduce((total, byte) => total + byte, unnamedSum);
+    header.set(name);
+    header.set(encoder.encode(sum.toString(8).padStart(7, "0")), 148);
+    yield await Promise.resolve(header);
+  }
   yield new Uint8Array(1024);
 }
 
@@ -545,7 +556,9 @@ test("bounds the number of buffered archive entries", async () => {
   expect(entries).toHaveLength(limit);
   const outcome = await readOutcome(directoryHeaders(limit + 1));
   expect(outcome instanceof SyncQuota).toBe(true);
-}, 10000);
+  // Crossing the production quota takes two parses of 100,000 headers, and no smaller input
+  // reaches it. That measured 2 to 3 s idle and up to 5 s with eight busy processes on ten cores.
+}, 30_000);
 
 // Kills: rejecting inert standard or vendor metadata or using it to reinterpret entry fields.
 test("accepts inert PAX metadata without carrying it into archive entries", async () => {
