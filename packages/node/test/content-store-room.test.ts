@@ -57,3 +57,19 @@ test("a larger over-cap upload may examine more of the index", async () => {
   expect(await f.store.upload("client-a", "check", larger, larger.data)).toBe("stored");
   expect(f.store.findMissing("client-a", "check", [stored])).toHaveLength(1);
 });
+
+// Kills: examining the index for an over-cap upload in the caller's own turn of the event loop. A
+// refused upload awaits no I/O, so an ingest whose every file is refused would hold the loop for
+// all of them.
+test("an upload that examines the index for room lets the event loop turn first", async () => {
+  await using f = await contentFixture({}, { maxBytes: 5 });
+  await f.store.upload("client-a", "check", alpha, alpha.data, holder("alpha"));
+  let turned = false;
+  setImmediate(() => {
+    turned = true;
+  });
+  expect(await refusal(f.store.upload("client-a", "check", bravo, bravo.data))).toMatchObject({
+    code: "store-full",
+  });
+  expect(turned).toBe(true);
+});
