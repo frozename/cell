@@ -13,15 +13,19 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
 - `needsWholeUnit` (`packages/executor/src/exec/core.ts`) is true for `check` and `build`. For
   these kinds `LinuxLifecycle.usesInvocationGate` (`container.ts`) is false, so the exec runs
   without the exec wrapper and without a per-invocation cgroup leaf.
-- `executions.ts` calls `stopExecution` from `afterExit` for these kinds, and on any failure or
-  abort. That calls `reap` inside `provenCleanup`; a reap failure retires the lease and fails the
-  exec.
+- An exec that arrives through the node is supervised by `runStructuredExec` (`core.ts`). For these
+  kinds it calls `unit.kill()` however the exec ended (`killOnEnd`, or `watchCancellation` on a
+  cancellation), and the result waits for that call. `stopLease` (`executions.ts`) turns it into a
+  reap. An exec run directly on the backend (`spawnIn`, `spawnInStream`) reaches the same reap
+  through `stopExecution`, called from `afterExit` and on any failure or abort after launch. Both
+  run `reap` inside `provenCleanup`; a reap failure retires the lease and fails the exec.
 - `LinuxLifecycle.reap` (`container.ts`) runs under the per-lease teardown queue
   (`teardown.ts`). It cancels invocations and any workspace batch, then `restartUnit`: fence
-  invocation leaves, `podman stop --time 0` (2 s bound), wait for exec clients to exit, clear
-  stopped-unit cgroup leaves, `podman start` (5 s bound). It publishes a scratch proof promise
-  and starts `checkScratchMounts` (10 s bound) that the next exec awaits through
-  `assertScratchProven` (`executions.ts`, `prepareExecution`).
+  invocation leaves, `podman stop --time 0` (2 s bound), clear stopped-unit cgroup leaves,
+  `podman start` (5 s bound). Between the stop and the clearing, `restartUnit` also waits for exec
+  clients to exit, but only for the other kinds: `needsWholeUnit` skips that wait for `check` and
+  `build`. The reap publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound)
+  that the next exec awaits through `assertScratchProven` (`executions.ts`, `prepareExecution`).
 - Terminal and scratch-style execs already avoid this. They run behind `EXEC_WRAPPER`, which waits
   until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
   `cgroup.kill` to the leaf and polls `cgroup.events` until `populated 0`
@@ -70,7 +74,7 @@ Option A (recommended): run check and build behind the same gate and leaf as ter
 
 Option B (rejected): kill the unit's own cgroup except init. `cgroup.kill` on the unit cgroup
 kills every process in it, including the `--init` process and the `sleep infinity` entrypoint
-(`sandboxHardeningArgs`, `paths.ts`). Excluding them would mean moving pid 1 and the entrypoint
+(`podman-dialect.ts`). Excluding them would mean moving pid 1 and the entrypoint
 into a sibling cgroup, which changes the unit's accounting and has no precedent in this code. It
 would also need a new proof of what remains. Option A reuses a boundary that already has a probe
 and tests.
@@ -114,8 +118,8 @@ deferred design preserves it:
 | Mount namespace state: a workload with an unprivileged user namespace can create private mounts and keep a namespace alive by bind-mounting its nsfs file on tmpfs. | The only reachable handle is on the tmpfs, which the restart unmounts. The kill proof does not remove such a namespace, so the next exec must not start before the restart. Open question 3 asks for a real-Podman test. |
 | Network namespace: `--network=none`, loopback only | Recreated by start; no external state. The workload's sockets close at process death. The next exec after the deferred restart sees a fresh loopback. |
 | Cgroup counters for the unit (CPU usage, peak memory, OOM and pid events) and memory charged to tmpfs pages | Reset or released by the deferred restart. Until it runs, the idle unit holds its tmpfs pages inside the lease's own memory limit. The usage is bounded as before. |
-| Unit cgroup path and cached identity | `start` calls `invalidate(container)` on the boundary; the deferred restart goes through the same `restartUnit` and `clearInvocationLeaves`. |
-| Exec client processes that could still reach the unit | `awaitInvocationClients` runs in `restartUnit`. In the deferred path, the response is returned only after the exec's own client exited (`afterExit`), and the restart still awaits clients. |
+| Unit cgroup path and cached identity | The reap calls `invalidate` on the boundary from `cancelInvocations`, before the stop. The deferred restart must do the same, then go through the same `restartUnit`, which calls `clearInvocationLeaves`. |
+| Exec client processes that could still reach the unit | The order of the exec path, not a wait in the restart: `restartUnit` skips `awaitInvocationClients` for check and build (section 1). On a normal exit the reap starts only after the exec's own client has exited, and the response follows the reap. The deferred path keeps this: the leaf kill, the response and the restart all come after the client's exit. After a timeout or a cancellation the reap can start before the client has exited, so once phase 2 defers the restart in those cases, the deferred restart must run `awaitInvocationClients` for check and build too. |
 | Workspace content | Retained today and retained here. Stability after the response is the key property the kill proof provides: no process can write `/workspace` after the response. |
 
 Rule: the next exec on a lease is admitted only when the unit is clean (restart done, scratch
@@ -131,14 +135,29 @@ search of every `podman exec`, `cp` and `unshare` call site before Phase 1 (open
 
 ### 3.3 Interactions
 
-- Workspace sync apply (issue #73). `isolatedInspect` in `workspace-applier.ts` says "Check/build
-  units are reaped after every exec", and relies on that to skip pausing the unit. With the
-  deferral, the unit is not restarted but is proven to contain no workload process, and nothing
-  can write the workspace until the next admission. That is the same property the skip needs.
-  Issue #73 should depend on "proven empty at response" rather than on "restarted". If the kill
-  proof fell back to the inline reap, the original property holds. `apply` still pauses; a
-  restart of a paused unit must be tested (open question 5). The deferred restart should unpause
-  first if needed, under the teardown queue.
+- Workspace sync apply (issue #73, closed by #252). `apply` pauses the unit only when it has to:
+  `pausedBatch` in `workspace-applier.ts` skips `podman pause` and `podman unpause` when
+  `workloadProvenStopped()` is true, or when the lease has no container yet. The first is
+  `workspaceWorkloadProvenStopped` (`backend.ts`). It holds only for check and build, when the
+  teardown queue is idle, the lease is not suspended, and every invocation is `exited` and
+  `cleaned`. For these kinds `cleaned` is recorded by `clearInvocationLeaves`, which in a reap runs
+  after the unit's stop has succeeded. So the skip depends on the reap, and an exec that has exited
+  but was not reaped still gets the pause (`workspace-applier-pause.test.ts`, "a collected
+  whole-unit exec keeps the pause until its reap is proven").
+
+  A deferred reap moves that step to the next admission. Phase 1 must therefore decide what records
+  `cleaned` at the response. The proposal is to set it on a proven leaf kill, as `stopInvocation`
+  does for the other kinds after a proven targeted stop. The kill proof carries the property the
+  skip needs: no workload process is left, and nothing can write the workspace until the next
+  admission. If phase 1 leaves this out, the next sync apply pauses and unpauses again. Those two
+  Podman calls fall on a lease that runs several execs, where section 3.5 already expects little
+  gain; a lease that is released after its exec has no next sync. If the kill proof fell back to the
+  inline reap, the skip works as today.
+
+  `isolatedInspect` does not pause for any kind. Its comment names the reap after every check or
+  build exec as a reason, which under the deferral becomes the kill proof. `apply` still pauses a
+  check or build unit when the proof is missing, so a restart of a paused unit must be tested (open
+  question 5). The deferred restart should unpause first if needed, under the teardown queue.
 - Lease release right after an exec. `release` queues removal on the teardown queue, which
   already prevails over a queued stop (`LeaseTeardown.stop` returns the removal). A dirty unit
   goes straight to `rm --force --volumes --time 0` and the sandbox tmpfs volume removal, so the
@@ -357,7 +376,8 @@ Fake Podman (unit and integration tests, no real kernel):
   deadline expiry, and leaf removal failure each produce today's inline reap and the old
   failure semantics.
 - Cancel, timeout and disconnect during check and build with the leaf; abort during placement.
-- Workspace apply and inspect against a dirty unit, including a paused unit being restarted.
+- Workspace apply and inspect against a dirty unit, including a paused unit being restarted. An
+  apply after a proven leaf kill issues no `pause` or `unpause`; one without the proof issues both.
 - Dependency prepare against a dirty unit; adoption after node restart starts dirty.
 - Teardown queue ordering of deferred restart, release and `stopInvocation`.
 
@@ -382,9 +402,10 @@ Real rootless Podman (`test/linux-real`, Linux CI):
 0. Measure. Add the stage timers and the A/B scenarios from 3.5 with no behaviour change. Decide
    whether to continue, from the numbers.
 1. Release-follows only. Behind the off-by-default flag: kill and prove with the leaf, set dirty,
-   restart at next admission, skip on release. Fallbacks as in 3.1. Fake and real tests as above.
+   restart at next admission, skip on release. Record the proven leaf kill as `cleaned`, so sync
+   apply keeps skipping its pause (3.3). Fallbacks as in 3.1. Fake and real tests as above.
 2. Cancel and timeout through the leaf for check and build (targeted stop first, whole-unit
-   reap as fallback), plus the issue #73 dependency on "proven empty".
+   reap as fallback). The deferred restart then waits for exec clients (3.2).
 3. Optional: start the restart in the background after a short delay if data show a gap between
    execs that is long enough to overlap it. Default delay off. Admission waits only for the
    remainder.
