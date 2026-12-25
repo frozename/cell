@@ -70,9 +70,9 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-106",
       file: BOUNDARY,
-      find: "    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;",
+      find: '    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    await timedLeaf(timer, "place", () =>\n      this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal }),\n    );\n    timer?.placed(root);\n    // A short workload can complete as soon as the write succeeds.\n    placement.verified = true;',
       replace:
-        "    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    placement.verified = true;\n    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });",
+        '    placement.leaf = leaf;\n    placement.unit = group;\n    placement.root = root;\n    placement.verified = true;\n    await timedLeaf(timer, "place", () =>\n      this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal }),\n    );\n    timer?.placed(root);',
       change: "mark a placement verified before it succeeds",
       tests: BOUNDARY_TESTS,
     },
