@@ -48,7 +48,7 @@ import { FirstUse } from "./first-use.js";
 import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate.js";
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
-import { probeInvocationBoundary } from "./invocation-probe.js";
+import { type InvocationProbe, probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
 import { podmanEngine } from "./podman-dialect.js";
@@ -344,14 +344,14 @@ export class LinuxContainerBackend implements IsolationBackend {
       serviceGid: this.serviceGid,
       probeInfoTimeoutMs: this.probeInfoTimeoutMs,
       ...this.lifecycle.probeHooks(),
-      probeInvocation: async (unit): Promise<string | undefined> => {
-        const reason = await probeInvocationBoundary(
+      probeInvocation: async (unit): Promise<InvocationProbe> => {
+        const outcome = await probeInvocationBoundary(
           { base: this.base.bind(this), run: this.run },
           this.invocationBoundary,
           unit,
         );
-        this.lifecycle.invocationGateSupported = reason === undefined;
-        return reason;
+        this.lifecycle.invocationGateSupported = outcome.unavailable === undefined;
+        return outcome;
       },
     }).probe();
   }

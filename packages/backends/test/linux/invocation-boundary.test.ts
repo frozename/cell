@@ -780,3 +780,40 @@ test("a write left from before a restart does not hold up the restarted unit's d
   for (const write of writes.slice(1)) write.resolve(undefined);
   await Promise.all([second, restarted]);
 });
+
+// Kills: delegating, or taking turns, in a unit resolved after the boundary was told to leave units
+// undelegated. On a host whose runtime cannot start an exec in a delegated unit the delegation
+// fails every later exec, and the turns would queue the unit's writes for nothing.
+test("units left undelegated have their writes placed together without delegating", async () => {
+  const { boundary, cgroups } = setup();
+  boundary.delegateUnits(false);
+  const writes = heldWrites(cgroups);
+  const first = boundary.place(placeArgs(placement()));
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  expect(await settledWithin(Promise.all([first, second]), 50)).toBe(false);
+  expect(cgroups.delegated).toEqual([false, false]);
+  for (const write of writes) write.resolve(undefined);
+  await Promise.all([first, second]);
+});
+
+// Kills: letting the boundary's choice stop the probe's own placement from delegating, so a host
+// once found unable to exec in a delegated unit is never tried again.
+test("a trial placement delegates its unit whatever the boundary's choice", async () => {
+  const { boundary, cgroups } = setup();
+  boundary.delegateUnits(false);
+  await boundary.place(placeArgs(placement(), { trial: true }));
+  expect(cgroups.delegated).toEqual([true]);
+});
+
+// Kills: applying a changed choice to a unit that already has writes, which starts a delegating
+// write beside the writes that unit runs together; or keeping the old choice across a restart.
+test("a unit keeps the delegation choice it was resolved with until it restarts", async () => {
+  const { boundary, cgroups } = setup();
+  boundary.delegateUnits(false);
+  await boundary.place(placeArgs(placement()));
+  boundary.delegateUnits(true);
+  await boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  boundary.invalidate("unit");
+  await boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(cgroups.delegated).toEqual([false, false, true]);
+});

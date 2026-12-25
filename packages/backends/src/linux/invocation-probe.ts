@@ -16,17 +16,25 @@ interface ProbeCommands {
 /** Names the probe's second exec in its argv; the shell's `:` ignores it. */
 const DELEGATED_EXEC = ": cell-probe-delegated";
 
+export interface InvocationProbe {
+  /** Why no invocation can be gated; commands then run without a cgroup of their own. */
+  readonly unavailable?: string;
+  /** Why units are left undelegated; a gated command then reports no memory peak. */
+  readonly undelegated?: string;
+}
+
 /**
  * Run a harmless command behind the production gate, then prove and remove its leaf. The placement
  * delegates the unit's cgroup, which then accepts no process of its own, so a second exec shows
- * that the runtime still starts one there: a runtime that cannot would fail every exec after a
- * lease's first.
+ * whether the runtime still starts one there. A runtime that cannot would fail every exec after a
+ * lease's first, so the boundary is then told to leave units undelegated: the gated command above
+ * was placed and stopped before the delegation mattered, and only the memory reading needs it.
  */
 export async function probeInvocationBoundary(
   commands: ProbeCommands,
   boundary: InvocationBoundary,
   container: string,
-): Promise<string | undefined> {
+): Promise<InvocationProbe> {
   const leafName = `invoke-${randomUUID()}`;
   const placement: InvocationPlacement = {
     leafName,
@@ -63,6 +71,7 @@ export async function probeInvocationBoundary(
             clientPid,
             signal: client.signal,
             assertCurrent: () => undefined,
+            trial: true,
           })
           .catch(() => {
             client.abort();
@@ -70,25 +79,27 @@ export async function probeInvocationBoundary(
       },
     });
     if (!(await waitWithin(placement.finished ?? Promise.resolve(), 2_000)))
-      return "gated probe placement did not settle";
+      return { unavailable: "gated probe placement did not settle" };
     if (
       !placement.verified ||
       result.timedOut ||
       result.code !== 0 ||
       text(result.stdout) !== "invocation-ready"
     )
-      return "gated probe command did not complete";
+      return { unavailable: "gated probe command did not complete" };
     await boundary.stop(placement);
     const later = await commands.run({
       ...commands.base(["exec", "--user=1000:1000", container, "/bin/sh", "-c", DELEGATED_EXEC]),
       timeoutMs: 6_000,
     });
-    if (later.timedOut || later.code !== 0) return "exec after cgroup delegation did not complete";
-    return undefined;
+    const delegable = !later.timedOut && later.code === 0;
+    boundary.delegateUnits(delegable);
+    return delegable ? {} : { undelegated: "exec after cgroup delegation did not complete" };
   } catch (error) {
-    if (!(error instanceof Error)) return "gated probe failed";
+    if (!(error instanceof Error)) return { unavailable: "gated probe failed" };
     const cause = error.cause;
-    return cause instanceof Error ? `${error.message}: ${cause.message}` : error.message;
+    const reason = cause instanceof Error ? `${error.message}: ${cause.message}` : error.message;
+    return { unavailable: reason };
   } finally {
     boundary.invalidate(container);
   }

@@ -49,6 +49,8 @@ interface PlaceInvocation {
   readonly clientExit: Promise<number>;
   readonly signal: AbortSignal;
   readonly assertCurrent: () => void;
+  /** The probe's placement: it delegates its unit whatever `delegateUnits` last chose. */
+  readonly trial?: boolean;
 }
 
 /** One generation of a unit: a restart replaces the record, and its cgroup, with a new one. */
@@ -56,16 +58,20 @@ interface Unit {
   readonly cgroup: Promise<UnitCgroup>;
   /**
    * The unit's delegating placement write, as whether it completed. Unset until a write takes the
-   * turn, and again after one fails; once it is true the unit's writes no longer take turns.
+   * turn, and again after one fails; once it is true the unit's writes no longer take turns. A
+   * unit that is to stay undelegated starts with it true.
    */
   turn?: Promise<boolean>;
 }
+
+const UNDELEGATED = Promise.resolve(true);
 
 export class InvocationBoundary {
   private readonly management: Management;
   private readonly cgroups: InvocationCgroup;
   private readonly units = new Map<string, Unit>();
   private readonly discoveryMs: number;
+  private delegating = true;
 
   constructor(
     management: Management,
@@ -117,13 +123,13 @@ export class InvocationBoundary {
   }
 
   private async placeRoot(
-    { container, placement, clientPid, assertCurrent }: PlaceInvocation,
+    { container, placement, clientPid, assertCurrent, trial }: PlaceInvocation,
     signal: AbortSignal,
     discovery: AbortSignal,
     assertReady: () => void,
   ): Promise<void> {
     const { unit, group, root } = await untilAborted(discovery, async () => {
-      const unit = this.unit(container);
+      const unit = this.unit(container, trial === true);
       const group = await unit.cgroup;
       const root = await this.findRoot(group, placement.leafName, assertReady);
       return { unit, group, root };
@@ -183,7 +189,18 @@ export class InvocationBoundary {
     this.units.delete(container);
   }
 
-  private unit(container: string): Unit {
+  /**
+   * Chooses whether the units resolved from now on have their cgroup delegated. The probe turns it
+   * off on a host whose runtime cannot start an exec in a delegated unit: an invocation is still
+   * placed in its own cgroup and stopped through it, and only its memory reading is given up. A
+   * unit keeps the choice it was resolved with until it restarts, so a change never starts a
+   * delegating write beside the writes a unit already runs together.
+   */
+  delegateUnits(enabled: boolean): void {
+    this.delegating = enabled;
+  }
+
+  private unit(container: string, trial: boolean): Unit {
     const existing = this.units.get(container);
     if (existing !== undefined) return existing;
     const unit: Unit = {
@@ -191,6 +208,7 @@ export class InvocationBoundary {
         if (this.units.get(container) === unit) this.invalidate(container);
         throw error;
       }),
+      ...(this.delegating || trial ? {} : { turn: UNDELEGATED }),
     };
     this.units.set(container, unit);
     return unit;

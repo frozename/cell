@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
@@ -230,6 +230,45 @@ test.each([
   }
 });
 
+type State = Awaited<ReturnType<typeof harness>>;
+
+/** Runs one command in a new terminal lease and returns its exit code. */
+async function leaseExec(state: State): Promise<number> {
+  const leaseId = "after-probe";
+  const workspaceRoot = join(state.root, "workspaces", leaseId);
+  await mkdir(workspaceRoot, { recursive: true });
+  await writeFile(join(state.root, PLACEMENT_WAIT), "");
+  await state.backend.createLease({ leaseId, kind: "terminal", limits, workspaceRoot });
+  const result = await state.backend.spawnIn({
+    leaseId,
+    execId: "gated",
+    argv: ["tool"],
+    cwd: ".",
+    env: {},
+    stdin: null,
+    limits: { ...limits, timeoutS: 30 },
+    signal: new AbortController().signal,
+  });
+  return result.code;
+}
+
+/**
+ * A runner that records whether each placement write was told to delegate its unit, and patches
+ * the result of the probe's exec after the delegation while `failing` holds one.
+ */
+function delegationRun(failing: { exec?: Partial<CommandResult> }): {
+  readonly delegations: (string | undefined)[];
+  readonly run: (request: CommandRequest) => Promise<CommandResult>;
+} {
+  const delegations: (string | undefined)[] = [];
+  const run = async (request: CommandRequest): Promise<CommandResult> => {
+    if (isPlacementWrite(request.argv)) delegations.push(request.argv.at(-1));
+    const result = await runPodmanProcess(request);
+    return request.argv.includes(DELEGATED_EXEC) ? { ...result, ...failing.exec } : result;
+  };
+  return { delegations, run };
+}
+
 // Kills: giving up the whole invocation boundary, or still delegating lease units, on a host whose
 // runtime cannot start an exec in a unit whose cgroup a placement delegated. Only the memory
 // reading has to go there: a lease's commands stay gated, with their proven stop and own CPU figure.
@@ -239,12 +278,7 @@ test.each([
 ] as const)(
   "a host whose exec after the delegation %s keeps the gate and leaves units undelegated",
   async (_label, exec) => {
-    const delegations: (string | undefined)[] = [];
-    const patched = probeRun(exec, DELEGATED_EXEC);
-    const run = async (request: CommandRequest): Promise<CommandResult> => {
-      if (isPlacementWrite(request.argv)) delegations.push(request.argv.at(-1));
-      return await patched(request);
-    };
+    const { delegations, run } = delegationRun({ exec });
     const state = await harness({ gateFromProbe: true, internals: { run } });
     try {
       const probe = await state.backend.probe();
@@ -252,22 +286,7 @@ test.each([
       expect(probe.detail).toBe(
         "rootless Podman with cgroup v2; invocation memory peak unavailable: exec after cgroup delegation did not complete",
       );
-      const leaseId = "undelegated";
-      const workspaceRoot = join(state.root, "workspaces", leaseId);
-      await mkdir(workspaceRoot, { recursive: true });
-      await writeFile(join(state.root, PLACEMENT_WAIT), "");
-      await state.backend.createLease({ leaseId, kind: "terminal", limits, workspaceRoot });
-      const result = await state.backend.spawnIn({
-        leaseId,
-        execId: "gated",
-        argv: ["tool"],
-        cwd: ".",
-        env: {},
-        stdin: null,
-        limits: { ...limits, timeoutS: 30 },
-        signal: new AbortController().signal,
-      });
-      expect(result.code).toBe(0);
+      expect(await leaseExec(state)).toBe(0);
       // The probe's own write tries the delegation; the lease's write is gated but does not.
       expect(delegations).toEqual(["1", ""]);
     } finally {
@@ -275,6 +294,26 @@ test.each([
     }
   },
 );
+
+// Kills: leaving units undelegated after a later probe whose exec in the delegated unit completes,
+// so one transient failure costs every later invocation its memory reading until the node restarts;
+// or a probe that no longer tries the delegation once units are left undelegated.
+test("a later probe whose exec after the delegation completes delegates units again", async () => {
+  const failing: { exec?: Partial<CommandResult> } = { exec: { code: 126 } };
+  const { delegations, run } = delegationRun(failing);
+  const state = await harness({ gateFromProbe: true, internals: { run } });
+  try {
+    expect((await state.backend.probe()).detail).toContain("invocation memory peak unavailable");
+    delete failing.exec;
+    // The fake's `podman unshare` removes nothing, and the harness names every probe alike.
+    await rm(join(state.root, "workspaces", "probe-fake-probe"), { recursive: true });
+    expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
+    expect(await leaseExec(state)).toBe(0);
+    expect(delegations).toEqual(["1", "1", "1"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
 
 // Kills: passing the gated probe on a successful command whose client was never placed.
 test("the gated probe fails when the runner never reports its client", async () => {
