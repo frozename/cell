@@ -457,6 +457,45 @@ test.each(["check", "build"] as const)(
   10_000,
 );
 
+// Kills: recreating a unit for a dependency change while an exec client of the removed one is still
+// running, which lets it start its workload in the replacement, or leaving that lease in service.
+test("a dependency detach waits for the removed unit's exec clients", async () => {
+  const f = fixture();
+  await started(f, "check");
+  const exit = Promise.withResolvers<number>();
+  const running: InvocationState = {
+    ...invocation(f, { wasLaunched: true, state: "launched" }),
+    clientExit: exit.promise,
+  };
+  register(f, "exec", running);
+  const before = f.log.length;
+  let detached = false;
+  const detaching = f.lifecycle.detachDependencies(leaseId).then(() => {
+    detached = true;
+  });
+  await Bun.sleep(100);
+  expect(detached).toBe(false);
+  expect(f.log.slice(before)).not.toContain("clear");
+  exit.resolve(143);
+  await detaching;
+  expect(f.log.at(-1)).toBe("clear");
+  expect(f.retired.size).toBe(0);
+});
+
+// Kills: treating a detach as proven while an exec client cannot be shown to have exited.
+test("a dependency detach whose exec client does not exit retires the lease", async () => {
+  const f = fixture();
+  await started(f, "check");
+  register(f, "exec", {
+    ...invocation(f, { wasLaunched: true, state: "launched" }),
+    clientExit: new Promise<number>(() => undefined),
+  });
+  expect(await rejectionReason(f.lifecycle.detachDependencies(leaseId))).toContain(
+    "slot must be retired: command cleanup could not be proven: invocation clients did not exit",
+  );
+  expect(f.retired).toEqual(new Set([leaseId]));
+}, 10_000);
+
 // Kills: giving up a release before the container removal when a placement write has not settled,
 // reporting that release as proven, or forgetting the lease so a second release cannot finish it.
 test.each(["terminal", "scratch"] as const)(

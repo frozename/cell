@@ -177,3 +177,71 @@ test("an operation that rejects while termination waits does not decide the term
   expect(await stop).toBe("resolved");
   expect(f.runtime.isCleanupUnproven()).toBe(false);
 });
+
+/** A backend whose createLease leaves a unit it could not remove, with that unit's removal. */
+function unprovenCreation(removeUnit?: () => Promise<void>): IsolationBackend {
+  const fake = new FakeBackend();
+  const failure = new Error("slot must be retired: failed lease release");
+  return {
+    flavour: fake.flavour,
+    probe: (): Promise<BackendProbe> => fake.probe(),
+    createLease: (): Promise<IsolationUnit> =>
+      Promise.reject(removeUnit === undefined ? failure : Object.assign(failure, { removeUnit })),
+  };
+}
+
+// Kills: dropping the removal a failed creation handed over, memoising its failure, running it
+// twice at once or again once proven, or returning the slot to service after it.
+test("termination retries the removal a failed creation left unproven", async () => {
+  const removals: Latch[] = [];
+  const backend = unprovenCreation(async () => {
+    const removal = Promise.withResolvers<undefined>();
+    removals.push(removal);
+    await removal.promise;
+  });
+  const f = { ...fixture({ backend }), removals };
+  expect(await f.runtime.start()).toMatchObject({ ok: false, error: { code: "unavailable" } });
+  expect(f.runtime.isCleanupUnproven()).toBe(true);
+  const first = f.runtime.terminate("released");
+  (await attempt(f, 1)).reject(new Error("removal failed"));
+  await first;
+  expect(f.runtime.isCleanupUnproven()).toBe(true);
+  const second = f.runtime.terminate("released");
+  const sharing = f.runtime.terminate("released");
+  const removal = await attempt(f, 2);
+  expect(f.runtime.isBusy()).toBe(true);
+  removal.resolve(undefined);
+  await Promise.all([second, sharing]);
+  await f.runtime.terminate("released");
+  expect(removals).toHaveLength(2);
+  expect(f.runtime.isCleanupUnproven()).toBe(false);
+  expect(f.runtime.isRetired()).toBe(true);
+  expect(f.retired).toEqual(["Lease creation cleanup could not be proven"]);
+});
+
+// Kills: reporting a failed creation as cleaned when its backend offered no removal to prove it.
+test("a failed creation without a removal stays unproven", async () => {
+  const f = fixture({ backend: unprovenCreation() });
+  await f.runtime.start();
+  await f.runtime.terminate("released");
+  await f.runtime.terminate("released");
+  expect(f.runtime.isCleanupUnproven()).toBe(true);
+});
+
+// Kills: keeping a termination that rejected because the embedder's retirement callback threw,
+// so no later termination asks for the removal again.
+test("a retirement callback that throws does not stop later removal attempts", async () => {
+  const f = fixture({
+    onRetire: (): void => {
+      throw new Error("callback failed");
+    },
+  });
+  await f.runtime.start();
+  const first = outcome(f.runtime.terminate("released"));
+  (await attempt(f, 1)).reject(new Error("removal failed"));
+  expect(await first).toBe("callback failed");
+  const second = outcome(f.runtime.terminate("released"));
+  (await attempt(f, 2)).resolve(undefined);
+  expect(await second).toBe("resolved");
+  expect(f.runtime.isCleanupUnproven()).toBe(false);
+});

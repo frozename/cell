@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { data } from "./control-fixtures.js";
+import { acquireInput, data } from "./control-fixtures.js";
 import { lease, ready, setup } from "./node-service-fixture.js";
 
 function pending(db: Database, id: string): unknown {
@@ -52,3 +52,27 @@ test("node close retries a failed unit removal and records its proof", async () 
   expect(pending(db, id)).toEqual({ state: "released", cleanupPending: 0 });
   expect(retirements(db)).toEqual([{ reason: "Lease cleanup could not be proven" }]);
 });
+
+// Kills: leaving the unit of a failed creation to the process's end instead of asking the backend
+// again on later sweeps and on close, or clearing the pending cleanup before it is proven.
+test.each(["sweep", "close"] as const)(
+  "%s retries the removal a failed creation left unproven",
+  async (retry) => {
+    await using f = await setup();
+    Object.assign(f.controls, { failCreate: true, removableCreate: true, failCleanup: true });
+    await f.service.control.acquire(f.base.auth(acquireInput));
+    const [failed] = data(await f.service.control.list(f.base.auth({})));
+    if (failed === undefined) throw new Error("missing failed grant");
+    const id = failed.leaseId;
+    using db = new Database(f.path);
+    await f.service.control.sweep();
+    const attempts = f.controls.cleanups.length;
+    expect(attempts).toBeGreaterThan(0);
+    expect(pending(db, id)).toEqual({ state: "released", cleanupPending: 1 });
+    f.controls.failCleanup = false;
+    await (retry === "sweep" ? f.service.control.sweep() : f.service.close());
+    expect(f.controls.cleanups).toHaveLength(attempts + 1);
+    expect(pending(db, id)).toEqual({ state: "released", cleanupPending: 0 });
+    expect(retirements(db)).toEqual([{ reason: "Lease creation cleanup could not be proven" }]);
+  },
+);
