@@ -445,6 +445,9 @@ test("rejects a sticky subtree requiring more than 256 recursive directory opens
     expect(await readFile(sibling, "utf8")).toBe("sibling");
     expect(await readFile(outside, "utf8")).toBe("outside");
     expect(await readdir(mountPoint)).toEqual([]);
+    // The recursive rm in cleanup gets much slower with depth: it measured about 1 s for this tree
+    // on macOS, most of the test, against about 50 ms for the rm utility.
+    expect(await Bun.spawn(["/bin/rm", "-rf", "--", stale]).exited).toBe(0);
   });
 });
 
