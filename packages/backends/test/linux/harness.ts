@@ -20,6 +20,7 @@ import {
   SCRATCH_CHECK_NAME,
 } from "#linux-backend";
 
+import { type BadInspection, inspectionCommand, recordCreate } from "./fake-inspection.js";
 import {
   invocationGate,
   invocationInspection,
@@ -55,19 +56,6 @@ interface ManagementSettings {
   readonly truncatedInfo?: boolean;
   readonly truncatedInspection?: boolean;
 }
-
-type BadInspection =
-  | "dependency-rw"
-  | "extra-mount"
-  | "tmpfs-option"
-  | "security-opt-substring"
-  | "network"
-  | "readonly"
-  | "user"
-  | "caps"
-  | "capeff"
-  | "memory"
-  | "pids";
 
 /** `gateFromProbe` leaves the invocation gate to the backend's own default and probe. */
 interface HarnessSettings
@@ -139,6 +127,8 @@ interface HarnessSettings
   readonly tmpfsMountOptions?: string;
   /** The fake in-unit `stat -c '%n %a %u %g'` line for /tmp; defaults to the sandbox-owned 1777 root. */
   readonly tmpfsRootStat?: string;
+  /** The Seccomp mode the fake in-unit /proc/self/status reports; defaults to 2, a filter in force. */
+  readonly seccompMode?: number;
 }
 
 function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: string): string {
@@ -152,102 +142,6 @@ function fakeInfo(settings: HarnessSettings, storageRoot: string, runRoot: strin
     },
     store: { graphRoot: storageRoot, runRoot },
   });
-}
-
-function fakeInspection(settings: HarnessSettings, root: string, canonicalRoot: string): string {
-  return JSON.stringify([
-    {
-      Config: { User: settings.badInspection === "user" ? "0:0" : "1000:1000" },
-      EffectiveCaps: settings.badInspection === "capeff" ? ["CAP_CHOWN"] : null,
-      Mounts: [
-        {
-          Type: "bind",
-          Source: join(canonicalRoot, "workspaces", "probe-fake-probe"),
-          Destination: "/workspace",
-          RW: true,
-          Options: ["nosuid", "nodev", "rbind"],
-        },
-        {
-          Type: "bind",
-          Source: join(canonicalRoot, "dependencies"),
-          Destination: "/workspace/node_modules",
-          RW: settings.badInspection === "dependency-rw",
-          // Real Podman 4.9.3 output: read-only shows as RW:false, and tmpfs mounts are absent here.
-          Options: ["nosuid", "nodev", "rbind"],
-        },
-        // The sandbox tmpfs mounts are the unit's two named tmpfs volumes; real Podman 4.9.3 lists
-        // them with the volume's _data path as Source and the processed --mount options.
-        ...[
-          ["/tmp", "tmp"],
-          ["/home/sandbox", "home"],
-        ].map(([destination, suffix]) => ({
-          Type: "volume",
-          Name: `cell.probe-fake-probe-${String(suffix)}`,
-          Source: join(
-            root,
-            "podman",
-            "root",
-            "volumes",
-            `cell.probe-fake-probe-${String(suffix)}`,
-            "_data",
-          ),
-          Destination: destination,
-          Driver: "local",
-          RW: true,
-          Options: [
-            ...(settings.badInspection === "tmpfs-option" && destination === "/tmp"
-              ? []
-              : ["noexec"]),
-            "nosuid",
-            "nodev",
-            "U",
-            "rbind",
-          ],
-        })),
-        ...(settings.badInspection === "extra-mount"
-          ? [{ Type: "bind", Source: "/unexpected", Destination: "/unexpected", RW: true }]
-          : []),
-      ],
-      HostConfig: {
-        Binds: [
-          `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
-          `${join(root, "dependencies")}:` +
-            `/workspace/node_modules:${settings.badInspection === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-          "cell.probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
-          "cell.probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
-        ],
-        Tmpfs: {},
-        CapDrop: [
-          ...(settings.badInspection === "caps" ? [] : ["CAP_AUDIT_WRITE"]),
-          "CAP_CHOWN",
-          "CAP_DAC_OVERRIDE",
-          "CAP_FOWNER",
-          "CAP_FSETID",
-          "CAP_KILL",
-          "CAP_MKNOD",
-          "CAP_NET_BIND_SERVICE",
-          "CAP_NET_RAW",
-          "CAP_SETFCAP",
-          "CAP_SETGID",
-          "CAP_SETPCAP",
-          "CAP_SETUID",
-          "CAP_SYS_CHROOT",
-        ],
-        NetworkMode: settings.badInspection === "network" ? "bridge" : "none",
-        UsernsMode: "private",
-        Privileged: false,
-        SecurityOpt: [
-          settings.badInspection === "security-opt-substring"
-            ? "prefix-no-new-privileges"
-            : "no-new-privileges",
-        ],
-        ReadonlyRootfs: settings.badInspection !== "readonly",
-        Memory: settings.badInspection === "memory" ? 1073741823 : 1073741824,
-        PidsLimit: settings.badInspection === "pids" ? 31 : 32,
-        NanoCpus: 1000000000,
-      },
-    },
-  ]);
 }
 
 /**
@@ -343,7 +237,7 @@ function managementOutput(
     (command === "inspect" && settings.truncatedInspection === true)
   )
     return "/usr/bin/head -c 1100000 /dev/zero; exit 0";
-  return `/usr/bin/printf '%s' '${value}'; exit 0`;
+  return `${command === "inspect" ? value : `/usr/bin/printf '%s' '${value}'`}; exit 0`;
 }
 
 function createResponse(settings: HarnessSettings): string {
@@ -574,9 +468,11 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const { writerPidLog, streamProgressLog } = logs;
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
-  const runRoot = "/run/user/2000/cell-podman";
+  // Podman reports the service account's run root, whichever identity a test gives the backend.
+  const serviceUid = settings.dependencyOptions?.identityProvider?.().uid ?? 2000;
+  const runRoot = `/run/user/${String(serviceUid)}/cell-podman`;
   const info = fakeInfo(settings, storageRoot, runRoot);
-  const inspection = fakeInspection(settings, root, canonicalRoot);
+  const inspection = inspectionCommand(settings.badInspection, root, canonicalRoot);
   const output = settings.output ?? "ok";
   const stderr = settings.stderr ?? "";
   const exitCode = settings.exitCode ?? 0;
@@ -592,13 +488,15 @@ ${scratchCheckCommand(settings, root, scratchLog, callLog)}
 /usr/bin/printf '%s\\n' "$@" >> '${argvLog}'
 /usr/bin/printf '%s\\n' "$@" >> '${callLog}'
 shift 4
+fake_runtime_arg=; if [ "$1" = --runtime ]; then fake_runtime_arg=$2; shift 2; fi
 if [ "$1" = stop ] && [ "$2" = --time ]; then ${settings.slowReap === true ? "/bin/sleep 5; exit 0" : ":"}; fi
 if [ "$1" = exec ]; then /usr/bin/env -0 > '${envLog}'; fi
 case "$1" in
   info) ${managementOutput(settings, "info", info)} ;;
   inspect) ${invocationInspection()}; ${managementOutput(settings, "inspect", inspection)} ;;
   image) /usr/bin/printf '%s\\n' '${settings.dependencyArchitecture ?? "amd64"}' ;;
-  create) ${createCommand(settings, root)} ;;
+  create) ${recordCreate(root)}
+    ${createCommand(settings, root)} ;;
   start)
     if [ -f '${root}/recover-start-delay' ]; then /bin/sleep 2; fi
     case "$*" in
@@ -619,7 +517,7 @@ case "$1" in
       *uid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *gid_map*) /usr/bin/printf '0 2000 1\\n1 100000 10000\\n'; exit 0 ;;
       *"cat /proc/self/cgroup") /usr/bin/printf '0::/user.slice/user-1000.slice/${cgroupPath}\\n'; exit 0 ;;
-      */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\n'; exit 0 ;;
+      */proc/self/status*) /usr/bin/printf 'CapEff:\\t0000000000000000\\nSeccomp:\\t${String(settings.seccompMode ?? 2)}\\n'; exit 0 ;;
       */proc/1/comm*) ${settings.initMissing === true ? "exit 127" : `/usr/bin/printf '${settings.initName ?? "podman-init"}\\n'; exit 0`} ;;
       ${tmpfsMountResponses(settings)}
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;

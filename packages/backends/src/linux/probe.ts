@@ -4,7 +4,7 @@ import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { RuntimeDialect } from "./runtime-dialect.js";
+import type { RuntimeDialect, UnitCreateSpec } from "./runtime-dialect.js";
 import type {
   LinuxBackendProbe,
   StorageIsolation,
@@ -82,7 +82,14 @@ export class LinuxProbe {
   constructor(options: ProbeOptions) {
     this.options = options;
   }
+  /** The dialect hears how every probe ended: it may hold units back until one has passed. */
   async probe(): Promise<LinuxBackendProbe> {
+    const result = await this.attempt();
+    this.options.dialect.probed(result.available);
+    return result;
+  }
+
+  private async attempt(): Promise<LinuxBackendProbe> {
     if (this.options.images.size === 0)
       return { available: false, detail: "no images are allowlisted" };
     try {
@@ -231,6 +238,16 @@ export class LinuxProbe {
       diskGiB: 0.001,
       inodes: 4096,
     };
+    const { dialect } = this.options;
+    const spec: UnitCreateSpec = {
+      container: unit,
+      image,
+      workspace,
+      limits,
+      dependencies: this.options.dependencyRoot,
+      cgroupParent: this.options.cgroupParentSlice,
+    };
+    await dialect.prepare("probe");
     await makeWorkspaceDirectory(workspace);
     const releaseClaim = this.options.claimUnit(unit);
     const volumes = await createSandboxTmpfsVolumes(this.options, unit, limits);
@@ -240,35 +257,24 @@ export class LinuxProbe {
       await this.options.removeProbeWorkspace(workspace);
       return {
         available: false,
-        detail: podmanFailure("Podman create probe tmpfs volumes", volumes).message,
+        detail: dialect.failure("probe-create-volumes", volumes).message,
       };
     }
-    const created = await this.options.run(
-      this.options.base(
-        this.options.dialect.createArgv({
-          container: unit,
-          image,
-          workspace,
-          limits,
-          dependencies: this.options.dependencyRoot,
-          cgroupParent: this.options.cgroupParentSlice,
-        }),
-      ),
-    );
+    const created = await this.options.run(this.options.base(dialect.createArgv(spec)));
     if (created.code !== 0) {
       await this.removeProbeVolumes(unit);
       releaseClaim();
       await this.options.removeProbeWorkspace(workspace);
       return {
         available: false,
-        detail: podmanFailure("Podman create probe unit", created).message,
+        detail: dialect.failure("probe-create", created).message,
       };
     }
     let inspectionProblem: string | undefined;
     let invocationProblem: string | undefined;
     let cleanupFailure: Error | undefined;
     try {
-      inspectionProblem = await this.inspectProbeUnit(unit, workspace, limits);
+      inspectionProblem = await this.inspectProbeUnit(spec);
       if (inspectionProblem === undefined)
         invocationProblem = await this.options.probeInvocation(unit);
     } finally {
@@ -293,16 +299,14 @@ export class LinuxProbe {
   private async removeProbeVolumes(unit: string): Promise<void> {
     const left = await removeSandboxTmpfsVolumes(this.options, unit);
     if (left !== undefined)
-      console.error(podmanFailure("Podman probe tmpfs volume removal", left).message);
+      console.error(this.options.dialect.failure("probe-volume-removal", left).message);
   }
 
-  private async inspectProbeUnit(
-    unit: string,
-    workspace: string,
-    limits: Resources,
-  ): Promise<string | undefined> {
-    const started = await this.options.run(this.options.base(["start", unit]));
-    requireProbeCommand("Podman start probe unit", started);
+  private async inspectProbeUnit(spec: UnitCreateSpec): Promise<string | undefined> {
+    const { container: unit, workspace, limits } = spec;
+    const { dialect } = this.options;
+    const started = await this.options.run(this.options.base(dialect.startArgv(unit)));
+    if (started.code !== 0) throw dialect.failure("probe-start", started);
     const inspected = await this.options.run(
       this.options.base(["inspect", unit], { outputMaxBytes: MANAGEMENT_OUTPUT_MAX_BYTES }),
     );
@@ -365,7 +369,10 @@ export class LinuxProbe {
       gidMap,
     );
     if (identityProblem !== undefined) return identityProblem;
-    return probeCapEffReason(capEff);
+    const status = text(capsCheck.stdout);
+    return (
+      probeCapEffReason(capEff) ?? dialect.unitProblem(spec, { inspection: values[0], status })
+    );
   }
 
   private async probeCgroupParent(unit: string): Promise<string | undefined> {

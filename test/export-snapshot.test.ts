@@ -131,6 +131,8 @@ async function commitFixture(repo: string, message: string): Promise<string> {
   return await fixtureGit(repo, "rev-parse", "HEAD");
 }
 
+const SECCOMP_FILES = ["LICENSE.Apache-2.0", "NOTICE", "check-build.json", "terminal.json"];
+
 async function seedFixture(repo: string, image: string | Uint8Array): Promise<string> {
   await mkdir(repo);
   await fixtureGit(repo, "init", "--quiet", "--initial-branch=main");
@@ -139,6 +141,8 @@ async function seedFixture(repo: string, image: string | Uint8Array): Promise<st
   await fixtureFile(repo, "images/Containerfile", image);
   await fixtureFile(repo, "scripts/export-snapshot-verify.ts", "export {};\n");
   await fixtureFile(repo, "packages/contract/fixtures/sandbox-v1/exit-table.json", "{}");
+  for (const name of SECCOMP_FILES)
+    await fixtureFile(repo, `packages/backends/fixtures/seccomp/${name}`, "{}");
   for (const pkg of PACKAGES) {
     await fixtureFile(repo, `packages/${pkg}/package.json`, '{"version":"0.0.0"}');
     await fixtureFile(repo, `packages/${pkg}/src/index.ts`, `export const ${pkg} = 1;\n`);
@@ -338,6 +342,7 @@ test("includes only the shipping closure and its runtime assets", async () => {
       "verify-snapshot.ts",
       "packages/backends/README.md",
       "packages/contract/fixtures/sandbox-v1/exit-table.json",
+      ...SECCOMP_FILES.map((name) => `packages/backends/fixtures/seccomp/${name}`),
       "packages/backends/src/linux/dependency-helper.ts",
       "packages/backends/src/linux/workspace-helper.ts",
     ]) {

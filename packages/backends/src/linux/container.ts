@@ -227,6 +227,9 @@ export class ContainerLifecycle implements FetchLease {
     workspace: string,
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
+    // Before the lease's record changes: a create the dialect refuses ran no command, so the
+    // lease is left exactly as it was and nothing is removed for it.
+    await this.dialect.prepare("unit");
     // A mark outlives the process that wrote it, so every create clears one, lazy or not.
     const marked = await this.dependencies.uncreatedLeases.clear(args.leaseId);
     const pending = this.uncreated.get(args.leaseId);
@@ -254,6 +257,7 @@ export class ContainerLifecycle implements FetchLease {
     const container = safeLeaseName(args.leaseId);
     const argv = this.dialect.createArgv({
       container,
+      kind: args.kind,
       image: args.image,
       workspace,
       limits: args.limits,

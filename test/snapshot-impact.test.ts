@@ -74,6 +74,8 @@ async function baseFixture(repo: string): Promise<string> {
   await put(repo, "images/Containerfile", "FROM scratch\n");
   await put(repo, "scripts/export-snapshot-verify.ts", "export {};\n");
   await put(repo, "packages/contract/fixtures/sandbox-v1/exit-table.json", '{"ok":0}');
+  for (const name of ["LICENSE.Apache-2.0", "NOTICE", "check-build.json", "terminal.json"])
+    await put(repo, `packages/backends/fixtures/seccomp/${name}`, "{}");
   for (const pkg of PACKAGES) {
     await put(repo, `packages/${pkg}/package.json`, manifestText(pkg));
     await put(repo, `packages/${pkg}/src/index.ts`, `export const ${pkg} = 1;\n`);

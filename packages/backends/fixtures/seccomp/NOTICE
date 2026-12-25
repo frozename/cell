@@ -1,0 +1,47 @@
+Seccomp profiles for cell sandbox units
+=======================================
+
+check-build.json and terminal.json in this directory are derived from the
+default seccomp profile of the containers/common project:
+
+  https://github.com/containers/common
+  pkg/seccomp/seccomp.json at tag v0.57.4
+  sha256 cc374cf23846ce1f62f4dc807a8e2b8673c783c6f56cb475467621035d281e6c
+
+In the cell source repository, baseline/containers-common-0.57.4.json beside
+this notice is that file, unmodified, and the tests compare the two derived
+profiles against it. An exported snapshot of cell carries the two derived
+profiles, this notice and the license, and not the baseline; the URL, tag and
+digest above identify it. It is the profile Podman applies by default on
+Ubuntu 24.04.
+
+The original file is the work of the containers/common authors, whose seccomp
+package carries the notice "Copyright 2013-2018 Docker, Inc.", and is licensed
+under the Apache License, Version 2.0. A copy of that license is in
+LICENSE.Apache-2.0 in this directory. The original and the two derived files
+remain under that license; the rest of this repository is under the license in
+the repository root.
+
+Changes made to the original in check-build.json and terminal.json
+-----------------------------------------------------------------
+
+Every rule that differs from the original carries a "comment" that starts with
+"cell:" and states the change and its reason. In summary:
+
+1. The profile is resolved for a container that holds no capability. Rules the
+   original applies only to a container that holds a capability are removed,
+   and rules it applies only to a container that lacks one are kept without
+   that condition. Exact duplicate rules are removed.
+2. keyctl is removed from the allowed calls and answered with EPERM. add_key
+   and request_key, which the original does not allow and so answers with
+   ENOSYS, are answered with EPERM.
+3. unshare and clone are removed from the allowed calls. Each is answered with
+   EPERM when its flags include CLONE_NEWUSER and allowed otherwise.
+4. clone3 is removed from the allowed calls and answered with ENOSYS.
+5. setns is removed from the allowed calls; the original's EPERM rule for it
+   remains.
+6. In check-build.json only: ptrace, process_vm_readv and process_vm_writev
+   are removed from the allowed calls and answered with EPERM.
+
+Nothing is allowed that the original does not allow a container without
+capabilities.

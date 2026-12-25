@@ -3,7 +3,7 @@ import type { Resources } from "@cell/contract";
 import { isAbsolute } from "node:path";
 
 import { dependencyMemberPath } from "./paths.js";
-import { sandboxHardeningArgs } from "./podman-dialect.js";
+import { engineArgs, sandboxHardeningArgs, type UnitEngineOptions } from "./podman-dialect.js";
 import { FETCH_UNIT_PREFIX, isDigestImage, isSafeId } from "./validation.js";
 
 export { FETCH_UNIT_PREFIX } from "./validation.js";
@@ -24,11 +24,13 @@ export function podmanFetchArgv(args: {
   readonly staging: string;
   readonly control: string;
   readonly cgroupParent?: string | undefined;
+  readonly engine?: UnitEngineOptions | undefined;
 }): string[] {
   if (!isDigestImage(args.image)) throw new Error("invalid dependency fetch image");
   if (!safeFetchBind(args.staging) || !safeFetchBind(args.control))
     throw new Error("unsafe dependency fetch bind source");
   return [
+    ...engineArgs(args.engine ?? {}),
     "create",
     "--name",
     fetchUnitName(args.leaseId),
@@ -36,6 +38,7 @@ export function podmanFetchArgv(args: {
       ...args,
       container: fetchUnitName(args.leaseId),
       entrypoint: '["bun","/cell/ctl/driver.js"]',
+      seccompProfile: args.engine?.seccompProfile,
     }),
     "--env",
     "BUN_INSTALL_CACHE_DIR=/cell/cache",

@@ -18,6 +18,7 @@ import type { ExecutionArgs } from "./execution.js";
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
 import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
 import type { InvocationState } from "./invocation-state.js";
+import type { RuntimeDialect } from "./runtime-dialect.js";
 import type {
   CreateUnitArgs,
   InvocationStopResult,
@@ -50,7 +51,7 @@ import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
-import { podmanDialect } from "./podman-dialect.js";
+import { podmanEngine } from "./podman-dialect.js";
 import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
@@ -101,6 +102,11 @@ export interface LinuxBackendInternals {
   readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
   readonly scheduleEnvSweep?: ScheduleEnvSweep;
+  /**
+   * Replaces the container engine dialect the lease lifecycle and the probe would get from the
+   * backend's options. Fetch units keep the options' own dialect, which then hears of no probe.
+   */
+  readonly dialect?: RuntimeDialect;
 }
 
 /** Rootless Podman backend with one fresh container per lease. */
@@ -213,13 +219,14 @@ export class LinuxContainerBackend implements IsolationBackend {
       (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
-    this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
-      base: this.base.bind(this),
-      run: this.run,
-      launcher: this.helperLauncher,
-    });
+    const engine = podmanEngine(options, this.root);
     const management = { base: this.base.bind(this), run: this.run };
-    const invocationBoundary = new InvocationBoundary(
+    this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
+      ...management,
+      launcher: this.helperLauncher,
+      fetchEngine: engine.fetch,
+    });
+    this.invocationBoundary = new InvocationBoundary(
       management,
       new InvocationCgroup({
         ...management,
@@ -228,13 +235,12 @@ export class LinuxContainerBackend implements IsolationBackend {
       }),
       placementBudgetFromEnv(),
     );
-    this.invocationBoundary = invocationBoundary;
     this.lifecycle = new ContainerLifecycle({
-      invocationBoundary,
+      invocationBoundary: this.invocationBoundary,
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
-      dialect: podmanDialect,
+      dialect: internals.dialect ?? engine.dialect,
       dependencyRoot: this.dependencyRoot,
       cgroupParentSlice: this.cgroupParentSlice,
       kinds: this.kinds,
@@ -255,7 +261,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.uncreatedLeases,
     );
     this.executions = new LinuxExecutions({
-      invocationBoundary,
+      invocationBoundary: this.invocationBoundary,
       lifecycle: this.lifecycle,
       invocations: this.invocations,
       gate: this.workspaceGate,
