@@ -291,12 +291,15 @@ test("a store file that is not a regular file is never cloned or followed", asyn
       link: { file: link, contents: "first" },
       missing: { file: join(state.root, "store", "missing"), contents: "first" },
     });
+    // The link goes first and alone: it names a file with the planned bytes, so only the check
+    // of the source itself keeps it from being cloned, and no earlier refusal ends the attempts.
+    await state.applier.installEntries([file("link", "first")], undefined, supplied);
     await state.applier.installEntries(
       ["directory", "fifo", "link", "missing"].map((path) => file(path, "first")),
       undefined,
       supplied,
     );
-    expect(reported).toEqual([0]);
+    expect(reported).toEqual([0, 0]);
     for (const path of ["directory", "fifo", "link", "missing"]) {
       const placed = await lstat(join(state.workspace, path));
       expect([
