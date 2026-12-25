@@ -36,6 +36,12 @@ export const PLACEMENT_WAIT = "placement-wait";
 export const NO_MEMORY_PEAK = "no-memory-peak";
 /** While this file exists under the root, the kernel refuses every write that delegates a unit. */
 export const REFUSE_DELEGATION = "refuse-delegation";
+/**
+ * While this file exists under the root, a stop has left the unit's cgroup delegated: it still has
+ * the unit's home and the memory controller, so the runtime's start of the unit is refused until
+ * the stopped unit's cgroup is cleared as a delegated one.
+ */
+export const DELEGATED_LEFTOVER = "delegated-leftover";
 /** Exists under the root, holding the unit's `cgroup.subtree_control`, while the unit is delegated. */
 const UNIT_SUBTREE_CONTROL = "unit-subtree-control";
 
@@ -66,6 +72,11 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
       return await readFile(join(dir, path.slice("/proc/".length)), "utf8");
     },
   };
+}
+
+/** The fake's `podman start` of a unit whose stopped cgroup was left delegated. */
+export function leftoverStart(root: string): string {
+  return `if [ -f '${root}/${DELEGATED_LEFTOVER}' ]; then echo 'cgroup.procs: device or resource busy' >&2; exit 125; fi`;
 }
 
 export function invocationInspection(): string {
@@ -132,7 +143,7 @@ export function invocationManagement(root: string, kill: string): string {
           while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
           exit 0 ;;
         "cd -- "*)
-          [ -z "$8" ] || /bin/rm -f -- '${root}/${UNIT_SUBTREE_CONTROL}'
+          [ -z "$8" ] || /bin/rm -f -- '${root}/${UNIT_SUBTREE_CONTROL}' '${root}/${DELEGATED_LEFTOVER}'
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
             /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" "$dir/memory.peak" && /bin/rmdir -- "$dir" || exit 1
