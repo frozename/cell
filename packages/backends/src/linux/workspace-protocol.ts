@@ -187,22 +187,47 @@ function metadata(entry: ArchiveEntry, offered: ContentSource | undefined): Inst
   return installEntry(source === undefined ? fields : { ...fields, source });
 }
 
-/** The header the helper is sent ahead of a batch's bytes. */
+function sourceOf(entry: InstallEntry): EntrySource | undefined {
+  return entry.type === "file" ? entry.source : undefined;
+}
+
+// What a source adds to its entry in the header: one more member of the entry's object.
+function sourceBytes(source: EntrySource | undefined): number {
+  return source === undefined ? 0 : Buffer.byteLength(`,"source":${JSON.stringify(source)}`);
+}
+
+/**
+ * The header the helper is sent ahead of a batch's bytes. A source is only a saving, so it is
+ * carried only while the header stays within its cap: a batch is refused for its header exactly
+ * when it would be without sources, and an entry whose source is left out has its bytes written
+ * like any entry that was never offered one.
+ */
 export function batchHeader(
   batch: WorkspaceUpload,
   managedViews: readonly string[],
   cap = maxHeaderBytes,
 ): Uint8Array {
-  const header = new TextEncoder().encode(
-    JSON.stringify({
-      remove: batch.remove,
-      install: batch.install.map(({ entry }) => entry),
-      bytes: batch.bytes,
-      managedViews,
+  const entries = batch.install.map(({ entry }) => entry);
+  const encode = (install: readonly object[]): Uint8Array =>
+    new TextEncoder().encode(
+      JSON.stringify({ remove: batch.remove, install, bytes: batch.bytes, managedViews }),
+    );
+  const header = encode(entries);
+  if (header.length <= cap) return header;
+  const sources = entries.reduce((total, entry) => total + sourceBytes(sourceOf(entry)), 0);
+  let room = cap - (header.length - sources);
+  if (room < 0) throw new SyncQuota();
+  return encode(
+    entries.map((entry) => {
+      const cost = sourceBytes(sourceOf(entry));
+      if (cost <= room) {
+        room -= cost;
+        return entry;
+      }
+      // An undefined member is not written, and the entry's other members keep their order.
+      return { ...entry, source: undefined };
     }),
   );
-  if (header.length > cap) throw new SyncQuota();
-  return header;
 }
 
 export function workspaceUpload(
