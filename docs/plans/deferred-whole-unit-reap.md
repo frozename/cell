@@ -11,8 +11,9 @@ some of them; the other timings quoted below come from constants in the code.
 A `check` or `build` exec ends with a whole-unit reap, on the critical path of the exec response:
 
 - `needsWholeUnit` (`packages/executor/src/exec/core.ts`) is true for `check` and `build`. For
-  these kinds `ContainerLifecycle.usesInvocationGate` (`container.ts`) is false, so the exec runs
-  without the exec wrapper and without a per-invocation cgroup leaf.
+  these kinds `ContainerLifecycle.usesInvocationGate` (`container.ts`) is false, so `execCommand`
+  (`execution.ts`) gives the exec wrapper an empty leaf name. The exec still runs behind
+  `EXEC_WRAPPER`, but the wrapper does not wait for a per-invocation cgroup leaf and none exists.
 - An exec that arrives through the node is supervised by `runStructuredExec` (`core.ts`). For these
   kinds it calls `unit.kill()` however the exec ended (`killOnEnd`, or `watchCancellation` on a
   cancellation), and the result waits for that call. `stopLease` (`executions.ts`) turns it into a
@@ -26,7 +27,7 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
   clients to exit, but only for the other kinds: `needsWholeUnit` skips that wait for `check` and
   `build`. The reap publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound)
   that the next exec awaits through `assertScratchProven` (`executions.ts`, `prepareExecution`).
-- Terminal and scratch-style execs already avoid this. They run behind `EXEC_WRAPPER`, which waits
+- Terminal and scratch-style execs already avoid this. Their wrapper gets a leaf name, so it waits
   until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
   `cgroup.kill` to the leaf and polls `cgroup.events` until `populated 0`
   (`InvocationCgroup.killAndProve`), checking Yama `ptrace_scope >= 1` before and after. With the
@@ -57,9 +58,8 @@ returns a response on weaker evidence than today's reap gives for process livene
 Option A (recommended): run check and build behind the same gate and leaf as terminal execs.
 
 - `usesInvocationGate` would stop excluding `check` and `build` when the deferred reap is enabled
-  for the lease. `execCommand` then wraps the command in `EXEC_WRAPPER` with a leaf name, and
-  `InvocationBoundary.place` moves the `podman exec` root into `invoke-<uuid>` under the unit's
-  cgroup.
+  for the lease. `execCommand` then passes the wrapper a leaf name, and `InvocationBoundary.place`
+  moves the `podman exec` root into `invoke-<uuid>` under the unit's cgroup.
 - The wrapper does not start the workload until `/proc/self/cgroup` shows the leaf. A forked
   descendant inherits the leaf. So no workload code runs outside the leaf, and the placement
   verification (`verifyPlacement`, the `PLACE` script) fails closed if the root cannot be proven
@@ -99,11 +99,19 @@ Behaviour that must change for check and build under Option A, and needs tests:
   cancellation path (`cancelInvocations`, `stopsWholeUnitOnAbort`, `handleDirectFailure`) sends
   every abort to a whole-unit reap. Under the leaf, an abort or timeout can use the targeted
   stop first and keep the reap as the fallback.
-- The wrapper adds its own overhead (a temp directory, two fifos, up to about 200 ms output relay
-  drain, metrics markers on stderr). The exec path for check and build would pick that up. Its
-  cost can offset the gain and must be measured in the same A/B (section 5).
-- Result parsing for check and build must handle the wrapper's stderr markers, as the terminal
-  path does.
+- Check and build execs would pick up the leaf path: the wrapper's wait for its leaf, the host
+  placement, the kill and proof, and the leaf's removal. Placement, kill and removal each launch
+  `podman unshare` (`invocation-cgroup.ts`), and the first placement after a unit start also runs
+  `podman inspect` (`resolveUnit`, `invocation-boundary.ts`). This cost can offset the gain and must
+  be measured in the same A/B (section 3.5). The wrapper itself is not a new cost: its temp
+  directory, two fifos, output relay drain and stderr metrics markers are already part of every
+  check and build exec, and `execCommand` sets `metricsMarker` for every kind, so parsing them does
+  not change.
+- The reported CPU time would come from the leaf's own counter instead of the wrapper's reading
+  (`metered`, `executions.ts`).
+- With the opt-in `execSignals`, a gated exec uses `SIGNALLABLE_EXEC_WRAPPER` and its kind accepts
+  the signal verb (`signalsKind`, `backend.ts`). Phase 1 must decide whether check and build get
+  that too.
 
 ### 3.2 What the restart does today besides killing processes
 
@@ -216,28 +224,32 @@ What the gain depends on:
   exec, and the cost moves rather than disappears. The saving is only the part that overlaps
   with the client's time between execs, which is zero for a tight loop of execs.
 - When release follows, the restart is removed entirely. Release still pays unit removal.
-- The leaf path adds wrapper overhead to check and build execs (3.1). If that costs a
-  comparable amount to the reap's kill part, the net gain on the repeat-exec path may be near
-  zero or negative.
+- The leaf path (3.1) adds its own cost to every check and build exec. If that is close to the
+  cost of the stop and the start, the net gain on the final exec of a lease is near zero. On the
+  repeat-exec path, where the restart still happens, the net may be near zero or negative.
 
 Measurement in Linux CI, using the existing e2e harness:
 
 1. Add an internal timer around `reap` stages (stop, start, scratch proof) and around the leaf
-   kill-and-prove, reported next to `podmanSpawns`. The harness already counts Podman
-   subcommands per verb, so a removed `stop` and `start` shows up directly.
-2. Run the existing one-exec-then-release scenario twice in the same job, with the flag off and
-   on, same host, same image, same sample count and discard count. Compare `execOverheadS` p50
-   and p90, `verbs.exec` and `verbs.release` p50, and `cellOverheadP50S`. Release may grow
-   slightly, because it now removes a dirty unit; report it, and judge the net per lease.
+   path (placement, kill-and-prove, removal), reported next to `podmanSpawns`. The harness already
+   counts Podman subcommands per verb, so a removed `stop` and `start` shows up directly.
+2. Run the existing one-exec-then-release scenario twice in the same job, with the flag off and on,
+   same host, same image, same sample count and discard count. Compare `execOverheadS` p50 and p90,
+   `verbs.exec` and `verbs.release` p50, and `cellOverheadP50S`. Release may grow slightly, because
+   it now removes a dirty unit; report it, and judge the net per lease. `execOverheadS` alone would
+   overstate the gain: the wait for the leaf, its placement and the removal of a leaf that is
+   already empty come before the child's exit is reported (`launchStream`, `executions.ts`), so they
+   count as child time (`secs` in `supervise`, `core.ts`). Of the compared figures, only
+   `verbs.exec` and `cellOverheadP50S` include them.
 3. Add a second scenario with several sequential execs on one lease, to show where the cost
    moves (exec 2 onwards) and what the repeat-exec path gains or loses.
 4. Proposed acceptance threshold, for the owner to confirm: ship the flag in a release only if
-   the single-exec scenario improves `execOverheadS` p50 by a clear margin over run-to-run noise
-   and the sequential scenario does not regress p50 or p90.
+   the single-exec scenario improves both `execOverheadS` p50 and `verbs.exec` p50 by a clear margin
+   over run-to-run noise and the sequential scenario does not regress p50 or p90.
 
 Phase 0 did the reap stage timer of item 1, the flag-off run of item 2 and the scenario of item 3.
-There is no leaf kill-and-prove timer yet (`ReapStage` in `reap-timings.ts` has only stop, start
-and scratch), and the flag-on run needs the phase 1 code.
+There is no leaf path timer yet (`ReapStage` in `reap-timings.ts` has only stop, start and scratch),
+and the flag-on run needs the phase 1 code.
 
 Phase 0 results (report only, no threshold). Set `CELL_REAP_TIMINGS=1` to record the stages.
 Source: the `e2e-reap-timings` artifact, which holds `e2e-overhead.json`, `e2e-reap-single.json`
@@ -275,8 +287,9 @@ of #253) and five runs on a host outside CI (Ubuntu 24.04, rootless Podman).
 - The comment puts the reap at about 0.15 to 0.22 s. Stop and start are on the response path; the
   scratch proof already runs after the response.
 - It puts the phase 1 saving at about 0.11 to 0.14 s, roughly 10% of a warm cycle, on the final
-  exec of a lease, minus the cost of the kill-and-prove wrapper, and little on a lease that runs
-  several execs.
+  exec of a lease, minus the cost of what it calls the kill-and-prove wrapper, and little on a
+  lease that runs several execs. That cost is the leaf path of 3.1. The exec wrapper itself ran in
+  every exec measured here, so it is not a further cost to subtract.
 - Its decision: phase 1 is not started. Issue #72 stays open with these numbers, in case later
   measurements change the balance.
 
@@ -300,13 +313,13 @@ table run is inside that spread, so it does not show that the reap became slower
 
 Whether the outcome still holds on the later figures:
 
-- Unchanged: the saving applies only to the final exec of a lease, the wrapper cost is unmeasured,
-  and phase 1 still adds a dirty state, a second admission path and a new race surface, which is
-  what the comment weighs the saving against.
-- Changed: the possible saving is larger than the comment says. Before the wrapper cost it is about
-  0.17 s in the table run, 15% of that run's 1.136 s warm cycle p50 (`totalS` in
-  `e2e-overhead.json`), and about 0.15 s, 13%, at the median of the 37 runs, against roughly 10%
-  in the comment.
+- Unchanged: the saving applies only to the final exec of a lease, the cost of the leaf path is
+  unmeasured, and phase 1 still adds a dirty state, a second admission path and a new race surface,
+  which is what the comment weighs the saving against.
+- Changed: the possible saving is larger than the comment says. Before the cost of the leaf path it
+  is about 0.17 s in the table run, 15% of that run's 1.136 s warm cycle p50 (`totalS` in
+  `e2e-overhead.json`), and about 0.15 s, 13%, at the median of the 37 runs, against roughly 10% in
+  the comment.
 - Not settled: no threshold was recorded for starting phase 1, so the later figures neither confirm
   the decision nor reverse it. They weaken the argument that the saving is small. The decision of
   2026-12-22 stands until the owner reviews it against these figures; phase 1 is still the next
@@ -360,12 +373,14 @@ never changes mode mid-life.
 ## 4. What the safe version saves
 
 The stop and the start are about 0.168 s of the 0.172 s exec overhead in the phase 0 run tabled in
-3.5. The safe version removes them from the final exec of a lease, minus the cost of the leaf
-wrapper, and saves little for a lease that runs many execs. If the leaf wrapper adds overhead
-comparable to what it saves, the net on the common path is small, and the complexity (a dirty
-state, a second admission path, a changed cancel path for check and build) is hard to justify.
-Phase 0 did not measure the wrapper. The design should not proceed past Phase 1 without the
-flag-off and flag-on comparison in 3.5 showing a real gain.
+3.5. The safe version removes them from the final exec of a lease, minus the cost of the leaf path
+(the wait for the leaf, placement, kill and proof, and removal), and saves little for a lease that
+runs many execs. If the leaf path adds overhead comparable to what it saves, the net on the common
+path is small, and the complexity (a dirty state, a second admission path, a changed cancel path for
+check and build) is hard to justify. Phase 0 did not measure the leaf path, because check and build
+do not use it today. The exec wrapper they already run in is part of the measured `verbs.exec`.
+The design should not proceed past Phase 1 without the flag-off and flag-on comparison in 3.5
+showing a real gain.
 
 ## 5. Test plan
 
@@ -427,7 +442,8 @@ Risks:
 - Weaker unit hygiene between execs. The unit holds a prior workload's `/tmp`, IPC objects and
   possibly kept namespaces until the next admission. The state is invisible to every code path
   except an exec, but this is a new invariant that must be kept by construction (dirty flag).
-- Wrapper overhead and behavioural drift on check and build, which today run without it.
+- Leaf path overhead and behavioural drift on check and build, which today run in the exec wrapper
+  without a leaf.
 - A new admission path in the teardown queue, with a race surface against release, pause for
   apply, and dependency prepare.
 - Memory held by idle dirty tmpfs (bounded by the lease limit) until release or next admission.
