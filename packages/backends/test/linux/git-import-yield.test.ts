@@ -1,10 +1,17 @@
 import { WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 
+import { DEFAULT_GIT_IMPORT_LIMITS } from "#linux-git-bundle";
 import { GitBundleImporter } from "#linux-git-import";
-import { type GitObject, type GitTreeRow, importedEntries } from "#linux-git-tree";
+import {
+  type GitObject,
+  type GitTreeRow,
+  importedEntries,
+  parseObjectBatch,
+  treeRows,
+} from "#linux-git-tree";
 
-import { crafted, fakePodman, FixtureRepo, withScratch } from "./git-fixture.js";
+import { bytes, concat, crafted, fakePodman, FixtureRepo, withScratch } from "./git-fixture.js";
 
 const MIB = 1024 * 1024;
 const image = `localhost/cell-linux-sandbox@sha256:${"e".repeat(64)}`;
@@ -46,6 +53,72 @@ test.each([
 ])("importing %s lets other work run throughout", async (_name, contents, paths) => {
   const args = tree(contents, paths);
   expect(await turnsDuring(() => importedEntries(...args))).toBeGreaterThanOrEqual(14);
+});
+
+const objectId = (index: number): string => index.toString(16).padStart(40, "0");
+
+/** A commit over `depth` nested directories whose innermost one holds `count` files. */
+function deepTree(depth: number, count: number): Map<string, GitObject> {
+  const entry = (mode: string, name: string, index: number): Uint8Array =>
+    concat(bytes(`${mode} ${name}\0`), Buffer.from(objectId(index), "hex"));
+  const files = Array.from({ length: count }, (_, index) =>
+    entry("100644", `f${String(index)}`, 1),
+  );
+  const objects = new Map<string, GitObject>([
+    [objectId(0), { type: "commit", data: bytes(`tree ${objectId(depth + 2)}\n\n`) }],
+    [objectId(1), { type: "blob", data: Uint8Array.of(1) }],
+    [objectId(2), { type: "tree", data: concat(...files) }],
+  ]);
+  for (let index = 3; index <= depth + 2; index += 1)
+    objects.set(objectId(index), { type: "tree", data: entry("40000", "d", index - 1) });
+  return objects;
+}
+
+const walkTree = (check: () => void): ReturnType<typeof treeRows> => {
+  const pacer = new WorkPacer(check);
+  return treeRows(deepTree(1000, 3096), objectId(0), "sha1", DEFAULT_GIT_IMPORT_LIMITS, pacer);
+};
+
+// Kills: walking a tree in one synchronous pass, or yielding only between its directories.
+test("walking a deep tree of many entries lets other work run throughout", async () => {
+  expect(await turnsDuring(() => walkTree(() => undefined))).toBeGreaterThanOrEqual(14);
+});
+
+// Kills: a walk that goes on after its caller has gone, or returns the rows it had.
+test("a walk ends at the yield where its caller has gone", async () => {
+  let checks = 0;
+  const gone = new Error("gone");
+  const walk = walkTree(() => {
+    checks += 1;
+    if (checks === 3) throw gone;
+  });
+  expect(await walk.catch((error: unknown) => error)).toBe(gone);
+  expect(checks).toBe(3);
+});
+
+// Kills: parsing every object of an import in one synchronous pass.
+test("parsing many objects lets other work run throughout", async () => {
+  const batch = concat(
+    ...Array.from({ length: 4096 }, (_, index) => bytes(`${objectId(index)} blob 1\na\n`)),
+  );
+  const parse = (): Promise<unknown> =>
+    parseObjectBatch(batch, "sha1", new WorkPacer(() => undefined));
+  expect(await turnsDuring(parse)).toBeGreaterThanOrEqual(14);
+});
+
+// Kills: resolving every link of a tree in one synchronous pass.
+test("resolving many links lets other work run throughout", async () => {
+  const link = bytes("x/".repeat(100) + "x");
+  const objects = new Map<string, GitObject>([[objectId(1), { type: "blob", data: link }]]);
+  const rows = Array.from({ length: 1000 }, (_, index): GitTreeRow => ({
+    path: `l${String(index)}`,
+    kind: "symlink",
+    oid: objectId(1),
+    size: link.byteLength,
+  }));
+  const pacer = new WorkPacer(() => undefined);
+  // The rows alone take 4 yields.
+  expect(await turnsDuring(() => importedEntries(rows, objects, pacer))).toBeGreaterThanOrEqual(12);
 });
 
 // Kills: scanning a blob again for every path that holds it.

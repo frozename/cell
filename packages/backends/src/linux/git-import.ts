@@ -192,12 +192,13 @@ async function settle(
   if (result.outputLimitReached) throw new GitImportRefusal("oversized");
   if (result.code === KILLED_EXIT) throw new GitImportRefusal("resource-limit");
   if (result.code !== 0) throw new GitImportRefusal("integrity");
-  const objects = parseObjectBatch(result.stdout, bundle.format);
   const stop = (): void => {
     if (signal?.aborted === true) throw new ImportStopped();
   };
-  const rows = treeRows(objects, bundle.head, bundle.format, limits);
-  const entries = await importedEntries(rows, objects, new WorkPacer(stop));
+  const pacer = new WorkPacer(stop);
+  const objects = await parseObjectBatch(result.stdout, bundle.format, pacer);
+  const rows = await treeRows(objects, bundle.head, bundle.format, limits, pacer);
+  const entries = await importedEntries(rows, objects, pacer);
   stop();
   return entries;
 }
@@ -234,6 +235,7 @@ export class GitBundleImporter {
       limits.maxBlobBytes,
       limits.maxExpandedBytes,
       limits.maxPathBytes,
+      limits.maxTotalPathBytes,
       resources.memGiB,
       resources.cpuPct,
       resources.pids,

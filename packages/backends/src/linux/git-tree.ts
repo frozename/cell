@@ -35,8 +35,12 @@ const NUL = 0x00;
 const LF = 0x0a;
 const MAX_LINK_HOPS = 40;
 const MAX_LINK_BYTES = 4096;
-/** Total link resolution work per tree; a typical tree's links use a small fraction of it. */
-const MAX_LINK_STEPS = 4 * 1024 * 1024;
+/**
+ * Total link resolution work per tree. A component costs the length of the path it resolves to
+ * and a fixed part, never less than the workspace's own link check spends on it.
+ */
+const MAX_LINK_COST = 128 * 1024 * 1024;
+const LINK_STEP_COST = 64;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function refuse(reason: GitImportRefusalReason): never {
@@ -94,10 +98,11 @@ function isHashedShortName(folded: string, prefix: string): boolean {
   return folded.length === 8 && match !== null && prefix.startsWith(match[1] ?? "~");
 }
 
-function checkPath(path: string, limits: GitImportLimits): void {
-  if (Buffer.byteLength(path) > limits.maxPathBytes) refuse("unsafe-entry");
-  if (hasControl(path) || !workspacePath.safeParse(path).success) refuse("unsafe-entry");
-  if (path.split("/").some(isProtectedComponent)) refuse("denied-path");
+/** Checks one name; the walk has already checked every directory above it the same way. */
+function checkName(name: string): void {
+  if (name.includes("/") || hasControl(name) || !workspacePath.safeParse(name).success)
+    refuse("unsafe-entry");
+  if (isProtectedComponent(name)) refuse("denied-path");
 }
 
 // Raw tree modes exactly as Git writes them. `git ls-tree` canonicalises a mode such as 100664 or
@@ -116,14 +121,16 @@ export interface GitObject {
 }
 
 /** Parses `git cat-file --batch` output; a missing object or a malformed record fails integrity. */
-export function parseObjectBatch(
+export async function parseObjectBatch(
   bytes: Uint8Array,
   format: GitObjectFormat,
-): Map<string, GitObject> {
+  pacer: WorkPacer,
+): Promise<Map<string, GitObject>> {
   const objects = new Map<string, GitObject>();
   const header = /^([0-9a-f]{40}|[0-9a-f]{64}) (commit|tree|blob) (\d+)$/;
   let start = 0;
   while (start < bytes.byteLength) {
+    await pacer.spend(0);
     const newline = bytes.indexOf(LF, start);
     if (newline === -1) refuse("integrity");
     const match = header.exec(decode(bytes.subarray(start, newline)));
@@ -201,49 +208,90 @@ interface Walk {
   readonly rows: GitTreeRow[];
   readonly paths: Set<string>;
   expanded: number;
+  pathBytes: number;
 }
 
-function entryRow(entry: RawTreeEntry, prefix: string, walk: Walk): GitTreeRow {
+/** A directory being walked: the entries still to read, and what its path puts before a name. */
+interface WalkedDirectory {
+  readonly entries: Generator<RawTreeEntry, void, undefined>;
+  readonly prefix: string;
+  readonly prefixBytes: number;
+}
+
+function openDirectory(oid: string, prefix: string, walk: Walk): WalkedDirectory {
+  const tree = object(walk.objects, oid, "tree");
+  return {
+    entries: rawTree(tree, walk.format, walk.limits.maxPathBytes),
+    prefix,
+    prefixBytes: Buffer.byteLength(prefix),
+  };
+}
+
+/** Counts the full path before its text is built. */
+function entryPath(entry: RawTreeEntry, directory: WalkedDirectory, walk: Walk): string {
+  const { limits, paths } = walk;
+  const pathBytes = directory.prefixBytes + Buffer.byteLength(entry.name);
+  if (pathBytes > limits.maxPathBytes) refuse("unsafe-entry");
+  checkName(entry.name);
+  walk.pathBytes += pathBytes;
+  if (walk.pathBytes > limits.maxTotalPathBytes) refuse("oversized");
+  const path = directory.prefix + entry.name;
+  if (paths.has(path)) refuse("unsafe-entry");
+  paths.add(path);
+  return path;
+}
+
+function entryRow(entry: RawTreeEntry, directory: WalkedDirectory, walk: Walk): GitTreeRow {
+  const { limits, objects, rows } = walk;
+  if (rows.length >= limits.maxEntries) refuse("oversized");
   // Gitlinks (160000), zero-padded or unusual modes and every other type are refused.
   const kind = kinds.get(entry.mode);
-  if (kind === undefined || entry.name.includes("/")) refuse("unsafe-entry");
-  const path = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
-  checkPath(path, walk.limits);
-  if (walk.paths.has(path)) refuse("unsafe-entry");
-  walk.paths.add(path);
-  if (kind !== "directory" && kind !== "symlink" && isDeniedFileBasename(path))
+  if (kind === undefined) refuse("unsafe-entry");
+  const path = entryPath(entry, directory, walk);
+  if (kind !== "directory" && kind !== "symlink" && isDeniedFileBasename(entry.name))
     refuse("denied-path");
-  const size = kind === "directory" ? 0 : object(walk.objects, entry.oid, "blob").byteLength;
-  if (size > walk.limits.maxBlobBytes) refuse("oversized");
+  const size = kind === "directory" ? 0 : object(objects, entry.oid, "blob").byteLength;
+  if (size > limits.maxBlobBytes) refuse("oversized");
   walk.expanded += size;
+  if (walk.expanded > limits.maxExpandedBytes) refuse("oversized");
   return { path, kind, oid: entry.oid, size };
-}
-
-function walkTree(oid: string, prefix: string, walk: Walk): void {
-  const { limits, rows } = walk;
-  const tree = object(walk.objects, oid, "tree");
-  for (const entry of rawTree(tree, walk.format, limits.maxPathBytes)) {
-    if (rows.length >= limits.maxEntries) refuse("oversized");
-    const row = entryRow(entry, prefix, walk);
-    rows.push(row);
-    if (walk.expanded > limits.maxExpandedBytes) refuse("oversized");
-    if (row.kind === "directory") walkTree(row.oid, row.path, walk);
-  }
 }
 
 /**
  * Walks the head commit's raw tree objects from a cat-file batch and applies the checkout policy
  * to every entry. Rows come out in depth-first tree order; a repeated subtree counts each time.
+ * The walk yields the event loop, and `pacer` ends it at a yield by throwing.
  */
-export function treeRows(
+export async function treeRows(
   objects: ReadonlyMap<string, GitObject>,
   head: string,
   format: GitObjectFormat,
   limits: GitImportLimits,
-): GitTreeRow[] {
-  const walk: Walk = { objects, format, limits, rows: [], paths: new Set(), expanded: 0 };
-  walkTree(rootTree(objects, head, format), "", walk);
-  return walk.rows;
+  pacer: WorkPacer,
+): Promise<GitTreeRow[]> {
+  const rows: GitTreeRow[] = [];
+  const walk: Walk = {
+    objects,
+    format,
+    limits,
+    rows,
+    paths: new Set(),
+    expanded: 0,
+    pathBytes: 0,
+  };
+  const open = [openDirectory(rootTree(objects, head, format), "", walk)];
+  for (let directory = open.at(-1); directory !== undefined; directory = open.at(-1)) {
+    const next = directory.entries.next();
+    if (next.done === true) {
+      open.pop();
+      continue;
+    }
+    const row = entryRow(next.value, directory, walk);
+    rows.push(row);
+    if (row.kind === "directory") open.push(openDirectory(row.oid, `${row.path}/`, walk));
+    await pacer.spend(row.path.length);
+  }
+  return rows;
 }
 
 /** A trie node for each link and each directory above one; nodes elsewhere are never needed. */
@@ -252,40 +300,51 @@ interface LinkNode {
   link?: string;
 }
 
-/** The directories walked so far; undefined marks one the tree does not hold a link below. */
-type LinkStack = (LinkNode | undefined)[];
+interface LinkStep {
+  /** Undefined where the tree holds no link at or below the path. */
+  readonly node: LinkNode | undefined;
+  /** The length of the path from the root to here. */
+  readonly length: number;
+}
+
+/** The directories walked so far. */
+type LinkStack = LinkStep[];
 
 interface LinkWalk {
   readonly root: LinkNode;
   hops: number;
-  /** Components visited and stack entries built across every link in the tree. */
-  steps: number;
+  /** The cost of every component resolved so far, across every link in the tree. */
+  cost: number;
 }
 
-function step(walk: LinkWalk, count: number): void {
-  walk.steps += count;
-  if (walk.steps > MAX_LINK_STEPS) refuse("oversized");
+function charge(walk: LinkWalk, length: number): void {
+  walk.cost += LINK_STEP_COST + length;
+  if (walk.cost > MAX_LINK_COST) refuse("oversized");
+}
+
+function childStep(parent: LinkStep | undefined, part: string, walk: LinkWalk): LinkStep {
+  const { node, length } = parent ?? { node: walk.root, length: -1 };
+  return { node: node?.children.get(part), length: length + 1 + part.length };
 }
 
 function stepLink(stack: LinkStack, part: string, walk: LinkWalk): boolean {
-  step(walk, 1);
+  const next = childStep(stack.at(-1), part, walk);
+  charge(walk, next.length);
   if (part === "" || part === ".") return true;
-  if (part === "..") return stack.splice(-1, 1).length === 1;
+  if (part === "..") return stack.pop() !== undefined;
   if (isProtectedComponent(part)) return false;
-  const parent = stack.length === 0 ? walk.root : stack[stack.length - 1];
-  const node = parent?.children.get(part);
-  if (node?.link === undefined) {
-    stack.push(node);
+  if (next.node?.link === undefined) {
+    stack.push(next);
     return true;
   }
   walk.hops += 1;
-  return walk.hops <= MAX_LINK_HOPS && resolveLink(stack, node.link, walk);
+  return walk.hops <= MAX_LINK_HOPS && resolveLink(stack, next.node.link, walk);
 }
 
 /**
  * Resolves `link`, read in the directory `stack` names, through the imported tree's own links
  * exactly as the kernel would, leaving the result in `stack`; false when it leaves the root,
- * crosses a protected component or does not settle. Each component costs constant work.
+ * crosses a protected component or does not settle. Each component costs constant work here.
  */
 function resolveLink(stack: LinkStack, link: string, walk: LinkWalk): boolean {
   if (link.startsWith("/")) return false;
@@ -307,24 +366,25 @@ function linkNode(nodes: Map<string, LinkNode>, path: string): LinkNode {
 /** The stack of directories that hold the link at `path`. */
 function linkDirectory(path: string, walk: LinkWalk): LinkStack {
   const stack: LinkStack = [];
-  let node: LinkNode | undefined = walk.root;
-  for (const part of path.split("/").slice(0, -1)) {
-    node = node?.children.get(part);
-    stack.push(node);
-  }
-  step(walk, stack.length + 1);
+  for (const part of path.split("/").slice(0, -1)) stack.push(childStep(stack.at(-1), part, walk));
+  charge(walk, path.length);
   return stack;
 }
 
 /** Refuses the tree when any link escapes the root or reaches a protected component. */
-function checkLinks(links: ReadonlyMap<string, string>): void {
+async function checkLinks(links: ReadonlyMap<string, string>, pacer: WorkPacer): Promise<void> {
   const root: LinkNode = { children: new Map() };
   const nodes = new Map<string, LinkNode>([["", root]]);
-  for (const [path, link] of links) linkNode(nodes, path).link = link;
-  const walk: LinkWalk = { root, hops: 0, steps: 0 };
   for (const [path, link] of links) {
+    linkNode(nodes, path).link = link;
+    await pacer.spend(path.length);
+  }
+  const walk: LinkWalk = { root, hops: 0, cost: 0 };
+  for (const [path, link] of links) {
+    const before = walk.cost;
     walk.hops = 0;
     if (!resolveLink(linkDirectory(path, walk), link, walk)) refuse("unsafe-entry");
+    await pacer.spend(walk.cost - before);
   }
 }
 
@@ -374,6 +434,6 @@ export async function importedEntries(
     }
     entries.push({ path: row.path, type: "file", mode: row.kind === "file" ? 0o644 : 0o755, data });
   }
-  checkLinks(links);
+  await checkLinks(links, pacer);
   return entries;
 }
