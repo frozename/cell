@@ -71,11 +71,15 @@ export function portableDependencyFilesystem(
       }
       // Unlike podman unshare, this fixture has no DAC override for a read-only source directory.
       const previousMode = fstatSync(fd).mode & 0o7777;
+      // A mode that already has the write bit needs no change. On a published entry that bit is
+      // a concurrent discard's, which clears it after its own move: restoring a mode read inside
+      // that window would put the bit back on the tree in trash after the other cleared it.
+      const readOnly = (previousMode & 0o200) === 0;
       try {
-        fchmodSync(fd, previousMode | 0o200);
+        if (readOnly) fchmodSync(fd, previousMode | 0o200);
         move(parent, name, destination, leaf);
       } finally {
-        fchmodSync(fd, previousMode);
+        if (readOnly) fchmodSync(fd, previousMode);
         fs.closeFd(fd);
       }
     }
