@@ -4,18 +4,24 @@ import { maxArchiveWireBytes } from "./transfer-limits.js";
 
 export const tarBlockBytes = 512;
 
-/** Single-use cursor over one source iterator. */
+/** Smallest buffer a streamed read starts with, unless the whole read is smaller. */
+const minReadCapacity = 64 * 1024;
+
+/**
+ * Single-use cursor over one source iterator. `ownedBytes` is the length of a complete body the
+ * caller has given up; reads of it are views, and cannot ask for more than it holds.
+ */
 export class TarStream {
   private readonly iterator: AsyncIterator<Uint8Array>;
   private chunk: Uint8Array = new Uint8Array(0);
   private readonly signal: AbortSignal | undefined;
-  private readonly zeroCopy: boolean;
+  private readonly ownedBytes: number | undefined;
   private offset = 0;
   bytes = 0;
 
-  constructor(source: AsyncIterable<Uint8Array>, signal?: AbortSignal, zeroCopy = false) {
+  constructor(source: AsyncIterable<Uint8Array>, signal?: AbortSignal, ownedBytes?: number) {
     this.signal = signal;
-    this.zeroCopy = zeroCopy;
+    this.ownedBytes = ownedBytes;
     this.iterator = source[Symbol.asyncIterator]();
   }
 
@@ -50,18 +56,37 @@ export class TarStream {
     return true;
   }
 
+  private available(): number {
+    return this.chunk.length - this.offset;
+  }
+
+  /** Refuses a declared length that the rest of an owned body cannot hold. */
+  requireRemaining(length: number): void {
+    if (this.ownedBytes === undefined) return;
+    if (length > this.ownedBytes - this.bytes + this.available()) rejectMalformedTar();
+  }
+
+  // The length is only a claim until its bytes arrive, so the capacity follows the bytes received.
+  private grow(full: Uint8Array, length: number): Uint8Array {
+    const received = full.length + this.available();
+    const grown = new Uint8Array(Math.min(length, Math.max(minReadCapacity, 2 * received)));
+    if (full.length !== 0) grown.set(full);
+    return grown;
+  }
+
   async take(length: number): Promise<Uint8Array> {
     this.signal?.throwIfAborted();
-    if (this.zeroCopy && length <= this.chunk.length - this.offset) {
+    if (this.ownedBytes !== undefined && length <= this.available()) {
       const result = this.chunk.subarray(this.offset, this.offset + length);
       this.offset += length;
       return result;
     }
-    const result = new Uint8Array(length);
+    let result: Uint8Array = new Uint8Array(0);
     let filled = 0;
     while (filled < length) {
       if (this.offset === this.chunk.length && !(await this.refill())) rejectMalformedTar();
-      const count = Math.min(length - filled, this.chunk.length - this.offset);
+      if (filled === result.length) result = this.grow(result, length);
+      const count = Math.min(result.length - filled, this.available());
       result.set(this.chunk.subarray(this.offset, this.offset + count), filled);
       this.offset += count;
       filled += count;

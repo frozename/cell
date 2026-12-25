@@ -17,6 +17,7 @@ import { maxArchiveEntries, maxEntryPayloadBytes, maxPaxMetadataBytes } from "./
 type ArchiveContents = { readonly bytes: number; readonly entries: ArchiveEntry[] };
 
 type OwnedArchiveState = {
+  readonly bodyBytes: number;
   source: AsyncIterable<Uint8Array> | undefined;
   retained: ArchiveContents | undefined;
   exposed: boolean;
@@ -30,8 +31,9 @@ export interface OwnedTarArchiveInspection {
 }
 
 async function readBlockAlignedPayload(stream: TarStream, size: number): Promise<Uint8Array> {
-  const data = await stream.take(size);
   const padding = (tarBlockBytes - (size % tarBlockBytes)) % tarBlockBytes;
+  stream.requireRemaining(size + padding);
+  const data = await stream.take(size);
   if (padding !== 0) await stream.take(padding);
   return data;
 }
@@ -144,12 +146,12 @@ async function* ownedBodySource(body: Uint8Array): AsyncGenerator<Uint8Array> {
 async function parseSource(
   source: AsyncIterable<Uint8Array> | undefined,
   signal: AbortSignal | undefined,
-  zeroCopy: boolean,
+  ownedBytes?: number,
 ): Promise<ArchiveContents> {
   let stream: TarStream | undefined;
   try {
     if (source === undefined) rejectMalformedTar();
-    stream = new TarStream(source, signal, zeroCopy);
+    stream = new TarStream(source, signal, ownedBytes);
     const entries = await new Parser(stream).read();
     signal?.throwIfAborted();
     return { bytes: stream.bytes, entries };
@@ -168,7 +170,7 @@ function parseOwned(
 ): Promise<ArchiveContents> {
   const source = state.source;
   state.source = undefined;
-  return parseSource(source, signal, true);
+  return parseSource(source, signal, state.bodyBytes);
 }
 
 /**
@@ -202,7 +204,12 @@ export class TarArchiveReader implements ArchiveReader {
     const source = ownedBodySource(body);
     const reader = new TarArchiveReader(source);
     reader.source = undefined;
-    ownedArchives.set(reader, { source, retained: undefined, exposed: false });
+    ownedArchives.set(reader, {
+      bodyBytes: body.length,
+      source,
+      retained: undefined,
+      exposed: false,
+    });
     return reader;
   }
 
@@ -211,7 +218,7 @@ export class TarArchiveReader implements ArchiveReader {
     if (owned !== undefined) return parseOwned(owned, signal);
     const source = this.source;
     this.source = undefined;
-    return parseSource(source, signal, false);
+    return parseSource(source, signal);
   }
 
   async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
