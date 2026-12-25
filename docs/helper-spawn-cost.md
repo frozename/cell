@@ -263,6 +263,11 @@ and `prepare` only.
 the two `syncApply` launches are the workspace `publish` and the `clear` that follows it, and the two `prepare`
 launches are the dependency `inputs` and `mountpoints`: four helper launches for one warm lease.
 
+These are leases on a fresh workspace. A warm lease that adopts a retained workspace makes a fifth `unshare`
+launch, the adopt helper in `acquire`. The reuse scenario (`C32` in `test/linux-real/node-e2e.test.ts`) reports
+it separately and pins the Podman launches of every verb in `reuseWarmPodmanSpawns` (`test/e2e/reuse.ts`). That
+launch walks the donor's tree, so it is not a start-up floor, and the decision below does not count it.
+
 ## Decision
 
 Figures derived from the tables above, per run. The gap is `exit p50` minus `start p50`, in milliseconds. The
@@ -305,11 +310,13 @@ identity threshold is 5% of the smaller of the run's `pending` and `clear` `exit
    warranted.
 
 Criteria 1 and 2 hold, so the question is not closed. The spawn cost is material: a launch that does no work
-costs 64 to 95 ms, and by the estimate above each launch removed from a warm lease is worth about a tenth of
-its overhead (9.4% to 11.5%). By the rule in
-[Criteria for a persistent helper or batching](#criteria-for-a-persistent-helper-or-batching), the follow-up is
-batching adjacent helper actions into one launch, starting with the four launches of a warm lease: the two in
-`syncApply` and the two in `prepare`. Two actions are batched only where the checks that run between them today
-keep their order. The result is measured with the same benchmark and the same `End-to-end overhead` report,
-where the `unshare` counts should fall. A persistent helper is not proposed; it would need its own ADR first.
-This note builds neither.
+costs 64 to 95 ms, and by the estimate above each launch removed from a warm lease is worth about a tenth of its
+overhead (9.4% to 11.5%). By the rule in [Criteria for a persistent helper or
+batching](#criteria-for-a-persistent-helper-or-batching), the follow-up is batching adjacent helper actions into
+one launch, starting with the four launches of a warm lease: the two in `syncApply` and the two in `prepare`.
+Two actions are batched only where the checks that run between them today keep their order. The result is
+measured with the same benchmark and the same `End-to-end overhead` report, where the `unshare` counts should
+fall. The saving that report shows includes one run of the logging wrapper per launch removed, which a host
+without the wrapper does not have. The reuse scenario's pinned counts fall with them, so that change updates
+`reuseWarmPodmanSpawns` in the same commit. A persistent helper is not proposed; it would need its own ADR
+first. This note builds neither.
