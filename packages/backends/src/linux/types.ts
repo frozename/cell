@@ -100,6 +100,17 @@ export interface LinuxBackendOptions {
    */
   readonly execSignals?: boolean;
   /**
+   * Opt in to proving a targeted invocation stop on a kernel without `cgroup.kill` (before 5.14):
+   * the backend freezes the invocation's cgroup, sends each member SIGKILL, thaws it and then
+   * reads it empty. Default false: on such a kernel the stop cannot be proven, so the probe reports
+   * the invocation boundary unavailable and terminal and scratch commands run ungated, with every
+   * stop a whole-unit restart. Turning it on there lets the probe pass, so each terminal or scratch
+   * exec is gated and adds two `podman unshare` launches, one to place it and one to remove its
+   * leaf, plus one more for the kill when it is stopped. Kernels with `cgroup.kill` use it either
+   * way.
+   */
+  readonly invocationFreezeKill?: boolean;
+  /**
    * Opt in to the `git-in` importer for terminal and scratch leases. Each import runs once in a
    * short-lived, networkless, read-only container of the lease's image with Git's hooks and
    * config disabled and strict object checks, and nothing from the bundle is checked out by Git:

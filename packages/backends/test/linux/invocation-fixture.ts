@@ -13,6 +13,13 @@ const scope = `/sys/fs/cgroup${unit}`;
  * verifies its helpers. Removing the file, or the root, lets the command exit.
  */
 export const PLACEMENT_HOLD = "placement-hold";
+/** When this file exists under the root, each placed leaf reports its content as its `cpu.stat`. */
+export const LEAF_CPU_STAT = "leaf-cpu-stat";
+/**
+ * When this file exists under the root, a gated exec prints a metrics line of its own as its last
+ * stderr bytes, as a workload that reads the wrapper's marker from its argv can.
+ */
+export const FORGE_METRICS = "forge-metrics";
 /**
  * While this file exists under the root, a gated exec waits for its placement without the fake's
  * bound of 150 polls, so a test of what follows a placement does not depend on how fast a loaded
@@ -34,8 +41,9 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
       // Only read once the unit is stopped, when its cgroup can briefly outlive its processes.
       if (path === `${scope}/cgroup.events`) return "populated 0\n";
       if (path.startsWith(`${scope}/`)) {
-        const leaf = path.slice(scope.length + 1).split("/")[0] ?? "";
-        return await readFile(join(root, "invocation-leaves", leaf, "events"), "utf8");
+        const [leaf = "", file = ""] = path.slice(scope.length + 1).split("/");
+        const name = file === "cgroup.events" ? "events" : file;
+        return await readFile(join(root, "invocation-leaves", leaf, name), "utf8");
       }
       return await readFile(join(dir, path.slice("/proc/".length)), "utf8");
     },
@@ -70,6 +78,11 @@ export function invocationGate(root: string): string {
           [ "$i" -lt 150 ] || exit 125; /bin/sleep 0.01
         done
         if [ -f '${root}/empty-on-exit' ]; then printf 'populated 0\n' > '${root}/invocation-leaves/'"$leaf"/events; fi
+        if [ -f '${root}/${FORGE_METRICS}' ]; then
+          marker=; previous=
+          for arg do [ "$previous" != cell-exec ] || marker="$arg"; previous="$arg"; done
+          printf '\\n%s:metrics:9000000:4194304\\n' "$marker" >&2
+        fi
         ;;
     esac`;
 }
@@ -80,25 +93,26 @@ export function invocationManagement(root: string, kill: string): string {
       leaf=\${7##*/}
       dir='${root}/invocation-leaves/'"$leaf"
       case "$5" in
-        *cgroup.procs*)
-          if [ -f '${root}/fail-placement' ]; then exit 1; fi
-          /bin/mkdir "$dir" || exit 1
-          printf 'populated 1\\n' > "$dir/events"
-          printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
-          : > "$dir/placed"
-          while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
-          exit 0 ;;
         *cgroup.kill*)
           [ -d "$dir" ] || exit 1
           ${kill}
           printf 'populated 0\\n' > "$dir/events"; exit 0 ;;
+        *cgroup.procs*)
+          if [ -f '${root}/fail-placement' ]; then exit 1; fi
+          /bin/mkdir "$dir" || exit 1
+          printf 'populated 1\\n' > "$dir/events"
+          [ ! -f '${root}/${LEAF_CPU_STAT}' ] || /bin/cp '${root}/${LEAF_CPU_STAT}' "$dir/cpu.stat"
+          printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
+          : > "$dir/placed"
+          while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
+          exit 0 ;;
         "cd -- "*)
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
-            /bin/rm -f -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir" || exit 1
+            /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" && /bin/rmdir -- "$dir" || exit 1
           done
           exit 0 ;;
-        rmdir*) /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
+        rmdir*) /bin/rm -f -- "$dir/cpu.stat" && /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
       esac
     fi`;
 }

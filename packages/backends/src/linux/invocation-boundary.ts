@@ -193,8 +193,29 @@ export class InvocationBoundary {
     }
     if ((await this.cgroups.killAndProve({ leaf, deadline })) !== "proven")
       throw new Error("invocation cgroup was not proven empty");
+    await this.recordCpu(placement, deadline);
     await this.cgroups.remove(leaf, deadline);
     delete placement.leaf;
+  }
+
+  /**
+   * The CPU seconds the placed invocation's own cgroup counted, read on the host. Zero, the
+   * contract's "unavailable", when the placement was not proven or the counter cannot be read:
+   * the wrapper's own reading is written from inside the unit, so it never stands in.
+   */
+  async cpuSeconds(placement: InvocationPlacement): Promise<number> {
+    await this.recordCpu(placement, systemClock.now() + STOP_MS);
+    return (placement.cpuUsec ?? 0) / 1_000_000;
+  }
+
+  private async recordCpu(placement: InvocationPlacement, deadline: number): Promise<void> {
+    const { leaf, verified } = placement;
+    if (placement.cpuUsec !== undefined || !verified || leaf === undefined) return;
+    try {
+      placement.cpuUsec = await this.cgroups.cpuUsec(leaf, deadline);
+    } catch {
+      // An unreadable counter leaves the reading unavailable; it never fails the stop.
+    }
   }
 
   /**

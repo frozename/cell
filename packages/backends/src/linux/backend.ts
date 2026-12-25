@@ -229,7 +229,11 @@ export class LinuxContainerBackend implements IsolationBackend {
     const management = { base: this.base.bind(this), run: this.run };
     const invocationBoundary = new InvocationBoundary(
       management,
-      new InvocationCgroup({ ...management, ...internals.invocationProc }),
+      new InvocationCgroup({
+        ...management,
+        freezeKill: options.invocationFreezeKill === true,
+        ...internals.invocationProc,
+      }),
       placementBudgetFromEnv(),
     );
     this.invocationBoundary = invocationBoundary;
