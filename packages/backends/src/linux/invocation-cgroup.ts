@@ -74,8 +74,9 @@ const PLACE = [
   // try. The runtime starts later execs in the home, where it then finds the unit's init. The
   // membership check and the move are adjacent builtins, as they are for a helper below: a PID
   // reused between them by another of this user's processes is moved too, and as its origin is
-  // then unknown no recheck after the move could put it back.
-  'delegate_unit() { has_memory cgroup.subtree_control && return 0; has_memory cgroup.controllers || return 1; mkdir -- "$home" 2>/dev/null || [ -d "$home" ] || return 1; tries=0; while :; do for member in $(cat "$unit_path/cgroup.procs" 2>/dev/null); do read_group "$member" 2>/dev/null && [ "$current" = "0::$unit" ] || continue; printf "%s\\n" "$member" > "$home/cgroup.procs" 2>/dev/null || :; done; printf "+memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null && return 0; tries=$((tries+1)); [ "$tries" -lt 50 ] || return 1; sleep 0.01; done; }',
+  // then unknown no recheck after the move could put it back. A kernel from 5.14 to 5.18 has the
+  // controller but no memory.peak, so no leaf there could report a peak: the unit is left as it is.
+  'delegate_unit() { has_memory cgroup.subtree_control && return 0; has_memory cgroup.controllers || return 1; [ -e "$unit_path/memory.peak" ] || return 1; mkdir -- "$home" 2>/dev/null || [ -d "$home" ] || return 1; tries=0; while :; do for member in $(cat "$unit_path/cgroup.procs" 2>/dev/null); do read_group "$member" 2>/dev/null && [ "$current" = "0::$unit" ] || continue; printf "%s\\n" "$member" > "$home/cgroup.procs" 2>/dev/null || :; done; printf "+memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null && return 0; tries=$((tries+1)); [ "$tries" -lt 50 ] || return 1; sleep 0.01; done; }',
   // A unit that cannot be delegated still isolates and stops the invocation: only the leaf's
   // memory reading is lost.
   '[ -z "$delegate" ] || delegate_unit || :',
@@ -500,6 +501,25 @@ export class InvocationCgroup {
     return await this.byDeadline(deadline, async () => {
       const text = await this.readText(`${path}/memory.peak`);
       return counter(text.endsWith("\n") ? text.slice(0, -1) : text, "memory");
+    });
+  }
+
+  /**
+   * Whether the unit's leaves have a memory counter: `delegated` when its cgroup enables the
+   * memory controller for its children. Otherwise `no-peak` when the unit cgroup itself has no
+   * `memory.peak`, where no placement write would have tried, and `refused` when one tried and
+   * the controller is still off.
+   */
+  async delegation(
+    unit: UnitCgroup,
+    deadline: number,
+  ): Promise<"delegated" | "no-peak" | "refused"> {
+    validateUnitGroup(unit.path.slice(CGROUP_ROOT.length), unit.containerId);
+    return await this.byDeadline(deadline, async () => {
+      const control = await this.readText(`${unit.path}/cgroup.subtree_control`).catch(() => "");
+      if (control.trim().split(/\s+/).includes("memory")) return "delegated";
+      const peak = await this.readText(`${unit.path}/memory.peak`).catch(() => undefined);
+      return peak === undefined ? "no-peak" : "refused";
     });
   }
 

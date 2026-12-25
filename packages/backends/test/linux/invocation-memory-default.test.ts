@@ -70,13 +70,14 @@ function placementRun(): {
 }
 
 // Kills: delegating a unit's cgroup without the opt-in, in the probe's unit or in a lease's; or an
-// opt-in that never delegates.
+// opt-in that never delegates. With the option the probe's first write delegates its unit and
+// its second is placed there, then the lease's first write delegates the lease's unit.
 test.each([
   ["by default no placement write", {}, ["", "", ""]],
   [
     "with invocationMemoryPeak a unit's first placement write",
     { invocationMemoryPeak: true },
-    ["1", "1", ""],
+    ["1", "", "1", ""],
   ],
 ] as const)("%s delegates its unit", async (_label, dependencyOptions, expected) => {
   const { delegations, run } = placementRun();
@@ -126,6 +127,8 @@ async function verbLaunches(state: State): Promise<Record<string, Record<string,
     release: () => state.backend.releaseUnit(leaseId),
   };
   const counted: Record<string, Record<string, number>> = {};
+  // A finished command leaves its leaf empty, as on a real host, so each leaf's removal runs.
+  await writeFile(join(state.root, "empty-on-exit"), "");
   for (const [verb, step] of Object.entries(steps)) {
     const before = await launches(state);
     await step();

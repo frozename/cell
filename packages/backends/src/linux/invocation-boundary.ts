@@ -207,6 +207,16 @@ export class InvocationBoundary {
     this.delegating = enabled && this.cgroups.memoryPeak;
   }
 
+  /**
+   * Whether the leaves of the unit a placement last resolved have a memory counter, read from the
+   * unit's own cgroup; see `InvocationCgroup.delegation`. A unit no placement resolved is not.
+   */
+  async delegation(container: string): Promise<"delegated" | "no-peak" | "refused"> {
+    const unit = this.units.get(container);
+    if (unit === undefined) return "refused";
+    return await this.cgroups.delegation(await unit.cgroup, systemClock.now() + STOP_MS);
+  }
+
   private unit(container: string, trial: boolean): Unit {
     const existing = this.units.get(container);
     if (existing !== undefined) return existing;
