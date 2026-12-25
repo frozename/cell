@@ -39,7 +39,7 @@ function emulateSpecialModes(fs: WorkspaceFilesystem, setgidTree: boolean): void
   };
 }
 
-function portableDependencyFilesystem(): WorkspaceFilesystem {
+export function portableDependencyFilesystem(): WorkspaceFilesystem {
   const fs = portableWorkspaceFilesystem();
   const [, , action, staging] = Bun.argv;
   emulateSpecialModes(
@@ -56,7 +56,12 @@ function portableDependencyFilesystem(): WorkspaceFilesystem {
       if (!(error instanceof SyncUnavailable) || error.message !== "workspace filesystem: EACCES")
         throw error;
       const fd = fs.childDirectory(parent, name);
-      if (fd === undefined) throw error;
+      if (fd === undefined) {
+        // A concurrent discard moved the entry after the refusal. Asking again gets the answer
+        // podman unshare gets at once, a missing entry, instead of the refusal that went stale.
+        move(parent, name, destination, leaf);
+        return;
+      }
       // Unlike podman unshare, this fixture has no DAC override for a read-only source directory.
       const previousMode = fstatSync(fd).mode & 0o7777;
       try {
@@ -91,7 +96,9 @@ function dependencyFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
-const uid = getuid?.();
-const gid = getgid?.();
-if (uid === undefined || gid === undefined) throw new Error("test service identity unavailable");
-await dependencyHelperMain(dependencyFilesystem, { owner: { uid, gid }, syncfs: false });
+if (import.meta.main) {
+  const uid = getuid?.();
+  const gid = getgid?.();
+  if (uid === undefined || gid === undefined) throw new Error("test service identity unavailable");
+  await dependencyHelperMain(dependencyFilesystem, { owner: { uid, gid }, syncfs: false });
+}
