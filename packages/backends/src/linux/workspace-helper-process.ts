@@ -18,8 +18,8 @@ import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
 import { podmanFailure } from "./process.js";
 import {
   batchExit,
+  batchHeader,
   frameLength,
-  maxHeaderBytes,
   publicationPermitByte,
   stagingPlacedByte,
   stagingPlacedBytes,
@@ -400,15 +400,7 @@ export async function runWorkspaceHelper(
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
   checkWorkspaceLease(signal);
-  const header = new TextEncoder().encode(
-    JSON.stringify({
-      remove: batch.remove,
-      install: batch.install.map(({ entry }) => entry),
-      bytes: batch.bytes,
-      managedViews,
-    }),
-  );
-  if (header.length > maxHeaderBytes) throw new SyncQuota();
+  const header = batchHeader(batch, managedViews);
   const eof = new AbortController();
   const terminate = new AbortController();
   const staging = new AbortController();

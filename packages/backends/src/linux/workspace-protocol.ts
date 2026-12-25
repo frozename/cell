@@ -187,6 +187,24 @@ function metadata(entry: ArchiveEntry, offered: ContentSource | undefined): Inst
   return installEntry(source === undefined ? fields : { ...fields, source });
 }
 
+/** The header the helper is sent ahead of a batch's bytes. */
+export function batchHeader(
+  batch: WorkspaceUpload,
+  managedViews: readonly string[],
+  cap = maxHeaderBytes,
+): Uint8Array {
+  const header = new TextEncoder().encode(
+    JSON.stringify({
+      remove: batch.remove,
+      install: batch.install.map(({ entry }) => entry),
+      bytes: batch.bytes,
+      managedViews,
+    }),
+  );
+  if (header.length > cap) throw new SyncQuota();
+  return header;
+}
+
 export function workspaceUpload(
   paths: readonly string[],
   entries: readonly ArchiveEntry[],
