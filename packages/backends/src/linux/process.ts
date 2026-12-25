@@ -271,6 +271,11 @@ function launchRequest(request: StreamCommandRequest): ReturnType<typeof bunProc
 }
 
 const HOST_DRAIN_BOUND_MS = 250;
+/**
+ * How long a settled command waits for its input to finish. A client that outlives its deadline
+ * may never read the rest, and its result no longer depends on what it did not read.
+ */
+const INPUT_SETTLE_BOUND_MS = 250;
 const CLEANUP_BUDGET_MS = 3_000;
 
 type ProcessInput = NonNullable<ReturnType<typeof bunProcess>["stdin"]>;
@@ -348,7 +353,7 @@ async function finishStream(
     stopTimeout?.();
     input.stop();
     await cleanStreamProcess(request, outcome.timedOut);
-    await input.done;
+    await waitWithin(input.done, INPUT_SETTLE_BOUND_MS);
     const activeDrain = getDrainTask() ?? drain();
     let drained = await waitWithin(Promise.all(streamProgress.ended), HOST_DRAIN_BOUND_MS);
     const streamsClosedByBound = !drained;
