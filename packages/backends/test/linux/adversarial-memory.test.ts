@@ -351,6 +351,19 @@ test("the evidence script never reports a live or unrecorded allocator as gone",
   expect(alive.stdout).toContain("allocator-recorded=1\nallocator-gone=0\n");
 });
 
+// Kills: an evidence script that ignores the allocator's finish record, so an allocation nothing
+// stopped is reported as unfinished.
+test("the evidence script reports an allocation that ran to its end", async () => {
+  const { dir, evidence: script } = await relocatedScripts("finished");
+  await cgroupFixture(dir);
+  await writeFile(join(dir, "workspace", "memory-allocator-pid"), "41\n");
+  await writeFile(join(dir, "workspace", "memory-allocated"), "done\n");
+  const run = await shell(dir, script);
+  expect(run.stdout).toContain("allocation-finished=1\n");
+  const verdict = await judge([killed, exec(run.code, run.stdout)]);
+  expect(verdict.failed).toEqual(["allocation-did-not-finish"]);
+});
+
 // Kills: running the workload in a lease kind whose exec exit restarts the unit, which removes the
 // cgroup and its counters before the second exec can read them.
 test("the memory workload runs in a unit that outlives its exec", async () => {
