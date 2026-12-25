@@ -27,8 +27,9 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
   invocation leaves, `podman stop --time 0` (2 s bound), clear stopped-unit cgroup leaves,
   `podman start` (5 s bound). Between the stop and the clearing, `restartUnit` also waits, for
   every kind, for the exec clients to exit. The cancel has already ended an interrupted exec's
-  client, and one that cannot be shown to have exited within 2 s fails the reap. The reap publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound)
-  that the next exec awaits through `assertScratchProven` (`executions.ts`, `prepareExecution`).
+  client, and one that cannot be shown to have exited within 2 s fails the reap. The reap
+  publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound) that the next exec
+  awaits through `assertScratchProven` (`executions.ts`, `prepareExecution`).
 - Terminal and scratch-style execs already avoid this. Their wrapper gets a leaf name, so it waits
   until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
   `cgroup.kill` to the leaf and polls `cgroup.events` until `populated 0`

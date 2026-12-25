@@ -576,6 +576,8 @@ export class ContainerLifecycle implements FetchLease {
         const removed = await this.remove(safeLeaseName(leaseId));
         if (!removed.removed) throw removed.error;
       }
+      // The replacement takes the removed unit's name, so no client of that unit may outlive this.
+      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
       await this.clearInvocationLeaves(leaseId);
       this.assertNotRetired(leaseId);
     });
