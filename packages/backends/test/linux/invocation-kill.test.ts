@@ -24,9 +24,13 @@ async function running(member: Member): Promise<boolean> {
   return await Promise.race([member.exited.then(() => false), Bun.sleep(200).then(() => true)]);
 }
 
-/** Runs the kill command's own script against a directory that stands in for the leaf. */
+/**
+ * Runs the kill command's own script against a directory that stands in for the leaf. Its pauses
+ * between polls return at once: a leaf that never reports frozen is still polled the full hundred
+ * times, without a hundred `sleep` launches that take longer than a test may on a slow host.
+ */
 async function runAgainst(directory: string, request: CommandRequest): Promise<CommandResult> {
-  const script = scriptOf(request);
+  const script = `sleep() { :; }; ${scriptOf(request)}`;
   const child = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", directory], {
     stdout: "ignore",
     stderr: "ignore",
