@@ -6,6 +6,27 @@ import { type ControlCredentialVerifier, decodeControlClaims } from "./credentia
 
 const maxBearerLength = 4096;
 const signatureBytes = 64;
+const publicKeyBytes = 32;
+
+/**
+ * Every 32-byte encoding of the eight points whose order divides the cofactor 8, with the sign bit
+ * cleared. No key generation yields one, and a signature under such a key does not show that
+ * anyone holds a private key. The test derives the same set from the curve equation.
+ */
+const smallOrderEncodings: ReadonlySet<string> = new Set([
+  // y = 0, order 4
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  // y = 1, order 1
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  // The two y values of order 8, each the negative of the other
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  // y = p - 1, order 2
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  // y = p and y = p + 1, the non-canonical encodings of 0 and 1
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+]);
 
 export type Ed25519CredentialKey = {
   readonly issuer: string;
@@ -15,12 +36,23 @@ export type Ed25519CredentialKey = {
 
 type KeyTable = ReadonlyMap<string, ReadonlyMap<string, KeyObject>>;
 
+function isSmallOrder(publicKey: KeyObject): boolean {
+  // An Ed25519 SPKI ends with the raw key (RFC 8410), whose top bit is the sign of x.
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-publicKeyBytes);
+  const y = Buffer.from(raw);
+  y.writeUInt8(y.readUInt8(publicKeyBytes - 1) & 0x7f, publicKeyBytes - 1);
+  return smallOrderEncodings.has(y.toString("hex"));
+}
+
 function keyTable(keys: readonly Ed25519CredentialKey[]): KeyTable {
   const table = new Map<string, Map<string, KeyObject>>();
   for (const { issuer, keyId, publicKey } of keys) {
     // A private key object would also verify, so the type is checked, not only the algorithm.
     if (publicKey.type !== "public" || publicKey.asymmetricKeyType !== "ed25519") {
       throw new TypeError("Expected Ed25519 public keys for control credentials");
+    }
+    if (isSmallOrder(publicKey)) {
+      throw new TypeError("Expected no small-order Ed25519 public keys for control credentials");
     }
     const issuerKeys = table.get(issuer) ?? new Map<string, KeyObject>();
     if (issuerKeys.has(keyId)) {
