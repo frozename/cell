@@ -313,7 +313,8 @@ async function applyBundle(
  * Brings a complete `sync-out` reply into a client repository without touching HEAD, any branch or
  * tag, the index or the work tree. A `git-bundle` whose every new commit passes the write-back
  * policy ends as one new ref, `refs/cell/out/<lease>`; nothing is checked out or merged. Objects of
- * a rejected bundle may stay in the object store, unreferenced, until Git prunes them.
+ * a rejected bundle, or the temporary pack of a failed import, may stay in the object store,
+ * unreferenced, until Git prunes them.
  *
  * An untrustworthy reply resolves to `rejected`. The call throws only when the repository, Git or
  * the filesystem capability itself fails.

@@ -284,11 +284,10 @@ path, `.gitmodules`, a submodule, a link that leaves the tree, a credential file
 content rejects the whole bundle, even if a later commit removes it or the base already held it.
 Protected names, credential filenames and link targets are compared as a case-insensitive filesystem
 would. The first two are compared as NTFS would too, without trailing dots or spaces and without a
-`:` stream suffix. A link is therefore also refused if a component matches an entry only after folding case or
-Unicode form, or if any directory above it holds a subdirectory or link that differs from a sibling
-only in that way.
-Commit messages are checked for credential content too. The new commits together may hold at most
-512 MiB of distinct objects.
+`:` stream suffix. A link is therefore also refused if a component matches an entry only after
+folding case or Unicode form, or if any directory above it holds a subdirectory or link that differs
+from a sibling only in that way. Commit messages are checked for credential content too. The new
+commits together may hold at most 512 MiB of distinct objects.
 
 The pack is measured before Git imports it. It may hold at most 1,000,000 objects. The inflated
 streams, the objects that its deltas produce, and the client's own objects that its deltas name as
@@ -296,8 +295,10 @@ bases may each add up to at most 512 MiB. A pack over a limit is `rejected` as `
 of its objects is stored.
 
 The scratch `git-patch` format is not supported and is `rejected`. Objects of a bundle that fails
-after import can stay in the object store, unreferenced, until Git prunes them. The call throws only
-when Git, the repository or `fs` itself fails.
+after import can stay in the object store, unreferenced, until Git prunes them. If the import itself
+fails, Git can leave its temporary file, `objects/pack/tmp_pack_*`, which `git prune` removes too.
+Each such reply can add one file of at most the size of its pack and the bases Git completed it
+with. The call throws only when Git, the repository or `fs` itself fails.
 
 ## Credentials and the forced command
 
