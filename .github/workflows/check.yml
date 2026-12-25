@@ -219,6 +219,7 @@ jobs:
           podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" build -f images/Containerfile -t localhost/cell-linux-sandbox:ci images/
           test "$(podman --root "$PODMAN_TEST_ROOT/podman/root" --runroot "$XDG_RUNTIME_DIR/cell-podman" run --rm --network=none --pull=never localhost/cell-linux-sandbox:ci bun --version)" = "1.4.3"
           export CELL_REAP_TIMINGS=1
+          export CELL_LEAF_TIMINGS=1
           cd test/linux-real
           bun test ./node-e2e.test.ts
       - name: report end-to-end reap timings on Linux (non-blocking)
@@ -226,7 +227,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         run: |
-          for report in e2e-reap-single e2e-reap-sequential; do
+          for report in e2e-reap-single e2e-reap-sequential e2e-leaf-path; do
             file="${RUNNER_TEMP:-}/$report.json"
             if ! test -f "$file"; then
               echo "$report: no report was written"
@@ -248,6 +249,7 @@ jobs:
             ${{ runner.temp }}/e2e-overhead.json
             ${{ runner.temp }}/e2e-reap-single.json
             ${{ runner.temp }}/e2e-reap-sequential.json
+            ${{ runner.temp }}/e2e-leaf-path.json
           if-no-files-found: ignore
           retention-days: 30
       - name: run the embedder example end to end on Linux
