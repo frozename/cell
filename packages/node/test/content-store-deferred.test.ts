@@ -70,3 +70,46 @@ test(
   },
   { timeout: 30_000 },
 );
+
+// Kills: a deferred unlink pass that ends without looking again, so a file recorded behind its
+// position during a window that opened and closed mid-pass stays on disk with nothing left to
+// remove it.
+test(
+  "a file recorded behind a running deferred pass is removed too",
+  async () => {
+    const live: { store?: ClientContentStore } = {};
+    const sorted = Array.from({ length: 6 }, (_, n) => blob(`c${String(n).padStart(3, "0")}`)).sort(
+      (a, b) => (a.sha256 < b.sha256 ? -1 : 1),
+    );
+    const [lowest, late, ...others] = sorted;
+    if (lowest === undefined || late === undefined) throw new Error("six blobs");
+    let raced = false;
+    await using f = await contentFixture(
+      {
+        remove: async (path): Promise<void> => {
+          if (!raced && live.store !== undefined) {
+            raced = true;
+            // The upload evicts the blob with the lowest digest, whose file sorts before every file
+            // the running pass has left to visit.
+            const closeBrief = live.store.busyWindow();
+            await live.store.upload("client-a", "check", late, late.data);
+            closeBrief();
+          }
+          await nodeContentFiles.remove(path);
+        },
+      },
+      { maxBytes: 10 },
+    );
+    const closeWindow = f.store.busyWindow();
+    const last = others.pop();
+    for (const entry of [...others, lowest, ...(last === undefined ? [] : [last])]) {
+      await f.store.upload("client-a", "check", entry, entry.data);
+    }
+    expect(f.store.findMissing("client-a", "check", [lowest])).toEqual([]);
+    live.store = f.store;
+    closeWindow();
+    expect(await settles(() => raced && finished(f))).toBe(true);
+    expect(f.store.findMissing("client-a", "check", [lowest])).toHaveLength(1);
+  },
+  { timeout: 20_000 },
+);
