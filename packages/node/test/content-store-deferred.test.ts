@@ -125,3 +125,24 @@ test("a store closed under a deferred unlink pass leaves the files to the next o
   f.store = await ClientContentStore.open({ root: f.root, maxBytes: 10 });
   expect(finished(f)).toBe(true);
 });
+
+// Kills: running the first step of the deferred pass inside the call that closes the window, which
+// puts an index query and the first removal on the sync apply's own path.
+test("closing the last busy window removes nothing in its own turn", async () => {
+  let removals = 0;
+  await using f = await contentFixture(
+    {
+      remove: async (path): Promise<void> => {
+        removals += 1;
+        await nodeContentFiles.remove(path);
+      },
+    },
+    { maxBytes: 10 },
+  );
+  const closeWindow = f.store.busyWindow();
+  await uploadUnreferenced(f, 5);
+  closeWindow();
+  expect(removals).toBe(0);
+  expect(await settles(() => finished(f))).toBe(true);
+  expect(removals).toBe(3);
+});
