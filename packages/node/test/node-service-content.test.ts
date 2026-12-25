@@ -210,3 +210,24 @@ test(
   },
   { timeout: 10_000 },
 );
+
+// The error a node with a zero collection interval fails construction with, if it does.
+async function zeroInterval(contentStore?: ClientContentStore): Promise<unknown> {
+  try {
+    const f = await service(contentStore, { contentCollectIntervalS: 0 });
+    await f[Symbol.asyncDispose]();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+// Kills: validating the collection interval of a node with no content store, so a setting that
+// node never uses fails its construction; or no longer validating it for a node with a store.
+test("a collection interval is validated only for a node with a content store", async () => {
+  await using content = await contentFixture();
+  expect(await zeroInterval(content.store)).toMatchObject({
+    message: "Content collection interval seconds must be a positive safe integer",
+  });
+  expect(await zeroInterval()).toBeUndefined();
+});
