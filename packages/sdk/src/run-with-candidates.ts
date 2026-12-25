@@ -1,4 +1,9 @@
-import type { DeferReason, SandboxKind, SandboxOffer } from "@cell/contract";
+import {
+  type DeferReason,
+  NodeSandboxRefusalSchema,
+  type SandboxKind,
+  type SandboxOffer,
+} from "@cell/contract";
 
 /**
  * Why an attempt failed. Two causes that sandbox v1 maps to `client_error` stay apart because only
@@ -72,13 +77,155 @@ export type PlacementReport<Result> = {
   readonly downMarks: ReadonlyMap<string, DownMark>;
 };
 
-export function runWithCandidates<Candidate extends PlacementCandidate, Result>(
-  input: PlacementInput<Candidate, Result>,
-): Promise<PlacementReport<Result>> {
-  return Promise.resolve({
-    outcome: { kind: "defer", reason: "KindNotOffered" },
-    attempted: [],
-    drifted: [],
-    downMarks: input.downMarks,
-  });
+type Deferral = Extract<PlacementOutcome<never>, { kind: "defer" }>;
+
+type Progress<Result> = Omit<PlacementReport<Result>, "outcome"> & {
+  readonly nowMs: number;
+  /** Set once the invocation is decided. */
+  readonly outcome?: PlacementOutcome<Result>;
+  /** The execution that may have begun and is being retried. */
+  readonly interrupted?: Deferral;
+  readonly lastRefusal?: Deferral;
+  readonly lastSkip?: { readonly node: string; readonly mark: DownMark };
+};
+
+const downMs = 60_000;
+
+const offerChecks: readonly {
+  readonly reason: DeferReason;
+  readonly refuses: (offer: PlacementOffer, kind: SandboxKind) => boolean;
+}[] = [
+  { reason: "SandboxDisabled", refuses: (offer) => !offer.enabled },
+  { reason: "Draining", refuses: (offer) => offer.draining },
+  { reason: "KindNotOffered", refuses: (offer, kind) => !offer.kinds.includes(kind) },
+];
+
+const nextBeforeExec: ReadonlySet<PlacementFailure> = new Set<PlacementFailure>([
+  ...NodeSandboxRefusalSchema.options,
+  "ContractMismatch",
+  "ssh",
+  "transport",
+  "preempted",
+  "unauthorized",
+  "unavailable",
+]);
+
+const nextAfterExec: ReadonlySet<PlacementFailure> = new Set<PlacementFailure>([
+  "transport",
+  "preempted",
+]);
+
+function offerRefusal(
+  offer: PlacementCandidate["offer"],
+  kind: SandboxKind,
+): DeferReason | undefined {
+  if (offer === "ContractMismatch") return offer;
+  return offerChecks.find(({ refuses }) => refuses(offer, kind))?.reason;
+}
+
+function deferReason(failure: PlacementFailure): DeferReason {
+  return failure === "unauthorized" || failure === "unavailable" ? "client_error" : failure;
+}
+
+function activeMark(progress: Progress<unknown>, node: string): DownMark | undefined {
+  const mark = progress.downMarks.get(node);
+  return mark !== undefined && progress.nowMs - mark.observedAtMs < downMs ? mark : undefined;
+}
+
+function afterSkip<Result>(
+  progress: Progress<Result>,
+  node: string,
+  mark: DownMark,
+): Progress<Result> {
+  const { lastSkip } = progress;
+  const newer = lastSkip === undefined || mark.observedAtMs > lastSkip.mark.observedAtMs;
+  return newer ? { ...progress, lastSkip: { node, mark } } : progress;
+}
+
+function afterRefusal<Result>(
+  progress: Progress<Result>,
+  node: string,
+  failure: PlacementFailure,
+): Progress<Result> {
+  return {
+    ...progress,
+    attempted: [...progress.attempted, node],
+    drifted: failure === "ContractMismatch" ? [...progress.drifted, node] : progress.drifted,
+    lastRefusal: { kind: "defer", reason: deferReason(failure), node },
+  };
+}
+
+function afterAttempt<Result>(
+  progress: Progress<Result>,
+  node: string,
+  attempt: PlacementAttempt<Result>,
+  { retryAfterExec = false }: PlacementProfile,
+): Progress<Result> {
+  if (attempt.kind === "result") {
+    const outcome = { kind: "result", node, result: attempt.result } as const;
+    return { ...progress, attempted: [...progress.attempted, node], outcome };
+  }
+  const { failure, execMayHaveBegun, observedAtMs } = attempt;
+  const deferral: Deferral = { kind: "defer", reason: deferReason(failure), node };
+  const next: Progress<Result> = {
+    ...afterRefusal(progress, node, failure),
+    nowMs: observedAtMs,
+    downMarks:
+      failure === "ssh" || failure === "transport"
+        ? new Map(progress.downMarks).set(node, { reason: failure, observedAtMs })
+        : progress.downMarks,
+  };
+  if (!execMayHaveBegun) {
+    if (nextBeforeExec.has(failure)) return next;
+    return { ...next, outcome: progress.interrupted ?? deferral };
+  }
+  const retry = retryAfterExec && progress.interrupted === undefined && nextAfterExec.has(failure);
+  return retry ? { ...next, interrupted: deferral } : { ...next, outcome: deferral };
+}
+
+function exhausted({ interrupted, lastRefusal, lastSkip }: Progress<unknown>): Deferral {
+  const skipped: Deferral | undefined = lastSkip && {
+    kind: "defer",
+    reason: lastSkip.mark.reason,
+    node: lastSkip.node,
+  };
+  return interrupted ?? lastRefusal ?? skipped ?? { kind: "defer", reason: "KindNotOffered" };
+}
+
+/**
+ * Try the fleet layer's candidates in order under the llamactl placement profile v1. The only
+ * effects are those of `attempt`: time and down marks are passed in, and marks are returned.
+ */
+export async function runWithCandidates<Candidate extends PlacementCandidate, Result>({
+  candidates,
+  kind,
+  placement,
+  nowMs,
+  downMarks,
+  attempt,
+}: PlacementInput<Candidate, Result>): Promise<PlacementReport<Result>> {
+  let progress: Progress<Result> = { nowMs, downMarks, attempted: [], drifted: [] };
+  const considered = new Set<string>();
+  for (const candidate of candidates) {
+    const { node, offer } = candidate;
+    if (considered.has(node)) continue;
+    considered.add(node);
+    const mark = activeMark(progress, node);
+    if (mark !== undefined) {
+      progress = afterSkip(progress, node, mark);
+      continue;
+    }
+    const refusal = offerRefusal(offer, kind);
+    progress =
+      refusal === undefined
+        ? afterAttempt(progress, node, await attempt(candidate), placement)
+        : afterRefusal(progress, node, refusal);
+    if (progress.outcome !== undefined) break;
+  }
+  return {
+    outcome: progress.outcome ?? exhausted(progress),
+    attempted: progress.attempted,
+    drifted: progress.drifted,
+    downMarks: progress.downMarks,
+  };
 }
