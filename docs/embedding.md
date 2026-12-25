@@ -291,14 +291,19 @@ commits together may hold at most 512 MiB of distinct objects.
 
 The pack is measured before Git imports it. It may hold at most 1,000,000 objects. The inflated
 streams, the objects that its deltas produce, and the client's own objects that its deltas name as
-bases may each add up to at most 512 MiB. A pack over a limit is `rejected` as `oversized` and none
-of its objects is stored.
+bases may each add up to at most 512 MiB. A chain of deltas may be at most 250 deep; Git writes 50 by
+default, so a node must not raise `pack.depth` above 250. A pack over a limit is `rejected` as
+`oversized` and none of its objects is stored.
+
+A delta may name its base by object only if the client holds that object, at the size the delta
+declares, and the pack does not hold it too. Git writes thin bundles this way. The client adds those
+bases to the pack itself before the import.
 
 The scratch `git-patch` format is not supported and is `rejected`. Objects of a bundle that fails
 after import can stay in the object store, unreferenced, until Git prunes them. If the import itself
 fails, Git can leave its temporary file, `objects/pack/tmp_pack_*`, which `git prune` removes too.
-Each such reply can add one file of at most the size of its pack and the bases Git completed it
-with. The call throws only when Git, the repository or `fs` itself fails.
+Each such reply can add one file of at most the size of its pack and the bases added to it. The call
+throws only when Git, the repository or `fs` itself fails.
 
 ## Credentials and the forced command
 

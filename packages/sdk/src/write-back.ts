@@ -9,7 +9,7 @@ import { posix } from "node:path";
 import type { ClientFileSystem } from "./client-filesystem.js";
 
 import { absolutePath } from "./client-state.js";
-import { checkPackExpansion } from "./write-back-pack.js";
+import { checkPackExpansion, completePack, wholeEntry } from "./write-back-pack.js";
 import {
   checkContent,
   commitTree,
@@ -50,7 +50,11 @@ type BundleReply = Extract<SyncOutResponse, { format: "git-bundle" }>;
 type GitInput = Uint8Array<ArrayBuffer> | Blob;
 type Git = (args: readonly string[], stdin?: GitInput) => Promise<GitReply>;
 type GitReply = { readonly exit: number; readonly stdout: Uint8Array };
-type ObjectInfo = { readonly oid: string; readonly type: string; readonly size: number };
+type ObjectInfo = {
+  readonly oid: string;
+  readonly type: "commit" | "tree" | "blob";
+  readonly size: number;
+};
 
 const LF = 0x0a;
 const MAX_HEADER_BYTES = 65_536;
@@ -179,28 +183,29 @@ function outputLines(reply: GitReply): string[] {
     .filter((line) => line !== "");
 }
 
-/** Every object the new commits' trees reach, with the type and size Git recorded for it. */
+function objectInfo(line: string): ObjectInfo {
+  const [oid = "", type, size] = line.split(" ");
+  if (type !== "commit" && type !== "tree" && type !== "blob") return reject("integrity");
+  return { oid, type, size: Number(size) };
+}
+
+/** The type and size Git recorded for each object, which together must stay within the limit. */
+async function describeObjects(git: Git, oids: Iterable<string>): Promise<ObjectInfo[]> {
+  const info = await verified(git, ["cat-file", "--buffer", "--batch-check"], oidInput(oids));
+  const objects = outputLines(info).map(objectInfo);
+  const total = objects.reduce((sum, { size }) => sum + size, 0);
+  if (total > MAX_TRANSFER_BYTES) reject("oversized");
+  return objects;
+}
+
+/** Every object the new commits' trees reach. */
 async function reachable(git: Git, commits: readonly string[]): Promise<ObjectInfo[]> {
   const listed = await verified(
     git,
     ["rev-list", "--objects", "--no-object-names", "--no-walk", "--stdin"],
     oidInput(commits),
   );
-  const info = await verified(
-    git,
-    ["cat-file", "--buffer", "--batch-check"],
-    oidInput(new Set(outputLines(listed))),
-  );
-  let total = 0;
-  const objects = outputLines(info).map((line) => {
-    const match = /^([0-9a-f]+) (commit|tree|blob) ([0-9]+)$/.exec(line);
-    if (match === null) reject("integrity");
-    const [, oid = "", type = "", size = ""] = match;
-    total += Number(size);
-    return { oid, type, size: Number(size) };
-  });
-  if (total > MAX_TRANSFER_BYTES) reject("oversized");
-  return objects;
+  return await describeObjects(git, new Set(outputLines(listed)));
 }
 
 function batches(objects: readonly ObjectInfo[]): ObjectInfo[][] {
@@ -236,6 +241,23 @@ async function readObjects(
       start = data + object.size + 1;
     }
   }
+}
+
+/** Bounds the pack and adds the client's own objects that its deltas build on. */
+async function selfContainedPack(
+  git: Git,
+  pack: Uint8Array,
+  hashBytes: number,
+): Promise<Uint8Array> {
+  const declared = checkPackExpansion(pack, hashBytes);
+  if (declared.size === 0) return pack;
+  const bases = await describeObjects(git, declared.keys());
+  if (bases.some(({ oid, size }) => declared.get(oid) !== size)) reject("integrity");
+  const entries: Uint8Array[] = [];
+  await readObjects(git, bases, ({ type }, data) => {
+    entries.push(wholeEntry(type, data));
+  });
+  return completePack(pack, entries, hashBytes);
 }
 
 /** Applies the write-back policy to the complete tree of every commit between base and head. */
@@ -297,11 +319,11 @@ async function applyBundle(
   // still resolve as a prefix, and the pack would then be read with the wrong name length.
   const base = await git(["rev-parse", "--verify", "--quiet", reply.base + "^{commit}"]);
   if (base.exit !== 0 || text(base) !== reply.base + "\n") reject("base-missing");
-  checkPackExpansion(pack, reply.base.length / 2);
-  // index-pack writes objects and never a ref, and --strict runs fsck on each one it receives. It
-  // rejects bytes after the pack only when its stdin is a regular file.
-  await fs.withPrivateFile(gitDir, pack, async (path) => {
-    await verified(git, ["index-pack", "--stdin", "--fix-thin", "--strict"], Bun.file(path));
+  const complete = await selfContainedPack(git, pack, reply.base.length / 2);
+  // index-pack writes objects and never a ref, and --strict runs fsck on each one it receives and
+  // refuses duplicates. It rejects bytes after the pack only when its stdin is a regular file.
+  await fs.withPrivateFile(gitDir, complete, async (path) => {
+    await verified(git, ["index-pack", "--stdin", "--strict"], Bun.file(path));
   });
   const ancestor = await git(["merge-base", "--is-ancestor", reply.base, reply.head]);
   if (ancestor.exit !== 0) reject(ancestor.exit === 1 ? "not-descendant" : "integrity");

@@ -1,14 +1,22 @@
 import { MAX_TRANSFER_BYTES } from "@cell/contract";
-import { inflateSync } from "node:zlib";
+import { createHash } from "node:crypto";
+import { deflateSync, inflateSync } from "node:zlib";
 
 import { reject } from "./write-back-policy.js";
 
 const MAX_PACK_OBJECTS = 1_000_000;
+/**
+ * Git walks a chain to its base for every object it reads, so depth multiplies the cost of a pack.
+ * Git writes 50 by default. The 4095 it can be configured to write would still cost minutes.
+ */
+const MAX_DELTA_DEPTH = 250;
 const PACK_HEADER_BYTES = 12;
+const PACK_COUNT_OFFSET = 8;
 const OFS_DELTA = 6;
 const REF_DELTA = 7;
-/** Commit, tree, blob and tag, the types whose stream is the object itself. */
-const WHOLE_TYPES = new Set([1, 2, 3, 4]);
+/** The types whose stream is the object itself. */
+const WHOLE_TYPES = { commit: 1, tree: 2, blob: 3, tag: 4 } as const;
+const WHOLE_TYPE_NUMBERS = new Set<number>(Object.values(WHOLE_TYPES));
 
 /** Reads fields in order and refuses to run past the end. */
 class Reader {
@@ -46,6 +54,18 @@ class Reader {
       if (byte < 128) return total;
       if (unit > MAX_TRANSFER_BYTES) reject("integrity");
     }
+  }
+
+  /** Reads how far back a delta's base starts. Git adds one per continued byte. */
+  distance(): number {
+    let byte = this.byte();
+    let total = byte % 128;
+    while (byte >= 128) {
+      if (total > this.offset) reject("integrity");
+      byte = this.byte();
+      total = (total + 1) * 128 + (byte % 128);
+    }
+    return total;
   }
 
   /** Inflates the stream at the offset, which must hold exactly `size` bytes, and moves past it. */
@@ -100,74 +120,119 @@ class Budget {
 interface PackEntry {
   readonly type: number;
   readonly size: number;
-  /** The base of a delta that names it by object. */
-  readonly base: string | undefined;
+  /** The base of a delta, by its offset in the pack or by its object name. */
+  readonly base: number | string | undefined;
 }
 
 function packEntry(reader: Reader, hashBytes: number): PackEntry {
+  const start = reader.offset;
   const first = reader.byte();
   const type = (first >> 4) & 7;
   const size = first < 128 ? first % 16 : reader.size(first % 16, 16);
   if (type === REF_DELTA) {
     return { type, size, base: Buffer.from(reader.take(hashBytes)).toString("hex") };
   }
-  if (type === OFS_DELTA) {
-    while (reader.byte() >= 128);
-  } else if (!WHOLE_TYPES.has(type)) {
-    reject("integrity");
-  }
+  if (type === OFS_DELTA) return { type, size, base: start - reader.distance() };
+  if (!WHOLE_TYPE_NUMBERS.has(type)) reject("integrity");
   return { type, size, base: undefined };
 }
 
 class Expansion {
+  readonly baseSizes = new Map<string, number>();
   private readonly inflated = new Budget();
   private readonly stored = new Budget();
-  private readonly bases = new Budget();
-  private readonly baseSizes = new Map<string, number>();
+  /** The delta depth of every entry so far, by its offset. */
+  private readonly depths = new Map<number, number>();
 
-  add(reader: Reader, { type, size, base }: PackEntry): void {
+  add(reader: Reader, hashBytes: number): void {
+    const start = reader.offset;
+    const { size, base } = packEntry(reader, hashBytes);
     this.inflated.spend(size);
     const data = reader.inflate(size);
-    if (WHOLE_TYPES.has(type)) {
+    if (base === undefined) {
       this.stored.spend(size);
+      this.depths.set(start, 0);
       return;
     }
     const delta = new Reader(data);
     const baseSize = delta.size();
     this.stored.spend(delta.size());
-    if (base !== undefined) this.addBase(base, baseSize);
+    this.depths.set(start, this.deltaDepth(base, baseSize));
   }
 
-  private addBase(base: string, size: number): void {
-    const known = this.baseSizes.get(base);
-    if (known === undefined) {
-      this.bases.spend(size);
-      this.baseSizes.set(base, size);
-    } else if (known !== size) {
-      reject("integrity");
+  private deltaDepth(base: number | string, baseSize: number): number {
+    if (typeof base === "string") {
+      if ((this.baseSizes.get(base) ?? baseSize) !== baseSize) reject("integrity");
+      this.baseSizes.set(base, baseSize);
+      return 1;
     }
+    const depth = (this.depths.get(base) ?? reject("integrity")) + 1;
+    if (depth > MAX_DELTA_DEPTH) reject("oversized");
+    return depth;
   }
 }
 
 /**
- * Bounds what `git index-pack` can expand a pack to, before Git sees it. Three sums must each stay
- * within the transfer limit: the inflated streams, the objects stored once every delta is applied,
- * and the distinct bases that deltas name by object, which Git copies from the client's own objects
- * to complete a thin pack.
+ * Bounds what `git index-pack` can expand a pack to, before Git sees it. The inflated streams, and
+ * the objects stored once every delta is applied, must each add up to no more than the transfer
+ * limit, and no chain of deltas may be deeper than the depth limit.
  *
  * A stream is inflated here and must match its header. A delta is not applied here: its own header
  * declares the sizes of its base and its result, and Git allocates and checks exactly those, so a
  * delta that lies fails the import without growing past what was counted.
+ *
+ * Returns every base that a delta names by object, with the size the deltas declare for it. The
+ * depth limit holds only if none of them is itself in the pack: see `completePack`.
  */
-export function checkPackExpansion(pack: Uint8Array, hashBytes: number): void {
+export function checkPackExpansion(
+  pack: Uint8Array,
+  hashBytes: number,
+): ReadonlyMap<string, number> {
   if (pack.byteLength < PACK_HEADER_BYTES + hashBytes) reject("integrity");
-  const count = new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(8);
+  const count = packCount(pack).getUint32(0);
   if (count > MAX_PACK_OBJECTS) reject("oversized");
   const reader = new Reader(pack.subarray(0, -hashBytes), PACK_HEADER_BYTES);
   const expansion = new Expansion();
-  for (let index = 0; index < count; index += 1) {
-    expansion.add(reader, packEntry(reader, hashBytes));
-  }
+  for (let index = 0; index < count; index += 1) expansion.add(reader, hashBytes);
   // Git must find the same objects at the same offsets, up to the checksum.
   if (reader.offset !== pack.byteLength - hashBytes) reject("integrity");
+  return expansion.baseSizes;
+}
+
+function packCount(pack: Uint8Array): DataView {
+  return new DataView(pack.buffer, pack.byteOffset + PACK_COUNT_OFFSET, 4);
+}
+
+/** Encodes a whole object as a pack entry. */
+export function wholeEntry(type: keyof typeof WHOLE_TYPES, data: Uint8Array): Uint8Array {
+  const header = [(WHOLE_TYPES[type] << 4) | (data.byteLength % 16)];
+  for (let rest = Math.floor(data.byteLength / 16); rest > 0; rest = Math.floor(rest / 128)) {
+    header.push((header.pop() ?? 0) | 0x80, rest % 128);
+  }
+  return Buffer.concat([Uint8Array.from(header), deflateSync(data, { level: 1 })]);
+}
+
+/**
+ * Appends to a thin pack the bases it lacks, in place of `index-pack --fix-thin`. That option looks
+ * for a base in the pack first, so deltas that name each other's results could chain without limit.
+ * With each base appended, a pack that also holds one has two copies of it, and `--strict` refuses
+ * a pack that holds an object twice.
+ */
+export function completePack(
+  pack: Uint8Array,
+  bases: readonly Uint8Array[],
+  hashBytes: number,
+): Uint8Array {
+  const completed = Buffer.concat([
+    pack.subarray(0, -hashBytes),
+    ...bases,
+    new Uint8Array(hashBytes),
+  ]);
+  const count = packCount(completed);
+  count.setUint32(0, count.getUint32(0) + bases.length);
+  const checksum = createHash(hashBytes === 20 ? "sha1" : "sha256")
+    .update(completed.subarray(0, -hashBytes))
+    .digest();
+  completed.set(checksum, completed.byteLength - hashBytes);
+  return completed;
 }
