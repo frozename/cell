@@ -14,11 +14,10 @@ import type {
 } from "./sync-types.js";
 
 import {
-  type ContentOffer,
   manifestBlobs,
   NOTHING_SUPPLIED,
-  offerSources,
   planWithContent,
+  recordPublished,
   suppliedBytes,
   type SuppliedFiles,
   suppliedFiles,
@@ -39,13 +38,7 @@ import {
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
-export type {
-  ContentBlob,
-  ContentHold,
-  ContentPin,
-  ContentPlacements,
-  WorkspaceContentStore,
-} from "./content.js";
+export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
   SyncLeaseInvalid,
   SyncPreempted,
@@ -57,10 +50,8 @@ export { validateDesiredManifest } from "./sync-input.js";
 export type {
   ArchiveEntry,
   ArchiveReader,
-  ContentSource,
   LeaseState,
   PrepareWorkspacePublication,
-  SuppliedContent,
   WorkspaceApplier,
   WorkspacePublisher,
 } from "./sync-types.js";
@@ -386,7 +377,7 @@ export class WorkspaceSync {
   private async applyAndPublish(
     plan: Plan,
     entries: readonly ArchiveEntry[],
-    supplied: { readonly entries: readonly ArchiveEntry[]; readonly offer: ContentOffer },
+    supplied: SuppliedFiles,
     bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
@@ -399,7 +390,7 @@ export class WorkspaceSync {
       plan.response.remove,
     );
     // Without an offer the applier is called exactly as before, with no further argument.
-    const offered = supplied.offer.content === undefined ? [] : [supplied.offer.content];
+    const offered = supplied.offer.passed;
     if (this.applier.applyBatch !== undefined) {
       const prepare: PrepareWorkspacePublication = async (active) => {
         const manifest = await this.stageManifest(plan, leaseState, active, fence);
@@ -442,29 +433,6 @@ export class WorkspaceSync {
     }
     this.checkLease(leaseState, signal);
     return files;
-  }
-
-  // Counts for the operator, so a failure to take them must not undo the published snapshot. Told
-  // only once the snapshot is published: a batch that failed placed nothing that stays.
-  private reportPlaced(offer: ContentOffer): void {
-    const placements = offer.placements();
-    if (placements === undefined) return;
-    try {
-      this.content?.placed?.(placements);
-    } catch {
-      return;
-    }
-  }
-
-  // The store is a transfer saving: a failure here must not undo the published snapshot. Runs in
-  // the busy window before the plan's pin is released, so the blobs the store supplied pass from
-  // the pin to the workspace holder with no moment in which nothing holds them.
-  private retainPublished(manifest: readonly ManifestEntry[]): void {
-    try {
-      this.content?.retain(manifestBlobs(manifest));
-    } catch {
-      return;
-    }
   }
 
   // Hashing and writing a large upload runs after the busy window, so it holds off no plan. The
@@ -555,21 +523,16 @@ export class WorkspaceSync {
     const idle = this.content?.busy();
     try {
       // Without supplied files nothing is awaited, so the default path is unchanged.
-      const supplied =
-        (plan.supplied ?? []).length === 0
-          ? NOTHING_SUPPLIED
-          : await this.readSupplied(plan, leaseState, signal);
-      const offer = offerSources(supplied.sources);
+      const none = (plan.supplied ?? []).length === 0;
+      const supplied = none ? NOTHING_SUPPLIED : await this.readSupplied(plan, leaseState, signal);
       this.ready = false;
-      const placing = { entries: supplied.entries, offer };
-      await this.applyAndPublish(plan, entries, placing, bytes, leaseState, signal);
+      await this.applyAndPublish(plan, entries, supplied, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
       this.snapshot = structuredClone(plan.manifest);
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
-      this.retainPublished(plan.manifest);
-      this.reportPlaced(offer);
+      recordPublished(this.content, plan.manifest, supplied.offer);
       return this.generation;
     } catch (error) {
       try {

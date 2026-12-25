@@ -10,6 +10,8 @@ export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
 export { revalidateWorkspaceTree, type RevalidationRow } from "./revalidation.js";
 export type {
+  ContentSource,
+  SuppliedContent,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceTaintReason,
@@ -18,10 +20,8 @@ export type {
 export {
   type ArchiveEntry,
   type ArchiveReader,
-  type ContentSource,
   type LeaseState,
   type PrepareWorkspacePublication,
-  type SuppliedContent,
   SyncLeaseInvalid,
   SyncQuota,
   SyncReject,

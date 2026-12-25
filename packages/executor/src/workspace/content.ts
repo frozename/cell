@@ -127,13 +127,46 @@ export function suppliedBytes(supplied: readonly FileEntry[]): number {
   return supplied.reduce((total, { size }) => total + size, 0);
 }
 
-/** The supplied files of one apply: their entries, and the store files offered for them by path. */
-export interface SuppliedFiles {
-  readonly entries: ArchiveEntry[];
-  readonly sources: ReadonlyMap<string, ContentSource>;
+/** The store files offered to an applier for one apply, and how it said it placed them. */
+export interface ContentOffer {
+  /**
+   * What the applier is passed after its other arguments: nothing when the store offers no file,
+   * so that it is then called exactly as it was before there were offers.
+   */
+  readonly passed: readonly SuppliedContent[];
+  /**
+   * How the offered files were placed; undefined when none was offered. A file counts as shared
+   * only if the applier reported it, and never more files than were offered.
+   */
+  placements(): ContentPlacements | undefined;
 }
 
-export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], sources: new Map() };
+function offerSources(sources: ReadonlyMap<string, ContentSource>): ContentOffer {
+  if (sources.size === 0) return { passed: [], placements: () => undefined };
+  let reported = 0;
+  const content: SuppliedContent = {
+    sources,
+    placed(reflinked): void {
+      reported = reflinked;
+    },
+  };
+  return {
+    passed: [content],
+    placements(): ContentPlacements {
+      const reflink =
+        Number.isSafeInteger(reported) && reported > 0 ? Math.min(reported, sources.size) : 0;
+      return { reflink, copy: sources.size - reflink };
+    },
+  };
+}
+
+/** The supplied files of one apply: their entries, and the offer of the store files for them. */
+export interface SuppliedFiles {
+  readonly entries: ArchiveEntry[];
+  readonly offer: ContentOffer;
+}
+
+export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], offer: offerSources(new Map()) };
 
 // The lookup is only a saving: the verified bytes are already in hand, so a store that cannot name
 // its file costs that entry its clone and nothing else.
@@ -163,34 +196,41 @@ export async function suppliedFiles(
     const file = sourceOf(pin, sha256);
     if (typeof file === "string") sources.set(path, { file, sha256 });
   }
-  return { entries, sources };
+  return { entries, offer: offerSources(sources) };
 }
 
-/** The store files offered to an applier for one apply, and how it said it placed them. */
-export interface ContentOffer {
-  /** What the applier is passed; undefined when the store offers no file. */
-  readonly content: SuppliedContent | undefined;
-  /**
-   * How the offered files were placed; undefined when none was offered. A file counts as shared
-   * only if the applier reported it, and never more files than were offered.
-   */
-  placements(): ContentPlacements | undefined;
+function retainPublished(store: WorkspaceContentStore, manifest: readonly ManifestEntry[]): void {
+  try {
+    store.retain(manifestBlobs(manifest));
+  } catch {
+    return;
+  }
 }
 
-export function offerSources(sources: ReadonlyMap<string, ContentSource>): ContentOffer {
-  if (sources.size === 0) return { content: undefined, placements: () => undefined };
-  let reported = 0;
-  return {
-    content: {
-      sources,
-      placed(reflinked): void {
-        reported = reflinked;
-      },
-    },
-    placements(): ContentPlacements {
-      const reflink =
-        Number.isSafeInteger(reported) && reported > 0 ? Math.min(reported, sources.size) : 0;
-      return { reflink, copy: sources.size - reflink };
-    },
-  };
+function reportPlaced(store: WorkspaceContentStore, offer: ContentOffer): void {
+  const placements = offer.placements();
+  if (placements === undefined) return;
+  try {
+    store.placed?.(placements);
+  } catch {
+    return;
+  }
+}
+
+/**
+ * Tells the store what a published snapshot references and how the files it offered were placed.
+ * The store is a transfer saving and the counts are for the operator: a failure of either must not
+ * undo the published snapshot. Runs in the busy window before the plan's pin is released, so the
+ * blobs the store supplied pass from the pin to the workspace holder with no moment in which
+ * nothing holds them. Placements are told only here, once the snapshot is published: a batch that
+ * failed placed nothing that stays.
+ */
+export function recordPublished(
+  store: WorkspaceContentStore | undefined,
+  manifest: readonly ManifestEntry[],
+  offer: ContentOffer,
+): void {
+  if (store === undefined) return;
+  retainPublished(store, manifest);
+  reportPlaced(store, offer);
 }
