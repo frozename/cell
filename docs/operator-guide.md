@@ -38,16 +38,16 @@ On Linux, targeted invocation stop requires a readable host Yama `/proc/sys/kern
 
 ### Authentication and grants
 
-| Key                                                                 | Meaning                                                                                                     |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [`controlKeys`](../packages/node/src/control-plane/types.ts)        | Trusted issuer public keys, one entry per key. See [Key shapes](#key-shapes) and rotation below.            |
-| [`verifier`](../packages/node/src/control-plane/types.ts)           | Verifies a credential's signature with the configured key and returns only the signed claims bytes.         |
-| [`decodeCredential`](../packages/node/src/control-plane/types.ts)   | Splits a bearer credential into its claims bytes and key ID without trusting it.                            |
-| [`isOperator`](../packages/node/src/control-plane/types.ts)         | Decides whether a bearer is the operator, which alone may drain. Keep it separate from client credentials.  |
-| [`execTokenKey`](../packages/node/src/control-plane/types.ts)       | The per-node secret that signs and verifies lease-bound exec tokens. At least 32 bytes. See rotation below. |
-| [`execVerbs`](../packages/node/src/control-plane/types.ts)          | Selects the data-plane verbs granted for a kind, class and client. Clients never pick their own verbs.      |
-| [`hasMaintenanceGrant`](../packages/node/src/node-service/types.ts) | Decides whether a client holds the separate maintenance grant that `gc` requires, checked on each call.     |
-| [`allowedEnv`](../packages/node/src/node-service/types.ts)          | The environment names a sandbox may receive. The node re-checks the list; no credential belongs in it.      |
+| Key                                                                 | Meaning                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`controlKeys`](../packages/node/src/control-plane/types.ts)        | Trusted issuer public keys, one entry per key. See [Key shapes](#key-shapes) and rotation below.                                                                                                                                                          |
+| [`verifier`](../packages/node/src/control-plane/types.ts)           | Verifies a credential's signature with the configured key and returns only the signed claims bytes. [`createEd25519CredentialVerifier`](../packages/node/src/ed25519-credentials.ts) is a reference for Ed25519 keys, with a matching `decodeCredential`. |
+| [`decodeCredential`](../packages/node/src/control-plane/types.ts)   | Splits a bearer credential into its claims bytes and key ID without trusting it.                                                                                                                                                                          |
+| [`isOperator`](../packages/node/src/control-plane/types.ts)         | Decides whether a bearer is the operator, which alone may drain. Keep it separate from client credentials.                                                                                                                                                |
+| [`execTokenKey`](../packages/node/src/control-plane/types.ts)       | The per-node secret that signs and verifies lease-bound exec tokens. At least 32 bytes. See rotation below.                                                                                                                                               |
+| [`execVerbs`](../packages/node/src/control-plane/types.ts)          | Selects the data-plane verbs granted for a kind, class and client. Clients never pick their own verbs.                                                                                                                                                    |
+| [`hasMaintenanceGrant`](../packages/node/src/node-service/types.ts) | Decides whether a client holds the separate maintenance grant that `gc` requires, checked on each call.                                                                                                                                                   |
+| [`allowedEnv`](../packages/node/src/node-service/types.ts)          | The environment names a sandbox may receive. The node re-checks the list; no credential belongs in it.                                                                                                                                                    |
 
 ### Runtime, backends and recovery
 

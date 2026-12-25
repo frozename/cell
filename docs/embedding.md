@@ -257,10 +257,13 @@ over this outcome and returns only `rc`.
 - **Control credentials.** Use asymmetric signatures and provision only public verification keys on
   the node. Each control key binds `issuer`, `keyId`, `algorithm`, `clients` and `nodes`.
   `decodeCredential` extracts the claims bytes and key ID. `verifier.verify` uses the configured
-  issuer, key and algorithm and returns only the exact bytes covered by a valid signature. The node
-  validates the strict claims and grants. The lifetime must satisfy `0 < exp - iat <= 900` seconds.
-  At verification, `iat <= now + 30` and `now < exp`. The issuing authority keeps its signing
-  keys separate from node and transport identities. See [§3.2](contracts/sandbox-v1.md#32-client-credential).
+  issuer, key and algorithm and returns only the exact bytes covered by a valid signature.
+  `createEd25519CredentialVerifier` and `createEd25519CredentialDecoder` from `@cell/node` are a
+  reference pair for Ed25519 keys; [their source](../packages/node/src/ed25519-credentials.ts)
+  states the bearer encoding they fix. The node validates the strict claims and grants. The
+  lifetime must satisfy `0 < exp - iat <= 900` seconds. At verification, `iat <= now + 30` and
+  `now < exp`. The issuing authority keeps its signing keys separate from node and transport
+  identities. See [§3.2](contracts/sandbox-v1.md#32-client-credential).
 - **Exec tokens.** Provision a separate, per-node HMAC-SHA256 exec key of at least 256 bits. Never
   reuse a lease ID under the same key, even after restart or GC. If non-reuse cannot be preserved,
   rotate the key and stop accepting the previous one before issuing leases. See

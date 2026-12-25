@@ -19,7 +19,7 @@ function configured(databasePath: string): node.AdmissionServiceOptions {
 }
 
 // Kills: leaking the queue, store, scheduler constructor or policy evaluator through the package root.
-test("only the admission, control-plane, data-plane and content store entry points are exported as runtime values", () => {
+test("only the admission, control-plane, data-plane, content store and reference credential entry points are exported as runtime values", () => {
   expect(Object.keys(node)).toEqual([
     "ClientContentStore",
     "ContentStoreRefusal",
@@ -27,6 +27,8 @@ test("only the admission, control-plane, data-plane and content store entry poin
     "NodeServiceError",
     "createAdmission",
     "createControlPlane",
+    "createEd25519CredentialDecoder",
+    "createEd25519CredentialVerifier",
     "createNodeService",
     "handleDataPlane",
   ]);

@@ -11,6 +11,8 @@ test("the @cell/node entry point exports exactly this runtime surface", () => {
     "NodeServiceError",
     "createAdmission",
     "createControlPlane",
+    "createEd25519CredentialDecoder",
+    "createEd25519CredentialVerifier",
     "createNodeService",
     "handleDataPlane",
   ]);
