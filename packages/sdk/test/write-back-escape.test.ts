@@ -397,9 +397,44 @@ test.each([
   [["keys", "id_ed25519"]],
   [["server.pem"]],
   [["credential\u017f"]],
+  [[".env."]],
+  [[".netrc "]],
+  [[".pgpass. ."]],
+  [[".npmrc::$DATA"]],
+  [[".Netrc:stream"]],
+  [["server.pem."]],
+  [["server.pem "]],
+  [["server.PEM::$DATA"]],
+  [["server.pem ::$DATA"]],
+  [["server.p\u200cem. "]],
+  [["backup:server.pem"]],
 ])("refuses the credential filename %j", async (path) => {
   await refuses("denied-path", async (fixture) => {
     return await writeBack(fixture, await commitFile(fixture, path));
+  });
+});
+
+// Kills: widening the credential filename check to look-alikes, or refusing any name with a colon or a trailing dot.
+test("accepts ordinary filenames beside the credential spellings", async () => {
+  await inTemp(async (dir) => {
+    const fixture = await repositories(dir);
+    const { lease, base } = fixture;
+    const oid = await blob(lease, "x\n");
+    const names = [
+      ".netrc-notes",
+      ":pem",
+      "a:b",
+      "env",
+      "netrc.",
+      "notes. ",
+      "pem ",
+      "server.pem.md",
+      "server.pem.md. ",
+      "server.pem.md::$DATA",
+    ];
+    const entries = names.map((name) => ({ mode: "100644", name, oid }));
+    const head = await commit(lease, await rawTree(lease, entries), base);
+    expect(await writeBack(fixture, head)).toMatchObject({ outcome: "applied", head });
   });
 });
 
