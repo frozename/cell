@@ -11,13 +11,16 @@ import {
   blob,
   bundle,
   bundleReply,
+  commit,
   commitFile,
   type Fixture,
   git,
   gitBytes,
   objectFiles,
+  rawTree,
   REF,
   repositories,
+  writeBack,
 } from "./write-back-fixtures.js";
 
 const MIB = 1024 * 1024;
@@ -94,13 +97,13 @@ function delta({ from, to, copy }: Delta): Uint8Array {
   return Uint8Array.from([...sizeBytes(from), ...sizeBytes(to), ...copies, 1, 0x61]);
 }
 
-/** One small block and `length` deltas, each built on the previous one and a byte longer. */
-function chain(length: number): PackObject[] {
+/** One zeroed block and `length` deltas, each built on the previous one and a byte longer. */
+function chain(length: number, block = BLOCK): PackObject[] {
   const deltas = Array.from({ length }, (_, index) => {
-    const from = BLOCK + index;
+    const from = block + index;
     return { base: index, data: delta({ from, to: from + 1, copy: from }) };
   });
-  return [{ data: new Uint8Array(BLOCK) }, ...deltas];
+  return [{ data: new Uint8Array(block) }, ...deltas];
 }
 
 function chainBytes(length: number): number {
@@ -239,24 +242,81 @@ test.each([
   });
 });
 
-// Kills: ignoring the client's own objects that index-pack reads and copies to complete a thin pack.
-test("refuses deltas whose bases together exceed the limit", async () => {
+// Kills: importing a chain whose every read makes Git walk thousands of deltas, or refusing the deepest allowed one.
+test.each([250, 251])(
+  "bounds a chain of %d deltas",
+  async (depth) => {
+    await inTemp(async (dir) => {
+      const fixture = await repositories(dir);
+      const { client } = fixture;
+      const before = await objectFiles(client);
+      const { result, head } = await applyExtras(fixture, chain(depth, 1000));
+      if (depth === 250) {
+        expect(result).toEqual({ outcome: "applied", ref: REF, head });
+      } else {
+        expect(result).toEqual({ outcome: "rejected", reason: "oversized" });
+        expect(await objectFiles(client)).toEqual(before);
+      }
+    });
+  },
+  SLOW_MS,
+);
+
+// Kills: resolving a base named by object inside the pack, which joins chains past the depth limit.
+test.each([true, false])(
+  "refuses a delta naming a base that the pack holds, when the client holding it is %p",
+  async (held) => {
+    await inTemp(async (dir) => {
+      const fixture = await repositories(dir);
+      const { client, lease } = fixture;
+      const content = "both in the pack and named as a base\n";
+      const oid = await blob(held ? client : lease, content);
+      const objects = await storedObjects(client);
+      const size = content.length;
+      const { result } = await applyExtras(fixture, [
+        { data: Buffer.from(content) },
+        { base: oid, data: delta({ from: size, to: size + 1, copy: size }) },
+      ]);
+      expect(result).toEqual({ outcome: "rejected", reason: "integrity" });
+      expect(await storedObjects(client)).toEqual(objects);
+    });
+  },
+);
+
+// Kills: trusting the size a delta declares for a client object, which Git would copy before it notices.
+test("refuses a delta that understates a client object, before Git copies it", async () => {
   await inTemp(async (dir) => {
     const fixture = await repositories(dir);
-    const { client, base, older } = fixture;
+    const { client } = fixture;
+    const oid = await blob(client, "\0".repeat(BLOCK));
     const before = await objectFiles(client);
-    const half = MAX_TRANSFER_BYTES / 2 + 1;
-    const extras = [base, older].map((oid) => ({
-      base: oid,
-      data: delta({ from: half, to: 11, copy: 10 }),
-    }));
+    const extras = [{ base: oid, data: delta({ from: 5, to: 6, copy: 5 }) }];
     const { result } = await applyExtras(fixture, extras);
-    expect(result).toEqual({ outcome: "rejected", reason: "oversized" });
+    expect(result).toEqual({ outcome: "rejected", reason: "integrity" });
     expect(await objectFiles(client)).toEqual(before);
   });
 });
 
-// Kills: counting a base once per delta, although index-pack completes the pack with one copy of it.
+// Kills: ignoring the client's own objects that are read and copied to complete a thin pack.
+test(
+  "refuses deltas whose bases together exceed the limit",
+  async () => {
+    await inTemp(async (dir) => {
+      const fixture = await repositories(dir);
+      const { client } = fixture;
+      const from = MAX_TRANSFER_BYTES / 2 + 1;
+      const oids = [await blob(client, "a".repeat(from)), await blob(client, "b".repeat(from))];
+      const before = await objectFiles(client);
+      const extras = oids.map((base) => ({ base, data: delta({ from, to: 11, copy: 10 }) }));
+      const { result } = await applyExtras(fixture, extras);
+      expect(result).toEqual({ outcome: "rejected", reason: "oversized" });
+      expect(await objectFiles(client)).toEqual(before);
+    });
+  },
+  SLOW_MS,
+);
+
+// Kills: counting a base once per delta, although the pack is completed with one copy of it.
 test(
   "accepts several deltas of one large base",
   async () => {
@@ -274,6 +334,27 @@ test(
   },
   SLOW_MS,
 );
+
+// Kills: completing a thin pack with a wrong entry header, object count or checksum for either object format.
+test.each(["sha1", "sha256"])("applies a thin %s bundle that Git wrote", async (format) => {
+  await inTemp(async (dir) => {
+    const { client, lease, base: older } = await repositories(dir, format);
+    const content = Array.from({ length: 200 }, (_, line) =>
+      createHash("sha256").update(String(line)).digest("hex"),
+    ).join("\n");
+    const oid = await blob(client, content);
+    const tree = await rawTree(client, [{ mode: "100644", name: "large", oid }]);
+    const base = await commit(client, tree, older);
+    await git(client, "update-ref", "refs/heads/main", base);
+    await git(lease, "fetch", "-q", "origin", "main");
+    const fixture = { client, lease, base, older };
+    const head = await commitFile(fixture, ["large"], content + "\nchanged\n");
+    // Smaller than the file it changes: Git sent a delta of the client's copy.
+    expect((await bundle(fixture, head)).byteLength).toBeLessThan(2000);
+    expect(await writeBack(fixture, head)).toEqual({ outcome: "applied", ref: REF, head });
+    await git(client, "fsck", "--strict");
+  });
+});
 
 // Kills: reading object names at a length other than the client repository's own.
 test("refuses a SHA-1 bundle for a SHA-256 repository", async () => {
