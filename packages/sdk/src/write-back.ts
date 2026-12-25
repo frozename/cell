@@ -1,28 +1,26 @@
-import {
-  LeaseIdSchema,
-  MAX_TRANSFER_BYTES,
-  type SyncOutResponse,
-  type WriteBackRefusal,
-} from "@cell/contract";
+import { LeaseIdSchema, type SyncOutResponse, type WriteBackRefusal } from "@cell/contract";
 import { posix } from "node:path";
 
 import type { ClientFileSystem } from "./client-filesystem.js";
 
 import { absolutePath } from "./client-state.js";
+import { WriteBackBudget } from "./write-back-budget.js";
 import { checkPackExpansion, completePack, wholeEntry } from "./write-back-pack.js";
 import {
   checkContent,
   commitTree,
   linkTarget,
   parseTree,
-  reject,
   type Tree,
   TreePolicy,
+} from "./write-back-policy.js";
+import {
+  reject,
   WriteBackRejection,
   type WriteBackRejectionReason,
-} from "./write-back-policy.js";
+} from "./write-back-rejection.js";
 
-export type { WriteBackRejectionReason } from "./write-back-policy.js";
+export type { WriteBackRejectionReason } from "./write-back-rejection.js";
 
 export type WriteBackInput = {
   /** Absolute path of the Git binary. */
@@ -189,23 +187,26 @@ function objectInfo(line: string): ObjectInfo {
   return { oid, type, size: Number(size) };
 }
 
-/** The type and size Git recorded for each object, which together must stay within the limit. */
+/** The type and size Git recorded for each object. */
 async function describeObjects(git: Git, oids: Iterable<string>): Promise<ObjectInfo[]> {
   const info = await verified(git, ["cat-file", "--buffer", "--batch-check"], oidInput(oids));
-  const objects = outputLines(info).map(objectInfo);
-  const total = objects.reduce((sum, { size }) => sum + size, 0);
-  if (total > MAX_TRANSFER_BYTES) reject("oversized");
-  return objects;
+  return outputLines(info).map(objectInfo);
 }
 
 /** Every object the new commits' trees reach. */
-async function reachable(git: Git, commits: readonly string[]): Promise<ObjectInfo[]> {
+async function reachable(
+  git: Git,
+  commits: readonly string[],
+  budget: WriteBackBudget,
+): Promise<ObjectInfo[]> {
   const listed = await verified(
     git,
     ["rev-list", "--objects", "--no-object-names", "--no-walk", "--stdin"],
     oidInput(commits),
   );
-  return await describeObjects(git, new Set(outputLines(listed)));
+  const objects = await describeObjects(git, new Set(outputLines(listed)));
+  for (const { size } of objects) budget.spend("objectBytes", size);
+  return objects;
 }
 
 function batches(objects: readonly ObjectInfo[]): ObjectInfo[][] {
@@ -248,10 +249,12 @@ async function selfContainedPack(
   git: Git,
   pack: Uint8Array,
   hashBytes: number,
+  budget: WriteBackBudget,
 ): Promise<Uint8Array> {
-  const declared = checkPackExpansion(pack, hashBytes);
+  const declared = checkPackExpansion(pack, hashBytes, budget);
   if (declared.size === 0) return pack;
   const bases = await describeObjects(git, declared.keys());
+  for (const { size } of bases) budget.spend("baseBytes", size);
   if (bases.some(({ oid, size }) => declared.get(oid) !== size)) reject("integrity");
   const entries: Uint8Array[] = [];
   await readObjects(git, bases, ({ type }, data) => {
@@ -261,11 +264,11 @@ async function selfContainedPack(
 }
 
 /** Applies the write-back policy to the complete tree of every commit between base and head. */
-async function checkCommits(git: Git, reply: BundleReply): Promise<void> {
+async function checkCommits(git: Git, reply: BundleReply, budget: WriteBackBudget): Promise<void> {
   const commits = outputLines(await verified(git, ["rev-list", reply.head, "^" + reply.base]));
   // A tag object at head peels to a commit with another name, so it never appears here.
   if (!commits.includes(reply.head)) reject("bundle-ref");
-  const objects = await reachable(git, commits);
+  const objects = await reachable(git, commits, budget);
   const roots: string[] = [];
   const trees = new Map<string, Tree>();
   const linkBlobs = new Set<string>();
@@ -290,7 +293,7 @@ async function checkCommits(git: Git, reply: BundleReply): Promise<void> {
     if (linkBlobs.has(oid)) links.set(oid, linkTarget(data));
   });
   const blobSizes = new Map(blobs.map(({ oid, size }) => [oid, size]));
-  const policy = new TreePolicy({ trees, blobSizes, links });
+  const policy = new TreePolicy({ trees, blobSizes, links }, budget);
   for (const root of roots) policy.check(root);
 }
 
@@ -310,6 +313,7 @@ async function applyBundle(
   reply: BundleReply,
   body: Uint8Array,
   ref: string,
+  budget: WriteBackBudget,
 ): Promise<void> {
   const pack = bundlePack(body, reply, ref);
   const located = await git(["rev-parse", "--absolute-git-dir"]);
@@ -319,7 +323,7 @@ async function applyBundle(
   // still resolve as a prefix, and the pack would then be read with the wrong name length.
   const base = await git(["rev-parse", "--verify", "--quiet", reply.base + "^{commit}"]);
   if (base.exit !== 0 || text(base) !== reply.base + "\n") reject("base-missing");
-  const complete = await selfContainedPack(git, pack, reply.base.length / 2);
+  const complete = await selfContainedPack(git, pack, reply.base.length / 2, budget);
   // index-pack writes objects and never a ref, and --strict runs fsck on each one it receives and
   // refuses duplicates. It rejects bytes after the pack only when its stdin is a regular file.
   await fs.withPrivateFile(gitDir, complete, async (path) => {
@@ -327,21 +331,15 @@ async function applyBundle(
   });
   const ancestor = await git(["merge-base", "--is-ancestor", reply.base, reply.head]);
   if (ancestor.exit !== 0) reject(ancestor.exit === 1 ? "not-descendant" : "integrity");
-  await checkCommits(git, reply);
+  await checkCommits(git, reply, budget);
   await createRef(git, ref, reply.head);
 }
 
-/**
- * Brings a complete `sync-out` reply into a client repository without touching HEAD, any branch or
- * tag, the index or the work tree. A `git-bundle` whose every new commit passes the write-back
- * policy ends as one new ref, `refs/cell/out/<lease>`; nothing is checked out or merged. Objects of
- * a rejected bundle, or the temporary pack of a failed import, may stay in the object store,
- * unreferenced, until Git prunes them.
- *
- * An untrustworthy reply resolves to `rejected`. The call throws only when the repository, Git or
- * the filesystem capability itself fails.
- */
-export async function applyWriteBack(input: WriteBackInput): Promise<WriteBackResult> {
+/** The write-back itself. Tests call it with lower limits and read the counted work. */
+export async function runWriteBack(
+  input: WriteBackInput,
+  budget: WriteBackBudget,
+): Promise<WriteBackResult> {
   const { response, body, fs } = input;
   const git = hardenedGit(absolutePath(input.git), absolutePath(input.root));
   try {
@@ -355,7 +353,7 @@ export async function applyWriteBack(input: WriteBackInput): Promise<WriteBackRe
         return reject("unsupported-format");
       case "git-bundle": {
         const ref = quarantineRef(input.leaseId);
-        await applyBundle(git, fs, response, body, ref);
+        await applyBundle(git, fs, response, body, ref, budget);
         return { outcome: "applied", ref, head: response.head };
       }
     }
@@ -363,4 +361,18 @@ export async function applyWriteBack(input: WriteBackInput): Promise<WriteBackRe
     if (error instanceof WriteBackRejection) return { outcome: "rejected", reason: error.reason };
     throw error;
   }
+}
+
+/**
+ * Brings a complete `sync-out` reply into a client repository without touching HEAD, any branch or
+ * tag, the index or the work tree. A `git-bundle` whose every new commit passes the write-back
+ * policy ends as one new ref, `refs/cell/out/<lease>`; nothing is checked out or merged. Objects of
+ * a rejected bundle, or the temporary pack of a failed import, may stay in the object store,
+ * unreferenced, until Git prunes them.
+ *
+ * An untrustworthy reply resolves to `rejected`. The call throws only when the repository, Git or
+ * the filesystem capability itself fails.
+ */
+export async function applyWriteBack(input: WriteBackInput): Promise<WriteBackResult> {
+  return await runWriteBack(input, new WriteBackBudget());
 }

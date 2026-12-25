@@ -5,34 +5,9 @@ import {
   workspacePath,
 } from "@cell/contract";
 
-export type WriteBackRejectionReason =
-  | "body-length"
-  | "unsupported-format"
-  | "lease-id"
-  | "bundle-header"
-  | "bundle-prerequisite"
-  | "bundle-ref"
-  | "base-missing"
-  | "not-descendant"
-  | "integrity"
-  | "oversized"
-  | "denied-path"
-  | "unsafe-entry"
-  | "secret-content"
-  | "ref-exists";
+import type { WriteBackBudget } from "./write-back-budget.js";
 
-export class WriteBackRejection extends Error {
-  readonly reason: WriteBackRejectionReason;
-
-  constructor(reason: WriteBackRejectionReason) {
-    super("Write-back rejected: " + reason);
-    this.reason = reason;
-  }
-}
-
-export function reject(reason: WriteBackRejectionReason): never {
-  throw new WriteBackRejection(reason);
-}
+import { reject } from "./write-back-rejection.js";
 
 interface TreeEntry {
   readonly kind: "file" | "symlink" | "directory";
@@ -45,8 +20,6 @@ const MAX_PATH_BYTES = 4096;
 const MAX_ENTRIES = 1_000_000;
 const MAX_LINK_BYTES = 4096;
 const MAX_LINK_HOPS = 40;
-/** Link work for the whole bundle, so repeated subtrees cannot expand into unbounded walks. */
-const MAX_LINK_STEPS = 4 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // Raw tree modes exactly as Git writes them. Git canonicalises an unusual mode when it lists a
@@ -209,15 +182,16 @@ function exactNames(tree: Tree): ReadonlyMap<string, string> {
 /** Applies the policy that depends on where an entry sits: expansion bounds and link targets. */
 export class TreePolicy {
   private readonly objects: WriteBackObjects;
+  private readonly budget: WriteBackBudget;
   private readonly checked = new Set<string>();
   private readonly extents = new Map<string, Extent>();
   private readonly names = new Map<Tree, ReadonlyMap<string, string>>();
   private readonly parts = new Map<string, string>();
-  private steps = 0;
   private hops = 0;
 
-  constructor(objects: WriteBackObjects) {
+  constructor(objects: WriteBackObjects, budget: WriteBackBudget) {
     this.objects = objects;
+    this.budget = budget;
   }
 
   check(root: string): void {
@@ -285,21 +259,16 @@ export class TreePolicy {
     return entry;
   }
 
-  private step(count: number): void {
-    this.steps += count;
-    if (this.steps > MAX_LINK_STEPS) reject("oversized");
-  }
-
   private checkLinks(oid: string, above: Directories): void {
     if (this.extents.get(oid)?.links !== true) return;
     const tree = this.tree(oid);
     this.exactNames(tree);
     const directories = [...above, tree];
-    this.step(tree.size + directories.length);
+    this.budget.spend("linkSteps", tree.size + directories.length);
     for (const entry of tree.values()) {
       if (entry.kind === "directory") this.checkLinks(entry.oid, directories);
       if (entry.kind === "symlink") {
-        this.step(directories.length);
+        this.budget.spend("linkSteps", directories.length);
         this.hops = 0;
         this.follow([...directories], entry.oid);
       }
@@ -315,7 +284,7 @@ export class TreePolicy {
   }
 
   private enter(directories: Directories, part: string): void {
-    this.step(1);
+    this.budget.spend("linkSteps", 1);
     if (part === "" || part === ".") return;
     if (part === "..") {
       directories.pop();

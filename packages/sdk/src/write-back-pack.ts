@@ -2,9 +2,10 @@ import { MAX_TRANSFER_BYTES } from "@cell/contract";
 import { createHash } from "node:crypto";
 import { deflateSync, inflateSync } from "node:zlib";
 
-import { reject } from "./write-back-policy.js";
+import type { WriteBackBudget } from "./write-back-budget.js";
 
-const MAX_PACK_OBJECTS = 1_000_000;
+import { reject } from "./write-back-rejection.js";
+
 /**
  * Git walks a chain to its base for every object it reads, so depth multiplies the cost of a pack.
  * Git writes 50 by default. The 4095 it can be configured to write would still cost minutes.
@@ -107,16 +108,6 @@ function inflateExactly(input: Uint8Array, size: number): { data: Uint8Array; co
   return { data: inflated.buffer, consumed: inflated.engine.bytesWritten };
 }
 
-/** Adds up sizes and refuses as soon as they pass the limit. */
-class Budget {
-  private total = 0;
-
-  spend(bytes: number): void {
-    this.total += bytes;
-    if (this.total > MAX_TRANSFER_BYTES) reject("oversized");
-  }
-}
-
 interface PackEntry {
   readonly type: number;
   readonly size: number;
@@ -139,24 +130,27 @@ function packEntry(reader: Reader, hashBytes: number): PackEntry {
 
 class Expansion {
   readonly baseSizes = new Map<string, number>();
-  private readonly inflated = new Budget();
-  private readonly stored = new Budget();
+  private readonly budget: WriteBackBudget;
   /** The delta depth of every entry so far, by its offset. */
   private readonly depths = new Map<number, number>();
+
+  constructor(budget: WriteBackBudget) {
+    this.budget = budget;
+  }
 
   add(reader: Reader, hashBytes: number): void {
     const start = reader.offset;
     const { size, base } = packEntry(reader, hashBytes);
-    this.inflated.spend(size);
+    this.budget.spend("inflatedBytes", size);
     const data = reader.inflate(size);
     if (base === undefined) {
-      this.stored.spend(size);
+      this.budget.spend("expandedBytes", size);
       this.depths.set(start, 0);
       return;
     }
     const delta = new Reader(data);
     const baseSize = delta.size();
-    this.stored.spend(delta.size());
+    this.budget.spend("expandedBytes", delta.size());
     this.depths.set(start, this.deltaDepth(base, baseSize));
   }
 
@@ -187,12 +181,13 @@ class Expansion {
 export function checkPackExpansion(
   pack: Uint8Array,
   hashBytes: number,
+  budget: WriteBackBudget,
 ): ReadonlyMap<string, number> {
   if (pack.byteLength < PACK_HEADER_BYTES + hashBytes) reject("integrity");
   const count = packCount(pack).getUint32(0);
-  if (count > MAX_PACK_OBJECTS) reject("oversized");
+  budget.spend("packObjects", count);
   const reader = new Reader(pack.subarray(0, -hashBytes), PACK_HEADER_BYTES);
-  const expansion = new Expansion();
+  const expansion = new Expansion(budget);
   for (let index = 0; index < count; index += 1) expansion.add(reader, hashBytes);
   // Git must find the same objects at the same offsets, up to the checksum.
   if (reader.offset !== pack.byteLength - hashBytes) reject("integrity");
