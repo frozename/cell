@@ -175,8 +175,11 @@ export interface PodmanDialectOptions {
 export class PodmanDialect implements RuntimeDialect {
   private readonly ociRuntime: OciRuntime | undefined;
   private readonly seccomp: SeccompProfiles | undefined;
-  /** Whether the latest backend probe passed, with its unit created by this dialect. */
+  /** Whether the backend probe the gate follows passed, with its unit created by this dialect. */
   private proven = false;
+  /** How many backend probes have started, and the place in that order of the one followed. */
+  private started = 0;
+  private followed = 0;
 
   constructor(options: PodmanDialectOptions = {}) {
     this.ociRuntime = options.ociRuntime;
@@ -264,13 +267,25 @@ export class PodmanDialect implements RuntimeDialect {
     return seccompProblem(seccompProfile, seccompProfileName(spec.kind), observed);
   }
 
-  probed(passed: boolean): void {
-    // Units refused from here on name the gate but not what closed it, so the closing is logged.
-    if (this.ociRuntime === "runsc" && this.proven && !passed)
-      console.error(
-        "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes",
-      );
-    this.proven = passed;
+  /**
+   * The gate follows the probe that started last, of those that have ended. A probe is never
+   * cancelled, so a caller that stopped waiting for one may start the next before it ends. The
+   * earlier one then holds the older evidence and changes nothing when it ends, whether it
+   * passed or failed.
+   */
+  probing(): (passed: boolean) => void {
+    this.started += 1;
+    const order = this.started;
+    return (passed): void => {
+      if (order < this.followed) return;
+      this.followed = order;
+      // Units refused from here on name the gate but not what closed it, so the closing is logged.
+      if (this.ociRuntime === "runsc" && this.proven && !passed)
+        console.error(
+          "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes",
+        );
+      this.proven = passed;
+    };
   }
 }
 

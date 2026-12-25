@@ -52,7 +52,7 @@ const alternate: Dialect = {
   removed: (result) => result.code === 0 || decoder.decode(result.stderr).includes("gone"),
   failure: (step, result) => new Error(`alt ${step} ${String(result?.code)}`),
   unitProblem: () => undefined,
-  probed: () => undefined,
+  probing: () => () => undefined,
 };
 
 function result(patch: Partial<CommandResult>): CommandResult {
