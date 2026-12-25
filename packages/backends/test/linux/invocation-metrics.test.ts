@@ -41,6 +41,9 @@ async function open(
   return await state.backend.createLease({ leaseId, kind, limits, workspaceRoot });
 }
 
+/** These tests opt in to the leaf's memory peak; without it the wrapper's figure is reported. */
+const optIn = { dependencyOptions: { invocationMemoryPeak: true } };
+
 /** The readings every forged metrics line claims: 9 s of CPU and a 4096 KiB peak. */
 const forged = { cpuS: 9, peakRssKiB: 4096 };
 /** The readings of the leaf below: 0.25 s of CPU and a 2048 KiB peak. */
@@ -63,7 +66,7 @@ async function forgingWorkload(state: State): Promise<void> {
 // Kills: reporting a gated direct exec's CPU or memory peak from the workload-written stderr line
 // instead of the host's read of its invocation cgroup.
 test("a direct exec reports the CPU and memory peak its invocation cgroup counted", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state);
     await forgingWorkload(state);
@@ -78,7 +81,7 @@ test("a direct exec reports the CPU and memory peak its invocation cgroup counte
 // Kills: reporting a gated streamed exec's CPU or memory peak from the workload-written stderr line
 // instead of the host's read of its invocation cgroup.
 test("a streamed exec reports the CPU and memory peak its invocation cgroup counted", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state);
     await forgingWorkload(state);
@@ -98,7 +101,7 @@ test("a streamed exec reports the CPU and memory peak its invocation cgroup coun
 // Kills: a lease spawn that reports the workload-written CPU or memory peak instead of its leaf's
 // counters.
 test("a lease spawn reports the CPU and memory peak its invocation cgroup counted", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     const unit = await open(state);
     await forgingWorkload(state);
@@ -122,7 +125,7 @@ test("a lease spawn reports the CPU and memory peak its invocation cgroup counte
 // Kills: falling back to the workload-written line when the invocation cgroup cannot be read,
 // which lets a workload that hides its counters report any CPU or memory peak it likes.
 test("a placed exec whose cgroup counters are unreadable reports neither figure", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state);
     await writeFile(join(state.root, FORGE_METRICS), "");
@@ -140,7 +143,7 @@ test("a placed exec whose cgroup counters are unreadable reports neither figure"
 // Kills: reporting the wrapper's memory figure where the leaf has no memory.peak, as on a kernel
 // before 5.19, or dropping the leaf's CPU reading because its memory reading is missing.
 test("a placed exec whose leaf has no memory.peak reports no peak and still its CPU", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state);
     await writeFile(join(state.root, FORGE_METRICS), "");
@@ -159,7 +162,7 @@ test("a placed exec whose leaf has no memory.peak reports no peak and still its 
 // Kills: zeroing the readings of an invocation that has no cgroup of its own. A check lease runs
 // ungated, so the wrapper's line is the only reading there is, and it is reported as before.
 test("an ungated exec keeps the wrapper's readings", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state, "check");
     await writeFile(
@@ -183,7 +186,7 @@ test("an ungated exec keeps the wrapper's readings", async () => {
 // Kills: a targeted stop that removes the leaf before reading its counters, so the stopped
 // invocation's result can no longer report the CPU and memory it used.
 test("a stopped exec reports what its leaf counted before the stop removed it", async () => {
-  const state = await harness({ sleepLongGate: true });
+  const state = await harness({ ...optIn, sleepLongGate: true });
   let pending: ReturnType<State["backend"]["spawnIn"]> | undefined;
   try {
     await open(state);
@@ -211,7 +214,7 @@ async function launches(state: State): Promise<string[]> {
 // Kills: reading a placed exec's counters, or delegating its unit's cgroup, with a Podman command
 // of its own, which would add a launch to every gated exec.
 test("a placed exec's metrics add no Podman launch", async () => {
-  const state = await harness();
+  const state = await harness(optIn);
   try {
     await open(state);
     await forgingWorkload(state);

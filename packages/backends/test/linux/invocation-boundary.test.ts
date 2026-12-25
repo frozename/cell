@@ -33,7 +33,8 @@ class FakeCgroups extends InvocationCgroup {
   reclaimResult: () => Promise<boolean> = () => Promise.resolve(true);
 
   constructor() {
-    super({ base: (argv) => ({ argv, env: {} }) });
+    // The delegation tests below are those of a backend that opted in to the leaf's memory peak.
+    super({ base: (argv) => ({ argv, env: {} }), memoryPeak: true });
   }
 
   override resolveUnitCgroup(_pid: number, id: string): Promise<Unit> {

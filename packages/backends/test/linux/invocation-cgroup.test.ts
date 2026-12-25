@@ -178,7 +178,7 @@ test("remove requires a successful rmdir", async () => {
 // Kills: interpolating a cgroup path or PID into shell text, dropping Podman's storage flags, or
 // delegating the unit in a write that was not given the turn to.
 test("unshare receives the path and PID only as positional arguments", async () => {
-  const { boundary, files, requests, onCommand } = fixture();
+  const { boundary, files, requests, onCommand } = fixture({ memoryPeak: true });
   proc(files, rootPid, 1);
   onCommand.run = ({ argv }): CommandResult => {
     if (argv.at(-5) === String(rootPid)) proc(files, rootPid, 1, leafGroup);
@@ -208,6 +208,19 @@ test("unshare receives the path and PID only as positional arguments", async () 
     /invalid .*leaf/,
   );
   expect(requests).toHaveLength(2);
+});
+
+// Kills: delegating a unit's cgroup because the caller's write holds the turn, in a backend that
+// did not opt in to the leaf's memory peak.
+test("without the memory peak option no placement write is told to delegate", async () => {
+  const { boundary, files, requests, onCommand } = fixture();
+  proc(files, rootPid, 1);
+  onCommand.run = ({ argv }): CommandResult => {
+    if (argv.at(-5) === String(rootPid)) proc(files, rootPid, 1, leafGroup);
+    return commandResult();
+  };
+  await boundary.place({ ...placeArgs, delegate: true });
+  expect(requests[0]?.argv.slice(-2)).toEqual([group, ""]);
 });
 
 // Kills: accepting a targeted proof without the current host ptrace policy.
@@ -419,7 +432,7 @@ test.each([
 ])(
   "the batch script reports exactly what it removed: %j",
   async ({ leaves, home, busy, cleared }) => {
-    const { boundary, files, requests } = fixture();
+    const { boundary, files, requests } = fixture({ memoryPeak: true });
     files.set(`${unitCgroup.path}/cgroup.events`, "populated 0\n");
     await boundary.removeStoppedUnit(unitCgroup, 1_000);
     const script = requests[0]?.argv.find((arg) => arg.includes("rmdir")) ?? "exit 99";
@@ -429,7 +442,10 @@ test.each([
       if (home) await mkdir(join(base, "cell-unit"));
       if (busy) await writeFile(join(base, "invoke-b", "task"), "");
       await writeFile(join(base, "cgroup.subtree_control"), "memory\n");
-      const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base], { stderr: "ignore" });
+      const flag = requests[0]?.argv.at(-1) ?? "";
+      const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base, flag], {
+        stderr: "ignore",
+      });
       expect((await shell.exited) === 0).toBe(cleared);
       expect((await readdir(base)).sort()).toEqual(
         busy ? ["cgroup.subtree_control", "invoke-b"] : ["cgroup.subtree_control"],
@@ -440,6 +456,34 @@ test.each([
     }
   },
 );
+
+// Kills: a batch that, without the memory peak option, writes the unit's controllers or removes
+// anything but invocation leaves, which the backend never did before the option existed.
+test.each([
+  { leaves: ["invoke-a", "invoke-b"], left: ["cell-unit", "cgroup.subtree_control"] },
+  { leaves: [], left: ["cell-unit", "cgroup.subtree_control"] },
+])("without the memory peak option the batch script removes only leaves: %j", async (unit) => {
+  const { boundary, files, requests } = fixture();
+  files.set(`${unitCgroup.path}/cgroup.events`, "populated 0\n");
+  await boundary.removeStoppedUnit(unitCgroup, 1_000);
+  const argv = requests[0]?.argv ?? [];
+  const script = argv.find((arg) => arg.includes("rmdir")) ?? "exit 99";
+  const base = await mkdtemp(join(tmpdir(), "cell-batch-"));
+  try {
+    for (const leaf of unit.leaves) await mkdir(join(base, leaf));
+    await mkdir(join(base, "cell-unit"));
+    await writeFile(join(base, "cgroup.subtree_control"), "memory\n");
+    const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base, ""], {
+      stderr: "ignore",
+    });
+    expect(await shell.exited).toBe(0);
+    expect(argv.slice(-2)).toEqual([unitCgroup.path, ""]);
+    expect((await readdir(base)).sort()).toEqual([...unit.left]);
+    expect(await Bun.file(join(base, "cgroup.subtree_control")).text()).toBe("memory\n");
+  } finally {
+    await rm(base, { recursive: true });
+  }
+});
 
 // Kills: checking cgroups per leaf after a whole-unit stop, or granting each removal a new budget.
 test.each(["gone", "empty"] as const)(
@@ -473,7 +517,7 @@ test.each(["gone", "empty"] as const)(
     if (state === "gone") expect(requests).toEqual([]);
     else {
       expect(requests).toHaveLength(1);
-      expect(requests[0]?.argv.at(-1)).toBe(unitCgroup.path);
+      expect(requests[0]?.argv.slice(-2)).toEqual([unitCgroup.path, ""]);
     }
   },
 );

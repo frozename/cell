@@ -30,6 +30,12 @@ export interface InvocationCgroupOptions {
    * member SIGKILL. Default false: such a stop fails, so the probe reports the boundary unavailable.
    */
   readonly freezeKill?: boolean;
+  /**
+   * Give each invocation's leaf a memory counter by delegating the unit's cgroup, so the host can
+   * read the invocation's own memory peak. Default false: no unit cgroup is restructured, and a
+   * stopped unit's clearing touches nothing but its leaves.
+   */
+  readonly memoryPeak?: boolean;
 }
 
 export interface ExecRoot {

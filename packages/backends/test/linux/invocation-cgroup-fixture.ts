@@ -49,7 +49,9 @@ export interface CgroupFixture {
 }
 
 /** A host /proc and cgroup tree in memory, with a manual clock and a recorded command runner. */
-export function fixture(options: { readonly freezeKill?: boolean } = {}): CgroupFixture {
+export function fixture(
+  options: { readonly freezeKill?: boolean; readonly memoryPeak?: boolean } = {},
+): CgroupFixture {
   const files = new Map([["/proc/sys/kernel/yama/ptrace_scope", "1\n"]]);
   const requests: CommandRequest[] = [];
   const reads: string[] = [];

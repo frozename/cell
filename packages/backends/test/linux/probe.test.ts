@@ -232,6 +232,9 @@ test.each([
 
 type State = Awaited<ReturnType<typeof harness>>;
 
+/** The probe checks an exec in a delegated unit only for a backend that opted in to delegating. */
+const optIn = { dependencyOptions: { invocationMemoryPeak: true } };
+
 /** Runs one command in a new terminal lease and returns its exit code. */
 async function leaseExec(state: State): Promise<number> {
   const leaseId = "after-probe";
@@ -269,6 +272,20 @@ function delegationRun(failing: { exec?: Partial<CommandResult> }): {
   return { delegations, run };
 }
 
+// Kills: a probe that delegates its unit, or runs the exec that checks a delegated unit, for a
+// backend that did not opt in to the leaf's memory peak.
+test("by default the probe neither delegates its unit nor runs an exec after its gated one", async () => {
+  const { delegations, run } = delegationRun({});
+  const state = await harness({ gateFromProbe: true, internals: { run } });
+  try {
+    expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
+    expect(delegations).toEqual([""]);
+    expect(await readFile(state.argvLog, "utf8")).not.toContain("cell-probe-delegated");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
 // Kills: giving up the whole invocation boundary, or still delegating lease units, on a host whose
 // runtime cannot start an exec in a unit whose cgroup a placement delegated. Only the memory
 // reading has to go there: a lease's commands stay gated, with their proven stop and own CPU figure.
@@ -279,7 +296,7 @@ test.each([
   "a host whose exec after the delegation %s keeps the gate and leaves units undelegated",
   async (_label, exec) => {
     const { delegations, run } = delegationRun({ exec });
-    const state = await harness({ gateFromProbe: true, internals: { run } });
+    const state = await harness({ ...optIn, gateFromProbe: true, internals: { run } });
     try {
       const probe = await state.backend.probe();
       expect(probe.available).toBe(true);
@@ -301,7 +318,7 @@ test.each([
 test("a later probe whose exec after the delegation completes delegates units again", async () => {
   const failing: { exec?: Partial<CommandResult> } = { exec: { code: 126 } };
   const { delegations, run } = delegationRun(failing);
-  const state = await harness({ gateFromProbe: true, internals: { run } });
+  const state = await harness({ ...optIn, gateFromProbe: true, internals: { run } });
   try {
     expect((await state.backend.probe()).detail).toContain("invocation memory peak unavailable");
     delete failing.exec;
