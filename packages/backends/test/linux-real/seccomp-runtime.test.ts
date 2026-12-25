@@ -188,7 +188,9 @@ test("a terminal lease gets the same denials and may still trace", async () => {
 }, 120_000);
 
 const WORKLOAD = [
-  'const spawned = Bun.spawnSync(["/bin/sh", "-c", "printf spawned"]).stdout.toString();',
+  'const child = Bun.spawn(["/bin/sh", "-c", "printf spawned"]);',
+  "const spawned = await new Response(child.stdout).text();",
+  'if ((await child.exited) !== 0) throw new Error("the spawned shell failed");',
   'const source = new Blob(["postMessage(40 + 2)"], { type: "application/javascript" });',
   "const worker = new Worker(URL.createObjectURL(source));",
   "worker.onmessage = (event) => { console.log(spawned, event.data); worker.terminate(); };",
