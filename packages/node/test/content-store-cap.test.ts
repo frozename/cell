@@ -115,3 +115,22 @@ test("an ingest that collection cannot make room for keeps the unreferenced blob
   expect(f.blobFiles()).toHaveLength(3);
   expect(f.table("content_unlinks")).toEqual([]);
 });
+
+// Kills: unlinking the files an over-cap ingest collects while a sync apply is in its busy window,
+// or never unlinking them once the window closes.
+test("an over-cap ingest during a busy window leaves the unlinks until the window closes", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  await f.store.upload("client-a", "check", bravo, bravo.data, holder("bravo"));
+  const closeWindow = f.store.busyWindow();
+  expect(await f.store.upload("client-a", "check", chars, chars.data, holder("chars"))).toBe(
+    "stored",
+  );
+  expect(f.store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
+  expect(f.blobFiles()).toHaveLength(3);
+  expect(f.table("content_unlinks")).toHaveLength(1);
+  closeWindow();
+  expect(await f.store.collectWhenIdle()).toEqual({ removed: 0, bytes: 0 });
+  expect(f.blobFiles()).toHaveLength(2);
+  expect(f.table("content_unlinks")).toEqual([]);
+});

@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 
+import type { ClientContentStore } from "../src/content-store.js";
+
 import { nodeContentFiles } from "../src/content-files.js";
 import { leaseContentStore } from "../src/content-lease.js";
 import { blob, contentFixture } from "./content-fixture.js";
@@ -61,4 +63,25 @@ test("a blob the cap refuses does not keep the later blobs of an ingest out", as
   expect(f.table("content_refs")).toHaveLength(2);
   hold.release();
   expect(f.table("content_refs")).toEqual([]);
+});
+
+// Kills: an idle collection that keeps unlinking after a sync apply opens its busy window, since
+// the unlinks run after the synchronous decision.
+test("an idle collection stops unlinking once a busy window opens", async () => {
+  const watched: { store?: ClientContentStore; closeWindow?: () => void } = {};
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      await nodeContentFiles.remove(path);
+      watched.closeWindow ??= watched.store?.busyWindow();
+    },
+  });
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  await f.store.upload("client-a", "check", bravo, bravo.data);
+  watched.store = f.store;
+  expect(await f.store.collectWhenIdle()).toEqual({ removed: 2, bytes: alpha.size + bravo.size });
+  expect(f.blobFiles()).toHaveLength(1);
+  expect(f.table("content_unlinks")).toHaveLength(1);
+  watched.closeWindow?.();
+  await f.store.collectWhenIdle();
+  expect(f.blobFiles()).toEqual([]);
 });
