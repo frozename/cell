@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { beforeAll, expect, test } from "bun:test";
 import { ESLint } from "eslint";
 import { join } from "node:path";
 
@@ -18,6 +18,12 @@ function ruleText(config: Record<string, unknown>, rule: string): string {
   const rules = config["rules"];
   return isRecord(rules) ? JSON.stringify(rules[rule]) : "";
 }
+
+// The first config lookup loads every ESLint plugin; later ones take milliseconds. Load them once
+// here, so no single test pays for it: about 0.6 s idle, up to 1.9 s measured on a busy machine.
+beforeAll(async () => {
+  await configFor("packages/contract/src/index.ts");
+}, 30_000);
 
 // Kills: inline eslint-disable comments re-allowed, which reopens per-line escapes.
 test("inline eslint configuration is disabled", async () => {
