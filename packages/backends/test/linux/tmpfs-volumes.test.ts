@@ -4,6 +4,7 @@ import {
   type CommandRequest,
   type CommandResult,
   createSandboxTmpfsVolumes,
+  removeDependencyFetchContainer,
   removeSandboxTmpfsVolumes,
   sandboxVolumeUnit,
   sweepOrphanSandboxVolumes,
@@ -45,6 +46,12 @@ function commands(answer: (argv: readonly string[]) => Partial<CommandResult>): 
 
 const missing = { code: 1, stderr: encoder.encode("Error: no such volume cell-x-tmp") };
 
+/** Answers a removal as missing, its absence check as absent, and anything else as a success. */
+function gone(argv: readonly string[]): Partial<CommandResult> {
+  if (argv[1] === "remove") return missing;
+  return argv[1] === "exists" ? { code: 1 } : {};
+}
+
 const exists = {
   code: 125,
   stderr: encoder.encode(
@@ -74,12 +81,13 @@ test("volume creation replaces a stale volume of the same name", async () => {
       stale = false;
       return exists;
     }
-    return argv[1] === "remove" ? missing : {};
+    return gone(argv);
   });
   expect(await createSandboxTmpfsVolumes(fake, "cell-x", limits)).toBeUndefined();
   expect(fake.calls.map((argv) => `${String(argv[1])} ${String(argv.at(-1))}`)).toEqual([
     "create cell-x-tmp",
     "remove cell-x-tmp",
+    "exists cell-x-tmp",
     "create cell-x-tmp",
     "create cell-x-home",
   ]);
@@ -113,18 +121,69 @@ test("volume removal proves both volumes gone", async () => {
       "cell-x",
     ),
   ).toBeUndefined();
-  expect(
-    await removeSandboxTmpfsVolumes(
-      commands(() => missing),
-      "cell-x",
-    ),
-  ).toBeUndefined();
+  expect(await removeSandboxTmpfsVolumes(commands(gone), "cell-x")).toBeUndefined();
   const failed = commands((argv) =>
     argv.at(-1) === "cell-x-home" ? { code: 1, stderr: encoder.encode("permission denied") } : {},
   );
   expect((await removeSandboxTmpfsVolumes(failed, "cell-x"))?.code).toBe(1);
   const truncated = commands(() => ({ ...missing, outputLimitReached: true }));
   expect(await removeSandboxTmpfsVolumes(truncated, "cell-x")).toBeDefined();
+});
+
+/** Every absence check that proves nothing. */
+const unprovenAnswers: readonly (Partial<CommandResult> | "not launched")[] = [
+  { code: 0 },
+  { code: 125 },
+  { code: 1, timedOut: true },
+  { code: 1, outputLimitReached: true },
+  { code: 1, streamsClosedByBound: true },
+  { code: 1, stdout: encoder.encode("unexpected") },
+  { code: 1, stderr: encoder.encode("storage unavailable") },
+  "not launched",
+];
+
+/** Answers like `gone`, but with `answer` to every volume absence check. */
+function checked(answer: (typeof unprovenAnswers)[number]): ReturnType<typeof commands> {
+  return commands((argv) => {
+    if (argv[0] !== "volume" || argv[1] !== "exists") return gone(argv);
+    if (answer === "not launched") throw new Error("spawn refused");
+    return answer;
+  });
+}
+
+// Kills: accepting a removal's stderr, or an inconclusive absence check, as proof that a volume is
+// gone; and checking a volume whose own removal succeeded.
+test("a volume reported missing needs proof of absence", async () => {
+  const absent = commands(gone);
+  expect(await removeSandboxTmpfsVolumes(absent, "cell-x")).toBeUndefined();
+  expect(absent.calls).toEqual([
+    ["volume", "remove", "cell-x-tmp", "cell-x-home"],
+    ["volume", "remove", "cell-x-tmp"],
+    ["volume", "exists", "cell-x-tmp"],
+    ["volume", "remove", "cell-x-home"],
+    ["volume", "exists", "cell-x-home"],
+  ]);
+  for (const answer of unprovenAnswers) {
+    const unproven = checked(answer);
+    expect(await removeSandboxTmpfsVolumes(unproven, "cell-x")).toMatchObject(missing);
+    expect(unproven.calls.at(-1)).toEqual(["volume", "exists", "cell-x-tmp"]);
+  }
+  const partial = commands((argv) => (argv.length === 4 ? missing : {}));
+  expect(await removeSandboxTmpfsVolumes(partial, "cell-x")).toBeUndefined();
+  expect(partial.calls.map((argv) => argv[1])).toEqual(["remove", "remove", "remove"]);
+});
+
+// Kills: a fetch unit's cleanup that accepts a removal's stderr as proof that a volume is gone, or
+// that treats a read-only check it could not run as a removal child it lost track of.
+test("a fetch unit's missing volume needs proof of absence", async () => {
+  const fetchUnit = "cell.fetch-x";
+  expect(await removeDependencyFetchContainer(commands(gone), fetchUnit)).toMatchObject({
+    state: "removed",
+  });
+  for (const answer of unprovenAnswers)
+    expect(await removeDependencyFetchContainer(checked(answer), fetchUnit)).toMatchObject({
+      state: "unproven",
+    });
 });
 
 // Kills: applying the fetch-only no-fallback policy to ordinary lease and probe volume cleanup.
@@ -193,7 +252,7 @@ test("the sweep removes only unclaimed sandbox volumes and reports failures", as
         ),
       };
     if (argv.at(-1) === "cell-busy-home") return { code: 125, stderr: encoder.encode("in use") };
-    if (argv.at(-1) === "cell.fetch-old-tmp") return missing;
+    if (argv.at(-1) === "cell.fetch-old-tmp") return gone(argv);
     return {};
   });
   expect(await sweepOrphanSandboxVolumes(fake, (unit) => unit === "cell-mine")).toEqual({
@@ -211,6 +270,7 @@ test("the sweep removes only unclaimed sandbox volumes and reports failures", as
   expect(fake.calls.slice(1).map((argv) => argv.at(-1))).toEqual([
     "cell-gone-tmp",
     "cell-busy-home",
+    "cell.fetch-old-tmp",
     "cell.fetch-old-tmp",
   ]);
   const unlisted = commands(() => ({ code: 125 }));

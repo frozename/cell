@@ -2,6 +2,7 @@ import type { Resources } from "@cell/contract";
 
 import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
+import { provesAbsence } from "./absence.js";
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
 import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
 import { runCommandWithExitProof } from "./process.js";
@@ -116,12 +117,35 @@ function alreadyExists(result: CommandResult): boolean {
   return settled(result) && /already exists/i.test(text(result.stderr));
 }
 
+/**
+ * Whether a failed removal's volume is proven gone. The removal's message only decides that
+ * absence is worth checking; `podman volume exists` is the proof, and it changes nothing, so an
+ * answer that never comes leaves the removal as failed as it was.
+ */
+async function provenMissing(
+  commands: Commands,
+  name: string,
+  removed: CommandResult,
+): Promise<boolean> {
+  if (!settled(removed) || !missingVolume(removed)) return false;
+  try {
+    return provesAbsence(
+      await commands.run(
+        commands.base(["volume", "exists", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
+      ),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Removes one volume; returns the failed removal, or undefined once the volume is gone. */
 async function removeVolume(commands: Commands, name: string): Promise<CommandResult | undefined> {
   const removed = await commands.run(
     commands.base(["volume", "remove", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
-  return removed.code !== 0 && !(settled(removed) && missingVolume(removed)) ? removed : undefined;
+  if (removed.code === 0) return undefined;
+  return (await provenMissing(commands, name, removed)) ? undefined : removed;
 }
 
 /** Removes one fetch volume; a timed-out child must prove its exit before the name is reused. */
@@ -135,12 +159,12 @@ async function removeVolumeWithExitProof(
   );
   if (!removed.exitProven) return removed;
   if (removed.code === 0 && settled(removed)) return undefined;
-  return settled(removed) && missingVolume(removed) ? undefined : removed;
+  return (await provenMissing(commands, name, removed)) ? undefined : removed;
 }
 
 /**
- * Removes a unit's tmpfs volumes once the unit is gone; a volume that is already gone counts as
- * removed. Both go in one podman volume remove; only when that fails is each removed on its own,
+ * Removes a unit's tmpfs volumes once the unit is gone; a volume Podman confirms is already gone
+ * counts as removed. Both go in one podman volume remove; only when that fails is each removed on its own,
  * to tell a volume that is already gone from one that survives. Returns the first failed
  * removal, or undefined when both are gone.
  */

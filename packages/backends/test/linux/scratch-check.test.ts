@@ -277,7 +277,8 @@ test("a failed unit create reports volumes it could not remove", async () => {
   try {
     const fake = fakeLifecycle((argv) => {
       if (argv[0] === "create") return { code: 125, stderr: encoder.encode("create failed") };
-      if (argv[0] === "volume" && argv[1] === "remove" && fake.calls.length > 4)
+      if (argv[0] === "volume" && argv[1] === "exists") return { code: 1 };
+      if (argv[0] === "volume" && argv[1] === "remove" && fake.calls.length > 5)
         return { code: 125, stderr: encoder.encode("volume is busy") };
       if (argv[0] === "volume" && argv[1] === "remove")
         return { code: 1, stderr: encoder.encode("no such volume") };
@@ -300,7 +301,9 @@ test("the orphan volume sweep skips units this process owns", async () => {
       ? { stdout: encoder.encode(dangling) }
       : argv[0] === "volume" && argv[1] === "remove" && argv[2]?.startsWith("cell-scratch") === true
         ? { code: 1, stderr: encoder.encode("no such volume") }
-        : {},
+        : argv[0] === "volume" && argv[1] === "exists"
+          ? { code: 1 }
+          : {},
   );
   await created(fake);
   const before = fake.calls.length;
