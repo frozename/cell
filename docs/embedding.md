@@ -252,6 +252,43 @@ timeout markers). Each stream copy is independently bounded to a UTF-8 prefix of
 copies, never to forwarding into the caller's sinks. `runClient` is the thin CLI-compatible wrapper
 over this outcome and returns only `rc`.
 
+### Applying a write-back
+
+`applyWriteBack` brings the reply to a `sync-out` ([§4.5](contracts/sandbox-v1.md#45-git-transfer-and-workspace-file-access))
+into the client repository. Nothing in the SDK calls it, and the node does not serve `sync-out` yet.
+
+```ts
+const result = await applyWriteBack({ git, root, leaseId, response, body, fs });
+```
+
+Pass the reply line parsed with `SyncOutResponseSchema` and every byte that followed it. `git` and
+`root` are absolute paths. `fs` is the `ClientFileSystem` above; its `withPrivateFile` is called
+with the repository's absolute Git directory as the root, so the temporary file never appears in the
+work tree.
+
+| `outcome`  | Meaning                                                                              |
+| ---------- | ------------------------------------------------------------------------------------ |
+| `applied`  | The bundle passed every check. `ref` is new and points at `head`.                    |
+| `none`     | The lease has no changes. Nothing was written.                                       |
+| `refused`  | The node refused the write-back. `refused` lists its reasons. Nothing was written.   |
+| `rejected` | The client refused the reply. `reason` is a fixed code and never quotes the content. |
+
+An applied bundle creates only `refs/cell/out/<lease>`. `HEAD`, branches, tags, the index and the
+work tree stay as they were, and no hook runs. Review the ref, then merge or check it out yourself.
+An existing ref is never replaced: delete it before applying another write-back of the same lease.
+
+The bundle must advertise exactly one ref, named `refs/cell/out/<lease>`, at the reply's `head`, and
+its only prerequisite must be the reply's `base`, which the client must already hold as an ancestor
+of `head`. The complete tree of every new commit is checked, not only the changed paths: a protected
+path, `.gitmodules`, a submodule, a link that leaves the tree, a credential filename or credential
+content rejects the whole bundle, even if a later commit removes it or the base already held it.
+Commit messages are checked for credential content too. The new commits together may hold at most
+512 MiB of distinct objects.
+
+The scratch `git-patch` format is not supported and is `rejected`. Objects of a bundle that fails
+after import can stay in the object store, unreferenced, until Git prunes them. The call throws only
+when Git, the repository or `fs` itself fails.
+
 ## Credentials and the forced command
 
 - **Control credentials.** Use asymmetric signatures and provision only public verification keys on
