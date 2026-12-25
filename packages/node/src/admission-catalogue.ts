@@ -64,10 +64,13 @@ function matchingFlavours(
 }
 
 // The contract publishes its kind-to-flavour table only through the schemas that enforce it. The
-// node grant is the smallest of them; its node and class fields are placeholders.
+// node grant is the smallest of them; its node and class fields are placeholders. A string outside
+// the contract's flavour set is an invalid catalogue, not a refusal: it is left to fail validation.
 function withinKindFlavours({ kind, flavours }: SandboxClass): boolean {
   return flavours.every(
-    (flavour) => NodeGrantSchema.safeParse({ node: "node", kind, class: "class", flavour }).success,
+    (flavour) =>
+      !isFlavour(flavour) ||
+      NodeGrantSchema.safeParse({ node: "node", kind, class: "class", flavour }).success,
   );
 }
 
@@ -87,8 +90,10 @@ export function eligibility(request: AcquireRequest, catalogue: AdmissionCatalog
     ({ id, kind }) => id === request.class && kind === request.kind,
   );
   if (candidate === undefined) return { reason: "ClassUnknown" };
-  // ADR 0003: a class listing a flavour its kind may not run on is refused whole, like a class with
-  // a reserved policy. Dropping that flavour and granting on another would be a substitution.
+  // ADR 0003: a class listing a flavour its kind may not run on is refused as given, like a class
+  // with a reserved policy; this function does not drop the flavour and grant on another. The node
+  // service narrows a class to the flavours its backends provision before this runs, so through it
+  // the refusal is reached only when a backend provisions the excess flavour for the kind.
   if (candidate.network.runtime !== "none" || !withinKindFlavours(candidate)) {
     return { reason: "KindNotOffered" };
   }
