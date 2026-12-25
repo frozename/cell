@@ -265,6 +265,36 @@ test.each([
   TEST_TIMEOUT_MS,
 );
 
+// Kills: asking whether the creation is over only after the removal, so that a container published
+// while the removal runs is taken for one the removal has covered.
+test(
+  "a creation that ends during a removal leaves that removal unproven",
+  async () => {
+    const state = await stuckEngine(FINISHES_LATE);
+    const { root } = state;
+    try {
+      const hook = join(root, "podman-hook");
+      const publishes = `if [ "$5" = rm ] && [ ! -e '${root}/finish' ]; then
+        : > '${root}/finish'
+        while [ ! -e '${root}/container' ]; do /bin/sleep 0.02; done
+        exit 0
+      fi\n`;
+      await writeFile(hook, publishes + (await readFile(hook, "utf8")));
+      const lease = runtime(state, await workspace(state));
+      expect(await lease.start()).toMatchObject({ ok: false });
+      expect(await published(state)).toBe(true);
+      expect(lease.isRetired()).toBe(true);
+      expect(lease.isCleanupUnproven()).toBe(true);
+      await lease.terminate("released");
+      expect(await published(state)).toBe(false);
+      expect(lease.isCleanupUnproven()).toBe(false);
+    } finally {
+      await cleanup(root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);
+
 // Kills: reporting a removal the engine refused as an ordinary failure, or offering no way to ask
 // for it again.
 test(
