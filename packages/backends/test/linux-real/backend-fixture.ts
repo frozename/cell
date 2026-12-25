@@ -29,7 +29,10 @@ interface BackendFixture {
 }
 
 export async function createBackendFixture(
-  options: Pick<LinuxBackendOptions, "execSignals" | "dependencyCacheRoot" | "gitImport"> &
+  options: Pick<
+    LinuxBackendOptions,
+    "execSignals" | "dependencyCacheRoot" | "gitImport" | "seccompProfiles" | "ociRuntime"
+  > &
     Partial<Pick<LinuxBackendOptions, "imageAllowlist">> = {},
 ): Promise<BackendFixture> {
   const ready = await realPodmanGate();

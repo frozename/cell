@@ -92,10 +92,18 @@ const FAILURE_OPERATIONS: Readonly<Record<UnitStep, string>> = {
   "restart-stop": "Podman stop for lease reaping",
   "restart-start": "Podman start for lease reaping",
   remove: "Podman unit removal",
+  "probe-create": "Podman create probe unit",
+  "probe-create-volumes": "Podman create probe tmpfs volumes",
+  "probe-volume-removal": "Podman probe tmpfs volume removal",
+  "probe-start": "Podman start probe unit",
 };
 
 /** The lease unit lifecycle as rootless Podman runs it. */
 export class PodmanDialect implements RuntimeDialect {
+  prepare(): Promise<void> {
+    return Promise.resolve();
+  }
+
   createArgv(spec: UnitCreateSpec): string[] {
     return podmanCreateArgv(spec);
   }
@@ -134,6 +142,14 @@ export class PodmanDialect implements RuntimeDialect {
     return result === undefined
       ? new Error(`${operation} failed`)
       : podmanFailure(operation, result);
+  }
+
+  unitProblem(): string | undefined {
+    return undefined;
+  }
+
+  probed(): void {
+    // Nothing depends on the probe yet.
   }
 }
 

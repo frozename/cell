@@ -18,6 +18,7 @@ import type { ExecutionArgs } from "./execution.js";
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
 import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
 import type { InvocationState } from "./invocation-state.js";
+import type { RuntimeDialect } from "./runtime-dialect.js";
 import type {
   CreateUnitArgs,
   InvocationStopResult,
@@ -101,6 +102,8 @@ export interface LinuxBackendInternals {
   readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
   readonly scheduleEnvSweep?: ScheduleEnvSweep;
+  /** Replaces the container engine dialect the backend would build from its options. */
+  readonly dialect?: RuntimeDialect;
 }
 
 /** Rootless Podman backend with one fresh container per lease. */

@@ -40,6 +40,7 @@ const SCRATCH_OUTPUT = [
 
 /** A dialect whose every command and failure is recognisably its own, unlike Podman's. */
 const alternate: Dialect = {
+  prepare: () => Promise.resolve(),
   createArgv: (spec) => ["alt-create", spec.container, spec.image],
   startArgv: (container) => ["alt-start", container],
   restartArgv: (container) => ({
@@ -50,6 +51,8 @@ const alternate: Dialect = {
   nameConflict: (_step, result) => decoder.decode(result.stderr).includes("taken"),
   removed: (result) => result.code === 0 || decoder.decode(result.stderr).includes("gone"),
   failure: (step, result) => new Error(`alt ${step} ${String(result?.code)}`),
+  unitProblem: () => undefined,
+  probed: () => undefined,
 };
 
 function result(patch: Partial<CommandResult>): CommandResult {

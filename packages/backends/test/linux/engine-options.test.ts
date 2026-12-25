@@ -1,0 +1,235 @@
+import type { OciRuntime } from "@cell/backends";
+
+import { BackendConfigError } from "@cell/backends";
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
+import { fakeCalls, goldenLeaseCreate, verb, withSeccomp } from "./fake-calls.js";
+import { cleanup, failure, harness, image, limits, rejectionReason } from "./harness.js";
+import { installedProfile, type ProfileName, shippedProfile } from "./seccomp-model.js";
+
+type EngineOptions = NonNullable<NonNullable<Parameters<typeof harness>[0]>["dependencyOptions"]>;
+
+const lease = { leaseId: "engine", limits, image };
+const UNPROVEN = "OCI runtime runsc has not passed the backend probe";
+
+/**
+ * Sourced by the fake podman before it answers: a create whose seccomp profile is not a file by
+ * then fails, as Podman's does, so a profile written after the create cannot pass.
+ */
+const REQUIRE_PROFILE = [
+  'case " $* " in *" create "*)',
+  '  for hook_arg in "$@"; do case "$hook_arg" in --security-opt=seccomp=*)',
+  '    [ -s "${hook_arg#--security-opt=seccomp=}" ] || exit 125 ;;',
+  "  esac; done ;;",
+  "esac",
+  "",
+].join("\n");
+
+async function profilePath(root: string, name: ProfileName): Promise<string> {
+  const { digest } = installedProfile(await shippedProfile(name));
+  return join(root, "seccomp", `${name}-${digest}.json`);
+}
+
+function golden(root: string): string[] {
+  return goldenLeaseCreate({
+    unit: "cell-engine",
+    image,
+    workspace: join(root, "workspaces", "engine"),
+    dependencies: join(root, "dependencies"),
+  });
+}
+
+async function creates(log: string): Promise<string[]> {
+  const calls = await fakeCalls(log);
+  return calls.filter((argv) => verb(argv) === "create").map((argv) => JSON.stringify(argv));
+}
+
+// Kills: a lease created without a seccomp option, under the other kind's profile, with the
+// option anywhere but after no-new-privileges, or naming a file that is not the shipped profile
+// by the time podman reads it.
+test.each([
+  ["check", "check-build"],
+  ["build", "check-build"],
+  ["terminal", "terminal"],
+  ["scratch", "terminal"],
+] as const)("a %s lease is created under the shipped %s profile", async (kind, name) => {
+  const state = await harness({ dependencyOptions: { seccompProfiles: true } });
+  try {
+    await writeFile(join(state.root, "podman-hook"), REQUIRE_PROFILE);
+    const profile = await profilePath(state.root, name);
+    await state.backend.createUnit({ ...lease, kind });
+    expect(await creates(state.argvLog)).toEqual([
+      JSON.stringify(withSeccomp(golden(state.root), profile)),
+    ]);
+    expect(await readFile(profile, "utf8")).toBe(
+      installedProfile(await shippedProfile(name)).content,
+    );
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: a runtime that is not passed to create, that is passed as a create option instead of
+// the engine option Podman takes before the command, or that is passed to a command which
+// addresses an existing unit.
+test("a configured runtime is named before create and on no other command", async () => {
+  const state = await harness({ dependencyOptions: { ociRuntime: "crun" } });
+  try {
+    await state.backend.createUnit({ ...lease, kind: "check" });
+    await state.backend.startUnit(lease.leaseId);
+    await state.backend.releaseUnit(lease.leaseId);
+    expect(await creates(state.argvLog)).toEqual([
+      JSON.stringify(["--runtime", "crun", ...golden(state.root)]),
+    ]);
+    const calls = await fakeCalls(state.callLog);
+    expect(calls.filter((argv) => argv.includes("--runtime")).map(verb)).toEqual(["create"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: accepting a runtime path, which later commands could not resolve for the unit, or any
+// name other than the two the backend knows how to prove.
+test.each(["/usr/bin/runsc", "runc", "kata", ""])(
+  "a runtime named %p is refused when the backend is built",
+  async (name) => {
+    const refused = await failure(
+      harness({ dependencyOptions: { ociRuntime: name as OciRuntime } }),
+    );
+    expect(refused).toBeInstanceOf(BackendConfigError);
+    expect(refused).toMatchObject({
+      code: "INVALID_OPTION",
+      message: "OCI runtime must be crun or runsc",
+    });
+  },
+);
+
+// Kills: a unit created under runsc before a probe has passed with it, a probe unit created
+// without it, or a unit created after a later probe failed with it.
+test("runsc creates no lease unit until the probe has passed with it", async () => {
+  // workspaceSync makes the fake remove the probe workspace, so that a second probe can run.
+  const state = await harness({ workspaceSync: true, dependencyOptions: { ociRuntime: "runsc" } });
+  try {
+    const early = state.backend.createUnit({ ...lease, leaseId: "early", kind: "check" });
+    expect(await rejectionReason(early)).toContain(UNPROVEN);
+    const before = await fakeCalls(state.argvLog);
+    expect(before.map(verb).filter((name) => name === "create" || name === "volume")).toEqual([]);
+    expect((await state.backend.probe()).available).toBe(true);
+    await state.backend.createUnit({ ...lease, kind: "check" });
+    const created = (await fakeCalls(state.argvLog)).filter((argv) => verb(argv) === "create");
+    expect(created.map((argv) => argv.slice(0, 4))).toEqual([
+      ["--runtime", "runsc", "create", "--name"],
+      ["--runtime", "runsc", "create", "--name"],
+    ]);
+    await writeFile(join(state.root, "dependency-create-fail"), "");
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman create probe unit failed with exit code 125",
+    });
+    await rm(join(state.root, "dependency-create-fail"));
+    const late = state.backend.createUnit({ ...lease, leaseId: "late", kind: "check" });
+    expect(await rejectionReason(late)).toContain(UNPROVEN);
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+/**
+ * The podman commands one failed dependency fill runs, and its fetch unit's create argv with the
+ * fixture's own directories and the fill's random names replaced, so two fixtures compare.
+ */
+async function fetchCreate(options: EngineOptions): Promise<{
+  readonly verbs: string[];
+  readonly create: string[] | undefined;
+  readonly profile: string;
+}> {
+  const control = await mkdtemp("/tmp/cfu-");
+  const state = await dependencyHarness({
+    dependencyOptions: { dependencyFetchControlRoot: control, ...options },
+  });
+  try {
+    const { dependencies } = await openLease(state);
+    await writeFile(join(state.root, "dependency-create-fail"), "");
+    await dependencies.suspend();
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject({
+      ok: false,
+      reason: "unavailable",
+    });
+    const calls = await fakeCalls(state.argvLog);
+    const canonical = await realpath(state.root);
+    const portable = (arg: string): string =>
+      arg
+        .replaceAll(canonical, "<root>")
+        .replaceAll(state.root, "<root>")
+        .replace(/staging\/[0-9a-f]{32}\//u, "staging/<fill>/")
+        .replace(/^\/tmp\/cfu-[^/]+\/[0-9a-f]{16}:/u, "<control>:");
+    return {
+      verbs: calls.map(verb),
+      create: calls
+        .find((argv) => verb(argv) === "create" && argv.includes("cell.fetch-dependency-lease"))
+        ?.map(portable),
+      profile: await profilePath("<root>", "check-build"),
+    };
+  } finally {
+    await cleanup(state.root);
+    await cleanup(control);
+  }
+}
+
+// Kills: a dependency fetch unit left on the host's default profile and runtime while lease
+// units are not, or a fill that costs a podman launch more with the options set.
+test("a dependency fetch unit gets the runtime and the check-build profile", async () => {
+  const plain = await fetchCreate({});
+  const configured = await fetchCreate({ seccompProfiles: true, ociRuntime: "crun" });
+  expect(plain.create?.slice(0, 3)).toEqual(["create", "--name", "cell.fetch-dependency-lease"]);
+  expect(plain.create?.join("\n")).toContain("<control>:/cell/ctl:ro");
+  expect(configured.create).toEqual([
+    "--runtime",
+    "crun",
+    ...withSeccomp(plain.create ?? [], configured.profile),
+  ]);
+  expect(configured.verbs).toEqual(plain.verbs);
+}, 30_000);
+
+/** The podman commands a lease runs from create to release, without the background scratch checks. */
+const LEASE_VERBS = [
+  ...["volume", "volume", "create"], // createUnit: the two scratch volumes, then the unit
+  "start", // startUnit
+  ...["exec", "stop", "start"], // execUnit, and the whole-unit restart an exec ends with in this fixture
+  ...["stop", "start"], // reap
+  ...["rm", "volume"], // releaseUnit
+];
+
+async function leaseVerbs(options: EngineOptions): Promise<string[]> {
+  const state = await harness({ dependencyOptions: options });
+  try {
+    await state.backend.createUnit({ ...lease, kind: "check" });
+    await state.backend.startUnit(lease.leaseId);
+    const ran = await state.backend.execUnit({
+      leaseId: lease.leaseId,
+      execId: "tool",
+      argv: ["tool"],
+      cwd: ".",
+      env: {},
+      stdin: null,
+      limits,
+      signal: new AbortController().signal,
+    });
+    expect(ran.code).toBe(0);
+    await state.backend.reap(lease.leaseId);
+    await state.backend.releaseUnit(lease.leaseId);
+    return (await fakeCalls(state.argvLog)).map(verb);
+  } finally {
+    await cleanup(state.root);
+  }
+}
+
+// Kills: a podman launch added to create, start, exec, reap or release by the seccomp profile
+// or the runtime: both must be arguments of the one create, never a command of their own.
+test("the engine options add no podman launch to a lease", async () => {
+  expect(await leaseVerbs({})).toEqual(LEASE_VERBS);
+  expect(await leaseVerbs({ seccompProfiles: true, ociRuntime: "crun" })).toEqual(LEASE_VERBS);
+}, 30_000);

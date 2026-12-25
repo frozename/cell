@@ -94,6 +94,7 @@ export type {
   LinuxBackendOptions,
   LinuxBackendProbe,
   LinuxHelperEntry,
+  OciRuntime,
   SpawnInArgs,
   StorageIsolation,
   StorageLimitStatus,

@@ -23,6 +23,7 @@ export {
   type LinuxBackendProbe,
   type LinuxDependencyRetention,
   type LinuxHelperEntry,
+  type OciRuntime,
   type SlotProjectAttrs,
   type SlotProjectQuota,
   type SpawnInArgs,

@@ -1,4 +1,4 @@
-import type { Resources } from "@cell/contract";
+import type { Resources, SandboxKind } from "@cell/contract";
 
 import type { DependencyBindSources } from "./paths.js";
 import type { CommandResult } from "./process.js";
@@ -12,6 +12,11 @@ export interface UnitCreateSpec {
   readonly dependencies?: string;
   readonly dependencyViews?: DependencyBindSources;
   readonly cgroupParent?: string | undefined;
+  /**
+   * The lease kind the unit runs, for engine options chosen per kind. A unit that belongs to no
+   * lease, such as the probe unit, leaves it out and gets the strictest choice.
+   */
+  readonly kind?: SandboxKind | undefined;
 }
 
 /** Each lifecycle step whose failure a dialect words. */
@@ -22,7 +27,19 @@ export type UnitStep =
   | "start"
   | "restart-stop"
   | "restart-start"
-  | "remove";
+  | "remove"
+  | "probe-create"
+  | "probe-create-volumes"
+  | "probe-volume-removal"
+  | "probe-start";
+
+/** What the backend probe observed of a unit it created, for the dialect that created it to judge. */
+export interface UnitObservation {
+  /** The engine's inspection record of the unit. */
+  readonly inspection: unknown;
+  /** `/proc/self/status` as a process inside the unit reads it. */
+  readonly status: string;
+}
 
 /**
  * The container-engine side of the lease unit lifecycle: the argv for create, start, restart and
@@ -31,6 +48,12 @@ export type UnitStep =
  * when it runs or how many commands a verb spawns.
  */
 export interface RuntimeDialect {
+  /**
+   * Puts in place on the host whatever createArgv refers to, and refuses a unit the engine
+   * options do not allow yet. It runs no engine command. The probe passes "probe" for its own
+   * unit, which is the unit that proves those options.
+   */
+  prepare: (purpose: "probe" | "unit") => Promise<void>;
   createArgv: (spec: UnitCreateSpec) => string[];
   startArgv: (container: string) => string[];
   /**
@@ -48,4 +71,11 @@ export interface RuntimeDialect {
   removed: (result: CommandResult) => boolean;
   /** The error for a failed step; without a result, the command never reported one. */
   failure: (step: UnitStep, result?: CommandResult) => Error;
+  /**
+   * Why a unit created from `spec` does not run with the engine options createArgv asked for;
+   * undefined when it does.
+   */
+  unitProblem: (spec: UnitCreateSpec, observed: UnitObservation) => string | undefined;
+  /** Records whether the backend probe, whose unit this dialect created, passed. */
+  probed: (passed: boolean) => void;
 }

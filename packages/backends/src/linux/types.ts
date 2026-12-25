@@ -17,6 +17,9 @@ export interface LinuxHelperEntry {
   readonly script?: string;
 }
 
+/** An OCI runtime the Linux backend can create its units with, by its `containers.conf` name. */
+export type OciRuntime = "crun" | "runsc";
+
 export interface LinuxBackendOptions {
   readonly root?: string;
   readonly workspaceRoot: string;
@@ -111,6 +114,24 @@ export interface LinuxBackendOptions {
    * the bound is refused as `unavailable`. Must be a positive integer.
    */
   readonly gitImportConcurrency?: number;
+  /**
+   * Opt in to the shipped seccomp profiles. Every unit is then created with
+   * `--security-opt seccomp=<profile>`: check and build leases, dependency fetch units and the
+   * probe unit get the check-build profile, terminal and scratch leases the terminal profile.
+   * Both are the default profile of containers/common 0.57.4 resolved for a unit with no
+   * capabilities, without the kernel keyring and without new user namespaces; check-build also
+   * refuses process tracing. The backend writes the profiles under `<root>/seccomp`, and the
+   * probe is unavailable unless its unit runs under its profile with a filter in force. Default
+   * false: units run under the host's default profile, as before.
+   */
+  readonly seccompProfiles?: boolean;
+  /**
+   * The OCI runtime every unit is created with, by the name `containers.conf` knows it under:
+   * `crun` or `runsc`. The probe is unavailable unless its unit reports that runtime, and no
+   * unit is created under `runsc` until a probe in this process has passed with it. Default
+   * unset: Podman's own default runtime, as before.
+   */
+  readonly ociRuntime?: OciRuntime;
 }
 
 export interface DependencyCaps {
