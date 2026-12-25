@@ -36,8 +36,9 @@ export function scheduleContentCollection(
   const pass = async (): Promise<void> => {
     try {
       await store.collectWhenIdle({ limit: CONTENT_COLLECTION_BATCH });
-    } catch (error) {
-      console.error("content collection failed", error);
+    } catch {
+      // A fixed line: the error's message can carry store-root paths.
+      console.error("Content collection pass failed");
     }
   };
   const arm = (): void => {
