@@ -220,14 +220,13 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     const engine = podmanEngine(options, this.root);
+    const management = { base: this.base.bind(this), run: this.run };
     this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
-      base: this.base.bind(this),
-      run: this.run,
+      ...management,
       launcher: this.helperLauncher,
       fetchEngine: engine.fetch,
     });
-    const management = { base: this.base.bind(this), run: this.run };
-    const invocationBoundary = new InvocationBoundary(
+    this.invocationBoundary = new InvocationBoundary(
       management,
       new InvocationCgroup({
         ...management,
@@ -236,9 +235,8 @@ export class LinuxContainerBackend implements IsolationBackend {
       }),
       placementBudgetFromEnv(),
     );
-    this.invocationBoundary = invocationBoundary;
     this.lifecycle = new ContainerLifecycle({
-      invocationBoundary,
+      invocationBoundary: this.invocationBoundary,
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
@@ -263,7 +261,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.uncreatedLeases,
     );
     this.executions = new LinuxExecutions({
-      invocationBoundary,
+      invocationBoundary: this.invocationBoundary,
       lifecycle: this.lifecycle,
       invocations: this.invocations,
       gate: this.workspaceGate,
