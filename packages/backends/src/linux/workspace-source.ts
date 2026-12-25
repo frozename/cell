@@ -3,8 +3,6 @@ import { randomBytes } from "node:crypto";
 
 import type { WorkspaceFilesystem } from "./workspace-fs.js";
 
-import { maxBatchEntries as defaultRemovalEntries } from "./workspace-protocol.js";
-
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** How many directories a removal holds open at once, one per level it has descended. */
 const maxOpenDirectories = 256;
@@ -61,7 +59,7 @@ export class WorkspaceRemovalTree {
     fs: WorkspaceFilesystem,
     root: WorkspaceMount,
     check: () => void,
-    maxBatchEntries = defaultRemovalEntries,
+    maxBatchEntries: number,
   ) {
     this.fs = fs;
     this.root = root;
