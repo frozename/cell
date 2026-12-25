@@ -11,7 +11,7 @@ import type {
 import { registryIdentity } from "@cell/executor";
 
 import type { ContainerLifecycle } from "./container.js";
-import type { FetchEngine } from "./podman-dialect.js";
+import type { UnitEngine } from "./podman-dialect.js";
 import type { CreateUnitArgs, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
@@ -121,7 +121,7 @@ export class LinuxDependencies {
     root: string,
     options: LinuxBackendOptions,
     storeIdentity: string,
-    commands: DependencyHelperCommands & { readonly fetchEngine?: FetchEngine | undefined },
+    commands: DependencyHelperCommands & { readonly fetchEngine?: UnitEngine | undefined },
   ) {
     const cache = configuredCacheRoot(root, options);
     this.cache = new DependencyCache(

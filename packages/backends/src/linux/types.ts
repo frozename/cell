@@ -115,7 +115,8 @@ export interface LinuxBackendOptions {
    * short-lived, networkless, read-only container of the lease's image with Git's hooks and
    * config disabled and strict object checks, and nothing from the bundle is checked out by Git:
    * the host walks the checked tree itself. The image must provide `/bin/sh` and `git` on
-   * `/usr/bin`. Default false: no unit offers an importer and git-in stays unimplemented.
+   * `/usr/bin`. The container gets the backend's `seccompProfiles` and `ociRuntime` options.
+   * Default false: no unit offers an importer and git-in stays unimplemented.
    */
   readonly gitImport?: boolean;
   /**
@@ -127,8 +128,9 @@ export interface LinuxBackendOptions {
   readonly gitImportConcurrency?: number;
   /**
    * Opt in to the shipped seccomp profiles. Every unit is then created with
-   * `--security-opt seccomp=<profile>`: check and build leases, dependency fetch units and the
-   * probe unit get the check-build profile, terminal and scratch leases the terminal profile.
+   * `--security-opt seccomp=<profile>`: check and build leases, dependency fetch units, `git-in`
+   * import containers and the probe unit get the check-build profile, terminal and scratch leases
+   * the terminal profile.
    * Both are the default profile of containers/common 0.57.4 resolved for a unit with no
    * capabilities, without the kernel keyring and without new user namespaces; check-build also
    * refuses process tracing. The backend writes the profiles under `<root>/seccomp`, and the
@@ -141,7 +143,8 @@ export interface LinuxBackendOptions {
    * name through its built-in runtime table or the `[engine.runtimes]` table of
    * `containersConfig`; it runs with `CONTAINERS_CONF` set to that file, so the host's own
    * `containers.conf` is not read. The probe is unavailable unless its unit reports that runtime,
-   * and no unit is created under `runsc` until a probe in this process has passed with it.
+   * and no unit or import container is created under `runsc` until a probe in this process has
+   * passed with it.
    * Default unset: Podman's own default runtime, as before.
    */
   readonly ociRuntime?: OciRuntime;

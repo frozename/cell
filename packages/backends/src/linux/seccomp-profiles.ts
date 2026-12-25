@@ -20,8 +20,8 @@ export type SeccompProfileName = keyof typeof SECCOMP_PROFILE_DOCUMENTS;
 
 /**
  * Check and build leases run batch commands and get the stricter profile, as does a unit that
- * belongs to no lease: the probe unit and a dependency fetch unit. Terminal and scratch leases
- * are interactive.
+ * runs no lease's commands: the probe unit, a dependency fetch unit and a git-in import
+ * container. Terminal and scratch leases are interactive.
  */
 export function seccompProfileName(kind: SandboxKind | undefined): SeccompProfileName {
   return kind === "terminal" || kind === "scratch" ? "terminal" : "check-build";
