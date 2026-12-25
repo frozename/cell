@@ -67,13 +67,27 @@ function isHashedGitmodules(folded: string): boolean {
   return folded.length === 8 && match !== null && "gi7eba".startsWith(match[1] ?? "~");
 }
 
-/** Matches every spelling a case-insensitive, HFS+ or NTFS checkout resolves to a protected name. */
-export function isProtectedName(name: string): boolean {
-  const folded = name
+/**
+ * One key for every spelling that a case-insensitive or normalising filesystem may treat as the same
+ * name. The upper-case step applies the full case foldings that lower-casing alone misses, such as a
+ * long s to `s` and a sharp s to `ss`. The key may join names that a filesystem keeps apart.
+ */
+function foldName(name: string): string {
+  if (/^[\0-\x7f]*$/.test(name)) return name.toLowerCase();
+  return name
     .replaceAll(hfsIgnorable, "")
+    .normalize("NFD")
+    .toLowerCase()
+    .toUpperCase()
+    .toLowerCase()
+    .normalize("NFD");
+}
+
+/** Matches the case, Unicode, HFS+ and NTFS spellings that a checkout may resolve to a protected name. */
+export function isProtectedName(name: string): boolean {
+  const folded = foldName(name)
     .replace(/:.*$/su, "")
-    .replace(/[. ]+$/u, "")
-    .toLowerCase();
+    .replace(/[. ]+$/u, "");
   return (
     [".git", "git~1", "node_modules", ".gitmodules"].includes(folded) ||
     /^gitmod~[1-4]$/u.test(folded) ||
@@ -103,7 +117,7 @@ function treeEntry(mode: string, name: string, oid: string): TreeEntry {
   ) {
     reject("unsafe-entry");
   }
-  if (isProtectedName(name) || (kind === "file" && isDeniedFileBasename(name))) {
+  if (isProtectedName(name) || (kind === "file" && isDeniedFileBasename(foldName(name)))) {
     reject("denied-path");
   }
   return { kind, oid };
@@ -134,8 +148,8 @@ export function commitTree(data: Uint8Array): string {
 }
 
 export function checkContent(data: Uint8Array): void {
-  const text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("latin1");
-  if (!hasNoCredentialContent(text)) reject("secret-content");
+  // As a string, a long label run would make the private-key pattern give up without a match.
+  if (!hasNoCredentialContent(data)) reject("secret-content");
 }
 
 export function linkTarget(data: Uint8Array): string {
@@ -162,10 +176,30 @@ export interface WriteBackObjects {
 /** The directories walked so far; undefined marks a name the tree does not hold as a directory. */
 type Directories = (Tree | undefined)[];
 
+/**
+ * Maps each folded name of a tree to its one exact name. Two spellings of a name become one place in
+ * a case-insensitive checkout, so a link's path is only known if neither is a directory or a link.
+ */
+function exactNames(tree: Tree): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const [name, { kind }] of tree) {
+    const folded = foldName(name);
+    const twin = names.get(folded);
+    if (twin !== undefined && (kind !== "file" || tree.get(twin)?.kind !== "file")) {
+      reject("unsafe-entry");
+    }
+    names.set(folded, name);
+  }
+  return names;
+}
+
 /** Applies the policy that depends on where an entry sits: expansion bounds and link targets. */
 export class TreePolicy {
   private readonly objects: WriteBackObjects;
+  private readonly checked = new Set<string>();
   private readonly extents = new Map<string, Extent>();
+  private readonly names = new Map<Tree, ReadonlyMap<string, string>>();
+  private readonly parts = new Map<string, string>();
   private steps = 0;
   private hops = 0;
 
@@ -174,7 +208,9 @@ export class TreePolicy {
   }
 
   check(root: string): void {
-    if (this.extents.has(root)) return;
+    // Not `extents`: that also holds subtrees, whose links were checked only at a greater depth.
+    if (this.checked.has(root)) return;
+    this.checked.add(root);
     const { bytes, entries } = this.extent(root, 0);
     if (bytes > MAX_TRANSFER_BYTES || entries > MAX_ENTRIES) reject("oversized");
     this.checkLinks(root, []);
@@ -211,6 +247,31 @@ export class TreePolicy {
     return { entries: 0, bytes, pathBytes: 0, links: entry.kind === "symlink" };
   }
 
+  private exactNames(tree: Tree): ReadonlyMap<string, string> {
+    const names = this.names.get(tree) ?? exactNames(tree);
+    this.names.set(tree, names);
+    return names;
+  }
+
+  /** Folds each distinct link component once, since a repeated link repeats its components. */
+  private foldPart(part: string): string {
+    const known = this.parts.get(part);
+    if (known !== undefined) return known;
+    if (isProtectedName(part)) reject("unsafe-entry");
+    const folded = foldName(part);
+    this.parts.set(part, folded);
+    return folded;
+  }
+
+  /** Finds a link component, refusing one that only a case-insensitive checkout would find. */
+  private lookup(tree: Tree | undefined, part: string): TreeEntry | undefined {
+    const folded = this.foldPart(part);
+    if (tree === undefined) return undefined;
+    const entry = tree.get(part);
+    if (entry === undefined && this.exactNames(tree).has(folded)) reject("unsafe-entry");
+    return entry;
+  }
+
   private step(count: number): void {
     this.steps += count;
     if (this.steps > MAX_LINK_STEPS) reject("oversized");
@@ -219,6 +280,7 @@ export class TreePolicy {
   private checkLinks(oid: string, above: Directories): void {
     if (this.extents.get(oid)?.links !== true) return;
     const tree = this.tree(oid);
+    this.exactNames(tree);
     const directories = [...above, tree];
     this.step(tree.size + directories.length);
     for (const entry of tree.values()) {
@@ -247,8 +309,7 @@ export class TreePolicy {
       if (directories.length === 0) reject("unsafe-entry");
       return;
     }
-    if (isProtectedName(part)) reject("unsafe-entry");
-    const entry = directories.at(-1)?.get(part);
+    const entry = this.lookup(directories.at(-1), part);
     if (entry?.kind === "symlink") {
       this.follow(directories, entry.oid);
       return;
