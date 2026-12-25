@@ -131,6 +131,7 @@ export class InvocationBoundary {
     assertReady();
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
+    placement.unit = group;
     placement.root = root;
     await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });
     // A short workload can complete as soon as the write succeeds.
@@ -331,10 +332,13 @@ export class InvocationBoundary {
   async clearAfterReap(entries: Iterable<InvocationState>): Promise<void> {
     const units = new Map<string, UnitCgroup>();
     const placements = [...entries].flatMap(({ placement }) => placement ?? []);
-    for (const { leaf } of placements) if (leaf) units.set(leaf.unitCgroup.path, leaf.unitCgroup);
+    for (const { unit } of placements) if (unit) units.set(unit.path, unit);
     const deadline = systemClock.now() + STOP_MS;
     for (const unit of units.values()) await this.cgroups.removeStoppedUnit(unit, deadline);
-    for (const placement of placements) delete placement.leaf;
+    for (const placement of placements) {
+      delete placement.leaf;
+      delete placement.unit;
+    }
   }
 
   private async awaitReclamation(placement: InvocationPlacement, deadline: number): Promise<void> {

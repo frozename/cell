@@ -561,18 +561,18 @@ test("clearing after a reap removes each stopped unit once and forgets every lea
   const { boundary, cgroups } = setup();
   const other: Unit = { path: "/sys/fs/cgroup/other", containerId };
   const placements = [
-    placement({ verified: true, leaf }),
-    placement({ verified: true, leaf: { unitCgroup, leafName: "second" } }),
-    placement({ verified: true, leaf: { unitCgroup: other, leafName: "third" } }),
+    placement({ verified: true, leaf, unit: unitCgroup }),
+    placement({ verified: true, leaf: { unitCgroup, leafName: "second" }, unit: unitCgroup }),
+    placement({ verified: true, leaf: { unitCgroup: other, leafName: "third" }, unit: other }),
     placement(),
   ];
   await boundary.clearAfterReap(placements.map(entry));
   expect(cgroups.stoppedUnits).toEqual([unitCgroup, other]);
-  expect(placements.map((target) => target.leaf)).toEqual([
-    undefined,
-    undefined,
-    undefined,
-    undefined,
+  expect(placements.map((target) => [target.leaf, target.unit])).toEqual([
+    [undefined, undefined],
+    [undefined, undefined],
+    [undefined, undefined],
+    [undefined, undefined],
   ]);
 });
 

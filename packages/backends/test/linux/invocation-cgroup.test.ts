@@ -463,6 +463,7 @@ test.each(["gone", "empty"] as const)(
         verified: true,
         cancellation: new AbortController(),
         leaf: { unitCgroup, leafName: `invoke-${String(i)}` },
+        unit: unitCgroup,
       },
     }));
     const events = `${unitCgroup.path}/cgroup.events`;
