@@ -3,10 +3,18 @@ import type { Resources } from "@cell/contract";
 import { isAbsolute } from "node:path";
 
 import type { CommandResult } from "./process.js";
-import type { RuntimeDialect, UnitCreateSpec, UnitStep } from "./runtime-dialect.js";
+import type {
+  RuntimeDialect,
+  UnitCreateSpec,
+  UnitObservation,
+  UnitStep,
+} from "./runtime-dialect.js";
+import type { LinuxBackendOptions, OciRuntime } from "./types.js";
 
+import { BackendConfigError } from "./backend-config-error.js";
 import { type DependencyBindSources, dependencyMemberPath } from "./paths.js";
 import { podmanFailure } from "./process.js";
+import { seccompProfileName, SeccompProfiles } from "./seccomp-profiles.js";
 import { sandboxTmpfsMount, sandboxTmpfsVolumes, tmpfsVolumeCreateArgv } from "./tmpfs-volumes.js";
 import { text } from "./validation.js";
 
@@ -25,11 +33,29 @@ function dependencyBindArgs(views: DependencyBindSources): string[] {
   return volumes;
 }
 
+/** What a unit's create asks of the engine beyond the hardening every unit gets. */
+export interface UnitEngineOptions {
+  /** The OCI runtime Podman creates the unit with; unset leaves the host's default. */
+  readonly ociRuntime?: OciRuntime | undefined;
+  /** The seccomp profile file the unit runs under; unset leaves the host's default profile. */
+  readonly seccompProfile?: string | undefined;
+}
+
+/**
+ * The runtime is an option of podman itself, not of create, so it goes before the command. It is
+ * a runtime name from containers.conf, never a path: a unit records the name, and every later
+ * command on the unit resolves it again.
+ */
+export function engineArgs(engine: UnitEngineOptions): string[] {
+  return engine.ociRuntime === undefined ? [] : ["--runtime", engine.ociRuntime];
+}
+
 export function sandboxHardeningArgs(args: {
   readonly container: string;
   readonly entrypoint: string;
   readonly limits: Resources;
   readonly cgroupParent?: string | undefined;
+  readonly seccompProfile?: string | undefined;
 }): string[] {
   // Building each volume's create argv refuses a zero size or inode split here too, so no unit
   // argv exists for limits its volumes would mount unbounded.
@@ -43,6 +69,7 @@ export function sandboxHardeningArgs(args: {
     "--image-volume=ignore",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
+    ...(args.seccompProfile === undefined ? [] : [`--security-opt=seccomp=${args.seccompProfile}`]),
     "--read-only",
     // Podman's read-only tmpfs mounts on /tmp, /var/tmp and /run skip a destination that already
     // has a tmpfs or bind mount but not a volume, so with it on, an unbounded tmpfs would cover the
@@ -67,12 +94,17 @@ export function sandboxHardeningArgs(args: {
   ];
 }
 
-export function podmanCreateArgv(args: UnitCreateSpec): string[] {
+export function podmanCreateArgv(args: UnitCreateSpec, engine: UnitEngineOptions = {}): string[] {
   const argv = [
+    ...engineArgs(engine),
     "create",
     "--name",
     args.container,
-    ...sandboxHardeningArgs({ ...args, entrypoint: '["sleep","infinity"]' }),
+    ...sandboxHardeningArgs({
+      ...args,
+      entrypoint: '["sleep","infinity"]',
+      seccompProfile: engine.seccompProfile,
+    }),
     "--volume",
     // The confined workspace is node-owned; cleanup must remove U-chowned files through podman unshare.
     `${args.workspace}:/workspace:U,nosuid,nodev`,
@@ -98,14 +130,84 @@ const FAILURE_OPERATIONS: Readonly<Record<UnitStep, string>> = {
   "probe-start": "Podman start probe unit",
 };
 
+const OCI_RUNTIMES: ReadonlySet<string> = new Set(["crun", "runsc"]);
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+/** The seccomp options Podman recorded for a unit: none when it runs under the default profile. */
+function recordedSeccomp(inspection: unknown): string[] {
+  const options = record(record(inspection)["HostConfig"])["SecurityOpt"];
+  return (Array.isArray(options) ? options : []).filter(
+    (option): option is string => typeof option === "string" && option.startsWith("seccomp="),
+  );
+}
+
+/** Why a unit does not run under the profile its create named; undefined when it does. */
+function seccompProblem(
+  profile: string,
+  expected: string,
+  observed: UnitObservation,
+): string | undefined {
+  const recorded = recordedSeccomp(observed.inspection);
+  if (recorded.length !== 1 || recorded[0] !== `seccomp=${profile}`) {
+    const seen = recorded.length === 0 ? "none" : "another profile";
+    return `probe seccomp profile: observed ${seen}, expected the shipped ${expected} profile`;
+  }
+  // Mode 2 is a filter in force for the process that reads it; 0 is none and 1 is strict mode.
+  const mode = /^Seccomp:\s*(\d+)$/m.exec(observed.status)?.[1];
+  return mode === "2" ? undefined : `probe seccomp mode: observed ${mode ?? "missing"}, expected 2`;
+}
+
+/** The engine options a fetch unit is created with, and what puts them in place first. */
+export interface FetchEngine {
+  readonly options: UnitEngineOptions;
+  readonly prepare: () => Promise<void>;
+}
+
+export interface PodmanDialectOptions {
+  readonly ociRuntime?: OciRuntime | undefined;
+  readonly seccomp?: SeccompProfiles | undefined;
+}
+
 /** The lease unit lifecycle as rootless Podman runs it. */
 export class PodmanDialect implements RuntimeDialect {
-  prepare(): Promise<void> {
-    return Promise.resolve();
+  private readonly ociRuntime: OciRuntime | undefined;
+  private readonly seccomp: SeccompProfiles | undefined;
+  /** Whether the latest backend probe passed, with its unit created by this dialect. */
+  private proven = false;
+
+  constructor(options: PodmanDialectOptions = {}) {
+    this.ociRuntime = options.ociRuntime;
+    this.seccomp = options.seccomp;
+  }
+
+  /**
+   * crun is the runtime the backend is built and tested on, so it needs no proof. runsc changes
+   * what a unit is, so no lease or fetch unit is created under it until a probe in this process
+   * has created, inspected and exercised its own unit under runsc, and none after a probe failed.
+   */
+  async prepare(purpose: "probe" | "unit"): Promise<void> {
+    if (purpose === "unit" && this.ociRuntime === "runsc" && !this.proven)
+      throw new Error("OCI runtime runsc has not passed the backend probe");
+    await this.seccomp?.ensure();
+  }
+
+  private engine(kind: UnitCreateSpec["kind"]): UnitEngineOptions {
+    return {
+      ociRuntime: this.ociRuntime,
+      seccompProfile: this.seccomp?.path(seccompProfileName(kind)),
+    };
+  }
+
+  /** A fetch unit belongs to no lease kind and is created under the same options as one. */
+  fetchEngine(): FetchEngine {
+    return { options: this.engine(undefined), prepare: () => this.prepare("unit") };
   }
 
   createArgv(spec: UnitCreateSpec): string[] {
-    return podmanCreateArgv(spec);
+    return podmanCreateArgv(spec, this.engine(spec.kind));
   }
 
   startArgv(container: string): string[] {
@@ -144,13 +246,42 @@ export class PodmanDialect implements RuntimeDialect {
       : podmanFailure(operation, result);
   }
 
-  unitProblem(): string | undefined {
-    return undefined;
+  /**
+   * Podman records the runtime and the seccomp option a unit was created with, and the kernel
+   * reports the filter mode to a process inside it. An option the backend was not given is not
+   * judged: such a unit runs on the host's defaults, as it did before the options existed.
+   */
+  unitProblem(spec: UnitCreateSpec, observed: UnitObservation): string | undefined {
+    const { ociRuntime, seccompProfile } = this.engine(spec.kind);
+    const runtime = record(observed.inspection)["OCIRuntime"];
+    if (ociRuntime !== undefined && runtime !== ociRuntime) {
+      const seen = typeof runtime === "string" ? runtime.slice(0, 64) : "none";
+      return `probe OCI runtime: observed ${seen}, expected ${ociRuntime}`;
+    }
+    if (seccompProfile === undefined) return undefined;
+    return seccompProblem(seccompProfile, seccompProfileName(spec.kind), observed);
   }
 
-  probed(): void {
-    // Nothing depends on the probe yet.
+  probed(passed: boolean): void {
+    this.proven = passed;
   }
 }
 
 export const podmanDialect: RuntimeDialect = new PodmanDialect();
+
+/**
+ * The dialect and the fetch-unit options a backend's engine options select. With neither option
+ * set they are the plain Podman dialect and no option at all.
+ */
+export function podmanEngine(
+  options: Pick<LinuxBackendOptions, "ociRuntime" | "seccompProfiles">,
+  root: string,
+): { readonly dialect: RuntimeDialect; readonly fetch: FetchEngine } {
+  if (options.ociRuntime !== undefined && !OCI_RUNTIMES.has(options.ociRuntime))
+    throw new BackendConfigError("INVALID_OPTION", "OCI runtime must be crun or runsc");
+  const dialect = new PodmanDialect({
+    ociRuntime: options.ociRuntime,
+    seccomp: options.seccompProfiles === true ? new SeccompProfiles(root) : undefined,
+  });
+  return { dialect, fetch: dialect.fetchEngine() };
+}

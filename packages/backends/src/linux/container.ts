@@ -252,8 +252,10 @@ export class ContainerLifecycle implements FetchLease {
     dependencyViews?: DependencyBindSources,
   ): Promise<void> {
     const container = safeLeaseName(args.leaseId);
+    await this.dialect.prepare("unit");
     const argv = this.dialect.createArgv({
       container,
+      kind: args.kind,
       image: args.image,
       workspace,
       limits: args.limits,

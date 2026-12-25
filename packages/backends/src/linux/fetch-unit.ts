@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 
 import type { DependencyCommands } from "./dependency-helper-process.js";
 import type { DependencyFetchOutcome, DependencyFetchRequest } from "./dependency-preparer.js";
+import type { FetchEngine } from "./podman-dialect.js";
 import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
@@ -84,6 +85,8 @@ interface FetchOptions {
   readonly registry: RegistryConfig;
   readonly origins: readonly string[];
   readonly cgroupParent: string | undefined;
+  /** The engine options the backend creates its units with; none leaves the host's defaults. */
+  readonly engine?: FetchEngine | undefined;
   readonly controlRoot: string;
   readonly storeIdentity: string;
   readonly serviceUid: number;
@@ -514,8 +517,10 @@ export class FetchUnit {
     proxy: RegistryProxy,
     isCurrent: () => boolean,
   ): Promise<DependencyFetchOutcome> {
-    const { cgroupParent, timeoutMs } = this.options;
+    const { cgroupParent, engine, timeoutMs } = this.options;
     const { signal } = request;
+    // Before any volume exists: a fetch unit the engine options do not allow yet creates nothing.
+    await engine?.prepare();
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
     const created = await lease.createFetchUnit(
@@ -535,7 +540,13 @@ export class FetchUnit {
         // A close or a re-created lease during the volume create must stop before the container.
         if (termination(request, lease) !== undefined)
           throw new Error("dependency fetch is closed");
-        return await this.run(podmanFetchArgv({ ...request, control, cgroupParent }), {
+        const argv = podmanFetchArgv({
+          ...request,
+          control,
+          cgroupParent,
+          engine: engine?.options,
+        });
+        return await this.run(argv, {
           outputMaxBytes: 4096,
           signal,
           trackExit,

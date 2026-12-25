@@ -35,10 +35,15 @@ import { MAX_SCAN_BYTES, repoRoot } from "./scan-plumbing.js";
 const PACKAGES = ["backends", "contract", "executor", "node", "sdk"];
 const PACKAGE_PATHS = PACKAGES.map((name) => `packages/${name}`);
 const VERIFIER_SOURCE = "scripts/export-snapshot-verify.ts";
+// The seccomp profiles the Linux backend imports, with the licence and notice they ship under.
+const SECCOMP_FILES = ["LICENSE.Apache-2.0", "NOTICE", "check-build.json", "terminal.json"].map(
+  (name) => `packages/backends/fixtures/seccomp/${name}`,
+);
 const REQUIRED_FILES = [
   "LICENSE",
   "images/Containerfile",
   "packages/contract/fixtures/sandbox-v1/exit-table.json",
+  ...SECCOMP_FILES,
   VERIFIER_SOURCE,
   ...PACKAGE_PATHS.map((path) => `${path}/package.json`),
 ];

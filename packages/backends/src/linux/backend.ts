@@ -51,7 +51,7 @@ import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
-import { podmanDialect } from "./podman-dialect.js";
+import { podmanEngine } from "./podman-dialect.js";
 import { LinuxProbe } from "./probe.js";
 import {
   type CommandRequest,
@@ -216,10 +216,12 @@ export class LinuxContainerBackend implements IsolationBackend {
       (leaseId) => slotWorkspacePath(this.slots, this.workspaceRoot, leaseId),
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
+    const engine = podmanEngine(options, this.root);
     this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
       base: this.base.bind(this),
       run: this.run,
       launcher: this.helperLauncher,
+      fetchEngine: engine.fetch,
     });
     const management = { base: this.base.bind(this), run: this.run };
     const invocationBoundary = new InvocationBoundary(
@@ -233,7 +235,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
-      dialect: podmanDialect,
+      dialect: internals.dialect ?? engine.dialect,
       dependencyRoot: this.dependencyRoot,
       cgroupParentSlice: this.cgroupParentSlice,
       kinds: this.kinds,
