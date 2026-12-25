@@ -51,6 +51,7 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   contentStore: SERVICE,
   contentCollectIntervalS: SERVICE,
   execTimings: SERVICE,
+  checkCache: SERVICE,
   gitIn: SERVICE,
   monotonicMs: SERVICE,
   bodyBudgetBytes: DATA,
@@ -97,6 +98,12 @@ const EXEC: Readonly<Record<keyof NonNullable<NodeSnapshot["exec"]>, true>> = {
   outcomes: true,
   wall: true,
   phases: true,
+};
+
+const CHECK_CACHE: Readonly<Record<keyof NonNullable<NodeSnapshot["checkCache"]>, true>> = {
+  miss: true,
+  match: true,
+  mismatch: true,
 };
 
 const SECTIONS = [
@@ -313,6 +320,7 @@ test("the guide covers each operator task and every snapshot field", () => {
     ...Object.keys(PHASES),
     ...Object.keys(EXEC),
     ...EXEC_PHASES,
+    ...Object.keys(CHECK_CACHE),
   ]) {
     expect({ name, documented: guide.includes(`\`${name}\``) }).toEqual({
       name,
