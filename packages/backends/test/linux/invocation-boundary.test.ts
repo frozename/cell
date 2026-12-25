@@ -669,3 +669,87 @@ test("a write that waited for its turn still gets a full write budget", async ()
     clock.mockRestore();
   }
 });
+
+/** Holds each placement write, in the order they start, until the test settles it. */
+function heldWrites(cgroups: FakeCgroups): ReturnType<typeof Promise.withResolvers<undefined>>[] {
+  const writes = Array.from({ length: 8 }, () => Promise.withResolvers<undefined>());
+  let started = 0;
+  cgroups.onPlace = async (): Promise<void> => {
+    const write = writes[started];
+    started += 1;
+    await write?.promise;
+  };
+  return writes;
+}
+
+// Kills: queueing every placement write behind the one before it for the life of the unit. A
+// burst of simultaneous invocations is then placed one at a time, and the roots at the back of
+// the queue wait in their start gate until it expires.
+test("placement writes run together once a delegating write has completed", async () => {
+  const { boundary, cgroups } = setup();
+  await boundary.place(placeArgs(placement()));
+  const writes = heldWrites(cgroups);
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  const third = boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(await settledWithin(Promise.all([second, third]), 50)).toBe(false);
+  expect(cgroups.calls.place).toBe(3);
+  for (const write of writes) write.resolve(undefined);
+  await Promise.all([second, third]);
+  expect(cgroups.delegated).toEqual([true, false, false]);
+});
+
+// Kills: handing the turn from one waiting write to the next after the delegating write is done,
+// so the writes that arrived during the delegation still run one at a time.
+test("writes that waited for the delegating write run together when it completes", async () => {
+  const { boundary, cgroups } = setup();
+  const writes = heldWrites(cgroups);
+  const first = boundary.place(placeArgs(placement()));
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  const third = boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(await settledWithin(Promise.all([second, third]), 50)).toBe(false);
+  expect(cgroups.calls.place).toBe(1);
+  writes[0]?.resolve(undefined);
+  await first;
+  expect(await settledWithin(Promise.all([second, third]), 50)).toBe(false);
+  expect(cgroups.calls.place).toBe(3);
+  for (const write of writes) write.resolve(undefined);
+  await Promise.all([second, third]);
+  expect(cgroups.delegated).toEqual([true, false, false]);
+});
+
+// Kills: every waiting write delegating at once after the delegating write failed. Two delegating
+// writes then move the unit's processes together, and one can take the other's root out of its leaf.
+test("after a failed delegating write only one waiting write delegates at a time", async () => {
+  const { boundary, cgroups } = setup();
+  const writes = heldWrites(cgroups);
+  const first = boundary.place(placeArgs(placement()));
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  const third = boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(await settledWithin(Promise.all([second, third]), 50)).toBe(false);
+  writes[0]?.reject(new Error("write refused"));
+  expect(await placeFailure(first)).toBe("write refused");
+  expect(await settledWithin(Promise.all([second, third]), 50)).toBe(false);
+  expect(cgroups.delegated).toEqual([true, true]);
+  for (const write of writes.slice(1)) write.resolve(undefined);
+  await Promise.all([second, third]);
+  expect(cgroups.delegated).toEqual([true, true, false]);
+});
+
+// Kills: keeping a unit's turn by its name, so a write of the stopped generation that takes the
+// turn over after the restart makes the restarted unit's first write wait and then skip delegating.
+test("a write left from before a restart does not hold up the restarted unit's delegation", async () => {
+  const { boundary, cgroups } = setup();
+  const writes = heldWrites(cgroups);
+  const first = boundary.place(placeArgs(placement()));
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  expect(await settledWithin(second, 50)).toBe(false);
+  boundary.invalidate("unit");
+  writes[0]?.reject(new Error("write refused"));
+  expect(await placeFailure(first)).toBe("write refused");
+  expect(await settledWithin(second, 50)).toBe(false);
+  const restarted = boundary.place(placeArgs(placement({ leafName: "inv-restarted" })));
+  expect(await settledWithin(restarted, 50)).toBe(false);
+  expect(cgroups.delegated).toEqual([true, true, true]);
+  for (const write of writes.slice(1)) write.resolve(undefined);
+  await Promise.all([second, restarted]);
+});
