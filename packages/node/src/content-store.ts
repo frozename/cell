@@ -3,45 +3,27 @@ import type { ContentBlob } from "@cell/executor";
 
 import { deriveContentNamespace } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
-import { cannotClone, type ContentFiles, nodeContentFiles, swappedEntry } from "./content-files.js";
+import { resolveContentMaxBytes } from "./content-config.js";
+import {
+  cannotClone,
+  type ContentFiles,
+  nodeContentFiles,
+  occupiedDirectory,
+  swappedEntry,
+} from "./content-files.js";
+import {
+  checkBlob,
+  ContentStoreRefusal,
+  DIGEST,
+  sha256Hex,
+  uniqueBlobs,
+} from "./content-refusal.js";
+import { UNBOUNDED, walkUnreferenced } from "./content-walk.js";
 import { immediate } from "./lease-transactions.js";
-
-export type ContentRefusalCode =
-  | "invalid-digest"
-  | "size-mismatch"
-  | "digest-mismatch"
-  | "not-found"
-  | "corrupt"
-  | "invalid-target"
-  | "target-changed"
-  | "not-regular"
-  | "store-in-use";
-
-const REFUSALS: Record<ContentRefusalCode, string> = {
-  "invalid-digest": "Content digest must be 64 lowercase hex SHA-256 characters",
-  "size-mismatch": "Content length does not match the declared size",
-  "digest-mismatch": "Content bytes do not match the declared digest",
-  "not-found": "Content is not available to this client",
-  corrupt: "Stored content failed verification and was dropped",
-  "invalid-target": "Materialization target must be a normalized absolute path",
-  "target-changed": "Materialized file changed before it was verified and was removed",
-  "not-regular": "Stored content must be a regular file",
-  "store-in-use": "Content store root is already open",
-};
-
-/** A refused content operation. The message names the failure; it never echoes a value. */
-export class ContentStoreRefusal extends Error {
-  readonly code: ContentRefusalCode;
-
-  constructor(code: ContentRefusalCode) {
-    super(REFUSALS[code]);
-    this.name = "ContentStoreRefusal";
-    this.code = code;
-  }
-}
 
 /** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
 export interface ContentHolder {
@@ -82,30 +64,6 @@ CREATE TABLE IF NOT EXISTS content_unlinks (
 ) STRICT;
 `;
 
-const DIGEST = /^[0-9a-f]{64}$/u;
-
-function sha256Hex(data: Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
-}
-
-function checkBlob(blob: ContentBlob): void {
-  if (typeof blob.sha256 !== "string" || !DIGEST.test(blob.sha256)) {
-    throw new ContentStoreRefusal("invalid-digest");
-  }
-  if (!Number.isSafeInteger(blob.size) || blob.size < 0) {
-    throw new ContentStoreRefusal("size-mismatch");
-  }
-}
-
-function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
-  const unique = new Map<string, ContentBlob>();
-  for (const blob of blobs) {
-    checkBlob(blob);
-    unique.set(`${blob.sha256}:${String(blob.size)}`, { sha256: blob.sha256, size: blob.size });
-  }
-  return [...unique.values()];
-}
-
 // The root's owner holds an exclusive SQLite lock on a file of its own for as long as the store is
 // open. The operating system drops the lock when the owner dies, so a crash never strands the root.
 function claimRoot(root: string): Database {
@@ -123,8 +81,64 @@ function claimRoot(root: string): Database {
   }
 }
 
+/**
+ * An upload that does not fit under the cap examines at most this many indexed blobs, plus one for
+ * each ROOM_SCAN_BYTES of its own size, so the work it adds stays in proportion to the upload.
+ */
+const ROOM_SCAN = 1024;
+const ROOM_SCAN_BYTES = 1024;
+
+/**
+ * After the files of the blobs it evicted, an upload making room tries at most this many files
+ * recorded earlier, so files whose removal keeps failing cost each upload a bounded retry.
+ */
+const ROOM_BACKLOG = 16;
+
+/** The most files a deferred unlink pass takes in one step before it yields to the event loop. */
+const DEFERRED_UNLINK_STEP = 64;
+
+/** A file recorded for unlinking, by its primary key. */
+interface Recorded {
+  readonly namespace: string;
+  readonly file: string;
+}
+
+/** Before every recorded file in key order. */
+const FIRST: Recorded = { namespace: "", file: "" };
+
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
+}
+
+interface SweepBounds {
+  /** At most this many blobs are unindexed; UNBOUNDED for no limit. */
+  readonly limit: number;
+  /** Stop at the first blob that brings the bytes freed to at least this many. */
+  readonly bytes: number;
+  /**
+   * Examine at most this many indexed blobs, starting after the last one such a sweep examined.
+   * Without it the sweep examines the whole index from the oldest blob.
+   */
+  readonly scan?: number | undefined;
+  /** Unindex nothing unless the blobs chosen free at least `bytes`, decided in one transaction. */
+  readonly enough?: boolean;
+  /** Leave the unlinks recorded while a sync apply is in its busy window. */
+  readonly idle?: boolean;
+  /**
+   * After its own files, the sweep tries at most this many files recorded earlier. Without it, a
+   * sweep with a limit tries what its own files left of the limit, and one without tries them all.
+   */
+  readonly backlog?: number;
+}
+
+function collectionBound(bound: number | undefined): void {
+  if (bound !== undefined && (!Number.isSafeInteger(bound) || bound <= 0)) {
+    throw new RangeError("Content collection limit and scan must be positive safe integers");
+  }
+}
+
+function sizeOf(rows: readonly { readonly size: number }[]): number {
+  return rows.reduce((total, { size }) => total + size, 0);
 }
 
 interface BlobRow {
@@ -146,26 +160,54 @@ export class ClientContentStore {
   private readonly lock: Database;
   private readonly root: string;
   private readonly files: ContentFiles;
+  private readonly maxBytes: number | undefined;
+  private busyWindows = 0;
+  // An unlink that stopped for a busy window left files recorded: a deferred pass takes them once
+  // no window is open. Only one pass runs at a time.
+  private deferred = false;
+  private finishing = false;
+  // The row key of the last blob a scan-bounded sweep examined. The next one starts after it, so
+  // blobs that are held are passed over once a turn of the index, not once a sweep.
+  private examined = 0;
+  // The last earlier recorded file a bounded sweep tried. The next one starts after it, so files
+  // whose removal keeps failing cannot take every attempt from the ones recorded behind them.
+  private tried = FIRST;
+  // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
+  // once at open and kept in step with every committed insert and delete.
+  private indexedBytes: number;
 
-  private constructor(db: Database, lock: Database, root: string, files: ContentFiles) {
+  private constructor(
+    db: Database,
+    lock: Database,
+    root: string,
+    files: ContentFiles,
+    maxBytes: number | undefined,
+  ) {
     this.db = db;
     this.lock = lock;
     this.root = root;
     this.files = files;
+    this.maxBytes = maxBytes;
+    this.indexedBytes =
+      db
+        .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
+        .get()?.bytes ?? 0;
   }
 
   /**
-   * Refuses with `store-in-use` while another open store owns the root. `files` replaces
-   * filesystem steps; only tests pass it.
+   * Refuses with `store-in-use` while another open store owns the root. `maxBytes` caps the bytes
+   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. `files`
+   * replaces filesystem steps; only tests pass it.
    */
   static async open(
-    options: { readonly root: string },
+    options: { readonly root: string; readonly maxBytes?: number },
     files: Partial<ContentFiles> = {},
   ): Promise<ClientContentStore> {
     const { root } = options;
     if (!isAbsolute(root) || normalize(root) !== root) {
       throw new ContentStoreRefusal("invalid-target");
     }
+    const maxBytes = resolveContentMaxBytes(options.maxBytes);
     const steps = { ...nodeContentFiles, ...files };
     await steps.makeDirectory(join(root, "blobs"));
     const lock = claimRoot(root);
@@ -175,7 +217,7 @@ export class ClientContentStore {
       db.run("PRAGMA journal_mode = WAL");
       db.run("PRAGMA busy_timeout = 5000");
       db.run(SCHEMA);
-      const store = new ClientContentStore(db, lock, root, steps);
+      const store = new ClientContentStore(db, lock, root, steps, maxBytes);
       await store.recover();
       return store;
     } catch (error) {
@@ -211,18 +253,20 @@ export class ClientContentStore {
   private async recover(): Promise<void> {
     const pending = immediate(this.db, () => {
       this.db.run("DELETE FROM content_refs");
-      return this.db
-        .query<{ namespace: string; file: string }, []>(
-          "SELECT namespace, file FROM content_unlinks",
-        )
-        .all();
+      return this.db.query<Recorded, []>("SELECT namespace, file FROM content_unlinks").all();
     });
     await this.unlink(pending);
   }
 
-  private async unlink(pending: readonly { namespace: string; file: string }[]): Promise<number> {
-    let unlinked = 0;
+  // An idle unlink stops at the first file it meets while a sync apply is in its busy window and
+  // resolves false; the rest stay recorded and leave once the last window has closed. A file whose
+  // removal fails stays recorded for the next collection or open.
+  private async unlink(pending: readonly Recorded[], idle = false): Promise<boolean> {
     for (const { namespace, file } of pending) {
+      if (idle && this.busyWindows > 0) {
+        this.deferred = true;
+        return false;
+      }
       try {
         await this.files.remove(this.path(namespace, file));
       } catch {
@@ -232,9 +276,72 @@ export class ClientContentStore {
         namespace,
         file,
       ]);
-      unlinked += 1;
     }
-    return unlinked;
+    return true;
+  }
+
+  // Starts the pass that finishes deferred unlinks, unless one is running or a window is open. The
+  // pass yields before its first step, so the closer of a busy window pays for none of it.
+  private resume(): void {
+    if (!this.deferred || this.finishing || this.busyWindows > 0) return;
+    this.deferred = false;
+    this.finishing = true;
+    void this.finishDeferred().then(
+      (): void => {
+        this.finishing = false;
+        // A window that opened and closed while the pass was ending found it still running.
+        this.resume();
+      },
+      (): void => {
+        // The store closed under the pass, or its index failed. The files stay recorded for the
+        // next open or collection, and the next window to close tries again. A fixed line: the
+        // error's message can carry store-root paths.
+        this.finishing = false;
+        this.deferred = true;
+        console.error("Content store unlink pass failed");
+      },
+    );
+  }
+
+  // One walk over the recorded drop files in key order, a bounded step per turn of the event loop,
+  // so a file whose removal fails is passed over instead of tried again in the same walk.
+  private async finishDeferred(): Promise<void> {
+    let after: Recorded | undefined = FIRST;
+    while (after !== undefined) {
+      await setImmediate();
+      after = await this.deferredStep(after);
+    }
+  }
+
+  // The last file of a step that ran to its end; undefined once nothing is left or a window opened.
+  private async deferredStep(after: Recorded): Promise<Recorded | undefined> {
+    if (this.busyWindows > 0) {
+      this.deferred = true;
+      return undefined;
+    }
+    const step = this.recorded(after, DEFERRED_UNLINK_STEP);
+    return (await this.unlink(step, true)) ? step.at(-1) : undefined;
+  }
+
+  // At most `count` files recorded for dropping, in key order after the given one.
+  private recorded(after: Recorded, count: number): Recorded[] {
+    return this.db
+      .query<Recorded, [string, string, number]>(
+        `SELECT namespace, file FROM content_unlinks
+         WHERE reason = 'drop' AND (namespace, file) > (?, ?)
+         ORDER BY namespace, file LIMIT ?`,
+      )
+      .all(after.namespace, after.file, count);
+  }
+
+  // The earlier recorded files a sweep tries after its own. A bounded read continues after the
+  // last file the previous one tried and starts over once it has reached the end.
+  private earlier(count: number): Recorded[] {
+    if (count === UNBOUNDED) return this.recorded(FIRST, UNBOUNDED);
+    if (count <= 0) return [];
+    const rows = this.recorded(this.tried, count);
+    this.tried = rows.length < count ? FIRST : (rows.at(-1) ?? FIRST);
+    return rows;
   }
 
   private blob(namespace: string, blob: ContentBlob): BlobRow | undefined {
@@ -342,6 +449,7 @@ export class ClientContentStore {
       return true;
     });
     if (present) return "present";
+    await this.makeRoom(blob.size);
     const file = `${blob.sha256}.${randomBytes(8).toString("hex")}`;
     this.recordWrite(namespace, file);
     const directory = join(this.root, "blobs", namespace);
@@ -361,21 +469,53 @@ export class ClientContentStore {
     return await this.index(namespace, blob, file, holder);
   }
 
+  private fits(size: number): boolean {
+    return this.maxBytes === undefined || this.indexedBytes + size <= this.maxBytes;
+  }
+
+  // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
+  // another, so an upload that still does not fit is refused instead. Only as many bytes as the
+  // upload lacks are collected, and the upload examines a bounded run of the index to find them,
+  // so an upload during another lease's busy window adds work in proportion to its own size, never
+  // a read of the whole index. When the unreferenced blobs in that run would still leave it short,
+  // nothing is collected: an upload the cap cannot fit must not empty every client's cache on each
+  // attempt. The next upload examines the blobs after that run. The files are unlinked before the
+  // upload is written, unless a busy window is open: then they wait for the last window to close.
+  private async makeRoom(size: number): Promise<void> {
+    if (this.maxBytes === undefined || this.fits(size)) return;
+    // An upload larger than the cap can never fit, so it examines nothing.
+    if (size <= this.maxBytes) {
+      // A refused upload awaits no I/O, so without this an ingest of refused files would examine
+      // the index for every one of them in a single turn of the event loop.
+      await setImmediate();
+      await this.sweep({
+        limit: UNBOUNDED,
+        bytes: this.indexedBytes + size - this.maxBytes,
+        scan: ROOM_SCAN + Math.ceil(size / ROOM_SCAN_BYTES),
+        enough: true,
+        idle: true,
+        backlog: ROOM_BACKLOG,
+      });
+    }
+    if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
+  }
+
   private async index(
     namespace: string,
     blob: ContentBlob,
     file: string,
     holder: ContentHolder | undefined,
   ): Promise<"stored" | "present"> {
-    const stored = immediate(this.db, () => {
-      const existing = this.blob(namespace, blob) !== undefined;
-      if (existing) {
-        // A concurrent upload indexed the same digest first; this copy becomes garbage.
-        this.db.run("UPDATE content_unlinks SET reason = 'drop' WHERE namespace = ? AND file = ?", [
-          namespace,
-          file,
-        ]);
-      } else {
+    const outcome = immediate(this.db, () => {
+      // The cap is decided again where the blob is indexed, since a concurrent upload may have
+      // taken the room the earlier check saw.
+      const verdict =
+        this.blob(namespace, blob) !== undefined
+          ? "present"
+          : this.fits(blob.size)
+            ? "stored"
+            : "full";
+      if (verdict === "stored") {
         this.db.run(
           "INSERT INTO content_blobs (namespace, sha256, size, file) VALUES (?, ?, ?, ?)",
           [namespace, blob.sha256, blob.size, file],
@@ -384,13 +524,23 @@ export class ClientContentStore {
           namespace,
           file,
         ]);
+      } else {
+        // A concurrent upload indexed the same digest first, or took the room; this copy is garbage.
+        this.db.run("UPDATE content_unlinks SET reason = 'drop' WHERE namespace = ? AND file = ?", [
+          namespace,
+          file,
+        ]);
       }
-      if (holder !== undefined) this.hold(namespace, blob.sha256, holder);
-      return !existing;
+      if (verdict !== "full" && holder !== undefined) this.hold(namespace, blob.sha256, holder);
+      return verdict;
     });
-    if (stored) return "stored";
+    if (outcome === "stored") {
+      this.indexedBytes += blob.size;
+      return outcome;
+    }
     await this.unlink([{ namespace, file }]);
-    return "present";
+    if (outcome === "full") throw new ContentStoreRefusal("store-full");
+    return outcome;
   }
 
   private holdBlob(namespace: string, sha256: string, holder: ContentHolder): BlobRow {
@@ -407,20 +557,22 @@ export class ClientContentStore {
   }
 
   // A blob that cannot be read back, or whose bytes no longer match its digest, is unindexed at
-  // once, so the next plan asks the client for it. Its file is unlinked by the next collection
+  // once, so the next plan asks the client for it. Its file is unlinked by a later collection
   // whether or not a holder remains: such a holder can only ever fail verification on it.
   private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
-    immediate(this.db, () => {
-      const changes = this.db.run(
-        "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ?",
-        [namespace, sha256, file],
-      ).changes;
-      if (changes > 0) {
+    this.indexedBytes -= immediate(this.db, () => {
+      const removed = this.db
+        .query<{ size: number }, [string, string, string]>(
+          "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ? RETURNING size",
+        )
+        .all(namespace, sha256, file);
+      if (removed.length > 0) {
         this.db.run(
           "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
           [namespace, file],
         );
       }
+      return sizeOf(removed);
     });
     return new ContentStoreRefusal("corrupt");
   }
@@ -464,7 +616,7 @@ export class ClientContentStore {
     try {
       const how = await this.place(namespace, row, sha256, target);
       if (!(await this.placedIntact(target, row.size, sha256))) {
-        await this.files.remove(target);
+        await this.removeChanged(target);
         // Only a stored blob that itself fails verification is dropped: a target rewritten in its
         // directory after placement must not evict an intact blob.
         await this.verified(namespace, row, sha256);
@@ -473,6 +625,16 @@ export class ClientContentStore {
       return how;
     } finally {
       this.release(client, kind, holder.holder);
+    }
+  }
+
+  // A target the workspace swapped for a directory is removed only while empty: removing one with
+  // entries would walk a tree the workspace controls, so it is left in place and still refused.
+  private async removeChanged(target: string): Promise<void> {
+    try {
+      await this.files.remove(target);
+    } catch (error) {
+      if (!occupiedDirectory(error)) throw error;
     }
   }
 
@@ -521,10 +683,9 @@ export class ClientContentStore {
     // A clone opens its source by path, so a stored entry already swapped for a FIFO or a symlink
     // is dropped here rather than blocking the clone or redirecting it. A swap between this check
     // and the clone is not caught; the store root is private to the node, so only the node itself
-    // could make one.
-    if (!(await this.files.regular(source).catch(() => false))) {
-      throw this.drop(namespace, sha256, row.file);
-    }
+    // could make one. Only an entry that is gone or not a regular file is dropped; an I/O or
+    // permission error leaves the intact blob indexed and surfaces as itself.
+    if (!(await this.sourceRegular(source))) throw this.drop(namespace, sha256, row.file);
     try {
       await this.files.clone(source, stage);
     } catch (error) {
@@ -543,6 +704,15 @@ export class ClientContentStore {
       return "copy";
     }
     return "reflink";
+  }
+
+  private async sourceRegular(source: string): Promise<boolean> {
+    try {
+      return await this.files.regular(source);
+    } catch (error) {
+      if (swappedEntry(error)) return false;
+      throw error;
+    }
   }
 
   private recordWrite(namespace: string, file: string): void {
@@ -569,26 +739,74 @@ export class ClientContentStore {
   }
 
   /**
-   * Delete every blob no holder references. The decision is one transaction that unindexes the
-   * blobs and records their files for unlinking, so a concurrent pin sees each blob either held
-   * or absent, a concurrent upload of the same digest indexes a new file that is never unlinked,
-   * and a crash before the unlinks finish is completed by the next open.
+   * Open a sync apply's busy window; the returned call closes it and is idempotent. Neither
+   * collectWhenIdle() nor an upload making room under the cap unlinks a file while a window is
+   * open. When the last window closes, the files they left recorded are removed in the background,
+   * a bounded step at a time, until none is left or a window opens again.
    */
-  async collect(): Promise<ContentCollection> {
+  busyWindow(): () => void {
+    this.busyWindows += 1;
+    let open = true;
+    return (): void => {
+      if (!open) return;
+      open = false;
+      this.busyWindows -= 1;
+      this.resume();
+    };
+  }
+
+  /**
+   * Collect as collect() does, unless a sync apply is in its busy window, in which case nothing is
+   * decided and undefined is returned. The decision is synchronous, so no window opens before it;
+   * a window that opens while the files are unlinked stops the unlinks, and the rest are finished
+   * once the last window has closed. With `scan`, at most that many indexed blobs are examined,
+   * held ones included, starting after the last blob such a collection or an upload making room
+   * examined; without it, the whole index is examined from the oldest blob.
+   */
+  async collectWhenIdle(
+    options: { readonly limit?: number; readonly scan?: number } = {},
+  ): Promise<ContentCollection | undefined> {
+    collectionBound(options.limit);
+    collectionBound(options.scan);
+    if (this.busyWindows > 0) return undefined;
+    return await this.sweep({
+      limit: options.limit ?? UNBOUNDED,
+      bytes: UNBOUNDED,
+      scan: options.scan,
+      idle: true,
+    });
+  }
+
+  /**
+   * Delete every blob no holder references, or at most `limit` of them. The decision is one
+   * transaction that unindexes the blobs and records their files for unlinking, so a concurrent pin
+   * sees each blob either held or absent, a concurrent upload of the same digest indexes a new file
+   * that is never unlinked, and a crash before the unlinks finish is completed by the next open.
+   * Files an earlier collection or a dropped corrupt blob left recorded are unlinked too; with a
+   * `limit`, at most that many files are unlinked in all and the rest stay recorded.
+   */
+  async collect(options: { readonly limit?: number } = {}): Promise<ContentCollection> {
+    collectionBound(options.limit);
+    return await this.sweep({ limit: options.limit ?? UNBOUNDED, bytes: UNBOUNDED });
+  }
+
+  // Unindex unreferenced blobs within the bounds and unlink their files, then files recorded for
+  // dropping earlier. A sweep with a limit unlinks at most that many files in all, its own first,
+  // so a backlog of recorded files never makes one bounded pass larger than its limit. An upload
+  // making room has no limit on its own files, which its size bounds, and a fixed one on the rest.
+  private async sweep(bounds: SweepBounds): Promise<ContentCollection> {
+    const { limit, bytes, scan, enough, idle } = bounds;
     const doomed = immediate(this.db, () => {
-      const rows = this.db
-        .query<{ namespace: string; size: number; file: string }, []>(
-          `SELECT b.namespace, b.size, b.file FROM content_blobs b
-           WHERE NOT EXISTS (
-             SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
-           )`,
-        )
-        .all();
-      for (const { namespace, file } of rows) {
-        this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
-          namespace,
-          file,
-        ]);
+      const walk = walkUnreferenced(this.db, scan === undefined ? 0 : this.examined, {
+        limit,
+        bytes,
+        scan: scan ?? UNBOUNDED,
+      });
+      if (scan !== undefined) this.examined = walk.last;
+      const rows = enough === true && walk.freed < bytes ? [] : walk.chosen;
+      for (const { id, namespace, file } of rows) {
+        // By row key: no index covers `file`, so a delete by file would scan the namespace.
+        this.db.run("DELETE FROM content_blobs WHERE rowid = ?", [id]);
         this.db.run(
           "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
           [namespace, file],
@@ -596,15 +814,11 @@ export class ClientContentStore {
       }
       return rows;
     });
-    const dropped = this.db
-      .query<{ namespace: string; file: string }, []>(
-        "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'",
-      )
-      .all();
-    await this.unlink(dropped);
-    return {
-      removed: doomed.length,
-      bytes: doomed.reduce((total, { size }) => total + size, 0),
-    };
+    this.indexedBytes -= sizeOf(doomed);
+    const collected = { removed: doomed.length, bytes: sizeOf(doomed) };
+    if (!(await this.unlink(doomed, idle))) return collected;
+    const left = limit === UNBOUNDED ? UNBOUNDED : limit - doomed.length;
+    await this.unlink(this.earlier(bounds.backlog ?? left), idle);
+    return collected;
   }
 }

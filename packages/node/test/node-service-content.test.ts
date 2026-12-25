@@ -1,4 +1,5 @@
 import type { ManifestEntry } from "@cell/contract";
+import type { ContentBlob } from "@cell/executor";
 
 import { SyncPlanResponseSchema } from "@cell/contract";
 import { expect, test } from "bun:test";
@@ -9,7 +10,7 @@ import { join } from "node:path";
 import type { ClientContentStore } from "../src/content-store.js";
 
 import { createNodeService, type NodeService } from "../src/index.js";
-import { contentFixture } from "./content-fixture.js";
+import { blob, contentFixture } from "./content-fixture.js";
 import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, type ServiceConfig } from "./node-service-fixture.js";
@@ -43,12 +44,16 @@ function singleFileArchive(): Uint8Array {
 
 type Service = ServiceConfig & { service: NodeService; [Symbol.asyncDispose](): Promise<void> };
 
-async function service(contentStore?: ClientContentStore): Promise<Service> {
+async function service(
+  contentStore?: ClientContentStore,
+  extra: { readonly contentCollectIntervalS?: number } = {},
+): Promise<Service> {
   const db = temporaryDatabase();
   try {
     const config = configure(db.path);
     const node = await createNodeService({
       ...config.deps,
+      ...extra,
       ...(contentStore === undefined ? {} : { contentStore }),
     });
     return {
@@ -159,4 +164,70 @@ test("a vanished stored blob costs one apply, and the next plan asks for the fil
   const fresh = await plan();
   expect(fresh.need).toEqual(["source"]);
   expect(await apply(fresh.planId, singleFileArchive())).toMatchObject({ sshExit: 0, stderr: "" });
+});
+
+// A 1 s schedule gets a deadline many times its interval, so a slow runner does not miss it.
+async function collected(store: ClientContentStore, wanted: ContentBlob): Promise<boolean> {
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (store.findMissing("client", "check", [wanted]).length > 0) return true;
+    await Bun.sleep(50);
+  }
+  return false;
+}
+
+// Kills: the opt-in schedule never collecting, or collecting a blob a live holder references.
+test(
+  "the opt-in schedule collects unreferenced blobs and keeps held ones",
+  async () => {
+    await using content = await contentFixture();
+    await using f = await service(content.store, { contentCollectIntervalS: 1 });
+    const loose = blob("loose");
+    const held = blob("held");
+    await content.store.upload("client", "check", loose, loose.data);
+    await content.store.upload("client", "check", held, held.data, {
+      holder: "keeper",
+      scope: "lease",
+    });
+    expect(f.service).toBeDefined();
+    expect(await collected(content.store, loose)).toBe(true);
+    expect(content.store.findMissing("client", "check", [held])).toEqual([]);
+  },
+  { timeout: 20_000 },
+);
+
+// Kills: the node collecting on its own without the opt-in.
+test(
+  "without the opt-in the node never collects",
+  async () => {
+    await using content = await contentFixture();
+    await using f = await service(content.store);
+    const loose = blob("loose");
+    await content.store.upload("client", "check", loose, loose.data);
+    await Bun.sleep(1500);
+    expect(f.service).toBeDefined();
+    expect(content.store.findMissing("client", "check", [loose])).toEqual([]);
+  },
+  { timeout: 10_000 },
+);
+
+// The error a node with a zero collection interval fails construction with, if it does.
+async function zeroInterval(contentStore?: ClientContentStore): Promise<unknown> {
+  try {
+    const f = await service(contentStore, { contentCollectIntervalS: 0 });
+    await f[Symbol.asyncDispose]();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
+
+// Kills: validating the collection interval of a node with no content store, so a setting that
+// node never uses fails its construction; or no longer validating it for a node with a store.
+test("a collection interval is validated only for a node with a content store", async () => {
+  await using content = await contentFixture();
+  expect(await zeroInterval(content.store)).toMatchObject({
+    message: "Content collection interval seconds must be a positive safe integer",
+  });
+  expect(await zeroInterval()).toBeUndefined();
 });
