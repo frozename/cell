@@ -6,6 +6,7 @@ import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linu
 import { cleanup, harness, image, limits } from "./harness.js";
 
 const PROBE_EXEC = "cell-probe-boundary";
+const DELEGATED_EXEC = ": cell-probe-delegated";
 
 // Kills: Podman 4.9 mount option ordering or extra options reject a valid unit, or probe skips production isolation checks.
 test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit", async () => {
@@ -197,16 +198,17 @@ test("reports the host ptrace requirement before running the gated probe", async
 
 function isPlacementWrite(argv: readonly string[]): boolean {
   const at = argv.indexOf("cell-cgroup");
-  return at !== -1 && argv.length - at - 1 === 5;
+  return at !== -1 && argv.length - at - 1 === 6;
 }
 
-/** A runner that patches the gated probe's own exec result. */
+/** A runner that patches the result of the gated probe's own exec, or of the exec `mark` names. */
 function probeRun(
   exec: Partial<CommandResult>,
+  mark = PROBE_EXEC,
 ): (request: CommandRequest) => Promise<CommandResult> {
   return async (request) => {
     const result = await runPodmanProcess(request);
-    return request.argv.includes(PROBE_EXEC) ? { ...result, ...exec } : result;
+    return request.argv.includes(mark) ? { ...result, ...exec } : result;
   };
 }
 
@@ -221,6 +223,24 @@ test.each([
     const probe = await state.backend.probe();
     expect(probe.available).toBe(true);
     expect(probe.detail).toContain("gated probe command did not complete");
+  } finally {
+    await cleanup(state.root);
+  }
+});
+
+// Kills: passing the gated probe where the runtime cannot start an exec in a unit whose cgroup the
+// placement delegated: every exec after a lease's first would fail there.
+test.each([
+  ["fails", { code: 126 }],
+  ["times out", { timedOut: true }],
+] as const)("the gated probe fails when an exec after the delegation %s", async (_label, exec) => {
+  const state = await harness({ internals: { run: probeRun(exec, DELEGATED_EXEC) } });
+  try {
+    const probe = await state.backend.probe();
+    expect(probe.available).toBe(true);
+    expect(probe.detail).toContain(
+      "invocation isolation unavailable: exec after cgroup delegation did not complete",
+    );
   } finally {
     await cleanup(state.root);
   }

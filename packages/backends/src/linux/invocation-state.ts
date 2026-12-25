@@ -18,6 +18,8 @@ export interface InvocationPlacement {
   verified: boolean;
   /** The leaf's CPU counter, read once before the leaf can be removed. */
   cpuUsec?: number;
+  /** The leaf's memory peak, read once before the leaf can be removed. */
+  peakBytes?: number;
   reclaiming?: Promise<void>;
 }
 

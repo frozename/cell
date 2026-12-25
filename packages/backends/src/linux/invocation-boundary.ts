@@ -52,6 +52,11 @@ export class InvocationBoundary {
   private readonly management: Management;
   private readonly cgroups: InvocationCgroup;
   private readonly units = new Map<string, Promise<UnitCgroup>>();
+  /**
+   * Per unit, whether a placement write has had its turn at delegating the unit's cgroup. Each
+   * entry settles after the writes before it, so only one delegating write runs at a time.
+   */
+  private readonly delegations = new Map<string, Promise<boolean>>();
   private readonly discoveryMs: number;
 
   constructor(
@@ -119,14 +124,41 @@ export class InvocationBoundary {
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
     placement.root = root;
-    await this.cgroups.place({ ...leaf, root, deadline, clientPid, signal });
+    await this.write(container, signal, { ...leaf, root, deadline, clientPid, signal });
     // A short workload can complete as soon as the write succeeds.
     placement.verified = true;
     assertCurrent();
   }
 
+  /**
+   * Runs the placement write. A delegating write moves every process it finds in the unit cgroup,
+   * which could take another invocation's root back out of the leaf a concurrent write had just
+   * placed it in. So until one write has completed with the delegation in it, a unit's writes run
+   * one at a time; after that they run together and move nothing but their own root.
+   */
+  private async write(
+    container: string,
+    signal: AbortSignal,
+    request: Parameters<InvocationCgroup["place"]>[0],
+  ): Promise<void> {
+    const earlier = this.delegations.get(container) ?? Promise.resolve(false);
+    const own = (async (): Promise<void> => {
+      const delegated = await untilAborted(signal, () => earlier);
+      await this.cgroups.place(delegated ? request : { ...request, delegate: true });
+    })();
+    // A write that fails leaves the turn to the next one, but only once those before it are done.
+    const turn = own.then(
+      () => true,
+      () => earlier,
+    );
+    this.delegations.set(container, turn);
+    await own;
+  }
+
   invalidate(container: string): void {
     this.units.delete(container);
+    // A restarted unit has a new cgroup, which no write has delegated.
+    this.delegations.delete(container);
   }
 
   private unit(container: string): Promise<UnitCgroup> {
@@ -193,29 +225,37 @@ export class InvocationBoundary {
     }
     if ((await this.cgroups.killAndProve({ leaf, deadline })) !== "proven")
       throw new Error("invocation cgroup was not proven empty");
-    await this.recordCpu(placement, deadline);
+    await this.recordUsage(placement, deadline);
     await this.cgroups.remove(leaf, deadline);
     delete placement.leaf;
   }
 
   /**
-   * The CPU seconds the placed invocation's own cgroup counted, read on the host. Zero, the
-   * contract's "unavailable", when the placement was not proven or the counter cannot be read:
-   * the wrapper's own reading is written from inside the unit, so it never stands in.
+   * The CPU seconds and the peak memory, in KiB, that the placed invocation's own cgroup counted,
+   * both read on the host. Each is zero, the contract's "unavailable", when the placement was not
+   * proven or its counter cannot be read: the wrapper's own readings are written from inside the
+   * unit, so they never stand in.
    */
-  async cpuSeconds(placement: InvocationPlacement): Promise<number> {
-    await this.recordCpu(placement, systemClock.now() + STOP_MS);
-    return (placement.cpuUsec ?? 0) / 1_000_000;
+  async usage(placement: InvocationPlacement): Promise<{ cpuS: number; peakRssKiB: number }> {
+    await this.recordUsage(placement, systemClock.now() + STOP_MS);
+    return {
+      cpuS: (placement.cpuUsec ?? 0) / 1_000_000,
+      peakRssKiB: Math.floor((placement.peakBytes ?? 0) / 1024),
+    };
   }
 
-  private async recordCpu(placement: InvocationPlacement, deadline: number): Promise<void> {
+  /** Reads whichever counters are not yet recorded; the files are the host's, so no command runs. */
+  private async recordUsage(placement: InvocationPlacement, deadline: number): Promise<void> {
     const { leaf, verified } = placement;
-    if (placement.cpuUsec !== undefined || !verified || leaf === undefined) return;
-    try {
-      placement.cpuUsec = await this.cgroups.cpuUsec(leaf, deadline);
-    } catch {
-      // An unreadable counter leaves the reading unavailable; it never fails the stop.
-    }
+    if (!verified || leaf === undefined) return;
+    // An unreadable counter leaves its reading unavailable; it never fails the stop.
+    const unavailable = (): undefined => undefined;
+    const [cpuUsec, peakBytes] = await Promise.all([
+      placement.cpuUsec ?? this.cgroups.cpuUsec(leaf, deadline).catch(unavailable),
+      placement.peakBytes ?? this.cgroups.memoryPeakBytes(leaf, deadline).catch(unavailable),
+    ]);
+    if (cpuUsec !== undefined) placement.cpuUsec = cpuUsec;
+    if (peakBytes !== undefined) placement.peakBytes = peakBytes;
   }
 
   /**
@@ -289,7 +329,8 @@ export class InvocationBoundary {
   }
 }
 
-// Only race read-only discovery: stop must still wait for a placement write that has started.
+// Only race what precedes the write, which is read-only discovery and the wait for the unit's
+// delegation turn: stop must still wait for a placement write that has started.
 async function untilAborted<T>(signal: AbortSignal, read: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
   const abort = Promise.withResolvers<never>();

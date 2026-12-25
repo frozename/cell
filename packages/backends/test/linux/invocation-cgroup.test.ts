@@ -175,12 +175,13 @@ test("remove requires a successful rmdir", async () => {
   expect(requests[0]?.argv.slice(-3)).toEqual(['rmdir -- "$1"', "cell-cgroup", leafPath]);
 });
 
-// Kills: interpolating a cgroup path or PID into shell text or dropping Podman's storage flags.
+// Kills: interpolating a cgroup path or PID into shell text, dropping Podman's storage flags, or
+// delegating the unit in a write that was not given the turn to.
 test("unshare receives the path and PID only as positional arguments", async () => {
   const { boundary, files, requests, onCommand } = fixture();
   proc(files, rootPid, 1);
   onCommand.run = ({ argv }): CommandResult => {
-    if (argv.at(-4) === String(rootPid)) proc(files, rootPid, 1, leafGroup);
+    if (argv.at(-5) === String(rootPid)) proc(files, rootPid, 1, leafGroup);
     return commandResult();
   };
   await boundary.place(placeArgs);
@@ -199,11 +200,14 @@ test("unshare receives the path and PID only as positional arguments", async () 
   const argv = requests[0]?.argv;
   expect(argv?.slice(0, prefix.length)).toEqual(prefix);
   expect(argv?.[prefix.length]).not.toContain(leafPath);
-  expect(argv?.slice(-6)).toEqual(["cell-cgroup", leafPath, String(rootPid), "123", "", group]);
+  const positional = ["cell-cgroup", leafPath, String(rootPid), "123", "", group];
+  expect(argv?.slice(-7)).toEqual([...positional, ""]);
+  await boundary.place({ ...placeArgs, delegate: true });
+  expect(requests[1]?.argv.slice(-7)).toEqual([...positional, "1"]);
   expect(await boundary.place({ ...placeArgs, leafName: "../outside" }).catch(String)).toMatch(
     /invalid .*leaf/,
   );
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
 });
 
 // Kills: accepting a targeted proof without the current host ptrace policy.
@@ -427,7 +431,7 @@ test.each([
       await writeFile(join(base, "cgroup.subtree_control"), "memory\n");
       const shell = Bun.spawn(["/bin/sh", "-c", script, "cell-cgroup", base], { stderr: "ignore" });
       expect((await shell.exited) === 0).toBe(cleared);
-      expect(await readdir(base)).toEqual(
+      expect((await readdir(base)).sort()).toEqual(
         busy ? ["cgroup.subtree_control", "invoke-b"] : ["cgroup.subtree_control"],
       );
       expect(await Bun.file(join(base, "cgroup.subtree_control")).text()).toBe("-memory");

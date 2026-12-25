@@ -19,6 +19,8 @@ const root: Root = { pid: 4242, startTime: "77" };
 class FakeCgroups extends InvocationCgroup {
   readonly calls = { find: 0, kill: 0, place: 0, ptrace: 0, reclaim: 0, resolve: 0 };
   readonly removed: Leaf[] = [];
+  /** Whether each placement write, in the order they started, was told to delegate the unit. */
+  readonly delegated: boolean[] = [];
   readonly stoppedUnits: Unit[] = [];
   /** Answers each exec root search in turn; the last answer repeats. */
   roots: (Root | undefined)[] = [root];
@@ -48,6 +50,7 @@ class FakeCgroups extends InvocationCgroup {
 
   override async place(leaf: Parameters<InvocationCgroup["place"]>[0]): Promise<Leaf> {
     this.calls.place += 1;
+    this.delegated.push(leaf.delegate === true);
     this.writeDeadline = leaf.deadline;
     await this.onPlace();
     return { unitCgroup: leaf.unitCgroup, leafName: leaf.leafName };
@@ -571,4 +574,73 @@ test("clearing after a reap removes each stopped unit once and forgets every lea
     undefined,
     undefined,
   ]);
+});
+
+// Kills: delegating the unit in every placement write, or in none of them.
+test("only a unit's first placement write delegates its cgroup", async () => {
+  const { boundary, cgroups } = setup();
+  await boundary.place(placeArgs(placement()));
+  await boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  expect(cgroups.delegated).toEqual([true, false]);
+});
+
+// Kills: starting a second write while the delegating one still moves the unit's processes, which
+// can take the second write's root back out of the leaf it was just placed in.
+test("a placement write waits for the delegating write before it", async () => {
+  const { boundary, cgroups } = setup();
+  const delegating = Promise.withResolvers<undefined>();
+  cgroups.onPlace = async (): Promise<void> => {
+    await delegating.promise;
+  };
+  const first = boundary.place(placeArgs(placement()));
+  const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  expect(await settledWithin(second, 50)).toBe(false);
+  expect(cgroups.calls.place).toBe(1);
+  delegating.resolve(undefined);
+  await Promise.all([first, second]);
+  expect(cgroups.delegated).toEqual([true, false]);
+});
+
+// Kills: counting a failed delegating write as done, which leaves the unit undelegated and its
+// leaves without a memory counter until the unit restarts.
+test("a failed delegating write leaves the turn to the next write", async () => {
+  const { boundary, cgroups } = setup();
+  cgroups.onPlace = (): Promise<void> => Promise.reject(new Error("write refused"));
+  expect(await placeFailure(boundary.place(placeArgs(placement())))).toBe("write refused");
+  cgroups.onPlace = (): Promise<void> => Promise.resolve();
+  await boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  await boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(cgroups.delegated).toEqual([true, true, false]);
+});
+
+// Kills: keeping a unit's delegation record across a restart. The restarted unit has a new cgroup,
+// so its first write must delegate again.
+test("the first placement write after a unit is invalidated delegates again", async () => {
+  const { boundary, cgroups } = setup();
+  await boundary.place(placeArgs(placement()));
+  boundary.invalidate("unit");
+  await boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+  expect(cgroups.delegated).toEqual([true, true]);
+});
+
+// Kills: a write cancelled while it waits passing the turn on at once, so the next write starts
+// beside the delegating one, or running its own write after the cancellation.
+test("a write cancelled while it waits neither runs nor releases the turn early", async () => {
+  const { boundary, cgroups } = setup();
+  const delegating = Promise.withResolvers<undefined>();
+  cgroups.onPlace = async (): Promise<void> => {
+    await delegating.promise;
+  };
+  const first = boundary.place(placeArgs(placement()));
+  const waiting = placement({ leafName: "inv-waiting" });
+  const cancelled = boundary.place(placeArgs(waiting));
+  expect(await settledWithin(cancelled, 20)).toBe(false);
+  waiting.cancellation.abort();
+  expect(await placeFailure(cancelled)).toBe("invocation discovery cancelled");
+  const third = boundary.place(placeArgs(placement({ leafName: "inv-third" })));
+  expect(await settledWithin(third, 50)).toBe(false);
+  expect(cgroups.calls.place).toBe(1);
+  delegating.resolve(undefined);
+  await Promise.all([first, third]);
+  expect(cgroups.delegated).toEqual([true, false]);
 });

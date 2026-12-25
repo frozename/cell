@@ -327,17 +327,17 @@ export class LinuxExecutions {
   }
 
   /**
-   * A gated invocation's CPU comes from its own cgroup, read before its leaf is reclaimed; only an
-   * ungated one keeps the wrapper's reading. The wrapper's memory peak stays: the unit's own
-   * processes keep the memory controller out of its leaves.
+   * A gated invocation's CPU and memory peak come from its own cgroup, read before its leaf is
+   * reclaimed. An ungated one has no cgroup of its own and keeps the wrapper's readings, which
+   * cover the whole unit and which sandboxed code can forge.
    */
-  private async metered<T extends { readonly cpuS: number }>(
+  private async metered<T extends { readonly cpuS: number; readonly peakRssKiB: number }>(
     invocation: InvocationState,
     result: T,
   ): Promise<T> {
     const { placement } = invocation;
     if (placement === undefined) return result;
-    return { ...result, cpuS: await this.deps.invocationBoundary.cpuSeconds(placement) };
+    return { ...result, ...(await this.deps.invocationBoundary.usage(placement)) };
   }
 
   /**

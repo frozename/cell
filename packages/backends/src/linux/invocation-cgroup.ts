@@ -41,10 +41,13 @@ const CGROUP_ROOT = "/sys/fs/cgroup";
 const MANAGEMENT_MS = 3_000;
 const POLL_MS = 25;
 const YAMA_SCOPE = "/proc/sys/kernel/yama/ptrace_scope";
+/** The child of a delegated unit cgroup that holds the unit's own processes, beside its leaves. */
+const UNIT_HOME = "cell-unit";
 const PLACE = [
   "set -f",
-  "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5",
+  "leaf=$1; pid=$2; expected=$3; client=$4; unit=$5; delegate=$6",
   "leaf_group=${leaf#/sys/fs/cgroup}",
+  `unit_path=/sys/fs/cgroup$unit; home_group=$unit/${UNIT_HOME}; home=/sys/fs/cgroup$home_group`,
   // Each refusal names its step from a fixed set, so a failure explains itself without values.
   'fail() { echo "cell-cgroup: $1" >&2; exit 1; }',
   'start_time() { stat=$(cat "/proc/$1/stat") || return 1; set -- ${stat##*) }; printf "%s" "${20}"; }',
@@ -56,18 +59,30 @@ const PLACE = [
   // in the unit until it is a zombie. A gate sleep exits every 10 ms, and under load that window is
   // wide enough to be seen. A process in any other state must be in the leaf.
   'gone() { stat=$(cat "/proc/$1/stat" 2>/dev/null) || { [ ! -d "/proc/$1" ]; return; }; set -- ${stat##*) }; [ "$1" = Z ] || [ "$1" = X ] && return 0; case $7 in ""|*[!0-9]*) return 1 ;; esac; [ $(($7 & 4)) -ne 0 ]; }',
+  // The unit's own processes are in the unit cgroup or, once it is delegated, in its home.
+  'in_unit() { [ "$current" = "0::$unit" ] || [ "$current" = "0::$home_group" ]; }',
+  'has_memory() { IFS= read -r controllers 2>/dev/null < "$unit_path/$1" || return 1; case " $controllers " in *" memory "*) return 0 ;; esac; return 1; }',
+  // cgroup v2 gives a cgroup's children the memory controller only while the cgroup holds no
+  // process of its own, so the unit's processes move to a home beside the leaves first. A process
+  // that joins the unit meanwhile makes the kernel refuse the controller and is moved on the next
+  // try. The runtime starts later execs in the home, where it then finds the unit's init.
+  'delegate_unit() { has_memory cgroup.subtree_control && return 0; has_memory cgroup.controllers || return 1; mkdir -- "$home" 2>/dev/null || [ -d "$home" ] || return 1; tries=0; while :; do for member in $(cat "$unit_path/cgroup.procs" 2>/dev/null); do read_group "$member" 2>/dev/null && [ "$current" = "0::$unit" ] || continue; printf "%s\\n" "$member" > "$home/cgroup.procs" 2>/dev/null || :; done; printf "+memory" > "$unit_path/cgroup.subtree_control" 2>/dev/null && return 0; tries=$((tries+1)); [ "$tries" -lt 50 ] || return 1; sleep 0.01; done; }',
+  // A unit that cannot be delegated still isolates and stops the invocation: only the leaf's
+  // memory reading is lost.
+  '[ -z "$delegate" ] || delegate_unit || :',
   'mkdir -- "$leaf" || fail "leaf: create failed"',
-  'read_group "$pid" && [ "$current" = "0::$unit" ] || fail "root: not in the unit cgroup"',
+  'read_group "$pid" && in_unit || fail "root: not in the unit cgroup"',
+  "origin=${current#0::}",
   '[ -z "$client" ] || kill -0 "$client" 2>/dev/null || fail "client: exited"',
   '[ "$(start_time "$pid")" = "$expected" ] || fail "root: start time changed"',
   // The root can exit as soon as it has moved, so record its helpers first.
   'read_children || fail "root: children unreadable"; helpers=$children',
   'printf "%s\\n" "$pid" > "$leaf/cgroup.procs" || fail "root: move failed"',
   'observed=$(start_time "$pid" 2>/dev/null) || { [ ! -d "/proc/$pid" ] || fail "root: identity unreadable after the move"; }',
-  'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$unit/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
+  'if [ -n "$observed" ] && [ "$observed" != "$expected" ]; then if read_group "$pid" 2>/dev/null && [ "$current" = "0::$leaf_group" ]; then printf "%s\\n" "$pid" > "/sys/fs/cgroup$origin/cgroup.procs"; fi; fail "root: replaced after the move"; fi',
   // Once the root has moved, any newly forked helper inherits the leaf.
   'read_children || fail "root: children unreadable"',
-  'for child in $helpers $children; do gone "$child" && continue; if ! read_group "$child" 2>/dev/null; then gone "$child" || fail "helper: cgroup unreadable"; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; [ "$current" = "0::$unit" ] || fail "helper: outside the unit cgroup"; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || gone "$child" || fail "helper: move failed"; done',
+  'for child in $helpers $children; do gone "$child" && continue; if ! read_group "$child" 2>/dev/null; then gone "$child" || fail "helper: cgroup unreadable"; continue; fi; [ "$current" != "0::$leaf_group" ] || continue; in_unit || fail "helper: outside the unit cgroup"; printf "%s\\n" "$child" > "$leaf/cgroup.procs" || gone "$child" || fail "helper: move failed"; done',
   'read_children || fail "root: children unreadable"',
   'for child in $helpers $children; do gone "$child" && continue; if read_group "$child" 2>/dev/null; then [ "$current" = "0::$leaf_group" ] || gone "$child" || fail "helper: not in the leaf"; else gone "$child" || fail "helper: cgroup unreadable"; fi; done',
 ].join("; ");
@@ -115,10 +130,18 @@ const SIGNAL_NAMES: Readonly<Record<string, string>> = {
   SIGKILL: "KILL",
 };
 const REMOVE = 'rmdir -- "$1"';
-// Relative names keep thousands of leaves within one command's argument limit.
+// Relative names keep thousands of leaves within one command's argument limit. A cgroup that still
+// enables a controller for its children accepts no process, so one that outlived the stop would
+// refuse the unit's next start: the controller is dropped before the leaves and the home go.
 // `exec` makes the tracked process the one that removes them.
-const REMOVE_ALL =
-  'cd -- "$1" || exit 1; set -- invoke-*; [ "$1" != "invoke-*" ] || exit 0; exec rmdir -- "$@"';
+const REMOVE_ALL = [
+  'cd -- "$1" || exit 1',
+  'printf "%s" "-memory" > cgroup.subtree_control || exit 1',
+  'set -- invoke-*; [ "$1" != "invoke-*" ] || shift',
+  `[ ! -d ${UNIT_HOME} ] || set -- "$@" ${UNIT_HOME}`,
+  '[ "$#" -gt 0 ] || exit 0',
+  'exec rmdir -- "$@"',
+].join("; ");
 
 function containerIdValid(id: string): boolean {
   return /^[0-9a-f]{64}$/.test(id);
@@ -224,14 +247,15 @@ function parseStat(pid: number, text: string): ExecRoot {
   return { pid, startTime };
 }
 
+function counter(value: string | undefined, record: string): number {
+  const count = value !== undefined && /^\d{1,20}$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(count)) throw new Error(`invalid cgroup ${record} record`);
+  return count;
+}
+
 function usageUsec(text: string): number {
   const rows = text.split("\n").filter((row) => row.startsWith("usage_usec "));
-  const value = rows.length === 1 ? rows[0]?.slice("usage_usec ".length) : undefined;
-  if (value === undefined || !/^\d{1,20}$/.test(value))
-    throw new Error("invalid cgroup CPU record");
-  const usec = Number(value);
-  if (!Number.isSafeInteger(usec)) throw new Error("invalid cgroup CPU record");
-  return usec;
+  return counter(rows.length === 1 ? rows[0]?.slice("usage_usec ".length) : undefined, "CPU");
 }
 
 function populated(text: string): boolean {
@@ -263,7 +287,9 @@ export class InvocationCgroup {
 
   async resolveUnitCgroup(pid: number, containerId: string): Promise<UnitCgroup> {
     if (!pidValid(pid)) throw new Error("invalid unit PID");
-    const group = await this.processCgroup(pid);
+    const own = await this.processCgroup(pid);
+    // The init of a delegated unit lives in the unit's home, one level below the unit cgroup.
+    const group = own.endsWith(`/${UNIT_HOME}`) ? own.slice(0, -UNIT_HOME.length - 1) : own;
     validateUnitGroup(group, containerId);
     return { path: `${CGROUP_ROOT}${group}`, containerId };
   }
@@ -291,6 +317,9 @@ export class InvocationCgroup {
   /**
    * On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit.
    * `signal` only prevents a write that has not started; a started write runs to its deadline.
+   * With `delegate`, the write first moves the unit's own processes to the unit's home and enables
+   * the memory controller for its leaves. That move takes every process it finds in the unit
+   * cgroup, so the caller must run no other placement write on the unit meanwhile.
    */
   async place({
     unitCgroup,
@@ -298,11 +327,13 @@ export class InvocationCgroup {
     root,
     clientPid,
     signal,
+    delegate,
     deadline = this.clock.now() + MANAGEMENT_MS,
   }: InvocationLeaf & {
     root: ExecRoot;
     clientPid?: number;
     signal?: AbortSignal;
+    delegate?: boolean;
     deadline?: number;
   }): Promise<InvocationLeaf> {
     const leaf = { unitCgroup, leafName };
@@ -323,6 +354,7 @@ export class InvocationCgroup {
         root.startTime,
         clientPid === undefined ? "" : String(clientPid),
         unitCgroup.path.slice(CGROUP_ROOT.length),
+        delegate === true ? "1" : "",
       );
       await this.byDeadline(deadline, () => this.verifyPlacement(root, path));
       return leaf;
@@ -441,6 +473,20 @@ export class InvocationCgroup {
     return await this.byDeadline(deadline, async () =>
       usageUsec(await this.readText(`${path}/cpu.stat`)),
     );
+  }
+
+  /**
+   * The most memory the kernel had charged to the leaf at once, in bytes. Like the CPU counter it
+   * is read on the host and covers only the invocation's own processes. The leaf is new for each
+   * invocation, so the peak needs no reset. The read fails where the leaf has no `memory.peak`: on
+   * a kernel before 5.19, or in a unit whose cgroup could not be delegated.
+   */
+  async memoryPeakBytes(leaf: InvocationLeaf, deadline: number): Promise<number> {
+    const path = leafPath(leaf);
+    return await this.byDeadline(deadline, async () => {
+      const text = await this.readText(`${path}/memory.peak`);
+      return counter(text.endsWith("\n") ? text.slice(0, -1) : text, "memory");
+    });
   }
 
   async remove(leaf: InvocationLeaf, deadline = this.clock.now() + MANAGEMENT_MS): Promise<void> {

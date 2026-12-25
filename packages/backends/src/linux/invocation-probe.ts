@@ -13,7 +13,15 @@ interface ProbeCommands {
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 }
 
-/** Run a harmless command behind the production gate, then prove and remove its leaf. */
+/** Names the probe's second exec in its argv; the shell's `:` ignores it. */
+const DELEGATED_EXEC = ": cell-probe-delegated";
+
+/**
+ * Run a harmless command behind the production gate, then prove and remove its leaf. The placement
+ * delegates the unit's cgroup, which then accepts no process of its own, so a second exec shows
+ * that the runtime still starts one there: a runtime that cannot would fail every exec after a
+ * lease's first.
+ */
 export async function probeInvocationBoundary(
   commands: ProbeCommands,
   boundary: InvocationBoundary,
@@ -71,6 +79,11 @@ export async function probeInvocationBoundary(
     )
       return "gated probe command did not complete";
     await boundary.stop(placement);
+    const later = await commands.run({
+      ...commands.base(["exec", "--user=1000:1000", container, "/bin/sh", "-c", DELEGATED_EXEC]),
+      timeoutMs: 6_000,
+    });
+    if (later.timedOut || later.code !== 0) return "exec after cgroup delegation did not complete";
     return undefined;
   } catch (error) {
     if (!(error instanceof Error)) return "gated probe failed";
