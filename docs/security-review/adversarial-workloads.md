@@ -22,9 +22,9 @@ unit is restarted when an exec ends, which discards the counters. If the unit do
 kill, the second exec fails and so does the case.
 
 The limit witness is `memory.events.oom` greater than zero or `memory.peak` within 16 MiB of the
-limit. A case where neither can be read fails, as does one where a value that can be read shows no
-limit hit. `memory.events.max` is diagnostic only because a real OOM kill can leave it zero; a missing
-or zero `oom_kill` always fails closed.
+limit. The case fails unless at least one readable value witnesses the limit, so it also fails when
+neither can be read. `memory.events.max` is diagnostic only because a real OOM kill can leave it zero;
+a missing or zero `oom_kill` always fails closed.
 
 The case prints its sanitized summary as `memory-exhaust evidence:` on a pass as well as on a
 failure. `stage` says how far the run got:

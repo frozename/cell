@@ -51,9 +51,10 @@ export const MEMORY_EXHAUST_SCRIPT = [
 ].join("\n");
 
 /*
- * Runs as a second exec in the same unit once the allocator's exec has ended, so no process that
- * was there for the kill has to survive it. The counters are the unit cgroup's own and last as long
- * as the unit does. The wait is bounded: a killed process may take a moment to disappear.
+ * Runs as a second exec in the same unit once the allocator's exec has ended, so no process of that
+ * first exec has to survive the kill. The unit does have to: its init and its `sleep` must live on,
+ * because the counters are the unit cgroup's own and last only as long as the unit does. The wait is
+ * bounded: a killed process may take a moment to disappear.
  */
 export const MEMORY_EVIDENCE_SCRIPT = [
   "allocator=",
