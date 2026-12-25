@@ -22,6 +22,7 @@ import {
   sha256Hex,
   uniqueBlobs,
 } from "./content-refusal.js";
+import { UNBOUNDED, walkUnreferenced } from "./content-walk.js";
 import { immediate } from "./lease-transactions.js";
 
 /** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
@@ -80,8 +81,12 @@ function claimRoot(root: string): Database {
   }
 }
 
-/** SQLite's LIMIT for no limit. */
-const UNBOUNDED = -1;
+/**
+ * An upload that does not fit under the cap examines at most this many indexed blobs, plus one for
+ * each ROOM_SCAN_BYTES of its own size, so the work it adds stays in proportion to the upload.
+ */
+const ROOM_SCAN = 1024;
+const ROOM_SCAN_BYTES = 1024;
 
 /** The most files a deferred unlink pass takes in one step before it yields to the event loop. */
 const DEFERRED_UNLINK_STEP = 64;
@@ -101,17 +106,21 @@ interface SweepBounds {
   readonly limit: number;
   /** Stop at the first blob that brings the bytes freed to at least this many. */
   readonly bytes: number;
+  /**
+   * Examine at most this many indexed blobs, starting after the last one such a sweep examined.
+   * Without it the sweep examines the whole index from the oldest blob.
+   */
+  readonly scan?: number | undefined;
   /** Unindex nothing unless the blobs chosen free at least `bytes`, decided in one transaction. */
   readonly enough?: boolean;
   /** Leave the unlinks recorded while a sync apply is in its busy window. */
   readonly idle?: boolean;
 }
 
-function collectionLimit(limit: number | undefined): number {
-  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
-    throw new RangeError("Content collection limit must be a positive safe integer");
+function collectionBound(bound: number | undefined): void {
+  if (bound !== undefined && (!Number.isSafeInteger(bound) || bound <= 0)) {
+    throw new RangeError("Content collection limit and scan must be positive safe integers");
   }
-  return limit ?? UNBOUNDED;
 }
 
 function sizeOf(rows: readonly { readonly size: number }[]): number {
@@ -143,6 +152,9 @@ export class ClientContentStore {
   // no window is open. Only one pass runs at a time.
   private deferred = false;
   private finishing = false;
+  // The row key of the last blob a scan-bounded sweep examined. The next one starts after it, so
+  // blobs that are held are passed over once a turn of the index, not once a sweep.
+  private examined = 0;
   // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
   // once at open and kept in step with every committed insert and delete.
   private indexedBytes: number;
@@ -429,19 +441,24 @@ export class ClientContentStore {
 
   // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
   // another, so an upload that still does not fit is refused instead. Only as many bytes as the
-  // upload lacks are collected, so an upload during another lease's busy window adds collection
-  // work in proportion to its own size, never a sweep of the whole root. When every unreferenced
-  // blob together would still leave it short, nothing is collected: an upload the cap can never
-  // fit must not empty every client's cache on each attempt. The files are unlinked before the
+  // upload lacks are collected, and the upload examines a bounded run of the index to find them,
+  // so an upload during another lease's busy window adds work in proportion to its own size, never
+  // a read of the whole index. When the unreferenced blobs in that run would still leave it short,
+  // nothing is collected: an upload the cap cannot fit must not empty every client's cache on each
+  // attempt. The next upload examines the blobs after that run. The files are unlinked before the
   // upload is written, unless a busy window is open: then they wait for the last window to close.
   private async makeRoom(size: number): Promise<void> {
     if (this.maxBytes === undefined || this.fits(size)) return;
-    await this.sweep({
-      limit: UNBOUNDED,
-      bytes: this.indexedBytes + size - this.maxBytes,
-      enough: true,
-      idle: true,
-    });
+    // An upload larger than the cap can never fit, so it examines nothing.
+    if (size <= this.maxBytes) {
+      await this.sweep({
+        limit: UNBOUNDED,
+        bytes: this.indexedBytes + size - this.maxBytes,
+        scan: ROOM_SCAN + Math.ceil(size / ROOM_SCAN_BYTES),
+        enough: true,
+        idle: true,
+      });
+    }
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
   }
 
@@ -704,14 +721,22 @@ export class ClientContentStore {
    * Collect as collect() does, unless a sync apply is in its busy window, in which case nothing is
    * decided and undefined is returned. The decision is synchronous, so no window opens before it;
    * a window that opens while the files are unlinked stops the unlinks, and the rest are finished
-   * once the last window has closed.
+   * once the last window has closed. With `scan`, at most that many indexed blobs are examined,
+   * held ones included, starting after the last blob such a collection or an upload making room
+   * examined; without it, the whole index is examined from the oldest blob.
    */
   async collectWhenIdle(
-    options: { readonly limit?: number } = {},
+    options: { readonly limit?: number; readonly scan?: number } = {},
   ): Promise<ContentCollection | undefined> {
-    const limit = collectionLimit(options.limit);
+    collectionBound(options.limit);
+    collectionBound(options.scan);
     if (this.busyWindows > 0) return undefined;
-    return await this.sweep({ limit, bytes: Number.MAX_SAFE_INTEGER, idle: true });
+    return await this.sweep({
+      limit: options.limit ?? UNBOUNDED,
+      bytes: UNBOUNDED,
+      scan: options.scan,
+      idle: true,
+    });
   }
 
   /**
@@ -723,28 +748,28 @@ export class ClientContentStore {
    * `limit`, at most that many files are unlinked in all and the rest stay recorded.
    */
   async collect(options: { readonly limit?: number } = {}): Promise<ContentCollection> {
-    const limit = collectionLimit(options.limit);
-    return await this.sweep({ limit, bytes: Number.MAX_SAFE_INTEGER });
+    collectionBound(options.limit);
+    return await this.sweep({ limit: options.limit ?? UNBOUNDED, bytes: UNBOUNDED });
   }
 
   // Unindex unreferenced blobs within the bounds and unlink their files, then files recorded for
   // dropping earlier. A sweep with a limit unlinks at most that many files in all, its own first,
   // so a backlog of recorded files never makes one bounded pass larger than its limit.
-  private async sweep({ limit, bytes, enough, idle }: SweepBounds): Promise<ContentCollection> {
+  private async sweep({
+    limit,
+    bytes,
+    scan,
+    enough,
+    idle,
+  }: SweepBounds): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
-      const chosen = this.db
-        .query<{ id: number; namespace: string; size: number; file: string }, [number, number]>(
-          `SELECT id, namespace, size, file FROM (
-             SELECT b.rowid AS id, b.namespace, b.size, b.file,
-               SUM(b.size) OVER (ORDER BY b.rowid) AS freed
-             FROM content_blobs b
-             WHERE NOT EXISTS (
-               SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
-             )
-           ) WHERE freed - size < ? LIMIT ?`,
-        )
-        .all(bytes, limit);
-      const rows = enough === true && sizeOf(chosen) < bytes ? [] : chosen;
+      const walk = walkUnreferenced(this.db, scan === undefined ? 0 : this.examined, {
+        limit,
+        bytes,
+        scan: scan ?? UNBOUNDED,
+      });
+      if (scan !== undefined) this.examined = walk.last;
+      const rows = enough === true && walk.freed < bytes ? [] : walk.chosen;
       for (const { id, namespace, file } of rows) {
         // By row key: no index covers `file`, so a delete by file would scan the namespace.
         this.db.run("DELETE FROM content_blobs WHERE rowid = ?", [id]);

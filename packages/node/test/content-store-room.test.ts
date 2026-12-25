@@ -44,3 +44,16 @@ test("an idle collection with a scan examines that many blobs and the next conti
   });
   expect(f.store.findMissing("client-a", "check", [alpha, bravo])).toEqual([]);
 });
+
+// Kills: one fixed examination budget whatever the upload's size, so a large file that needs many
+// small blobs evicted, or lies behind a few more held ones, is never stored in a full root.
+test("a larger over-cap upload may examine more of the index", async () => {
+  const stored = blob("s".repeat(7 * 1024));
+  const larger = blob("l".repeat(7 * 1024));
+  await using f = await contentFixture({}, { maxBytes: 1030 + stored.size });
+  const run = await seedIndex(f, 1030, 1);
+  expect(f.store.pin("client-a", "check", run, holder("run")).size).toBe(1030);
+  await f.store.upload("client-a", "check", stored, stored.data);
+  expect(await f.store.upload("client-a", "check", larger, larger.data)).toBe("stored");
+  expect(f.store.findMissing("client-a", "check", [stored])).toHaveLength(1);
+});

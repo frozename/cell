@@ -8,6 +8,12 @@ import { MAX_CONTENT_COLLECT_INTERVAL_S } from "./content-config.js";
  */
 export const CONTENT_COLLECTION_BATCH = 256;
 
+/**
+ * The most indexed blobs one scheduled pass examines, held ones included. The next pass starts
+ * after them, so a long run of held blobs costs a pass its turn and never a read of the whole index.
+ */
+export const CONTENT_COLLECTION_SCAN = 4096;
+
 export interface ContentCollectionSchedule {
   /** Resolves once no pass is running; after the signal aborts, no new pass starts. */
   settled(): Promise<void>;
@@ -38,7 +44,10 @@ export function scheduleContentCollection(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pass = async (): Promise<void> => {
     try {
-      await store.collectWhenIdle({ limit: CONTENT_COLLECTION_BATCH });
+      await store.collectWhenIdle({
+        limit: CONTENT_COLLECTION_BATCH,
+        scan: CONTENT_COLLECTION_SCAN,
+      });
     } catch {
       // A fixed line: the error's message can carry store-root paths.
       console.error("Content collection pass failed");
