@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import type { ClientContentStore } from "../src/content-store.js";
 
@@ -84,4 +84,21 @@ test("an idle collection stops unlinking once a busy window opens", async () => 
   watched.closeWindow?.();
   await f.store.collectWhenIdle();
   expect(f.blobFiles()).toEqual([]);
+});
+
+// Kills: skipping the blobs the cap refuses without a trace, so an operator cannot tell that a
+// cap too small for the uploads is keeping files out of the store; or logging a line per blob or
+// one that names a digest.
+test("an ingest the cap refused blobs of logs one line with the counts", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  const lease = leaseContentStore(f.store, "client-a", "check", "lease-1");
+  const log = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    await lease.ingest([alpha]);
+    expect(log.mock.calls).toEqual([]);
+    await lease.ingest([blob("a blob larger than the cap"), bravo, blob("another one too large")]);
+    expect(log.mock.calls).toEqual([["Content store cap refused 2 of 3 uploaded blobs"]]);
+  } finally {
+    log.mockRestore();
+  }
 });
