@@ -1,7 +1,25 @@
-import type { SyncOutResponse, WriteBackRefusal } from "@cell/contract";
+import {
+  LeaseIdSchema,
+  MAX_TRANSFER_BYTES,
+  type SyncOutResponse,
+  type WriteBackRefusal,
+} from "@cell/contract";
+import { posix } from "node:path";
 
 import type { ClientFileSystem } from "./client-filesystem.js";
-import type { WriteBackRejectionReason } from "./write-back-policy.js";
+
+import { absolutePath } from "./client-state.js";
+import {
+  checkContent,
+  commitTree,
+  linkTarget,
+  parseTree,
+  reject,
+  type Tree,
+  TreePolicy,
+  WriteBackRejection,
+  type WriteBackRejectionReason,
+} from "./write-back-policy.js";
 
 export type { WriteBackRejectionReason } from "./write-back-policy.js";
 
@@ -27,7 +45,300 @@ export type WriteBackResult =
   /** This client refused the node's reply. No ref was created. */
   | { readonly outcome: "rejected"; readonly reason: WriteBackRejectionReason };
 
-/** Not implemented yet: every reply is rejected. */
-export function applyWriteBack(_input: WriteBackInput): Promise<WriteBackResult> {
-  return Promise.resolve({ outcome: "rejected", reason: "unsupported-format" });
+type BundleReply = Extract<SyncOutResponse, { format: "git-bundle" }>;
+type GitInput = Uint8Array<ArrayBuffer> | Blob;
+type Git = (args: readonly string[], stdin?: GitInput) => Promise<GitReply>;
+type GitReply = { readonly exit: number; readonly stdout: Uint8Array };
+type ObjectInfo = { readonly oid: string; readonly type: string; readonly size: number };
+
+const LF = 0x0a;
+const MAX_HEADER_BYTES = 65_536;
+const MAX_PACK_OBJECTS = 1_000_000;
+/** Object bytes requested from one `cat-file`, so a large tree is never held in memory whole. */
+const READ_BATCH_BYTES = 32 * 1024 * 1024;
+
+const environment = {
+  LC_ALL: "C",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_ATTR_NOSYSTEM: "1",
+  // The policy walk must see the objects the ref will name, not a local substitute for them.
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_GRAFT_FILE: "/dev/null",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_TERMINAL_PROMPT: "0",
+};
+
+const configuration = [
+  "core.hooksPath=/dev/null",
+  "core.fsmonitor=false",
+  "core.commitGraph=false",
+  "core.logAllRefUpdates=false",
+].flatMap((setting) => ["-c", setting]);
+
+function hardenedGit(git: string, root: string): Git {
+  return async (args, stdin) => {
+    const child = Bun.spawn({
+      cmd: [
+        git,
+        "--git-dir",
+        posix.join(root, ".git"),
+        "--work-tree",
+        root,
+        ...configuration,
+        ...args,
+      ],
+      cwd: root,
+      env: { ...environment, GIT_CEILING_DIRECTORIES: root },
+      stdin: stdin ?? "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const [exit, stdout] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).arrayBuffer(),
+    ]);
+    return { exit, stdout: new Uint8Array(stdout) };
+  };
+}
+
+function text(reply: GitReply): string {
+  return Buffer.from(reply.stdout).toString("utf8");
+}
+
+async function verified(git: Git, args: readonly string[], stdin?: GitInput): Promise<GitReply> {
+  const reply = await git(args, stdin);
+  if (reply.exit !== 0) reject("integrity");
+  return reply;
+}
+
+/**
+ * The only ref a bundle may advertise, and the only ref a write-back creates. The contract's lease
+ * id grammar admits `/`, `..` and other characters that would leave or nest the namespace, so the
+ * id must also be a single safe ref component.
+ */
+function quarantineRef(leaseId: string): string {
+  if (
+    !LeaseIdSchema.safeParse(leaseId).success ||
+    !/^[\w.-]+$/.test(leaseId) ||
+    /^\.|\.\.|\.$|\.lock$/i.test(leaseId)
+  ) {
+    reject("lease-id");
+  }
+  return "refs/cell/out/" + leaseId;
+}
+
+function headerLines(body: Uint8Array): { lines: string[]; end: number } {
+  const lines: string[] = [];
+  let start = 0;
+  for (;;) {
+    const newline = body.indexOf(LF, start);
+    if (newline === -1 || newline >= MAX_HEADER_BYTES) reject("bundle-header");
+    if (newline === start) return { lines, end: newline + 1 };
+    // A prerequisite line may end in a commit subject of any encoding.
+    lines.push(Buffer.from(body.subarray(start, newline)).toString("latin1"));
+    start = newline + 1;
+  }
+}
+
+/** Skips the signature and the one capability a bundle needs: a v3 object format. */
+function referenceLines(lines: readonly string[], hexLength: number): readonly string[] {
+  const [signature, format] = lines;
+  if (signature === "# v2 git bundle" && hexLength === 40) return lines.slice(1);
+  if (
+    signature === "# v3 git bundle" &&
+    format === `@object-format=${hexLength === 40 ? "sha1" : "sha256"}`
+  ) {
+    return lines.slice(2);
+  }
+  return reject("bundle-header");
+}
+
+/** Checks the header against the reply and returns the pack, before Git sees any byte of it. */
+function bundlePack(body: Uint8Array, reply: BundleReply, ref: string): Uint8Array {
+  const { lines, end } = headerLines(body);
+  const rest = referenceLines(lines, reply.head.length);
+  const prerequisites = rest.filter((line) => line.startsWith("-"));
+  const [prerequisite = ""] = prerequisites;
+  if (prerequisites.length !== 1 || prerequisite.split(" ", 1)[0] !== "-" + reply.base) {
+    reject("bundle-prerequisite");
+  }
+  const refs = rest.filter((line) => !line.startsWith("-"));
+  if (refs.length !== 1 || refs[0] !== `${reply.head} ${ref}`) reject("bundle-ref");
+  const pack = body.subarray(end);
+  if (pack.byteLength < 12) reject("integrity");
+  const objects = new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(8);
+  if (objects > MAX_PACK_OBJECTS) reject("oversized");
+  return pack;
+}
+
+function oidInput(oids: Iterable<string>): Uint8Array<ArrayBuffer> {
+  return new TextEncoder().encode([...oids].map((oid) => oid + "\n").join(""));
+}
+
+function outputLines(reply: GitReply): string[] {
+  return text(reply)
+    .split("\n")
+    .filter((line) => line !== "");
+}
+
+/** Every object the new commits' trees reach, with the type and size Git recorded for it. */
+async function reachable(git: Git, commits: readonly string[]): Promise<ObjectInfo[]> {
+  const listed = await verified(
+    git,
+    ["rev-list", "--objects", "--no-object-names", "--no-walk", "--stdin"],
+    oidInput(commits),
+  );
+  const info = await verified(
+    git,
+    ["cat-file", "--buffer", "--batch-check"],
+    oidInput(new Set(outputLines(listed))),
+  );
+  let total = 0;
+  const objects = outputLines(info).map((line) => {
+    const match = /^([0-9a-f]+) (commit|tree|blob) ([0-9]+)$/.exec(line);
+    if (match === null) reject("integrity");
+    const [, oid = "", type = "", size = ""] = match;
+    total += Number(size);
+    return { oid, type, size: Number(size) };
+  });
+  if (total > MAX_TRANSFER_BYTES) reject("oversized");
+  return objects;
+}
+
+function batches(objects: readonly ObjectInfo[]): ObjectInfo[][] {
+  const groups: ObjectInfo[][] = [];
+  let bytes = Infinity;
+  for (const object of objects) {
+    bytes += object.size;
+    if (bytes > READ_BATCH_BYTES) {
+      groups.push([]);
+      bytes = object.size;
+    }
+    groups.at(-1)?.push(object);
+  }
+  return groups;
+}
+
+async function readObjects(
+  git: Git,
+  objects: readonly ObjectInfo[],
+  use: (object: ObjectInfo, data: Uint8Array) => void,
+): Promise<void> {
+  for (const batch of batches(objects)) {
+    const { stdout } = await verified(
+      git,
+      ["cat-file", "--buffer", "--batch"],
+      oidInput(batch.map(({ oid }) => oid)),
+    );
+    let start = 0;
+    for (const object of batch) {
+      const data = start + `${object.oid} ${object.type} ${String(object.size)}\n`.length;
+      if (stdout[data - 1] !== LF || stdout[data + object.size] !== LF) reject("integrity");
+      use(object, stdout.subarray(data, data + object.size));
+      start = data + object.size + 1;
+    }
+  }
+}
+
+/** Applies the write-back policy to the complete tree of every commit between base and head. */
+async function checkCommits(git: Git, reply: BundleReply): Promise<void> {
+  const commits = outputLines(await verified(git, ["rev-list", reply.head, "^" + reply.base]));
+  // A tag object at head peels to a commit with another name, so it never appears here.
+  if (!commits.includes(reply.head)) reject("bundle-ref");
+  const objects = await reachable(git, commits);
+  const roots: string[] = [];
+  const trees = new Map<string, Tree>();
+  const linkBlobs = new Set<string>();
+  await readObjects(
+    git,
+    objects.filter(({ type }) => type !== "blob"),
+    ({ oid, type }, data) => {
+      if (type === "commit") {
+        checkContent(data);
+        roots.push(commitTree(data));
+        return;
+      }
+      const tree = parseTree(data, reply.head.length / 2);
+      trees.set(oid, tree);
+      for (const entry of tree.values()) if (entry.kind === "symlink") linkBlobs.add(entry.oid);
+    },
+  );
+  const blobs = objects.filter(({ type }) => type === "blob");
+  const links = new Map<string, string>();
+  await readObjects(git, blobs, ({ oid }, data) => {
+    checkContent(data);
+    if (linkBlobs.has(oid)) links.set(oid, linkTarget(data));
+  });
+  const blobSizes = new Map(blobs.map(({ oid, size }) => [oid, size]));
+  const policy = new TreePolicy({ trees, blobSizes, links });
+  for (const root of roots) policy.check(root);
+}
+
+async function createRef(git: Git, ref: string, head: string): Promise<void> {
+  // Some Git versions overwrite a symbolic ref to a missing branch in a create-only update.
+  if ((await git(["symbolic-ref", "--quiet", ref])).exit === 0) reject("ref-exists");
+  // An all-zero old value makes the update create-only, atomically with the ref's lock.
+  const created = await git(["update-ref", "--no-deref", ref, head, "0".repeat(head.length)]);
+  if (created.exit === 0) return;
+  if ((await git(["rev-parse", "--verify", "--quiet", ref])).exit === 0) reject("ref-exists");
+  throw new Error("Cannot create the write-back ref");
+}
+
+async function applyBundle(
+  git: Git,
+  fs: ClientFileSystem,
+  reply: BundleReply,
+  body: Uint8Array,
+  ref: string,
+): Promise<void> {
+  const pack = bundlePack(body, reply, ref);
+  const located = await git(["rev-parse", "--absolute-git-dir"]);
+  if (located.exit !== 0) throw new TypeError("Cannot open the client repository");
+  const gitDir = absolutePath(text(located).replace(/\n$/, ""));
+  const base = await git(["cat-file", "-t", reply.base]);
+  if (base.exit !== 0 || text(base) !== "commit\n") reject("base-missing");
+  // index-pack writes objects and never a ref, and --strict runs fsck on each one it receives. It
+  // rejects bytes after the pack only when its stdin is a regular file.
+  await fs.withPrivateFile(gitDir, pack, async (path) => {
+    await verified(git, ["index-pack", "--stdin", "--fix-thin", "--strict"], Bun.file(path));
+  });
+  const ancestor = await git(["merge-base", "--is-ancestor", reply.base, reply.head]);
+  if (ancestor.exit !== 0) reject(ancestor.exit === 1 ? "not-descendant" : "integrity");
+  await checkCommits(git, reply);
+  await createRef(git, ref, reply.head);
+}
+
+/**
+ * Brings a complete `sync-out` reply into a client repository without touching HEAD, any branch or
+ * tag, the index or the work tree. A `git-bundle` whose every new commit passes the write-back
+ * policy ends as one new ref, `refs/cell/out/<lease>`; nothing is checked out or merged. Objects of
+ * a rejected bundle may stay in the object store, unreferenced, until Git prunes them.
+ *
+ * An untrustworthy reply resolves to `rejected`. The call throws only when the repository, Git or
+ * the filesystem capability itself fails.
+ */
+export async function applyWriteBack(input: WriteBackInput): Promise<WriteBackResult> {
+  const { response, body, fs } = input;
+  const git = hardenedGit(absolutePath(input.git), absolutePath(input.root));
+  try {
+    if (body.byteLength !== response.bytes) reject("body-length");
+    switch (response.format) {
+      case "none":
+        return { outcome: "none" };
+      case "refused":
+        return { outcome: "refused", refused: response.refused };
+      case "git-patch":
+        return reject("unsupported-format");
+      case "git-bundle": {
+        const ref = quarantineRef(input.leaseId);
+        await applyBundle(git, fs, response, body, ref);
+        return { outcome: "applied", ref, head: response.head };
+      }
+    }
+  } catch (error) {
+    if (error instanceof WriteBackRejection) return { outcome: "rejected", reason: error.reason };
+    throw error;
+  }
 }
