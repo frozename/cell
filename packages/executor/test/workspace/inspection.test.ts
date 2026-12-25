@@ -134,3 +134,64 @@ test("orders astral stale paths after high BMP paths", () => {
     ]).stale,
   ).toEqual(["\uFFFF", "😀"]);
 });
+
+const directory = (path: string): InspectedEntry => ({
+  path,
+  type: "directory",
+  mtimeNs: 0n,
+  mode: 0o755,
+});
+/** The directories of a chain `count` deep, parents first, with 200-byte names. */
+const chain = (count: number): string[] =>
+  Array.from({ length: count }, (_, depth) =>
+    Array.from({ length: depth + 1 }, () => "d".repeat(200)).join("/"),
+  );
+
+// Kills: refusing the whole inspection for an entry past the path limits, or keeping such an entry
+// in the snapshot, where no manifest could describe it.
+test("marks entries past the path limits stale, with everything below them", () => {
+  const paths = chain(22);
+  const deepest = paths.at(-1) ?? "";
+  const wide = "w".repeat(256);
+  const rows = [
+    ...paths.map(directory),
+    { ...file, path: `${deepest}/file` },
+    link(`${deepest}/ref`, "file"),
+    { path: `${deepest}/special`, type: "other" as const },
+    directory(wide),
+    { ...file, path: `${wide}/file` },
+    file,
+  ];
+  const { entries, stale } = classifyInspection(rows);
+  expect(entries.map(({ path }) => path)).toEqual([...paths.slice(0, 20), "file"]);
+  expect(stale).toEqual([
+    ...paths.slice(20),
+    `${deepest}/file`,
+    `${deepest}/ref`,
+    `${deepest}/special`,
+    wide,
+    `${wide}/file`,
+  ]);
+});
+
+// Kills: accepting a stale descendant of an entry past the limits that is not a directory.
+test("rejects a stale path below a file past the path limits", () => {
+  const wide = "w".repeat(256);
+  expect(() =>
+    classifyInspection([
+      { ...file, path: wide },
+      { path: `${wide}/child`, type: "other" },
+    ]),
+  ).toThrow(SyncReject);
+});
+
+// Kills: refusing an inspection for a link target past the limit instead of removing the link.
+test("marks a link with a target past the limit stale beside a valid link", () => {
+  expect(classifyInspection([file, link("good", "file"), link("long", "a".repeat(4096))])).toEqual({
+    entries: [
+      { path: "file", type: "file", size: 2, mtime: 1, mode: 0o644, sha256: "a".repeat(64) },
+      { path: "good", type: "symlink", size: 0, mtime: 0, mode: 0, link: "file" },
+    ],
+    stale: ["long"],
+  });
+});
