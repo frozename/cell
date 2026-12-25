@@ -10,6 +10,12 @@ import {
   parseGitBundle,
 } from "./git-bundle.js";
 import { importedEntries, type ImportedEntry, parseObjectBatch, treeRows } from "./git-tree.js";
+import {
+  engineArgs,
+  seccompArgs,
+  type UnitEngine,
+  type UnitEngineOptions,
+} from "./podman-dialect.js";
 import { type CommandResult, runPodmanProcess } from "./process.js";
 import { isDigestImage } from "./validation.js";
 
@@ -32,6 +38,8 @@ export interface GitImporterOptions {
   readonly limits?: Partial<GitImportLimits> | undefined;
   readonly resources?: GitImportResources;
   readonly timeoutMs?: number;
+  /** The engine options the backend creates its units with; none leaves the host's defaults. */
+  readonly engine?: UnitEngine | undefined;
 }
 
 const DEFAULT_RESOURCES: GitImportResources = Object.freeze({ memGiB: 2, cpuPct: 100, pids: 64 });
@@ -113,10 +121,12 @@ export function gitImportArgv(args: {
   readonly image: string;
   readonly bundle: Pick<ParsedGitBundle, "format" | "head" | "pack">;
   readonly resources: GitImportResources;
+  readonly engine?: UnitEngineOptions | undefined;
 }): string[] {
   const { pack, format, head } = args.bundle;
   const scratch = scratchBytes(pack.byteLength);
   return [
+    ...engineArgs(args.engine ?? {}),
     "run",
     "--rm",
     "--interactive",
@@ -127,6 +137,7 @@ export function gitImportArgv(args: {
     "--image-volume=ignore",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
+    ...seccompArgs(args.engine?.seccompProfile),
     "--read-only",
     "--read-only-tmpfs=false",
     "--userns=auto",
@@ -249,12 +260,28 @@ export class GitBundleImporter {
     bundle: ParsedGitBundle,
     signal: AbortSignal | undefined,
   ): Promise<CommandResult | "unavailable"> {
+    const { engine, image } = this.options;
+    // Before the container: an import the engine options do not allow yet runs nothing. It then
+    // reports only "unavailable", so the reason is logged here.
+    try {
+      await engine?.prepare();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "its engine options are not ready";
+      console.error(`git import container not created: ${reason}`);
+      return "unavailable";
+    }
     let result: CommandResult;
     try {
       result = await runPodmanProcess({
         argv: [
           ...this.options.podman,
-          ...gitImportArgv({ name, image: this.options.image, bundle, resources: this.resources }),
+          ...gitImportArgv({
+            name,
+            image,
+            bundle,
+            resources: this.resources,
+            engine: engine?.options,
+          }),
         ],
         stdin: bundle.pack,
         env: this.options.podmanEnv,

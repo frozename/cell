@@ -76,6 +76,10 @@ export interface RuntimeDialect {
    * undefined when it does.
    */
   unitProblem: (spec: UnitCreateSpec, observed: UnitObservation) => string | undefined;
-  /** Records whether the backend probe, whose unit this dialect created, passed. */
-  probed: (passed: boolean) => void;
+  /**
+   * Marks the start of a backend probe, whose unit this dialect creates, and returns what records
+   * whether that probe passed. Probes overlap and end in any order, so a dialect that holds units
+   * back on a probe's verdict is told where each one stands in the order they started.
+   */
+  probing: () => (passed: boolean) => void;
 }

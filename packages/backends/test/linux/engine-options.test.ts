@@ -6,6 +6,8 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getuid } from "node:process";
 
+import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
+
 import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
 import { fakeCalls, goldenLeaseCreate, verb, withSeccomp } from "./fake-calls.js";
 import { cleanup, failure, harness, image, limits, rejectionReason } from "./harness.js";
@@ -15,6 +17,8 @@ type EngineOptions = NonNullable<NonNullable<Parameters<typeof harness>[0]>["dep
 
 const lease = { leaseId: "engine", limits, image };
 const UNPROVEN = "OCI runtime runsc has not passed the backend probe";
+const GATE_CLOSED =
+  "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes";
 
 /**
  * Sourced by the fake podman before it answers: a create whose seccomp profile is not a file by
@@ -138,6 +142,73 @@ test("runsc creates no lease unit until the probe has passed with it", async () 
   }
 });
 
+/**
+ * A backend under runsc whose every probe waits before its first podman command, `podman info`,
+ * until the test lets it go: `release[n]` lets the probe that started nth run to its end. The
+ * wait is a promise the test resolves, so the order probes end in is the test's alone.
+ */
+async function heldProbes(): Promise<{
+  readonly state: Awaited<ReturnType<typeof harness>>;
+  readonly release: (() => void)[];
+}> {
+  const release: (() => void)[] = [];
+  const run = async (request: CommandRequest): Promise<CommandResult> => {
+    if (request.argv[5] === "info") await new Promise<void>((go) => release.push(go));
+    return await runPodmanProcess(request);
+  };
+  // workspaceSync makes the fake remove the probe workspace, so that a second probe can run.
+  const state = await harness({
+    workspaceSync: true,
+    dependencyOptions: { ociRuntime: "runsc" },
+    internals: { run },
+  });
+  return { state, release };
+}
+
+// Kills: a runsc gate set by whichever probe ends last. Of two probes that overlap, the one that
+// started last holds the newer evidence, so the gate is its verdict: an earlier probe that
+// passed must not open a gate the later one's failure closed, and an earlier probe that failed
+// must not close a gate the later one's pass opened, or log that it did, however late it ends.
+test.each([
+  { earlier: "passed", later: "failed", gate: "closed" },
+  { earlier: "failed", later: "passed", gate: "open" },
+] as const)(
+  "a probe that $earlier and ended after a later-started probe $later leaves the runsc gate $gate",
+  async ({ earlier, gate }) => {
+    const { state, release } = await heldProbes();
+    const errors = spyOn(console, "error").mockImplementation(() => undefined);
+    const failing = join(state.root, "dependency-create-fail");
+    /** Lets the probe that started nth run to its end, with its unit's create failing or not. */
+    const finish = async (
+      probe: ReturnType<typeof state.backend.probe>,
+      nth: number,
+      passes: boolean,
+    ): Promise<void> => {
+      if (passes) await rm(failing, { force: true });
+      else await writeFile(failing, "");
+      release[nth]?.();
+      expect((await probe).available).toBe(passes);
+    };
+    try {
+      const first = state.backend.probe();
+      const last = state.backend.probe();
+      // Both have started and neither has run a command.
+      expect(release).toHaveLength(2);
+      await finish(last, 1, earlier === "failed");
+      await finish(first, 0, earlier === "passed");
+      await rm(failing, { force: true });
+      const created = await rejectionReason(state.backend.createUnit({ ...lease, kind: "check" }));
+      expect(created.includes(UNPROVEN) ? "closed" : created).toBe(
+        gate === "closed" ? "closed" : "resolved",
+      );
+      expect(errors.mock.calls.filter(([message]) => message === GATE_CLOSED)).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      await cleanup(state.root);
+    }
+  },
+);
+
 // Kills: a first create the runsc gate refused being undone as if it had run: the refusal runs no
 // command, so removing the unit and its volumes after it removes what was never created; or a
 // lease that the refusal leaves unable to create its unit once a probe has passed.
@@ -168,9 +239,6 @@ test("a lazy lease the runsc gate refuses runs no podman command and stays usabl
     await cleanup(state.root);
   }
 }, 30_000);
-
-const GATE_CLOSED =
-  "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes";
 
 // Kills: a probe failure that closes the runsc gate without a word, so that units refused after
 // it leave nothing in the log that says which event closed it; the same line from every failed

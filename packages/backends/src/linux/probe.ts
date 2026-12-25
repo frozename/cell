@@ -82,10 +82,14 @@ export class LinuxProbe {
   constructor(options: ProbeOptions) {
     this.options = options;
   }
-  /** The dialect hears how every probe ended: it may hold units back until one has passed. */
+  /**
+   * The dialect hears when every probe started and how it ended: it may hold units back until
+   * one has passed, and probes that overlap end in any order.
+   */
   async probe(): Promise<LinuxBackendProbe> {
+    const ended = this.options.dialect.probing();
     const result = await this.attempt();
-    this.options.dialect.probed(result.available);
+    ended(result.available);
     return result;
   }
 

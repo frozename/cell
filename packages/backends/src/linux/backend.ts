@@ -15,6 +15,7 @@ import { join } from "node:path";
 
 import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { ExecutionArgs } from "./execution.js";
+import type { GitBundleImporter } from "./git-import.js";
 import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
 import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
 import type { InvocationState } from "./invocation-state.js";
@@ -45,7 +46,6 @@ import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { FirstUse } from "./first-use.js";
 import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate.js";
-import { GitBundleImporter } from "./git-import.js";
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { probeInvocationBoundary } from "./invocation-probe.js";
@@ -104,7 +104,8 @@ export interface LinuxBackendInternals {
   readonly scheduleEnvSweep?: ScheduleEnvSweep;
   /**
    * Replaces the container engine dialect the lease lifecycle and the probe would get from the
-   * backend's options. Fetch units keep the options' own dialect, which then hears of no probe.
+   * backend's options. Fetch units and git-in import containers keep the options' own dialect,
+   * which then hears of no probe.
    */
   readonly dialect?: RuntimeDialect;
 }
@@ -178,9 +179,6 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.lazyLeaseContainer = options.lazyLeaseContainer === true;
     this.execSignals = options.execSignals === true;
     this.gitImport = options.gitImport === true;
-    this.gitImportGate = new GitImportGate(
-      options.gitImportConcurrency ?? DEFAULT_GIT_IMPORT_CONCURRENCY,
-    );
     this.storageIsolation = settings.storageIsolation;
     this.storageProber = internals.storageProber ?? defaultStorageProber;
     this.storageRoot = settings.storageRoot;
@@ -220,6 +218,10 @@ export class LinuxContainerBackend implements IsolationBackend {
     );
     this.dependencyCacheRoot = configuredCacheRoot(this.root, options);
     const engine = podmanEngine(options, this.root);
+    this.gitImportGate = new GitImportGate(
+      options.gitImportConcurrency ?? DEFAULT_GIT_IMPORT_CONCURRENCY,
+      engine.gitImport,
+    );
     const management = { base: this.base.bind(this), run: this.run };
     this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
       ...management,
@@ -278,17 +280,15 @@ export class LinuxContainerBackend implements IsolationBackend {
   }
 
   /**
-   * The importer runs its own short-lived container, never the lease's, with the lease's image,
-   * behind the backend-wide import bound.
+   * The importer runs its own short-lived container, never the lease's, with the lease's image
+   * and the backend's engine options, behind the backend-wide import bound.
    */
   private gitImporter(image: string): Pick<GitBundleImporter, "import"> {
-    return this.gitImportGate.wrap(
-      new GitBundleImporter({
-        podman: this.base([]).argv,
-        podmanEnv: this.childEnvironment,
-        image,
-      }),
-    );
+    return this.gitImportGate.importer({
+      podman: this.base([]).argv,
+      podmanEnv: this.childEnvironment,
+      image,
+    });
   }
 
   offersGitImport(kind: SandboxKind): boolean {

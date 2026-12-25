@@ -50,6 +50,11 @@ export function engineArgs(engine: UnitEngineOptions): string[] {
   return engine.ociRuntime === undefined ? [] : ["--runtime", engine.ociRuntime];
 }
 
+/** The seccomp option of a create or a run, which every unit carries after no-new-privileges. */
+export function seccompArgs(profile: string | undefined): string[] {
+  return profile === undefined ? [] : [`--security-opt=seccomp=${profile}`];
+}
+
 export function sandboxHardeningArgs(args: {
   readonly container: string;
   readonly entrypoint: string;
@@ -69,7 +74,7 @@ export function sandboxHardeningArgs(args: {
     "--image-volume=ignore",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
-    ...(args.seccompProfile === undefined ? [] : [`--security-opt=seccomp=${args.seccompProfile}`]),
+    ...seccompArgs(args.seccompProfile),
     "--read-only",
     // Podman's read-only tmpfs mounts on /tmp, /var/tmp and /run skip a destination that already
     // has a tmpfs or bind mount but not a volume, so with it on, an unbounded tmpfs would cover the
@@ -160,8 +165,11 @@ function seccompProblem(
   return mode === "2" ? undefined : `probe seccomp mode: observed ${mode ?? "missing"}, expected 2`;
 }
 
-/** The engine options a fetch unit is created with, and what puts them in place first. */
-export interface FetchEngine {
+/**
+ * The engine options of a unit the lease lifecycle does not create, a dependency fetch unit or a
+ * git-in import container, and what puts them in place first.
+ */
+export interface UnitEngine {
   readonly options: UnitEngineOptions;
   readonly prepare: () => Promise<void>;
 }
@@ -175,8 +183,11 @@ export interface PodmanDialectOptions {
 export class PodmanDialect implements RuntimeDialect {
   private readonly ociRuntime: OciRuntime | undefined;
   private readonly seccomp: SeccompProfiles | undefined;
-  /** Whether the latest backend probe passed, with its unit created by this dialect. */
+  /** Whether the backend probe the gate follows passed, with its unit created by this dialect. */
   private proven = false;
+  /** How many backend probes have started, and the place in that order of the one followed. */
+  private started = 0;
+  private followed = 0;
 
   constructor(options: PodmanDialectOptions = {}) {
     this.ociRuntime = options.ociRuntime;
@@ -185,10 +196,10 @@ export class PodmanDialect implements RuntimeDialect {
 
   /**
    * crun is the runtime the backend is built and tested on, so it needs no proof. runsc changes
-   * what a unit is, so no lease or fetch unit is created under it until a probe in this process
-   * has created, inspected and exercised its own unit under runsc, and none after a probe failed.
-   * A probe that failed for a reason of the host's, such as a slow `podman info`, closes the gate
-   * as well: nothing it reports says the runtime still works.
+   * what a unit is, so no lease unit, fetch unit or import container is created under it until a
+   * probe in this process has created, inspected and exercised its own unit under runsc, and none
+   * after a probe failed. A probe that failed for a reason of the host's, such as a slow
+   * `podman info`, closes the gate as well: nothing it reports says the runtime still works.
    */
   async prepare(purpose: "probe" | "unit"): Promise<void> {
     if (purpose === "unit" && this.ociRuntime === "runsc" && !this.proven)
@@ -204,7 +215,19 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   /** A fetch unit belongs to no lease kind and is created under the same options as one. */
-  fetchEngine(): FetchEngine {
+  fetchEngine(): UnitEngine {
+    return { options: this.engine(undefined), prepare: () => this.prepare("unit") };
+  }
+
+  /**
+   * A git-in import container belongs to a terminal or scratch lease and runs none of its
+   * commands: it runs Git over a bundle the client supplied. So it gets the stricter check-build
+   * profile, not its lease kind's, which keeps tracing for debuggers that an import has no use
+   * for. That is also the profile the probe unit loads, so a passed probe has shown this host
+   * applies it. No narrower profile is shipped for it: Git comes from the lease's image, so
+   * which calls an import needs is that image's to decide, not a list the backend could pin.
+   */
+  importEngine(): UnitEngine {
     return { options: this.engine(undefined), prepare: () => this.prepare("unit") };
   }
 
@@ -264,31 +287,48 @@ export class PodmanDialect implements RuntimeDialect {
     return seccompProblem(seccompProfile, seccompProfileName(spec.kind), observed);
   }
 
-  probed(passed: boolean): void {
-    // Units refused from here on name the gate but not what closed it, so the closing is logged.
-    if (this.ociRuntime === "runsc" && this.proven && !passed)
-      console.error(
-        "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes",
-      );
-    this.proven = passed;
+  /**
+   * The gate follows the probe that started last, of those that have ended. A probe is never
+   * cancelled, so a caller that stopped waiting for one may start the next before it ends. The
+   * earlier one then holds the older evidence and changes nothing when it ends, whether it
+   * passed or failed.
+   */
+  probing(): (passed: boolean) => void {
+    this.started += 1;
+    const order = this.started;
+    return (passed): void => {
+      if (order < this.followed) return;
+      this.followed = order;
+      // Units refused from here on name the gate but not what closed it, so the closing is logged.
+      if (this.ociRuntime === "runsc" && this.proven && !passed)
+        console.error(
+          "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes",
+        );
+      this.proven = passed;
+    };
   }
 }
 
 export const podmanDialect: RuntimeDialect = new PodmanDialect();
 
 /**
- * The dialect and the fetch-unit options a backend's engine options select. With neither option
- * set they are the plain Podman dialect and no option at all.
+ * The dialect, and the options of the units the lease lifecycle does not create, that a
+ * backend's engine options select. With neither option set they are the plain Podman dialect and
+ * no option at all.
  */
 export function podmanEngine(
   options: Pick<LinuxBackendOptions, "ociRuntime" | "seccompProfiles">,
   root: string,
-): { readonly dialect: RuntimeDialect; readonly fetch: FetchEngine } {
+): {
+  readonly dialect: RuntimeDialect;
+  readonly fetch: UnitEngine;
+  readonly gitImport: UnitEngine;
+} {
   if (options.ociRuntime !== undefined && !OCI_RUNTIMES.has(options.ociRuntime))
     throw new BackendConfigError("INVALID_OPTION", "OCI runtime must be crun or runsc");
   const dialect = new PodmanDialect({
     ociRuntime: options.ociRuntime,
     seccomp: options.seccompProfiles === true ? new SeccompProfiles(root) : undefined,
   });
-  return { dialect, fetch: dialect.fetchEngine() };
+  return { dialect, fetch: dialect.fetchEngine(), gitImport: dialect.importEngine() };
 }

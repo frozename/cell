@@ -118,14 +118,17 @@ test("each probe puts back a missing or altered profile", async () => {
 interface Recorded {
   readonly purposes: string[];
   readonly outcomes: boolean[];
+  /** What the probe told the dialect, in the order it did. */
+  readonly order: string[];
 }
 
 /** A dialect whose start argv, failures and verdict are recognisably its own, unlike Podman's. */
 function marked(problem?: string): { readonly dialect: Dialect; readonly seen: Recorded } {
-  const seen: Recorded = { purposes: [], outcomes: [] };
+  const seen: Recorded = { purposes: [], outcomes: [], order: [] };
   const dialect: Dialect = {
     prepare: (purpose) => {
       seen.purposes.push(purpose);
+      seen.order.push("prepared");
       return Promise.resolve();
     },
     createArgv: (spec) => podmanCreateArgv(spec),
@@ -139,8 +142,12 @@ function marked(problem?: string): { readonly dialect: Dialect; readonly seen: R
     removed: (result) => result.code === 0,
     failure: (step) => new Error(`marked ${step}`),
     unitProblem: () => problem,
-    probed: (passed) => {
-      seen.outcomes.push(passed);
+    probing: () => {
+      seen.order.push("started");
+      return (passed): void => {
+        seen.outcomes.push(passed);
+        seen.order.push("ended");
+      };
     },
   };
   return { dialect, seen };
@@ -162,15 +169,17 @@ async function probed(
 }
 
 // Kills: a probe that starts its unit with Podman's argv whatever dialect created it, that never
-// asks the dialect to prepare or to judge the unit, or that does not tell it how the probe ended.
+// asks the dialect to prepare or to judge the unit, that does not tell it how the probe ended,
+// or that tells it the probe started only once the probe has done its work.
 test("the probe starts, prepares and judges its unit through the dialect", async () => {
+  const order = ["started", "prepared", "ended"];
   const passed = await probed({});
   expect(passed.detail).toBe(AVAILABLE);
   expect(passed.starts).toEqual([["start", "--marked", unit]]);
-  expect(passed.seen).toEqual({ purposes: ["probe"], outcomes: [true] });
+  expect(passed.seen).toEqual({ purposes: ["probe"], outcomes: [true], order });
   const judged = await probed({}, "marked unit problem");
   expect(judged.detail).toBe("marked unit problem");
-  expect(judged.seen).toEqual({ purposes: ["probe"], outcomes: [false] });
+  expect(judged.seen).toEqual({ purposes: ["probe"], outcomes: [false], order });
 });
 
 // Kills: a probe that words the failure of its unit's volumes, create or start itself instead

@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 
 import type { DependencyCommands } from "./dependency-helper-process.js";
 import type { DependencyFetchOutcome, DependencyFetchRequest } from "./dependency-preparer.js";
-import type { FetchEngine } from "./podman-dialect.js";
+import type { UnitEngine } from "./podman-dialect.js";
 import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
@@ -86,7 +86,7 @@ interface FetchOptions {
   readonly origins: readonly string[];
   readonly cgroupParent: string | undefined;
   /** The engine options the backend creates its units with; none leaves the host's defaults. */
-  readonly engine?: FetchEngine | undefined;
+  readonly engine?: UnitEngine | undefined;
   readonly controlRoot: string;
   readonly storeIdentity: string;
   readonly serviceUid: number;
