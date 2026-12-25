@@ -644,3 +644,28 @@ test("a write cancelled while it waits neither runs nor releases the turn early"
   await Promise.all([first, third]);
   expect(cgroups.delegated).toEqual([true, false]);
 });
+
+// Kills: charging the wait for the delegating write to the budget of the writes behind it, so a
+// burst of simultaneous invocations on a loaded host fails placement before their writes start.
+test("a write that waited for its turn still gets a full write budget", async () => {
+  const { boundary, cgroups } = setup();
+  const now = systemClock.now.bind(systemClock);
+  let skew = 0;
+  const clock = spyOn(systemClock, "now").mockImplementation(() => now() + skew);
+  try {
+    const delegating = Promise.withResolvers<undefined>();
+    cgroups.onPlace = async (): Promise<void> => {
+      await delegating.promise;
+    };
+    const first = boundary.place(placeArgs(placement()));
+    const second = boundary.place(placeArgs(placement({ leafName: "inv-second" })));
+    expect(await settledWithin(second, 20)).toBe(false);
+    skew = 6_000;
+    delegating.resolve(undefined);
+    await Promise.all([first, second]);
+    expect((cgroups.writeDeadline ?? 0) - systemClock.now()).toBeGreaterThan(3_000);
+    expect((cgroups.writeDeadline ?? 0) - systemClock.now()).toBeLessThanOrEqual(4_000);
+  } finally {
+    clock.mockRestore();
+  }
+});

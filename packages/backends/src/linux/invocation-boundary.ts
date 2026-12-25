@@ -11,8 +11,9 @@ type Management = Pick<ConstructorParameters<typeof InvocationCgroup>[0], "base"
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 };
 
-// The write starts its budget once the exec root is found, so it stays shorter than the wrapper
-// gate that root is already waiting in; stop cancels discovery independently of either budget.
+// The write starts its budget once the exec root is found and the write's turn has come, so it
+// stays shorter than the wrapper gate that root is already waiting in; stop cancels discovery and
+// the wait for the turn independently of either budget.
 const PLACEMENT_MS = 4_000;
 // Discovery also covers the exec client's start, which grows with the number of simultaneous
 // invocations and the host's load. Nothing runs until the write succeeds.
@@ -120,11 +121,10 @@ export class InvocationBoundary {
       return { group, root };
     });
     assertReady();
-    const deadline = systemClock.now() + PLACEMENT_MS;
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
     placement.root = root;
-    await this.write(container, signal, { ...leaf, root, deadline, clientPid, signal });
+    await this.write(container, discovery, assertReady, { ...leaf, root, clientPid, signal });
     // A short workload can complete as soon as the write succeeds.
     placement.verified = true;
     assertCurrent();
@@ -134,17 +134,22 @@ export class InvocationBoundary {
    * Runs the placement write. A delegating write moves every process it finds in the unit cgroup,
    * which could take another invocation's root back out of the leaf a concurrent write had just
    * placed it in. So until one write has completed with the delegation in it, a unit's writes run
-   * one at a time; after that they run together and move nothing but their own root.
+   * one at a time; after that they run together and move nothing but their own root. The wait for
+   * that turn precedes the write, so like discovery it can be cancelled and is not charged to the
+   * write's budget.
    */
   private async write(
     container: string,
-    signal: AbortSignal,
+    discovery: AbortSignal,
+    assertReady: () => void,
     request: Parameters<InvocationCgroup["place"]>[0],
   ): Promise<void> {
     const earlier = this.delegations.get(container) ?? Promise.resolve(false);
     const own = (async (): Promise<void> => {
-      const delegated = await untilAborted(signal, () => earlier);
-      await this.cgroups.place(delegated ? request : { ...request, delegate: true });
+      const delegated = await untilAborted(discovery, () => earlier);
+      assertReady();
+      const deadline = systemClock.now() + PLACEMENT_MS;
+      await this.cgroups.place({ ...request, deadline, ...(delegated ? {} : { delegate: true }) });
     })();
     // A write that fails leaves the turn to the next one, but only once those before it are done.
     const turn = own.then(
