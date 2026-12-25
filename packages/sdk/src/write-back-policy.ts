@@ -83,16 +83,29 @@ function foldName(name: string): string {
     .normalize("NFD");
 }
 
-/** Matches the case, Unicode, HFS+ and NTFS spellings that a checkout may resolve to a protected name. */
-export function isProtectedName(name: string): boolean {
-  const folded = foldName(name)
+/** The folded name of the file NTFS would open: no stream suffix and no trailing dots or spaces. */
+function ntfsName(name: string): string {
+  return foldName(name)
     .replace(/:.*$/su, "")
     .replace(/[. ]+$/u, "");
+}
+
+/** Matches the case, Unicode, HFS+ and NTFS spellings that a checkout may resolve to a protected name. */
+export function isProtectedName(name: string): boolean {
+  const folded = ntfsName(name);
   return (
     [".git", "git~1", "node_modules", ".gitmodules"].includes(folded) ||
     /^gitmod~[1-4]$/u.test(folded) ||
     isHashedGitmodules(folded)
   );
+}
+
+/**
+ * Applies the credential filename policy to every spelling of a file's name. The name with its colon
+ * is checked too, because the colon is an ordinary character on other filesystems.
+ */
+function isCredentialName(name: string): boolean {
+  return isDeniedFileBasename(foldName(name)) || isDeniedFileBasename(ntfsName(name));
 }
 
 function hasControl(text: string): boolean {
@@ -117,7 +130,7 @@ function treeEntry(mode: string, name: string, oid: string): TreeEntry {
   ) {
     reject("unsafe-entry");
   }
-  if (isProtectedName(name) || (kind === "file" && isDeniedFileBasename(foldName(name)))) {
+  if (isProtectedName(name) || (kind === "file" && isCredentialName(name))) {
     reject("denied-path");
   }
   return { kind, oid };
