@@ -22,9 +22,14 @@ export function blob(text: string): ContentBlob & { data: Uint8Array } {
   return { sha256: createHash("sha256").update(data).digest("hex"), size: data.length, data };
 }
 
+export interface ContentFixtureOptions {
+  readonly maxBytes?: number;
+  readonly reflink?: boolean;
+}
+
 export interface ContentFixture {
   readonly root: string;
-  readonly options: { readonly maxBytes?: number };
+  readonly options: ContentFixtureOptions;
   /** The file steps the store was last opened with. */
   files: Partial<ContentFiles>;
   store: ClientContentStore;
@@ -38,7 +43,7 @@ export interface ContentFixture {
 
 export async function contentFixture(
   files: Partial<ContentFiles> = {},
-  options: { readonly maxBytes?: number } = {},
+  options: ContentFixtureOptions = {},
 ): Promise<ContentFixture> {
   const root = mkdtempSync(join(tmpdir(), "cell-content-"));
   const fixture: ContentFixture = {

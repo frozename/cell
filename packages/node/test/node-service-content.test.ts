@@ -108,6 +108,26 @@ test("a later lease of the same client uploads only what its store lacks", async
   ]);
 });
 
+// Kills: a snapshot without the placement counts on a node that opted in, counts that ignore an
+// apply, or the section appearing on a node that did not opt in.
+test("the snapshot counts how supplied files were placed only when the store places by reflink", async () => {
+  await using content = await contentFixture({}, { reflink: true });
+  await using f = await service(content.store);
+  expect(f.service.snapshot().content).toEqual({ reflinked: 0, copied: 0 });
+  const first = await sync(f, "client");
+  await release(f, first.leaseId);
+  // An upload is not offered a store file, so it is not counted.
+  expect(f.service.snapshot().content).toEqual({ reflinked: 0, copied: 0 });
+  expect((await sync(f, "client")).need).toEqual([]);
+  // The test backend installs from the bytes: the offered file is counted as copied.
+  expect(f.service.snapshot().content).toEqual({ reflinked: 0, copied: 1 });
+  await using plain = await contentFixture();
+  await using g = await service(plain.store);
+  expect("content" in g.service.snapshot()).toBe(false);
+  await using none = await service();
+  expect("content" in none.service.snapshot()).toBe(false);
+});
+
 // Kills: a node-wide store, where one client's upload spares another client the transfer.
 test("another client's upload never shortens a client's plan", async () => {
   await using content = await contentFixture();

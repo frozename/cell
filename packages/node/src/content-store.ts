@@ -1,5 +1,5 @@
 import type { SandboxKind } from "@cell/contract";
-import type { ContentBlob } from "@cell/executor";
+import type { ContentBlob, ContentPlacements } from "@cell/executor";
 
 import { deriveContentNamespace } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
@@ -200,7 +200,7 @@ export class ClientContentStore {
    * replaces filesystem steps; only tests pass it.
    */
   static async open(
-    options: { readonly root: string; readonly maxBytes?: number },
+    options: { readonly root: string; readonly maxBytes?: number; readonly reflink?: boolean },
     files: Partial<ContentFiles> = {},
   ): Promise<ClientContentStore> {
     const { root } = options;
@@ -590,6 +590,25 @@ export class ClientContentStore {
     } finally {
       this.release(client, kind, holder.holder);
     }
+  }
+
+  /**
+   * The store's own file for one of this client's blobs, for an installer that clones it instead
+   * of writing the bytes. Undefined unless the store was opened with `reflink`, and for a digest
+   * this client's store does not index. The caller holds the blob for as long as it uses the path.
+   */
+  source(_client: string, _kind: SandboxKind, _sha256: string): string | undefined {
+    return undefined;
+  }
+
+  /** Counts how the files one apply offered for a clone were placed. */
+  placed(_placements: ContentPlacements): void {
+    return;
+  }
+
+  /** How offered files were placed since the store was opened; undefined without `reflink`. */
+  placements(): ContentPlacements | undefined {
+    return undefined;
   }
 
   /**
