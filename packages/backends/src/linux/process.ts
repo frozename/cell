@@ -38,11 +38,18 @@ export interface CommandResult {
    * only (sandboxed code can forge the marker); host management commands do not use a marker.
    */
   readonly streamsClosedByBound: boolean;
-  /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
+  /**
+   * Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. From the
+   * runner it is the wrapper's unit-wide reading, which sandboxed code can forge; for an invocation
+   * placed in its own cgroup the backend replaces it with the host's read of that cgroup.
+   */
   readonly cpuS: number;
   /**
-   * Diagnostic cgroup memory peak since the invocation reset, or a lease-scoped upper bound
-   * when the kernel does not support resetting memory.peak; zero when unavailable.
+   * Diagnostic cgroup memory peak; zero when unavailable. From the runner it is the wrapper's
+   * reading of the unit's memory.peak, which sandboxed code can forge: the peak since the
+   * invocation reset it, or over the lease's whole life when the wrapper cannot reset it. For an
+   * invocation placed in its own cgroup the backend replaces it with the host's read of that
+   * cgroup's memory.peak.
    */
   readonly peakRssKiB: number;
 }
@@ -61,10 +68,7 @@ export interface StreamingCommandResult {
     readonly rc: number;
     /** Diagnostic cgroup CPU seconds measured across the invocation; zero when unavailable. */
     readonly cpuS: number;
-    /**
-     * Diagnostic cgroup memory peak since the invocation reset, or a lease-scoped upper bound
-     * when the kernel does not support resetting memory.peak; zero when unavailable.
-     */
+    /** Diagnostic cgroup memory peak, as `CommandResult.peakRssKiB`; zero when unavailable. */
     readonly peakRssKiB: number;
     readonly timedOut: boolean;
     readonly outputLimitReached: boolean;

@@ -24,6 +24,9 @@ export const EXEC_WRAPPER = [
   'mkfifo "$directory/out" "$directory/err" || exit 125',
   'cat "$directory/out" & out_relay=$!',
   'cat "$directory/err" >&2 & err_relay=$!',
+  // The CPU and memory readings below cover the whole unit, and the workload can print the metrics
+  // line itself. The backend reports them only for an exec without a leaf; a placed exec's figures
+  // are the host's reads of its leaf.
   'cpu_before=0; while IFS=" " read -r key value; do if [ "$key" = usage_usec ]; then cpu_before=$value; fi; done 2>/dev/null < /sys/fs/cgroup/cpu.stat || cpu_before=0',
   // A failed redirection on `exec` ends a POSIX shell such as dash, so probe the open in a subshell
   // first; the reset write's error must not reach the invocation's stderr.

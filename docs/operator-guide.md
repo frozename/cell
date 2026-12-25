@@ -70,6 +70,19 @@ seconds for the placement write after that. On a host that starts many invocatio
 heavy load, set `CELL_INVOCATION_DISCOVERY_TIMEOUT_MS` in the node process environment to an
 integer from 1000 to 300000 milliseconds; any other value fails backend construction.
 
+A placed command's `cpuS` and `peakRssKiB` are read on the host from its own cgroup, so they count
+that command alone and sandboxed code cannot forge them. To give each invocation cgroup a memory
+counter, the first placement in a unit moves the unit's own processes into a `cell-unit` cgroup
+inside the unit's cgroup and enables the memory controller for the unit's children; the unit's
+limits still apply to all of them. This adds no Podman launch: it is part of the placement write
+the command already makes, and the counters are host files. On a kernel before 5.19, which has no
+`memory.peak`, a placed command reports a `peakRssKiB` of zero. The capability probe runs one more
+exec after its gated one, to check that the container runtime still starts an exec in a unit
+arranged this way (crun does, in the cgroup of the unit's init). If it cannot, the probe reports
+the invocation boundary unavailable and commands run ungated, as described above. Check and build
+commands, and every command on a host without the invocation boundary, report the in-unit
+wrapper's readings instead, which count the whole unit and which sandboxed code can forge.
+
 ### Retention
 
 | Key                                                                     | Meaning                                                                                                                                                      |
