@@ -1,8 +1,9 @@
 # Linux helper spawn cost: decision note
 
-Status: instrumentation only. This note says what is measured and how to read it. It holds no numbers and no
-decision yet: both are recorded here from the first Linux CI runs after the instrumentation lands, as described
-in [Recording the decision](#recording-the-decision). Until then no persistent helper or batching is built.
+Status: decision recorded. Six Linux CI runs on `main` are in [CI numbers](#ci-numbers). Criteria 1 and 2 hold
+and criterion 3 does not, so the question is not closed: the follow-up is batching adjacent helper actions into
+one launch, as argued in [Decision](#decision). No persistent helper is proposed. This note builds neither, and
+`CELL_HELPER_TIMINGS` stays opt-in and unset by default.
 
 ## Question
 
@@ -170,10 +171,134 @@ makes skipping safe.
 
 ## Recording the decision
 
-The change that added this note is instrumentation only. The decision is a later step on the same issue:
+The change that added this note was instrumentation only. The numbers and the decision below were recorded
+afterwards by these steps. Repeat them after a change to the launch path, such as the batching follow-up:
 
 1. Take the `Helper spawn cost` table from the job summary (or the `helper-timings` artifact) of at least three
-   Linux CI runs on `main` after the instrumentation lands.
-2. Add a `CI numbers` section here with each run's decision rows and a link to the run they came from.
-3. State, with those numbers, which of criteria 1 to 3 hold, and either close the question or name the
-   follow-up: batching first, a persistent helper only with its ADR.
+   Linux CI runs on `main` after the change lands.
+2. Record each run's decision rows in [CI numbers](#ci-numbers), with a link to the run they came from.
+3. State in [Decision](#decision), with those numbers, which of criteria 1 to 3 hold, and either close the
+   question or name the follow-up: batching first, a persistent helper only with its ADR.
+
+## CI numbers
+
+Six runs of the `check` workflow on `main`, each after the instrumentation landed and each successful. Each
+table is that run's decision rows, copied unchanged from `helper-timings.md` in the run's `helper-timings`
+artifact; the `check (ubuntu-24.04)` job summary shows the same table under
+`Helper spawn cost (real rootless Podman suite)`. Milliseconds. In every run the report counted 120 benchmark
+launches and 0 malformed lines, and all four benchmark rows are `yes`: 30 launches each, `entry-compiled`,
+status 0. The runner is `ubuntu-24.04` with Podman 4.9.3.
+
+### Run [51341149583](https://github.com/frozename/cell/actions/runs/51341149583), commit `3a8cbca1`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.04 |         0.06 |      0.28 |      0.33 |            0 |              - |              - |         0 |    69.60 |    75.65 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.16 |      0.19 |           30 |          68.93 |          73.80 |         0 |    72.18 |    76.86 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.17 |      0.21 |            0 |              - |              - |         0 |    70.56 |    75.80 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.16 |      0.18 |            0 |              - |              - |         0 |    71.01 |    75.67 |
+
+### Run [51440519453](https://github.com/frozename/cell/actions/runs/51440519453), commit `6204462a`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.24 |      0.29 |            0 |              - |              - |         0 |    68.93 |    76.08 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.03 |         0.04 |      0.16 |      0.20 |           30 |          67.24 |          75.23 |         0 |    70.43 |    79.04 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.03 |         0.03 |      0.16 |      0.18 |            0 |              - |              - |         0 |    68.72 |    77.75 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.14 |      0.16 |            0 |              - |              - |         0 |    69.98 |    75.82 |
+
+### Run [51536580255](https://github.com/frozename/cell/actions/runs/51536580255), commit `ae698b4c`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.31 |      0.37 |            0 |              - |              - |         0 |    94.96 |   101.48 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.19 |      0.21 |           30 |          92.64 |          98.39 |         0 |    97.48 |   103.32 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.02 |         0.03 |      0.19 |      0.23 |            0 |              - |              - |         0 |    93.95 |   101.03 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.02 |         0.03 |      0.19 |      0.21 |            0 |              - |              - |         0 |    94.70 |   101.32 |
+
+### Run [51649603191](https://github.com/frozename/cell/actions/runs/51649603191), commit `86f1703a`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.04 |         0.05 |      0.30 |      0.33 |            0 |              - |              - |         0 |    65.14 |    70.63 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.15 |      0.18 |           30 |          62.42 |          65.81 |         0 |    66.67 |    69.91 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.03 |         0.03 |      0.15 |      0.20 |            0 |              - |              - |         0 |    63.70 |    69.70 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.03 |      0.14 |      0.18 |            0 |              - |              - |         0 |    64.80 |    68.23 |
+
+### Run [51700834849](https://github.com/frozename/cell/actions/runs/51700834849), commit `5fceb24f`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.04 |      0.19 |      0.24 |            0 |              - |              - |         0 |    67.65 |    73.30 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.02 |         0.05 |      0.15 |      0.18 |           30 |          66.24 |          74.29 |         0 |    69.04 |    77.08 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.02 |         0.03 |      0.13 |      0.17 |            0 |              - |              - |         0 |    68.02 |    75.05 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.02 |         0.03 |      0.14 |      0.17 |            0 |              - |              - |         0 |    68.40 |    75.95 |
+
+### Run [51719702232](https://github.com/frozename/cell/actions/runs/51719702232), commit `d90283d5`
+
+| provenance | kind      | action       | mode           | status | count | decision | identity p50 | identity p90 | start p50 | start p90 | first byte n | first byte p50 | first byte p90 | post-exit | exit p50 | exit p90 |
+| ---------- | --------- | ------------ | -------------- | -----: | ----: | -------- | -----------: | -----------: | --------: | --------: | -----------: | -------------: | -------------: | --------: | -------: | -------: |
+| benchmark  | workspace | clear        | entry-compiled |      0 |    30 | yes      |         0.04 |         0.05 |      0.32 |      0.35 |            0 |              - |              - |         0 |    80.45 |    85.97 |
+| benchmark  | workspace | measure-tree | entry-compiled |      0 |    30 | yes      |         0.03 |         0.05 |      0.17 |      0.21 |           30 |          75.14 |          80.98 |         0 |    79.51 |    85.70 |
+| benchmark  | workspace | pending      | entry-compiled |      0 |    30 | yes      |         0.03 |         0.03 |      0.18 |      0.19 |            0 |              - |              - |         0 |    78.07 |    85.05 |
+| benchmark  | workspace | sweep        | entry-compiled |      0 |    30 | yes      |         0.03 |         0.04 |      0.18 |      0.20 |            0 |              - |              - |         0 |    79.85 |    84.90 |
+
+### End-to-end overhead in the same runs
+
+From each run's `End-to-end overhead` report (the job summary, and the same JSON on the `E2E_OVERHEAD_JSON`
+line of the job log): `cellOverheadP50S` in seconds, and the `unshare` counts of `podmanSpawns`, which are
+medians over the 10 warm lease lifecycles the report keeps. In every run `unshare` appears under `syncApply`
+and `prepare` only.
+
+| run                                                                       | `cellOverheadP50S` | `syncApply` `unshare` | `prepare` `unshare` |
+| ------------------------------------------------------------------------- | -----------------: | --------------------: | ------------------: |
+| [51341149583](https://github.com/frozename/cell/actions/runs/51341149583) |              0.615 |                     2 |                   2 |
+| [51440519453](https://github.com/frozename/cell/actions/runs/51440519453) |              0.615 |                     2 |                   2 |
+| [51536580255](https://github.com/frozename/cell/actions/runs/51536580255) |               0.83 |                     2 |                   2 |
+| [51649603191](https://github.com/frozename/cell/actions/runs/51649603191) |              0.633 |                     2 |                   2 |
+| [51700834849](https://github.com/frozename/cell/actions/runs/51700834849) |              0.619 |                     2 |                   2 |
+| [51719702232](https://github.com/frozename/cell/actions/runs/51719702232) |               0.83 |                     2 |                   2 |
+
+`podmanSpawns` counts `podman` subcommands, not helper actions. Read from the code paths, not from the report,
+the two `syncApply` launches are the workspace `publish` and the `clear` that follows it, and the two `prepare`
+launches are the dependency `inputs` and `mountpoints`: four helper launches for one warm lease.
+
+## Decision
+
+Figures derived from the tables above, per run. The gap is `exit p50` minus `start p50`, in milliseconds. The
+lease share is four launches at that action's `exit p50`, in seconds and as a share of `cellOverheadP50S`. The
+identity threshold is 5% of the smaller of the run's `pending` and `clear` `exit p50`, in milliseconds.
+
+| run         | `pending` gap | `clear` gap |  4 × `pending` |    4 × `clear` | largest `identity p90` | identity threshold |
+| ----------- | ------------: | ----------: | -------------: | -------------: | ---------------------: | -----------------: |
+| 51341149583 |         70.39 |       69.32 | 0.282 s, 45.9% | 0.278 s, 45.3% |                   0.06 |               3.48 |
+| 51440519453 |         68.56 |       68.69 | 0.275 s, 44.7% | 0.276 s, 44.8% |                   0.05 |               3.44 |
+| 51536580255 |         93.76 |       94.65 | 0.376 s, 45.3% | 0.380 s, 45.8% |                   0.05 |               4.70 |
+| 51649603191 |         63.55 |       64.84 | 0.255 s, 40.3% | 0.261 s, 41.2% |                   0.05 |               3.19 |
+| 51700834849 |         67.89 |       67.46 | 0.272 s, 44.0% | 0.271 s, 43.7% |                   0.05 |               3.38 |
+| 51719702232 |         77.89 |       80.13 | 0.312 s, 37.6% | 0.322 s, 38.8% |                   0.05 |               3.90 |
+
+1. **Start-up is slow: holds.** The gap is 63.55 to 94.65 ms, at least 50 ms for both actions in all six runs.
+   `start p50` is 0.13 to 0.32 ms, so almost all of a launch that does no work is runtime and Podman `unshare`
+   start-up.
+2. **Launch dominates a lease: holds.** The `pending` and `clear` `exit p50` is 63.70 to 94.96 ms, at least
+   25 ms in every run. Four launches come to 0.255 to 0.380 s against a `cellOverheadP50S` of 0.615 to 0.83 s:
+   37.6% to 45.9% of the overhead, at least 10% in every run. Counting only the two `syncApply` launches still
+   gives 18.8% to 22.9%. One caveat: the end-to-end node configures no `helperEntry`, so its launches are
+   `source`, while the decision rows are `entry-compiled`. The product is an estimate of the launch share, not
+   a measurement of it. The same runs' suite `source` rows for `clear` (85 to 107 launches a run, context only)
+   have an `exit p50` of 72.20 to 107.09 ms, above the benchmark's `clear` in every run, so the compiled figure
+   does not overstate what a `source` launch costs.
+3. **Identity check matters: does not hold.** `identity p90` is 0.03 to 0.06 ms over all 24 decision rows:
+   below 1 ms, and below the 5% threshold of 3.19 to 4.70 ms in every run. Caching the identity check is not
+   warranted.
+
+Criteria 1 and 2 hold, so the question is not closed. The spawn cost is material: a launch that does no work
+costs 64 to 95 ms, and by the estimate above each launch removed from a warm lease is worth about a tenth of
+its overhead (9.4% to 11.5%). By the rule in
+[Criteria for a persistent helper or batching](#criteria-for-a-persistent-helper-or-batching), the follow-up is
+batching adjacent helper actions into one launch, starting with the four launches of a warm lease: the two in
+`syncApply` and the two in `prepare`. Two actions are batched only where the checks that run between them today
+keep their order. The result is measured with the same benchmark and the same `End-to-end overhead` report,
+where the `unshare` counts should fall. A persistent helper is not proposed; it would need its own ADR first.
+This note builds neither.
