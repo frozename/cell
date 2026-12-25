@@ -15,6 +15,8 @@ const scope = `/sys/fs/cgroup${unit}`;
 export const PLACEMENT_HOLD = "placement-hold";
 /** When this file exists under the root, each placed leaf reports its content as its `cpu.stat`. */
 export const LEAF_CPU_STAT = "leaf-cpu-stat";
+/** When this file exists under the root, each placed leaf reports its content as its `memory.peak`. */
+export const LEAF_MEMORY_PEAK = "leaf-memory-peak";
 /**
  * When this file exists under the root, a gated exec prints a metrics line of its own as its last
  * stderr bytes, as a workload that reads the wrapper's marker from its argv can.
@@ -27,17 +29,45 @@ export const FORGE_METRICS = "forge-metrics";
  * a placement the fake fails never lands.
  */
 export const PLACEMENT_WAIT = "placement-wait";
+/**
+ * While this file exists under the root, the unit's cgroup has no `memory.peak`, as on a kernel
+ * before 5.19: no placement write delegates the unit, and no leaf gets a memory counter.
+ */
+export const NO_MEMORY_PEAK = "no-memory-peak";
+/** While this file exists under the root, the kernel refuses every write that delegates a unit. */
+export const REFUSE_DELEGATION = "refuse-delegation";
+/**
+ * While this file exists under the root, a stop has left the unit's cgroup delegated: it still has
+ * the unit's home and the memory controller, so the runtime's start of the unit is refused until
+ * the stopped unit's cgroup is cleared as a delegated one.
+ */
+export const DELEGATED_LEFTOVER = "delegated-leftover";
+/** Exists under the root, holding the unit's `cgroup.subtree_control`, while the unit is delegated. */
+const UNIT_SUBTREE_CONTROL = "unit-subtree-control";
 
 export function invocationProc(root: string): NonNullable<LinuxBackendInternals["invocationProc"]> {
   const dir = join(root, "invocation-proc");
   return {
     listProc: async (): Promise<string[]> => await readdir(dir),
+    // The host's cgroup tree holds the unit's scope, which keeps the unit's home while delegated.
+    listDir: async (path): Promise<string[]> => {
+      if (path === "/sys/fs/cgroup") return [unit.slice(1)];
+      const delegated = await Bun.file(join(root, DELEGATED_LEFTOVER)).exists();
+      return path === scope && delegated ? ["cell-unit"] : [];
+    },
     readText: async (path): Promise<string> => {
       if (path === "/proc/sys/kernel/yama/ptrace_scope") {
         const setting = Bun.file(join(root, "ptrace-scope"));
         return (await setting.exists()) ? await setting.text() : "1\n";
       }
       if (path === `/proc/${initPid}/cgroup`) return `0::${unit}\n`;
+      if (path === `${scope}/cgroup.subtree_control`)
+        return await readFile(join(root, UNIT_SUBTREE_CONTROL), "utf8").catch(() => "\n");
+      if (path === `${scope}/memory.peak`) {
+        if (await Bun.file(join(root, NO_MEMORY_PEAK)).exists())
+          throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+        return "0\n";
+      }
       // Only read once the unit is stopped, when its cgroup can briefly outlive its processes.
       if (path === `${scope}/cgroup.events`) return "populated 0\n";
       if (path.startsWith(`${scope}/`)) {
@@ -48,6 +78,11 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
       return await readFile(join(dir, path.slice("/proc/".length)), "utf8");
     },
   };
+}
+
+/** The fake's `podman start` of a unit whose stopped cgroup was left delegated. */
+export function leftoverStart(root: string): string {
+  return `if [ -f '${root}/${DELEGATED_LEFTOVER}' ]; then echo 'cgroup.procs: device or resource busy' >&2; exit 125; fi`;
 }
 
 export function invocationInspection(): string {
@@ -101,18 +136,26 @@ export function invocationManagement(root: string, kill: string): string {
           if [ -f '${root}/fail-placement' ]; then exit 1; fi
           /bin/mkdir "$dir" || exit 1
           printf 'populated 1\\n' > "$dir/events"
+          # The write's last argument asks it to delegate the unit; a leaf of a delegated unit
+          # has a memory counter.
+          if [ "\${12}" = delegate ] && [ ! -f '${root}/${NO_MEMORY_PEAK}' ] && [ ! -f '${root}/${REFUSE_DELEGATION}' ]; then
+            printf 'memory\\n' > '${root}/${UNIT_SUBTREE_CONTROL}'
+          fi
           [ ! -f '${root}/${LEAF_CPU_STAT}' ] || /bin/cp '${root}/${LEAF_CPU_STAT}' "$dir/cpu.stat"
+          if [ -f '${root}/${LEAF_MEMORY_PEAK}' ]; then /bin/cp '${root}/${LEAF_MEMORY_PEAK}' "$dir/memory.peak"
+          elif [ -f '${root}/${UNIT_SUBTREE_CONTROL}' ]; then printf '1048576\\n' > "$dir/memory.peak"; fi
           printf '0::%s/%s\\n' '${unit}' "$leaf" > '${root}/invocation-proc/'"$8"/cgroup
           : > "$dir/placed"
           while [ -f '${root}/${PLACEMENT_HOLD}' ]; do /bin/sleep 0.01; done
           exit 0 ;;
         "cd -- "*)
+          [ -z "$8" ] || /bin/rm -f -- '${root}/${UNIT_SUBTREE_CONTROL}' '${root}/${DELEGATED_LEFTOVER}'
           for dir in '${root}/invocation-leaves/'invoke-*; do
             [ -d "$dir" ] || continue
-            /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" && /bin/rmdir -- "$dir" || exit 1
+            /bin/rm -f -- "$dir/events" "$dir/placed" "$dir/cpu.stat" "$dir/memory.peak" && /bin/rmdir -- "$dir" || exit 1
           done
           exit 0 ;;
-        rmdir*) /bin/rm -f -- "$dir/cpu.stat" && /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
+        rmdir*) /bin/rm -f -- "$dir/cpu.stat" "$dir/memory.peak" && /bin/rm -- "$dir/events" "$dir/placed" && /bin/rmdir -- "$dir"; exit $? ;;
       esac
     fi`;
 }

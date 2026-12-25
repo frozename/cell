@@ -4,6 +4,7 @@ import type { Stats } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { InvocationProbe } from "./invocation-probe.js";
 import type { RuntimeDialect, UnitCreateSpec } from "./runtime-dialect.js";
 import type {
   LinuxBackendProbe,
@@ -48,8 +49,18 @@ import {
 
 const UNAVAILABLE = "Podman must be rootless with cgroup v2 and the configured storage root";
 const MANAGEMENT_OUTPUT_MAX_BYTES = 1_048_576;
+
+/** What the probe detail adds where commands run ungated, or gated without a memory reading. */
+function invocationNote({ unavailable, undelegated }: InvocationProbe): string {
+  if (unavailable !== undefined)
+    return `; invocation isolation unavailable: ${unavailable.slice(0, 2048)}`;
+  if (undelegated !== undefined)
+    return `; invocation memory peak unavailable: ${undelegated.slice(0, 2048)}`;
+  return "";
+}
+
 interface ProbeOptions {
-  readonly probeInvocation: (unit: string) => Promise<string | undefined>;
+  readonly probeInvocation: (unit: string) => Promise<InvocationProbe>;
   readonly images: ReadonlySet<string>;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
@@ -275,12 +286,11 @@ export class LinuxProbe {
       };
     }
     let inspectionProblem: string | undefined;
-    let invocationProblem: string | undefined;
+    let invocation: InvocationProbe = {};
     let cleanupFailure: Error | undefined;
     try {
       inspectionProblem = await this.inspectProbeUnit(spec);
-      if (inspectionProblem === undefined)
-        invocationProblem = await this.options.probeInvocation(unit);
+      if (inspectionProblem === undefined) invocation = await this.options.probeInvocation(unit);
     } finally {
       const removedUnit = await this.options.remove(unit);
       const removedWorkspace = await this.options.removeProbeWorkspace(workspace);
@@ -289,13 +299,7 @@ export class LinuxProbe {
         inspectionProblem ??= cleanupFailure?.message ?? "Podman probe cleanup failed";
     }
     return inspectionProblem === undefined
-      ? {
-          available: true,
-          detail:
-            invocationProblem === undefined
-              ? "rootless Podman with cgroup v2"
-              : `rootless Podman with cgroup v2; invocation isolation unavailable: ${invocationProblem.slice(0, 2048)}`,
-        }
+      ? { available: true, detail: `rootless Podman with cgroup v2${invocationNote(invocation)}` }
       : { available: false, detail: inspectionProblem.slice(0, 4096) };
   }
 

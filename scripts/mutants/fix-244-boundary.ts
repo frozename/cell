@@ -86,7 +86,7 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-108",
       file: BOUNDARY,
-      find: "      if (this.units.get(container) === resolved) this.invalidate(container);\n",
+      find: "        if (this.units.get(container) === unit) this.invalidate(container);\n",
       replace: "",
       change: "cache a failed unit lookup",
       tests: BOUNDARY_TESTS,
@@ -250,8 +250,8 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-128",
       file: BOUNDARY,
-      find: "    for (const placement of placements) delete placement.leaf;\n",
-      replace: "",
+      find: "      delete placement.leaf;\n      delete placement.unit;\n",
+      replace: "      delete placement.unit;\n",
       change: "keep leaf records after a whole-unit reap",
       tests: BOUNDARY_TESTS,
     },
@@ -299,7 +299,7 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-141",
       file: PROBE,
-      find: '    if (!(await waitWithin(placement.finished ?? Promise.resolve(), 2_000)))\n      return "gated probe placement did not settle";\n',
+      find: '    if (!gated.settled) return { unavailable: "gated probe placement did not settle" };\n',
       replace: "",
       change: "pass the probe before its placement settles",
       tests: PROBE_TESTS,
@@ -307,7 +307,7 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-142",
       file: PROBE,
-      find: "      !placement.verified ||\n",
+      find: "    placement.verified &&\n",
       replace: "",
       change: "pass the probe without a verified placement",
       tests: PROBE_TESTS,
@@ -315,7 +315,7 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-143",
       file: PROBE,
-      find: "      result.code !== 0 ||\n",
+      find: "    result.code === 0 &&\n",
       replace: "",
       change: "pass the probe when its command failed",
       tests: PROBE_TESTS,
@@ -323,7 +323,7 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-144",
       file: PROBE,
-      find: "      result.timedOut ||\n",
+      find: "    !result.timedOut &&\n",
       replace: "",
       change: "pass the probe when its command timed out",
       tests: PROBE_TESTS,
@@ -331,16 +331,16 @@ export const fix244Boundary: MutantSet = {
     {
       id: "244-145",
       file: PROBE,
-      find: ' ||\n      text(result.stdout) !== "invocation-ready"\n',
-      replace: "\n",
+      find: ' &&\n    text(result.stdout) === "invocation-ready";\n',
+      replace: ";\n",
       change: "pass the probe without the ready output",
       tests: PROBE_TESTS,
     },
     {
       id: "244-146",
       file: PROBE,
-      find: "    await boundary.stop(placement);\n    return undefined;",
-      replace: "    return undefined;",
+      find: "    await boundary.stop(gated.placement);\n",
+      replace: "",
       change: "pass the probe without proving its stop",
       tests: PROBE_TESTS,
     },

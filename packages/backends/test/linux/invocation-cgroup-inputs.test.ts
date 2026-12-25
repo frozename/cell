@@ -261,3 +261,44 @@ test.each([
   files.set(`${leafPath}/cpu.stat`, record);
   expect(await boundary.cpuUsec(leaf, 50).catch(String)).toMatch(/invalid cgroup CPU record/);
 });
+
+// Kills: reading the leaf's memory peak from anywhere but its own memory.peak, or in another unit.
+test("reads the leaf's memory peak from its own memory.peak", async () => {
+  const { boundary, files, reads } = fixture();
+  files.set(`${leafPath}/memory.peak`, "104857600\n");
+  expect(await boundary.memoryPeakBytes(leaf, 50)).toBe(104_857_600);
+  expect(reads).toEqual([`${leafPath}/memory.peak`]);
+});
+
+// Kills: calling a unit delegated when its leaves have no memory controller, or blaming a refused
+// delegation on the kernel, or a kernel without memory.peak on the runtime.
+test.each([
+  ["cpu memory pids\n", "0\n", "delegated"],
+  ["cpu pids\n", "0\n", "refused"],
+  ["\n", "0\n", "refused"],
+  ["\n", undefined, "no-peak"],
+  [undefined, undefined, "no-peak"],
+] as const)(
+  "a unit with subtree control %j and memory.peak %j reads as %s",
+  async (control, peak, expected) => {
+    const { boundary, files } = fixture({ memoryPeak: true });
+    if (control !== undefined) files.set(`${unitCgroup.path}/cgroup.subtree_control`, control);
+    if (peak !== undefined) files.set(`${unitCgroup.path}/memory.peak`, peak);
+    expect(await boundary.delegation(unitCgroup, 50)).toBe(expected);
+  },
+);
+
+// Kills: reporting a peak for a leaf that has no memory.peak, as on a kernel before 5.19 or in a
+// unit that could not be delegated, or accepting a record that is not one safe byte count.
+test.each([
+  ["no memory.peak", undefined, /cannot read file/],
+  ["an empty record", "", /invalid cgroup memory record/],
+  ["an unlimited record", "max\n", /invalid cgroup memory record/],
+  ["a signed record", "-1\n", /invalid cgroup memory record/],
+  ["two records", "1\n2\n", /invalid cgroup memory record/],
+  ["an unsafe record", "99999999999999999999\n", /invalid cgroup memory record/],
+] as const)("a leaf with %s has no memory reading", async (_label, record, reason) => {
+  const { boundary, files } = fixture();
+  if (record !== undefined) files.set(`${leafPath}/memory.peak`, record);
+  expect(await boundary.memoryPeakBytes(leaf, 50).catch(String)).toMatch(reason);
+});

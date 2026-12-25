@@ -111,6 +111,18 @@ export interface LinuxBackendOptions {
    */
   readonly invocationFreezeKill?: boolean;
   /**
+   * Opt in to reporting a gated invocation's `peakRssKiB` from its own cgroup, read on the host.
+   * The first placement in a unit then moves the unit's own processes into a `cell-unit` cgroup
+   * beside the invocation cgroups and enables the memory controller for the unit's children, and
+   * the capability probe checks that an exec still lands in such a unit. Default false: no unit
+   * cgroup is restructured, the probe runs no further exec, and a gated invocation reports the
+   * wrapper's memory figure, which covers the whole unit and which sandboxed code can forge.
+   * Turning it on has a cost that the lease pays from its own memory limit: an invocation cgroup
+   * removed while a page is still charged to it stays as kernel accounting. See the operator
+   * guide before enabling it for leases with a small memory limit, many invocations or no swap.
+   */
+  readonly invocationMemoryPeak?: boolean;
+  /**
    * Opt in to the `git-in` importer for terminal and scratch leases. Each import runs once in a
    * short-lived, networkless, read-only container of the lease's image with Git's hooks and
    * config disabled and strict object checks, and nothing from the bundle is checked out by Git:

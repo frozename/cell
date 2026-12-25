@@ -88,8 +88,8 @@ export const fix244Container: MutantSet = {
     {
       id: "244-308",
       file: CONTAINER,
-      find: "    this.dependencies.invocationBoundary?.invalidate(container);\n    const started",
-      replace: "    const started",
+      find: "    this.dependencies.invocationBoundary?.invalidate(container);\n    await this.startCleared",
+      replace: "    await this.startCleared",
       change: "keep a placement probe from before the start",
       tests: CONTAINER_TESTS,
     },
@@ -341,17 +341,17 @@ export const fix244Container: MutantSet = {
     {
       id: "244-339",
       file: CONTAINER,
-      find: "    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))\n      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await startUnit",
-      replace: "    await this.clearInvocationLeaves(leaseId);\n    await startUnit",
+      find: "    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))\n      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
+      replace: "    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
       change: "restart without waiting for the invocation clients",
       tests: CONTAINER_TESTS,
     },
     {
       id: "244-340",
       file: CONTAINER,
-      find: "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await startUnit",
+      find: "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
       replace:
-        "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await startUnit",
+        "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.startCleared",
       change: "restart without clearing invocation leaves",
       tests: CONTAINER_TESTS,
     },
