@@ -31,7 +31,12 @@ interface BackendFixture {
 export async function createBackendFixture(
   options: Pick<
     LinuxBackendOptions,
-    "execSignals" | "dependencyCacheRoot" | "gitImport" | "seccompProfiles" | "ociRuntime"
+    | "execSignals"
+    | "dependencyCacheRoot"
+    | "gitImport"
+    | "seccompProfiles"
+    | "ociRuntime"
+    | "invocationMemoryPeak"
   > &
     Partial<Pick<LinuxBackendOptions, "imageAllowlist" | "podmanPath">> = {},
 ): Promise<BackendFixture> {

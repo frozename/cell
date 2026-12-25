@@ -1,6 +1,6 @@
 import type { SandboxKind } from "@cell/contract";
 
-import type { ExecRoot, InvocationLeaf } from "./invocation-cgroup.js";
+import type { ExecRoot, InvocationLeaf, UnitCgroup } from "./invocation-cgroup.js";
 
 export interface InvocationPlacement {
   readonly leafName: string;
@@ -13,11 +13,18 @@ export interface InvocationPlacement {
    */
   failedAfterAbort?: boolean;
   leaf?: InvocationLeaf;
+  /**
+   * The unit cgroup the placement wrote to. It outlasts the leaf: a delegated unit keeps its home
+   * cgroup and its memory controller after its leaves are gone, and the reap clears those too.
+   */
+  unit?: UnitCgroup;
   /** The exec root the placement moved into the leaf. */
   root?: ExecRoot;
   verified: boolean;
   /** The leaf's CPU counter, read once before the leaf can be removed. */
   cpuUsec?: number;
+  /** The leaf's memory peak, read once before the leaf can be removed. */
+  peakBytes?: number;
   reclaiming?: Promise<void>;
 }
 

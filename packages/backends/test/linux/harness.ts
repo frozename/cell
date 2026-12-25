@@ -26,6 +26,7 @@ import {
   invocationInspection,
   invocationManagement,
   invocationProc,
+  leftoverStart,
 } from "./invocation-fixture.js";
 
 export const image = `cell-check@sha256:${"a".repeat(64)}`;
@@ -498,6 +499,7 @@ case "$1" in
   create) ${recordCreate(root)}
     ${createCommand(settings, root)} ;;
   start)
+    ${leftoverStart(root)}
     if [ -f '${root}/recover-start-delay' ]; then /bin/sleep 2; fi
     case "$*" in
       *cell.fetch-*) /usr/bin/touch '${root}/fetch-started'
@@ -523,7 +525,7 @@ case "$1" in
       *command\\ -v\\ cat*) /bin/cat; exit $? ;;
     esac
     ${invocationGate(root)}
-    case "$*" in *cell-probe-boundary*) printf invocation-ready; exit 0 ;; esac
+    case "$*" in *cell-probe-*) printf invocation-ready; exit 0 ;; esac
     if [ -f '${root}/exec-fail' ]; then exit 1; fi
     case "$*" in
       *stream-output*)

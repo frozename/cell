@@ -37,7 +37,9 @@ async function leaves(argvLog: string): Promise<string[]> {
   return [...new Set((await readFile(argvLog, "utf8")).match(/^invoke-[\da-f-]+$/gm))];
 }
 
-type ProcReader = Required<NonNullable<LinuxBackendInternals["invocationProc"]>>;
+type ProcReader = Required<
+  Pick<NonNullable<LinuxBackendInternals["invocationProc"]>, "listProc" | "readText">
+>;
 
 /** The shared fixture's reader of the fake /proc and cgroup files under `root`. */
 function fixtureProc(root: string): ProcReader {

@@ -70,6 +70,86 @@ seconds for the placement write after that. On a host that starts many invocatio
 heavy load, set `CELL_INVOCATION_DISCOVERY_TIMEOUT_MS` in the node process environment to an
 integer from 1000 to 300000 milliseconds; any other value fails backend construction.
 
+A placed command's `cpuS` is read on the host from its own cgroup, so it counts that command alone
+and sandboxed code cannot forge it. Its `peakRssKiB` is by default the in-unit wrapper's figure:
+the memory peak of the whole unit, over the lease's life unless the kernel let the wrapper reset
+it, which sandboxed code can forge. Check and build commands, and every command on a host without
+the invocation boundary, report the wrapper's readings for both.
+
+#### Per-invocation memory peak (`invocationMemoryPeak`)
+
+The Linux backend's `invocationMemoryPeak` option is off by default. With it off the backend
+restructures no cgroup, the capability probe runs no further exec, and every verb launches the
+Podman commands it launched before the option existed. Setting it to `true` makes a placed
+command's `peakRssKiB` the peak of its own cgroup, read on the host from that cgroup's
+`memory.peak`: it then counts that command alone and cannot be forged, and it is zero when it
+cannot be read, never the wrapper's figure.
+
+To give each invocation cgroup a memory counter, the first placement in a unit moves the unit's
+own processes into a `cell-unit` cgroup inside the unit's cgroup and enables the memory controller
+for the unit's children; the unit's limits still apply to all of them. This is part of the
+placement write the command already makes, and the counters are host files, so a command launches
+nothing more. The capability probe runs one more gated exec in its own unit (one `podman exec` and
+two `podman unshare`), which must be placed from the unit's cgroup or `cell-unit`, complete, and
+report a peak. If any of that fails, lease units are left as they are: commands keep their own
+cgroup, the targeted stop and `cpuS`, and report a `peakRssKiB` of zero. The probe's `detail` then
+ends with `invocation memory peak unavailable:` and one of `unit cgroup has no memory.peak`,
+`unit cgroup could not be delegated`, `exec after cgroup delegation was not placed`,
+`exec after cgroup delegation did not complete` or `invocation cgroup reported no memory peak`.
+Every probe tries again, and a unit keeps the arrangement it started with until it restarts. A
+kernel before 5.19 has the memory controller but no `memory.peak`; a placement write checks for the
+file before it moves anything, so on such a kernel no unit is restructured and the option costs
+nothing.
+
+The option has a cost that the lease pays from its own memory limit. A removed invocation cgroup
+stays in the kernel as a dying memory cgroup while any page is still charged to it: a file the
+command left in `/tmp` or `/home/sandbox`, or page cache it was the first to touch. Its accounting
+is charged to the unit. Measured on Ubuntu 24.04 with rootless Podman (Linux 7.0, 32 CPUs), each
+such cgroup held 68.6 KB, of which 60.2 KB was allocated per CPU: about 8 KB plus 1.9 KB for each
+CPU the kernel could bring online, on top of the page that pins it. That is about 72 MB after
+1,000 such invocations and about 290 MB after the 4,096 a lease accepts. On a 128-CPU host the
+same formula gives about 250 KB each and about 1 GiB after 4,096, which is extrapolated, not
+measured. An invocation that leaves nothing behind leaves no dying cgroup.
+
+What releases a dying cgroup depends on what pins it. Page cache is reclaimed when the unit comes
+under memory pressure, with or without swap. A file in the scratch mounts is tmpfs, whose pages can
+only be swapped out: with swap the unit can use, pressure releases it; without swap nothing does
+until the file is deleted or the unit restarts. In a 1 GiB lease holding 1,500 dying cgroups, a
+950 MiB write to `/tmp` completed where page cache pinned them, and where files in `/tmp` pinned
+them and swap was available; without swap the same write was OOM-killed, so the accounting alone
+had pushed the lease into its limit.
+
+The backend therefore gives a unit a budget. Each placement write reads the per-CPU accounting
+charged to the unit (`percpu` in its `memory.stat`, which includes its live invocation cgroups)
+and the unit's `memory.max`. While that accounting is above one sixteenth of the limit, a unit is
+not delegated, and a delegated unit has the memory controller dropped from its children. From
+then on the unit's invocations get no memory cgroup, add nothing to the accounting and report a
+`peakRssKiB` of zero, as do those running when the controller was dropped; the dying cgroups it
+already holds stay until their pages go. A unit restart gives the unit a new cgroup and its
+invocations a peak again. With the measured ratio this holds the accounting near 7% of the lease's
+memory limit, plus that of the invocations placed while the budget was being crossed. The check is
+two host file reads inside the placement write and launches nothing. A unit without a memory limit
+has no budget.
+
+The backend does not write the unit's `memory.reclaim` to release dying cgroups. On the same host,
+with swap, an 8 MB reclaim request released all 1,000 cgroups pinned by files in `/tmp` and took
+about 4 MB of a running invocation's page cache; those pinned by page cache were released only by a
+request the size of the limit, which also evicted a running invocation's whole page cache and
+swapped out its memory. Without swap no request released a cgroup pinned by a file in `/tmp`.
+Reclaiming an invocation's cgroup just before removing it released page cache, but with swap it
+swapped the invocation's `/tmp` pages out while they were still charged, and no later request
+released those cgroups at all. So where reclaim can release a dying cgroup the kernel already does
+it before the lease reaches its limit, and where it cannot, a request from the host only costs
+running invocations their cache.
+
+Leave the option off where leases have small memory limits, where a lease runs many invocations
+that leave files in `/tmp` or `/home/sandbox`, where units have no swap to use, or on hosts with
+many CPUs: there the budget is reached early, and from then on the option yields only zeros. If a
+stopped unit's cgroup is left delegated and its next start fails, the backend looks up the
+container's ID, searches the host's cgroup tree for a cgroup of that container that still has
+`cell-unit`, clears it if it is empty and starts the unit once more; this runs only after a failed
+start and only with the option on.
+
 ### Retention
 
 | Key                                                                     | Meaning                                                                                                                                                      |
