@@ -7,9 +7,9 @@ import {
   SandboxOfferSchema,
 } from "@cell/contract";
 
-import type { AdmissionCatalogue } from "../admission-catalogue.js";
 import type { ControlPlane, ControlPlaneDependencies } from "./types.js";
 
+import { type AdmissionCatalogue, withinKindFlavours } from "../admission-catalogue.js";
 import { type ControlAuth, reply } from "./auth.js";
 
 type Catalogue = { get(): AdmissionCatalogue; set(value: boolean): void };
@@ -43,8 +43,13 @@ export function offerDrainHandlers(
     offer: auth.client("sandbox.offer", OfferRequestSchema, () => {
       const { enabled, draining, classes, flavours } = catalogue.get();
       // §3.4: "Do not advertise a class using a reserved policy or substitute another policy to grant the request."
+      // Acquire refuses a class listing a flavour its kind may not run on (ADR 0003), so the offer
+      // leaves it out too; passed on, it would fail validation of the whole offer.
       const offered = classes.filter(
-        ({ kind, network }) => isOfferedKind(kind) && network.runtime === "none",
+        (entry) =>
+          isOfferedKind(entry.kind) &&
+          entry.network.runtime === "none" &&
+          withinKindFlavours(entry),
       );
       return reply(
         SandboxOfferSchema.parse({

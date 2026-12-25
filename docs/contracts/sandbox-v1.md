@@ -283,17 +283,19 @@ The set is closed in v1. `ContractMismatch` is synthesized by the client only. A
 
 After request validation and authentication, evaluate these eligibility checks in order. Refuse immediately on the first failure, without entering the queue. Also refuse an already queued request immediately if the node becomes disabled or starts draining, in that order.
 
-| Acquire condition                                                              | `SandboxRefusal` or grant action |
-| ------------------------------------------------------------------------------ | -------------------------------- |
-| Node is disabled                                                               | `SandboxDisabled`                |
-| Node is draining                                                               | `Draining`                       |
-| Kind not offered or kind or class runtime policy reserved                      | `KindNotOffered`                 |
-| Kind is offered, but class is unknown or belongs to a different kind           | `ClassUnknown`                   |
-| Explicit flavour not available for the class, or no class flavour is available | `FlavourUnavailable`             |
-| No eligible flavour runs the requested sandbox `requirements.os`               | `FlavourUnavailable`             |
-| No remaining flavour has the exact requested `requirements.bun`                | `ToolchainMissing`               |
+| Acquire condition                                                                                      | `SandboxRefusal` or grant action |
+| ------------------------------------------------------------------------------------------------------ | -------------------------------- |
+| Node is disabled                                                                                       | `SandboxDisabled`                |
+| Node is draining                                                                                       | `Draining`                       |
+| Kind not offered, kind or class runtime policy reserved, or class lists a flavour its kind may not use | `KindNotOffered`                 |
+| Kind is offered, but class is unknown or belongs to a different kind                                   | `ClassUnknown`                   |
+| Explicit flavour not available for the class, or no class flavour is available                         | `FlavourUnavailable`             |
+| No eligible flavour runs the requested sandbox `requirements.os`                                       | `FlavourUnavailable`             |
+| No remaining flavour has the exact requested `requirements.bun`                                        | `ToolchainMissing`               |
 
 The reserved runtime network policies in v1 are `brokered`, `lease-private` and `open`. Return `KindNotOffered` if the kind is reserved or the requested class of that kind uses a reserved policy, even if the node is misconfigured to enable it. Do not advertise a class using a reserved policy or substitute another policy to grant the request. Acquire selects the policy through kind and class; there is no request field for overriding it.
+
+A class lists only flavours its kind may use (section 3.1). The node may first narrow a configured class to the flavours it can provision. If the requested class still lists a flavour its kind may not use, such as a `terminal` class listing `darwin-native`, return `KindNotOffered` and do not advertise the class, even if the class also lists an allowed flavour. A class that lists only allowed flavours follows the flavour rows above: a request naming a flavour outside the class gets `FlavourUnavailable`.
 
 For an eligible request, `@cell/node` owns the acquire queue, priority-pending state and re-evaluation loop through the `waitMs` deadline. The node queries the embedder's gate-input provider on every admission evaluation, including re-evaluations of queued requests. The provider returns measurements (load1, host memory available, swap percentage and guard band), not an admission verdict. The node owns the thresholds, including the configured host memory reserve, and performs the checks below in order. While `waitMs` remains, queue the request if any check fails, except as bounded by the queue limits below. At the deadline, report the first check in this order that still fails. `waitMs: 0` means one immediate pass. If all checks pass, grant and clamp `ttlS` to `maxTtlS`.
 

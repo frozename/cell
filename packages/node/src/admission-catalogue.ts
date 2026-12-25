@@ -5,6 +5,7 @@ import {
   isFlavour,
   isKindPreemptibility,
   isOfferedKind,
+  NodeGrantSchema,
   type NodeSandboxRefusal,
   type SandboxClass,
   SandboxClassSchema,
@@ -62,6 +63,17 @@ function matchingFlavours(
   );
 }
 
+// The contract publishes its kind-to-flavour table only through the schemas that enforce it. The
+// node grant is the smallest of them; its node and class fields are placeholders. A string outside
+// the contract's flavour set is an invalid catalogue, not a refusal: it is left to fail validation.
+export function withinKindFlavours({ kind, flavours }: SandboxClass): boolean {
+  return flavours.every(
+    (flavour) =>
+      !isFlavour(flavour) ||
+      NodeGrantSchema.safeParse({ node: "node", kind, class: "class", flavour }).success,
+  );
+}
+
 export function eligibility(request: AcquireRequest, catalogue: AdmissionCatalogue): Eligibility {
   if (typeof catalogue.enabled !== "boolean" || typeof catalogue.draining !== "boolean") {
     throw new TypeError("Invalid admission catalogue state");
@@ -78,7 +90,13 @@ export function eligibility(request: AcquireRequest, catalogue: AdmissionCatalog
     ({ id, kind }) => id === request.class && kind === request.kind,
   );
   if (candidate === undefined) return { reason: "ClassUnknown" };
-  if (candidate.network.runtime !== "none") return { reason: "KindNotOffered" };
+  // ADR 0003: a class listing a flavour its kind may not run on is refused as given, like a class
+  // with a reserved policy; this function does not drop the flavour and grant on another. The node
+  // service narrows a class to the flavours its backends provision before this runs, so through it
+  // the refusal is reached only when a backend provisions the excess flavour for the kind.
+  if (candidate.network.runtime !== "none" || !withinKindFlavours(candidate)) {
+    return { reason: "KindNotOffered" };
+  }
   const selectedClass = SandboxClassSchema.parse(candidate);
   const flavours = matchingFlavours(request, catalogue, selectedClass);
   if (flavours.length === 0) return { reason: "FlavourUnavailable" };
