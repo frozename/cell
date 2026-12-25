@@ -463,7 +463,20 @@ test("the root manifest must be present and its patch map must match the lockfil
   ).toThrow("Manifest and lockfile patch maps do not match");
 });
 
+function countValues(sources: readonly Uint8Array[]): number {
+  let count = 0;
+  for (const source of sources) {
+    const text = new TextDecoder().decode(source).replaceAll(/,(?=\s*[\]}])/gu, "");
+    JSON.parse(text, (_key, value: unknown) => {
+      count += 1;
+      return value;
+    });
+  }
+  return count;
+}
+
 const caps = [
+  { limits: { valueCount: 1 }, error: "Dependency inputs exceed value limit" },
   { limits: { lockfileBytes: lockfile.bytes.length - 1 }, error: "Lockfile exceeds size limit" },
   { limits: { manifestBytes: 1 }, error: "Manifest exceeds size limit" },
   { limits: { memberCount: 2 }, error: "Too many workspace members" },
@@ -478,7 +491,50 @@ test("default lockfile, manifest, member and patch caps match the prepare policy
     patchCount: 1024,
     patchFileBytes: 1024 * 1024,
     patchTotalBytes: 8 * 1024 * 1024,
+    valueCount: 500_000,
   });
+});
+
+const valueLimitError = "Dependency inputs exceed value limit";
+
+// Kills: checking the count after the whole text is parsed, raising the default cap, or leaving
+// any container or primitive type out of the count.
+test.each(["0", "true", "false", "null", '""', "[]", "{}", '{"a":0}'])(
+  "parsing stops at the value cap before it reads the rest of an array of %s",
+  (value) => {
+    const source = `{"catalog":[${`${value},`.repeat(500_000)}!`;
+    expect(() => parseBunLock(bytes(source))).toThrow(valueLimitError);
+  },
+);
+
+// Kills: a cap too small for a lockfile several times larger than the largest one sampled.
+test("a lockfile with 50,000 packages stays within the default caps", () => {
+  const names = Array.from({ length: 50_000 }, (_, index) => `gear-${String(index)}`);
+  const packages = names.map(
+    (name) =>
+      `"${name}": ["${name}@1.2.3", "", { "dependencies": { "gear-0": "^1.2.3", "gear-1": "^1.2.3" }, "bin": "x" }, "${integrity}"],\n`,
+  );
+  const source = bytes(
+    `{"lockfileVersion":1,"workspaces":{"":{"name":"demo-root"}},"packages":{\n${packages.join("")}}}`,
+  );
+  const lock = parseBunLock(source);
+  expect(Object.keys(lock.packages)).toHaveLength(names.length);
+  expect(() => {
+    validateLockfilePolicy(lock, [], [origin]);
+  }).not.toThrow();
+});
+
+// Kills: an exclusive cap, or giving the lockfile or any manifest a count of its own.
+test("the value cap is shared by the lockfile, the root manifest and the member manifests", () => {
+  const total = countValues([
+    lockfile.bytes,
+    inputs.rootManifest,
+    ...inputs.members.map(({ manifest }) => manifest),
+  ]);
+  const validate = (valueCount: number): unknown =>
+    validateDependencyInputs(inputs, requestDigest, [origin], { valueCount });
+  expect(validate(total)).toMatchObject({ lockfile });
+  expect(() => validate(total - 1)).toThrow(valueLimitError);
 });
 
 // Kills: ignoring a configured input cap.
