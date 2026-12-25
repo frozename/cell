@@ -131,11 +131,15 @@ function packEntry(reader: Reader, hashBytes: number): PackEntry {
 class Expansion {
   readonly baseSizes = new Map<string, number>();
   private readonly budget: WriteBackBudget;
-  /** The delta depth of every entry so far, by its offset. */
-  private readonly depths = new Map<number, number>();
+  /** Where every entry so far starts, in order, and its delta depth. */
+  private readonly offsets: Uint32Array;
+  private readonly depths: Uint8Array;
+  private entries = 0;
 
-  constructor(budget: WriteBackBudget) {
+  constructor(count: number, budget: WriteBackBudget) {
     this.budget = budget;
+    this.offsets = new Uint32Array(count);
+    this.depths = new Uint8Array(count);
   }
 
   add(reader: Reader, hashBytes: number): void {
@@ -145,13 +149,32 @@ class Expansion {
     const data = reader.inflate(size);
     if (base === undefined) {
       this.budget.spend("expandedBytes", size);
-      this.depths.set(start, 0);
+      this.record(start, 0);
       return;
     }
     const delta = new Reader(data);
     const baseSize = delta.size();
     this.budget.spend("expandedBytes", delta.size());
-    this.depths.set(start, this.deltaDepth(base, baseSize));
+    this.record(start, this.deltaDepth(base, baseSize));
+  }
+
+  private record(offset: number, depth: number): void {
+    this.offsets[this.entries] = offset;
+    this.depths[this.entries] = depth;
+    this.entries += 1;
+  }
+
+  /** The depth of the entry that starts at the offset. */
+  private depthAt(offset: number): number {
+    let low = 0;
+    let high = this.entries;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if ((this.offsets[middle] ?? 0) < offset) low = middle + 1;
+      else high = middle;
+    }
+    if (low === this.entries || this.offsets[low] !== offset) reject("integrity");
+    return this.depths[low] ?? 0;
   }
 
   private deltaDepth(base: number | string, baseSize: number): number {
@@ -160,7 +183,7 @@ class Expansion {
       this.baseSizes.set(base, baseSize);
       return 1;
     }
-    const depth = (this.depths.get(base) ?? reject("integrity")) + 1;
+    const depth = this.depthAt(base) + 1;
     if (depth > MAX_DELTA_DEPTH) reject("oversized");
     return depth;
   }
@@ -176,7 +199,7 @@ class Expansion {
  * delta that lies fails the import without growing past what was counted.
  *
  * Returns every base that a delta names by object, with the size the deltas declare for it. The
- * depth limit holds only if none of them is itself in the pack: see `completePack`.
+ * depth limit holds only if none of them is itself in the pack: see `PackCompletion`.
  */
 export function checkPackExpansion(
   pack: Uint8Array,
@@ -187,7 +210,7 @@ export function checkPackExpansion(
   const count = packCount(pack).getUint32(0);
   budget.spend("packObjects", count);
   const reader = new Reader(pack.subarray(0, -hashBytes), PACK_HEADER_BYTES);
-  const expansion = new Expansion(budget);
+  const expansion = new Expansion(count, budget);
   for (let index = 0; index < count; index += 1) expansion.add(reader, hashBytes);
   // Git must find the same objects at the same offsets, up to the checksum.
   if (reader.offset !== pack.byteLength - hashBytes) reject("integrity");
@@ -198,13 +221,27 @@ function packCount(pack: Uint8Array): DataView {
   return new DataView(pack.buffer, pack.byteOffset + PACK_COUNT_OFFSET, 4);
 }
 
-/** Encodes a whole object as a pack entry. */
-export function wholeEntry(type: keyof typeof WHOLE_TYPES, data: Uint8Array): Uint8Array {
-  const header = [(WHOLE_TYPES[type] << 4) | (data.byteLength % 16)];
-  for (let rest = Math.floor(data.byteLength / 16); rest > 0; rest = Math.floor(rest / 128)) {
+function packChecksum(pack: Uint8Array, hashBytes: number): Buffer {
+  return createHash(hashBytes === 20 ? "sha1" : "sha256")
+    .update(pack.subarray(0, -hashBytes))
+    .digest();
+}
+
+export function checkPackChecksum(pack: Uint8Array, hashBytes: number): void {
+  if (!packChecksum(pack, hashBytes).equals(pack.subarray(-hashBytes))) reject("integrity");
+}
+
+function entryHeader(type: keyof typeof WHOLE_TYPES, size: number): Uint8Array {
+  const header = [(WHOLE_TYPES[type] << 4) | (size % 16)];
+  for (let rest = Math.floor(size / 16); rest > 0; rest = Math.floor(rest / 128)) {
     header.push((header.pop() ?? 0) | 0x80, rest % 128);
   }
-  return Buffer.concat([Uint8Array.from(header), deflateSync(data, { level: 1 })]);
+  return Uint8Array.from(header);
+}
+
+/** More than an entry of the given size can take, even if it does not compress. */
+function entryBound(size: number): number {
+  return size + Math.ceil(size / 8) + 64;
 }
 
 /**
@@ -212,22 +249,38 @@ export function wholeEntry(type: keyof typeof WHOLE_TYPES, data: Uint8Array): Ui
  * for a base in the pack first, so deltas that name each other's results could chain without limit.
  * With each base appended, a pack that also holds one has two copies of it, and `--strict` refuses
  * a pack that holds an object twice.
+ *
+ * Each base is written straight into one buffer, so no second copy of them is ever held.
  */
-export function completePack(
-  pack: Uint8Array,
-  bases: readonly Uint8Array[],
-  hashBytes: number,
-): Uint8Array {
-  const completed = Buffer.concat([
-    pack.subarray(0, -hashBytes),
-    ...bases,
-    new Uint8Array(hashBytes),
-  ]);
-  const count = packCount(completed);
-  count.setUint32(0, count.getUint32(0) + bases.length);
-  const checksum = createHash(hashBytes === 20 ? "sha1" : "sha256")
-    .update(completed.subarray(0, -hashBytes))
-    .digest();
-  completed.set(checksum, completed.byteLength - hashBytes);
-  return completed;
+export class PackCompletion {
+  private readonly buffer: Uint8Array;
+  private readonly hashBytes: number;
+  private end: number;
+
+  constructor(pack: Uint8Array, hashBytes: number, bases: readonly { readonly size: number }[]) {
+    this.hashBytes = hashBytes;
+    this.end = pack.byteLength - hashBytes;
+    const room = bases.reduce((total, { size }) => total + entryBound(size), 0);
+    this.buffer = new Uint8Array(pack.byteLength + room);
+    this.buffer.set(pack.subarray(0, this.end));
+    const count = packCount(this.buffer);
+    count.setUint32(0, count.getUint32(0) + bases.length);
+  }
+
+  append(type: keyof typeof WHOLE_TYPES, data: Uint8Array): void {
+    this.write(entryHeader(type, data.byteLength));
+    // One chunk that fits the whole stream spares zlib from joining a second copy of it.
+    this.write(deflateSync(data, { level: 1, chunkSize: entryBound(data.byteLength) }));
+  }
+
+  finish(): Uint8Array {
+    const completed = this.buffer.subarray(0, this.end + this.hashBytes);
+    completed.set(packChecksum(completed, this.hashBytes), this.end);
+    return completed;
+  }
+
+  private write(bytes: Uint8Array): void {
+    this.buffer.set(bytes, this.end);
+    this.end += bytes.byteLength;
+  }
 }

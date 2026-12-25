@@ -5,6 +5,7 @@ import { deflateSync } from "node:zlib";
 
 import type { WriteBackResult } from "../src/index.js";
 
+import { WRITE_BACK_LIMITS } from "../src/write-back-budget.js";
 import { inTemp } from "./concrete-fixtures.js";
 import {
   apply,
@@ -304,7 +305,7 @@ test(
     await inTemp(async (dir) => {
       const fixture = await repositories(dir);
       const { client } = fixture;
-      const from = MAX_TRANSFER_BYTES / 2 + 1;
+      const from = WRITE_BACK_LIMITS.baseBytes / 2 + 1;
       const oids = [await blob(client, "a".repeat(from)), await blob(client, "b".repeat(from))];
       const before = await objectFiles(client);
       const extras = oids.map((base) => ({ base, data: delta({ from, to: 11, copy: 10 }) }));

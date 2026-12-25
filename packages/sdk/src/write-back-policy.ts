@@ -17,9 +17,12 @@ interface TreeEntry {
 export type Tree = ReadonlyMap<string, TreeEntry>;
 
 const MAX_PATH_BYTES = 4096;
+/** Files and directories that one commit's tree may check out. */
 const MAX_ENTRIES = 1_000_000;
 const MAX_LINK_BYTES = 4096;
 const MAX_LINK_HOPS = 40;
+/** Target bytes that cost one step to split and look up. */
+const LINK_STEP_BYTES = 64;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 // Raw tree modes exactly as Git writes them. Git canonicalises an unusual mode when it lists a
@@ -110,10 +113,11 @@ function treeEntry(mode: string, name: string, oid: string): TreeEntry {
 }
 
 /** Parses one raw tree object and applies the policy that depends only on an entry's own name. */
-export function parseTree(data: Uint8Array, hashBytes: number): Tree {
+export function parseTree(data: Uint8Array, hashBytes: number, budget: WriteBackBudget): Tree {
   const tree = new Map<string, TreeEntry>();
   let start = 0;
   while (start < data.byteLength) {
+    budget.spend("treeEntries", 1);
     const space = data.indexOf(0x20, start);
     const nul = data.indexOf(0, space + 1);
     const end = nul + 1 + hashBytes;
@@ -138,8 +142,11 @@ export function checkContent(data: Uint8Array): void {
   if (!hasNoCredentialContent(data)) reject("secret-content");
 }
 
+export function checkLinkSize(size: number): void {
+  if (size === 0 || size > MAX_LINK_BYTES) reject("unsafe-entry");
+}
+
 export function linkTarget(data: Uint8Array): string {
-  if (data.byteLength === 0 || data.byteLength > MAX_LINK_BYTES) reject("unsafe-entry");
   const link = decode(data);
   if (hasControl(link) || link.includes("\\") || link.startsWith("/")) reject("unsafe-entry");
   return link;
@@ -280,6 +287,7 @@ export class TreePolicy {
     this.hops += 1;
     if (this.hops > MAX_LINK_HOPS) reject("unsafe-entry");
     const target = this.objects.links.get(link) ?? reject("integrity");
+    this.budget.spend("linkSteps", Math.ceil(target.length / LINK_STEP_BYTES));
     for (const part of target.split("/")) this.enter(directories, part);
   }
 
