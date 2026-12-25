@@ -2,7 +2,9 @@
 
 Status: design proposal for issue #72. Phase 0 of the rollout in section 6 is implemented by #253:
 the `CELL_REAP_TIMINGS` stage timers and the single-exec and sequential end-to-end reports. Its
-results are in section 3.5. Phases 1 to 4 are not implemented. Scope: the Linux Podman backend
+results are in section 3.5. The cost of the leaf path, which phase 1 waits for, is measured by the
+`CELL_LEAF_TIMINGS` timers and the scenario of section 3.6, whose results are still to be filled in.
+Phases 1 to 4 are not implemented. Scope: the Linux Podman backend
 (`packages/backends/src/linux`). The measured timings are in section 3.5, and section 4 repeats
 some of them; the other timings quoted below come from constants in the code.
 
@@ -248,13 +250,14 @@ Measurement in Linux CI, using the existing e2e harness:
    over run-to-run noise and the sequential scenario does not regress p50 or p90.
 
 Phase 0 did the reap stage timer of item 1, the flag-off run of item 2 and the scenario of item 3.
-There is no leaf path timer yet (`ReapStage` in `reap-timings.ts` has only stop, start and scratch),
-and the flag-on run needs the phase 1 code.
+The leaf path timer of item 1 came later and has its own scenario (section 3.6). The flag-on run needs
+the phase 1 code.
 
 Phase 0 results (report only, no threshold). Set `CELL_REAP_TIMINGS=1` to record the stages.
-Source: the `e2e-reap-timings` artifact, which holds `e2e-overhead.json`, `e2e-reap-single.json`
+Source: three reports of the `e2e-reap-timings` artifact, `e2e-overhead.json`, `e2e-reap-single.json`
 (schema `cell-e2e-reap-single/v2`) and `e2e-reap-sequential.json` (schema
-`cell-e2e-reap-sequential/v2`). All three are also printed in the job summary. Each reap line
+`cell-e2e-reap-sequential/v2`). All three are also printed in the job summary. The artifact now also
+holds `e2e-leaf-path.json`, the report of section 3.6. Each reap line
 records how its scratch proof ended (`ok`, `failed` or `superseded`), and the reap reports count
 the outcomes. A release supersedes a proof still in flight, so the scratch percentiles cover only
 the proofs that reached a verdict.
@@ -359,16 +362,103 @@ and then runs:
 
 ```sh
 export CELL_REAP_TIMINGS=1
+export CELL_LEAF_TIMINGS=1
 cd test/linux-real
 bun test ./node-e2e.test.ts
 ```
 
 On a Linux host with `RUNNER_TEMP` set, `bun run check:ci` replays the same steps. Without
-`CELL_REAP_TIMINGS` the scenarios still run and write their reports, with no reap statistics.
+`CELL_REAP_TIMINGS` the scenarios still run and write their reports, with no reap statistics, and
+without `CELL_LEAF_TIMINGS` the leaf path report has no stage figures.
 
 Default: ship off by default, per the standing rule on new behaviour. The flag (working name
 `deferredReap`, backend option) is per backend and recorded per lease at creation, so a lease
 never changes mode mid-life.
+
+### 3.6 Measuring the leaf path
+
+What is measured. Set `CELL_LEAF_TIMINGS=1` and the Linux backend writes one line to stderr (schema
+`cell-leaf-timings/v1`) for each gated invocation whose leaf it removed. Unset, which is the default,
+no timer is built and no line is written. Set or not, the backend launches the same Podman commands,
+and `check` and `build` stay outside the leaf (`leaf-timings.test.ts`). No part of phase 1 exists.
+
+| Field | What it spans |
+| --- | --- |
+| `unitMs` | Finding the unit's cgroup. The first placement after a unit start runs `podman inspect`; a later one reads the cached answer. It runs while the `podman exec` client is starting, so most of it is hidden behind that start and it is not an added response cost. |
+| `rootMs` | From there until the exec's root process is found in `/proc`. Most of it is the start of the `podman exec` client, which an exec without a leaf pays too, so it is not a cost of the leaf. |
+| `placeMs` | The placement write (`podman unshare`) and its verification. With the memory peak option and concurrent execs on one unit it also includes the wait for the unit's first, delegating write. This scenario has neither. |
+| `heldMs` | From the start of the root process until the host has verified the placement. It contains `placeMs` and the end of `rootMs`, so the three are not added up. The process start has a resolution of 10 ms. The payload passes its start gate earlier, as soon as the root has moved, so this is an upper bound of the wait at the gate, and its last part can overlap the payload's run. |
+| `killMs` | The kill (`podman unshare`), the wait for `populated 0` and the two `ptrace_scope` reads. Absent when the leaf was already empty. |
+| `removeMs` | The leaf's `rmdir` (`podman unshare`), with the check that it is empty when nothing had to be killed. |
+| `outcome` | `reclaimed` when the exec's own exit left the leaf empty, `killed` when a stop killed it first. A leaf that goes any other way (a failed placement or stop, a unit restart or removal) writes no line. |
+
+Where it is measured. `check` and `build` do not use the leaf, so the scenario runs the command of the
+one-exec scenario, `/bin/true`, as a `terminal` exec, which does. Each round has three leases, one exec
+each, on units with the limits and the image of that scenario:
+
+- `wholeUnit`: a `check` exec as it runs today, ended by the stop and the start.
+- `leaf`: the same command as a `terminal` exec.
+- `leafSurvivor`: a `terminal` exec that leaves a process behind, so the stop has something to kill.
+
+After a normal exit the executor does not stop a `terminal` exec, but phase 1 would, so the scenario
+calls the existing targeted stop itself. It runs 12 rounds, discards two, and reverses the order of the
+modes in every other round. It waits 0.5 s after each unit's start, so that the unit's first scratch
+check is not part of any mode.
+
+How to read it. The report is `e2e-leaf-path.json` (schema `cell-e2e-leaf-path/v1`) in the
+`e2e-reap-timings` artifact, and is printed in the job summary. It is report only: no duration has a
+bound.
+
+- `leafLessWholeUnit.leaf.responseS` answers the open question. `responseS` runs from the launch until
+  the mode's stop has completed: the kill and removal of the leaf, or the whole unit's stop and the
+  start after it. The start is counted because the response waits for it today, although nothing of
+  the exec is left by then. Each value is the difference between the two modes of one round. A
+  negative p50 is what phase 1 could save on the final exec of a lease whose processes have all
+  exited; zero or more means that the leaf path costs as much as the stop and the start.
+- `leafLessWholeUnit.leafSurvivor.responseS` is the same for an exec that leaves a process behind. The
+  whole-unit side of it ran `/bin/true`; the stop's cost does not depend on what it kills, but that is
+  an assumption here, not a measurement.
+- `leafLessWholeUnit.leaf.childS` is the part of the leaf's cost that falls before the reported exit:
+  the wait until the placement is verified, and the removal of an empty leaf. Compare it with `heldMs`
+  plus `removeMs`, but do not expect them to be equal. It can be lower, because the payload starts as
+  soon as its root has moved, so its run overlaps the end of `heldMs`. It can be higher, because the
+  `podman inspect` of `unitMs` runs beside the start of the `podman exec` client and may delay it. A
+  gap that neither explains means that something else separates the two kinds, and the comparison
+  should not be used.
+- `modes.leaf.leaf.outcomes` says how many leaves were empty in time. A `killed` there is an exec whose
+  last process was still leaving the leaf when it was checked, and it pays `killMs` as well.
+- For the repeat-exec path, take the leaf's own cost (`childS` difference plus the leaf mode's `stopS`)
+  as an addition: there the restart is moved, not saved.
+
+How well it transfers to `check` and `build`:
+
+- Same: the exec wrapper and its gate, the placement, kill and removal code, the image, the limits, the
+  command and the host. The leaf path does not look at the kind.
+- Same by construction: every exec measured is the first placement of its unit, so it pays the
+  `podman inspect`. So would every exec under phase 1, because each one starts on a new or a restarted
+  unit. That call is mostly hidden behind the client's start (`unitMs`).
+- Not covered: the scenario drives the backend through the executor, without the node, a synced
+  workspace or a dependency view, so `verbs.exec` and `cellOverheadP50S` are not in it. The leaf path
+  touches none of these, but its figures are not to be added to those of section 3.5 from another run;
+  compare modes within one report.
+- Not covered: a workload with many processes at its exit, which can take longer to reach
+  `populated 0` than one `sleep`, a loaded host, and the dirty flag and admission of phase 1. The
+  result is therefore a lower bound of the cost of phase 1, and an upper bound of its gain.
+
+Results: none yet. The table is filled in from the first `main` runs that publish the report.
+
+| Figure                                         | p50 | p90 |
+| ---------------------------------------------- | --- | --- |
+| `wholeUnit` `responseS` (s)                    |     |     |
+| `leaf` `responseS` (s)                         |     |     |
+| `leafSurvivor` `responseS` (s)                 |     |     |
+| `leafLessWholeUnit.leaf.responseS` (s)         |     |     |
+| `leafLessWholeUnit.leafSurvivor.responseS` (s) |     |     |
+| `leafLessWholeUnit.leaf.childS` (s)            |     |     |
+| `leaf` `heldMs`, start to verified (ms)        |     |     |
+| `leaf` `placeMs`, placement (ms)               |     |     |
+| `leafSurvivor` `killMs`, kill and proof (ms)   |     |     |
+| `leaf` `removeMs`, removal (ms)                |     |     |
 
 ## 4. What the safe version saves
 
@@ -378,7 +468,8 @@ The stop and the start are about 0.168 s of the 0.172 s exec overhead in the pha
 runs many execs. If the leaf path adds overhead comparable to what it saves, the net on the common
 path is small, and the complexity (a dirty state, a second admission path, a changed cancel path for
 check and build) is hard to justify. Phase 0 did not measure the leaf path, because check and build
-do not use it today. The exec wrapper they already run in is part of the measured `verbs.exec`.
+do not use it today; section 3.6 measures it on terminal execs. The exec wrapper they already run in
+is part of the measured `verbs.exec`.
 The design should not proceed past Phase 1 without the flag-off and flag-on comparison in 3.5
 showing a real gain.
 
@@ -421,8 +512,8 @@ Real rootless Podman (`test/linux-real`, Linux CI):
 
 ## 6. Phased rollout
 
-0. Measure. Add the stage timers and the A/B scenarios from 3.5 with no behaviour change. Decide
-   whether to continue, from the numbers.
+0. Measure. Add the stage timers and the A/B scenarios from 3.5 and the leaf path scenario from 3.6
+   with no behaviour change. Decide whether to continue, from the numbers.
 1. Release-follows only. Behind the off-by-default flag: kill and prove with the leaf, set dirty,
    restart at next admission, skip on release. Record the proven leaf kill as `cleaned`, so sync
    apply keeps skipping its pause (3.3). Fallbacks as in 3.1. Fake and real tests as above.

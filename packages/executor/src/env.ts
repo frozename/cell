@@ -92,6 +92,11 @@ export const ENV = {
       "Integer milliseconds from 1000 to 300000 the Linux backend allows from an invocation's exec client start until it finds the invocation's process to place in its own cgroup. Default 20000. Raise it on a host that runs many simultaneous invocations under load; the placement write keeps its own fixed bound.",
     sensitive: false,
   },
+  CELL_LEAF_TIMINGS: {
+    description:
+      "Opt-in measurement: when set to a non-empty value, the Linux backend writes one line per gated invocation whose cgroup leaf it removed to stderr, with the durations in milliseconds of the unit lookup, the process discovery, the placement, the time from the start of its root process until the placement was verified, the kill and proof when one ran, and the leaf's removal. Unset, nothing is measured or written. It starts no Podman command and gates no further kind of exec.",
+    sensitive: false,
+  },
   CELL_REAP_TIMINGS: {
     description:
       "Opt-in measurement: when set to a non-empty value, the Linux backend writes one line per whole-unit reap to stderr with the podman stop, podman start and scratch proof durations in milliseconds. Unset, nothing is measured or written.",

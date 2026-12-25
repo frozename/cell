@@ -1,6 +1,7 @@
 import type { SandboxKind } from "@cell/contract";
 
 import type { ExecRoot, InvocationLeaf, UnitCgroup } from "./invocation-cgroup.js";
+import type { LeafTimer } from "./leaf-timings.js";
 
 export interface InvocationPlacement {
   readonly leafName: string;
@@ -26,6 +27,8 @@ export interface InvocationPlacement {
   /** The leaf's memory peak, read once before the leaf can be removed. */
   peakBytes?: number;
   reclaiming?: Promise<void>;
+  /** Present only while leaf timing is opted into; it never changes what a placement does. */
+  readonly timer?: LeafTimer | undefined;
 }
 
 export interface InvocationState {

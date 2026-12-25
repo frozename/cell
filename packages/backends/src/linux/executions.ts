@@ -7,6 +7,7 @@ import { Buffer } from "node:buffer";
 import type { ContainerLifecycle } from "./container.js";
 import type { LeaseDiskBudget } from "./disk-quota.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
+import type { LeafTimings } from "./leaf-timings.js";
 import type { SpawnInArgs } from "./types.js";
 import type { WorkspaceBatchGate } from "./workspace-applier.js";
 
@@ -52,6 +53,8 @@ interface ExecutionDependencies {
   readonly envAllowlist: ReadonlySet<string>;
   /** Launch gated payloads so the signal verb can target their process group. */
   readonly signallable: boolean;
+  /** Undefined unless leaf timing is opted into; see `leafTimingsFromEnv`. */
+  readonly leafTimings: LeafTimings | undefined;
   readonly base: (argv: readonly string[]) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
   readonly workspaceQuotaBreached: (
@@ -233,7 +236,14 @@ export class LinuxExecutions {
       wasLaunched: false,
       ...(leafName === ""
         ? {}
-        : { placement: { leafName, cancellation: new AbortController(), verified: false } }),
+        : {
+            placement: {
+              leafName,
+              cancellation: new AbortController(),
+              verified: false,
+              timer: this.deps.leafTimings?.begin(),
+            },
+          }),
     };
     entries.set(execId, invocation);
     invocations.set(leaseId, entries);

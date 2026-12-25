@@ -38,6 +38,13 @@ import {
   type SpawnSource,
 } from "../e2e/harness.js";
 import {
+  captureLeafTimings,
+  leafModes,
+  leafPathReport,
+  type LeafRound,
+  leafRound,
+} from "../e2e/leaf-path.js";
+import {
   createIssuer,
   directControl,
   fetchResidue,
@@ -78,6 +85,17 @@ const leaseTimeout = 120_000;
 // Scenario (b) of the reap measurement: ten repeat execs, the sample count of scenario (a).
 const sequentialLeases = 2;
 const sequentialExecs = 6;
+// The leaf path scenario keeps ten rounds after two discarded ones, as scenario (a) does, on a
+// unit of the size the e2e node's check class gives its leases.
+const leafRounds = 12;
+const leafDiscarded = 2;
+const leafLimits = {
+  memGiB: 2,
+  cpuPct: 200,
+  pids: 256,
+  timeoutS: 120,
+  outputMaxBytes: 1_048_576,
+};
 
 let worktree: string;
 let stateDir: string;
@@ -482,3 +500,52 @@ test("C32: warm leases on a reused workspace send one file and publish the warm 
     await runCleanups(cleanups);
   }
 }, 600_000);
+
+// Kills: a leaf scenario whose terminal execs run ungated or lose their timing line while
+// CELL_LEAF_TIMINGS is set, or one that puts a check exec in a leaf.
+test("one exec per lease publishes the leaf path beside the whole-unit reap", async () => {
+  const cleanups: (() => Promise<unknown>)[] = [];
+  const own = await mkdtemp(join(root, "leaf-path-"));
+  cleanups.push(() => podmanCommand(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", own]));
+  try {
+    for (const path of ["workspaces", "dependencies"]) await mkdir(join(own, path));
+    // Installed before the backend exists, so no line it writes can go around it.
+    const capture = captureLeafTimings();
+    cleanups.push(() => {
+      capture.restore();
+      return Promise.resolve();
+    });
+    const [linux] = backendsForPlatform("linux", {
+      root,
+      workspaceRoot: join(own, "workspaces"),
+      dependencyRoot: join(own, "dependencies"),
+      dependencyCacheRoot: join(own, "dependency-cache"),
+      home,
+      configHome,
+      containersConfig,
+      imageAllowlist: [image],
+      envAllowlist: [],
+    });
+    if (linux === undefined) throw new Error("Missing Linux backend");
+    // The probe decides whether terminal execs run behind the gate.
+    expect(await linux.probe()).toMatchObject({ available: true });
+    const timed = readEnv("CELL_LEAF_TIMINGS") !== undefined;
+    const rounds: LeafRound[] = [];
+    for (let index = 0; index < leafRounds; index++)
+      rounds.push(
+        await leafRound({ backend: linux, capture, timed }, index, { limits: leafLimits, image }),
+      );
+    // Report only: the leaf stage numbers have no bound, so nothing below depends on them.
+    const report = leafPathReport(rounds, leafDiscarded);
+    const json = JSON.stringify(report);
+    await writeFile(join(tmpdir(), "e2e-leaf-path.json"), json + "\n");
+    console.error("E2E_LEAF_PATH_JSON " + json);
+    expect(rounds.flatMap((round) => leafModes.map((mode) => round[mode].rc))).toEqual(
+      Array.from({ length: leafRounds * leafModes.length }, () => 0),
+    );
+    const lines = timed ? leafRounds - leafDiscarded : undefined;
+    expect(leafModes.map((mode) => report.modes[mode].leaf?.n)).toEqual([undefined, lines, lines]);
+  } finally {
+    await runCleanups(cleanups);
+  }
+}, 300_000);

@@ -4,6 +4,7 @@ import type { InvocationPlacement, InvocationState } from "./invocation-state.js
 
 import { BackendConfigError } from "./backend-config-error.js";
 import { type ExecRoot, InvocationCgroup, type UnitCgroup } from "./invocation-cgroup.js";
+import { timedLeaf } from "./leaf-timings.js";
 import { type CommandRequest, type CommandResult, podmanFailure, waitWithin } from "./process.js";
 import { text } from "./validation.js";
 
@@ -141,10 +142,13 @@ export class InvocationBoundary {
     discovery: AbortSignal,
     assertReady: () => void,
   ): Promise<void> {
+    const { timer } = placement;
     const { unit, group, root } = await untilAborted(discovery, async () => {
       const unit = this.unit(container, trial === true);
-      const group = await unit.cgroup;
-      const root = await this.findRoot(group, placement.leafName, assertReady);
+      const group = await timedLeaf(timer, "unit", () => unit.cgroup);
+      const root = await timedLeaf(timer, "root", () =>
+        this.findRoot(group, placement.leafName, assertReady),
+      );
       return { unit, group, root };
     });
     assertReady();
@@ -152,7 +156,10 @@ export class InvocationBoundary {
     placement.leaf = leaf;
     placement.unit = group;
     placement.root = root;
-    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });
+    await timedLeaf(timer, "place", () =>
+      this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal }),
+    );
+    timer?.placed(root);
     // A short workload can complete as soon as the write succeeds.
     placement.verified = true;
     assertCurrent();
@@ -319,11 +326,15 @@ export class InvocationBoundary {
         throw new Error("host ptrace policy read did not settle");
       return;
     }
-    if ((await this.cgroups.killAndProve({ leaf, deadline })) !== "proven")
-      throw new Error("invocation cgroup was not proven empty");
+    const { timer } = placement;
+    const proof = await timedLeaf(timer, "kill", () =>
+      this.cgroups.killAndProve({ leaf, deadline }),
+    );
+    if (proof !== "proven") throw new Error("invocation cgroup was not proven empty");
     await this.recordUsage(placement, deadline);
-    await this.cgroups.remove(leaf, deadline);
+    await timedLeaf(timer, "remove", () => this.cgroups.remove(leaf, deadline));
     delete placement.leaf;
+    timer?.emit("killed");
   }
 
   /**
@@ -378,13 +389,13 @@ export class InvocationBoundary {
 
   reclaimEmpty(placement: InvocationPlacement): Promise<void> {
     if (placement.reclaiming !== undefined) return placement.reclaiming;
-    const { leaf, verified, cancellation } = placement;
+    const { leaf, verified, cancellation, timer } = placement;
     if (!verified || leaf === undefined || cancellation.signal.aborted) return Promise.resolve();
     const deadline = systemClock.now() + STOP_MS;
-    const reclaiming = this.cgroups
-      .removeIfEmpty(leaf, deadline)
+    const reclaiming = timedLeaf(timer, "remove", () => this.cgroups.removeIfEmpty(leaf, deadline))
       .then((removed) => {
         if (removed) delete placement.leaf;
+        if (removed) timer?.emit("reclaimed");
       })
       .catch(() => undefined)
       .finally(() => {
