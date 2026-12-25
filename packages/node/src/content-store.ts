@@ -683,10 +683,10 @@ export class ClientContentStore {
   }
 
   /**
-   * Open a sync apply's busy window; the returned call closes it and is idempotent. No collection
-   * unlinks a file while a window is open. When the last window closes, the files such an unlink
-   * left recorded are removed in the background, a bounded step at a time, until none is left or
-   * a window opens again.
+   * Open a sync apply's busy window; the returned call closes it and is idempotent. Neither
+   * collectWhenIdle() nor an upload making room under the cap unlinks a file while a window is
+   * open. When the last window closes, the files they left recorded are removed in the background,
+   * a bounded step at a time, until none is left or a window opens again.
    */
   busyWindow(): () => void {
     this.busyWindows += 1;
@@ -718,13 +718,17 @@ export class ClientContentStore {
    * transaction that unindexes the blobs and records their files for unlinking, so a concurrent pin
    * sees each blob either held or absent, a concurrent upload of the same digest indexes a new file
    * that is never unlinked, and a crash before the unlinks finish is completed by the next open.
+   * Files an earlier collection or a dropped corrupt blob left recorded are unlinked too; with a
+   * `limit`, at most that many files are unlinked in all and the rest stay recorded.
    */
   async collect(options: { readonly limit?: number } = {}): Promise<ContentCollection> {
     const limit = collectionLimit(options.limit);
     return await this.sweep({ limit, bytes: Number.MAX_SAFE_INTEGER });
   }
 
-  // Unindex unreferenced blobs within the bounds, then unlink every file recorded for dropping.
+  // Unindex unreferenced blobs within the bounds and unlink their files, then files recorded for
+  // dropping earlier. A sweep with a limit unlinks at most that many files in all, its own first,
+  // so a backlog of recorded files never makes one bounded pass larger than its limit.
   private async sweep({ limit, bytes, enough, idle }: SweepBounds): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
       const chosen = this.db
@@ -752,10 +756,14 @@ export class ClientContentStore {
       return rows;
     });
     this.indexedBytes -= sizeOf(doomed);
-    const dropped = this.db
-      .query<Recorded, []>("SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'")
-      .all();
-    await this.unlink(dropped, idle);
-    return { removed: doomed.length, bytes: sizeOf(doomed) };
+    const collected = { removed: doomed.length, bytes: sizeOf(doomed) };
+    if (!(await this.unlink(doomed, idle))) return collected;
+    const earlier = this.db
+      .query<Recorded, [number]>(
+        "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop' LIMIT ?",
+      )
+      .all(limit === UNBOUNDED ? UNBOUNDED : limit - doomed.length);
+    await this.unlink(earlier, idle);
+    return collected;
   }
 }

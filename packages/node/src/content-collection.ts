@@ -2,7 +2,10 @@ import type { ClientContentStore } from "./content-store.js";
 
 import { MAX_CONTENT_COLLECT_INTERVAL_S } from "./content-config.js";
 
-/** The most blobs one scheduled pass unlinks; the rest wait for the next pass. */
+/**
+ * The most blobs one scheduled pass unindexes, and the most files it unlinks, counting files an
+ * earlier pass left recorded; the rest wait for the next pass.
+ */
 export const CONTENT_COLLECTION_BATCH = 256;
 
 export interface ContentCollectionSchedule {

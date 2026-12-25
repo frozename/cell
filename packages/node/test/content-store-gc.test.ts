@@ -230,3 +230,27 @@ test("a bounded collection unlinks at most its limit of recorded files", async (
   expect(f.blobFiles()).toEqual([]);
   expect(f.table("content_unlinks")).toEqual([]);
 });
+
+// Kills: spending a bounded pass's unlinks on files recorded earlier before its own, so files
+// whose removal keeps failing hold every newly collected blob's file on disk.
+test("a bounded collection unlinks its own files before ones recorded earlier", async () => {
+  const [stuckOne, stuckTwo, fresh] = [alpha, bravo, blob("charlie")].sort((a, b) =>
+    a.sha256 < b.sha256 ? -1 : 1,
+  );
+  if (stuckOne === undefined || stuckTwo === undefined || fresh === undefined) {
+    throw new Error("three blobs");
+  }
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if ([stuckOne, stuckTwo].some(({ sha256 }) => path.includes(sha256))) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  await f.store.upload("client-a", "check", stuckOne, stuckOne.data);
+  await f.store.upload("client-a", "check", stuckTwo, stuckTwo.data);
+  expect((await f.store.collect()).removed).toBe(2);
+  await f.store.upload("client-a", "check", fresh, fresh.data);
+  expect(await f.store.collect({ limit: 2 })).toEqual({ removed: 1, bytes: fresh.size });
+  expect(f.blobFiles().filter((file) => file.includes(fresh.sha256))).toEqual([]);
+  expect(f.blobFiles()).toHaveLength(2);
+});
