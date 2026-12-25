@@ -44,3 +44,14 @@ export function resolveContentCollectIntervalS(
   }
   return value;
 }
+
+/**
+ * Whether sync may install a file the store supplies by sharing the store file's extents; falls
+ * back to CELL_CONTENT_REFLINK, otherwise off.
+ */
+export function resolveContentReflink(
+  configured: boolean | undefined,
+  source?: EnvSource,
+): boolean {
+  return configured ?? readEnv("CELL_CONTENT_REFLINK", source) === "1";
+}

@@ -17,7 +17,7 @@ import { Activities } from "./activities.js";
 import { createHandlers } from "./handlers.js";
 import { createHealth, type NodeHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
-import { createObservations } from "./observations.js";
+import { createObservations, withContentPlacements } from "./observations.js";
 import {
   backendServesKind,
   canProvision,
@@ -371,7 +371,8 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
           }
         },
       },
-      snapshot: () => observations.snapshot(),
+      snapshot: () =>
+        withContentPlacements(observations.snapshot(), deps.contentStore?.placements()),
       health: serviceHealth(deps, () => catalogue.get(), controlClosed, store),
       async handle(input): Promise<number> {
         const done = observations.start("request");

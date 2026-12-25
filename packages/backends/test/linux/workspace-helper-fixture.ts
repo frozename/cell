@@ -1,8 +1,8 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { appendFileSync, constants, fstatSync } from "node:fs";
-import { appendFile, statfs } from "node:fs/promises";
+import { appendFileSync, constants, fstatSync, openSync } from "node:fs";
+import { appendFile, copyFile, link, stat, statfs, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -100,9 +100,74 @@ function traceSyncs(fs: WorkspaceFilesystem): void {
   };
 }
 
+function cloneFailure(code: "ENOTSUP" | "EIO"): Error {
+  return Object.assign(new Error(`clone refused: ${code}`), { code });
+}
+
+// Stand-ins for what a forced clone can do, so each outcome runs on any filesystem. Every attempt
+// is recorded beside the workspace.
+const cloneScenarios: Record<string, (source: string, name: string) => Promise<void>> = {
+  // A filesystem that cannot share extents.
+  "clone-unsupported": () => Promise.reject(cloneFailure("ENOTSUP")),
+  // A failure that says nothing about the filesystem, part-way through: the target is left.
+  "clone-failed": async (_source, name) => {
+    await writeFile(name, "f", { flag: "wx" });
+    throw cloneFailure("EIO");
+  },
+  // A filesystem that shares extents: the staged file is a separate file with the same bytes.
+  "clone-copies": async (source, name) => {
+    await copyFile(source, name, constants.COPYFILE_EXCL);
+  },
+  // The staged file has the planned size, not the planned bytes.
+  "clone-rewritten": async (source, name) => {
+    await copyFile(source, name, constants.COPYFILE_EXCL);
+    await writeFile(name, "x".repeat((await stat(name)).size));
+  },
+  // A hard link shares the store's file itself, not only its extents.
+  "clone-linked": async (source, name) => {
+    await link(source, name);
+  },
+};
+
+// The clone staged every byte, but the staged file cannot be checked: its stat fails, or the
+// descriptor it is checked through cannot be read.
+function uncheckableStage(fs: WorkspaceFilesystem, scenario: string): void {
+  const open = fs.openRegular.bind(fs);
+  const stat = fs.entryStat.bind(fs);
+  const close = fs.closeFd.bind(fs);
+  let staged: number | undefined;
+  fs.openRegular = (parent, name): number => {
+    if (scenario === "clone-unstatable") return (staged = open(parent, name));
+    fs.enterDirectory(parent);
+    return openSync(name, constants.O_WRONLY | constants.O_NOFOLLOW);
+  };
+  fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+    if (fd === staged) throw cloneFailure("EIO");
+    return await stat(fd);
+  };
+  fs.closeFd = (fd): void => {
+    if (fd === staged) staged = undefined;
+    close(fd);
+  };
+}
+
+function cloneFault(fs: WorkspaceFilesystem, scenario: string): void {
+  const uncheckable = scenario === "clone-unstatable" || scenario === "clone-unreadable";
+  if (uncheckable) uncheckableStage(fs, scenario);
+  const stage = cloneScenarios[uncheckable ? "clone-copies" : scenario];
+  const path = Bun.argv[3];
+  if (stage === undefined || path === undefined) return;
+  fs.cloneFile = async (source, parentFd, name): Promise<void> => {
+    await appendFile(join(dirname(path), "clone-attempts"), `${source}\n`);
+    fs.enterDirectory(parentFd);
+    await stage(source, name);
+  };
+}
+
 function instrument(fs: WorkspaceFilesystem, scenario: string | undefined): void {
   syncFault(fs, scenario);
   if (scenario === undefined) return;
+  cloneFault(fs, scenario);
   if (unprivilegedScenarios.has(scenario)) withoutDacOverride(fs);
   if (tracedScenarios.has(scenario)) traceSyncs(fs);
 }

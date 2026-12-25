@@ -8,7 +8,7 @@ import {
 } from "@cell/executor";
 import { dlopen, read } from "bun:ffi";
 import { constants, fchmod, fchown, fstat, fsync, read as readFileBytes, write } from "node:fs";
-import { opendir, statfs } from "node:fs/promises";
+import { copyFile, lstat, opendir, statfs } from "node:fs/promises";
 import { constants as os, release } from "node:os";
 import { getuid } from "node:process";
 import { getSystemErrorName, promisify } from "node:util";
@@ -20,6 +20,18 @@ const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.
 const regularFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const freshFileFlags =
   constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_WRONLY;
+
+// A forced clone shares extents or fails: it never falls back to copying, and never links.
+const cloneFlags = constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE;
+
+/**
+ * The two calls that take a content store file by path. The path comes from the node in the batch
+ * header, which the helper has checked to be absolute and normalized; the file is only ever read,
+ * and what a clone of it staged is verified through a descriptor before it is used. These are the
+ * only paths outside the workspace the helper reads; docs/adr/0011 records why, and that no other
+ * computed path may go through this table.
+ */
+const storeFiles = { copyFile, lstat };
 
 const stat = promisify(fstat);
 const chmod = promisify(fchmod);
@@ -616,7 +628,6 @@ export class WorkspaceFilesystem {
     chunks: AsyncIterable<Uint8Array>,
     mtime?: number,
   ): Promise<void> {
-    const durable = !this.usesBarrier();
     const fileFd = this.native.openat(parentFd, component(name), freshFileFlags, 0o600);
     if (fileFd < 0) filesystemFailure(this.native.errno());
     try {
@@ -626,20 +637,47 @@ export class WorkspaceFilesystem {
           offset += await writeChunk(fileFd, chunk.subarray(offset));
         }
       }
-      await chown(fileFd, owner.uid, owner.gid);
-      await chmod(fileFd, mode);
-      // After the last write, which would move it again, and before the fsync: nothing
-      // later fsyncs this inode, and a parent directory's fsync does not portably flush
-      // a child's metadata, so a timestamp set after it could be lost while the new
-      // bytes and mode survive.
-      if (mtime !== undefined && this.native.futimens(fileFd, timespecs(mtime)) !== 0)
-        filesystemFailure(this.native.errno());
-      // Per-file path: the original write descriptor, after the final metadata and
-      // before closing it, so an earlier writeback error is still reported to it.
-      if (durable) await this.syncFile(fileFd);
+      await this.finishFile(fileFd, mode, owner, mtime);
     } finally {
       this.closeFd(fileFd);
     }
+  }
+
+  /**
+   * Gives a staged file its owner, mode and mtime and, on the per-file path, makes it durable.
+   * A written file and a cloned one both end here, so they are published alike.
+   */
+  async finishFile(fileFd: number, mode: number, owner: Identity, mtime?: number): Promise<void> {
+    await chown(fileFd, owner.uid, owner.gid);
+    await chmod(fileFd, mode);
+    // After the last write, which would move it again, and before the fsync: nothing
+    // later fsyncs this inode, and a parent directory's fsync does not portably flush
+    // a child's metadata, so a timestamp set after it could be lost while the new
+    // bytes and mode survive.
+    if (mtime !== undefined && this.native.futimens(fileFd, timespecs(mtime)) !== 0)
+      filesystemFailure(this.native.errno());
+    // Per-file path: the descriptor the bytes were written or verified through, after the
+    // final metadata and before closing it, so an earlier writeback error is still reported.
+    if (!this.usesBarrier()) await this.syncFile(fileFd);
+  }
+
+  /** Whether the content store's file is itself a regular file, not anything it links to. */
+  async regularSource(source: string): Promise<boolean> {
+    return (await storeFiles.lstat(source)).isFile();
+  }
+
+  /**
+   * Share the store file's extents into a new file `name` under `parentFd`: a reflink, never a
+   * hard link and never a copy. Fails when the filesystem cannot, or when the name exists. The
+   * runtime's clone takes paths, so the directory is entered and the name is given relative to
+   * it: no component of the staging path is resolved again. The clone opens its source by path,
+   * so the caller checks it first and verifies what was staged afterwards.
+   */
+  async cloneFile(source: string, parentFd: number, name: string): Promise<void> {
+    // Refuses anything but a single component, which the entered directory then resolves.
+    component(name);
+    this.enterDirectory(parentFd);
+    await storeFiles.copyFile(source, name, cloneFlags);
   }
 }
 

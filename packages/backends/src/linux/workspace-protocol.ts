@@ -6,16 +6,30 @@ import {
 } from "@cell/contract";
 import {
   type ArchiveEntry,
+  type ContentSource,
   type IsolationLeaseOptions,
   paxMilliseconds,
+  type SuppliedContent,
   SyncQuota,
   SyncReject,
   SyncUnavailable,
 } from "@cell/executor";
+import { isAbsolute, normalize } from "node:path";
 
 import { dependencyMemberPath } from "./paths.js";
 
 export type RemainingStorage = NonNullable<IsolationLeaseOptions["workspaceStorageRemaining"]>;
+
+/**
+ * The content store's own file for a file entry. The helper may stage the entry by sharing this
+ * file's extents instead of writing the bytes it is sent, once the staged file has this digest.
+ */
+export interface EntrySource {
+  /** A normalized absolute path on the host. */
+  readonly file: string;
+  /** 64 lowercase hex characters. */
+  readonly sha256: string;
+}
 
 export type InstallEntry = {
   readonly path: string;
@@ -23,7 +37,7 @@ export type InstallEntry = {
   readonly mtime: number;
   readonly size: number;
 } & (
-  | { readonly type: "file" }
+  | { readonly type: "file"; readonly source?: EntrySource }
   | { readonly type: "directory" }
   | { readonly type: "symlink"; readonly link: string }
 );
@@ -39,6 +53,8 @@ export interface WorkspaceUpload {
   readonly remove: readonly string[];
   readonly install: readonly { readonly entry: InstallEntry; readonly data: Uint8Array }[];
   readonly bytes: number;
+  /** Told how many sourced entries shared extents, once the helper has applied the batch. */
+  readonly placed?: (reflinked: number) => void;
 }
 
 /**
@@ -63,6 +79,21 @@ export const maxBatchEntries = 100_000;
 export const maxHeaderBytes = 32 * 1024 * 1024;
 export const publicationPermitByte = 1;
 export const stagingReadyByte = 2;
+/**
+ * Readiness of a batch that carried sources: this byte, then how many of them were staged by
+ * sharing extents, as an unsigned 32-bit big-endian integer. A batch without sources announces
+ * the one ready byte, as it always did.
+ */
+export const stagingPlacedByte = 3;
+export const stagingPlacedBytes = 5;
+
+export function readinessFrame(reflinked: number | undefined): Uint8Array {
+  if (reflinked === undefined) return Uint8Array.of(stagingReadyByte);
+  const frame = new Uint8Array(stagingPlacedBytes);
+  frame[0] = stagingPlacedByte;
+  new DataView(frame.buffer).setUint32(1, reflinked);
+  return frame;
+}
 
 function comparePaths(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
@@ -89,13 +120,37 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const sourcePathMaxBytes = 4096;
+
+function entrySource(value: unknown): EntrySource | undefined {
+  if (!record(value) || Object.keys(value).length !== 2) return undefined;
+  const { file, sha256 } = value;
+  if (typeof file !== "string" || typeof sha256 !== "string") return undefined;
+  if (!isAbsolute(file) || normalize(file) !== file || file.includes("\0")) return undefined;
+  if (Buffer.byteLength(file) > sourcePathMaxBytes || !/^[0-9a-f]{64}$/u.test(sha256))
+    return undefined;
+  return { file, sha256 };
+}
+
+function fileEntry(
+  value: Record<string, unknown>,
+  data: Pick<InstallEntry, "path" | "mode" | "mtime" | "size">,
+): InstallEntry {
+  if (isDeniedFileBasename(data.path)) throw new SyncReject();
+  const keys = Object.keys(value).length;
+  if (keys === 5) return { ...data, type: "file" };
+  // Only a file may carry a source, and a source the helper would not open is never guessed at.
+  const source = keys === 6 ? entrySource(value["source"]) : undefined;
+  if (source === undefined) throw new SyncReject();
+  return { ...data, type: "file", source };
+}
+
 function installEntry(value: unknown): InstallEntry {
   if (!record(value)) throw new SyncReject();
   const { path, size, mtime, mode, type, link } = value;
   const parsed = EntryMetadataSchema.safeParse({ path, size, mtime, mode });
   if (!parsed.success) throw new SyncReject();
-  if (type === "file" && !isDeniedFileBasename(parsed.data.path) && Object.keys(value).length === 5)
-    return { ...parsed.data, type };
+  if (type === "file") return fileEntry(value, parsed.data);
   if (size !== 0) throw new SyncReject();
   if (type === "directory" && Object.keys(value).length === 5) return { ...parsed.data, type };
   if (
@@ -116,7 +171,9 @@ function timestamp(value: string): number {
   }
 }
 
-function metadata(entry: ArchiveEntry): InstallEntry {
+// The offer is a saving: a source the helper would refuse is left out, and the entry's bytes,
+// which are sent either way, are written instead.
+function metadata(entry: ArchiveEntry, offered: ContentSource | undefined): InstallEntry {
   if (entry.sparse || entry.data.byteLength !== entry.size) throw new SyncReject();
   const fields = {
     path: entry.path,
@@ -125,13 +182,59 @@ function metadata(entry: ArchiveEntry): InstallEntry {
     mode: entry.type === "symlink" ? 0 : entry.mode,
     type: entry.type,
   };
-  return installEntry(entry.type === "symlink" ? { ...fields, link: entry.link } : fields);
+  if (entry.type === "symlink") return installEntry({ ...fields, link: entry.link });
+  const source = entry.type === "file" ? entrySource(offered) : undefined;
+  return installEntry(source === undefined ? fields : { ...fields, source });
+}
+
+function sourceOf(entry: InstallEntry): EntrySource | undefined {
+  return entry.type === "file" ? entry.source : undefined;
+}
+
+// What a source adds to its entry in the header: one more member of the entry's object.
+function sourceBytes(source: EntrySource | undefined): number {
+  return source === undefined ? 0 : Buffer.byteLength(`,"source":${JSON.stringify(source)}`);
+}
+
+/**
+ * The header the helper is sent ahead of a batch's bytes. A source is only a saving, so it is
+ * carried only while the header stays within its cap: a batch is refused for its header exactly
+ * when it would be without sources, and an entry whose source is left out has its bytes written
+ * like any entry that was never offered one.
+ */
+export function batchHeader(
+  batch: WorkspaceUpload,
+  managedViews: readonly string[],
+  cap = maxHeaderBytes,
+): Uint8Array {
+  const entries = batch.install.map(({ entry }) => entry);
+  const encode = (install: readonly object[]): Uint8Array =>
+    new TextEncoder().encode(
+      JSON.stringify({ remove: batch.remove, install, bytes: batch.bytes, managedViews }),
+    );
+  const header = encode(entries);
+  if (header.length <= cap) return header;
+  const sources = entries.reduce((total, entry) => total + sourceBytes(sourceOf(entry)), 0);
+  let room = cap - (header.length - sources);
+  if (room < 0) throw new SyncQuota();
+  return encode(
+    entries.map((entry) => {
+      const cost = sourceBytes(sourceOf(entry));
+      if (cost <= room) {
+        room -= cost;
+        return entry;
+      }
+      // An undefined member is not written, and the entry's other members keep their order.
+      return { ...entry, source: undefined };
+    }),
+  );
 }
 
 export function workspaceUpload(
   paths: readonly string[],
   entries: readonly ArchiveEntry[],
   remaining: RemainingStorage,
+  supplied?: SuppliedContent,
 ): WorkspaceUpload {
   if (paths.length > maxBatchEntries || entries.length > maxBatchEntries) throw new SyncQuota();
   if (!validPaths(paths)) throw new SyncReject();
@@ -144,12 +247,22 @@ export function workspaceUpload(
     budget.bytes < 0
   )
     throw new SyncUnavailable("invalid workspace storage budget");
-  const install = entries.map((source) => ({ entry: metadata(source), data: source.data }));
+  const install = entries.map((source) => ({
+    entry: metadata(source, supplied?.sources.get(source.path)),
+    data: source.data,
+  }));
   const bytes = install.reduce((total, { entry }) => total + entry.size, 0);
   if (entries.length > budget.entries || bytes > Math.min(budget.bytes, MAX_TRANSFER_BYTES))
     throw new SyncQuota();
   if (!validPaths(install.map(({ entry }) => entry.path))) throw new SyncReject();
-  return { remove: [...paths], install, bytes };
+  const upload = { remove: [...paths], install, bytes };
+  if (supplied === undefined) return upload;
+  return {
+    ...upload,
+    placed: (reflinked): void => {
+      supplied.placed(reflinked);
+    },
+  };
 }
 
 function managedView(value: unknown): value is string {

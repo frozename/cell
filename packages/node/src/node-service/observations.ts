@@ -15,6 +15,14 @@ export type NodeCounters = Readonly<{
   decodeGuardTrips: number;
 }>;
 
+/** How sync installed the files the content store offered for a clone, since the store opened. */
+export type NodeContentPlacements = Readonly<{
+  /** Installed by sharing the store file's extents. */
+  reflinked: number;
+  /** Installed by writing their verified bytes, because a clone was refused or failed a check. */
+  copied: number;
+}>;
+
 type Phase = "stateOpen" | "workspaceRecovery" | "request" | "sweep" | "shutdown";
 export type NodePhaseTiming = Readonly<{ count: number; totalMs: number; maxMs: number }>;
 export type NodeSnapshot = Readonly<{
@@ -22,7 +30,18 @@ export type NodeSnapshot = Readonly<{
   phases: Readonly<Record<Phase, NodePhaseTiming>>;
   /** Exec phase timings; present only when `execTimings` is `local` or `trailer`. */
   exec?: NodeExecTimings;
+  /** Present only when the node's content store was opened with `reflink`. */
+  content?: NodeContentPlacements;
 }>;
+
+/** Adds the content section when the store counts placements, which it does only with `reflink`. */
+export function withContentPlacements(
+  snapshot: NodeSnapshot,
+  placements: { readonly reflink: number; readonly copy: number } | undefined,
+): NodeSnapshot {
+  if (placements === undefined) return snapshot;
+  return { ...snapshot, content: { reflinked: placements.reflink, copied: placements.copy } };
+}
 
 function emptyTiming(): NodePhaseTiming {
   return { count: 0, totalMs: 0, maxMs: 0 };

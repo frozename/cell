@@ -65,7 +65,12 @@ export { NodeServiceError, type NodeServiceErrorCode } from "./node-service-erro
 export type { NodeExecTimings, NodeTimingHistogram } from "./node-service/exec-observations.js";
 export type { NodeHealth, NotReadyReason } from "./node-service/health.js";
 export { createNodeService } from "./node-service/index.js";
-export type { NodeCounters, NodePhaseTiming, NodeSnapshot } from "./node-service/observations.js";
+export type {
+  NodeContentPlacements,
+  NodeCounters,
+  NodePhaseTiming,
+  NodeSnapshot,
+} from "./node-service/observations.js";
 export type {
   ExecTimingsMode,
   InventoryDiagnostic,

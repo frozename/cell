@@ -1,9 +1,17 @@
-export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
+export type {
+  ContentBlob,
+  ContentHold,
+  ContentPin,
+  ContentPlacements,
+  WorkspaceContentStore,
+} from "./content.js";
 export type { InspectedEntry } from "./inspection.js";
 export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
 export { revalidateWorkspaceTree, type RevalidationRow } from "./revalidation.js";
 export type {
+  ContentSource,
+  SuppliedContent,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
   WorkspaceTaintReason,

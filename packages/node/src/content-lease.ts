@@ -34,6 +34,8 @@ export function leaseContentStore(
       return {
         held,
         read: (sha256: string): Promise<Uint8Array> => store.read(client, kind, sha256),
+        // Names nothing unless the store was opened to place by reflink.
+        source: (sha256: string): string | undefined => store.source(client, kind, sha256),
         release(): void {
           if (released) return;
           released = true;
@@ -82,6 +84,18 @@ export function leaseContentStore(
     },
     busy(): () => void {
       return store.busyWindow();
+    },
+    placed(placements): void {
+      store.placed(placements);
+      // The installed files are the same either way; this line and the snapshot's counts are how
+      // an operator learns that the filesystem did not share extents. One line an apply, counts
+      // only: never a digest or a path.
+      if (placements.copy > 0) {
+        const offered = placements.reflink + placements.copy;
+        console.error(
+          `Content store copied ${String(placements.copy)} of ${String(offered)} supplied files it offered for a clone`,
+        );
+      }
     },
     close(): void {
       lifetime.closed = true;

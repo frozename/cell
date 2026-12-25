@@ -4,6 +4,7 @@ import {
   MAX_CONTENT_COLLECT_INTERVAL_S,
   resolveContentCollectIntervalS,
   resolveContentMaxBytes,
+  resolveContentReflink,
 } from "../src/content-config.js";
 
 // Kills: defaulting the cap or the schedule on, so an unconfigured node changes behaviour.
@@ -43,4 +44,16 @@ test("an interval longer than one timer can wait is refused, and the longest one
   expect(() =>
     resolveContentCollectIntervalS(undefined, { CELL_CONTENT_COLLECT_INTERVAL_S: "2592000" }),
   ).toThrow("at most 2147483");
+});
+
+// Kills: turning the clone path on for an unconfigured node, reading any value but "1" as on, or
+// letting the registry variable override what the embedder passed.
+test("placing supplied files by reflink is off unless the embedder or the registry turns it on", () => {
+  expect(resolveContentReflink(undefined, {})).toBe(false);
+  expect(resolveContentReflink(undefined, { CELL_CONTENT_REFLINK: "1" })).toBe(true);
+  expect(resolveContentReflink(true, {})).toBe(true);
+  expect(resolveContentReflink(false, { CELL_CONTENT_REFLINK: "1" })).toBe(false);
+  for (const raw of ["0", "true", "yes", " 1", "11"]) {
+    expect(resolveContentReflink(undefined, { CELL_CONTENT_REFLINK: raw })).toBe(false);
+  }
 });

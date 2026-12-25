@@ -52,6 +52,11 @@ export const ENV = {
       "Positive integer seconds, at most 2147483 (about 24.8 days), between automatic collections of unreferenced blobs in the node's content store. Each pass examines at most 4096 indexed blobs, unindexes at most 256, unlinks at most 256 files and is skipped while any sync apply is in its busy window. Unset means the node never collects on its own. Ignored when the embedder passes contentCollectIntervalS or the node has no content store.",
     sensitive: false,
   },
+  CELL_CONTENT_REFLINK: {
+    description:
+      'Set to "1" to let sync install a file the per-client content store supplies by sharing the store file\'s extents (a reflink) where the filesystem can, falling back to writing the verified bytes. The installed file is the same either way. Off by default; any other value is off. Ignored when the embedder passes reflink.',
+    sensitive: false,
+  },
   CELL_HELPER_TIMINGS: {
     description:
       'Set to "1" to write one HELPER_TIMING_JSON line to stderr per Linux helper launch: launch mode, identity check, process start, first byte and exit times, and exit status. Off by default; unset means no timing code runs.',
