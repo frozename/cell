@@ -67,13 +67,18 @@ export async function contentFixture(
       using db = new Database(join(root, "content.sqlite"), { readonly: true });
       return db.query(`SELECT * FROM ${name}`).all() as Record<string, unknown>[];
     },
-    [Symbol.asyncDispose](): Promise<void> {
+    async [Symbol.asyncDispose](): Promise<void> {
       try {
-        fixture.store.close();
+        if (!(await unlinkPassEnds(fixture.store))) {
+          throw new Error("a deferred unlink pass outlived its test");
+        }
       } finally {
-        rmSync(root, { recursive: true, force: true });
+        try {
+          fixture.store.close();
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
       }
-      return Promise.resolve();
     },
   };
   return fixture;
@@ -130,4 +135,18 @@ export async function settles(check: () => boolean): Promise<boolean> {
     await Bun.sleep(5);
   }
   return check();
+}
+
+/**
+ * Waits for the store's deferred unlink pass, if one is running, to finish, stop for a busy window
+ * or fail. An empty content_unlinks table is not enough: the pass reads the index once more after
+ * its last file, and a store closed before that read logs the pass's failure into a later test.
+ * The store exposes no such state, so this reads its private flag and refuses a renamed one.
+ */
+export async function unlinkPassEnds(store: ClientContentStore): Promise<boolean> {
+  return await settles(() => {
+    const running: unknown = Reflect.get(store, "finishing");
+    if (typeof running !== "boolean") throw new Error("the store has no finishing flag");
+    return !running;
+  });
 }
