@@ -8,7 +8,9 @@ import type {
 import { SyncUnavailable } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import {
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -115,14 +117,27 @@ async function facts(path: string): Promise<(number | string)[]> {
   return [await readFile(path, "utf8"), info.mode & 0o7777, info.uid, info.gid, info.mtimeMs];
 }
 
+/** Whether this filesystem shares extents: what it answers a forced clone of the file with. */
+async function sharesExtents(source: string): Promise<boolean> {
+  const flags = constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE;
+  try {
+    await copyFile(source, `${source}.probe`, flags);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Kills: placing a supplied file by hard link, so a write in the workspace changes the stored
-// blob; or leaving a file placed from the store with the store's mode, owner or mtime instead of
-// the entry's. Runs the real clone: shared extents where this filesystem has them, a copy elsewhere.
+// blob; leaving a file placed from the store with the store's mode, owner or mtime instead of the
+// entry's; or never cloning, or counting a copy as a clone. Runs the real clone: the file must be
+// counted as shared exactly where this filesystem shares extents, and as copied elsewhere.
 test("a file placed from the store matches a written one and shares nothing writable with the store", async () => {
   const state = await fixture();
   try {
     const source = await stored(state.root, "shared bytes");
     const { supplied, reported } = offer({ placed: { file: source, contents: "shared bytes" } });
+    const shared = (await sharesExtents(source)) ? 1 : 0;
     await state.applier.installEntries(
       [file("placed", "shared bytes"), file("written", "shared bytes")],
       undefined,
@@ -137,8 +152,7 @@ test("a file placed from the store matches a written one and shares nothing writ
     await writeFile(placed, "changed in the workspace");
     expect(await readFile(source, "utf8")).toBe("shared bytes");
     expect((await lstat(source)).mode & 0o7777).toBe(0o600);
-    expect(reported).toHaveLength(1);
-    expect(reported.filter((count) => count !== 0 && count !== 1)).toEqual([]);
+    expect(reported).toEqual([shared]);
     expect(await readdir(join(state.parent, ".stage"))).toEqual([]);
   } finally {
     await cleanup(state.root);
