@@ -81,6 +81,33 @@ test("offer derives the eligible catalogue and validates host facts", async () =
   expect(await f.plane.offer(f.auth({}))).toEqual(internal);
 });
 
+// Kills: advertising a class that lists a flavour its kind may not run on, or failing the whole offer on it instead of leaving it out as acquire refuses it.
+test("offer omits a class whose flavours exceed its kind and keeps the rest", async () => {
+  await using f = setup(({ deps }) => {
+    deps.admission.catalogue = (): AdmissionCatalogue => ({
+      ...catalogue(),
+      classes: [
+        selectedClass,
+        {
+          ...selectedClass,
+          id: "terminal",
+          kind: "terminal",
+          flavours: ["linux-container", "darwin-native"],
+        },
+      ],
+    });
+  });
+  expect(await f.plane.offer(f.auth({}))).toMatchObject({
+    ok: true,
+    data: { kinds: ["check"], classes: [selectedClass] },
+  });
+  const terminal = { ...acquireInput, kind: "terminal", class: "terminal", preemptible: false };
+  expect(data(await f.plane.acquire(f.auth(terminal)))).toMatchObject({
+    ok: false,
+    reason: "KindNotOffered",
+  });
+});
+
 // Kills: forgetting that a queued request was present when a drain is immediately followed by undrain.
 test("an immediate undrain does not revive a request queued when drain began", async () => {
   let load1 = 2;

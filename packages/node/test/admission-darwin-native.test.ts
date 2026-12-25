@@ -76,7 +76,7 @@ test.each(misconfigured)("a $kind class listing darwin-native is refused", async
 });
 
 // Kills: admission dropping the flavour a kind may not use from the class and granting the request on another flavour, or adding darwin-native to terminal's or scratch's flavours in the kind policy.
-// This is the admission queue on its own. The node service narrows a class to the flavours its backends provision before admission reads it.
+// This is the admission queue on its own. The node service narrows a class to the flavours its backends provision before admission reads it; node-service-darwin-native.test.ts pins that path.
 test.each(["terminal", "scratch"] as const)(
   "a %s class listing darwin-native is not granted on its other flavour",
   async (kind) => {
