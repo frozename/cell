@@ -86,6 +86,10 @@ function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
 
+function sizeOf(rows: readonly { readonly size: number }[]): number {
+  return rows.reduce((total, { size }) => total + size, 0);
+}
+
 interface BlobRow {
   readonly size: number;
   readonly file: string;
@@ -347,10 +351,12 @@ export class ClientContentStore {
   // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
   // another, so an upload that still does not fit is refused instead. Only as many bytes as the
   // upload lacks are collected, so an upload during another lease's busy window adds collection
-  // work in proportion to its own size, never a sweep of the whole root.
+  // work in proportion to its own size, never a sweep of the whole root. When every unreferenced
+  // blob together would still leave it short, nothing is collected: an upload the cap can never
+  // fit must not empty every client's cache on each attempt.
   private async makeRoom(size: number): Promise<void> {
     if (this.maxBytes === undefined || this.fits(size)) return;
-    await this.sweep(UNBOUNDED, this.indexed() + size - this.maxBytes);
+    await this.sweep(UNBOUNDED, this.indexed() + size - this.maxBytes, true);
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
   }
 
@@ -624,10 +630,11 @@ export class ClientContentStore {
   }
 
   // Unindex at most `limit` unreferenced blobs, stopping at the first one that brings the bytes
-  // freed to at least `bytes`, then unlink every file recorded for dropping.
-  private async sweep(limit: number, bytes: number): Promise<ContentCollection> {
+  // freed to at least `bytes`, then unlink every file recorded for dropping. With `enough`, nothing
+  // is unindexed unless the blobs chosen free at least `bytes`, decided in the same transaction.
+  private async sweep(limit: number, bytes: number, enough = false): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
-      const rows = this.db
+      const chosen = this.db
         .query<{ namespace: string; size: number; file: string }, [number, number]>(
           `SELECT namespace, size, file FROM (
              SELECT b.namespace, b.size, b.file, SUM(b.size) OVER (ORDER BY b.rowid) AS freed
@@ -638,6 +645,7 @@ export class ClientContentStore {
            ) WHERE freed - size < ? LIMIT ?`,
         )
         .all(bytes, limit);
+      const rows = enough && sizeOf(chosen) < bytes ? [] : chosen;
       for (const { namespace, file } of rows) {
         this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
           namespace,
@@ -656,9 +664,6 @@ export class ClientContentStore {
       )
       .all();
     await this.unlink(dropped);
-    return {
-      removed: doomed.length,
-      bytes: doomed.reduce((total, { size }) => total + size, 0),
-    };
+    return { removed: doomed.length, bytes: sizeOf(doomed) };
   }
 }
