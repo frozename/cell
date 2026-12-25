@@ -1,6 +1,6 @@
 import type { ScheduleEnvSweep } from "./exec-env-file.js";
 import type { HelperRuntime } from "./helper-launcher.js";
-import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
+import type { InvocationProc } from "./invocation-cgroup.js";
 import type { LeafTimings } from "./leaf-timings.js";
 import type { CommandRequest, CommandResult } from "./process.js";
 import type { RuntimeDialect } from "./runtime-dialect.js";
@@ -10,7 +10,7 @@ import type { MoveRunner } from "./workspace-move-process.js";
 /** Collaborators a test replaces; `LinuxBackendOptions` are the options an embedder sets. */
 export interface LinuxBackendInternals {
   readonly invocationGateSupported?: boolean;
-  readonly invocationProc?: Pick<InvocationCgroupOptions, "readText" | "listProc" | "listDir">;
+  readonly invocationProc?: InvocationProc;
   readonly helperRuntime?: HelperRuntime;
   /** Replaces the leaf timings CELL_LEAF_TIMINGS selects. */
   readonly leafTimings?: LeafTimings | undefined;

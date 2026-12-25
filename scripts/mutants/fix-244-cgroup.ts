@@ -95,8 +95,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-011",
       file: CGROUP,
-      find: '  if (argv[0]?.split("/").at(-1) !== "conmon") return undefined;\n',
-      replace: "",
+      find: 'return argv[0]?.split("/").at(-1) === "conmon";',
+      replace: "return true;",
       change: "accept a monitor that is not conmon",
       tests: CGROUP_TESTS,
     },
@@ -295,8 +295,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-036",
       file: CGROUP,
-      find: '(skipInaccessible && code === "EACCES")',
-      replace: '(code === "EACCES")',
+      find: 'if (code === "ENOENT" || code === "ESRCH") return "";',
+      replace: 'if (code === "ENOENT" || code === "ESRCH" || code === "EACCES") return "";',
       change: "skip unreadable process records on every read",
       tests: CGROUP_TESTS,
     },
@@ -319,7 +319,7 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-039",
       file: CGROUP,
-      find: "    if (execConmonUnit(await this.readProc(`/proc/${String(pid)}/cmdline`, true)) !== containerId)\n      return [];\n",
+      find: "    if ((await this.monitoredUnit(pid)).unit !== containerId) return [];\n",
       replace: "",
       change: "search the children of another container's monitor",
       tests: CGROUP_TESTS,

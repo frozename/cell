@@ -49,6 +49,8 @@ export function invocationProc(root: string): NonNullable<LinuxBackendInternals[
   const dir = join(root, "invocation-proc");
   return {
     listProc: async (): Promise<string[]> => await readdir(dir),
+    // The fake's processes all run as the user of the test.
+    ownsProcess: (): Promise<boolean> => Promise.resolve(true),
     // The host's cgroup tree holds the unit's scope, which keeps the unit's home while delegated.
     listDir: async (path): Promise<string[]> => {
       if (path === "/sys/fs/cgroup") return [unit.slice(1)];

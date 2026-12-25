@@ -43,6 +43,12 @@ export interface CgroupFixture {
   onRead: { read?: (path: string) => void };
   readErrors: Map<string, string>;
   reads: string[];
+  /** The byte limit each read asked for and the bytes it was given, in the order of `reads`. */
+  sizes: { readonly limit: number; readonly bytes: number }[];
+  /** Processes that run as another user than the service. */
+  foreign: Set<number>;
+  /** Processes whose owner cannot be looked up. */
+  unowned: Set<number>;
   advance: (ms: number) => void;
   /** Moves the clock without firing any timer, as a slow host would. */
   setNow: (ms: number) => void;
@@ -55,6 +61,9 @@ export function fixture(
   const files = new Map([["/proc/sys/kernel/yama/ptrace_scope", "1\n"]]);
   const requests: CommandRequest[] = [];
   const reads: string[] = [];
+  const sizes: CgroupFixture["sizes"] = [];
+  const foreign = new Set<number>();
+  const unowned = new Set<number>();
   const onCommand: CgroupFixture["onCommand"] = {};
   const onRead: CgroupFixture["onRead"] = {};
   const readErrors = new Map<string, string>();
@@ -70,15 +79,22 @@ export function fixture(
       requests.push(request);
       return Promise.resolve(onCommand.run?.(request) ?? commandResult());
     },
-    readText: (path): Promise<string> => {
+    // Like the host's reader, returns no more than the first `limit` bytes of the file.
+    readText: (path, limit): Promise<string> => {
       reads.push(path);
       onRead.read?.(path);
       const value = files.get(path);
       const code = readErrors.get(path);
+      const bytes = Buffer.from(value ?? "").subarray(0, limit);
+      sizes.push({ limit, bytes: bytes.byteLength });
       return value === undefined || code !== undefined
         ? Promise.reject(Object.assign(new Error("cannot read file"), { code: code ?? "ENOENT" }))
-        : Promise.resolve(value);
+        : Promise.resolve(bytes.toString("utf8"));
     },
+    ownsProcess: (pid): Promise<boolean> =>
+      unowned.has(pid)
+        ? Promise.reject(Object.assign(new Error("cannot stat process"), { code: "EIO" }))
+        : Promise.resolve(!foreign.has(pid)),
     listProc: (): Promise<string[]> =>
       Promise.resolve([...new Set([...files.keys()].map((path) => path.split("/")[2] ?? ""))]),
     // A directory is whatever some file lies below.
@@ -109,7 +125,20 @@ export function fixture(
   const setNow = (ms: number): void => {
     now = ms;
   };
-  return { boundary, files, requests, onCommand, onRead, readErrors, reads, advance, setNow };
+  return {
+    boundary,
+    files,
+    requests,
+    onCommand,
+    onRead,
+    readErrors,
+    reads,
+    sizes,
+    foreign,
+    unowned,
+    advance,
+    setNow,
+  };
 }
 
 export function stat(pid: number, parent: number, startTime = "123"): string {
