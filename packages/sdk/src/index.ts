@@ -49,3 +49,9 @@ export { createTerminalSanitizer, type TerminalSanitizer } from "./terminal-sani
 
 export * from "./version.js";
 export * from "./wire.js";
+export {
+  applyWriteBack,
+  type WriteBackInput,
+  type WriteBackRejectionReason,
+  type WriteBackResult,
+} from "./write-back.js";
