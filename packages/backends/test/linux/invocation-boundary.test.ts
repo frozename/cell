@@ -576,6 +576,33 @@ test("clearing after a reap removes each stopped unit once and forgets every lea
   ]);
 });
 
+// Kills: clearing only the units whose placements still hold a leaf. A delegated unit whose leaves
+// were all reclaimed, or removed by a targeted stop, keeps its home cgroup and its memory
+// controller, and a cgroup that outlives the stop with the controller enabled refuses the unit's
+// next start.
+test.each([
+  [
+    "reclaimed",
+    (boundary: InvocationBoundary, target: Placement): Promise<void> =>
+      boundary.reclaimEmpty(target),
+  ],
+  [
+    "stopped",
+    (boundary: InvocationBoundary, target: Placement): Promise<void> => boundary.stop(target),
+  ],
+] as const)(
+  "clearing after a reap clears a unit whose only leaf was %s",
+  async (_label, removeLeaf) => {
+    const { boundary, cgroups } = setup();
+    const target = placement();
+    await boundary.place(placeArgs(target));
+    await removeLeaf(boundary, target);
+    expect(target.leaf).toBeUndefined();
+    await boundary.clearAfterReap([entry(target)]);
+    expect(cgroups.stoppedUnits).toEqual([unitCgroup]);
+  },
+);
+
 // Kills: delegating the unit in every placement write, or in none of them.
 test("only a unit's first placement write delegates its cgroup", async () => {
   const { boundary, cgroups } = setup();
