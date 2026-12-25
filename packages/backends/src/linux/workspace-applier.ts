@@ -315,11 +315,11 @@ export function workspaceApplier(
     removeEntries: async (paths, signal): Promise<void> => {
       await apply(workspaceUpload(paths, [], remaining), signal);
     },
-    installEntries: async (entries, signal): Promise<void> => {
-      await apply(workspaceUpload([], entries, remaining), signal);
+    installEntries: async (entries, signal, supplied): Promise<void> => {
+      await apply(workspaceUpload([], entries, remaining, supplied), signal);
     },
-    applyBatch: async (paths, entries, signal, prepare): Promise<void> => {
-      await apply(workspaceUpload(paths, entries, remaining), signal, prepare);
+    applyBatch: async (paths, entries, signal, prepare, supplied): Promise<void> => {
+      await apply(workspaceUpload(paths, entries, remaining, supplied), signal, prepare);
     },
   };
 }

@@ -6,11 +6,12 @@ import type { Identity, WorkspaceFilesystem } from "./workspace-fs.js";
 import type { InstallEntry, WorkspaceBatch } from "./workspace-protocol.js";
 
 import { isSafeId } from "./validation.js";
+import { StoreClones } from "./workspace-clone.js";
 import { linuxWorkspaceFilesystem } from "./workspace-fs.js";
 import { WorkspaceInput } from "./workspace-input.js";
 import { readManagedViews } from "./workspace-inspect-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
-import { batchExit, inspectionOutputMaxBytes, stagingReadyByte } from "./workspace-protocol.js";
+import { batchExit, inspectionOutputMaxBytes, readinessFrame } from "./workspace-protocol.js";
 import { revalidationVerdict } from "./workspace-revalidate.js";
 import { WorkspaceRemovalTree } from "./workspace-source.js";
 import {
@@ -51,6 +52,9 @@ class WorkspaceTransaction {
   private readonly input: WorkspaceInput;
   private readonly fs: WorkspaceFilesystem;
   private readonly removalEntryLimit: number | undefined;
+  // Set only for a batch that carries content store sources; every other batch stages, and
+  // announces its readiness, exactly as before.
+  private clones: StoreClones | undefined;
 
   constructor(fs: WorkspaceFilesystem, options: HelperOptions) {
     this.fs = fs;
@@ -59,7 +63,7 @@ class WorkspaceTransaction {
   }
 
   private async permit(): Promise<void> {
-    await Bun.write(Bun.stdout, Uint8Array.of(stagingReadyByte));
+    await Bun.write(Bun.stdout, readinessFrame(this.clones?.reflinked));
     await this.input.beginPublication();
   }
 
@@ -164,6 +168,15 @@ class WorkspaceTransaction {
   ): Promise<void> {
     await this.input.expectEntry(entry);
     if (entry.type === "file") {
+      const { source } = entry;
+      if (
+        source !== undefined &&
+        (await this.clones?.stage(batchFd, key, { ...entry, source }, owner)) === true
+      ) {
+        // The bytes are sent with every entry, for a batch that cannot clone.
+        await this.input.skip(entry.size);
+        return;
+      }
       // The file's mtime is set through its write descriptor, ahead of its fsync.
       const bytes = this.input.bytes(entry.size);
       await this.fs.stageFile(batchFd, key, entry.mode, owner, bytes, entry.mtime);
@@ -391,10 +404,14 @@ class WorkspaceTransaction {
         );
         return;
       }
+      // A clone may need no new blocks, but the batch is budgeted as if every file were written,
+      // so a batch is admitted or refused exactly as it would be without sources.
       await this.fs.preflight(workspace, {
         bytes: batch.bytes,
         entries: batch.install.length + Number(trackPublish),
       });
+      if (batch.install.some((entry) => entry.type === "file" && entry.source !== undefined))
+        this.clones = new StoreClones(this.fs);
       const owner = await this.fs.workspaceOwner(workspace.workspaceFd);
       const stageFd = await this.fs.openStage(workspace.parentFd, key);
       try {

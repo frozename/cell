@@ -66,6 +66,13 @@ export class WorkspaceInput {
     }
   }
 
+  /** Reads past `size` bytes the helper has no use for. */
+  async skip(size: number): Promise<void> {
+    const chunks = this.bytes(size);
+    let item = await chunks.next();
+    while (item.done !== true) item = await chunks.next();
+  }
+
   private async readLength(): Promise<number> {
     const raw = await this.readExact(4);
     return new DataView(raw.buffer).getUint32(0);

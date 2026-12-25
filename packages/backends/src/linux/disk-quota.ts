@@ -4,6 +4,7 @@ import type {
   InspectedEntry,
   IsolationUnit,
   RevalidationRow,
+  SuppliedContent,
   WorkspaceStorageBudget,
   WorkspaceTreeUsage,
 } from "@cell/executor";
@@ -111,9 +112,10 @@ export function withDiskBudgetRefresh(
     installEntries: async (
       entries: readonly ArchiveEntry[],
       signal?: AbortSignal,
+      supplied?: SuppliedContent,
     ): Promise<void> => {
       await refresh();
-      await applier.installEntries(entries, signal);
+      await applier.installEntries(entries, signal, supplied);
     },
   };
   if (applier.inspect !== undefined) {
@@ -139,9 +141,10 @@ export function withDiskBudgetRefresh(
       entries: readonly ArchiveEntry[],
       signal: AbortSignal,
       prepare: Parameters<NonNullable<WorkspaceApplier["applyBatch"]>>[3],
+      supplied?: SuppliedContent,
     ): Promise<void> => {
       await refresh();
-      await applier.applyBatch?.(remove, entries, signal, prepare);
+      await applier.applyBatch?.(remove, entries, signal, prepare, supplied);
     };
   }
   return wrapped;

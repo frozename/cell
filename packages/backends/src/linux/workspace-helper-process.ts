@@ -21,6 +21,8 @@ import {
   frameLength,
   maxHeaderBytes,
   publicationPermitByte,
+  stagingPlacedByte,
+  stagingPlacedBytes,
   stagingReadyByte,
   type WorkspaceUpload,
 } from "./workspace-protocol.js";
@@ -314,12 +316,34 @@ export async function signalGroup(
   }
 }
 
+type ReadyReader = { read(): Promise<{ value?: Uint8Array | undefined }> };
+
+/** A staged batch, and how many of its sourced files share extents with the content store. */
+interface Staged {
+  readonly reflinked: number;
+}
+
+// The helper writes the count in one piece, but a pipe may hand it over in several.
+async function placedCount(ready: ReadyReader, first: Uint8Array): Promise<number> {
+  const frame = new Uint8Array(stagingPlacedBytes);
+  let filled = 0;
+  for (let chunk: Uint8Array | undefined = first; chunk !== undefined;) {
+    if (filled + chunk.length > frame.length) break;
+    frame.set(chunk, filled);
+    filled += chunk.length;
+    if (filled === frame.length) return new DataView(frame.buffer).getUint32(1);
+    chunk = (await ready.read()).value;
+  }
+  throw new SyncUnavailable("invalid workspace helper readiness frame");
+}
+
 async function stagedOrExited(
-  ready: { read(): Promise<{ value?: Uint8Array | undefined }> },
+  ready: ReadyReader,
   exited: Promise<number>,
-): Promise<"ready" | number> {
+): Promise<Staged | number> {
   const announced = ready.read().then(async ({ value }) => {
-    if (value?.length === 1 && value[0] === stagingReadyByte) return "ready" as const;
+    if (value?.length === 1 && value[0] === stagingReadyByte) return { reflinked: 0 };
+    if (value?.[0] === stagingPlacedByte) return { reflinked: await placedCount(ready, value) };
     if (value !== undefined) throw new SyncUnavailable("invalid workspace helper readiness frame");
     return await exited;
   });
@@ -362,6 +386,12 @@ function launchHelper(
   }
 }
 
+// Called only once the helper has exited cleanly: until then it has not proved that it applied
+// what it staged.
+function reportPlaced(batch: WorkspaceUpload, staged: Staged | undefined): void {
+  if (staged !== undefined) batch.placed?.(staged.reflinked);
+}
+
 export async function runWorkspaceHelper(
   request: CommandRequest & { readonly timeoutMs: number },
   batch: WorkspaceUpload,
@@ -372,8 +402,9 @@ export async function runWorkspaceHelper(
   checkWorkspaceLease(signal);
   const header = new TextEncoder().encode(
     JSON.stringify({
-      ...batch,
+      remove: batch.remove,
       install: batch.install.map(({ entry }) => entry),
+      bytes: batch.bytes,
       managedViews,
     }),
   );
@@ -407,7 +438,8 @@ export async function runWorkspaceHelper(
           : new SyncUnavailable("Linux workspace upload or staging timed out"),
     );
     stopDeadline();
-    if (outcome === "ready") {
+    const staged = typeof outcome === "number" ? undefined : outcome;
+    if (staged !== undefined) {
       transaction =
         prepare === undefined ? undefined : await untilWorkspaceAbort(signal, prepare(signal));
       checkWorkspaceLease(signal);
@@ -416,11 +448,13 @@ export async function runWorkspaceHelper(
       permitted = true;
       permit.resolve(undefined);
     }
-    const code = outcome === "ready" ? await untilWorkspaceAbort(signal, child.exited) : outcome;
+    const code =
+      typeof outcome === "number" ? outcome : await untilWorkspaceAbort(signal, child.exited);
     exited = true;
     await settledWithin(stderr.done, 50);
     checkWorkspaceLease(signal);
-    reportExit(code, outcome === "ready", stderr.diagnostic(), permitted);
+    reportExit(code, staged !== undefined, stderr.diagnostic(), permitted);
+    reportPlaced(batch, staged);
     return transaction;
   } catch (error) {
     await stopHelper(child.pid, Promise.all([child.exited, stderr.done]), eof, terminate);

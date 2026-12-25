@@ -2,7 +2,7 @@
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
 import { appendFileSync, constants, fstatSync } from "node:fs";
-import { appendFile, statfs } from "node:fs/promises";
+import { appendFile, copyFile, link, stat, statfs, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -100,9 +100,50 @@ function traceSyncs(fs: WorkspaceFilesystem): void {
   };
 }
 
+function cloneFailure(code: "ENOTSUP" | "EIO"): Error {
+  return Object.assign(new Error(`clone refused: ${code}`), { code });
+}
+
+// Stand-ins for what a forced clone can do, so each outcome runs on any filesystem. Every attempt
+// is recorded beside the workspace.
+const cloneScenarios: Record<string, (source: string, name: string) => Promise<void>> = {
+  // A filesystem that cannot share extents.
+  "clone-unsupported": () => Promise.reject(cloneFailure("ENOTSUP")),
+  // A failure that says nothing about the filesystem, part-way through: the target is left.
+  "clone-failed": async (_source, name) => {
+    await writeFile(name, "f", { flag: "wx" });
+    throw cloneFailure("EIO");
+  },
+  // A filesystem that shares extents: the staged file is a separate file with the same bytes.
+  "clone-copies": async (source, name) => {
+    await copyFile(source, name, constants.COPYFILE_EXCL);
+  },
+  // The staged file has the planned size, not the planned bytes.
+  "clone-rewritten": async (source, name) => {
+    await copyFile(source, name, constants.COPYFILE_EXCL);
+    await writeFile(name, "x".repeat((await stat(name)).size));
+  },
+  // A hard link shares the store's file itself, not only its extents.
+  "clone-linked": async (source, name) => {
+    await link(source, name);
+  },
+};
+
+function cloneFault(fs: WorkspaceFilesystem, scenario: string): void {
+  const stage = cloneScenarios[scenario];
+  const path = Bun.argv[3];
+  if (stage === undefined || path === undefined) return;
+  fs.cloneFile = async (source, parentFd, name): Promise<void> => {
+    await appendFile(join(dirname(path), "clone-attempts"), `${source}\n`);
+    fs.enterDirectory(parentFd);
+    await stage(source, name);
+  };
+}
+
 function instrument(fs: WorkspaceFilesystem, scenario: string | undefined): void {
   syncFault(fs, scenario);
   if (scenario === undefined) return;
+  cloneFault(fs, scenario);
   if (unprivilegedScenarios.has(scenario)) withoutDacOverride(fs);
   if (tracedScenarios.has(scenario)) traceSyncs(fs);
 }
