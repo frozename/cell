@@ -64,7 +64,9 @@ export class StoreClones {
 
   // Only a regular file is cloned: a symlink is not followed, and a FIFO, which a clone would
   // block on, is not opened. The check and the clone both take the path, so an entry swapped in
-  // between them is not caught here; what the clone staged is verified before it is used.
+  // between them is not caught here. What the clone staged is verified before it is used, so a
+  // swap cannot change what is installed; a FIFO swapped in then holds the helper until its
+  // timeout fails the apply.
   private async cloned(batchFd: number, name: string, source: string): Promise<boolean> {
     try {
       if (!(await this.fs.regularSource(source))) return false;

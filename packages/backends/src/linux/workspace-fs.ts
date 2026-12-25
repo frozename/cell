@@ -27,7 +27,9 @@ const cloneFlags = constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE;
 /**
  * The two calls that take a content store file by path. The path comes from the node in the batch
  * header, which the helper has checked to be absolute and normalized; the file is only ever read,
- * and what a clone of it staged is verified through a descriptor before it is used.
+ * and what a clone of it staged is verified through a descriptor before it is used. These are the
+ * only paths outside the workspace the helper reads; docs/adr/0011 records why, and that no other
+ * computed path may go through this table.
  */
 const storeFiles = { copyFile, lstat };
 
