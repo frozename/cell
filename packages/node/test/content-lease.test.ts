@@ -68,7 +68,7 @@ test("a blob the cap refuses does not keep the later blobs of an ingest out", as
 // Kills: an idle collection that keeps unlinking after a sync apply opens its busy window, since
 // the unlinks run after the synchronous decision.
 test("an idle collection stops unlinking once a busy window opens", async () => {
-  const watched: { store?: ClientContentStore; closeWindow?: () => void } = {};
+  const watched: { store?: ClientContentStore; closeWindow?: (() => void) | undefined } = {};
   await using f = await contentFixture({
     remove: async (path): Promise<void> => {
       await nodeContentFiles.remove(path);
