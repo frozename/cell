@@ -59,6 +59,11 @@ export type {
   DependencyWatermarks,
 } from "./dependency-collection.js";
 export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
+export {
+  createEd25519CredentialDecoder,
+  createEd25519CredentialVerifier,
+  type Ed25519CredentialKey,
+} from "./ed25519-credentials.js";
 export type { NodeLog } from "./lease-journal.js";
 export { LeaseStoreError, type LeaseStoreErrorCode } from "./lease-store-error.js";
 export { NodeServiceError, type NodeServiceErrorCode } from "./node-service-error.js";
