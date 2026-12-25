@@ -1,11 +1,13 @@
 import { SyncQuota, SyncReject } from "@cell/executor";
+import { randomBytes } from "node:crypto";
 
 import type { WorkspaceFilesystem } from "./workspace-fs.js";
 
 import { maxBatchEntries as defaultRemovalEntries } from "./workspace-protocol.js";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const maxRemovalDepth = 256;
+/** How many directories a removal holds open at once, one per level it has descended. */
+const maxOpenDirectories = 256;
 
 export type WorkspaceMount = { readonly dev: bigint; readonly id: string | undefined };
 
@@ -49,8 +51,11 @@ export class WorkspaceRemovalTree {
   private readonly root: WorkspaceMount;
   private readonly check: () => void;
   private readonly maxBatchEntries: number;
+  // The directories being emptied, outermost first.
+  private readonly open: number[] = [];
+  // Directories moved up into the outermost one, still to be removed from there.
+  private readonly raised: string[] = [];
   private entries = 0;
-  private depth = 0;
 
   constructor(
     fs: WorkspaceFilesystem,
@@ -78,11 +83,14 @@ export class WorkspaceRemovalTree {
   async remove(parentFd: number, name: string | Buffer): Promise<void> {
     this.check();
     if (this.fs.removeEntry(parentFd, name, true)) return;
-    // Uninspected subtrees can be deeper than the helper's directory FD budget.
-    if (this.depth >= maxRemovalDepth) throw new SyncReject();
+    const [outermost] = this.open;
+    if (outermost !== undefined && this.open.length >= maxOpenDirectories) {
+      this.raise(parentFd, name, outermost);
+      return;
+    }
     const fd = this.fs.childDirectory(parentFd, name);
     if (fd === undefined) throw new SyncReject();
-    this.depth++;
+    this.open.push(fd);
     try {
       await this.checkMount(fd);
       const { maxBatchEntries } = this;
@@ -93,11 +101,28 @@ export class WorkspaceRemovalTree {
         return child;
       });
       for (const child of names) await this.remove(fd, child);
+      if (outermost === undefined) await this.removeRaised(fd);
       this.check();
       this.fs.removeEntry(parentFd, name);
     } finally {
-      this.depth--;
+      this.open.pop();
       this.fs.closeFd(fd);
     }
+  }
+
+  /**
+   * Content can be nested deeper than the directories the helper may hold open. Such a directory
+   * moves into the outermost one, which is being removed too, and is emptied from there. An
+   * interrupted removal leaves it inside the directory the next plan removes again.
+   */
+  private raise(parentFd: number, name: string | Buffer, outermost: number): void {
+    const raised = randomBytes(16).toString("hex");
+    this.fs.moveEntry(parentFd, name, outermost, raised);
+    this.raised.push(raised);
+  }
+
+  private async removeRaised(outermost: number): Promise<void> {
+    for (let name = this.raised.pop(); name !== undefined; name = this.raised.pop())
+      await this.remove(outermost, name);
   }
 }

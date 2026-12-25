@@ -83,8 +83,8 @@ function validateStaleParents(
   stale: readonly string[],
   raw: readonly InspectedEntry[],
 ): void {
-  // The inspector descends into a directory past the path limits, unlike one whose mode alone
-  // makes it stale, so entries below it are reported and removed with it.
+  // A revalidation walk descends into a directory past the path limits, unlike one whose mode
+  // alone makes it stale, so entries below it are reported and removed with it.
   const overlong = raw.filter(
     (entry) => entry.type === "directory" && !withinPathLimits(entry.path),
   );
