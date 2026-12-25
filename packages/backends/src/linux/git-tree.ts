@@ -1,4 +1,11 @@
-import { hasNoCredentialContent, isDeniedFileBasename, workspacePath } from "@cell/contract";
+import type { WorkPacer } from "@cell/executor";
+
+import {
+  hasNoCredentialContent,
+  hasNoCredentialContentPaced,
+  isDeniedFileBasename,
+  workspacePath,
+} from "@cell/contract";
 
 import {
   type GitImportLimits,
@@ -323,14 +330,21 @@ function blobFor(row: GitTreeRow, objects: ReadonlyMap<string, GitObject>): Uint
   return data;
 }
 
-/** Joins validated rows with their blobs and refuses any link that escapes or reaches `.git`. */
-export function importedEntries(
+/**
+ * Joins validated rows with their blobs and refuses any link that escapes or reaches `.git`. An
+ * expanded tree can be far larger than its bundle, so the content scan covers each blob once and
+ * yields the event loop; `pacer` ends the work at a yield by throwing, with no entries returned.
+ */
+export async function importedEntries(
   rows: readonly GitTreeRow[],
   objects: ReadonlyMap<string, GitObject>,
-): ImportedEntry[] {
+  pacer: WorkPacer,
+): Promise<ImportedEntry[]> {
   const entries: ImportedEntry[] = [];
+  const clean = new Set<string>();
   const links = new Map<string, string>();
   for (const row of rows) {
+    await pacer.spend(0);
     if (row.kind === "directory") {
       entries.push({ path: row.path, type: "directory" });
       continue;
@@ -342,7 +356,10 @@ export function importedEntries(
       entries.push({ path: row.path, type: "symlink", link });
       continue;
     }
-    if (!hasNoCredentialContent(data)) refuse("secret-content");
+    if (!clean.has(row.oid)) {
+      if (!(await hasNoCredentialContentPaced(data, pacer.spend))) refuse("secret-content");
+      clean.add(row.oid);
+    }
     entries.push({ path: row.path, type: "file", mode: row.kind === "file" ? 0o644 : 0o755, data });
   }
   checkLinks(links);

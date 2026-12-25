@@ -17,6 +17,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "TarArchiveReader",
     "TupleLocks",
     "UnitRemovalUnproven",
+    "WorkPacer",
     "WorkspaceAdoptionPreChange",
     "WorkspaceMoveUnsettled",
     "WorkspaceQuotaBreach",

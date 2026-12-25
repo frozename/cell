@@ -11,6 +11,7 @@ test("workspace index export surface is unchanged", () => {
     "SyncReject",
     "SyncUnavailable",
     "TarArchiveReader",
+    "WorkPacer",
     "WorkspaceSync",
     "calculatePlan",
     "paxMilliseconds",

@@ -32,3 +32,4 @@ export {
 } from "./sync.js";
 
 export { TarArchiveReader } from "./tar-reader.js";
+export { WorkPacer } from "./work-pacer.js";

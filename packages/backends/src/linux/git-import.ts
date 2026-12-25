@@ -1,3 +1,4 @@
+import { WorkPacer } from "@cell/executor";
 import { randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
 
@@ -175,17 +176,27 @@ function positive(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function settle(
+/** Ends the host's work on an import whose caller has gone; nothing of it is returned. */
+class ImportStopped extends Error {}
+
+async function settle(
   result: CommandResult,
   bundle: ParsedGitBundle,
   limits: GitImportLimits,
-): ImportedEntry[] {
+  signal: AbortSignal | undefined,
+): Promise<ImportedEntry[]> {
   if (result.timedOut) throw new GitImportRefusal("resource-limit");
   if (result.outputLimitReached) throw new GitImportRefusal("oversized");
   if (result.code === KILLED_EXIT) throw new GitImportRefusal("resource-limit");
   if (result.code !== 0) throw new GitImportRefusal("integrity");
   const objects = parseObjectBatch(result.stdout, bundle.format);
-  return importedEntries(treeRows(objects, bundle.head, bundle.format, limits), objects);
+  const stop = (): void => {
+    if (signal?.aborted === true) throw new ImportStopped();
+  };
+  const rows = treeRows(objects, bundle.head, bundle.format, limits);
+  const entries = await importedEntries(rows, objects, new WorkPacer(stop));
+  stop();
+  return entries;
 }
 
 /**
@@ -247,8 +258,10 @@ export class GitBundleImporter {
     if (result.code >= 125 && result.code <= 127 && !result.timedOut)
       return { ok: false, reason: "unavailable" };
     try {
-      return { ok: true, head: bundle.head, entries: settle(result, bundle, this.limits) };
+      const entries = await settle(result, bundle, this.limits, signal);
+      return { ok: true, head: bundle.head, entries };
     } catch (error) {
+      if (error instanceof ImportStopped) return { ok: false, reason: "unavailable" };
       if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
       throw error;
     }

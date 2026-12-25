@@ -5,6 +5,8 @@ import { createHash } from "node:crypto";
 import type { GitImportEntry } from "../exec/types.js";
 import type { ArchiveEntry } from "../workspace/sync.js";
 
+import { WorkPacer } from "../workspace/work-pacer.js";
+
 /** The offered kinds whose workspace arrives through `git-in` rather than client sync. */
 export function permitsGitIn(kind: SandboxKind): boolean {
   return kind === "terminal" || kind === "scratch";
@@ -25,20 +27,14 @@ export function gitRefusal(reason: string): DataPlaneError {
 
 const DIRECTORY_MODE = 0o755;
 
-/** Bytes hashed between yields of the event loop, so other leases' requests still run. */
-const HASH_SLICE_BYTES = 8 * 1024 * 1024;
+const HASH_CHUNK_BYTES = 1024 * 1024;
 
-function yieldEventLoop(): Promise<void> {
-  return new Promise((resolve) => {
-    setImmediate(resolve);
-  });
-}
-
-async function sha256Hex(data: Uint8Array): Promise<string> {
+async function sha256Hex(data: Uint8Array, pacer: WorkPacer): Promise<string> {
   const hash = createHash("sha256");
-  for (let offset = 0; offset < data.byteLength; offset += HASH_SLICE_BYTES) {
-    if (offset > 0) await yieldEventLoop();
-    hash.update(data.subarray(offset, offset + HASH_SLICE_BYTES));
+  for (let offset = 0; offset < data.byteLength; offset += HASH_CHUNK_BYTES) {
+    const chunk = data.subarray(offset, offset + HASH_CHUNK_BYTES);
+    hash.update(chunk);
+    await pacer.spend(chunk.byteLength);
   }
   return hash.digest("hex");
 }
@@ -46,21 +42,22 @@ async function sha256Hex(data: Uint8Array): Promise<string> {
 /**
  * Git records no times, so every entry carries mtime 0 and content alone decides what a later
  * import changes. The workspace synchronization validates the manifest and archive again. An
- * imported tree can be far larger than its bundle, so the hashing yields the event loop.
+ * imported tree can be far larger than its bundle, so the hashing yields the event loop, and
+ * `check` runs at each yield and throws to end the work.
  */
-export async function gitWorkspace(entries: readonly GitImportEntry[]): Promise<{
+export async function gitWorkspace(
+  entries: readonly GitImportEntry[],
+  check: () => void,
+): Promise<{
   readonly manifest: ManifestEntry[];
   readonly archive: ReadonlyMap<string, ArchiveEntry>;
 }> {
   const manifest: ManifestEntry[] = [];
   const archive = new Map<string, ArchiveEntry>();
   const empty = new Uint8Array(0);
-  let hashed = 0;
+  const pacer = new WorkPacer(check);
   for (const entry of entries) {
-    if (hashed >= HASH_SLICE_BYTES) {
-      hashed = 0;
-      await yieldEventLoop();
-    }
+    await pacer.spend(0);
     const { path } = entry;
     const base = { path, mtime: "0", sparse: false };
     if (entry.type === "directory") {
@@ -78,8 +75,7 @@ export async function gitWorkspace(entries: readonly GitImportEntry[]): Promise<
       });
     } else {
       const { data, mode } = entry;
-      const sha256 = await sha256Hex(data);
-      hashed += data.byteLength;
+      const sha256 = await sha256Hex(data, pacer);
       manifest.push({ path, type: "file", size: data.byteLength, mtime: 0, mode, sha256 });
       archive.set(path, { ...base, type: "file", size: data.byteLength, mode, data });
     }

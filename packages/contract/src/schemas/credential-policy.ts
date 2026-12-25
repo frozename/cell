@@ -83,6 +83,7 @@ const credentialPatterns = [
 ];
 
 const scanChunkBytes = 16 * 1024;
+const scanStepBytes = 16 * scanChunkBytes;
 const scanOverlapBytes = Math.max(
   ...boundedCredentialPatterns.map(({ decisiveBytes, leftContextBytes, rightContextBytes }) =>
     Math.max(leftContextBytes, decisiveBytes + rightContextBytes),
@@ -136,17 +137,26 @@ function hasLiteralAt(bytes: Uint8Array, position: number, literal: string): boo
 interface PrivateLabelScan {
   readonly hit: boolean;
   readonly resume: number;
+  /** The label reaches the limit, so the scan of it continues at `resume`. */
+  readonly open?: boolean;
 }
 
-function scanPrivateLabel(bytes: Uint8Array, start: number): PrivateLabelScan {
+function startPrivateLabel(bytes: Uint8Array, start: number, limit: number): PrivateLabelScan {
   if (hasLiteralAt(bytes, start, privateKeyEnd)) {
     return { hit: true, resume: start };
   }
   if (!isUpperDigit(bytes[start] ?? 0)) {
     return { hit: false, resume: start };
   }
+  return scanPrivateLabel(bytes, start, limit);
+}
+
+function scanPrivateLabel(bytes: Uint8Array, start: number, limit: number): PrivateLabelScan {
   let cursor = start;
   while (cursor < bytes.length) {
+    if (cursor >= limit) {
+      return { hit: false, resume: cursor, open: true };
+    }
     const byte = bytes[cursor] ?? 0;
     if (isUpperDigit(byte)) {
       cursor += 1;
@@ -167,21 +177,51 @@ function scanPrivateLabel(bytes: Uint8Array, start: number): PrivateLabelScan {
   return { hit: false, resume: bytes.length };
 }
 
-function hasPrivateKeyBytes(bytes: Uint8Array): boolean {
-  let state = privateSearchStart;
-  let position = 0;
-  while (position < bytes.length) {
-    state = advancePrivatePrefix(state, bytes[position] ?? 0);
-    if ((state & privatePrefixComplete) === 0) {
+interface PrivateKeyScan {
+  readonly hit: boolean;
+  readonly position: number;
+  readonly state: number;
+  readonly inLabel: boolean;
+}
+
+/** Continues a private-key scan until it reaches `limit`, finds a marker or ends. */
+function scanPrivateKeyTo(bytes: Uint8Array, from: PrivateKeyScan, limit: number): PrivateKeyScan {
+  let { position, state, inLabel } = from;
+  while (position < bytes.length && position < limit) {
+    if (!inLabel) {
+      state = advancePrivatePrefix(state, bytes[position] ?? 0);
       position += 1;
-      continue;
+      if ((state & privatePrefixComplete) === 0) {
+        continue;
+      }
     }
-    const scan = scanPrivateLabel(bytes, position + 1);
+    const scan = inLabel
+      ? scanPrivateLabel(bytes, position, limit)
+      : startPrivateLabel(bytes, position, limit);
+    if (scan.hit) {
+      return { hit: true, position, state, inLabel };
+    }
+    state = privateSearchStart;
+    position = scan.resume;
+    inLabel = scan.open === true;
+  }
+  return { hit: false, position, state, inLabel };
+}
+
+function* privateKeySteps(bytes: Uint8Array): Generator<number, boolean, undefined> {
+  let scan: PrivateKeyScan = {
+    hit: false,
+    position: 0,
+    state: privateSearchStart,
+    inLabel: false,
+  };
+  while (scan.position < bytes.length) {
+    const start = scan.position;
+    scan = scanPrivateKeyTo(bytes, scan, start + scanStepBytes);
     if (scan.hit) {
       return true;
     }
-    state = privateSearchStart;
-    position = Math.max(position + 1, scan.resume);
+    yield scan.position - start;
   }
   return false;
 }
@@ -352,8 +392,8 @@ function boundedMatchAt(
 
 // Even bounded latin1 windows are not decoded to strings: short-lived strings accumulate
 // faster than the runtime reclaims them, recreating the memory spike this scanner avoids.
-function hasNoBoundedCredentialBytes(bytes: Uint8Array): boolean {
-  for (let coreStart = 0; coreStart < bytes.length; coreStart += scanChunkBytes) {
+function hasNoBoundedCredentialBytes(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let coreStart = start; coreStart < end; coreStart += scanChunkBytes) {
     const coreEnd = Math.min(coreStart + scanChunkBytes, bytes.length);
     const windowStart = Math.max(0, coreStart - scanOverlapBytes);
     const windowEnd = Math.min(bytes.length, coreEnd + scanOverlapBytes);
@@ -366,8 +406,47 @@ function hasNoBoundedCredentialBytes(bytes: Uint8Array): boolean {
   return true;
 }
 
+/** Scans in steps, yielding the bytes each one examined; returns whether the content is clean. */
+function* credentialScanSteps(bytes: Uint8Array): Generator<number, boolean, undefined> {
+  for (let start = 0; start < bytes.length; start += scanStepBytes) {
+    const end = Math.min(start + scanStepBytes, bytes.length);
+    if (!hasNoBoundedCredentialBytes(bytes, start, end)) {
+      return false;
+    }
+    yield end - start;
+  }
+  return !(yield* privateKeySteps(bytes));
+}
+
 function hasNoCredentialBytes(bytes: Uint8Array): boolean {
-  return hasNoBoundedCredentialBytes(bytes) && !hasPrivateKeyBytes(bytes);
+  const scan = credentialScanSteps(bytes);
+  let step = scan.next();
+  while (step.done !== true) {
+    step = scan.next();
+  }
+  return step.value;
+}
+
+/**
+ * `hasNoCredentialContent` for bytes, in bounded steps. After each step `spent` receives the
+ * bytes the step examined, at most 256 KiB and a marker's length, and the scan waits for the
+ * promise it returns, so a host can let other work run. A rejection ends the scan with that
+ * error and no result. The caller must not change the bytes before the scan settles.
+ */
+export async function hasNoCredentialContentPaced(
+  bytes: Uint8Array,
+  spent: (examined: number) => Promise<void> | undefined,
+): Promise<boolean> {
+  const scan = credentialScanSteps(bytes);
+  let step = scan.next();
+  while (step.done !== true) {
+    const pause = spent(step.value);
+    if (pause !== undefined) {
+      await pause;
+    }
+    step = scan.next();
+  }
+  return step.value;
 }
 
 export function hasNoCredentialContent(value: string | Uint8Array): boolean {

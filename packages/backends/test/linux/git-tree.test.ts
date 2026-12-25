@@ -1,3 +1,4 @@
+import { WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import {
@@ -54,6 +55,21 @@ function refusal(run: () => unknown): string {
     throw error;
   }
   return "accepted";
+}
+
+const unpaced = (): WorkPacer => new WorkPacer(() => undefined);
+
+async function entriesRefusal(
+  rows: Parameters<typeof importedEntries>[0],
+  objects: Parameters<typeof importedEntries>[1],
+): Promise<string> {
+  return await importedEntries(rows, objects, unpaced()).then(
+    () => "accepted",
+    (error: unknown) => {
+      if (error instanceof GitImportRefusal) return error.reason;
+      throw error;
+    },
+  );
 }
 
 function walk(
@@ -256,14 +272,14 @@ test("parsed objects share the batch output rather than copying it", () => {
   expect(parseObjectBatch(batch, "sha1").get(oid("1"))?.data.buffer).toBe(batch.buffer);
 });
 
-function linkEntries(links: readonly (readonly [string, string])[]): string {
+async function linkEntries(links: readonly (readonly [string, string])[]): Promise<string> {
   const objects = new Map<string, GitObject>();
   const rows = links.map(([path, link], index) => {
     const id = oid(String(index));
     objects.set(id, { type: "blob", data: bytes(link) });
     return { path, kind: "symlink" as const, oid: id, size: bytes(link).byteLength };
   });
-  return refusal(() => importedEntries(rows, objects));
+  return await entriesRefusal(rows, objects);
 }
 
 // Kills: checking each link lexically alone, missing an escape through another link.
@@ -296,32 +312,30 @@ test.each([
     "accepted",
   ],
   [[["s/l", "../x"]], "accepted"],
-] as const)("links %j resolve to %s", (links, reason) => {
-  expect(linkEntries(links)).toBe(reason);
+] as const)("links %j resolve to %s", async (links, reason) => {
+  expect(await linkEntries(links)).toBe(reason);
 });
 
 // Kills: dropping the credential scan of file content or link targets.
-test("credential content is refused in files and links", () => {
+test("credential content is refused in files and links", async () => {
   const secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
-  expect(linkEntries([["l", secret]])).toBe("secret-content");
+  expect(await linkEntries([["l", secret]])).toBe("secret-content");
   const data = bytes(`token=${secret}\n`);
   const rows = [{ path: "a", kind: "file" as const, oid: oid("1"), size: data.byteLength }];
   const objects = new Map([[oid("1"), { type: "blob", data }]]);
-  expect(refusal(() => importedEntries(rows, objects))).toBe("secret-content");
+  expect(await entriesRefusal(rows, objects)).toBe("secret-content");
 });
 
 // Kills: trusting the row size instead of the blob actually returned.
-test("a blob whose size differs from its row fails integrity", () => {
+test("a blob whose size differs from its row fails integrity", async () => {
   const rows = [{ path: "a", kind: "file" as const, oid: oid("1"), size: 4 }];
   expect(
-    refusal(() =>
-      importedEntries(rows, new Map([[oid("1"), { type: "blob", data: bytes("abc") }]])),
-    ),
+    await entriesRefusal(rows, new Map([[oid("1"), { type: "blob", data: bytes("abc") }]])),
   ).toBe("integrity");
-  expect(refusal(() => importedEntries(rows, new Map()))).toBe("integrity");
+  expect(await entriesRefusal(rows, new Map())).toBe("integrity");
 });
 
-function deepLinks(count: number): string {
+function deepLinks(count: number): Promise<string> {
   const dir = Array.from({ length: 900 }, () => "d").join("/");
   const target = Array.from({ length: 2040 }, () => "x").join("/");
   return linkEntries(
@@ -331,9 +345,9 @@ function deepLinks(count: number): string {
 
 // Kills: link resolution without a total work bound, or re-joining the resolved path on every
 // component, so a small pack of deep links holds the host's event loop for minutes.
-test("link resolution work is bounded across the whole tree", () => {
+test("link resolution work is bounded across the whole tree", async () => {
   const started = performance.now();
-  expect(deepLinks(1000)).toBe("accepted");
-  expect(deepLinks(2500)).toBe("oversized");
+  expect(await deepLinks(1000)).toBe("accepted");
+  expect(await deepLinks(2500)).toBe("oversized");
   expect(performance.now() - started).toBeLessThan(5000);
 }, 10_000);

@@ -1,5 +1,5 @@
 import {
-  hasNoCredentialContent,
+  hasNoCredentialContentPaced,
   type ManifestEntry,
   SyncPlanRequestSchema,
   type SyncPlanResponse,
@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 
 import type { ContentPin } from "./content.js";
 import type { ArchiveEntry } from "./sync-types.js";
+import type { WorkPacer } from "./work-pacer.js";
 
 import { paxMilliseconds } from "./mtime.js";
 import { SyncQuota, SyncReject } from "./sync-errors.js";
@@ -29,12 +30,27 @@ export function reject(): never {
 
 const hashChunkBytes = 1024 * 1024;
 
-function sha256Hex(bytes: Uint8Array): string {
+async function sha256Hex(bytes: Uint8Array, pacer: WorkPacer): Promise<string> {
   const hash = createHash("sha256");
   for (let offset = 0; offset < bytes.length; offset += hashChunkBytes) {
-    hash.update(bytes.subarray(offset, offset + hashChunkBytes));
+    const chunk = bytes.subarray(offset, offset + hashChunkBytes);
+    hash.update(chunk);
+    await pacer.spend(chunk.length);
   }
   return hash.digest("hex");
+}
+
+/** `clean` holds the digests whose content passed, so repeated content is scanned once. */
+async function validateContent(
+  data: Uint8Array,
+  sha256: string,
+  pacer: WorkPacer,
+  clean: Set<string>,
+): Promise<void> {
+  if ((await sha256Hex(data, pacer)) !== sha256) reject();
+  if (clean.has(sha256)) return;
+  if (!(await hasNoCredentialContentPaced(data, pacer.spend))) reject();
+  clean.add(sha256);
 }
 
 function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
@@ -60,26 +76,34 @@ function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
   } catch {
     reject();
   }
-  if (
-    planned.type === "file" &&
-    (sha256Hex(entry.data) !== planned.sha256 || !hasNoCredentialContent(entry.data))
-  ) {
-    reject();
-  }
 }
 
 /** Supplied entries are checked exactly as uploaded ones are, so a store cannot widen a plan. */
-export function validateSupplied(plan: Plan, entries: readonly ArchiveEntry[]): void {
+export async function validateSupplied(
+  plan: Plan,
+  entries: readonly ArchiveEntry[],
+  pacer: WorkPacer,
+): Promise<void> {
   const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
+  const clean = new Set<string>();
   for (const entry of entries) {
     const expected = manifest.get(entry.path);
     if (expected === undefined) reject();
     validateEntry(entry, expected);
+    await pacer.spend(0);
+    if (expected.type === "file") await validateContent(entry.data, expected.sha256, pacer, clean);
   }
 }
 
-export function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], bytes: number): void {
+/** Resolves only once every entry has passed; `pacer` ends it early by throwing at a yield. */
+export async function validateArchive(
+  plan: Plan,
+  entries: readonly ArchiveEntry[],
+  bytes: number,
+  pacer: WorkPacer,
+): Promise<void> {
   const { need } = plan.response;
+  const clean = new Set<string>();
   const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
   if (!Array.isArray(entries) || entries.length !== need.length) reject();
   for (const [index, value] of (entries as unknown[]).entries()) {
@@ -94,6 +118,8 @@ export function validateArchive(plan: Plan, entries: readonly ArchiveEntry[], by
     const expected = manifest.get(entry.path);
     if (expected === undefined) reject();
     validateEntry(entry, expected);
+    await pacer.spend(0);
+    if (expected.type === "file") await validateContent(entry.data, expected.sha256, pacer, clean);
   }
   if (!Number.isSafeInteger(bytes) || bytes < 0) reject();
 }

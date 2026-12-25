@@ -329,6 +329,46 @@ test.each(["released", "expired", "preempted"] as const)(
   },
 );
 
+// Kills: a node that goes on hashing or validating an imported tree after its lease ended, or
+// that installs the part it had finished; or a release that waits for all of that work.
+test.each([2, 24, 40])(
+  "a lease released %p turns into publishing an import installs nothing",
+  async (turn) => {
+    const data = new Uint8Array(16 * 1024 * 1024);
+    const f = fixture("terminal", accept([{ path: "a", type: "file", mode: 0o644, data }]));
+    expect(await f.runtime.start()).toMatchObject({ ok: true });
+    let settled = false;
+    const importing = f.runtime.gitIn({ head, body }).finally(() => {
+      settled = true;
+    });
+    const turns = async (total: number): Promise<void> => {
+      for (let count = 0; count < total; count += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    await turns(turn);
+    expect(settled).toBe(false);
+    f.state.state = "released";
+    const closing = f.runtime.terminate("released");
+    // The work ends at its next yield, not after the megabytes that were left.
+    await turns(3);
+    expect(settled).toBe(true);
+    await closing;
+    expect(await importing).toMatchObject({ ok: false, error: { code: "lease_invalid" } });
+    expect(f.installed).toEqual([]);
+    expect(f.published).toEqual([]);
+  },
+);
+
+// Kills: copying an imported tree in one synchronous step before it is installed.
+test("an import installs the importer's own bytes without copying them", async () => {
+  const f = fixture("terminal", accept(tree));
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  expect(await f.runtime.gitIn({ head, body })).toMatchObject({ ok: true });
+  const source = tree.find((entry) => entry.path === "run.sh");
+  const installed = f.installed.flat().find((entry) => entry.path === "run.sh");
+  expect(source?.type === "file" && installed?.data === source.data).toBe(true);
+});
+
 // Kills: hashing a large imported tree in one synchronous pass that blocks every other lease.
 test("hashing a large import yields the event loop between files", async () => {
   const large = (path: string): GitImportEntry => ({
