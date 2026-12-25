@@ -9,6 +9,7 @@ test("the @cell/conformance entry point exports exactly this runtime surface", (
     "checkExitTable",
     "checkHello",
     "checkSchemaRoundTrips",
+    "runNodeConformance",
     "validateSchemaWire",
   ]);
 });

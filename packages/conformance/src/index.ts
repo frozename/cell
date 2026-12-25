@@ -15,5 +15,7 @@ export function checkHello(answer: string): readonly ConformanceViolation[] {
   }
 }
 
+export type { NodeConformanceFactory, NodeConformanceHandle } from "./node-types.js";
+export * from "./node.js";
 export * from "./schemas.js";
 export type { ConformanceViolation } from "./types.js";
