@@ -733,9 +733,10 @@ export class ClientContentStore {
   private async sweep({ limit, bytes, enough, idle }: SweepBounds): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
       const chosen = this.db
-        .query<{ namespace: string; size: number; file: string }, [number, number]>(
-          `SELECT namespace, size, file FROM (
-             SELECT b.namespace, b.size, b.file, SUM(b.size) OVER (ORDER BY b.rowid) AS freed
+        .query<{ id: number; namespace: string; size: number; file: string }, [number, number]>(
+          `SELECT id, namespace, size, file FROM (
+             SELECT b.rowid AS id, b.namespace, b.size, b.file,
+               SUM(b.size) OVER (ORDER BY b.rowid) AS freed
              FROM content_blobs b
              WHERE NOT EXISTS (
                SELECT 1 FROM content_refs r WHERE r.namespace = b.namespace AND r.sha256 = b.sha256
@@ -744,11 +745,9 @@ export class ClientContentStore {
         )
         .all(bytes, limit);
       const rows = enough === true && sizeOf(chosen) < bytes ? [] : chosen;
-      for (const { namespace, file } of rows) {
-        this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
-          namespace,
-          file,
-        ]);
+      for (const { id, namespace, file } of rows) {
+        // By row key: no index covers `file`, so a delete by file would scan the namespace.
+        this.db.run("DELETE FROM content_blobs WHERE rowid = ?", [id]);
         this.db.run(
           "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
           [namespace, file],
