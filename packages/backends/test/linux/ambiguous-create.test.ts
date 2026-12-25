@@ -36,6 +36,10 @@ const leavesAProcess =
   (end: string) =>
   (root: string): string =>
     `( ${finishesLater(root)} ) & ${end}`;
+/** The client ends when asked to stop; the process it started goes on. */
+const STOPS_WITHOUT_ITS_PROCESS = (root: string): string =>
+  leavesAProcess(`: > '${root}/ready'; wait`)(root);
+
 /**
  * Runs the real client, bounding a lease unit's create to a short deadline. The runner exposes the
  * client before it starts the deadline, so blocking there until the client is ready keeps a slow
@@ -144,8 +148,9 @@ test.each([125, 126, 127])(
   TEST_TIMEOUT_MS,
 );
 
-// Kills: treating a client that never started like one that may have created the container, or
-// a runner that lost a started client like one that never started it.
+// Kills: treating a client that never started like one that may have created the container, by
+// knowing only some of the errors a launch can fail with; or a runner that lost a started client
+// like one that never started it.
 test.each([
   [
     "is missing",
@@ -154,6 +159,20 @@ test.each([
         ...request,
         argv: ["/nonexistent/podman", ...request.argv.slice(1)],
       }),
+    0,
+  ],
+  [
+    "finds no free descriptor",
+    async (): Promise<CommandResult> =>
+      await Promise.reject(
+        Object.assign(new Error("too many open files"), { code: "EMFILE", syscall: "socketpair" }),
+      ),
+    0,
+  ],
+  [
+    "is refused before its launch",
+    async (request: CommandRequest): Promise<CommandResult> =>
+      await runPodmanProcess({ ...request, signal: AbortSignal.abort() }),
     0,
   ],
   [
@@ -216,9 +235,17 @@ test(
   TEST_TIMEOUT_MS,
 );
 
-// Kills: taking the client's exit for the end of the creation,
+// Kills: taking the client's exit for the end of the creation, for any way the client can end,
 // while a process it started still holds its output.
-test.each([["is killed", leavesAProcess("kill -KILL $$"), engine]] as const)(
+test.each([
+  ["is killed", leavesAProcess("kill -KILL $$"), engine],
+  ["is terminated", leavesAProcess("kill -TERM $$"), engine],
+  ["aborts", leavesAProcess("kill -ABRT $$"), engine],
+  ["faults", leavesAProcess("kill -SEGV $$"), engine],
+  ["crashes", leavesAProcess("exit 2"), engine],
+  ["fails", leavesAProcess("exit 1"), engine],
+  ["is stopped at its deadline", STOPS_WITHOUT_ITS_PROCESS, stuckEngine],
+] as const)(
   "a process that outlives a client that %s keeps the removal unproven",
   async (_case, create, start) => {
     const state = await start(create);

@@ -3,17 +3,16 @@ import type { CommandRequest, CommandResult } from "./process.js";
 import { waitWithin } from "./process.js";
 
 const CLIENT_EXIT_WAIT_MS = 1_000;
-const KILLED_EXIT_CODE = 137;
 /**
  * The engine exits with 125 when it refuses a create; 126 and 127 are a client the host could not
  * run. Any other failure, such as a signal or a crash, says nothing about the container.
  */
 const REFUSED_EXIT_CODES: ReadonlySet<number> = new Set([125, 126, 127]);
-
-/** Whether a rejection means that the client process never started. */
-function spawnFailed(error: unknown): boolean {
-  return error instanceof Error && "syscall" in error && error.syscall === "posix_spawn";
-}
+/**
+ * The codes the client exits with by itself, which it does only once the process it re-executed
+ * itself as has ended. A signal or a crash of the client gives no such assurance.
+ */
+const ORDERLY_EXIT_CODES: ReadonlySet<number> = new Set([0, 1, ...REFUSED_EXIT_CODES]);
 
 /**
  * One run of the engine's create command, and what it proves about the container. The engine has
@@ -22,8 +21,11 @@ function spawnFailed(error: unknown): boolean {
  */
 export class UnitCreation {
   private exit: Promise<number> | undefined;
-  /** Whether a process still held the client's output when the command returned. */
-  private outputHeld = true;
+  /**
+   * Who still held the client's output when the command returned: nobody, a process other than the
+   * client, which had exited, or possibly the client itself, which had not been seen to exit.
+   */
+  private outputHeldBy: "nobody" | "survivor" | "unknown" = "unknown";
   private refused = false;
 
   async run(
@@ -39,11 +41,13 @@ export class UnitCreation {
         },
       });
       if (!result.timedOut) this.exit ??= Promise.resolve(result.code);
-      this.outputHeld = result.streamsClosedByBound;
+      if (!result.streamsClosedByBound) this.outputHeldBy = "nobody";
+      else if (!result.timedOut) this.outputHeldBy = "survivor";
       this.refused = !result.timedOut && REFUSED_EXIT_CODES.has(result.code);
       return result;
     } catch (error) {
-      this.refused = this.exit === undefined && spawnFailed(error);
+      // The runner exposes the exit as soon as the client exists, so without one none ever did.
+      this.refused = this.exit === undefined;
       throw error;
     }
   }
@@ -55,14 +59,14 @@ export class UnitCreation {
 
   /**
    * Whether no process of the create is left. The rootless client waits for the process it
-   * re-executes itself as and passes signals on to it, so its exit ends both, unless it was
-   * killed outright: the other process may then live on, and still holds the client's output. A
-   * create whose exit was never exposed is never over.
+   * re-executes itself as and passes signals on to it, so an orderly exit ends both. After any
+   * other exit that process may live on, and still holds the client's output. A create whose exit
+   * was never exposed is never over.
    */
   async over(): Promise<boolean> {
     const { exit } = this;
-    if (exit === undefined) return false;
+    if (exit === undefined || this.outputHeldBy === "survivor") return false;
     if (!(await waitWithin(exit, CLIENT_EXIT_WAIT_MS).catch(() => false))) return false;
-    return !this.outputHeld || (await exit) !== KILLED_EXIT_CODE;
+    return this.outputHeldBy === "nobody" || ORDERLY_EXIT_CODES.has(await exit);
   }
 }
