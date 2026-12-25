@@ -573,3 +573,44 @@ test.each([
   },
   TEST_TIMEOUT_MS,
 );
+
+// Kills: a failed eager creation that made no container and still claims its volumes, which keeps
+// them from the orphan sweep: after a create client or a volume client that never started, or a
+// volume removal that could not run after a refusal.
+test.each([
+  ["whose client never starts", /^create /u, 0],
+  ["whose second volume cannot be made", /^volume create .*-home$/u, 0],
+  ["whose volumes cannot be removed", /^volume remove /u, 125],
+] as const)(
+  "a creation %s leaves its volumes to the orphan sweep",
+  async (_case, unlaunched, code) => {
+    const commands: string[] = [];
+    let short = true;
+    const state = await engine(() => `exit ${String(code)}`, {
+      internals: {
+        run: async (request): Promise<CommandResult> => {
+          const command = request.argv.slice(5).join(" ");
+          if (short && unlaunched.test(command))
+            throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+          commands.push(command);
+          return await runPodmanProcess(request);
+        },
+      },
+    });
+    try {
+      const lease = runtime(state, await workspace(state));
+      expect(await lease.start()).toMatchObject({ ok: false });
+      const removal = `volume remove cell-${leaseId}-tmp`;
+      expect(commands.filter((command) => command.startsWith("rm "))).toEqual([]);
+      expect(commands).not.toContain(removal);
+      short = false;
+      await repairEngine(state);
+      await writeFile(join(state.root, "dangling-volumes"), `cell-${leaseId}-tmp\n`);
+      await state.backend.probe();
+      expect(commands).toContain(removal);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);

@@ -228,11 +228,9 @@ export class ContainerLifecycle implements FetchLease {
 
   /**
    * Puts a lease whose first use failed, and left no container, back to having none, so the lease
-   * stays usable and its next first use creates again. Nothing holds the volumes the attempt may
-   * have left, so the orphan sweep may take them.
+   * stays usable and its next first use creates again.
    */
   private async uncreate(leaseId: string, pending: UncreatedUnit): Promise<void> {
-    this.ownedUnits.delete(safeLeaseName(leaseId));
     this.uncreated.set(leaseId, pending);
     await this.dependencies.uncreatedLeases.mark(leaseId).catch((error: unknown) => {
       console.error("uncreated lease mark restore failed", error);
@@ -294,9 +292,22 @@ export class ContainerLifecycle implements FetchLease {
       cgroupParent: this.dependencies.cgroupParentSlice,
     });
     this.ownedUnits.add(container);
-    const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, args.limits);
+    try {
+      await this.createVolumes(container, args.limits);
+      await this.runCreate(args.leaseId, container, argv);
+    } catch (error) {
+      // Without a container nothing holds the volumes the attempt may have left, so the orphan
+      // sweep may take them.
+      if (!this.ambiguousCreations.has(args.leaseId)) this.ownedUnits.delete(container);
+      throw error;
+    }
+    this.dependencies.kinds.set(args.leaseId, args.kind);
+    this.limits.set(args.leaseId, args.limits);
+  }
+
+  private async createVolumes(container: string, limits: Resources): Promise<void> {
+    const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, limits);
     if (volumes !== undefined) {
-      this.ownedUnits.delete(container);
       if (this.dialect.nameConflict("create-volumes", volumes)) {
         throw new UnitNameConflictError(
           `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
@@ -304,9 +315,6 @@ export class ContainerLifecycle implements FetchLease {
       }
       throw this.dialect.failure("create-volumes", volumes);
     }
-    await this.runCreate(args.leaseId, container, argv);
-    this.dependencies.kinds.set(args.leaseId, args.kind);
-    this.limits.set(args.leaseId, args.limits);
   }
 
   /**
@@ -328,7 +336,6 @@ export class ContainerLifecycle implements FetchLease {
       created = await creation.run(this.dependencies.run, this.dependencies.base(argv));
     } catch (error) {
       if (creation.ambiguous) this.ambiguousCreations.set(leaseId, creation);
-      else this.ownedUnits.delete(container);
       throw error;
     }
     if (created.code === 0) return;
@@ -344,7 +351,6 @@ export class ContainerLifecycle implements FetchLease {
    */
   private async createFailure(container: string, created: CommandResult): Promise<Error> {
     const volumesLeft = await removeSandboxTmpfsVolumes(this.dependencies, container);
-    this.ownedUnits.delete(container);
     const unproven =
       volumesLeft === undefined ? "" : this.dialect.failure("volume-removal", volumesLeft).message;
     if (unproven !== "") console.error(unproven);
