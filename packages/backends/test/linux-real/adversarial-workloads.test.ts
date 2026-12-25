@@ -69,12 +69,20 @@ async function runProvisionedDiskFill(): Promise<DiskFillResult> {
   return await runDiskFill(diskHarness, slot);
 }
 
+// The sanitized summary is printed on a pass too: a rare failure can then be compared with the kill
+// count, exit status and peak of ordinary runs.
+async function runReportedMemoryExhaust(shared: AdversarialHarness): Promise<AdversarialResult> {
+  const result = await runMemoryExhaust(shared);
+  console.error(`memory-exhaust evidence: ${describeAdversarialFailure(result)}`);
+  return result;
+}
+
 const runners: Record<AdversarialCaseName, Runner> = {
   "fork-bomb": runForkBomb,
   "disk-fill": runProvisionedDiskFill,
   "proc-probe": runProcProbe,
   "network-attempt": runNetworkAttempt,
-  "memory-exhaust": runMemoryExhaust,
+  "memory-exhaust": runReportedMemoryExhaust,
 };
 
 async function cleanupHarnesses(): Promise<void> {

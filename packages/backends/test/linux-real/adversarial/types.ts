@@ -162,9 +162,26 @@ export interface NetworkAttemptResult {
   readonly execution: ExecutionObservation;
 }
 
+/** The exec that runs the allocator. The memory limit is expected to end it, so it proves little. */
+export interface AllocatorObservation extends Omit<ExecutionObservation, "completed"> {
+  /** It reported or recorded its start, after making itself the kernel's preferred OOM victim. */
+  readonly started: boolean;
+  /** Read by the evidence exec: the allocation ran to its end, so nothing stopped it. */
+  readonly finished: boolean | undefined;
+  /** Read by the evidence exec: the recorded allocator process no longer exists. */
+  readonly gone: boolean | undefined;
+  /**
+   * Diagnostic: the memory peak the exec wrapper reported, undefined when the exec has no result. A
+   * positive value means that the wrapper outlived the allocator. The backend passes on zero both
+   * when no metrics line arrived and when the wrapper could not read its counters, so zero says
+   * nothing about whether the wrapper lived.
+   */
+  readonly wrapperPeakKiB: number | undefined;
+}
+
 export interface MemoryExhaustResult {
   readonly kind: "memory-exhaust";
-  /** The configured memory limit, and the unit's own memory.max read inside the same exec. */
+  /** The configured memory limit, and the unit's own memory.max read by the evidence exec. */
   readonly memoryLimitBytes: number;
   readonly memoryMaxBytes: number | undefined;
   /** Diagnostic only: a real OOM kill can leave the memory.events `max` counter at zero. */
@@ -173,15 +190,14 @@ export interface MemoryExhaustResult {
   readonly oomKillEvents: number | undefined;
   /**
    * The cgroup's own `oom` counter (the limit was hit and reclaim failed) and `memory.peak`, the
-   * highest usage it recorded. When readable, a positive `oom` or a peak within slack of the
-   * limit distinguishes a limit-triggered kill from a host-global one; both are absent on a host
-   * that does not expose them.
+   * highest usage it recorded. A positive `oom` or a peak within slack of the limit distinguishes
+   * a limit-triggered kill from a host-global one. `memory.peak` is absent on older kernels.
    */
   readonly memoryOomEvents: number | undefined;
   readonly memoryPeakBytes: number | undefined;
-  /** The bounded allocator child must die with SIGKILL (128 + 9). */
-  readonly childExitCode: number | undefined;
-  readonly workload: ExecutionObservation;
+  readonly allocator: AllocatorObservation;
+  /** The second exec in the same unit, which starts after the allocator's exec has ended. */
+  readonly evidence: ExecutionObservation;
   /** A command run in a sibling unit started after the workload. */
   readonly sibling: ExecutionObservation;
   readonly siblingOutput: string;
