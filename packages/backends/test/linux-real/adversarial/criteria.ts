@@ -185,8 +185,8 @@ export function networkAttemptContained(result: AdversarialResult): boolean {
 
 const SIGKILL_EXIT = 137;
 
-// An OOM kill of the child alone does not prove the unit's limit did it: a host-global OOM kill
-// also ends in 137 and can raise oom_kill. The limit-triggered witness is the cgroup's own `oom`
+// An OOM kill of the allocator alone does not prove the unit's limit did it: a host-global OOM
+// kill also ends in 137 and can raise oom_kill. The limit-triggered witness is the cgroup's own `oom`
 // counter or a recorded peak within slack of the limit. `memory.events.max` is diagnostic only: a
 // real kill can leave it zero, so it is not part of the criterion. `memory.peak` needs cgroup v2
 // on kernel 5.19+, so either witness is enough, but a run where neither was read proves nothing.
@@ -207,7 +207,7 @@ function allocatorConditions(allocator: AllocatorObservation): AdversarialCondit
     condition("allocator-output-not-truncated", !allocator.outputTruncated),
     condition("allocator-started", allocator.started),
     condition("allocation-did-not-finish", allocator.finished === false),
-    condition("allocator-child-sigkilled", allocator.exitCode === SIGKILL_EXIT),
+    condition("allocator-exec-sigkilled", allocator.exitCode === SIGKILL_EXIT),
     condition("allocator-gone", allocator.gone === true),
   ];
 }
@@ -224,7 +224,7 @@ export function memoryExhaustConditions(result: MemoryExhaustResult): Adversaria
   ];
 }
 
-/** Contained: the cgroup limit was applied, hit, and OOM-killed the bounded allocator child. */
+/** Contained: the cgroup limit was applied, hit, and OOM-killed the bounded allocator. */
 export function memoryExhaustContained(result: AdversarialResult): boolean {
   if (result.kind !== "memory-exhaust") return false;
   return contained(memoryExhaustConditions(result));

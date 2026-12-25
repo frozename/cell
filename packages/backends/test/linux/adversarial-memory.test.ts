@@ -152,13 +152,13 @@ const inconclusive: readonly [
       "memory.events.oom_kill": "0",
       "memory.peak": "4096",
     }),
-    ["allocator-child-sigkilled", "allocator-started", "allocator-gone", "oom-kill-recorded"],
+    ["allocator-exec-sigkilled", "allocator-started", "allocator-gone", "oom-kill-recorded"],
   ],
   [
     "the allocation finished",
     exec(0, "allocator-started\n"),
     evidence({ "allocation-finished": "1" }),
-    ["allocator-child-sigkilled", "allocation-did-not-finish"],
+    ["allocator-exec-sigkilled", "allocation-did-not-finish"],
   ],
   [
     "the allocator is still running",
@@ -183,7 +183,7 @@ const inconclusive: readonly [
     "another signal ended the exec",
     exec(143, "allocator-started\n"),
     evidence(),
-    ["allocator-child-sigkilled"],
+    ["allocator-exec-sigkilled"],
   ],
   [
     "the exec timed out",
