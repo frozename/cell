@@ -29,9 +29,10 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
 - Terminal and scratch-style execs already avoid this. They run behind `EXEC_WRAPPER`, which waits
   until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
   `cgroup.kill` to the leaf and polls `cgroup.events` until `populated 0`
-  (`InvocationCgroup.killAndProve`), checking Yama `ptrace_scope >= 1` before and after. The
-  boundary is enabled only when `probeInvocationBoundary` passes
-  (`invocationGateSupported`, `backend.ts`).
+  (`InvocationCgroup.killAndProve`), checking Yama `ptrace_scope >= 1` before and after. With the
+  opt-in `invocationFreezeKill`, a kernel without `cgroup.kill` gets the `FREEZE_KILL` script
+  instead: freeze the leaf, send SIGKILL to each member, thaw. The boundary is enabled only when
+  `probeInvocationBoundary` passes (`invocationGateSupported`, `backend.ts`).
 
 Check and build keep the whole-unit reap because it gives two guarantees together: no workload
 process survives, and `/tmp` and `/home/sandbox` start empty for the next exec.
@@ -63,12 +64,14 @@ Option A (recommended): run check and build behind the same gate and leaf as ter
   descendant inherits the leaf. So no workload code runs outside the leaf, and the placement
   verification (`verifyPlacement`, the `PLACE` script) fails closed if the root cannot be proven
   in the leaf.
-- At exec end, `InvocationBoundary.stop` does what it does for terminals: abort pending
-  placement, wait for placement and any reclamation to settle, require `verified`, write `1` to
-  `cgroup.kill`, poll `cgroup.events` for `populated 0`, re-read `ptrace_scope`, then `rmdir` the
-  leaf. Only a result of `proven` counts. That is the evidence that nothing of the workload can
-  run before the response returns: the leaf is empty and removed, and the workload had no other
-  cgroup to be in.
+- At exec end, `InvocationBoundary.stop` does what it does for terminals: abort pending placement,
+  wait for placement and any reclamation to settle, require `verified`, write `1` to `cgroup.kill`
+  (or run the opt-in freeze-and-kill of section 1), poll `cgroup.events` for `populated 0`, re-read
+  `ptrace_scope`, read the leaf's CPU counter if the exec has not recorded it yet, then `rmdir` the
+  leaf. Only a result of `proven` counts. That is the evidence that nothing of the workload can run
+  before the response returns: the leaf is empty and removed, and the workload had no other cgroup
+  to be in. A leaf that the exec's own exit already removed as empty (`reclaimEmpty`) needs no kill:
+  the stop then only checks `ptrace_scope`.
 - The Yama `ptrace_scope >= 1` requirement stays. It is part of the existing boundary proof and is
   checked at probe time and around each kill.
 
@@ -119,7 +122,7 @@ deferred design preserves it:
 | Network namespace: `--network=none`, loopback only | Recreated by start; no external state. The workload's sockets close at process death. The next exec after the deferred restart sees a fresh loopback. |
 | Cgroup counters for the unit (CPU usage, peak memory, OOM and pid events) and memory charged to tmpfs pages | Reset or released by the deferred restart. Until it runs, the idle unit holds its tmpfs pages inside the lease's own memory limit. The usage is bounded as before. |
 | Unit cgroup path and cached identity | The reap calls `invalidate` on the boundary from `cancelInvocations`, before the stop. The deferred restart must do the same, then go through the same `restartUnit`, which calls `clearInvocationLeaves`. |
-| Exec client processes that could still reach the unit | The order of the exec path, not a wait in the restart: `restartUnit` skips `awaitInvocationClients` for check and build (section 1). On a normal exit the reap starts only after the exec's own client has exited, and the response follows the reap. The deferred path keeps this: the leaf kill, the response and the restart all come after the client's exit. After a timeout or a cancellation the reap can start before the client has exited, so once phase 2 defers the restart in those cases, the deferred restart must run `awaitInvocationClients` for check and build too. |
+| Exec client processes that could still reach the unit | The order of the exec path, not a wait in the restart: `restartUnit` skips `awaitInvocationClients` for check and build (section 1). On a normal exit the reap starts only after the exec's own client has exited, and the response follows the reap. The deferred path keeps this: the leaf kill, the response and the restart all come after the client's exit. After any other end (a timeout, a cancellation, or an output read failure, which `supervise` in `core.ts` races against the exit) the reap can start before the client has exited, so once phase 2 defers the restart in those cases, the deferred restart must run `awaitInvocationClients` for check and build too. |
 | Workspace content | Retained today and retained here. Stability after the response is the key property the kill proof provides: no process can write `/workspace` after the response. |
 
 Rule: the next exec on a lease is admitted only when the unit is clean (restart done, scratch
@@ -378,7 +381,8 @@ Fake Podman (unit and integration tests, no real kernel):
 - Fallbacks: placement not verified, `ptrace_scope` unreadable or 0, `killAndProve` `unproven`,
   deadline expiry, and leaf removal failure each produce today's inline reap and the old
   failure semantics.
-- Cancel, timeout and disconnect during check and build with the leaf; abort during placement.
+- Cancel, timeout, disconnect and output read failure during check and build with the leaf; abort
+  during placement.
 - Workspace apply and inspect against a dirty unit, including a paused unit being restarted. An
   apply after a proven leaf kill issues no `pause` or `unpause`; one without the proof issues both.
 - Dependency prepare against a dirty unit; adoption after node restart starts dirty.
@@ -407,8 +411,9 @@ Real rootless Podman (`test/linux-real`, Linux CI):
 1. Release-follows only. Behind the off-by-default flag: kill and prove with the leaf, set dirty,
    restart at next admission, skip on release. Record the proven leaf kill as `cleaned`, so sync
    apply keeps skipping its pause (3.3). Fallbacks as in 3.1. Fake and real tests as above.
-2. Cancel and timeout through the leaf for check and build (targeted stop first, whole-unit
-   reap as fallback). The deferred restart then waits for exec clients (3.2).
+2. Cancel, timeout and every other end except the exec client's own exit through the leaf for check
+   and build (targeted stop first, whole-unit reap as fallback). The deferred restart then waits for
+   exec clients (3.2). Until this phase, these ends keep today's inline reap.
 3. Optional: start the restart in the background after a short delay if data show a gap between
    execs that is long enough to overlap it. Default delay off. Admission waits only for the
    remainder.
