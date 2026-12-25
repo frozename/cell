@@ -21,6 +21,7 @@ const TAR_READER = "packages/executor/src/workspace/tar-reader.ts";
 const TAR_FIELDS = "packages/executor/src/workspace/tar-fields.ts";
 const SYNC = "packages/executor/src/workspace/sync.ts";
 const EXIT = "packages/sdk/src/exit.ts";
+const RC_TRAILER = "packages/contract/src/rc-trailer.ts";
 
 const RANGE: Range = {
   start: { line: 1, column: 0 },
@@ -52,16 +53,18 @@ function fragment(file: string, branches: Record<string, number[]>): Record<stri
   return { [path]: coverageFile(path, branches) };
 }
 
-// Kills: dropping one hostile-input parser from the measurement or measuring a neighboring implementation module.
-test("targets exactly the four hostile-input parsers", () => {
-  expect([...PARSER_BRANCH_FILES]).toEqual([TAR_READER, TAR_FIELDS, SYNC, EXIT]);
+// Kills: dropping a file that holds a hostile-input parser from the measurement, such as the trailer codec whose parser the SDK exit parser calls, or measuring a neighboring implementation module.
+test("targets exactly the five files that hold the hostile-input parsers", () => {
+  expect([...PARSER_BRANCH_FILES]).toEqual([TAR_READER, TAR_FIELDS, SYNC, EXIT, RC_TRAILER]);
   for (const file of PARSER_BRANCH_FILES) {
     expect(PARSER_BRANCH_FILTER.test(`${ROOT}/${file}`)).toBe(true);
   }
+  expect(PARSER_BRANCH_FILTER.test(`${ROOT}/${RC_TRAILER}`)).toBe(true);
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/executor/src/workspace/sync-input.ts`)).toBe(
     false,
   );
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/sdk/src/wire.ts`)).toBe(false);
+  expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/markers.ts`)).toBe(false);
 });
 
 // Kills: measuring only executor and SDK tests while conformance, contract and root tests exercise parser branches.
@@ -149,6 +152,7 @@ test("renders machine-readable per-file branch counts", () => {
       { file: TAR_FIELDS, measured: true, covered: 1, total: 2, percent: 50 },
       { file: SYNC, measured: false, covered: 0, total: 0, percent: null },
       { file: EXIT, measured: false, covered: 0, total: 0, percent: null },
+      { file: RC_TRAILER, measured: false, covered: 0, total: 0, percent: null },
     ],
   });
 });
