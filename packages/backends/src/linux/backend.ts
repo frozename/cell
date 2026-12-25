@@ -13,13 +13,12 @@ import type {
 import { needsWholeUnit, revalidateThenAdopt, SyncUnavailable } from "@cell/executor";
 import { join } from "node:path";
 
+import type { LinuxBackendInternals } from "./backend-internals.js";
 import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { ExecutionArgs } from "./execution.js";
 import type { GitBundleImporter } from "./git-import.js";
-import type { HelperLauncher, HelperRuntime } from "./helper-launcher.js";
-import type { InvocationCgroupOptions } from "./invocation-cgroup.js";
+import type { HelperLauncher } from "./helper-launcher.js";
 import type { InvocationState } from "./invocation-state.js";
-import type { RuntimeDialect } from "./runtime-dialect.js";
 import type {
   CreateUnitArgs,
   InvocationStopResult,
@@ -42,13 +41,14 @@ import {
   slotQuotaSaturated,
   withDiskBudgetRefresh,
 } from "./disk-quota.js";
-import { ExecEnvSweep, type ScheduleEnvSweep } from "./exec-env-file.js";
+import { ExecEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { FirstUse } from "./first-use.js";
 import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate.js";
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { type InvocationProbe, probeInvocationBoundary } from "./invocation-probe.js";
+import { leafTimingsFromEnv } from "./leaf-timings.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
 import { podmanEngine } from "./podman-dialect.js";
@@ -75,7 +75,7 @@ import {
   safeLeaseName,
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
-import { type MoveRunner, runMoveProcess } from "./workspace-move-process.js";
+import { runMoveProcess } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 import { revalidateAndAdoptTree } from "./workspace-revalidate-adopt.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
@@ -92,23 +92,6 @@ import {
   workspaceRemovalLayout,
 } from "./workspace-slot-bindings.js";
 import { WorkspaceSlots } from "./workspace-slots.js";
-
-export interface LinuxBackendInternals {
-  readonly invocationGateSupported?: boolean;
-  readonly invocationProc?: Pick<InvocationCgroupOptions, "readText" | "listProc" | "listDir">;
-  readonly helperRuntime?: HelperRuntime;
-  readonly run?: (request: CommandRequest) => Promise<CommandResult>;
-  /** Runs tree move helpers; defaults to a process-group runner unless `run` is injected. */
-  readonly runMove?: MoveRunner;
-  readonly storageProber?: StorageProber;
-  readonly scheduleEnvSweep?: ScheduleEnvSweep;
-  /**
-   * Replaces the container engine dialect the lease lifecycle and the probe would get from the
-   * backend's options. Fetch units and git-in import containers keep the options' own dialect,
-   * which then hears of no probe.
-   */
-  readonly dialect?: RuntimeDialect;
-}
 
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
@@ -273,6 +256,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       childEnvironment: this.childEnvironment,
       envAllowlist: settings.envAllowlist,
       signallable: this.execSignals,
+      leafTimings: internals.leafTimings ?? leafTimingsFromEnv(),
       base: (argv): CommandRequest => this.base(argv),
       run: this.run,
       workspaceQuotaBreached: (leaseId, budget, code): Promise<boolean> =>
