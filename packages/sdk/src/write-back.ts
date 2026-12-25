@@ -9,6 +9,7 @@ import { posix } from "node:path";
 import type { ClientFileSystem } from "./client-filesystem.js";
 
 import { absolutePath } from "./client-state.js";
+import { checkPackExpansion } from "./write-back-pack.js";
 import {
   checkContent,
   commitTree,
@@ -53,7 +54,6 @@ type ObjectInfo = { readonly oid: string; readonly type: string; readonly size: 
 
 const LF = 0x0a;
 const MAX_HEADER_BYTES = 65_536;
-const MAX_PACK_OBJECTS = 1_000_000;
 /** Object bytes requested from one `cat-file`, so a large tree is never held in memory whole. */
 const READ_BATCH_BYTES = 32 * 1024 * 1024;
 
@@ -166,11 +166,7 @@ function bundlePack(body: Uint8Array, reply: BundleReply, ref: string): Uint8Arr
   }
   const refs = rest.filter((line) => !line.startsWith("-"));
   if (refs.length !== 1 || refs[0] !== `${reply.head} ${ref}`) reject("bundle-ref");
-  const pack = body.subarray(end);
-  if (pack.byteLength < 12) reject("integrity");
-  const objects = new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(8);
-  if (objects > MAX_PACK_OBJECTS) reject("oversized");
-  return pack;
+  return body.subarray(end);
 }
 
 function oidInput(oids: Iterable<string>): Uint8Array<ArrayBuffer> {
@@ -297,8 +293,11 @@ async function applyBundle(
   const located = await git(["rev-parse", "--absolute-git-dir"]);
   if (located.exit !== 0) throw new TypeError("Cannot open the client repository");
   const gitDir = absolutePath(text(located).replace(/\n$/, ""));
-  const base = await git(["cat-file", "-t", reply.base]);
-  if (base.exit !== 0 || text(base) !== "commit\n") reject("base-missing");
+  // The full name must come back: in a repository of a longer object format, a shorter name would
+  // still resolve as a prefix, and the pack would then be read with the wrong name length.
+  const base = await git(["rev-parse", "--verify", "--quiet", reply.base + "^{commit}"]);
+  if (base.exit !== 0 || text(base) !== reply.base + "\n") reject("base-missing");
+  checkPackExpansion(pack, reply.base.length / 2);
   // index-pack writes objects and never a ref, and --strict runs fsck on each one it receives. It
   // rejects bytes after the pack only when its stdin is a regular file.
   await fs.withPrivateFile(gitDir, pack, async (path) => {
