@@ -119,7 +119,7 @@ async function applyKept(sync: WorkspaceSync, texts: readonly string[]): Promise
 test("a lease of an opted-in store offers its blob files and counts how they were placed", async () => {
   await using f = await contentFixture({}, { reflink: true });
   const texts = ["one", "two", "three"];
-  for (const text of texts) {
+  for (const text of [...texts, "four"]) {
     const stored = blob(text);
     await f.store.upload("client-a", "check", stored, stored.data);
   }
@@ -142,7 +142,8 @@ test("a lease of an opted-in store offers its blob files and counts how they wer
     expect(logged.mock.calls).toEqual([
       ["Content store copied 1 of 3 supplied files it offered for a clone"],
     ]);
-    await applyKept(sync, ["one"]);
+    // The applier's report of two is held to the one file this apply offered.
+    await applyKept(sync, ["four"]);
     expect(f.store.placements()).toEqual({ reflink: 3, copy: 1 });
     expect(logged.mock.calls).toHaveLength(1);
   } finally {

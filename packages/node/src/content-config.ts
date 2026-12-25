@@ -50,8 +50,8 @@ export function resolveContentCollectIntervalS(
  * back to CELL_CONTENT_REFLINK, otherwise off.
  */
 export function resolveContentReflink(
-  _configured: boolean | undefined,
-  _source?: EnvSource,
+  configured: boolean | undefined,
+  source?: EnvSource,
 ): boolean {
-  return false;
+  return configured ?? readEnv("CELL_CONTENT_REFLINK", source) === "1";
 }

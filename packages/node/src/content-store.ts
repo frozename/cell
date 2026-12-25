@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
-import { resolveContentMaxBytes } from "./content-config.js";
+import { resolveContentMaxBytes, resolveContentReflink } from "./content-config.js";
 import {
   cannotClone,
   type ContentFiles,
@@ -146,6 +146,10 @@ interface BlobRow {
   readonly file: string;
 }
 
+function isCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * A per-client content-addressed store. Every key carries the namespace derived from the client
  * and kind, so one client's blobs are invisible to another: no query ever reads across
@@ -161,6 +165,10 @@ export class ClientContentStore {
   private readonly root: string;
   private readonly files: ContentFiles;
   private readonly maxBytes: number | undefined;
+  // Whether sync is offered the store's own files to clone. Off, the store names none.
+  private readonly reflink: boolean;
+  private placedByReflink = 0;
+  private placedByCopy = 0;
   private busyWindows = 0;
   // An unlink that stopped for a busy window left files recorded: a deferred pass takes them once
   // no window is open. Only one pass runs at a time.
@@ -181,13 +189,14 @@ export class ClientContentStore {
     lock: Database,
     root: string,
     files: ContentFiles,
-    maxBytes: number | undefined,
+    settings: { readonly maxBytes: number | undefined; readonly reflink: boolean },
   ) {
     this.db = db;
     this.lock = lock;
     this.root = root;
     this.files = files;
-    this.maxBytes = maxBytes;
+    this.maxBytes = settings.maxBytes;
+    this.reflink = settings.reflink;
     this.indexedBytes =
       db
         .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
@@ -196,8 +205,10 @@ export class ClientContentStore {
 
   /**
    * Refuses with `store-in-use` while another open store owns the root. `maxBytes` caps the bytes
-   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. `files`
-   * replaces filesystem steps; only tests pass it.
+   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. `reflink`
+   * lets sync install a supplied file by cloning the store's own file, falling back to
+   * CELL_CONTENT_REFLINK; unset, the store names no file. `files` replaces filesystem steps; only
+   * tests pass it.
    */
   static async open(
     options: { readonly root: string; readonly maxBytes?: number; readonly reflink?: boolean },
@@ -207,7 +218,10 @@ export class ClientContentStore {
     if (!isAbsolute(root) || normalize(root) !== root) {
       throw new ContentStoreRefusal("invalid-target");
     }
-    const maxBytes = resolveContentMaxBytes(options.maxBytes);
+    const settings = {
+      maxBytes: resolveContentMaxBytes(options.maxBytes),
+      reflink: resolveContentReflink(options.reflink),
+    };
     const steps = { ...nodeContentFiles, ...files };
     await steps.makeDirectory(join(root, "blobs"));
     const lock = claimRoot(root);
@@ -217,7 +231,7 @@ export class ClientContentStore {
       db.run("PRAGMA journal_mode = WAL");
       db.run("PRAGMA busy_timeout = 5000");
       db.run(SCHEMA);
-      const store = new ClientContentStore(db, lock, root, steps, maxBytes);
+      const store = new ClientContentStore(db, lock, root, steps, settings);
       await store.recover();
       return store;
     } catch (error) {
@@ -597,18 +611,29 @@ export class ClientContentStore {
    * of writing the bytes. Undefined unless the store was opened with `reflink`, and for a digest
    * this client's store does not index. The caller holds the blob for as long as it uses the path.
    */
-  source(_client: string, _kind: SandboxKind, _sha256: string): string | undefined {
-    return undefined;
+  source(client: string, kind: SandboxKind, sha256: string): string | undefined {
+    if (!this.reflink || typeof client !== "string" || client.length === 0) return undefined;
+    if (typeof sha256 !== "string" || !DIGEST.test(sha256)) return undefined;
+    const namespace = deriveContentNamespace(client, kind);
+    const row = this.db
+      .query<{ file: string }, [string, string]>(
+        "SELECT file FROM content_blobs WHERE namespace = ? AND sha256 = ?",
+      )
+      .get(namespace, sha256);
+    return row === null ? undefined : this.path(namespace, row.file);
   }
 
   /** Counts how the files one apply offered for a clone were placed. */
-  placed(_placements: ContentPlacements): void {
-    return;
+  placed({ reflink, copy }: ContentPlacements): void {
+    if (!this.reflink || !isCount(reflink) || !isCount(copy)) return;
+    this.placedByReflink += reflink;
+    this.placedByCopy += copy;
   }
 
   /** How offered files were placed since the store was opened; undefined without `reflink`. */
   placements(): ContentPlacements | undefined {
-    return undefined;
+    if (!this.reflink) return undefined;
+    return { reflink: this.placedByReflink, copy: this.placedByCopy };
   }
 
   /**

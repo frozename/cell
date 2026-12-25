@@ -34,6 +34,15 @@ export type NodeSnapshot = Readonly<{
   content?: NodeContentPlacements;
 }>;
 
+/** Adds the content section when the store counts placements, which it does only with `reflink`. */
+export function withContentPlacements(
+  snapshot: NodeSnapshot,
+  placements: { readonly reflink: number; readonly copy: number } | undefined,
+): NodeSnapshot {
+  if (placements === undefined) return snapshot;
+  return { ...snapshot, content: { reflinked: placements.reflink, copied: placements.copy } };
+}
+
 function emptyTiming(): NodePhaseTiming {
   return { count: 0, totalMs: 0, maxMs: 0 };
 }
