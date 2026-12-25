@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
 
 import { fakeCalls, verb } from "./fake-calls.js";
-import { cleanup, harness, limits } from "./harness.js";
+import { cleanup, harness, limits, scratchChecksLogged } from "./harness.js";
 import {
   FORGE_METRICS,
   LEAF_CPU_STAT,
@@ -113,12 +113,20 @@ function added(before: Record<string, number>, after: Record<string, number>): t
 
 /** The Podman launches of each verb of one lease's life, in the fake harness. */
 async function verbLaunches(state: State): Promise<Record<string, Record<string, number>>> {
+  // The scratch check after a start runs in the background; its exec belongs to that verb, so the
+  // verb ends once the fake has recorded it.
   const steps: Record<string, () => Promise<unknown>> = {
     probe: () => state.backend.probe(),
-    acquire: () => open(state),
+    acquire: async () => {
+      await open(state);
+      await scratchChecksLogged(state.callLog, 1);
+    },
     firstExec: () => state.backend.spawnIn(args),
     warmExec: () => state.backend.spawnIn({ ...args, execId: "second" }),
-    reap: () => state.backend.reap(leaseId),
+    reap: async () => {
+      await state.backend.reap(leaseId);
+      await scratchChecksLogged(state.callLog, 2);
+    },
     release: () => state.backend.releaseUnit(leaseId),
   };
   const counted: Record<string, Record<string, number>> = {};
@@ -127,8 +135,6 @@ async function verbLaunches(state: State): Promise<Record<string, Record<string,
   for (const [verb, step] of Object.entries(steps)) {
     const before = await launches(state);
     await step();
-    // The scratch check after a start runs in the background; its exec belongs to that verb.
-    if (verb === "acquire" || verb === "reap") await Bun.sleep(200);
     counted[verb] = added(before, await launches(state));
   }
   return counted;

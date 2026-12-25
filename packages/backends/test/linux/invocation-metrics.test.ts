@@ -7,6 +7,7 @@ import {
   cleanup,
   harness,
   limits,
+  scratchChecksLogged,
   SLEEP_LONG_ENTERED,
   SLEEP_LONG_RELEASE,
 } from "./harness.js";
@@ -222,16 +223,17 @@ test("a placed exec's metrics add no Podman launch", async () => {
     await open(state);
     await forgingWorkload(state);
     await writeFile(join(state.root, "empty-on-exit"), "");
+    // The lease's scratch check runs in the background after its start, so it is counted out first.
+    await scratchChecksLogged(state.callLog, 1);
     const before = await launches(state);
     const first = await state.backend.spawnIn(args);
     const afterFirst = await launches(state);
     const second = await state.backend.spawnIn({ ...args, execId: "metered-again" });
     const afterSecond = await launches(state);
     expect([first.peakRssKiB, second.peakRssKiB]).toEqual([counted.peakRssKiB, counted.peakRssKiB]);
-    // The lease's scratch check, the exec, the unit's identity, the placement write and the
-    // leaf's removal; a later exec needs only its own three.
+    // The exec, the unit's identity, the placement write and the leaf's removal; a later exec
+    // needs no identity.
     expect(afterFirst.slice(before.length).sort()).toEqual([
-      "exec",
       "exec",
       "inspect",
       "unshare",

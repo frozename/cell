@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { cleanup, harness, limits } from "./harness.js";
+import { cleanup, harness, limits, scratchChecksLogged } from "./harness.js";
 import { DELEGATED_LEFTOVER, PLACEMENT_WAIT } from "./invocation-fixture.js";
 
 const leaseId = "invocation-leftover";
@@ -48,10 +48,15 @@ function added(before: Record<string, number>, after: Record<string, number>): t
   );
 }
 
+/** Stops and restarts the unit, up to the background scratch check that follows its second start. */
+async function reapOnce(state: State): Promise<void> {
+  await state.backend.reap(leaseId);
+  await scratchChecksLogged(state.callLog, 2);
+}
+
 /** A stop leaves the unit's cgroup delegated after every record of its placements is gone. */
 async function leaveDelegated(state: State): Promise<void> {
-  await state.backend.reap(leaseId);
-  await Bun.sleep(200);
+  await reapOnce(state);
   await writeFile(join(state.root, DELEGATED_LEFTOVER), "");
 }
 
@@ -86,8 +91,7 @@ test("with invocationMemoryPeak a start that fails with nothing left to clear is
   const state = await harness({ dependencyOptions: { invocationMemoryPeak: true } });
   try {
     await open(state);
-    await state.backend.reap(leaseId);
-    await Bun.sleep(200);
+    await reapOnce(state);
     await writeFile(join(state.root, "dependency-start-fail"), "");
     const before = await counts(state);
     let failure: unknown;
