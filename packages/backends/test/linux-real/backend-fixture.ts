@@ -33,7 +33,7 @@ export async function createBackendFixture(
     LinuxBackendOptions,
     "execSignals" | "dependencyCacheRoot" | "gitImport" | "seccompProfiles" | "ociRuntime"
   > &
-    Partial<Pick<LinuxBackendOptions, "imageAllowlist">> = {},
+    Partial<Pick<LinuxBackendOptions, "imageAllowlist" | "podmanPath">> = {},
 ): Promise<BackendFixture> {
   const ready = await realPodmanGate();
   const test = realPodmanTest(ready);
