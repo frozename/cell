@@ -391,26 +391,91 @@ test.each([
   expect(await message(step(management(answer), unit))).toBe(expected);
 });
 
-// Kills: treating a missing unit as a failed removal, accepting a timed-out or truncated
-// removal, or rewording a removal failure.
+// Kills: accepting a removal's stderr as proof that the unit is absent, accepting an inconclusive
+// absence check, checking when the removal itself settled the question, accepting a timed-out or
+// truncated removal, or rewording a removal failure.
 test.each([
-  ["a missing unit", failed("Error: no such container cell-golden-lease"), "removed"],
-  ["a unit not found", failed("container cell-golden-lease not found"), "removed"],
-  ["a refused removal", failed("busy"), "Podman unit removal failed with exit code 125: busy"],
+  ["a removed unit", {}, undefined, "removed"],
+  ["a missing unit", failed("Error: no such container cell-golden-lease"), { code: 1 }, "removed"],
+  ["a unit not found", failed("container cell-golden-lease not found"), { code: 1 }, "removed"],
+  [
+    "a unit still present after a missing-unit message",
+    failed("container monitor not found during removal"),
+    { code: 0 },
+    "Podman unit removal failed with exit code 125: container monitor not found during removal",
+  ],
+  [
+    "a failed absence check",
+    failed("no such container"),
+    { code: 125 },
+    "Podman unit removal failed with exit code 125: no such container",
+  ],
+  [
+    "a timed-out absence check",
+    failed("no such container"),
+    { code: 1, timedOut: true },
+    "Podman unit removal failed with exit code 125: no such container",
+  ],
+  [
+    "a truncated absence check",
+    failed("no such container"),
+    { code: 1, outputLimitReached: true },
+    "Podman unit removal failed with exit code 125: no such container",
+  ],
+  [
+    "an absence check whose output was cut off",
+    failed("no such container"),
+    { code: 1, streamsClosedByBound: true },
+    "Podman unit removal failed with exit code 125: no such container",
+  ],
+  [
+    "an absence check that printed an error",
+    failed("no such container"),
+    failed("storage unavailable", 1),
+    "Podman unit removal failed with exit code 125: no such container",
+  ],
+  [
+    "a refused removal",
+    failed("busy"),
+    undefined,
+    "Podman unit removal failed with exit code 125: busy",
+  ],
   [
     "a timed-out removal",
     { ...failed("no such container"), timedOut: true },
+    undefined,
     "Podman unit removal timed out: no such container",
   ],
   [
     "a truncated removal",
     { ...failed("no such container"), outputLimitReached: true },
+    undefined,
     "Podman unit removal failed with exit code 125: no such container",
   ],
-] as const)("podman rm with %s maps to its outcome", async (_case, answer, expected) => {
-  const { lifecycle: unitLifecycle } = lifecycle((argv) => (argv[0] === "rm" ? answer : {}));
+] as const)("podman rm with %s maps to its outcome", async (_case, answer, exists, expected) => {
+  const { lifecycle: unitLifecycle, requests } = lifecycle((argv) => {
+    if (argv[0] === "rm") return answer;
+    return argv[0] === "container" ? (exists ?? { code: 1 }) : {};
+  });
   const removed = await unitLifecycle.remove(unit);
   expect(removed.removed ? "removed" : removed.error.message).toBe(expected);
+  expect(requests.filter(({ argv }) => argv[0] === "container")).toEqual(
+    exists === undefined
+      ? []
+      : [{ argv: ["container", "exists", unit], timeoutMs: 10_000, outputMaxBytes: 4096 }],
+  );
+});
+
+// Kills: treating an absence check that never ran as proof that the unit is absent.
+test("an absence check that cannot run leaves the unit's removal unproven", async () => {
+  const { lifecycle: unitLifecycle } = lifecycle((argv) => {
+    if (argv[0] === "container") throw new Error("spawn refused");
+    return argv[0] === "rm" ? failed("no such container") : {};
+  });
+  const removed = await unitLifecycle.remove(unit);
+  expect(removed.removed ? "removed" : removed.error.message).toBe(
+    "Podman unit removal failed with exit code 125: no such container",
+  );
 });
 
 // Kills: a reworded failure for the tmpfs volumes left after a proven unit removal.

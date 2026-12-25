@@ -140,6 +140,9 @@ function marked(problem?: string): { readonly dialect: Dialect; readonly seen: R
     removeArgv: (container) => ["rm", "--force", "--volumes", "--time", "0", container],
     nameConflict: () => false,
     removed: (result) => result.code === 0,
+    missing: () => false,
+    existsArgv: (container) => ["container", "exists", container],
+    absent: () => false,
     failure: (step) => new Error(`marked ${step}`),
     unitProblem: () => problem,
     probing: () => {

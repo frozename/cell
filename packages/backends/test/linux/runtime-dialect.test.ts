@@ -49,7 +49,10 @@ const alternate: Dialect = {
   }),
   removeArgv: (container) => ["alt-rm", container],
   nameConflict: (_step, result) => decoder.decode(result.stderr).includes("taken"),
-  removed: (result) => result.code === 0 || decoder.decode(result.stderr).includes("gone"),
+  removed: (result) => result.code === 0,
+  missing: (result) => decoder.decode(result.stderr).includes("gone"),
+  existsArgv: (container) => ["alt-exists", container],
+  absent: (result) => result.code === 9,
   failure: (step, result) => new Error(`alt ${step} ${String(result?.code)}`),
   unitProblem: () => undefined,
   probing: () => () => undefined,
@@ -189,13 +192,17 @@ test.each([
   expect(await message(unitLifecycle.reap(leaseId))).toBe(expected);
 });
 
-// Kills: judging a removal by Podman's stderr patterns instead of the dialect's, or wording its
-// failure as Podman's.
+// Kills: judging a removal or its absence check by Podman's patterns or argv instead of the
+// dialect's, or wording its failure as Podman's.
 test.each([
-  ["a unit already gone", failed("gone"), "removed"],
-  ["a refused removal", failed("no such container"), "alt remove 7"],
-] as const)("a removal of %s maps through the dialect", async (_case, answer, expected) => {
-  const unitLifecycle = lifecycle((argv) => (argv[0] === "alt-rm" ? answer : {})).lifecycle;
+  ["a unit already gone", failed("gone"), 9, "removed"],
+  ["a unit still there", failed("gone"), 1, "alt remove 7"],
+  ["a refused removal", failed("no such container"), 9, "alt remove 7"],
+] as const)("a removal of %s maps through the dialect", async (_case, answer, exists, expected) => {
+  const unitLifecycle = lifecycle((argv) => {
+    if (argv[0] === "alt-rm") return answer;
+    return argv[0] === "alt-exists" ? { code: exists } : {};
+  }).lifecycle;
   const removed = await unitLifecycle.remove(unit);
   expect(removed.removed ? "removed" : removed.error.message).toBe(expected);
 });

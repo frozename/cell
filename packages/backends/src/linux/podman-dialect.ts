@@ -11,6 +11,7 @@ import type {
 } from "./runtime-dialect.js";
 import type { LinuxBackendOptions, OciRuntime } from "./types.js";
 
+import { provesAbsence } from "./absence.js";
 import { BackendConfigError } from "./backend-config-error.js";
 import { type DependencyBindSources, dependencyMemberPath } from "./paths.js";
 import { podmanFailure } from "./process.js";
@@ -256,12 +257,23 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   removed(result: CommandResult): boolean {
-    if (result.timedOut) return false;
-    if (result.code === 0) return true;
+    return !result.timedOut && result.code === 0;
+  }
+
+  missing(result: CommandResult): boolean {
     return (
+      !result.timedOut &&
       !result.outputLimitReached &&
       /no such container|container .* not found/i.test(text(result.stderr))
     );
+  }
+
+  existsArgv(container: string): string[] {
+    return ["container", "exists", container];
+  }
+
+  absent(result: CommandResult): boolean {
+    return provesAbsence(result);
   }
 
   failure(step: UnitStep, result?: CommandResult): Error {
