@@ -253,6 +253,60 @@ test("malformed raw objects fail integrity", () => {
   );
 });
 
+/** Walks one root tree, recording the length of every slice the walk takes of its object. */
+function slicesTaken(
+  data: Uint8Array,
+  limits: Partial<GitImportLimits> = {},
+): { readonly reason: string; readonly slices: readonly number[] } {
+  const slices: number[] = [];
+  Object.defineProperty(data, "subarray", {
+    value: (start: number, end: number) => {
+      slices.push(end - start);
+      return Uint8Array.prototype.subarray.call(data, start, end);
+    },
+  });
+  const objects = store([]).set(root, { type: "tree", data });
+  const all = { ...DEFAULT_GIT_IMPORT_LIMITS, ...limits };
+  return { reason: refusal(() => treeRows(objects, head, "sha1", all)), slices };
+}
+
+const names = (count: number): Raw[] =>
+  Array.from({ length: count }, (_, index) => ["100644", `f${String(index)}`, oid("1")]);
+
+// Kills: reading a whole tree object before its entries are counted, so the entries past the
+// allowance are built, or decide the outcome, before the tree is refused.
+test("a tree is refused at the first entry past the allowance", () => {
+  const limits = { maxEntries: 8 };
+  expect(slicesTaken(rawTree(names(8)), limits).reason).toBe("accepted");
+  const first = slicesTaken(rawTree(names(9)), limits);
+  expect(first.reason).toBe("oversized");
+  expect(slicesTaken(rawTree(names(5000)), limits)).toEqual(first);
+  // Bytes after that entry are never parsed, so nothing they hold changes the reason.
+  expect(slicesTaken(concat(rawTree(names(9)), bytes("no entry")), limits)).toEqual(first);
+});
+
+// Kills: counting the allowance per tree object, so nested or repeated trees pass it together.
+test("the entry allowance covers nested and repeated trees", () => {
+  const inner: [string, GitObject] = [oid("2"), { type: "tree", data: rawTree(names(3)) }];
+  const entries: Raw[] = [
+    ["40000", "a", oid("2")],
+    ["40000", "b", oid("2")],
+  ];
+  expect(walk(entries, [inner], { maxEntries: 8 })).toBe("accepted");
+  expect(walk(entries, [inner], { maxEntries: 7 })).toBe("oversized");
+});
+
+// Kills: building the text of an entry's mode or name before its length is checked.
+test("an entry with an oversized mode or name is refused before it is read", () => {
+  const long = "9".repeat(DEFAULT_GIT_IMPORT_LIMITS.maxPathBytes + 1);
+  const entries: Raw[] = [
+    ["100644", long, oid("1")],
+    [long, "a", oid("1")],
+  ];
+  for (const entry of entries)
+    expect(slicesTaken(rawTree([entry]))).toEqual({ reason: "unsafe-entry", slices: [] });
+});
+
 // Kills: reading an object batch past a missing object or an unterminated body.
 test("object batches parse exactly and refuse missing objects", () => {
   const good = bytes(`${oid("1")} blob 3\nabc\n${oid("2")} tree 0\n\n`);

@@ -167,21 +167,31 @@ interface RawTreeEntry {
   readonly oid: string;
 }
 
-function rawTree(data: Uint8Array, format: GitObjectFormat): RawTreeEntry[] {
-  const entries: RawTreeEntry[] = [];
+const MODE_BYTES = 6;
+
+/**
+ * Reads a tree object one entry at a time, so an object far larger than the entry allowance costs
+ * no more than the entries the walk takes from it. A mode or name longer than any the walk
+ * accepts is refused before its text is built.
+ */
+function* rawTree(
+  data: Uint8Array,
+  format: GitObjectFormat,
+  maxNameBytes: number,
+): Generator<RawTreeEntry, void, undefined> {
   const hashBytes = hexLength(format) / 2;
   let start = 0;
   while (start < data.byteLength) {
     const space = data.indexOf(0x20, start);
     const nul = data.indexOf(NUL, space + 1);
     if (space === -1 || nul === -1 || nul + 1 + hashBytes > data.byteLength) refuse("integrity");
+    if (space - start > MODE_BYTES || nul - space - 1 > maxNameBytes) refuse("unsafe-entry");
     const mode = decode(data.subarray(start, space));
     const name = decode(data.subarray(space + 1, nul));
     const oid = Buffer.from(data.subarray(nul + 1, nul + 1 + hashBytes)).toString("hex");
-    entries.push({ mode, name, oid });
+    yield { mode, name, oid };
     start = nul + 1 + hashBytes;
   }
-  return entries;
 }
 
 interface Walk {
@@ -210,11 +220,13 @@ function entryRow(entry: RawTreeEntry, prefix: string, walk: Walk): GitTreeRow {
 }
 
 function walkTree(oid: string, prefix: string, walk: Walk): void {
-  for (const entry of rawTree(object(walk.objects, oid, "tree"), walk.format)) {
+  const { limits, rows } = walk;
+  const tree = object(walk.objects, oid, "tree");
+  for (const entry of rawTree(tree, walk.format, limits.maxPathBytes)) {
+    if (rows.length >= limits.maxEntries) refuse("oversized");
     const row = entryRow(entry, prefix, walk);
-    walk.rows.push(row);
-    if (walk.rows.length > walk.limits.maxEntries || walk.expanded > walk.limits.maxExpandedBytes)
-      refuse("oversized");
+    rows.push(row);
+    if (walk.expanded > limits.maxExpandedBytes) refuse("oversized");
     if (row.kind === "directory") walkTree(row.oid, row.path, walk);
   }
 }
