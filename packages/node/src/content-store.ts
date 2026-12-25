@@ -294,9 +294,11 @@ export class ClientContentStore {
       },
       (): void => {
         // The store closed under the pass, or its index failed. The files stay recorded for the
-        // next open or collection, and the next window to close tries again.
+        // next open or collection, and the next window to close tries again. A fixed line: the
+        // error's message can carry store-root paths.
         this.finishing = false;
         this.deferred = true;
+        console.error("Content store unlink pass failed");
       },
     );
   }
