@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -197,6 +197,42 @@ test("a stopped exec reports what its leaf counted before the stop removed it", 
   } finally {
     await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
     await pending?.catch(() => undefined);
+    await cleanup(state.root);
+  }
+});
+
+/** The Podman subcommand of each command the fake has run so far, in order. */
+async function launches(state: State): Promise<string[]> {
+  const lines = (await readFile(state.callLog, "utf8")).split("\n");
+  // Each command logs its storage flags first: `--runroot`, its value, then the subcommand.
+  return lines.flatMap((line, index) => (line === "--runroot" ? [lines[index + 2] ?? ""] : []));
+}
+
+// Kills: reading a placed exec's counters, or delegating its unit's cgroup, with a Podman command
+// of its own, which would add a launch to every gated exec.
+test("a placed exec's metrics add no Podman launch", async () => {
+  const state = await harness();
+  try {
+    await open(state);
+    await forgingWorkload(state);
+    await writeFile(join(state.root, "empty-on-exit"), "");
+    const before = await launches(state);
+    const first = await state.backend.spawnIn(args);
+    const afterFirst = await launches(state);
+    const second = await state.backend.spawnIn({ ...args, execId: "metered-again" });
+    const afterSecond = await launches(state);
+    expect([first.peakRssKiB, second.peakRssKiB]).toEqual([counted.peakRssKiB, counted.peakRssKiB]);
+    // The lease's scratch check, the exec, the unit's identity, the placement write and the
+    // leaf's removal; a later exec needs only its own three.
+    expect(afterFirst.slice(before.length).sort()).toEqual([
+      "exec",
+      "exec",
+      "inspect",
+      "unshare",
+      "unshare",
+    ]);
+    expect(afterSecond.slice(afterFirst.length).sort()).toEqual(["exec", "unshare", "unshare"]);
+  } finally {
     await cleanup(state.root);
   }
 });
