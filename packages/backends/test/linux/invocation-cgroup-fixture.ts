@@ -47,7 +47,7 @@ export interface CgroupFixture {
 }
 
 /** A host /proc and cgroup tree in memory, with a manual clock and a recorded command runner. */
-export function fixture(): CgroupFixture {
+export function fixture(options: { readonly freezeKill?: boolean } = {}): CgroupFixture {
   const files = new Map([["/proc/sys/kernel/yama/ptrace_scope", "1\n"]]);
   const requests: CommandRequest[] = [];
   const reads: string[] = [];
@@ -57,6 +57,7 @@ export function fixture(): CgroupFixture {
   const timers = new Map<() => void, number>();
   let now = 0;
   const boundary = new InvocationCgroup({
+    ...options,
     base: (args): CommandRequest => ({
       argv: ["/podman", "--root", "/storage", "--runroot", "/run/storage", ...args],
       env: {},

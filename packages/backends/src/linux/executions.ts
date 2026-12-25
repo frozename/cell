@@ -82,9 +82,10 @@ export class LinuxExecutions {
       this.launch(args.leaseId, invocation, args.signal);
       const result = await this.deps.run(this.placementControls(args, invocation, request));
       await this.directPlacement(invocation);
+      const metered = await this.metered(invocation, result);
       await this.collectExit(invocation, result.timedOut, result.code, args.signal);
       await this.checkQuota(args.leaseId, invocation, diskBudget, result.code);
-      return result;
+      return metered;
     } catch (error) {
       return await this.handleDirectFailure(error, args, invocation);
     } finally {
@@ -318,10 +319,25 @@ export class LinuxExecutions {
       ...stream,
       exited: stream.exited.then(async (result) => {
         await placed();
+        const metered = await this.metered(invocation, result);
         await this.collectExit(invocation, result.timedOut, result.rc, args.signal);
-        return result;
+        return metered;
       }),
     };
+  }
+
+  /**
+   * A gated invocation's CPU comes from its own cgroup, read before its leaf is reclaimed; only an
+   * ungated one keeps the wrapper's reading. The wrapper's memory peak stays: the unit's own
+   * processes keep the memory controller out of its leaves.
+   */
+  private async metered<T extends { readonly cpuS: number }>(
+    invocation: InvocationState,
+    result: T,
+  ): Promise<T> {
+    const { placement } = invocation;
+    if (placement === undefined) return result;
+    return { ...result, cpuS: await this.deps.invocationBoundary.cpuSeconds(placement) };
   }
 
   /**

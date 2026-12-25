@@ -160,11 +160,8 @@ test("proves cleanup after cgroup.events reports unpopulated", async () => {
   files.set(`${leafPath}/cgroup.events`, "populated 0\nfrozen 0\n");
   advance(50);
   expect(await proof).toBe("proven");
-  expect(requests[0]?.argv.slice(-3)).toEqual([
-    'printf "1\\n" > "$1/cgroup.kill"',
-    "cell-cgroup",
-    leafPath,
-  ]);
+  expect(requests[0]?.argv.at(-3)).toContain('printf "1\\n" > "$leaf/cgroup.kill"');
+  expect(requests[0]?.argv.slice(-2)).toEqual(["cell-cgroup", leafPath]);
 });
 
 // Kills: treating a failed rmdir, including an absent leaf, as successful removal.

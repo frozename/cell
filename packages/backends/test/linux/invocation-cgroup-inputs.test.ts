@@ -240,3 +240,24 @@ test("a stopped unit whose events cannot be read is not cleared", async () => {
     /cannot read file/,
   );
 });
+
+// Kills: reading the leaf's CPU from anywhere but its own cpu.stat, or in another unit.
+test("reads the leaf's CPU counter from its own cpu.stat", async () => {
+  const { boundary, files, reads } = fixture();
+  files.set(`${leafPath}/cpu.stat`, "usage_usec 1250000\nuser_usec 1000000\nsystem_usec 250000\n");
+  expect(await boundary.cpuUsec(leaf, 50)).toBe(1_250_000);
+  expect(reads).toEqual([`${leafPath}/cpu.stat`]);
+});
+
+// Kills: accepting a CPU record whose counter is missing, repeated, signed or not a safe integer.
+test.each([
+  ["a missing counter", "user_usec 1\nsystem_usec 1\n"],
+  ["a repeated counter", "usage_usec 1\nusage_usec 2\n"],
+  ["a signed counter", "usage_usec -1\n"],
+  ["a fractional counter", "usage_usec 1.5\n"],
+  ["an unsafe counter", "usage_usec 99999999999999999999\n"],
+] as const)("a CPU record with %s is refused", async (_label, record) => {
+  const { boundary, files } = fixture();
+  files.set(`${leafPath}/cpu.stat`, record);
+  expect(await boundary.cpuUsec(leaf, 50).catch(String)).toMatch(/invalid cgroup CPU record/);
+});
