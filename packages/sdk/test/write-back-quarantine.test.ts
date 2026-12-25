@@ -172,6 +172,22 @@ test("accepts links that resolve inside the tree", async () => {
   });
 });
 
+// Kills: refusing files that differ only in case, which cannot change where a link leads.
+test("accepts files that differ only in case beside a link", async () => {
+  await inTemp(async (dir) => {
+    const fixture = await repositories(dir);
+    const { lease, base } = fixture;
+    const oid = await blob(lease, "x\n");
+    const root = await rawTree(lease, [
+      { mode: "100644", name: "Mark.h", oid },
+      { mode: "120000", name: "link", oid: await blob(lease, "Mark.h") },
+      { mode: "100644", name: "mark.h", oid },
+    ]);
+    const head = await commit(lease, root, base);
+    expect(await writeBack(fixture, head)).toMatchObject({ outcome: "applied", head });
+  });
+});
+
 // Kills: importing or creating anything for a reply that carries no write-back, or hiding the node's refusals.
 test("none and refused write nothing", async () => {
   await inTemp(async (dir) => {

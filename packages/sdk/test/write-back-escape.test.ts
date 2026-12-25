@@ -14,6 +14,7 @@ import {
   commitFile,
   type Fixture,
   git,
+  gitBytes,
   objectFiles,
   rawTree,
   REF,
@@ -190,6 +191,7 @@ test.each([
   [["node_modules", "pkg", "index.js"]],
   [["packages", "Node_Modules", "x"]],
   [["node_modules. ", "x"]],
+  [["node_module\u017f", "x"]],
   [[".gitmodules"]],
   [["sub", ".GitModules"]],
 ])("refuses the protected path %j", async (path) => {
@@ -210,6 +212,8 @@ test("folds HFS+, NTFS and case spellings of the protected names", () => {
     ".git ::$INDEX_ALLOCATION",
     "GIT~1",
     "NODE_modules",
+    "node_module\u017f",
+    "node_module\u017f. ",
     ".gitmodules",
     "GITMOD~4",
     "gi7eba~1",
@@ -299,6 +303,64 @@ test("refuses a link that escapes from only one of its places", async () => {
   });
 });
 
+// Kills: treating a tree already expanded as a subdirectory as if its links had been checked at the root.
+test("refuses a root whose link was safe one directory down in an earlier commit", async () => {
+  await refuses("unsafe-entry", async (fixture) => {
+    const { lease, base } = fixture;
+    const shared = await rawTree(lease, [
+      { mode: "120000", name: "up", oid: await blob(lease, "../outside") },
+    ]);
+    const nested = await rawTree(lease, [{ mode: "40000", name: "d", oid: shared }]);
+    // The later date makes Git list the nested commit before the head that exposes the link.
+    const parent = await commit(lease, nested, base);
+    const early = { GIT_AUTHOR_DATE: "@1 +0000", GIT_COMMITTER_DATE: "@1 +0000" };
+    const args = ["commit-tree", shared, "-p", parent, "-m", "work"];
+    const head = (await gitBytes(lease, args, undefined, early)).toString().trim();
+    return await writeBack(fixture, head);
+  });
+});
+
+// Kills: resolving link components by exact name only, which a case-insensitive checkout does not do.
+test.each([
+  ["a", "A/up/../outside"],
+  ["a", "a/UP/../outside"],
+  ["caf\u00e9", "cafe\u0301/up/../outside"],
+  ["s", "\u017f/up/../outside"],
+  ["stra\u00dfe", "STRASSE/up/../outside"],
+  ["a", "a\u200c/up/../outside"],
+])("refuses a link into the directory %j spelled as %j", async (directory, target) => {
+  await refuses("unsafe-entry", async (fixture) => {
+    const { lease, base } = fixture;
+    const inner = await rawTree(lease, [
+      { mode: "120000", name: "up", oid: await blob(lease, "..") },
+    ]);
+    const entries = [
+      { mode: "120000", name: "out", oid: await blob(lease, target) },
+      { mode: "40000", name: directory, oid: inner },
+    ];
+    entries.sort((left, right) => (left.name < right.name ? -1 : 1));
+    return await writeBack(fixture, await commit(lease, await rawTree(lease, entries), base));
+  });
+});
+
+// Kills: walking one of two directories that a case-insensitive checkout merges into one.
+test("refuses a link through directories that differ only in case", async () => {
+  await refuses("unsafe-entry", async (fixture) => {
+    const { lease, base } = fixture;
+    const hidden = await rawTree(lease, [
+      { mode: "120000", name: "up", oid: await blob(lease, "..") },
+    ]);
+    const link = await rawTree(lease, [
+      { mode: "120000", name: "out", oid: await blob(lease, "up/../outside") },
+    ]);
+    const root = await rawTree(lease, [
+      { mode: "40000", name: "A", oid: hidden },
+      { mode: "40000", name: "a", oid: link },
+    ]);
+    return await writeBack(fixture, await commit(lease, root, base));
+  });
+});
+
 // Kills: importing a small bundle whose repeated subtrees expand past any checkout.
 test("refuses a tree that expands without bound", async () => {
   await refuses("oversized", async (fixture) => {
@@ -329,14 +391,17 @@ test("refuses links whose resolution costs without bound", async () => {
 });
 
 // Kills: skipping the filename deny-list for a file at the root or below it.
-test.each([[[".env"]], [["config", ".Env.local"]], [["keys", "id_ed25519"]], [["server.pem"]]])(
-  "refuses the credential filename %j",
-  async (path) => {
-    await refuses("denied-path", async (fixture) => {
-      return await writeBack(fixture, await commitFile(fixture, path));
-    });
-  },
-);
+test.each([
+  [[".env"]],
+  [["config", ".Env.local"]],
+  [["keys", "id_ed25519"]],
+  [["server.pem"]],
+  [["credential\u017f"]],
+])("refuses the credential filename %j", async (path) => {
+  await refuses("denied-path", async (fixture) => {
+    return await writeBack(fixture, await commitFile(fixture, path));
+  });
+});
 
 // Kills: skipping the content scan of files, links or commit messages.
 test.each(["file", "link", "message"])("refuses credential content in a %s", async (place) => {
@@ -350,6 +415,16 @@ test.each(["file", "link", "message"])("refuses credential content in a %s", asy
     }
     const mode = place === "link" ? "120000" : "100644";
     return await writeBack(fixture, await commitFile(fixture, ["notes"], secret, mode));
+  });
+});
+
+// Kills: scanning content as a string, where a long label run makes the private-key pattern give up.
+test("refuses a private key after a very long label", async () => {
+  await refuses("secret-content", async (fixture) => {
+    const begin = "-----BEGIN ";
+    const key = begin + "RSA PRIVATE" + " KEY-----\n";
+    const content = begin + "A".repeat(10_000_000) + "\n" + key;
+    return await writeBack(fixture, await commitFile(fixture, ["notes"], content));
   });
 });
 

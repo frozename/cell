@@ -21,11 +21,17 @@ export async function gitBytes(
   repo: string,
   args: readonly string[],
   stdin?: Uint8Array<ArrayBuffer>,
+  env: Readonly<Record<string, string>> = {},
 ): Promise<Buffer> {
   const child = Bun.spawn({
     cmd: [gitBinary(), "-c", "user.name=cell", "-c", "user.email=cell@example.com", ...args],
     cwd: repo,
-    env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0" },
+    env: {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_OPTIONAL_LOCKS: "0",
+      ...env,
+    },
     stdin: stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
