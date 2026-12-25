@@ -132,3 +132,16 @@ test("a terminal class in the Linux guest is never selected on darwin-native", (
     reason: "FlavourUnavailable",
   });
 });
+
+// Kills: answering a class that lists a string outside the contract's flavour set with KindNotOffered, which would hide an invalid catalogue behind an ordinary refusal.
+test("a class listing an unknown flavour stays a provider failure", async () => {
+  const unknownFlavour = "bogus" as unknown as CatalogueClass["flavours"][number];
+  const entry: CatalogueClass = { ...checkClass, id: "unknown-s", flavours: [unknownFlavour] };
+  const invalid = { ...request, class: entry.id, waitMs: 0 };
+  const { queue, state } = setup();
+  state.catalogue = darwinNativeOnly([entry]);
+  state.load = 0;
+  expect(await queue.acquire(invalid)).toEqual({ kind: "failed", failure: "provider" });
+  expect(state.commits).toBe(0);
+  expect(() => eligibility(invalid, state.catalogue)).toThrow();
+});
