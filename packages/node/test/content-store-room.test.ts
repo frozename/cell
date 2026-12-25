@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { nodeContentFiles } from "../src/content-files.js";
 import { blob, contentFixture, refusal, seedIndex } from "./content-fixture.js";
 
 const alpha = blob("alpha");
@@ -72,4 +73,38 @@ test("an upload that examines the index for room lets the event loop turn first"
     code: "store-full",
   });
   expect(turned).toBe(true);
+});
+
+// Kills: unlinking every earlier recorded file before an over-cap upload is written, so each such
+// upload retries every file whose removal keeps failing on the path the apply waits for; or
+// retrying the same first files each time, so the ones behind them are never tried.
+test("an over-cap upload tries a bounded run of earlier recorded files and the next the run after", async () => {
+  const stuck = Array.from({ length: 20 }, (_, n) => blob(`s${String(n).padStart(3, "0")}`));
+  const tried: string[] = [];
+  await using f = await contentFixture(
+    {
+      remove: async (path): Promise<void> => {
+        const digest = stuck.find(({ sha256 }) => path.includes(sha256))?.sha256;
+        if (digest !== undefined) {
+          tried.push(digest);
+          throw new Error("EIO");
+        }
+        await nodeContentFiles.remove(path);
+      },
+    },
+    { maxBytes: 80 },
+  );
+  for (const entry of stuck) await f.store.upload("client-a", "check", entry, entry.data);
+  expect((await f.store.collect()).removed).toBe(20);
+  expect(f.table("content_unlinks")).toHaveLength(20);
+  for (let n = 0; n < 20; n += 1) {
+    const entry = blob(`f${String(n).padStart(3, "0")}`);
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  tried.length = 0;
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  expect(tried).toHaveLength(16);
+  await f.store.upload("client-a", "check", bravo, bravo.data);
+  expect(new Set(tried).size).toBe(20);
+  expect(tried).toHaveLength(20);
 });

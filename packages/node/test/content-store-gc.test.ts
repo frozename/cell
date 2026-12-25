@@ -254,3 +254,31 @@ test("a bounded collection unlinks its own files before ones recorded earlier", 
   expect(f.blobFiles().filter((file) => file.includes(fresh.sha256))).toEqual([]);
   expect(f.blobFiles()).toHaveLength(2);
 });
+
+// Kills: reading a bounded pass's earlier recorded files from the start every time, so files whose
+// removal keeps failing take every attempt and a removable file recorded behind them never leaves.
+test("bounded collections reach recorded files behind ones whose removal keeps failing", async () => {
+  const [stuckOne, stuckTwo, behind] = [alpha, bravo, blob("charlie")].sort((a, b) =>
+    a.sha256 < b.sha256 ? -1 : 1,
+  );
+  if (stuckOne === undefined || stuckTwo === undefined || behind === undefined) {
+    throw new Error("three blobs");
+  }
+  const disk = { failing: true };
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if (disk.failing || !path.includes(behind.sha256)) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  for (const entry of [stuckOne, stuckTwo, behind]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect()).removed).toBe(3);
+  expect(f.blobFiles()).toHaveLength(3);
+  disk.failing = false;
+  await f.store.collectWhenIdle({ limit: 2 });
+  await f.store.collectWhenIdle({ limit: 2 });
+  expect(f.blobFiles().filter((file) => file.includes(behind.sha256))).toEqual([]);
+  expect(f.blobFiles()).toHaveLength(2);
+});
