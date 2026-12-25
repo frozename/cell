@@ -2,7 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 
 import { nodeContentFiles } from "../src/content-files.js";
 import { ClientContentStore } from "../src/content-store.js";
-import { blob, type ContentFixture, contentFixture, settles } from "./content-fixture.js";
+import {
+  blob,
+  type ContentFixture,
+  contentFixture,
+  settles,
+  unlinkPassEnds,
+} from "./content-fixture.js";
 
 // Unreferenced four-byte blobs: under a 10-byte cap the root indexes two of them at a time.
 async function uploadUnreferenced(f: ContentFixture, count: number): Promise<void> {
@@ -123,7 +129,7 @@ test("a store closed under a deferred unlink pass leaves the files to the next o
   try {
     closeWindow();
     f.store.close();
-    await Bun.sleep(50);
+    expect(await unlinkPassEnds(f.store)).toBe(true);
   } finally {
     log.mockRestore();
   }
