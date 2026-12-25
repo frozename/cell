@@ -1,11 +1,20 @@
 import type { NodeConformanceFactory } from "./node-types.js";
 import type { ConformanceViolation } from "./types.js";
 
-/** Run the behavioural sandbox-v1 cases against one node. */
+import { checkPrecedence } from "./node-precedence.js";
+import { checkRcGrammar } from "./node-rc-grammar.js";
+
+/**
+ * Run the behavioural sandbox-v1 cases against one node. Rejects only if the factory or `close`
+ * does. The caller bounds the run: an exchange that never settles is not timed out here.
+ */
 export async function runNodeConformance(
   factory: NodeConformanceFactory,
 ): Promise<readonly ConformanceViolation[]> {
   const node = await factory();
-  await node.close();
-  return [{ check: "node", detail: "no behavioural case has run" }];
+  try {
+    return [...(await checkRcGrammar(node)), ...(await checkPrecedence(node))];
+  } finally {
+    await node.close();
+  }
 }
