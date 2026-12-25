@@ -11,9 +11,11 @@ type Management = Pick<ConstructorParameters<typeof InvocationCgroup>[0], "base"
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
 };
 
-// The write starts its budget once the exec root is found and the write's turn has come, so it
-// stays shorter than the wrapper gate that root is already waiting in; stop cancels discovery and
-// the wait for the turn independently of either budget.
+// The write's budget starts once the exec root is found and the write's turn has come. The root is
+// meanwhile in the wrapper's start gate, a fixed 500 polls of 10 ms from the exec's start, which
+// discovery, a turn behind the unit's delegating write and the write itself all draw on: a root
+// whose gate runs out exits 125 and its placement fails. Stop cancels discovery and the wait for
+// the turn independently of either budget.
 const PLACEMENT_MS = 4_000;
 // Discovery also covers the exec client's start, which grows with the number of simultaneous
 // invocations and the host's load. Nothing runs until the write succeeds.
@@ -49,15 +51,20 @@ interface PlaceInvocation {
   readonly assertCurrent: () => void;
 }
 
+/** One generation of a unit: a restart replaces the record, and its cgroup, with a new one. */
+interface Unit {
+  readonly cgroup: Promise<UnitCgroup>;
+  /**
+   * The unit's delegating placement write, as whether it completed. Unset until a write takes the
+   * turn, and again after one fails; once it is true the unit's writes no longer take turns.
+   */
+  turn?: Promise<boolean>;
+}
+
 export class InvocationBoundary {
   private readonly management: Management;
   private readonly cgroups: InvocationCgroup;
-  private readonly units = new Map<string, Promise<UnitCgroup>>();
-  /**
-   * Per unit, whether a placement write has had its turn at delegating the unit's cgroup. Each
-   * entry settles after the writes before it, so only one delegating write runs at a time.
-   */
-  private readonly delegations = new Map<string, Promise<boolean>>();
+  private readonly units = new Map<string, Unit>();
   private readonly discoveryMs: number;
 
   constructor(
@@ -115,16 +122,17 @@ export class InvocationBoundary {
     discovery: AbortSignal,
     assertReady: () => void,
   ): Promise<void> {
-    const { group, root } = await untilAborted(discovery, async () => {
-      const group = await this.unit(container);
+    const { unit, group, root } = await untilAborted(discovery, async () => {
+      const unit = this.unit(container);
+      const group = await unit.cgroup;
       const root = await this.findRoot(group, placement.leafName, assertReady);
-      return { group, root };
+      return { unit, group, root };
     });
     assertReady();
     const leaf = { unitCgroup: group, leafName: placement.leafName };
     placement.leaf = leaf;
     placement.root = root;
-    await this.write(container, discovery, assertReady, { ...leaf, root, clientPid, signal });
+    await this.write(unit, discovery, assertReady, { ...leaf, root, clientPid, signal });
     // A short workload can complete as soon as the write succeeds.
     placement.verified = true;
     assertCurrent();
@@ -133,48 +141,58 @@ export class InvocationBoundary {
   /**
    * Runs the placement write. A delegating write moves every process it finds in the unit cgroup,
    * which could take another invocation's root back out of the leaf a concurrent write had just
-   * placed it in. So until one write has completed with the delegation in it, a unit's writes run
-   * one at a time; after that they run together and move nothing but their own root. The wait for
-   * that turn precedes the write, so like discovery it can be cancelled and is not charged to the
-   * write's budget.
+   * placed it in. So while a unit is undelegated one write at a time takes the turn and delegates,
+   * and the others wait for it; once one has completed, the unit's writes run together and move
+   * nothing but their own root. The wait precedes the write, so like discovery it can be cancelled
+   * and is not charged to the write's budget.
    */
   private async write(
-    container: string,
+    unit: Unit,
     discovery: AbortSignal,
     assertReady: () => void,
     request: Parameters<InvocationCgroup["place"]>[0],
   ): Promise<void> {
-    const earlier = this.delegations.get(container) ?? Promise.resolve(false);
-    const own = (async (): Promise<void> => {
-      const delegated = await untilAborted(discovery, () => earlier);
+    const place = async (delegate: boolean): Promise<void> => {
       assertReady();
       const deadline = systemClock.now() + PLACEMENT_MS;
-      await this.cgroups.place({ ...request, deadline, ...(delegated ? {} : { delegate: true }) });
-    })();
-    // A write that fails leaves the turn to the next one, but only once those before it are done.
-    const turn = own.then(
+      await this.cgroups.place({ ...request, deadline, ...(delegate ? { delegate } : {}) });
+    };
+    for (;;) {
+      const turn = unit.turn;
+      if (turn === undefined) break;
+      if (await untilAborted(discovery, () => turn)) {
+        await place(false);
+        return;
+      }
+      // The delegating write failed. The first write to resume here takes the turn below before
+      // it next yields, so the others find that turn and wait again.
+      if (unit.turn === turn) delete unit.turn;
+    }
+    const own = place(true);
+    unit.turn = own.then(
       () => true,
-      () => earlier,
+      () => false,
     );
-    this.delegations.set(container, turn);
     await own;
   }
 
   invalidate(container: string): void {
+    // A restarted unit has a new cgroup, which no write has delegated: it starts a new record, and
+    // a write left from the stopped generation keeps the old one.
     this.units.delete(container);
-    // A restarted unit has a new cgroup, which no write has delegated.
-    this.delegations.delete(container);
   }
 
-  private unit(container: string): Promise<UnitCgroup> {
+  private unit(container: string): Unit {
     const existing = this.units.get(container);
     if (existing !== undefined) return existing;
-    const resolved = this.resolveUnit(container).catch((error: unknown) => {
-      if (this.units.get(container) === resolved) this.invalidate(container);
-      throw error;
-    });
-    this.units.set(container, resolved);
-    return resolved;
+    const unit: Unit = {
+      cgroup: this.resolveUnit(container).catch((error: unknown) => {
+        if (this.units.get(container) === unit) this.invalidate(container);
+        throw error;
+      }),
+    };
+    this.units.set(container, unit);
+    return unit;
   }
 
   private async resolveUnit(container: string): Promise<UnitCgroup> {
