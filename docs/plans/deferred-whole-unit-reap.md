@@ -158,6 +158,7 @@ search of every `podman exec`, `cp` and `unshare` call site before Phase 1 (open
   build exec as a reason, which under the deferral becomes the kill proof. `apply` still pauses a
   check or build unit when the proof is missing, so a restart of a paused unit must be tested (open
   question 5). The deferred restart should unpause first if needed, under the teardown queue.
+
 - Lease release right after an exec. `release` queues removal on the teardown queue, which
   already prevails over a queued stop (`LeaseTeardown.stop` returns the removal). A dirty unit
   goes straight to `rm --force --volumes --time 0` and the sandbox tmpfs volume removal, so the
