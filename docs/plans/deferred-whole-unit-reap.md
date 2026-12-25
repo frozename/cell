@@ -3,8 +3,8 @@
 Status: design proposal for issue #72. Phase 0 of the rollout in section 6 is implemented by #253:
 the `CELL_REAP_TIMINGS` stage timers and the single-exec and sequential end-to-end reports. Its
 results are in section 3.5. Phases 1 to 4 are not implemented. Scope: the Linux Podman backend
-(`packages/backends/src/linux`). Outside the phase 0 results, the timings quoted below come from
-constants in the code.
+(`packages/backends/src/linux`). The measured timings are in section 3.5, and section 4 repeats
+some of them; the other timings quoted below come from constants in the code.
 
 ## 1. Current behaviour
 
@@ -174,13 +174,18 @@ fallback 1 and 2 in 3.1.
 
 ### 3.5 Expected latency gain, measurement, default
 
-Upper bound of the gain: the time of today's reap, excluding what remains inline. The code bounds
-it at 2 s for stop, 5 s for start and 10 s for the scratch check, but those are deadlines, not
-typical times. The CI harness (`test/e2e/harness.ts`) reports `execOverheadS` as exec verb time
-minus child time, with a p50 of about 0.13 s on Linux CI, and the harness exec uses a `check`
-class. So today's whole overhead of one exec, including the reap, is on the order of 0.13 s. The
-reap is therefore at most that, and the gain cannot exceed it. The real figure is unknown until
-measured.
+Upper bound of the gain: the part of today's reap that is on the response path, which is the stop
+and the start. The scratch proof is not part of it, because it already runs after the response
+(`LinuxLifecycle.reap`, `container.ts`). The code bounds the reap at 2 s for stop, 5 s for start
+and 10 s for the scratch check, but those are deadlines, not typical times.
+
+The CI harness (`test/e2e/harness.ts`) reports `execOverheadS` as exec verb time minus child time,
+and the harness exec uses a `check` class, so `execOverheadS` includes the stop and the start. In
+the phase 0 run tabled below, the one-exec scenario has an `execOverheadS` p50 of 0.172 s, and its
+stop and start p50 add up to 0.168 s. The stop and the start are therefore nearly all of the
+overhead of an exec, and the gain on that run cannot exceed about 0.17 s. Issue #72 was opened
+with a baseline of about 0.13 s for `execOverheadS` p50; the later run is above it. The net gain is
+still unknown, because the cost of the leaf path has not been measured.
 
 What the gain depends on:
 
@@ -206,6 +211,10 @@ Measurement in Linux CI, using the existing e2e harness:
 4. Proposed acceptance threshold, for the owner to confirm: ship the flag in a release only if
    the single-exec scenario improves `execOverheadS` p50 by a clear margin over run-to-run noise
    and the sequential scenario does not regress p50 or p90.
+
+Phase 0 did the reap stage timer of item 1, the flag-off run of item 2 and the scenario of item 3.
+There is no leaf kill-and-prove timer yet (`ReapStage` in `reap-timings.ts` has only stop, start
+and scratch), and the flag-on run needs the phase 1 code.
 
 Phase 0 results (report only, no threshold). Set `CELL_REAP_TIMINGS=1` to record the stages.
 Source: the `e2e-reap-timings` artifact, which holds `e2e-overhead.json`, `e2e-reap-single.json`
@@ -234,16 +243,51 @@ repeat execs and 12 reaps in the sequential scenario. In the single-exec scenari
 superseded all 10 scratch proofs, so that report has no scratch percentile. In the sequential
 scenario 10 proofs ended `ok` and 2 were superseded, none failed.
 
-Phase 0 outcome, as the owner recorded it on issue #72 on 2026-12-22, from the measurements
-available on that date (a Linux CI run and runs on a host outside CI; the run in the table is a
-later one):
+Phase 0 outcome, as the owner recorded it on issue #72 on 2026-12-22. Its figures do not come from
+the table above. They come from the measurements in that comment, which are earlier: one Linux CI
+run (its figures are those of
+[run 51186606173](https://github.com/frozename/cell/actions/runs/51186606173), the pull request run
+of #253) and five runs on a host outside CI (Ubuntu 24.04, rootless Podman).
 
-- The reap costs about 0.15 to 0.22 s. Stop and start are on the response path; the scratch proof
-  already runs after the response.
-- Phase 1 would save about 0.11 to 0.14 s on the final exec of a lease, minus the cost of the
-  kill-and-prove wrapper, and little on a lease that runs several execs.
-- Phase 1 is not started. Issue #72 stays open with these numbers, in case later measurements
-  change the balance.
+- The comment puts the reap at about 0.15 to 0.22 s. Stop and start are on the response path; the
+  scratch proof already runs after the response.
+- It puts the phase 1 saving at about 0.11 to 0.14 s, roughly 10% of a warm cycle, on the final
+  exec of a lease, minus the cost of the kill-and-prove wrapper, and little on a lease that runs
+  several execs.
+- Its decision: phase 1 is not started. Issue #72 stays open with these numbers, in case later
+  measurements change the balance.
+
+The run in the table is later and higher than both ranges. Each figure below is a sum of stage p50
+values, in seconds; for the host, the ends of the ranges in the comment are added.
+
+| Sum of stage p50                      | Comment, Linux CI | Comment, host outside CI | Table above |
+| ------------------------------------- | ----------------- | ------------------------ | ----------- |
+| Stop + start, one exec                | 0.142             | 0.092 to 0.119           | 0.168       |
+| Stop + start, several execs           | 0.140             | 0.112 to 0.120           | 0.160       |
+| Stop + start + scratch, one exec      | 0.216             | 0.121 to 0.174           | none        |
+| Stop + start + scratch, several execs | 0.217             | 0.139 to 0.152           | 0.287       |
+
+The upper ends of the ranges in the comment match its CI run; the lower ends are values that only
+its host runs reach. The table run is one sample from runners that vary. Over the 37 successful
+`main` runs that published the artifact, from #253 up to
+[run 51750528942](https://github.com/frozename/cell/actions/runs/51750528942) on 2026-12-25, stop
+plus start in the one-exec scenario goes from 0.100 to 0.255 s with a median of 0.154 s. The table
+run is one of them, and six are higher. The difference between the CI run in the comment and the
+table run is inside that spread, so it does not show that the reap became slower.
+
+Whether the outcome still holds on the later figures:
+
+- Unchanged: the saving applies only to the final exec of a lease, the wrapper cost is unmeasured,
+  and phase 1 still adds a dirty state, a second admission path and a new race surface, which is
+  what the comment weighs the saving against.
+- Changed: the possible saving is larger than the comment says. Before the wrapper cost it is about
+  0.17 s in the table run, 15% of that run's 1.136 s warm cycle p50 (`totalS` in
+  `e2e-overhead.json`), and about 0.15 s, 13%, at the median of the 37 runs, against roughly 10%
+  in the comment.
+- Not settled: no threshold was recorded for starting phase 1, so the later figures neither confirm
+  the decision nor reverse it. They weaken the argument that the saving is small. The decision of
+  2026-12-22 stands until the owner reviews it against these figures; phase 1 is still the next
+  phase in the order of section 6 if it is resumed.
 
 Scratch-proof samples of about 5 s, seen in the runs outside CI, were not reap cost. They came
 from a race between the scratch proof after a reap and the lease release, tracked in #254 and
@@ -290,12 +334,13 @@ never changes mode mid-life.
 
 ## 4. What the safe version saves
 
-If the measured reap is about 0.1 s of the 0.13 s, the safe version removes most of it for the
-final exec of a lease and little for a lease that runs many execs. If the leaf wrapper adds
-overhead comparable to what it saves, the net on the common path is small, and the complexity
-(a dirty state, a second admission path, a changed cancel path for check and build) is hard to
-justify. The design should not proceed past Phase 1 without the measurement in 3.5 showing a
-real gain.
+The stop and the start are about 0.168 s of the 0.172 s exec overhead in the phase 0 run tabled in
+3.5. The safe version removes them from the final exec of a lease, minus the cost of the leaf
+wrapper, and saves little for a lease that runs many execs. If the leaf wrapper adds overhead
+comparable to what it saves, the net on the common path is small, and the complexity (a dirty
+state, a second admission path, a changed cancel path for check and build) is hard to justify.
+Phase 0 did not measure the wrapper. The design should not proceed past Phase 1 without the
+flag-off and flag-on comparison in 3.5 showing a real gain.
 
 ## 5. Test plan
 
@@ -364,7 +409,8 @@ Risks:
 Open questions:
 
 1. Is a latency gain that may be limited to the final exec of a lease worth the extra state? The
-   design stops after Phase 0 if the measured gain is small.
+   design stops after Phase 0 if the measured gain is small. It is stopped there now; section 3.5
+   says which figures that decision used and what the later ones change.
 2. Should a lease that has already run a check or build be allowed to switch modes? The
    proposal says no: the mode is fixed at creation.
 3. Is leftover state that only a restart removes (IPC objects, nsfs handles, kept private
