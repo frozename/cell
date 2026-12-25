@@ -600,18 +600,21 @@ export class LeaseRuntime {
     this.inspectedWanted = undefined;
   }
 
-  /** Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. */
+  /**
+   * Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. Callers
+   * share a running attempt and a proven one stays final; after an attempt that left the unit
+   * unproven, `isCleanupUnproven` is true and the next call tries the removal again.
+   */
   terminate(reason: Termination): Promise<void> {
     if (this.closing !== undefined) return this.closing;
-    this.terminated = reason;
+    this.terminated ??= reason;
     const pending = this.operation;
     this.closing = Promise.resolve().then(async () => {
-      try {
-        // cleanup permanently closes the unit. Let a live exec's required kill settle first.
-        await pending;
-      } finally {
-        await this.cleanup();
-      }
+      // cleanup permanently closes the unit. Let a live exec's required kill settle first; its
+      // failure belongs to its own caller and does not decide whether the unit is gone.
+      await Promise.allSettled([pending]);
+      await this.cleanup();
+      if (this.unit !== undefined) this.closing = undefined;
     });
     this.lifetime.abort(reason === "preempted" ? "preempted" : "lease_invalid");
     return this.closing;
@@ -621,11 +624,14 @@ export class LeaseRuntime {
     if (this.unit === undefined) return;
     try {
       await this.unit.cleanup();
+      this.unit = undefined;
+      this.cleanupUnproven = false;
     } catch {
+      // Keep the unit: it is the only handle through which a later attempt can remove it. The
+      // retirement stays even if that attempt succeeds.
       this.cleanupUnproven = true;
       this.retire("Lease cleanup could not be proven");
     } finally {
-      this.unit = undefined;
       this.sync = undefined;
     }
   }

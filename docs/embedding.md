@@ -449,6 +449,11 @@ and closes the control plane, waking and settling pending operations. It then sh
 runtime registry and waits for tracked data-plane activity, records the units confirmed stopped,
 and closes the lease store in `finally`.
 
+A unit removal that fails is not final. While the process lives, each later sweep, and the close
+above, asks the backend again until the removal is proven; calls that arrive while an attempt runs
+share it. A proven removal clears `cleanupPending`, but a slot retired by a failed attempt stays
+retired.
+
 ## Retry and placement
 
 The candidate loop belongs outside `runClient`. The independently versioned
