@@ -52,7 +52,7 @@ export const fix248: MutantSet = {
       change: "verify helpers that already exited",
       tests: CGROUP_TESTS,
       equivalent:
-        "a helper that is gone stays gone, so both branches of the verification loop end in the same gone check and reach the same verdict; the skip only saves reads",
+        "a helper that is gone stays gone: it is missing, dead or, since #283, already inside do_exit, which it never leaves. So both branches of the verification loop end in the same gone check and reach the same verdict, and the skip only saves reads. Only a PID reused between two consecutive reads could differ, and there the mutant can only refuse the placement",
     },
     {
       id: "248-06",

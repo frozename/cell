@@ -355,7 +355,7 @@ export const fix244Executions: MutantSet = {
       change: "launch while a workspace batch runs",
       tests: EXEC_TESTS,
       equivalent:
-        "prepare checks the gate is idle and registers the invocation as pending in the same synchronous step, and both callers of gate.apply refuse while any invocation of the lease is pending or launched before they mark a batch active, so no batch can be active while the state check above passes",
+        "prepare checks the gate is idle and registers the invocation as pending in the same synchronous step. Every caller of gate.apply, the batch, the sync inspection and the complete inspection that #276 added, first runs the lease's assertAvailable, which refuses while any invocation of the lease is pending or launched, and marks its batch active in that same synchronous step. So no batch can be active while the state check above passes",
     },
     {
       id: "244-240",
