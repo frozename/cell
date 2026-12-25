@@ -6,7 +6,11 @@ import { join } from "node:path";
 export interface SqlWork {
   /** Every distinct statement the operation prepared or ran, transaction control aside. */
   readonly statements: string[];
-  /** The rows the operation's queries handed back to the store. */
+  /**
+   * The rows the operation's queries handed back to the store. Not the rows SQLite visited to
+   * find them: a statement that visits many rows and returns few shows only in its query plan,
+   * which is what `unboundedSteps` reads.
+   */
   readonly rows: number;
 }
 
