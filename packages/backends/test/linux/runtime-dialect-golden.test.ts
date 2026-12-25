@@ -1,6 +1,6 @@
 import type { Resources } from "@cell/contract";
 
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import {
   type CommandRequest,
@@ -25,6 +25,7 @@ const leaseId = "golden-lease";
 const unit = "cell-golden-lease";
 const workspace = "/state/workspaces/golden-lease";
 const capped: Resources = { ...limits, diskGiB: 0.001, inodes: 4096 };
+const GOLDEN_NOW = 1_700_000_000_000;
 
 const SCRATCH_OUTPUT = [
   "1 0 0:1 / / ro,nosuid,nodev - overlay overlay rw",
@@ -262,12 +263,19 @@ test("create, start, restart and remove run the podman-wired commands", async ()
     timeoutMs: 10_000,
     outputMaxBytes: 4096,
   });
-  await unitLifecycle.create({ leaseId, kind: "terminal", limits: capped, image }, workspace);
-  await unitLifecycle.start(leaseId);
-  await unitLifecycle.assertScratchProven(leaseId);
-  await unitLifecycle.reap(leaseId);
-  await unitLifecycle.assertScratchProven(leaseId);
-  await unitLifecycle.release(leaseId);
+  // The scratch check's deadline is what is left of its budget when the exec launches, read from
+  // the wall clock twice. Holding the clock still keeps a millisecond from passing between the two.
+  const clock = spyOn(Date, "now").mockReturnValue(GOLDEN_NOW);
+  try {
+    await unitLifecycle.create({ leaseId, kind: "terminal", limits: capped, image }, workspace);
+    await unitLifecycle.start(leaseId);
+    await unitLifecycle.assertScratchProven(leaseId);
+    await unitLifecycle.reap(leaseId);
+    await unitLifecycle.assertScratchProven(leaseId);
+    await unitLifecycle.release(leaseId);
+  } finally {
+    clock.mockRestore();
+  }
   expect(requests).toEqual([
     volumeCreate("cell-golden-lease-tmp", "1777"),
     volumeCreate("cell-golden-lease-home", "0700"),
