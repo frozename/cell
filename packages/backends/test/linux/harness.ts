@@ -468,7 +468,9 @@ export async function harness(settings: HarnessSettings = {}): Promise<Harness> 
   const { writerPidLog, streamProgressLog } = logs;
   const fakePath = join(root, "bin", "podman");
   const storageRoot = join(root, "podman", "root");
-  const runRoot = "/run/user/2000/cell-podman";
+  // Podman reports the service account's run root, whichever identity a test gives the backend.
+  const serviceUid = settings.dependencyOptions?.identityProvider?.().uid ?? 2000;
+  const runRoot = `/run/user/${String(serviceUid)}/cell-podman`;
   const info = fakeInfo(settings, storageRoot, runRoot);
   const inspection = inspectionCommand(settings.badInspection, root, canonicalRoot);
   const output = settings.output ?? "ok";

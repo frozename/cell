@@ -4,6 +4,7 @@ import { BackendConfigError } from "@cell/backends";
 import { expect, test } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { getuid } from "node:process";
 
 import { dependencyHarness, inputs, openLease, signal, tuple } from "./dependency-fixtures.js";
 import { fakeCalls, goldenLeaseCreate, verb, withSeccomp } from "./fake-calls.js";
@@ -192,6 +193,99 @@ test("a dependency fetch unit gets the runtime and the check-build profile", asy
     ...withSeccomp(plain.create ?? [], configured.profile),
   ]);
   expect(configured.verbs).toEqual(plain.verbs);
+}, 30_000);
+
+const FETCH_UNIT = "cell.fetch-dependency-lease";
+
+/** The creates of the fetch unit and of its two tmpfs volumes in a log, in the order they ran. */
+async function fetchCreates(log: string): Promise<string[]> {
+  const calls = await fakeCalls(log);
+  return calls.flatMap((argv) => {
+    if (verb(argv) === "create" && argv.includes(FETCH_UNIT)) return [argv.slice(0, 5).join(" ")];
+    const volume = argv.at(-1) ?? "";
+    return verb(argv) === "volume" && argv[1] === "create" && volume.startsWith(FETCH_UNIT)
+      ? [`volume create ${volume}`]
+      : [];
+  });
+}
+
+// Kills: a fetch unit, or its tmpfs volumes, created under runsc before a probe has passed with
+// it or after a later probe failed: a fill that skips the fetch side's own prepare, or a fetch
+// engine that asks for the probe unit's exemption from the gate.
+test("runsc creates no fetch unit until the probe has passed with it", async () => {
+  const uid = getuid?.() ?? 0;
+  const control = await mkdtemp("/tmp/cfu-");
+  // A lazy lease registers without a unit, so the fill's fetch unit is the first unit the
+  // backend would create: nothing but the fetch side's own gate stands before it. The identity
+  // is the fixture's service account, which the probe requires and the control root is owned by.
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetchControlRoot: control,
+      ociRuntime: "runsc",
+      lazyLeaseContainer: true,
+      identityProvider: () => ({ uid, gid: 2000 }),
+    },
+  });
+  const refused = { ok: false, reason: "unavailable" };
+  const underRunsc = [
+    `volume create ${FETCH_UNIT}-tmp`,
+    `volume create ${FETCH_UNIT}-home`,
+    `--runtime runsc create --name ${FETCH_UNIT}`,
+  ];
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject(refused);
+    expect(await fetchCreates(state.argvLog)).toEqual([]);
+    expect(await state.backend.probe()).toMatchObject({ available: true });
+    // The fake fails the create it was asked for, so the fill stops there with the create logged.
+    await writeFile(join(state.root, "dependency-create-fail"), "");
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject(refused);
+    expect(await fetchCreates(state.argvLog)).toEqual(underRunsc);
+    expect(await state.backend.probe()).toEqual({
+      available: false,
+      detail: "Podman create probe unit failed with exit code 125",
+    });
+    await rm(join(state.root, "dependency-create-fail"));
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject(refused);
+    expect(await fetchCreates(state.argvLog)).toEqual(underRunsc);
+  } finally {
+    await cleanup(state.root);
+    await cleanup(control);
+  }
+}, 30_000);
+
+// Kills: a fetch unit created while its seccomp profile file is missing: no lease create runs
+// between the loss and the fill, so the fill must put the shipped profile back itself, before
+// Podman reads it.
+test("a fill puts a lost profile back before it creates the fetch unit", async () => {
+  const control = await mkdtemp("/tmp/cfu-");
+  const state = await dependencyHarness({
+    dependencyOptions: { dependencyFetchControlRoot: control, seccompProfiles: true },
+  });
+  try {
+    await writeFile(join(state.root, "podman-hook"), REQUIRE_PROFILE);
+    const { dependencies } = await openLease(state);
+    const profile = await profilePath(state.root, "check-build");
+    // Fails unless the lease's own create wrote the profile, so the loss below is a real one.
+    await rm(profile);
+    await dependencies.suspend();
+    // The fake's fetch unit builds nothing, so the fill is unavailable either way. The hook fails
+    // a create before the fake logs it, so a logged create is one that read its profile.
+    await dependencies.fill(tuple, inputs, signal);
+    const created = (await fakeCalls(state.argvLog)).filter(
+      (argv) => verb(argv) === "create" && argv.includes(FETCH_UNIT),
+    );
+    expect(created.map((argv) => argv.filter((arg) => arg.includes("seccomp=")))).toEqual([
+      [`--security-opt=seccomp=${profile}`],
+    ]);
+    expect(await readFile(profile, "utf8")).toBe(
+      installedProfile(await shippedProfile("check-build")).content,
+    );
+  } finally {
+    await cleanup(state.root);
+    await cleanup(control);
+  }
 }, 30_000);
 
 /** The podman commands a lease runs from create to release, without the background scratch checks. */
