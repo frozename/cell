@@ -59,7 +59,8 @@ export class SeccompProfiles {
    * Leaves every profile file holding exactly the shipped profile. It runs before each create
    * that names one, so a file that was lost or altered is put back before Podman reads it. A
    * profile is written whole under another name and renamed into place: Podman never reads a
-   * partial one.
+   * partial one. The confined I/O boundary words its refusal for the dependency cache, but it
+   * cannot refuse here: the backend's settings already reject a state root it would not accept.
    */
   async ensure(): Promise<void> {
     await confinedIO(this.root, this.directory, mkdir, { recursive: true, mode: 0o700 });

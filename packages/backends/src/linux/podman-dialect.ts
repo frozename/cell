@@ -152,7 +152,7 @@ function seccompProblem(
 ): string | undefined {
   const recorded = recordedSeccomp(observed.inspection);
   if (recorded.length !== 1 || recorded[0] !== `seccomp=${profile}`) {
-    const seen = recorded.length === 0 ? "none" : "another profile";
+    const seen = ["none", "another profile"][recorded.length] ?? "more than one profile";
     return `probe seccomp profile: observed ${seen}, expected the shipped ${expected} profile`;
   }
   // Mode 2 is a filter in force for the process that reads it; 0 is none and 1 is strict mode.
@@ -187,6 +187,8 @@ export class PodmanDialect implements RuntimeDialect {
    * crun is the runtime the backend is built and tested on, so it needs no proof. runsc changes
    * what a unit is, so no lease or fetch unit is created under it until a probe in this process
    * has created, inspected and exercised its own unit under runsc, and none after a probe failed.
+   * A probe that failed for a reason of the host's, such as a slow `podman info`, closes the gate
+   * as well: nothing it reports says the runtime still works.
    */
   async prepare(purpose: "probe" | "unit"): Promise<void> {
     if (purpose === "unit" && this.ociRuntime === "runsc" && !this.proven)
@@ -263,6 +265,11 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   probed(passed: boolean): void {
+    // Units refused from here on name the gate but not what closed it, so the closing is logged.
+    if (this.ociRuntime === "runsc" && this.proven && !passed)
+      console.error(
+        "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes",
+      );
     this.proven = passed;
   }
 }

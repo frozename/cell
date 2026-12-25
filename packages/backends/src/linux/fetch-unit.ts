@@ -520,7 +520,14 @@ export class FetchUnit {
     const { cgroupParent, engine, timeoutMs } = this.options;
     const { signal } = request;
     // Before any volume exists: a fetch unit the engine options do not allow yet creates nothing.
-    await engine?.prepare();
+    // The fill then reports only "unavailable", so the reason is logged here.
+    try {
+      await engine?.prepare();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "its engine options are not ready";
+      console.error(`dependency fetch unit not created: ${reason}`);
+      return unavailable;
+    }
     const beforeCreate = termination(request, lease);
     if (beforeCreate !== undefined) return beforeCreate;
     const created = await lease.createFetchUnit(
