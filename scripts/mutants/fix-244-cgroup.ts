@@ -392,8 +392,8 @@ export const fix244Cgroup: MutantSet = {
     {
       id: "244-048",
       file: CGROUP,
-      find: '[ "$1" != "invoke-*" ] || exit 0;',
-      replace: '[ "$1" != "invoke-*" ] || exit 1;',
+      find: '[ "$#" -gt 0 ] || exit 0',
+      replace: '[ "$#" -gt 0 ] || exit 1',
       change: "fail a batch removal with no leaves",
       tests: CGROUP_TESTS,
     },
