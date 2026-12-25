@@ -75,3 +75,13 @@ export async function refusal(operation: Promise<unknown>): Promise<unknown> {
   }
   return undefined;
 }
+
+/** Polls until the check holds. The deadline is many times what a working store needs. */
+export async function settles(check: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(5);
+  }
+  return check();
+}
