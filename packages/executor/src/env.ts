@@ -94,7 +94,7 @@ export const ENV = {
   },
   CELL_LEAF_TIMINGS: {
     description:
-      "Opt-in measurement: when set to a non-empty value, the Linux backend writes one line per gated invocation whose cgroup leaf it removed to stderr, with the durations in milliseconds of the unit lookup, the process discovery, the placement, the hold at the start gate, the kill and proof when one ran, and the leaf's removal. Unset, nothing is measured or written. It starts no Podman command and gates no further kind of exec.",
+      "Opt-in measurement: when set to a non-empty value, the Linux backend writes one line per gated invocation whose cgroup leaf it removed to stderr, with the durations in milliseconds of the unit lookup, the process discovery, the placement, the time from the start of its root process until the placement was verified, the kill and proof when one ran, and the leaf's removal. Unset, nothing is measured or written. It starts no Podman command and gates no further kind of exec.",
     sensitive: false,
   },
   CELL_REAP_TIMINGS: {

@@ -45,9 +45,9 @@ export type LeafTiming = {
 
 export type LeafSample = {
   rc: number;
-  /** Launch to reported exit, the figure the RC trailer calls secs: the leaf's gate is inside it. */
+  /** Launch to reported exit, the figure the RC trailer calls secs: the leaf's placement is inside it. */
   childS: number;
-  /** Launch until nothing of the exec can run: `childS` and the whole-unit or leaf stop. */
+  /** Launch until the mode's stop has completed, the whole unit's start after its stop included. */
   responseS: number;
   leaf?: LeafTiming;
 };
