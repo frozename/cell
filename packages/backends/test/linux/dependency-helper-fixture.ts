@@ -39,8 +39,13 @@ function emulateSpecialModes(fs: WorkspaceFilesystem, setgidTree: boolean): void
   };
 }
 
-export function portableDependencyFilesystem(): WorkspaceFilesystem {
-  const fs = portableWorkspaceFilesystem();
+/**
+ * `fs` is the filesystem whose refusals are overridden. A test passes its own, with the rename
+ * hooked, to act between two steps of the override.
+ */
+export function portableDependencyFilesystem(
+  fs: WorkspaceFilesystem = portableWorkspaceFilesystem(),
+): WorkspaceFilesystem {
   const [, , action, staging] = Bun.argv;
   emulateSpecialModes(
     fs,
