@@ -19,12 +19,34 @@ type LaunchCounts = Readonly<Partial<Record<string, Readonly<Record<string, numb
 /** The production warm-overhead target a reused workspace must meet (C32). */
 export const reuseWarmOverheadP50MaxS = 1;
 
-/** CI bound on the warm overhead p50 of a lease that adopts a retained workspace (C32). */
-export const ciReuseCellOverheadP50MaxS = ciCellOverheadP50MaxS;
+// An adopting acquire makes one helper launch that a fresh-workspace acquire does not: 0.27 to
+// 0.47 s at p50 on shared CI runners, where the whole lease measured 1.00 to 1.56 s of overhead
+// with identical launch counts. The fresh-workspace bound alone fails a slow runner that
+// regressed nothing.
+const ciAdoptingAcquireAllowanceS = 0.5;
 
-/** The Podman launches of one warm adopting lease that CI pins, by verb and subcommand. */
+/**
+ * CI bound on the warm overhead p50 of a lease that adopts a retained workspace (C32), checked
+ * inclusively. A coarse guard for shared runners: the pinned launch counts below are what catch
+ * an added launch, and reuseWarmOverheadP50MaxS stays the target the report is judged against.
+ */
+export const ciReuseCellOverheadP50MaxS = ciCellOverheadP50MaxS + ciAdoptingAcquireAllowanceS;
+
+/**
+ * The Podman launches of one warm adopting lease on the Linux backend as C32 runs it, by verb
+ * and subcommand. A launch costs about 0.1 s, less than the spread between two shared runners,
+ * so no timing bound can see one more of them; this count does, on any runner. A change that
+ * adds or removes a launch on purpose changes this table in the same commit.
+ */
 export const reuseWarmPodmanSpawns: Readonly<Record<string, Readonly<Record<string, number>>>> = {
   acquire: { unshare: 1 },
+  connect: {},
+  hello: {},
+  syncPlan: {},
+  syncApply: { unshare: 2 },
+  prepare: { create: 1, exec: 1, start: 1, unshare: 2, volume: 2 },
+  exec: { exec: 2, start: 1, stop: 1 },
+  release: { rm: 1, volume: 1 },
 };
 
 /**
@@ -40,7 +62,8 @@ function union(left: readonly string[], right: readonly string[]): string[] {
 
 function launchFailures(counted: LaunchCounts): string[] {
   const failures: string[] = [];
-  for (const [verb, pinned] of Object.entries(reuseWarmPodmanSpawns)) {
+  for (const verb of union(Object.keys(reuseWarmPodmanSpawns), Object.keys(counted))) {
+    const pinned = reuseWarmPodmanSpawns[verb] ?? {};
     const actual = counted[verb] ?? {};
     for (const name of union(Object.keys(pinned), Object.keys(actual)).sort()) {
       const got = actual[name] ?? 0;
@@ -83,7 +106,11 @@ type ReuseReport = {
   overhead: OverheadReport;
 };
 
-/** The C32 report CI publishes for a cold lease of `files` files and its warm overhead. */
+/**
+ * The C32 report CI publishes for a cold lease of `files` files and its warm overhead. Its
+ * overhead gates state the CI bound this scenario is checked against; the production figures
+ * are the ones every overhead report carries.
+ */
 export function reuseReport(input: {
   files: number;
   coldSyncApplyBytes: number | undefined;
@@ -98,7 +125,10 @@ export function reuseReport(input: {
     warmOverheadP50S: overhead.cellOverheadP50S,
     warmOverheadP50MaxS: reuseWarmOverheadP50MaxS,
     warmOverheadGateMet: overhead.cellOverheadP50S < reuseWarmOverheadP50MaxS,
-    overhead,
+    overhead: {
+      ...overhead,
+      gates: { ...overhead.gates, ciCellOverheadP50MaxS: ciReuseCellOverheadP50MaxS },
+    },
   };
 }
 
