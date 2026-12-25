@@ -1,9 +1,10 @@
 # Deferred whole-unit reap for check and build units
 
-Status: design proposal for issue #72. Nothing in this document is implemented. Scope: the Linux
-Podman backend (`packages/backends/src/linux`). Timings quoted below come from constants in the
-code; no new latency measurement was taken for this document, and the measurement plan in section
-5 is the first step of the rollout.
+Status: design proposal for issue #72. Phase 0 of the rollout in section 6 is implemented by #253:
+the `CELL_REAP_TIMINGS` stage timers and the single-exec and sequential end-to-end reports. Its
+results are in section 3.5. Phases 1 to 4 are not implemented. Scope: the Linux Podman backend
+(`packages/backends/src/linux`). Outside the phase 0 results, the timings quoted below come from
+constants in the code.
 
 ## 1. Current behaviour
 
@@ -206,23 +207,47 @@ Measurement in Linux CI, using the existing e2e harness:
    the single-exec scenario improves `execOverheadS` p50 by a clear margin over run-to-run noise
    and the sequential scenario does not regress p50 or p90.
 
-Phase 0 results (placeholder, to be filled from the first CI run; report only, no threshold).
-Set `CELL_REAP_TIMINGS=1` to record the stages. Source: the `e2e-reap-timings` artifact, which
-holds `e2e-reap-single.json` (schema `cell-e2e-reap-single/v2`) and `e2e-reap-sequential.json`
-(schema `cell-e2e-reap-sequential/v2`). Both are also printed in the job summary. Each reap line
-records how its scratch proof ended (`ok`, `failed` or `superseded`), and the reports count the
-outcomes. A release supersedes a proof still in flight, so the scratch percentiles cover only the
-proofs that reached a verdict.
+Phase 0 results (report only, no threshold). Set `CELL_REAP_TIMINGS=1` to record the stages.
+Source: the `e2e-reap-timings` artifact, which holds `e2e-overhead.json`, `e2e-reap-single.json`
+(schema `cell-e2e-reap-single/v2`) and `e2e-reap-sequential.json` (schema
+`cell-e2e-reap-sequential/v2`). All three are also printed in the job summary. Each reap line
+records how its scratch proof ended (`ok`, `failed` or `superseded`), and the reap reports count
+the outcomes. A release supersedes a proof still in flight, so the scratch percentiles cover only
+the proofs that reached a verdict.
 
-| Scenario | execOverheadS p50 | execOverheadS p90 | verbs.exec p50 | verbs.release p50 | cellOverheadP50S | reap stop p50/p90 (ms) | reap start p50/p90 (ms) | reap scratch p50/p90 (ms) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| One exec, then release | | | | | | | | |
-| Several execs on one lease, first exec | | | | | n/a | | | |
-| Several execs on one lease, repeat execs | | | | | n/a | | | |
+The table is one successful Linux `check` run on `main`, job `check (ubuntu-24.04)`:
+[run 51719702232](https://github.com/frozename/cell/actions/runs/51719702232). The workflow keeps
+the artifact for 30 days.
 
-The reap columns of the two sequential rows are one figure for both rows: the report pools every
-reap of the scenario, since each exec ends with one. `cellOverheadP50S` is defined for the
-single-exec scenario only.
+| Scenario                                 | execOverheadS p50 | execOverheadS p90 | verbs.exec p50 | verbs.release p50 | cellOverheadP50S | reap stop p50/p90 (ms) | reap start p50/p90 (ms) | reap scratch p50/p90 (ms)  |
+| ---------------------------------------- | ----------------- | ----------------- | -------------- | ----------------- | ---------------- | ---------------------- | ----------------------- | -------------------------- |
+| One exec, then release                   | 0.172 s           | 0.262 s           | 0.374 s        | 0.126 s           | 0.83 s           | 92.7 / 108.2           | 74.9 / 96.9             | none (10 of 10 superseded) |
+| Several execs on one lease, first exec   | 0.162 s           | 0.169 s           | 0.273 s        | 0.119 s           | n/a              | 88.6 / 92.1            | 71.0 / 77.4             | 127.5 / 139.8              |
+| Several execs on one lease, repeat execs | 0.161 s           | 0.169 s           | 0.262 s        | 0.119 s           | n/a              | 88.6 / 92.1            | 71.0 / 77.4             | 127.5 / 139.8              |
+
+The reap columns and `verbs.release` of the two sequential rows are one figure for both rows: the
+report pools every reap of the scenario, since each exec ends with one, and it reports release
+once per lease. `cellOverheadP50S` is defined for the single-exec scenario only.
+
+Sample counts in that run: 10 execs and 10 reaps in the single-exec scenario; 2 first execs, 10
+repeat execs and 12 reaps in the sequential scenario. In the single-exec scenario the release
+superseded all 10 scratch proofs, so that report has no scratch percentile. In the sequential
+scenario 10 proofs ended `ok` and 2 were superseded, none failed.
+
+Phase 0 outcome, as the owner recorded it on issue #72 on 2026-12-22, from the measurements
+available on that date (a Linux CI run and runs on a host outside CI; the run in the table is a
+later one):
+
+- The reap costs about 0.15 to 0.22 s. Stop and start are on the response path; the scratch proof
+  already runs after the response.
+- Phase 1 would save about 0.11 to 0.14 s on the final exec of a lease, minus the cost of the
+  kill-and-prove wrapper, and little on a lease that runs several execs.
+- Phase 1 is not started. Issue #72 stays open with these numbers, in case later measurements
+  change the balance.
+
+Scratch-proof samples of about 5 s, seen in the runs outside CI, were not reap cost. They came
+from a race between the scratch proof after a reap and the lease release, tracked in #254 and
+fixed by #260.
 
 Scenario (b), several execs on one lease. Each lease runs one sync, one dependency prepare and
 one exec per round, six rounds, two leases, so it yields two first execs and ten repeat execs
