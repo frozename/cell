@@ -129,6 +129,9 @@ export class ClientContentStore {
   private readonly files: ContentFiles;
   private readonly maxBytes: number | undefined;
   private busyWindows = 0;
+  // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
+  // once at open and kept in step with every committed insert and delete.
+  private indexedBytes: number;
 
   private constructor(
     db: Database,
@@ -142,6 +145,10 @@ export class ClientContentStore {
     this.root = root;
     this.files = files;
     this.maxBytes = maxBytes;
+    this.indexedBytes =
+      db
+        .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
+        .get()?.bytes ?? 0;
   }
 
   /**
@@ -360,16 +367,8 @@ export class ClientContentStore {
     return await this.index(namespace, blob, file, holder);
   }
 
-  private indexed(): number {
-    return (
-      this.db
-        .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
-        .get()?.bytes ?? 0
-    );
-  }
-
   private fits(size: number): boolean {
-    return this.maxBytes === undefined || this.indexed() + size <= this.maxBytes;
+    return this.maxBytes === undefined || this.indexedBytes + size <= this.maxBytes;
   }
 
   // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
@@ -382,7 +381,7 @@ export class ClientContentStore {
     if (this.maxBytes === undefined || this.fits(size)) return;
     await this.sweep({
       limit: UNBOUNDED,
-      bytes: this.indexed() + size - this.maxBytes,
+      bytes: this.indexedBytes + size - this.maxBytes,
       enough: true,
       idle: true,
     });
@@ -423,7 +422,10 @@ export class ClientContentStore {
       if (verdict !== "full" && holder !== undefined) this.hold(namespace, blob.sha256, holder);
       return verdict;
     });
-    if (outcome === "stored") return outcome;
+    if (outcome === "stored") {
+      this.indexedBytes += blob.size;
+      return outcome;
+    }
     await this.unlink([{ namespace, file }]);
     if (outcome === "full") throw new ContentStoreRefusal("store-full");
     return outcome;
@@ -446,17 +448,19 @@ export class ClientContentStore {
   // once, so the next plan asks the client for it. Its file is unlinked by the next collection
   // whether or not a holder remains: such a holder can only ever fail verification on it.
   private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
-    immediate(this.db, () => {
-      const changes = this.db.run(
-        "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ?",
-        [namespace, sha256, file],
-      ).changes;
-      if (changes > 0) {
+    this.indexedBytes -= immediate(this.db, () => {
+      const removed = this.db
+        .query<{ size: number }, [string, string, string]>(
+          "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ? RETURNING size",
+        )
+        .all(namespace, sha256, file);
+      if (removed.length > 0) {
         this.db.run(
           "INSERT OR IGNORE INTO content_unlinks (namespace, file, reason) VALUES (?, ?, 'drop')",
           [namespace, file],
         );
       }
+      return sizeOf(removed);
     });
     return new ContentStoreRefusal("corrupt");
   }
@@ -685,6 +689,7 @@ export class ClientContentStore {
       }
       return rows;
     });
+    this.indexedBytes -= sizeOf(doomed);
     const dropped = this.db
       .query<{ namespace: string; file: string }, []>(
         "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'",

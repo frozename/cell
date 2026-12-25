@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { blob, contentFixture, refusal } from "./content-fixture.js";
 
@@ -133,4 +135,25 @@ test("an over-cap ingest during a busy window leaves the unlinks until the windo
   expect(await f.store.collectWhenIdle()).toEqual({ removed: 0, bytes: 0 });
   expect(f.blobFiles()).toHaveLength(2);
   expect(f.table("content_unlinks")).toEqual([]);
+});
+
+// Kills: a total of the indexed bytes that a dropped corrupt blob does not lower, or that a reopen
+// does not rebuild from the index, so the cap refuses room it has or grants room it lacks.
+test("the cap counts the bytes the index holds across a drop and a reopen", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  await f.store.upload("client-a", "check", alpha, alpha.data, holder("alpha"));
+  await f.store.upload("client-a", "check", bravo, bravo.data, holder("bravo"));
+  const [stored] = f.blobFiles().filter((file) => file.includes(alpha.sha256));
+  writeFileSync(join(f.root, "blobs", stored ?? "missing"), "alphb");
+  expect(await refusal(f.store.read("client-a", "check", alpha.sha256))).toMatchObject({
+    code: "corrupt",
+  });
+  expect(await f.store.upload("client-a", "check", chars, chars.data, holder("chars"))).toBe(
+    "stored",
+  );
+  const store = await f.reopen();
+  expect(store.pin("client-a", "check", [bravo, chars], holder("both")).size).toBe(2);
+  expect(
+    await refusal(store.upload("client-a", "check", delta, delta.data, holder("delta"))),
+  ).toMatchObject({ code: "store-full" });
 });
