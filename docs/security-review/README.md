@@ -46,6 +46,7 @@ These written reviews are merged unless noted. They are static source reviews: e
 - [Registry proxy, fetch unit and process runner](linux-backend-audit-proxy.md): merged in #227, commit `41ad4c961ee81ea490632c164bfefea2bad09b47`. Sources pinned at `c875fda7d84c98785b2aa982e46a214abcafd86b`. Covers request planning, the fetch unit and the Podman process runner.
 - [Path-handling audit](linux-backend-audit-paths.md): merged in #196, commit `414c5d12dd4875b85a5b9594d04bc76b5c0d52c9`. Checked against `e99f5928b40da2c2f3141a18414402c89fcbe818`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers path handling and filesystem boundaries.
 - [Fetch-path audit](linux-backend-audit-fetch.md): merged in #198, commit `70eac7db0bb943ebed85edded6e081b0d60582d3`. Checked against `8e3e3f266db61cbd0953ffd491a5459e999daf43`; the original review read `61f0cd4bdff7907e6fdeef8918c4b311a21cba8b`. Covers dependency fetch and cleanup.
+- [Credential-policy review](credential-policy-review.md): added with the [credential-policy section](#credential-policy-review) of this record. Sources pinned at `6b034ed9b19e0e77a1d1c9cc48c6e2e01a0ae9f1`. Covers credential handling across inputs, the command environment, mounts and outputs. It confirmed no HIGH finding; findings C1 to C4 are open, C1 at MEDIUM. The review ran one local check and no target-host test.
 - [Exec-path audit](linux-backend-audit-exec.md): merged in #204, commit `a0519fb89ce4dbdb8c9927d9328c9cc524138ea4`. Checked against `9aa07588d39c7ed798c52aef3109aa5e625c7ca0`; the earlier check read `8e3e3f266db61cbd0953ffd491a5459e999daf43`. Covers exec input handling, cleanup and interface boundaries. Statuses were rechecked against `main` on 2026-12-22: findings 1 to 8, 10, 11, 12, 14, 15 and 17 are resolved by #244, #247 and #248; 16 is partly resolved by #247; 13 is open at LOW; 9 is an accepted limitation. The review ran no runtime or target-host tests.
 
 Open dispositions in these reviews stay open here. Merging a review does not close its findings, and the findings table below lists fixes only.
@@ -97,7 +98,6 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - Hard byte and inode caps on every workspace, and on dependency fills.
 - Independent stop proof across all teardown races and failure paths.
 - A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
-- The credential-policy review below.
 - Open dispositions in the merged reviews, listed under [Merged reviews](#merged-reviews).
 - The final fix round, and the final mutation pass over fix code. The pass below ran locally and, for its one Linux-only mutant, on Ubuntu 24.04 with rootless Podman, not on a target host.
 - Any result for a target host. None is recorded.
@@ -116,7 +116,15 @@ Not recorded. Outcomes for the five cases in [adversarial-workloads.md](adversar
 
 ## Credential-policy review
 
-Not recorded. It must cover credential handling across inputs, the command environment, mounts and outputs.
+Recorded in [credential-policy-review.md](credential-policy-review.md). It is a static source review pinned at `6b034ed9b19e0e77a1d1c9cc48c6e2e01a0ae9f1`. The review ran one local check, described under its finding C1, and nothing on a target host. It covers credential handling across inputs, the command environment, mounts and outputs, and it states what was read, what was not read and what the review does not show.
+
+The review did not confirm a HIGH finding. It records two MEDIUM and six LOW findings:
+
+- **Open:** the node's content check on exec has no test in the node package (C1, MEDIUM); the log redaction function has no caller (C2); no test asserts a workload's complete environment (C3); sync does not scan symlink targets or path names (C4).
+- **Accepted:** the checks a direct backend caller does not get (C5), and command argv and the environment file on the host (C6).
+- **Resolved with the review:** stale source and test links in [SECURITY.md](../../SECURITY.md) (C7, MEDIUM, and C8).
+
+The review is not target-host evidence. It does not show that no credential can enter a sandbox: the policy matches six pattern families and a list of file names, and nothing else. That gap stays under [Known unresolved evidence](#known-unresolved-evidence), as do the open findings.
 
 ## Resource-exhaustion tests
 
