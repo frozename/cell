@@ -86,6 +86,24 @@ function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
 
+interface SweepBounds {
+  /** At most this many blobs are unindexed; UNBOUNDED for no limit. */
+  readonly limit: number;
+  /** Stop at the first blob that brings the bytes freed to at least this many. */
+  readonly bytes: number;
+  /** Unindex nothing unless the blobs chosen free at least `bytes`, decided in one transaction. */
+  readonly enough?: boolean;
+  /** Leave the unlinks recorded while a sync apply is in its busy window. */
+  readonly idle?: boolean;
+}
+
+function collectionLimit(limit: number | undefined): number {
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+    throw new RangeError("Content collection limit must be a positive safe integer");
+  }
+  return limit ?? UNBOUNDED;
+}
+
 function sizeOf(rows: readonly { readonly size: number }[]): number {
   return rows.reduce((total, { size }) => total + size, 0);
 }
@@ -194,9 +212,15 @@ export class ClientContentStore {
     await this.unlink(pending);
   }
 
-  private async unlink(pending: readonly { namespace: string; file: string }[]): Promise<number> {
+  // An idle unlink stops at the first file it meets while a sync apply is in its busy window; the
+  // rest stay recorded for the next collection or open.
+  private async unlink(
+    pending: readonly { namespace: string; file: string }[],
+    idle = false,
+  ): Promise<number> {
     let unlinked = 0;
     for (const { namespace, file } of pending) {
+      if (idle && this.busyWindows > 0) break;
       try {
         await this.files.remove(this.path(namespace, file));
       } catch {
@@ -356,7 +380,12 @@ export class ClientContentStore {
   // fit must not empty every client's cache on each attempt.
   private async makeRoom(size: number): Promise<void> {
     if (this.maxBytes === undefined || this.fits(size)) return;
-    await this.sweep(UNBOUNDED, this.indexed() + size - this.maxBytes, true);
+    await this.sweep({
+      limit: UNBOUNDED,
+      bytes: this.indexed() + size - this.maxBytes,
+      enough: true,
+      idle: true,
+    });
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
   }
 
@@ -606,13 +635,16 @@ export class ClientContentStore {
 
   /**
    * Collect as collect() does, unless a sync apply is in its busy window, in which case nothing is
-   * decided and undefined is returned. The decision is synchronous, so no window opens before it.
+   * decided and undefined is returned. The decision is synchronous, so no window opens before it;
+   * a window that opens while the files are unlinked stops the unlinks, and the rest are finished
+   * by a later collection or the next open.
    */
   async collectWhenIdle(
     options: { readonly limit?: number } = {},
   ): Promise<ContentCollection | undefined> {
+    const limit = collectionLimit(options.limit);
     if (this.busyWindows > 0) return undefined;
-    return await this.collect(options);
+    return await this.sweep({ limit, bytes: Number.MAX_SAFE_INTEGER, idle: true });
   }
 
   /**
@@ -622,17 +654,12 @@ export class ClientContentStore {
    * that is never unlinked, and a crash before the unlinks finish is completed by the next open.
    */
   async collect(options: { readonly limit?: number } = {}): Promise<ContentCollection> {
-    const { limit } = options;
-    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
-      throw new RangeError("Content collection limit must be a positive safe integer");
-    }
-    return await this.sweep(limit ?? UNBOUNDED, Number.MAX_SAFE_INTEGER);
+    const limit = collectionLimit(options.limit);
+    return await this.sweep({ limit, bytes: Number.MAX_SAFE_INTEGER });
   }
 
-  // Unindex at most `limit` unreferenced blobs, stopping at the first one that brings the bytes
-  // freed to at least `bytes`, then unlink every file recorded for dropping. With `enough`, nothing
-  // is unindexed unless the blobs chosen free at least `bytes`, decided in the same transaction.
-  private async sweep(limit: number, bytes: number, enough = false): Promise<ContentCollection> {
+  // Unindex unreferenced blobs within the bounds, then unlink every file recorded for dropping.
+  private async sweep({ limit, bytes, enough, idle }: SweepBounds): Promise<ContentCollection> {
     const doomed = immediate(this.db, () => {
       const chosen = this.db
         .query<{ namespace: string; size: number; file: string }, [number, number]>(
@@ -645,7 +672,7 @@ export class ClientContentStore {
            ) WHERE freed - size < ? LIMIT ?`,
         )
         .all(bytes, limit);
-      const rows = enough && sizeOf(chosen) < bytes ? [] : chosen;
+      const rows = enough === true && sizeOf(chosen) < bytes ? [] : chosen;
       for (const { namespace, file } of rows) {
         this.db.run("DELETE FROM content_blobs WHERE namespace = ? AND file = ?", [
           namespace,
@@ -663,7 +690,7 @@ export class ClientContentStore {
         "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'",
       )
       .all();
-    await this.unlink(dropped);
+    await this.unlink(dropped, idle);
     return { removed: doomed.length, bytes: sizeOf(doomed) };
   }
 }
