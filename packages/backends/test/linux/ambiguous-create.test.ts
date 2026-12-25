@@ -466,3 +466,59 @@ test(
   },
   TEST_TIMEOUT_MS,
 );
+
+// Kills: removing by name after a first create that made no container, which retires the lease when
+// that removal fails too; leaving the lease without its mark or unable to create again; or keeping
+// the volumes of that creation, which nothing holds, from the orphan sweep.
+test.each([
+  ["the engine refuses", "create|rm", true],
+  ["has no volumes", "volume|rm", true],
+  ["never starts", "create|rm", false],
+  ["cannot start on its volumes", "volume|rm", false],
+] as const)(
+  "a first use whose creation %s removes nothing and can be repeated",
+  async (_case, failing, launches) => {
+    const failingVerbs = new Set(failing.split("|"));
+    const commands: string[] = [];
+    let short = !launches;
+    const state = await harness({
+      workspaceSync: true,
+      dependencyOptions: { lazyLeaseContainer: true },
+      internals: {
+        run: async (request): Promise<CommandResult> => {
+          const verb = request.argv[5] ?? "";
+          commands.push(request.argv.slice(5).join(" "));
+          if (short && failingVerbs.has(verb))
+            throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+          return await runPodmanProcess(request);
+        },
+      },
+    });
+    try {
+      const { backend, root } = state;
+      await writeFile(join(root, "podman-hook"), `case "$5" in ${failing}) exit 125 ;; esac\n`);
+      const workspaceRoot = await workspace(state);
+      const unit = await backend.createLease({ leaseId, kind: "check", limits, workspaceRoot });
+      const { signal } = new AbortController();
+      const call = { leaseId, execId: "first", cwd: ".", env: {}, stdin: null, limits, signal };
+      const first = { ...call, argv: ["tool"] } as const;
+      const mark = join(root, "uncreated-leases", `cell-${leaseId}`);
+      expect(await rejectionReason(backend.spawnIn(first))).not.toContain("slot must be retired");
+      const removal = `rm --force --volumes --time 0 cell-${leaseId}`;
+      expect(commands.filter((command) => command.startsWith("rm "))).toEqual([]);
+      expect(existsSync(mark)).toBe(true);
+      short = false;
+      await repairEngine(state);
+      await writeFile(join(root, "dangling-volumes"), `cell-${leaseId}-tmp\n`);
+      await backend.probe();
+      expect(commands).toContain(`volume remove cell-${leaseId}-tmp`);
+      expect(await backend.spawnIn(first)).toMatchObject({ code: 0 });
+      expect(existsSync(mark)).toBe(false);
+      await unit.cleanup();
+      expect(commands.filter((command) => command === removal)).toHaveLength(1);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);

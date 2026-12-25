@@ -189,8 +189,10 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.workspaceGate.assertIdle(leaseId);
       // The create may outlive this process; the node treats the call like a unit replacement.
       pending.args.beforeUnitReplacement?.();
+      let created = false;
       try {
         await this.createContainer(pending.args, pending.workspace);
+        created = true;
         await this.start(leaseId);
       } catch (error) {
         // A command whose exit could not be proven may still create the unit after any removal,
@@ -198,7 +200,11 @@ export class ContainerLifecycle implements FetchLease {
         if (error instanceof Error && error.message.startsWith("slot must be retired:"))
           this.dependencies.retiredLeases.add(leaseId);
         // A create refused before it ran has already put the lease back.
-        else if (!this.uncreated.has(leaseId)) await this.uncreate(leaseId, pending, error);
+        else if (!this.uncreated.has(leaseId)) {
+          if (created || this.ambiguousCreations.has(leaseId))
+            await this.removeFailedFirstUse(leaseId, error);
+          await this.uncreate(leaseId, pending);
+        }
         throw error;
       }
     });
@@ -207,12 +213,10 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   /**
-   * Puts a lease whose first create or start failed, with every command's exit proven, back to
-   * having no container, so the lease stays usable and its next first use creates again. That
-   * needs the attempt's container proven gone; otherwise the lease is retired, since a retry would
-   * create over it.
+   * Removes the container a failed first use made, or may have made. When it cannot be proven gone
+   * the lease is retired, since a retry would create over it.
    */
-  private async uncreate(leaseId: string, pending: UncreatedUnit, failure: unknown): Promise<void> {
+  private async removeFailedFirstUse(leaseId: string, failure: unknown): Promise<void> {
     this.scratchProofs.delete(leaseId);
     this.scratchGenerations.delete(leaseId);
     const unproven = await this.removeOrRetire(leaseId);
@@ -220,6 +224,15 @@ export class ContainerLifecycle implements FetchLease {
       throw new AggregateError([failure, unproven], "slot must be retired: failed unit removal", {
         cause: unproven,
       });
+  }
+
+  /**
+   * Puts a lease whose first use failed, and left no container, back to having none, so the lease
+   * stays usable and its next first use creates again. Nothing holds the volumes the attempt may
+   * have left, so the orphan sweep may take them.
+   */
+  private async uncreate(leaseId: string, pending: UncreatedUnit): Promise<void> {
+    this.ownedUnits.delete(safeLeaseName(leaseId));
     this.uncreated.set(leaseId, pending);
     await this.dependencies.uncreatedLeases.mark(leaseId).catch((error: unknown) => {
       console.error("uncreated lease mark restore failed", error);
