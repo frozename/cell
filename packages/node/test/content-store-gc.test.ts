@@ -207,3 +207,26 @@ test("a bounded collection removes at most its limit and leaves the rest for the
   expect((await f.store.collect({ limit: 2 })).removed).toBe(1);
   expect(f.blobFiles()).toEqual([]);
 });
+
+// Kills: a bounded pass whose unlink step walks every recorded file, so one scheduled pass unlinks
+// a whole backlog of files on top of its limit.
+test("a bounded collection unlinks at most its limit of recorded files", async () => {
+  const disk = { failing: true };
+  await using f = await contentFixture({
+    remove: async (path): Promise<void> => {
+      if (disk.failing) throw new Error("EIO");
+      await nodeContentFiles.remove(path);
+    },
+  });
+  for (const entry of [alpha, bravo, blob("charlie")]) {
+    await f.store.upload("client-a", "check", entry, entry.data);
+  }
+  expect((await f.store.collect()).removed).toBe(3);
+  expect(f.blobFiles()).toHaveLength(3);
+  disk.failing = false;
+  expect(await f.store.collectWhenIdle({ limit: 2 })).toEqual({ removed: 0, bytes: 0 });
+  expect(f.blobFiles()).toHaveLength(1);
+  expect(await f.store.collect({ limit: 2 })).toEqual({ removed: 0, bytes: 0 });
+  expect(f.blobFiles()).toEqual([]);
+  expect(f.table("content_unlinks")).toEqual([]);
+});
