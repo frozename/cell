@@ -14,6 +14,9 @@ The only entry point is `@cell/node` (`src/index.ts`). It exports these runtime 
 
 - `createNodeService`, the usual entry. It resolves to a `NodeService` after workspace recovery and owns one lease store, admission queue and runtime registry.
 - `createControlPlane`, `createAdmission` and `handleDataPlane`, the parts the service composes. An embedder normally reaches them through the `NodeService` rather than constructing them for the same node.
+- `NodeServiceError` and its subclass `LeaseStoreError`, the coded errors for refused configuration and refused lease state. Switch on `code`; `docs/embedding.md` lists the codes.
+- `ClientContentStore`, the optional per-client content store an embedder opens and passes as `contentStore`, and `ContentStoreRefusal`, the coded error for its refused operations.
+- `createEd25519CredentialVerifier` and `createEd25519CredentialDecoder`, a reference `verifier` and `decodeCredential` for Ed25519 control credentials. The node uses them only when an embedder passes them. Both take the public keys as arguments and throw a `TypeError` for a key that is not an Ed25519 public key, for a small-order key and for two keys with the same issuer and key ID.
 
 Everything else exported is a type (dependencies, requests, results, events, health and snapshots) and is erased at runtime. `docs/embedding.md` describes the wiring.
 
