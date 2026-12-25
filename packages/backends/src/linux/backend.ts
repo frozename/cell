@@ -233,6 +233,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       new InvocationCgroup({
         ...management,
         freezeKill: options.invocationFreezeKill === true,
+        memoryPeak: options.invocationMemoryPeak === true,
         ...internals.invocationProc,
       }),
       placementBudgetFromEnv(),

@@ -139,15 +139,16 @@ const SIGNAL_NAMES: Readonly<Record<string, string>> = {
   SIGKILL: "KILL",
 };
 const REMOVE = 'rmdir -- "$1"';
-// Relative names keep thousands of leaves within one command's argument limit. A cgroup that still
-// enables a controller for its children accepts no process, so one that outlived the stop would
-// refuse the unit's next start: the controller is dropped before the leaves and the home go.
-// `exec` makes the tracked process the one that removes them.
+// Relative names keep thousands of leaves within one command's argument limit. Where units are
+// delegated, a cgroup that still enables a controller for its children accepts no process, so one
+// that outlived the stop would refuse the unit's next start: the controller is dropped before the
+// leaves and the home go. `exec` makes the tracked process the one that removes them.
 const REMOVE_ALL = [
   'cd -- "$1" || exit 1',
-  'printf "%s" "-memory" > cgroup.subtree_control || exit 1',
+  "delegated=$2",
+  '[ -z "$delegated" ] || printf "%s" "-memory" > cgroup.subtree_control || exit 1',
   'set -- invoke-*; [ "$1" != "invoke-*" ] || shift',
-  `[ ! -d ${UNIT_HOME} ] || set -- "$@" ${UNIT_HOME}`,
+  `[ -z "$delegated" ] || [ ! -d ${UNIT_HOME} ] || set -- "$@" ${UNIT_HOME}`,
   '[ "$#" -gt 0 ] || exit 0',
   'exec rmdir -- "$@"',
 ].join("; ");
@@ -281,6 +282,8 @@ export class InvocationCgroup {
   private readonly listProc: NonNullable<InvocationCgroupOptions["listProc"]>;
   private readonly clock: ExecClock;
   private readonly freezeKill: boolean;
+  /** Whether units are delegated so that each leaf has a memory counter of its own. */
+  readonly memoryPeak: boolean;
   /** The last freezer operation on each leaf; see `exclusive`. */
   private readonly freezing = new Map<string, Promise<void>>();
   private monitorScan: Promise<Map<string, number[]>> | undefined;
@@ -292,6 +295,7 @@ export class InvocationCgroup {
     this.listProc = options.listProc ?? ((): Promise<string[]> => readdir("/proc"));
     this.clock = options.clock ?? systemClock;
     this.freezeKill = options.freezeKill === true;
+    this.memoryPeak = options.memoryPeak === true;
   }
 
   async resolveUnitCgroup(pid: number, containerId: string): Promise<UnitCgroup> {
@@ -326,9 +330,10 @@ export class InvocationCgroup {
   /**
    * On failure the caller keeps the gate closed and owns cleanup of the named leaf and unit.
    * `signal` only prevents a write that has not started; a started write runs to its deadline.
-   * With `delegate`, the write first moves the unit's own processes to the unit's home and enables
-   * the memory controller for its leaves. That move takes every process it finds in the unit
-   * cgroup, so the caller must run no other placement write on the unit meanwhile.
+   * With `delegate`, and only where `memoryPeak` is on, the write first moves the unit's own
+   * processes to the unit's home and enables the memory controller for its leaves. That move takes
+   * every process it finds in the unit cgroup, so the caller must run no other placement write on
+   * the unit meanwhile.
    */
   async place({
     unitCgroup,
@@ -363,7 +368,7 @@ export class InvocationCgroup {
         root.startTime,
         clientPid === undefined ? "" : String(clientPid),
         unitCgroup.path.slice(CGROUP_ROOT.length),
-        delegate === true ? "1" : "",
+        delegate === true && this.memoryPeak ? "1" : "",
       );
       await this.byDeadline(deadline, () => this.verifyPlacement(root, path));
       return leaf;
@@ -546,7 +551,7 @@ export class InvocationCgroup {
   }
 
   private removeLeaves(unit: UnitCgroup, deadline: number): Promise<boolean> {
-    return this.unshare(deadline, REMOVE_ALL, unit.path).then(
+    return this.unshare(deadline, REMOVE_ALL, unit.path, this.memoryPeak ? "1" : "").then(
       () => true,
       () => false,
     );

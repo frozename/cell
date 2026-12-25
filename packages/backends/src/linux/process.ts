@@ -47,9 +47,9 @@ export interface CommandResult {
   /**
    * Diagnostic cgroup memory peak; zero when unavailable. From the runner it is the wrapper's
    * reading of the unit's memory.peak, which sandboxed code can forge: the peak since the
-   * invocation reset it, or over the lease's whole life when the wrapper cannot reset it. For an
-   * invocation placed in its own cgroup the backend replaces it with the host's read of that
-   * cgroup's memory.peak.
+   * invocation reset it, or over the lease's whole life when the wrapper cannot reset it. Only
+   * where `invocationMemoryPeak` is on does the backend replace it, for an invocation placed in
+   * its own cgroup, with the host's read of that cgroup's memory.peak.
    */
   readonly peakRssKiB: number;
 }

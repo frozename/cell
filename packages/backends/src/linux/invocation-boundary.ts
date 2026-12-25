@@ -71,7 +71,7 @@ export class InvocationBoundary {
   private readonly cgroups: InvocationCgroup;
   private readonly units = new Map<string, Unit>();
   private readonly discoveryMs: number;
-  private delegating = true;
+  private delegating: boolean;
 
   constructor(
     management: Management,
@@ -81,6 +81,12 @@ export class InvocationBoundary {
     this.management = management;
     this.cgroups = cgroups;
     this.discoveryMs = budget.discoveryMs;
+    this.delegating = cgroups.memoryPeak;
+  }
+
+  /** Whether a placed invocation's memory peak is read from its own cgroup. */
+  get memoryPeak(): boolean {
+    return this.cgroups.memoryPeak;
   }
 
   place(args: PlaceInvocation): Promise<void> {
@@ -190,14 +196,15 @@ export class InvocationBoundary {
   }
 
   /**
-   * Chooses whether the units resolved from now on have their cgroup delegated. The probe turns it
-   * off on a host whose runtime cannot start an exec in a delegated unit: an invocation is still
-   * placed in its own cgroup and stopped through it, and only its memory reading is given up. A
-   * unit keeps the choice it was resolved with until it restarts, so a change never starts a
-   * delegating write beside the writes a unit already runs together.
+   * Chooses whether the units resolved from now on have their cgroup delegated; without the
+   * memory peak option none ever is. The probe turns it off on a host whose runtime cannot start
+   * an exec in a delegated unit: an invocation is still placed in its own cgroup and stopped
+   * through it, and only its memory reading is given up. A unit keeps the choice it was resolved
+   * with until it restarts, so a change never starts a delegating write beside the writes a unit
+   * already runs together.
    */
   delegateUnits(enabled: boolean): void {
-    this.delegating = enabled;
+    this.delegating = enabled && this.cgroups.memoryPeak;
   }
 
   private unit(container: string, trial: boolean): Unit {
@@ -208,7 +215,7 @@ export class InvocationBoundary {
         if (this.units.get(container) === unit) this.invalidate(container);
         throw error;
       }),
-      ...(this.delegating || trial ? {} : { turn: UNDELEGATED }),
+      ...(this.delegating || (trial && this.cgroups.memoryPeak) ? {} : { turn: UNDELEGATED }),
     };
     this.units.set(container, unit);
     return unit;
@@ -273,17 +280,17 @@ export class InvocationBoundary {
   }
 
   /**
-   * The CPU seconds and the peak memory, in KiB, that the placed invocation's own cgroup counted,
-   * both read on the host. Each is zero, the contract's "unavailable", when the placement was not
-   * proven or its counter cannot be read: the wrapper's own readings are written from inside the
-   * unit, so they never stand in.
+   * What the placed invocation's own cgroup counted, read on the host: its CPU seconds and, with
+   * the memory peak option, its peak memory in KiB. Each is zero, the contract's "unavailable",
+   * when the placement was not proven or its counter cannot be read: the wrapper's own readings
+   * are written from inside the unit, so they never stand in. Without the option no peak is
+   * returned, and the caller keeps the wrapper's unit-wide figure.
    */
-  async usage(placement: InvocationPlacement): Promise<{ cpuS: number; peakRssKiB: number }> {
+  async usage(placement: InvocationPlacement): Promise<{ cpuS: number; peakRssKiB?: number }> {
     await this.recordUsage(placement, systemClock.now() + STOP_MS);
-    return {
-      cpuS: (placement.cpuUsec ?? 0) / 1_000_000,
-      peakRssKiB: Math.floor((placement.peakBytes ?? 0) / 1024),
-    };
+    const cpuS = (placement.cpuUsec ?? 0) / 1_000_000;
+    if (!this.cgroups.memoryPeak) return { cpuS };
+    return { cpuS, peakRssKiB: Math.floor((placement.peakBytes ?? 0) / 1024) };
   }
 
   /** Reads whichever counters are not yet recorded; the files are the host's, so no command runs. */
@@ -292,9 +299,13 @@ export class InvocationBoundary {
     if (!verified || leaf === undefined) return;
     // An unreadable counter leaves its reading unavailable; it never fails the stop.
     const unavailable = (): undefined => undefined;
+    const peak = (): Promise<number | undefined> =>
+      this.cgroups.memoryPeak
+        ? this.cgroups.memoryPeakBytes(leaf, deadline).catch(unavailable)
+        : Promise.resolve(undefined);
     const [cpuUsec, peakBytes] = await Promise.all([
       placement.cpuUsec ?? this.cgroups.cpuUsec(leaf, deadline).catch(unavailable),
-      placement.peakBytes ?? this.cgroups.memoryPeakBytes(leaf, deadline).catch(unavailable),
+      placement.peakBytes ?? peak(),
     ]);
     if (cpuUsec !== undefined) placement.cpuUsec = cpuUsec;
     if (peakBytes !== undefined) placement.peakBytes = peakBytes;
@@ -350,7 +361,12 @@ export class InvocationBoundary {
   async clearAfterReap(entries: Iterable<InvocationState>): Promise<void> {
     const units = new Map<string, UnitCgroup>();
     const placements = [...entries].flatMap(({ placement }) => placement ?? []);
-    for (const { unit } of placements) if (unit) units.set(unit.path, unit);
+    // Only a delegated unit keeps anything once its leaves are gone, so without the memory peak
+    // option a unit is cleared only while one of its placements still holds a leaf.
+    for (const { leaf, unit } of placements) {
+      const stopped = this.cgroups.memoryPeak ? unit : leaf?.unitCgroup;
+      if (stopped) units.set(stopped.path, stopped);
+    }
     const deadline = systemClock.now() + STOP_MS;
     for (const unit of units.values()) await this.cgroups.removeStoppedUnit(unit, deadline);
     for (const placement of placements) {

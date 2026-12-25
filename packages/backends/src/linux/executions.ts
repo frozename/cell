@@ -327,9 +327,10 @@ export class LinuxExecutions {
   }
 
   /**
-   * A gated invocation's CPU and memory peak come from its own cgroup, read before its leaf is
-   * reclaimed. An ungated one has no cgroup of its own and keeps the wrapper's readings, which
-   * cover the whole unit and which sandboxed code can forge.
+   * A gated invocation's CPU comes from its own cgroup, read before its leaf is reclaimed, and so
+   * does its memory peak where the backend's memory peak option is on. Every other reading is the
+   * wrapper's, which covers the whole unit and which sandboxed code can forge: both figures of an
+   * ungated invocation, and by default the memory peak of a gated one.
    */
   private async metered<T extends { readonly cpuS: number; readonly peakRssKiB: number }>(
     invocation: InvocationState,

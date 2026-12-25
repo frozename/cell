@@ -71,7 +71,7 @@ export async function probeInvocationBoundary(
             clientPid,
             signal: client.signal,
             assertCurrent: () => undefined,
-            trial: true,
+            trial: boundary.memoryPeak,
           })
           .catch(() => {
             client.abort();
@@ -88,6 +88,7 @@ export async function probeInvocationBoundary(
     )
       return { unavailable: "gated probe command did not complete" };
     await boundary.stop(placement);
+    if (!boundary.memoryPeak) return {};
     const later = await commands.run({
       ...commands.base(["exec", "--user=1000:1000", container, "/bin/sh", "-c", DELEGATED_EXEC]),
       timeoutMs: 6_000,
