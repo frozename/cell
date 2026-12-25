@@ -17,6 +17,7 @@
     "#linux-leaf-timings": "./src/linux/leaf-timings.ts",
     "#linux-proc-text": "./src/linux/proc-text.ts",
     "#linux-reap-timings": "./src/linux/reap-timings.ts",
+    "#linux-storage-limit": "./src/linux/storage-limit.ts",
     "#linux-unit-restart": "./src/linux/unit-restart.ts",
     "#linux-execution": "./src/linux/execution.ts",
     "#linux-exec-wrapper": "./src/linux/exec-wrapper.ts",
