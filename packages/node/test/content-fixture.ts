@@ -25,6 +25,8 @@ export function blob(text: string): ContentBlob & { data: Uint8Array } {
 export interface ContentFixture {
   readonly root: string;
   readonly options: { readonly maxBytes?: number };
+  /** The file steps the store was last opened with. */
+  files: Partial<ContentFiles>;
   store: ClientContentStore;
   /** Close and reopen the store on the same root, as a restart after a crash would. */
   reopen(files?: Partial<ContentFiles>): Promise<ClientContentStore>;
@@ -42,9 +44,11 @@ export async function contentFixture(
   const fixture: ContentFixture = {
     root,
     options,
+    files,
     store: await ClientContentStore.open({ ...options, root }, files),
     async reopen(replacement: Partial<ContentFiles> = {}): Promise<ClientContentStore> {
       fixture.store.close();
+      fixture.files = replacement;
       fixture.store = await ClientContentStore.open({ ...options, root }, replacement);
       return fixture.store;
     },
@@ -72,7 +76,8 @@ export async function contentFixture(
 
 /**
  * Index `count` blobs of `size` bytes for the client straight into the database, then reopen the
- * store so that it counts them. No file is written: removing a missing file succeeds.
+ * store, with the file steps it had, so that it counts them. No file is written: removing a
+ * missing file succeeds.
  */
 export async function seedIndex(
   f: ContentFixture,
@@ -99,7 +104,7 @@ export async function seedIndex(
       }
     })();
   }
-  f.store = await ClientContentStore.open({ ...f.options, root: f.root });
+  f.store = await ClientContentStore.open({ ...f.options, root: f.root }, f.files);
   return seeded;
 }
 
