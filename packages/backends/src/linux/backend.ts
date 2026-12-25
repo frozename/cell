@@ -102,7 +102,10 @@ export interface LinuxBackendInternals {
   readonly runMove?: MoveRunner;
   readonly storageProber?: StorageProber;
   readonly scheduleEnvSweep?: ScheduleEnvSweep;
-  /** Replaces the container engine dialect the backend would build from its options. */
+  /**
+   * Replaces the container engine dialect the lease lifecycle and the probe would get from the
+   * backend's options. Fetch units keep the options' own dialect, which then hears of no probe.
+   */
   readonly dialect?: RuntimeDialect;
 }
 
