@@ -38,6 +38,8 @@ export const DEFAULT_DEPENDENCY_INPUT_LIMITS: Readonly<DependencyInputLimits> = 
   lockfileBytes: 32 * 1024 * 1024,
   manifestBytes: 1024 * 1024,
   memberCount: 512,
+  // The largest patch map seen in a set of public bun.lock files has 26 entries.
+  patchCount: 1024,
   patchFileBytes: 1024 * 1024,
   patchTotalBytes: 8 * 1024 * 1024,
 });
@@ -234,7 +236,7 @@ export function validateLockfilePolicy(
   registryOrigins: readonly string[],
 ): void {
   validateLockedWorkspaces(lock, members);
-  validateLockedPackages(lock, registryOrigins);
+  validateLockedPackages(lock, registryOrigins, DEFAULT_DEPENDENCY_INPUT_LIMITS.patchCount);
 }
 
 function validateLockedWorkspaces(lock: BunLock, members: readonly string[]): void {
@@ -249,6 +251,7 @@ function validateLockedWorkspaces(lock: BunLock, members: readonly string[]): vo
 function validateLockedPackages(
   lock: BunLock,
   registryOrigins: readonly string[],
+  maxPatches: number,
 ): {
   catalogs: ReturnType<typeof readCatalogs>;
   overrides: ReturnType<typeof readLockedOverrides>;
@@ -271,7 +274,7 @@ function validateLockedPackages(
     catalogs: readCatalogs(lock),
     overrides: readLockedOverrides(lock, packageNames),
     registryKeys,
-    patches: readPatchMap(lock["patchedDependencies"], registryKeys),
+    patches: readPatchMap(lock["patchedDependencies"], registryKeys, maxPatches),
   };
 }
 
@@ -336,10 +339,14 @@ export function validateDependencyInputs(
       throw new PrepareInputError("Workspace members cannot declare patched dependencies");
     validateWorkspaceManifest(fields, lock.workspaces[path]);
   }
-  const policy = validateLockedPackages(lock, origins);
+  const policy = validateLockedPackages(lock, origins, limits.patchCount);
   validateManifestCatalogs(root, policy.catalogs);
   validateManifestOverrides(root, keysOf, policy.overrides);
-  const rootPatches = readPatchMap(root["patchedDependencies"], policy.registryKeys);
+  const rootPatches = readPatchMap(
+    root["patchedDependencies"],
+    policy.registryKeys,
+    limits.patchCount,
+  );
   // The typed API requires patches, but older in-process providers omit it.
   const candidate: unknown = inputs.patches;
   const supplied = candidate === undefined ? [] : candidate;

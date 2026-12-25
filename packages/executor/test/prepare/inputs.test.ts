@@ -475,6 +475,7 @@ test("default lockfile, manifest, member and patch caps match the prepare policy
     lockfileBytes: 32 * 1024 * 1024,
     manifestBytes: 1024 * 1024,
     memberCount: 512,
+    patchCount: 1024,
     patchFileBytes: 1024 * 1024,
     patchTotalBytes: 8 * 1024 * 1024,
   });

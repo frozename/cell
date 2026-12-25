@@ -1,7 +1,8 @@
 import { CacheKeySchema } from "@cell/contract";
 import { registryIdentity } from "@cell/executor";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Buffer } from "node:buffer";
+import { Hash } from "node:crypto";
 
 import { type CacheKeyInputs, computePatchSetDigest, deriveCacheKey } from "#prepare-cache-key";
 
@@ -64,6 +65,42 @@ test("the patch-set digest matches a UTF-8 byte-order golden vector", () => {
     expect(Buffer.from(computePatchSetDigest(entries)).toString("hex")).toBe(
       "b8669fd607e442e1ee2422bd6151b1a26f8ee89b25b73fe47f2f464c5ff1c4db",
     );
+  }
+});
+
+const sharedPatch = { path: "patches/gear.patch", bytes: bytes("shared patch\n") };
+const sharedEntries = [
+  { key: "gear@2.0.0", ...sharedPatch },
+  { key: "@demo/paint@1.2.3", path: "patches/café.patch", bytes: bytes("other patch\n") },
+  { key: "gear@1.0.0", ...sharedPatch },
+  { key: "gear@10.0.0", ...sharedPatch },
+];
+
+// Kills: dropping repeated files from the encoding, or pairing a key with another file's digest.
+test("entries that share a patch file keep the fixed digest and cache key", () => {
+  const patchSetDigest = computePatchSetDigest(sharedEntries);
+  expect(Buffer.from(patchSetDigest).toString("hex")).toBe(
+    "5a79a13f4a980b188aa9ba1a8661406399c08a337eed7128d73e74d1a3653054",
+  );
+  expect(deriveCacheKey({ ...keyInputs, patchSetDigest })).toBe(
+    "add70f80b0638da4a887cf2d2cb38f72a3d6d2e2c74593b4777b44bc35324dca",
+  );
+});
+
+// Kills: hashing a patch file again for every entry that names it.
+test("each distinct patch file is hashed once however many entries name it", () => {
+  const files = [sharedPatch, { path: "patches/other.patch", bytes: bytes("other patch\n") }];
+  const entries = Array.from({ length: 64 }, (_, index) =>
+    files.map((file) => ({ key: `gear@${String(index)}.0.0`, ...file })),
+  ).flat();
+  const update = spyOn(Hash.prototype, "update");
+  try {
+    computePatchSetDigest(entries);
+    for (const file of files) {
+      expect(update.mock.calls.filter(([data]) => data === file.bytes)).toHaveLength(1);
+    }
+  } finally {
+    update.mockRestore();
   }
 });
 
