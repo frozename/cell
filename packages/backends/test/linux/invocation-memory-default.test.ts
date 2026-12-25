@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
 
+import { fakeCalls, verb } from "./fake-calls.js";
 import { cleanup, harness, limits } from "./harness.js";
 import {
   FORGE_METRICS,
@@ -95,15 +96,9 @@ test.each([
 
 /** How many times the fake has run each Podman subcommand so far. */
 async function launches(state: State): Promise<Record<string, number>> {
-  const log = await readFile(state.callLog, "utf8").catch(() => "");
-  const lines = log.split("\n");
   const counts: Record<string, number> = {};
-  // Each command logs its storage flags first: `--runroot`, its value, then the subcommand.
-  for (const [index, line] of lines.entries()) {
-    if (line !== "--runroot") continue;
-    const verb = lines[index + 2] ?? "";
-    counts[verb] = (counts[verb] ?? 0) + 1;
-  }
+  for (const name of (await fakeCalls(state.callLog)).map(verb))
+    counts[name] = (counts[name] ?? 0) + 1;
   return counts;
 }
 
@@ -163,11 +158,15 @@ test("by default every verb launches what it launched before the option existed"
 // Kills: an opt-in that adds a Podman launch to a gated exec, or one whose probe and whole-unit
 // stop launch more than the commands named here. The fake's stopped unit always still has its
 // cgroup, so the reap of a unit that ran a gated exec runs the one clearing command a real host
-// seldom needs; the release that follows it has no placement left to clear.
-test("with invocationMemoryPeak only the probe and a whole-unit stop launch more", async () => {
+// seldom needs; the release that follows it has no placement left to clear. The engine options
+// reach Podman as arguments of a create, so with them the counts are the same.
+test.each([
+  ["alone", {}],
+  ["with the engine options", { seccompProfiles: true, ociRuntime: "crun" }],
+] as const)("invocationMemoryPeak %s launches more in two verbs only", async (_label, engine) => {
   const state = await harness({
     gateFromProbe: true,
-    dependencyOptions: { invocationMemoryPeak: true },
+    dependencyOptions: { ...engine, invocationMemoryPeak: true },
   });
   try {
     expect(await verbLaunches(state)).toEqual({
@@ -180,3 +179,40 @@ test("with invocationMemoryPeak only the probe and a whole-unit stop launch more
     await cleanup(state.root);
   }
 });
+
+// Kills: an engine option lost from a unit whose cgroup is delegated, a memory peak lost from a
+// unit created with the engine options, or a probe that does not open the runsc gate once its
+// second exec has run.
+test.each(["crun", "runsc"] as const)(
+  "a unit with a seccomp profile and %s still reports its invocation's own peak",
+  async (ociRuntime) => {
+    const { delegations, run } = placementRun();
+    const state = await harness({
+      gateFromProbe: true,
+      internals: { run },
+      dependencyOptions: { seccompProfiles: true, ociRuntime, invocationMemoryPeak: true },
+    });
+    try {
+      expect(await state.backend.probe()).toMatchObject({
+        available: true,
+        detail: "rootless Podman with cgroup v2",
+      });
+      await open(state);
+      expect((await state.backend.spawnIn(args)).peakRssKiB).toBe(2048);
+      expect(delegations).toEqual(["delegate", "keep", "delegate"]);
+      const creates = (await fakeCalls(state.callLog)).filter((argv) => verb(argv) === "create");
+      expect(creates.map((argv) => argv.slice(0, 3))).toEqual([
+        ["--runtime", ociRuntime, "create"],
+        ["--runtime", ociRuntime, "create"],
+      ]);
+      const profiles = creates.map((argv) =>
+        argv
+          .filter((arg) => arg.startsWith("--security-opt=seccomp="))
+          .map((arg) => basename(arg).replace(/-[^-]+\.json$/, "")),
+      );
+      expect(profiles).toEqual([["check-build"], ["terminal"]]);
+    } finally {
+      await cleanup(state.root);
+    }
+  },
+);
