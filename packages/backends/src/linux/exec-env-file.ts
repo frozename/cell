@@ -99,7 +99,7 @@ export async function removeExecEnvFile(root: string, path: string | undefined):
   }
 }
 
-function hostProcessAlive(pid: number): boolean {
+export function hostProcessAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

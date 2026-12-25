@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { LinuxBackendInternals } from "./backend-internals.js";
 import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { ExecutionArgs } from "./execution.js";
+import type { GitImportPodman } from "./git-import-container.js";
 import type { GitBundleImporter } from "./git-import.js";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { InvocationState } from "./invocation-state.js";
@@ -270,11 +271,11 @@ export class LinuxContainerBackend implements IsolationBackend {
    * and the backend's engine options, behind the backend-wide import bound.
    */
   private gitImporter(image: string): Pick<GitBundleImporter, "import"> {
-    return this.gitImportGate.importer({
-      podman: this.base([]).argv,
-      podmanEnv: this.childEnvironment,
-      image,
-    });
+    return this.gitImportGate.importer({ ...this.gitImportPodman(), image });
+  }
+
+  private gitImportPodman(): GitImportPodman {
+    return { podman: this.base([]).argv, podmanEnv: this.childEnvironment };
   }
 
   offersGitImport(kind: SandboxKind): boolean {
@@ -312,6 +313,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   async probe(): Promise<LinuxBackendProbe> {
     // Every start-up probes the backend, including one with no leases to reclaim.
     this.envSweep.start();
+    if (this.gitImport) await this.gitImportGate.sweep(this.gitImportPodman());
     return await new LinuxProbe({
       images: this.images,
       run: this.run,

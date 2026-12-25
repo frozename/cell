@@ -1,6 +1,7 @@
 import { WorkPacer } from "@cell/executor";
-import { randomBytes } from "node:crypto";
 import { isAbsolute } from "node:path";
+
+import type { GitImportPodman } from "./git-import-container.js";
 
 import {
   DEFAULT_GIT_IMPORT_LIMITS,
@@ -10,6 +11,7 @@ import {
   type ParsedGitBundle,
   parseGitBundle,
 } from "./git-bundle.js";
+import { GitImportContainer } from "./git-import-container.js";
 import { importedEntries, type ImportedEntry, parseObjectBatch, treeRows } from "./git-tree.js";
 import {
   engineArgs,
@@ -30,10 +32,7 @@ export interface GitImportResources {
   readonly pids: number;
 }
 
-export interface GitImporterOptions {
-  /** The Podman argv prefix: an absolute binary path and its store options. */
-  readonly podman: readonly string[];
-  readonly podmanEnv: Readonly<Record<string, string>>;
+export interface GitImporterOptions extends GitImportPodman {
   /** A digest-pinned image with `/bin/sh` and `git` on `/usr/bin`. */
   readonly image: string;
   readonly limits?: Partial<GitImportLimits> | undefined;
@@ -41,11 +40,15 @@ export interface GitImporterOptions {
   readonly timeoutMs?: number;
   /** The engine options the backend creates its units with; none leaves the host's defaults. */
   readonly engine?: UnitEngine | undefined;
+  /**
+   * Receives a container that an ended import could not prove removed, before that import
+   * reports its result. The receiver owns removing it.
+   */
+  readonly onUnproven?: (container: GitImportContainer) => void;
 }
 
 const DEFAULT_RESOURCES: GitImportResources = Object.freeze({ memGiB: 2, cpuPct: 100, pids: 64 });
 const DEFAULT_TIMEOUT_MS = 120_000;
-const REMOVE_TIMEOUT_MS = 30_000;
 const LISTING_SLACK_BYTES = 16 * 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
 /** Memory Git itself needs beside the tmpfs, whose pages count against the same memory cgroup. */
@@ -251,8 +254,7 @@ export class GitBundleImporter {
       if (error instanceof GitImportRefusal) return { ok: false, reason: error.reason };
       throw error;
     }
-    const name = "cell-git-import-" + randomBytes(12).toString("hex");
-    const result = await this.run(name, bundle, signal);
+    const result = await this.run(bundle, signal);
     if (result === "unavailable") return { ok: false, reason: "unavailable" };
     // Podman reserves 125-127 for its own failures; any other exit is the script's refusal.
     if (result.code >= 125 && result.code <= 127 && !result.timedOut)
@@ -267,9 +269,8 @@ export class GitBundleImporter {
     }
   }
 
-  /** Runs the import container; a container that may outlive its client is removed. */
+  /** Runs the import container; one that may outlive its client is removed. */
   private async run(
-    name: string,
     bundle: ParsedGitBundle,
     signal: AbortSignal | undefined,
   ): Promise<CommandResult | "unavailable"> {
@@ -283,13 +284,14 @@ export class GitBundleImporter {
       console.error(`git import container not created: ${reason}`);
       return "unavailable";
     }
+    const container = GitImportContainer.create(this.options);
     let result: CommandResult;
     try {
       result = await runPodmanProcess({
         argv: [
           ...this.options.podman,
           ...gitImportArgv({
-            name,
+            name: container.name,
             image,
             bundle,
             resources: this.resources,
@@ -300,23 +302,25 @@ export class GitBundleImporter {
         env: this.options.podmanEnv,
         timeoutMs: this.timeoutMs,
         outputMaxBytes: this.limits.maxExpandedBytes + LISTING_SLACK_BYTES,
+        // A client that ignores its stop could still create the container after its removal.
+        escalateKill: true,
+        trackExit: container.trackClient,
         ...(signal === undefined ? {} : { signal }),
       });
     } catch {
-      await this.remove(name);
+      await this.clear(container);
       return "unavailable";
     }
     const stopped = signal?.aborted === true;
-    // The client stopped reading or waiting, or was stopped, so the container may still run.
-    if (result.timedOut || result.outputLimitReached || stopped) await this.remove(name);
+    // Only a client that ran to the end removed the container itself. One that stopped reading or
+    // waiting, was stopped or failed may have left it running.
+    if (result.code === 0 && !result.outputLimitReached && !stopped) container.gone();
+    else await this.clear(container);
     return stopped ? "unavailable" : result;
   }
 
-  private async remove(name: string): Promise<void> {
-    await runPodmanProcess({
-      argv: [...this.options.podman, "rm", "--force", "--ignore", "--time", "0", name],
-      env: this.options.podmanEnv,
-      timeoutMs: REMOVE_TIMEOUT_MS,
-    }).catch(() => undefined);
+  private async clear(container: GitImportContainer): Promise<void> {
+    if (!container.started) container.gone();
+    else if (!(await container.remove())) this.options.onUnproven?.(container);
   }
 }

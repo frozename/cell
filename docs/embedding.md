@@ -45,7 +45,8 @@ scratch units offer the hardened bundle importer, set the node's `gitIn` to `on`
 in `describeDataPlane(...).implementedVerbs`. Each import runs in its own networkless, read-only
 container of the lease's image, so the image must provide `/bin/sh` and `git` on `/usr/bin`.
 `gitImportConcurrency` (default 2) bounds the imports a backend runs at once; one past it is
-refused as `unavailable`. See the operator guide's Git-in import section.
+refused as `unavailable`, and an import whose container is not proven removed keeps its place.
+See the operator guide's Git-in import section.
 
 The `signal` verb is off by default. Set `execSignals: true` in the Linux options to offer it for
 kinds whose invocations run in their own cgroup leaf (not `check` or `build`), and list `signal` in

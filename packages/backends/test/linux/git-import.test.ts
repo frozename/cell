@@ -152,7 +152,7 @@ test("a timed-out import is refused and its container removed", async () => {
   const slow = join(dir, "podman");
   await writeFile(
     slow,
-    `#!/bin/sh\necho "$1" >> '${log}'\n[ "$1" = rm ] && exit 0\nexec sleep 30\n`,
+    `#!/bin/sh\necho "$1" >> '${log}'\n[ "$1" = rm ] && exit 0\n[ "$1" = container ] && exit 1\nexec sleep 30\n`,
   );
   await chmod(slow, 0o755);
   const trip = trips.get("sha1");
@@ -164,7 +164,7 @@ test("a timed-out import is refused and its container removed", async () => {
     timeoutMs: 300,
   }).import(trip.head, trip.body);
   expect(result).toEqual({ ok: false, reason: "resource-limit" });
-  expect(await Bun.file(log).text()).toBe("run\nrm\n");
+  expect(await Bun.file(log).text()).toBe("run\nrm\ncontainer\n");
 }, 30_000);
 
 // Kills: leaving a container behind after its output overran the bound, or importing the output.
@@ -174,7 +174,7 @@ test("an import whose output overruns the bound is refused and its container rem
   const flood = join(dir, "podman");
   await writeFile(
     flood,
-    `#!/bin/sh\necho "$1" >> '${log}'\n[ "$1" = rm ] && exit 0\nexec head -c 40000000 /dev/zero\n`,
+    `#!/bin/sh\necho "$1" >> '${log}'\n[ "$1" = rm ] && exit 0\n[ "$1" = container ] && exit 1\nexec head -c 40000000 /dev/zero\n`,
   );
   await chmod(flood, 0o755);
   const trip = trips.get("sha1");
@@ -186,7 +186,7 @@ test("an import whose output overruns the bound is refused and its container rem
     limits: { maxExpandedBytes: 1024 },
   }).import(trip.head, trip.body);
   expect(result).toEqual({ ok: false, reason: "oversized" });
-  expect(await Bun.file(log).text()).toBe("run\nrm\n");
+  expect(await Bun.file(log).text()).toBe("run\nrm\ncontainer\n");
 }, 30_000);
 
 // Kills: a Podman failure that is read as the bundle's refusal or as an import.
@@ -208,7 +208,10 @@ test("a Podman failure reports unavailable", async () => {
 test("a killed import is refused as a resource limit", async () => {
   const dir = await mkdtemp(join(root, "killed-"));
   const killed = join(dir, "podman");
-  await writeFile(killed, '#!/bin/sh\n[ "$1" = rm ] && exit 0\nexit 137\n');
+  await writeFile(
+    killed,
+    '#!/bin/sh\n[ "$1" = rm ] && exit 0\n[ "$1" = container ] && exit 1\nexit 137\n',
+  );
   await chmod(killed, 0o755);
   const trip = trips.get("sha1");
   if (trip === undefined) throw new Error("missing round trip");

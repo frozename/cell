@@ -168,7 +168,7 @@ async function importRun(
   expect(runs).toHaveLength(1);
   const run = runs[0] ?? [];
   const name = run[run.indexOf("--name") + 1] ?? "";
-  expect(name).toMatch(/^cell-git-import-[0-9a-f]{24}$/u);
+  expect(name).toMatch(/^cell-git-import-[1-9][0-9]*-[0-9a-f]{24}$/u);
   return { run, golden: goldenImportRun(name, trip.head, trip.packBytes) };
 }
 
