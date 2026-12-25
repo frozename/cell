@@ -8,6 +8,7 @@ test("the @cell/sdk entry point exports exactly this runtime surface", () => {
     "ContractMismatchError",
     "DeferError",
     "acquire",
+    "applyWriteBack",
     "assertContractMatch",
     "buildAcquire",
     "buildCliAcquire",
