@@ -21,6 +21,9 @@ const CONTAINER_TESTS = [
   "packages/backends/test/linux/container-lifecycle.test.ts",
 ];
 
+// A cancel now ends the exec clients of every kind and a restart waits for all of them, so 244-333,
+// which did the former, is gone; 244-361 and 244-364 restore the old exemptions. A release attempts
+// the removal before it reports an unsettled fence, which 244-322, 244-362 and 244-363 cover.
 export const fix244Container: MutantSet = {
   fix: "#244",
   commit: "1349e2fec5ce3ae6ff67b98a40c7b5dea3100231",
@@ -202,8 +205,8 @@ export const fix244Container: MutantSet = {
     {
       id: "244-322",
       file: CONTAINER,
-      find: "      await this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));\n      if (this.fetchLifecycle",
-      replace: "      if (this.fetchLifecycle",
+      find: "      const fenced = this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));\n",
+      replace: "      const fenced = Promise.resolve();\n",
       change: "release without fencing invocations",
       tests: CONTAINER_TESTS,
     },
@@ -284,23 +287,15 @@ export const fix244Container: MutantSet = {
     {
       id: "244-332",
       file: CONTAINER,
-      find: "      invocation.placement?.cancellation.abort();\n      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();",
-      replace: "      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();",
-      change: "leave placements running on cancel",
-      tests: CONTAINER_TESTS,
-    },
-    {
-      id: "244-333",
-      file: CONTAINER,
-      find: "      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();",
+      find: "      invocation.placement?.cancellation.abort();\n      invocation.client?.abort();",
       replace: "      invocation.client?.abort();",
-      change: "abort the client of a whole-unit invocation",
+      change: "leave placements running on cancel",
       tests: CONTAINER_TESTS,
     },
     {
       id: "244-334",
       file: CONTAINER,
-      find: "      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();",
+      find: "      invocation.client?.abort();",
       replace: "      if (needsWholeUnit(invocation.kind)) invocation.client?.abort();",
       change: "keep the clients of gated invocations on cancel",
       tests: CONTAINER_TESTS,
@@ -341,7 +336,7 @@ export const fix244Container: MutantSet = {
     {
       id: "244-339",
       file: CONTAINER,
-      find: "    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))\n      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
+      find: "    await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
       replace: "    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
       change: "restart without waiting for the invocation clients",
       tests: CONTAINER_TESTS,
@@ -349,9 +344,9 @@ export const fix244Container: MutantSet = {
     {
       id: "244-340",
       file: CONTAINER,
-      find: "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
+      find: "    await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clearInvocationLeaves(leaseId);\n    await this.startCleared",
       replace:
-        "      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.startCleared",
+        "    await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.startCleared",
       change: "restart without clearing invocation leaves",
       tests: CONTAINER_TESTS,
     },
@@ -507,6 +502,39 @@ export const fix244Container: MutantSet = {
       find: "      () => this.scratchGenerations.get(leaseId) === generation,\n",
       replace: "      () => true,\n",
       change: "treat a superseded start's scratch check as the latest",
+      tests: CONTAINER_TESTS,
+    },
+    {
+      id: "244-361",
+      file: CONTAINER,
+      find: "    await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clear",
+      replace:
+        "    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))\n      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);\n    await this.clear",
+      change: "restart a check or build unit without waiting for its exec clients",
+      tests: CONTAINER_TESTS,
+    },
+    {
+      id: "244-362",
+      file: CONTAINER,
+      find: "      await Promise.allSettled([fenced]);\n",
+      replace: "      await fenced;\n",
+      change: "skip the container removal when placement writes do not settle",
+      tests: CONTAINER_TESTS,
+    },
+    {
+      id: "244-363",
+      file: CONTAINER,
+      find: "      await fenced;\n",
+      replace: "",
+      change: "report a release as proven when placement writes did not settle",
+      tests: CONTAINER_TESTS,
+    },
+    {
+      id: "244-364",
+      file: CONTAINER,
+      find: "      invocation.client?.abort();",
+      replace: "      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();",
+      change: "keep the clients of whole-unit invocations on cancel",
       tests: CONTAINER_TESTS,
     },
   ],

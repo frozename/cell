@@ -118,7 +118,16 @@ test("concurrent first uses share one create", async () => {
   const state = await lazyFixture();
   const marks = { count: 0 };
   try {
-    const { unit } = await open(state, "concurrent", marks);
+    // A terminal's exec ends without a unit restart, which would end the exec beside it.
+    const unit = await state.backend.createLease({
+      leaseId: "concurrent",
+      kind: "terminal",
+      limits,
+      workspaceRoot: await state.backend.createWorkspace("concurrent"),
+      beforeUnitReplacement: (): void => {
+        marks.count++;
+      },
+    });
     const [handle, direct] = await Promise.all([
       unit.spawn({
         execId: "handle",

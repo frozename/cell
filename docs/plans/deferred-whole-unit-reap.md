@@ -25,9 +25,9 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
 - `ContainerLifecycle.reap` (`container.ts`) runs under the per-lease teardown queue
   (`teardown.ts`). It cancels invocations and any workspace batch, then `restartUnit`: fence
   invocation leaves, `podman stop --time 0` (2 s bound), clear stopped-unit cgroup leaves,
-  `podman start` (5 s bound). Between the stop and the clearing, `restartUnit` also waits for exec
-  clients to exit, but only for the other kinds: `needsWholeUnit` skips that wait for `check` and
-  `build`. The reap publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound)
+  `podman start` (5 s bound). Between the stop and the clearing, `restartUnit` also waits, for
+  every kind, for the exec clients to exit. The cancel has already ended an interrupted exec's
+  client, and one that cannot be shown to have exited within 2 s fails the reap. The reap publishes a scratch proof promise and starts `checkScratchMounts` (10 s bound)
   that the next exec awaits through `assertScratchProven` (`executions.ts`, `prepareExecution`).
 - Terminal and scratch-style execs already avoid this. Their wrapper gets a leaf name, so it waits
   until the process is in its own cgroup leaf. `InvocationBoundary.stop` then writes
@@ -132,7 +132,7 @@ deferred design preserves it:
 | Network namespace: `--network=none`, loopback only | Recreated by start; no external state. The workload's sockets close at process death. The next exec after the deferred restart sees a fresh loopback. |
 | Cgroup counters for the unit (CPU usage, peak memory, OOM and pid events) and memory charged to tmpfs pages | Reset or released by the deferred restart. Until it runs, the idle unit holds its tmpfs pages inside the lease's own memory limit. The usage is bounded as before. |
 | Unit cgroup path and cached identity | The reap calls `invalidate` on the boundary from `cancelInvocations`, before the stop. The deferred restart must do the same, then go through the same `restartUnit`, which calls `clearInvocationLeaves`. |
-| Exec client processes that could still reach the unit | The order of the exec path, not a wait in the restart: `restartUnit` skips `awaitInvocationClients` for check and build (section 1). On a normal exit the reap starts only after the exec's own client has exited, and the response follows the reap. The deferred path keeps this: the leaf kill, the response and the restart all come after the client's exit. After any other end (a timeout, a cancellation, or an output read failure, which `supervise` in `core.ts` races against the exit) the reap can start before the client has exited, so once phase 2 defers the restart in those cases, the deferred restart must run `awaitInvocationClients` for check and build too. |
+| Exec client processes that could still reach the unit | `restartUnit` runs `awaitInvocationClients` before the start (section 1). On a normal exit the reap starts only after the exec's own client has exited, so the wait costs nothing. After any other end (a timeout, a cancellation, or an output read failure, which `supervise` in `core.ts` races against the exit) the reap can start before the client has exited; it ends the client and waits for it. The deferred restart goes through the same `restartUnit` and must keep that wait. |
 | Workspace content | Retained today and retained here. Stability after the response is the key property the kill proof provides: no process can write `/workspace` after the response. |
 
 Rule: the next exec on a lease is admitted only when the unit is clean (restart done, scratch

@@ -459,7 +459,10 @@ export class ContainerLifecycle implements FetchLease {
     await this.dependencies.teardown.remove(leaseId, async () => {
       this.closing.add(leaseId);
       await this.dependencies.cancelWorkspaceBatch(leaseId);
-      await this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));
+      const fenced = this.provenCleanup(leaseId, () => this.fenceInvocations(leaseId));
+      // The container removal does not depend on settled placement writes, so it is attempted even
+      // when the wait for them runs out; the release then reports that wait and stays retryable.
+      await Promise.allSettled([fenced]);
       if (this.fetchLifecycle.fetchRegistered(leaseId)) await this.endFetch(leaseId);
       const removed = this.uncreated.has(leaseId)
         ? await this.discardUncreated(leaseId)
@@ -468,6 +471,7 @@ export class ContainerLifecycle implements FetchLease {
         this.dependencies.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
       }
+      await fenced;
       await this.provenCleanup(leaseId, () => this.clearInvocationLeaves(leaseId));
       this.dependencies.invocations.delete(leaseId);
       this.dependencies.kinds.delete(leaseId);
@@ -582,7 +586,7 @@ export class ContainerLifecycle implements FetchLease {
     for (const [id, invocation] of entries ?? []) {
       cancelPending(entries, id, invocation);
       invocation.placement?.cancellation.abort();
-      if (!needsWholeUnit(invocation.kind)) invocation.client?.abort();
+      invocation.client?.abort();
     }
   }
 
@@ -640,8 +644,8 @@ export class ContainerLifecycle implements FetchLease {
     await this.fenceInvocations(leaseId);
     const commands = { ...this.dependencies, dialect: this.dialect };
     await stopUnit(commands, container, timer);
-    if (!needsWholeUnit(this.dependencies.kinds.get(leaseId)))
-      await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
+    // A finished exec's client has already exited, so this waits only for an interrupted one.
+    await awaitInvocationClients(this.dependencies.invocations.get(leaseId)?.values() ?? []);
     await this.clearInvocationLeaves(leaseId);
     await this.startCleared(container, () => startUnit(commands, container, timer));
   }

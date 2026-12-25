@@ -293,11 +293,11 @@ export class LinuxExecutions {
     return {
       ...request,
       escalateKill: true,
-      ...(needsWholeUnit(invocation.kind) ? {} : { signal }),
+      signal,
       trackExit: (clientExit, clientPid): void => {
         invocation.wasLaunched = true;
         invocation.clientExit = clientExit;
-        if (!needsWholeUnit(invocation.kind)) invocation.client = client;
+        invocation.client = client;
         if (placement === undefined) return;
         const assertCurrent = (): void => {
           if (!this.ownsInvocation(args.leaseId, args.execId, invocation))
