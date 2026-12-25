@@ -63,8 +63,8 @@ export interface IsolationBackend {
   createWorkspace?(leaseId: string, slot?: string): Promise<string>;
   /**
    * Required to admit leases. Pending probe-only backends leave this undefined. A creation that
-   * leaves a unit it could not remove rejects with UnitRemovalUnproven, so the lease's owner can
-   * ask for the removal again.
+   * fails without proof that its unit is gone and stays gone rejects with UnitRemovalUnproven, so
+   * the lease's owner can ask for the removal again.
    */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
   /**

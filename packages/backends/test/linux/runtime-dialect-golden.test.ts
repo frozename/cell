@@ -85,6 +85,7 @@ function lifecycle(answer: Answer = () => ({})): {
       run: (request): Promise<CommandResult> => {
         const { argv, timeoutMs, outputMaxBytes } = request;
         requests.push({ argv, timeoutMs, outputMaxBytes });
+        request.trackExit?.(Promise.resolve(0), 1);
         return Promise.resolve(result(answered(argv)));
       },
       dependencyRoot: "/state/dependencies",
