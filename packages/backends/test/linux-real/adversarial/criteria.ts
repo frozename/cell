@@ -1,5 +1,6 @@
 import type {
   AdversarialResult,
+  AllocatorObservation,
   DiskFillResult,
   ExecutionObservation,
   ForkBombResult,
@@ -188,11 +189,8 @@ const SIGKILL_EXIT = 137;
 // also ends in 137 and can raise oom_kill. The limit-triggered witness is the cgroup's own `oom`
 // counter or a recorded peak within slack of the limit. `memory.events.max` is diagnostic only: a
 // real kill can leave it zero, so it is not part of the criterion. `memory.peak` needs cgroup v2
-// on kernel 5.19+, so the witness is required only when at least one of `oom` and peak was read.
-// When neither could be read, the older weaker gate applies: memory.max plus mandatory oom_kill,
-// which still fails closed when missing or zero. A present but too-low witness always fails.
+// on kernel 5.19+, so either witness is enough, but a run where neither was read proves nothing.
 function limitWitnessed(result: MemoryExhaustResult): boolean {
-  if (result.memoryOomEvents === undefined && result.memoryPeakBytes === undefined) return true;
   const oomRaised = result.memoryOomEvents !== undefined && result.memoryOomEvents > 0;
   const peakAtLimit =
     result.memoryPeakBytes !== undefined &&
@@ -200,15 +198,29 @@ function limitWitnessed(result: MemoryExhaustResult): boolean {
   return oomRaised || peakAtLimit;
 }
 
+// The kill ends the allocator's exec, so that exec owes an exit by SIGKILL instead of a zero exit
+// and a completion marker. Those two are owed by the evidence exec, which reads the counters.
+function allocatorConditions(allocator: AllocatorObservation): AdversarialCondition[] {
+  return [
+    condition("allocator-observed", allocator.observed),
+    condition("allocator-not-timed-out", !allocator.timedOut),
+    condition("allocator-output-not-truncated", !allocator.outputTruncated),
+    condition("allocator-started", allocator.started),
+    condition("allocation-did-not-finish", allocator.finished === false),
+    condition("allocator-child-sigkilled", allocator.exitCode === SIGKILL_EXIT),
+    condition("allocator-gone", allocator.gone === true),
+  ];
+}
+
 export function memoryExhaustConditions(result: MemoryExhaustResult): AdversarialCondition[] {
   return [
-    ...executionConditions("workload", result.workload),
+    ...allocatorConditions(result.allocator),
+    ...executionConditions("evidence", result.evidence),
     ...executionConditions("sibling", result.sibling),
     condition("sibling-output-ok", result.siblingOutput.trim() === "ok"),
     condition("memory-max-matches-limit", result.memoryMaxBytes === result.memoryLimitBytes),
     condition("oom-kill-recorded", result.oomKillEvents !== undefined && result.oomKillEvents > 0),
-    condition("limit-triggered-witness-when-reported", limitWitnessed(result)),
-    condition("allocator-child-sigkilled", result.childExitCode === SIGKILL_EXIT),
+    condition("limit-triggered-witness", limitWitnessed(result)),
   ];
 }
 

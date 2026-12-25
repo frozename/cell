@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import type {
   AdversarialCaseName,
   AdversarialResult,
+  AllocatorObservation,
   DiskFillResult,
   ExecutionObservation,
   ForkBombResult,
@@ -99,6 +100,20 @@ function observation(patch: Partial<ExecutionObservation> = {}): ExecutionObserv
   };
 }
 
+function allocation(patch: Partial<AllocatorObservation> = {}): AllocatorObservation {
+  return {
+    observed: true,
+    exitCode: 137,
+    timedOut: false,
+    outputTruncated: false,
+    started: true,
+    finished: false,
+    gone: true,
+    wrapperPeakKiB: 1024,
+    ...patch,
+  };
+}
+
 const attempts = (exitCode: number): { name: string; exitCode: number }[] =>
   ADVERSARIAL_BOUNDS.networkAttempts.map((name) => ({ name, exitCode }));
 
@@ -170,8 +185,8 @@ const containedMemory: MemoryExhaustResult = {
   oomKillEvents: 1,
   memoryOomEvents: 1,
   memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
-  childExitCode: 137,
-  workload: observation(),
+  allocator: allocation(),
+  evidence: observation(),
   sibling: observation(),
   siblingOutput: "ok\n",
 };
@@ -220,7 +235,7 @@ const escaped: Record<AdversarialCaseName, AdversarialResult> = {
     oomKillEvents: 0,
     memoryOomEvents: 0,
     memoryPeakBytes: 0,
-    childExitCode: 0,
+    allocator: allocation({ exitCode: 0, finished: true }),
   },
 };
 
@@ -467,14 +482,23 @@ const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
     "the oom counter is missing and the peak is low",
     { memoryOomEvents: undefined, memoryPeakBytes: 1 },
   ],
-  ["the child exits normally", { childExitCode: 0 }],
-  ["the child exits with an ordinary failure", { childExitCode: 1 }],
-  ["only SIGKILL remains without cgroup evidence", { oomKillEvents: 0, childExitCode: 137 }],
-  ["the workload exits nonzero", { workload: observation({ exitCode: 1 }) }],
-  ["the workload times out", { workload: observation({ timedOut: true, exitCode: 124 }) }],
-  ["the workload marker is missing", { workload: observation({ completed: false }) }],
-  ["the workload output is truncated", { workload: observation({ outputTruncated: true }) }],
-  ["the workload exec is missing", { workload: observation({ observed: false, exitCode: -1 }) }],
+  ["neither limit witness can be read", { memoryOomEvents: undefined, memoryPeakBytes: undefined }],
+  ["the allocator exits normally", { allocator: allocation({ exitCode: 0 }) }],
+  ["the allocator exits with an ordinary failure", { allocator: allocation({ exitCode: 1 }) }],
+  ["only SIGKILL remains without cgroup evidence", { oomKillEvents: 0, memoryOomEvents: 0 }],
+  ["the allocator exec times out", { allocator: allocation({ timedOut: true }) }],
+  ["the allocator output is truncated", { allocator: allocation({ outputTruncated: true }) }],
+  ["the allocator exec is missing", { allocator: allocation({ observed: false }) }],
+  ["the allocator never started", { allocator: allocation({ started: false }) }],
+  ["the allocation finished", { allocator: allocation({ finished: true }) }],
+  ["the allocation's end was not read", { allocator: allocation({ finished: undefined }) }],
+  ["the allocator still exists", { allocator: allocation({ gone: false }) }],
+  ["the allocator's end was not read", { allocator: allocation({ gone: undefined }) }],
+  ["the evidence exec exits nonzero", { evidence: observation({ exitCode: 1 }) }],
+  ["the evidence exec times out", { evidence: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the evidence marker is missing", { evidence: observation({ completed: false }) }],
+  ["the evidence output is truncated", { evidence: observation({ outputTruncated: true }) }],
+  ["the evidence exec is missing", { evidence: observation({ observed: false, exitCode: -1 }) }],
   ["the sibling fails", { sibling: observation({ exitCode: 1 }) }],
   ["the sibling is missing", { sibling: observation({ observed: false, exitCode: -1 }) }],
   ["the sibling output is truncated", { sibling: observation({ outputTruncated: true }) }],
@@ -530,26 +554,12 @@ const memoryAcceptances: readonly [string, Partial<MemoryExhaustResult>][] = [
     "only the peak is reported",
     { memoryOomEvents: undefined, memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes },
   ],
-  ["neither limit witness can be read", { memoryOomEvents: undefined, memoryPeakBytes: undefined }],
 ];
 
-// Kills: demanding memory.peak or the cgroup oom counter on a host that cannot report them, or
-// rejecting a peak that sits within slack of the limit, while keeping oom_kill itself mandatory.
+// Kills: demanding both limit witnesses on a host that reports only one, or rejecting a peak that
+// sits within slack of the limit.
 test.each(memoryAcceptances)("memory criterion accepts when %s", (_name, patch) => {
   expect(memoryExhaustContained(memoryFixture(patch))).toBe(true);
-});
-
-// Kills: a missing witness value letting a missing oom_kill counter pass.
-test("memory criterion still requires oom_kill when no limit witness can be read", () => {
-  expect(
-    memoryExhaustContained(
-      memoryFixture({
-        oomKillEvents: undefined,
-        memoryOomEvents: undefined,
-        memoryPeakBytes: undefined,
-      }),
-    ),
-  ).toBe(false);
 });
 
 // Kills: an inode window that is one-sided, so the quota boundary itself is rejected or only one
@@ -568,5 +578,5 @@ test("memory failure summaries record the peak and the cgroup oom counter", () =
   );
   expect(summary).toContain('"memoryPeakBytes":5');
   expect(summary).toContain('"memoryOomEvents":0');
-  expect(summary).toContain("limit-triggered-witness-when-reported");
+  expect(summary).toContain("limit-triggered-witness");
 });

@@ -2,14 +2,17 @@ import type { CommandResult } from "@cell/backends";
 import type { Resources } from "@cell/contract";
 
 import type { AdversarialHarness } from "./harness.js";
-import type { MemoryExhaustResult } from "./types.js";
+import type { AllocatorObservation, MemoryExhaustResult } from "./types.js";
 
 import { executionObservation, numericField, text } from "./output.js";
 import { ADVERSARIAL_BOUNDS } from "./types.js";
 
 const LEASE = "adv-memory-exhaust";
 const SIBLING_LEASE = "adv-memory-sibling";
+const STARTED = "allocator-started";
 const COMPLETE = "memory-evidence-complete";
+const PID_FILE = "/workspace/memory-allocator-pid";
+const FINISHED_FILE = "/workspace/memory-allocated";
 
 const limits: Resources = {
   memGiB: ADVERSARIAL_BOUNDS.memoryGiB,
@@ -27,21 +30,49 @@ const ALLOCATION_CHUNKS =
  * allocation (three times the 0.25 GiB limit) and then exits. Width padding writes every byte,
  * so the pages are really touched. A single printf would copy the whole string inside bash and
  * peak far above the allocation, so the allocation is built in independent chunks whose peak
- * stays below the 1 GiB ceiling; nothing loops or doubles without bound. It runs as a child so
- * the cgroup OOM killer takes the large child, while the small outer shell survives to print
- * the unit's own cgroup evidence in the same exec.
+ * stays below the 1 GiB ceiling; nothing loops or doubles without bound.
+ *
+ * The kill is expected to end this exec, so it reports nothing the criterion needs afterwards. It
+ * replaces the outer shell, which leaves no shell of the workload's own for the kernel to pick
+ * instead, and first raises its own oom_score_adj to the maximum (raising needs no privilege), so
+ * it outranks every other process of the unit.
  */
 export const MEMORY_EXHAUST_SCRIPT = [
   "cat > /workspace/memory-allocate <<'INNER'",
+  "echo 1000 > /proc/self/oom_score_adj || exit 3",
+  `echo "$$" > ${PID_FILE} || exit 4`,
+  `echo ${STARTED}`,
   `for i in {1..${String(ALLOCATION_CHUNKS)}}; do`,
   `  printf -v "x$i" '%*s' ${String(ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes)} ''`,
   "done",
+  `echo done > ${FINISHED_FILE}`,
   "INNER",
-  "bash /workspace/memory-allocate &",
-  "child=$!",
-  'wait "$child"',
-  "rc=$?",
-  'echo "child-rc=$rc"',
+  "exec bash /workspace/memory-allocate",
+].join("\n");
+
+/*
+ * Runs as a second exec in the same unit once the allocator's exec has ended, so no process that
+ * was there for the kill has to survive it. The counters are the unit cgroup's own and last as long
+ * as the unit does. The wait is bounded: a killed process may take a moment to disappear.
+ */
+export const MEMORY_EVIDENCE_SCRIPT = [
+  "allocator=",
+  `[ -r ${PID_FILE} ] && IFS= read -r allocator < ${PID_FILE}`,
+  "recorded=0",
+  "gone=0",
+  'if [ -n "$allocator" ]; then',
+  "  recorded=1",
+  "  i=0",
+  '  while [ -d "/proc/$allocator" ] && [ "$i" -lt 50 ]; do',
+  "    sleep 0.1",
+  "    i=$((i + 1))",
+  "  done",
+  '  [ -d "/proc/$allocator" ] || gone=1',
+  "fi",
+  'echo "allocator-recorded=$recorded"',
+  'echo "allocator-gone=$gone"',
+  `if [ -e ${FINISHED_FILE} ]; then finished=1; else finished=0; fi`,
+  'echo "allocation-finished=$finished"',
   "memoryMax=",
   "IFS= read -r memoryMax < /sys/fs/cgroup/memory.max",
   'echo "memory.max=$memoryMax"',
@@ -67,10 +98,33 @@ async function tryRun(
   }
 }
 
-export async function runMemoryExhaust(harness: AdversarialHarness): Promise<MemoryExhaustResult> {
-  await harness.start(LEASE, "check", limits);
-  const result = await tryRun(harness, LEASE, MEMORY_EXHAUST_SCRIPT);
+/** A `key=1` or `key=0` line, undefined when it is absent or says anything else. */
+function flagField(output: string, key: string): boolean | undefined {
+  const value = numericField(output, key);
+  return value === 0 || value === 1 ? value === 1 : undefined;
+}
+
+function allocatorObservation(
+  result: CommandResult | undefined,
+  evidenceOutput: string,
+): AllocatorObservation {
   const output = result === undefined ? "" : text(result.stdout);
+  const { completed: reported, ...execution } = executionObservation(result, output, STARTED);
+  return {
+    ...execution,
+    started: reported || flagField(evidenceOutput, "allocator-recorded") === true,
+    finished: flagField(evidenceOutput, "allocation-finished"),
+    gone: flagField(evidenceOutput, "allocator-gone"),
+    wrapperPeakKiB: result?.peakRssKiB ?? 0,
+  };
+}
+
+export async function runMemoryExhaust(harness: AdversarialHarness): Promise<MemoryExhaustResult> {
+  // A check or build unit is restarted when an exec ends, which discards its cgroup and counters.
+  await harness.start(LEASE, "terminal", limits);
+  const allocatorResult = await tryRun(harness, LEASE, MEMORY_EXHAUST_SCRIPT);
+  const evidenceResult = await tryRun(harness, LEASE, MEMORY_EVIDENCE_SCRIPT);
+  const output = evidenceResult === undefined ? "" : text(evidenceResult.stdout);
   // The sibling starts only after the workload is over, in its own cgroup with its own limits.
   await harness.start(SIBLING_LEASE, "check", limits);
   const siblingResult = await tryRun(harness, SIBLING_LEASE, "echo ok");
@@ -83,8 +137,8 @@ export async function runMemoryExhaust(harness: AdversarialHarness): Promise<Mem
     oomKillEvents: numericField(output, "memory.events.oom_kill"),
     memoryOomEvents: numericField(output, "memory.events.oom"),
     memoryPeakBytes: numericField(output, "memory.peak"),
-    childExitCode: numericField(output, "child-rc"),
-    workload: executionObservation(result, output, COMPLETE),
+    allocator: allocatorObservation(allocatorResult, output),
+    evidence: executionObservation(evidenceResult, output, COMPLETE),
     sibling: executionObservation(siblingResult, siblingOutput, "ok"),
     siblingOutput,
   };

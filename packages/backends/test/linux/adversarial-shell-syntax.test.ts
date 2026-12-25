@@ -2,7 +2,10 @@ import { expect, test } from "bun:test";
 
 import { DISK_EMPTY_FILES_SCRIPT, DISK_FILL_SCRIPT } from "../linux-real/adversarial/disk-fill.js";
 import { FORK_BOMB_SCRIPT } from "../linux-real/adversarial/fork-bomb.js";
-import { MEMORY_EXHAUST_SCRIPT } from "../linux-real/adversarial/memory-exhaust.js";
+import {
+  MEMORY_EVIDENCE_SCRIPT,
+  MEMORY_EXHAUST_SCRIPT,
+} from "../linux-real/adversarial/memory-exhaust.js";
 import { networkAttemptScript } from "../linux-real/adversarial/network-attempt.js";
 import { PROC_PROBE_SCRIPT } from "../linux-real/adversarial/proc-probe.js";
 
@@ -45,6 +48,7 @@ const workloads: readonly (readonly [string, string])[] = [
   ["disk empty files", DISK_EMPTY_FILES_SCRIPT],
   ["fork bomb", FORK_BOMB_SCRIPT],
   ["memory exhaust", MEMORY_EXHAUST_SCRIPT],
+  ["memory evidence", MEMORY_EVIDENCE_SCRIPT],
   ["proc probe", PROC_PROBE_SCRIPT],
   ["network attempt", networkAttemptScript(40_000, "/tmp/inert.sock")],
 ];
