@@ -20,7 +20,8 @@ function ruleText(config: Record<string, unknown>, rule: string): string {
 }
 
 // The first config lookup loads every ESLint plugin; later ones take milliseconds. Load them once
-// here, so no single test pays for it: about 0.6 s idle, up to 1.9 s measured on a busy machine.
+// here, so no single test pays for it: 0.5 to 0.7 s idle, up to 1.3 s with eight busy processes on
+// ten cores. In a separate batch, whose idle runs were also slow (up to 1.7 s), it reached 1.9 s.
 beforeAll(async () => {
   await configFor("packages/contract/src/index.ts");
 }, 30_000);
