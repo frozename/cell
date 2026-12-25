@@ -251,48 +251,52 @@ test("a filesystem that cannot share extents gets the bytes, after one refused c
   }
 });
 
-// Kills: publishing a clone without checking it against the planned digest, or accepting a hard
-// link to the store's file as a clone. Either staged file is discarded for the verified bytes.
-test.each(["clone-rewritten", "clone-linked", "clone-failed"])(
-  "a %s stage is discarded and the verified bytes are written instead",
-  async (scenario) => {
-    const state = await fixture(select(scenario));
-    try {
-      const one = await stored(state.root, "first");
-      const two = await stored(state.root, "second");
-      const { supplied, reported } = offer({
-        one: { file: one, contents: "first" },
-        two: { file: two, contents: "second" },
-      });
-      await state.applier.installEntries(
-        [file("one", "first"), file("two", "second")],
-        undefined,
-        supplied,
-      );
-      expect(reported).toEqual([0]);
-      expect(await facts(join(state.workspace, "one"))).toEqual([
-        "first",
-        0o640,
-        ...(await owner(state)),
-        10_123,
-      ]);
-      const [inWorkspace, inStore] = await Promise.all([
-        lstat(join(state.workspace, "one")),
-        lstat(one),
-      ]);
-      expect(inWorkspace.ino).not.toBe(inStore.ino);
-      expect([inWorkspace.nlink, inStore.nlink]).toEqual([1, 1]);
-      expect(await readFile(one, "utf8")).toBe("first");
-      // A failure that says nothing about the filesystem leaves the next file its own attempt.
-      expect((await readFile(join(state.parent, "clone-attempts"), "utf8")).trim()).toBe(
-        `${one}\n${two}`,
-      );
-      expect(await readdir(join(state.parent, ".stage"))).toEqual([]);
-    } finally {
-      await cleanup(state.root);
-    }
-  },
-);
+// Kills: publishing a clone without checking it against the planned digest, accepting a hard
+// link to the store's file as a clone, or failing the batch when the staged file cannot be
+// checked at all (its stat or its read fails). Each staged file is discarded for the verified bytes.
+test.each([
+  "clone-rewritten",
+  "clone-linked",
+  "clone-failed",
+  "clone-unstatable",
+  "clone-unreadable",
+])("a %s stage is discarded and the verified bytes are written instead", async (scenario) => {
+  const state = await fixture(select(scenario));
+  try {
+    const one = await stored(state.root, "first");
+    const two = await stored(state.root, "second");
+    const { supplied, reported } = offer({
+      one: { file: one, contents: "first" },
+      two: { file: two, contents: "second" },
+    });
+    await state.applier.installEntries(
+      [file("one", "first"), file("two", "second")],
+      undefined,
+      supplied,
+    );
+    expect(reported).toEqual([0]);
+    expect(await facts(join(state.workspace, "one"))).toEqual([
+      "first",
+      0o640,
+      ...(await owner(state)),
+      10_123,
+    ]);
+    const [inWorkspace, inStore] = await Promise.all([
+      lstat(join(state.workspace, "one")),
+      lstat(one),
+    ]);
+    expect(inWorkspace.ino).not.toBe(inStore.ino);
+    expect([inWorkspace.nlink, inStore.nlink]).toEqual([1, 1]);
+    expect(await readFile(one, "utf8")).toBe("first");
+    // A failure that says nothing about the filesystem leaves the next file its own attempt.
+    expect((await readFile(join(state.parent, "clone-attempts"), "utf8")).trim()).toBe(
+      `${one}\n${two}`,
+    );
+    expect(await readdir(join(state.parent, ".stage"))).toEqual([]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
 
 // Kills: cloning through a symlink swapped in for the store's file, or opening a FIFO there, which
 // blocks the helper until a writer appears. Only a regular file is ever cloned; anything else, or

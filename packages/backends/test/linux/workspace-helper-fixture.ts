@@ -1,7 +1,7 @@
 // Fake Podman uses the real worker and dirfd operations. On macOS only, supply
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
-import { appendFileSync, constants, fstatSync } from "node:fs";
+import { appendFileSync, constants, fstatSync, openSync } from "node:fs";
 import { appendFile, copyFile, link, stat, statfs, writeFile } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
@@ -129,8 +129,32 @@ const cloneScenarios: Record<string, (source: string, name: string) => Promise<v
   },
 };
 
+// The clone staged every byte, but the staged file cannot be checked: its stat fails, or the
+// descriptor it is checked through cannot be read.
+function uncheckableStage(fs: WorkspaceFilesystem, scenario: string): void {
+  const open = fs.openRegular.bind(fs);
+  const stat = fs.entryStat.bind(fs);
+  const close = fs.closeFd.bind(fs);
+  let staged: number | undefined;
+  fs.openRegular = (parent, name): number => {
+    if (scenario === "clone-unstatable") return (staged = open(parent, name));
+    fs.enterDirectory(parent);
+    return openSync(name, constants.O_WRONLY | constants.O_NOFOLLOW);
+  };
+  fs.entryStat = async (fd): ReturnType<WorkspaceFilesystem["entryStat"]> => {
+    if (fd === staged) throw cloneFailure("EIO");
+    return await stat(fd);
+  };
+  fs.closeFd = (fd): void => {
+    if (fd === staged) staged = undefined;
+    close(fd);
+  };
+}
+
 function cloneFault(fs: WorkspaceFilesystem, scenario: string): void {
-  const stage = cloneScenarios[scenario];
+  const uncheckable = scenario === "clone-unstatable" || scenario === "clone-unreadable";
+  if (uncheckable) uncheckableStage(fs, scenario);
+  const stage = cloneScenarios[uncheckable ? "clone-copies" : scenario];
   const path = Bun.argv[3];
   if (stage === undefined || path === undefined) return;
   fs.cloneFile = async (source, parentFd, name): Promise<void> => {
