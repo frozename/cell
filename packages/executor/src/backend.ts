@@ -61,7 +61,11 @@ export interface IsolationBackend {
    * accepted by createLease. A backend with a provisioned workspace slot pool takes the admitted
    * slot as `slot` and places the directory inside it. Fails if the directory already exists. */
   createWorkspace?(leaseId: string, slot?: string): Promise<string>;
-  /** Required to admit leases. Pending probe-only backends leave this undefined. */
+  /**
+   * Required to admit leases. Pending probe-only backends leave this undefined. A creation that
+   * leaves a unit it could not remove rejects with UnitRemovalUnproven, so the lease's owner can
+   * ask for the removal again.
+   */
   createLease?(options: IsolationLeaseOptions): Promise<IsolationUnit>;
   /**
    * Whether this backend's units for `kind` offer the hardened `git-in` importer. The node offers
@@ -243,6 +247,31 @@ export function needsRetirement(error: unknown): boolean {
   return (
     error instanceof Error &&
     (error.message === "slot must be retired" || error.message.startsWith("slot must be retired:"))
+  );
+}
+
+/**
+ * A lease creation that failed and whose unit could not be removed. `removeUnit` tries that
+ * removal again and resolves only once the unit is proven gone. It never removes a unit that
+ * another creation made under the same lease id.
+ */
+export class UnitRemovalUnproven extends AggregateError {
+  readonly removeUnit: () => Promise<void>;
+
+  constructor(startup: unknown, removal: unknown, removeUnit: () => Promise<void>) {
+    super([startup, removal], "slot must be retired: failed lease release", { cause: removal });
+    this.removeUnit = removeUnit;
+  }
+}
+
+export function isUnitRemovalUnproven(
+  error: unknown,
+): error is Pick<UnitRemovalUnproven, "removeUnit"> {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "removeUnit" in error &&
+    typeof error.removeUnit === "function"
   );
 }
 

@@ -451,8 +451,10 @@ and closes the lease store in `finally`.
 
 A unit removal that fails is not final. While the process lives, each later sweep, and the close
 above, asks the backend again until the removal is proven; calls that arrive while an attempt runs
-share it. A proven removal clears `cleanupPending`, but a slot retired by a failed attempt stays
-retired.
+share it. That includes the unit of a creation that failed, when `createLease` rejects with
+`UnitRemovalUnproven`, as the Linux backend does after a failed start; a creation that needs its
+slot retired and offers no removal stays pending until the process ends. A proven removal clears
+`cleanupPending`, but a slot retired by a failed attempt stays retired.
 
 ## Retry and placement
 
