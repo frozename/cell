@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 
-import type { ClientContentStore } from "../src/content-store.js";
-
 import { nodeContentFiles } from "../src/content-files.js";
+import { ClientContentStore } from "../src/content-store.js";
 import { blob, type ContentFixture, contentFixture, settles } from "./content-fixture.js";
 
 // Unreferenced four-byte blobs: under a 10-byte cap the root indexes two of them at a time.
@@ -113,3 +112,16 @@ test(
   },
   { timeout: 20_000 },
 );
+
+// Kills: a deferred unlink pass whose failure on a store closed under it escapes as an unhandled
+// rejection, or that forgets the files it had not reached.
+test("a store closed under a deferred unlink pass leaves the files to the next open", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  const closeWindow = f.store.busyWindow();
+  await uploadUnreferenced(f, 20);
+  closeWindow();
+  f.store.close();
+  await Bun.sleep(50);
+  f.store = await ClientContentStore.open({ root: f.root, maxBytes: 10 });
+  expect(finished(f)).toBe(true);
+});

@@ -5,6 +5,7 @@ import { deriveContentNamespace } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
+import { setImmediate } from "node:timers/promises";
 
 import { resolveContentMaxBytes } from "./content-config.js";
 import {
@@ -82,6 +83,15 @@ function claimRoot(root: string): Database {
 /** SQLite's LIMIT for no limit. */
 const UNBOUNDED = -1;
 
+/** The most files a deferred unlink pass takes in one step before it yields to the event loop. */
+const DEFERRED_UNLINK_STEP = 64;
+
+/** A file recorded for unlinking, by its primary key. */
+interface Recorded {
+  readonly namespace: string;
+  readonly file: string;
+}
+
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
 }
@@ -129,6 +139,10 @@ export class ClientContentStore {
   private readonly files: ContentFiles;
   private readonly maxBytes: number | undefined;
   private busyWindows = 0;
+  // An unlink that stopped for a busy window left files recorded: a deferred pass takes them once
+  // no window is open. Only one pass runs at a time.
+  private deferred = false;
+  private finishing = false;
   // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
   // once at open and kept in step with every committed insert and delete.
   private indexedBytes: number;
@@ -210,24 +224,20 @@ export class ClientContentStore {
   private async recover(): Promise<void> {
     const pending = immediate(this.db, () => {
       this.db.run("DELETE FROM content_refs");
-      return this.db
-        .query<{ namespace: string; file: string }, []>(
-          "SELECT namespace, file FROM content_unlinks",
-        )
-        .all();
+      return this.db.query<Recorded, []>("SELECT namespace, file FROM content_unlinks").all();
     });
     await this.unlink(pending);
   }
 
-  // An idle unlink stops at the first file it meets while a sync apply is in its busy window; the
-  // rest stay recorded for the next collection or open.
-  private async unlink(
-    pending: readonly { namespace: string; file: string }[],
-    idle = false,
-  ): Promise<number> {
-    let unlinked = 0;
+  // An idle unlink stops at the first file it meets while a sync apply is in its busy window and
+  // resolves false; the rest stay recorded and leave once the last window has closed. A file whose
+  // removal fails stays recorded for the next collection or open.
+  private async unlink(pending: readonly Recorded[], idle = false): Promise<boolean> {
     for (const { namespace, file } of pending) {
-      if (idle && this.busyWindows > 0) break;
+      if (idle && this.busyWindows > 0) {
+        this.deferred = true;
+        return false;
+      }
       try {
         await this.files.remove(this.path(namespace, file));
       } catch {
@@ -237,9 +247,55 @@ export class ClientContentStore {
         namespace,
         file,
       ]);
-      unlinked += 1;
     }
-    return unlinked;
+    return true;
+  }
+
+  // Starts the pass that finishes deferred unlinks, unless one is running or a window is open. The
+  // pass yields before its first step, so the closer of a busy window pays for none of it.
+  private resume(): void {
+    if (!this.deferred || this.finishing || this.busyWindows > 0) return;
+    this.deferred = false;
+    this.finishing = true;
+    void this.finishDeferred().then(
+      (): void => {
+        this.finishing = false;
+        // A window that opened and closed while the pass was ending found it still running.
+        this.resume();
+      },
+      (): void => {
+        // The store closed under the pass, or its index failed. The files stay recorded for the
+        // next open or collection, and the next window to close tries again.
+        this.finishing = false;
+        this.deferred = true;
+      },
+    );
+  }
+
+  // One walk over the recorded drop files in key order, a bounded step per turn of the event loop,
+  // so a file whose removal fails is passed over instead of tried again in the same walk.
+  private async finishDeferred(): Promise<void> {
+    let after: Recorded | undefined = { namespace: "", file: "" };
+    while (after !== undefined) {
+      await setImmediate();
+      after = await this.deferredStep(after);
+    }
+  }
+
+  // The last file of a step that ran to its end; undefined once nothing is left or a window opened.
+  private async deferredStep(after: Recorded): Promise<Recorded | undefined> {
+    if (this.busyWindows > 0) {
+      this.deferred = true;
+      return undefined;
+    }
+    const step = this.db
+      .query<Recorded, [string, string, number]>(
+        `SELECT namespace, file FROM content_unlinks
+         WHERE reason = 'drop' AND (namespace, file) > (?, ?)
+         ORDER BY namespace, file LIMIT ?`,
+      )
+      .all(after.namespace, after.file, DEFERRED_UNLINK_STEP);
+    return (await this.unlink(step, true)) ? step.at(-1) : undefined;
   }
 
   private blob(namespace: string, blob: ContentBlob): BlobRow | undefined {
@@ -626,7 +682,12 @@ export class ClientContentStore {
     return data;
   }
 
-  /** Open a sync apply's busy window; the returned call closes it and is idempotent. */
+  /**
+   * Open a sync apply's busy window; the returned call closes it and is idempotent. No collection
+   * unlinks a file while a window is open. When the last window closes, the files such an unlink
+   * left recorded are removed in the background, a bounded step at a time, until none is left or
+   * a window opens again.
+   */
   busyWindow(): () => void {
     this.busyWindows += 1;
     let open = true;
@@ -634,6 +695,7 @@ export class ClientContentStore {
       if (!open) return;
       open = false;
       this.busyWindows -= 1;
+      this.resume();
     };
   }
 
@@ -641,7 +703,7 @@ export class ClientContentStore {
    * Collect as collect() does, unless a sync apply is in its busy window, in which case nothing is
    * decided and undefined is returned. The decision is synchronous, so no window opens before it;
    * a window that opens while the files are unlinked stops the unlinks, and the rest are finished
-   * by a later collection or the next open.
+   * once the last window has closed.
    */
   async collectWhenIdle(
     options: { readonly limit?: number } = {},
@@ -691,9 +753,7 @@ export class ClientContentStore {
     });
     this.indexedBytes -= sizeOf(doomed);
     const dropped = this.db
-      .query<{ namespace: string; file: string }, []>(
-        "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'",
-      )
+      .query<Recorded, []>("SELECT namespace, file FROM content_unlinks WHERE reason = 'drop'")
       .all();
     await this.unlink(dropped, idle);
     return { removed: doomed.length, bytes: sizeOf(doomed) };
