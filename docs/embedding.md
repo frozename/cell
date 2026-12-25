@@ -282,6 +282,10 @@ its only prerequisite must be the reply's `base`, which the client must already 
 of `head`. The complete tree of every new commit is checked, not only the changed paths: a protected
 path, `.gitmodules`, a submodule, a link that leaves the tree, a credential filename or credential
 content rejects the whole bundle, even if a later commit removes it or the base already held it.
+Protected names, credential filenames and link targets are compared as a case-insensitive filesystem
+would. A link is therefore also refused if a component matches an entry only after folding case or
+Unicode form, or if any directory above it holds a subdirectory or link that differs from a sibling
+only in that way.
 Commit messages are checked for credential content too. The new commits together may hold at most
 512 MiB of distinct objects.
 
