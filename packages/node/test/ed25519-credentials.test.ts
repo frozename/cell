@@ -1,7 +1,7 @@
 import type { SandboxClientClaimsV1 } from "@cell/contract";
 
 import { expect, test } from "bun:test";
-import { generateKeyPairSync, type KeyObject, sign } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
 
 import {
   type ControlCredentialKey,
@@ -231,6 +231,105 @@ test("construction accepts Ed25519 public keys only", () => {
       expect(failure).toHaveProperty(
         "message",
         "Expected Ed25519 public keys for control credentials",
+      );
+    }
+  }
+});
+
+// Curve constants, square root and encoding are those of RFC 8032, sections 5.1 to 5.1.3.
+const p = 2n ** 255n - 19n;
+const d = mod(-121665n * inverse(121666n));
+
+function mod(value: bigint): bigint {
+  return ((value % p) + p) % p;
+}
+
+function power(base: bigint, exponent: bigint): bigint {
+  let result = 1n;
+  let square = mod(base);
+  for (let rest = exponent; rest > 0n; rest >>= 1n) {
+    if ((rest & 1n) === 1n) result = mod(result * square);
+    square = mod(square * square);
+  }
+  return result;
+}
+
+function inverse(value: bigint): bigint {
+  return power(value, p - 2n);
+}
+
+function squareRoots(value: bigint): bigint[] {
+  const candidate = power(value, (p + 3n) / 8n);
+  const roots = [candidate, mod(candidate * power(2n, (p - 1n) / 4n))].filter(
+    (root) => mod(root * root - value) === 0n,
+  );
+  return [...new Set(roots.flatMap((root) => [root, mod(-root)]))];
+}
+
+type Point = { x: bigint; y: bigint };
+
+function doubled({ x, y }: Point): Point {
+  const cross = d * x * x * y * y;
+  return {
+    x: mod(2n * x * y * inverse(1n + cross)),
+    y: mod((x * x + y * y) * inverse(1n - cross)),
+  };
+}
+
+/**
+ * Orders 1 and 2 have x = 0, so y is 1 or -1. Order 4 doubles to (0, -1), so y is 0. Order 8
+ * doubles to y = 0, so x^2 = -y^2, which turns the curve equation into d*y^4 + 2*y^2 - 1 = 0.
+ */
+function smallOrderPoints(): Point[] {
+  const order8 = squareRoots(mod(1n + d)).flatMap((root) =>
+    squareRoots(mod((root - 1n) * inverse(d))),
+  );
+  return [1n, p - 1n, 0n, ...order8].flatMap((y) =>
+    squareRoots(mod((y * y - 1n) * inverse(d * y * y + 1n))).map((x) => ({ x, y })),
+  );
+}
+
+/** Both sign bits of every 255-bit integer that reduces to `y`, canonical or not. */
+function encodingsOf(y: bigint): Buffer[] {
+  return [y, y + p]
+    .filter((value) => value < 2n ** 255n)
+    .flatMap((value) => [value, value + 2n ** 255n])
+    .map((value) => Buffer.from(value.toString(16).padStart(64, "0"), "hex").reverse());
+}
+
+function publicKeyOf(raw: Uint8Array): KeyObject {
+  const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+  return createPublicKey({
+    key: Buffer.concat([spkiPrefix, raw]),
+    format: "der",
+    type: "spki",
+  });
+}
+
+// Kills: dropping the small-order check, any one entry of its list, a non-canonical encoding, or the masking of the sign bit.
+test("construction rejects every encoding of the small-order Ed25519 points", () => {
+  const points = smallOrderPoints();
+  // The cofactor is 8, so eight distinct points that [8] takes to the identity are all of them.
+  expect(new Set(points.map(({ x, y }) => `${String(x)},${String(y)}`)).size).toBe(8);
+  for (const point of points) {
+    expect(doubled(doubled(doubled(point)))).toEqual({ x: 0n, y: 1n });
+  }
+  const encodings = [...new Set(points.map(({ y }) => y))].flatMap((y) => encodingsOf(y));
+  expect(encodings).toHaveLength(14);
+
+  const { publicKey: accepted } = keyPair();
+  for (const create of [createEd25519CredentialVerifier, createEd25519CredentialDecoder]) {
+    expect(thrown(() => create([{ issuer, keyId, publicKey: accepted }]))).toBeUndefined();
+    for (const raw of encodings) {
+      const publicKey = publicKeyOf(raw);
+      expect(encode(publicKey.export({ format: "der", type: "spki" }).subarray(-32))).toBe(
+        encode(raw),
+      );
+      const failure = thrown(() => create([{ issuer, keyId, publicKey }]));
+      expect(failure).toBeInstanceOf(TypeError);
+      expect(failure).toHaveProperty(
+        "message",
+        "Expected no small-order Ed25519 public keys for control credentials",
       );
     }
   }
