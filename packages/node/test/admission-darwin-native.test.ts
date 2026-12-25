@@ -38,6 +38,7 @@ function darwinNativeOnly(extra: CatalogueClass[] = []): AdmissionCatalogue {
 const refusedKinds = ["terminal", "agent", "eval", "service", "scratch", "macos-ui"] as const;
 
 // Kills: dropping the check that the catalogue holds a class of the requested kind, after which terminal and scratch report ClassUnknown.
+// The agent, eval, service and macos-ui rows are here because ADR 0003 asks for every refused kind. The reserved-kind check refuses them as well, so they fail only when both checks go.
 test.each(refusedKinds)("darwin-native refuses %s with KindNotOffered", (kind) => {
   const refused = { ...request, kind, class: checkClass.id };
   expect(eligibility(refused, darwinNativeOnly())).toEqual({ reason: "KindNotOffered" });
@@ -56,7 +57,8 @@ test.each([checkClass, buildClass])("darwin-native still serves $kind", (offered
   );
 });
 
-// Kills: adding darwin-native to a refused kind's flavours in the kind policy, or answering a class whose flavours exceed its kind's policy with a grant or a provider failure instead of KindNotOffered.
+// Kills: adding darwin-native to terminal's or scratch's flavours in the kind policy, or answering a terminal or scratch class whose flavours exceed its kind's policy with a grant or a provider failure instead of KindNotOffered.
+// The agent, eval, service and macos-ui rows are refused three times over (reserved kind, reserved network policy, flavour), so no single mutation fails them.
 test.each(misconfigured)("a $kind class listing darwin-native is refused", async (entry) => {
   const refused = { ...request, kind: entry.kind, class: entry.id, waitMs: 0 };
   const { queue, state } = setup();
@@ -73,7 +75,8 @@ test.each(misconfigured)("a $kind class listing darwin-native is refused", async
   });
 });
 
-// Kills: dropping the flavour a kind may not use from the class and granting the request on another flavour.
+// Kills: admission dropping the flavour a kind may not use from the class and granting the request on another flavour, or adding darwin-native to terminal's or scratch's flavours in the kind policy.
+// This is the admission queue on its own. The node service narrows a class to the flavours its backends provision before admission reads it.
 test.each(["terminal", "scratch"] as const)(
   "a %s class listing darwin-native is not granted on its other flavour",
   async (kind) => {
@@ -95,3 +98,37 @@ test.each(["terminal", "scratch"] as const)(
     expect(eligibility(refused, state.catalogue)).toEqual({ reason: "KindNotOffered" });
   },
 );
+
+// The macOS layout ADR 0003 describes: check on darwin-native, terminal in the Linux guest.
+const guestTerminal: CatalogueClass = {
+  ...checkClass,
+  id: "terminal-s",
+  kind: "terminal",
+  flavours: ["linux-guest"],
+};
+
+function mixedNode(): AdmissionCatalogue {
+  return {
+    ...catalogue(),
+    classes: [checkClass, guestTerminal],
+    flavours: [darwinNative, { flavour: "linux-guest", bun: ["1.4.3"] }],
+  };
+}
+
+// Kills: matching a request against every catalogue flavour instead of the class's own, which selects terminal on darwin-native; or ignoring the explicit flavour and selecting linux-guest in its place.
+// The kind is offered here, so the reason is FlavourUnavailable (sandbox-v1 section 3.4), not KindNotOffered.
+test("a terminal class in the Linux guest is never selected on darwin-native", () => {
+  const terminal = { ...request, kind: "terminal", class: guestTerminal.id } as const;
+  expect(eligibility(terminal, mixedNode())).toEqual({
+    selectedClass: guestTerminal,
+    flavour: "linux-guest",
+  });
+  for (const requirements of [{}, { os: "darwin" }] as const) {
+    expect(
+      eligibility({ ...terminal, flavour: "darwin-native", requirements }, mixedNode()),
+    ).toEqual({ reason: "FlavourUnavailable" });
+  }
+  expect(eligibility({ ...terminal, requirements: { os: "darwin" } }, mixedNode())).toEqual({
+    reason: "FlavourUnavailable",
+  });
+});
