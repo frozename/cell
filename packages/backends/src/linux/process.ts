@@ -13,6 +13,7 @@ export interface CommandRequest {
   readonly streamsClosedMarker?: string;
   readonly metricsMarker?: string;
   readonly signal?: AbortSignal;
+  /** Kill the client if it outlives SIGTERM; `mayKill` says for which Podman commands. */
   readonly escalateKill?: boolean;
   readonly cleanupBudgetMs?: number;
   readonly afterExit?: () => Promise<void>;

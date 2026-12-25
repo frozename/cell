@@ -48,6 +48,7 @@ import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { type InvocationProbe, probeInvocationBoundary } from "./invocation-probe.js";
+import { mayKill } from "./kill-policy.js";
 import { leafTimingsFromEnv } from "./leaf-timings.js";
 import { leaseHandle } from "./lease.js";
 import { listLiveLeaseIds } from "./live-lease-ids.js";
@@ -285,6 +286,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       argv: [this.podmanPath, "--root", this.storageRoot, "--runroot", this.runRoot, ...argv],
       env: this.childEnvironment,
       timeoutMs: TIMEOUT_MS.management,
+      ...(mayKill(argv) ? { escalateKill: true } : {}),
       ...extras,
     };
   }
