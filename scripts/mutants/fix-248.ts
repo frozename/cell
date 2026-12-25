@@ -77,8 +77,6 @@ export const fix248: MutantSet = {
       replace: '> "$leaf/cgroup.procs" || true; done',
       change: "ignore a failed helper move",
       tests: CGROUP_TESTS,
-      equivalent:
-        "the verification loop rereads the cgroup of every helper that is not gone, so a live helper whose move failed fails placement there with the same exit status and writes",
     },
     {
       id: "248-09",
