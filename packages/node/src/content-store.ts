@@ -451,6 +451,9 @@ export class ClientContentStore {
     if (this.maxBytes === undefined || this.fits(size)) return;
     // An upload larger than the cap can never fit, so it examines nothing.
     if (size <= this.maxBytes) {
+      // A refused upload awaits no I/O, so without this an ingest of refused files would examine
+      // the index for every one of them in a single turn of the event loop.
+      await setImmediate();
       await this.sweep({
         limit: UNBOUNDED,
         bytes: this.indexedBytes + size - this.maxBytes,
