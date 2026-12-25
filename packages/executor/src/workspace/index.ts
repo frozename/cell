@@ -1,4 +1,10 @@
-export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
+export type {
+  ContentBlob,
+  ContentHold,
+  ContentPin,
+  ContentPlacements,
+  WorkspaceContentStore,
+} from "./content.js";
 export type { InspectedEntry } from "./inspection.js";
 export { paxMilliseconds } from "./mtime.js";
 export { calculatePlan } from "./plan.js";
@@ -12,8 +18,10 @@ export type {
 export {
   type ArchiveEntry,
   type ArchiveReader,
+  type ContentSource,
   type LeaseState,
   type PrepareWorkspacePublication,
+  type SuppliedContent,
   SyncLeaseInvalid,
   SyncQuota,
   SyncReject,

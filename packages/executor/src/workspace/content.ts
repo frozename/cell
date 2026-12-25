@@ -16,8 +16,22 @@ export interface ContentPin {
   readonly held: ReadonlySet<string>;
   /** Bytes of a held blob. The store verifies them against the digest before returning. */
   read(sha256: string): Promise<Uint8Array>;
+  /**
+   * The store's own file holding a held blob, for an applier that can clone it instead of writing
+   * the bytes; undefined, or absent, when the store does not offer its files. Asked only after
+   * read() verified the blob, while the pin still holds it.
+   */
+  source?(sha256: string): string | undefined;
   /** Idempotent. */
   release(): void;
+}
+
+/** How the supplied files of one apply reached the workspace. */
+export interface ContentPlacements {
+  /** Placed by sharing the store file's extents. */
+  readonly reflink: number;
+  /** Placed by writing their verified bytes. */
+  readonly copy: number;
 }
 
 /** Blobs an ingest stored, held against collection until release. */
@@ -45,6 +59,11 @@ export interface WorkspaceContentStore {
    * collection never starts while any window is open.
    */
   busy(): () => void;
+  /**
+   * Told how the supplied files of a published apply were placed. Called only for an apply whose
+   * pin offered store files, so a store that offers none is never told anything.
+   */
+  placed?(placements: ContentPlacements): void;
 }
 
 type FileEntry = Extract<ManifestEntry, { type: "file" }>;

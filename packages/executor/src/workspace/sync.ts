@@ -34,7 +34,13 @@ import {
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 
-export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
+export type {
+  ContentBlob,
+  ContentHold,
+  ContentPin,
+  ContentPlacements,
+  WorkspaceContentStore,
+} from "./content.js";
 export {
   SyncLeaseInvalid,
   SyncPreempted,
@@ -46,8 +52,10 @@ export { validateDesiredManifest } from "./sync-input.js";
 export type {
   ArchiveEntry,
   ArchiveReader,
+  ContentSource,
   LeaseState,
   PrepareWorkspacePublication,
+  SuppliedContent,
   WorkspaceApplier,
   WorkspacePublisher,
 } from "./sync-types.js";
