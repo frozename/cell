@@ -66,7 +66,7 @@ Audit rounds have produced the fixes below. Audit reports are not part of this r
 
 These tests are individual tests, each tied to the change it ships with. They show that the described bound is enforced. For #211 this record also notes a local targeted check: eight mutants of the poll-memo logic were killed by `packages/node/test/admission-poll-memo.test.ts` on Bun 1.4.3 at test commit `2d34ae3`, and that file is identical in the merged tree. It was a local run of those eight mutants only, not a full mutation pass, and it is not a run on a target host. They are not the mutation pass over the fix code as a whole: that pass, and a separate partial controller check across #209 to #212, are recorded under [Mutation pass over fix code](#mutation-pass-over-fix-code).
 
-The adversarial cases and the criterion for each are defined in [adversarial-workloads.md](adversarial-workloads.md). A skipped, timed-out or unobservable case is not containment evidence, and the hosted CI run cannot exercise `disk-fill`.
+The adversarial cases and the criterion for each are defined in [adversarial-workloads.md](adversarial-workloads.md). A skipped, timed-out or unobservable case is not containment evidence. Since #243 the Ubuntu CI job provisions a quota filesystem and requires every case, `disk-fill` included; what a green run shows is stated under [Limits of the evidence](#limits-of-the-evidence).
 
 ## Threat model
 
@@ -84,7 +84,7 @@ The threat model is the one in [SECURITY.md](../../SECURITY.md#threat-model). In
 - The evidence is for the Linux rootless Podman backend only.
 - Configuration checks show that a setting was requested or inspected. They do not show that a workload was contained.
 - Pure criteria tests show how observations are judged. They are not observations.
-- Hosted CI cannot provision a project quota, so it cannot supply `disk-fill` evidence. A passing hosted run covers the other four cases at most.
+- The Ubuntu CI job provisions a sparse loopback XFS filesystem with enforced project quota, hands its slots to the real-Podman suite and sets `CELL_REQUIRE_ADVERSARIAL_ALL=1` (see the [workflow](../../.github/workflows/check.yml) and the [test that pins it](../../test/check-ci.test.ts)). A green Ubuntu run is therefore `disk-fill` and slot-quota evidence for that CI runner's kernel, loopback XFS setup and Podman build only. It is not target-host evidence, and [Target-host results](#target-host-results) stay empty until an operator run.
 - A pass reflects one revision, one host configuration and one run. It does not carry over to other hosts, kernels or images.
 - Adversarial workloads are bounded samples. Passing them does not show that no escape exists.
 
@@ -97,7 +97,7 @@ The following is open. Items come from the "Not claimed yet" list in [SECURITY.m
 - General workspace confinement, cross-lease confinement and credential absence across all inputs and mounts.
 - Hard byte and inode caps on every workspace, and on dependency fills.
 - Independent stop proof across all teardown races and failure paths.
-- A complete, exercised `disk-fill` result, which depends on operator-provisioned quota.
+- A complete, exercised `disk-fill` result on a target host, which depends on operator-provisioned quota. The Ubuntu CI run exercises the case on its own runner only.
 - Open dispositions in the merged reviews, listed under [Merged reviews](#merged-reviews).
 - The final fix round, and the final mutation pass over fix code. The pass below ran locally and, for its one Linux-only mutant, on Ubuntu 24.04 with rootless Podman, not on a target host.
 - Any result for a target host. None is recorded.
