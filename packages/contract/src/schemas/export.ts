@@ -1,8 +1,9 @@
 import { z } from "zod";
 
-import { regularFilePath, sortedPaths, unmanagedSourcePath } from "./data-plane.js";
+import { regularFilePath, sortedPaths } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
 import { NonnegativeInt, PositiveInt, unique } from "./kinds-and-classes.js";
+import { unmanagedSourcePath } from "./path-text.js";
 
 // Sandbox contract v1 §10 (draft, not in force). The verbs live in their own closed enum because
 // DataPlaneVerbSchema is closed at v1: no signed exec claim can carry a draft verb until #168 and

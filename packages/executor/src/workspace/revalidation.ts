@@ -9,6 +9,7 @@ import type {
 
 import { isVisibleSegment } from "../prepare/members.js";
 import { classifyInspection } from "./inspection.js";
+import { refusedLink } from "./link-walk.js";
 
 /** One row reported by the no-follow revalidation walk of a retained workspace tree. */
 export type RevalidationRow =
@@ -59,57 +60,14 @@ function setuidRow(rows: readonly RevalidationRow[]): WorkspaceRevalidation | un
   return undefined;
 }
 
-// Bounded like the kernel's own symlink limit: a chain this long, or a loop, taints.
-const MAX_LINK_HOPS = 40;
-
-type LinkWalk = {
-  readonly links: ReadonlyMap<string, string>;
-  readonly isProtected: (component: string) => boolean;
-  hops: number;
-};
-
-/** Apply one link component to `resolved` in place; false when the walk must taint. */
-function stepLink(resolved: string[], part: string, walk: LinkWalk): boolean {
-  if (part === "" || part === ".") return true;
-  if (part === "..") return resolved.pop() !== undefined;
-  if (walk.isProtected(part)) return false;
-  resolved.push(part);
-  const at = resolved.join("/");
-  const next = walk.links.get(at);
-  if (next === undefined) return true;
-  walk.hops += 1;
-  if (walk.hops > MAX_LINK_HOPS) return false;
-  const target = resolveLink(at, next, walk);
-  if (target === undefined) return false;
-  resolved.splice(0, resolved.length, ...target);
-  return true;
-}
-
-/**
- * Resolve `link`, read at `path`, against the tree's own symlinks; undefined
- * when it leaves the root, crosses a protected component or does not settle
- * within MAX_LINK_HOPS. The helper never resolves a link on disk, so this walk
- * uses only the reported rows: a chain such as `d -> .` and `e -> d/..` is
- * followed through `d` exactly as the kernel would.
- */
-function resolveLink(path: string, link: string, walk: LinkWalk): string[] | undefined {
-  if (link === "" || link.startsWith("/")) return undefined;
-  const resolved = path.split("/").slice(0, -1);
-  for (const part of link.split("/")) if (!stepLink(resolved, part, walk)) return undefined;
-  return resolved;
-}
-
 function escapingRow(
   rows: readonly RevalidationRow[],
   isProtected: (component: string) => boolean,
 ): WorkspaceRevalidation | undefined {
   const links = new Map<string, string>();
   for (const row of rows) if (row.type === "symlink") links.set(row.path, row.link);
-  for (const [path, link] of links) {
-    if (resolveLink(path, link, { links, isProtected, hops: 0 }) === undefined)
-      return tainted("escaping-symlink", path);
-  }
-  return undefined;
+  const path = refusedLink(links, isProtected);
+  return path === undefined ? undefined : tainted("escaping-symlink", path);
 }
 
 function validManagedView(view: string): boolean {

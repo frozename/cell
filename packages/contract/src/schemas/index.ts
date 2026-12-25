@@ -38,5 +38,6 @@ export {
   ToolchainsSchema,
 } from "./kinds-and-classes.js";
 export * from "./node-service.js";
+export { unmanagedSourcePath, workspacePath } from "./path-text.js";
 export { OpaqueCursor } from "./text.js";
 export * from "./verbs.js";

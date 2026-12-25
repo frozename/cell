@@ -3,6 +3,7 @@ import {
   ManifestEntrySchema,
   parseWorkspaceInspection,
   SyncPlanResponseSchema,
+  workspacePath,
 } from "@cell/contract";
 
 import { SyncReject } from "./sync-errors.js";
@@ -40,8 +41,14 @@ function validShape(value: unknown): value is InspectedEntry {
   );
 }
 
+// The path's grammar is already checked, so only its lengths can be refused here.
+function withinPathLimits(path: string): boolean {
+  return workspacePath.safeParse(path).success;
+}
+
 function convert(entry: InspectedEntry): ManifestEntry | undefined {
-  if (entry.type === "other") return undefined;
+  // An entry nested past the path limits cannot be described by a manifest, only removed.
+  if (entry.type === "other" || !withinPathLimits(entry.path)) return undefined;
   // Section 4.2 compares retained metadata; inherited directory setgid is tolerated.
   if (entry.type === "file" && (entry.mode & 0o7000) !== 0) return undefined;
   if (entry.type === "directory" && (entry.mode & 0o5000) !== 0) return undefined;
@@ -71,9 +78,18 @@ function convert(entry: InspectedEntry): ManifestEntry | undefined {
   return ManifestEntrySchema.safeParse(link).success ? link : undefined;
 }
 
-function validateStaleParents(entries: readonly ManifestEntry[], stale: readonly string[]): void {
+function validateStaleParents(
+  entries: readonly ManifestEntry[],
+  stale: readonly string[],
+  raw: readonly InspectedEntry[],
+): void {
+  // The inspector descends into a directory past the path limits, unlike one whose mode alone
+  // makes it stale, so entries below it are reported and removed with it.
+  const overlong = raw.filter(
+    (entry) => entry.type === "directory" && !withinPathLimits(entry.path),
+  );
   const directories = new Set(
-    entries.filter((entry) => entry.type === "directory").map((entry) => entry.path),
+    [...entries.filter((entry) => entry.type === "directory"), ...overlong].map(({ path }) => path),
   );
   for (const path of stale) {
     const slash = path.lastIndexOf("/");
@@ -99,9 +115,9 @@ export function classifyInspection(raw: readonly InspectedEntry[]): {
   if (parseWorkspaceInspection(entries) === undefined) {
     stale.push(...entries.filter((entry) => entry.type === "symlink").map((entry) => entry.path));
     entries = entries.filter((entry) => entry.type !== "symlink");
+    if (parseWorkspaceInspection(entries) === undefined) throw new SyncReject();
   }
-  if (parseWorkspaceInspection(entries) === undefined) throw new SyncReject();
-  validateStaleParents(entries, stale);
+  validateStaleParents(entries, stale, raw);
   stale.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
   if (!SyncPlanResponseSchema.safeParse({ planId: "inspection", need: [], remove: stale }).success)
     throw new SyncReject();

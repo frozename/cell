@@ -10,6 +10,14 @@ import {
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
+import { confinedLink, confinedLinks } from "./link-resolution.js";
+import {
+  isPathText,
+  linkTarget,
+  observedPath,
+  unmanagedSourcePath,
+  workspacePath,
+} from "./path-text.js";
 import { Identifier, OpaqueCursor } from "./text.js";
 import { type DataPlaneVerb, DataPlaneVerbSchema } from "./verbs.js";
 
@@ -39,33 +47,6 @@ const transferBytes = NonnegativeInt.max(536870912);
 const maxInlineBytes = 1048576;
 const nonnegative = z.number().nonnegative();
 
-function isPathText(value: string): boolean {
-  return !value.includes("\0") && !/[\uD800-\uDFFF]/u.test(value);
-}
-
-function isPosixText(value: string): boolean {
-  return !value.includes("\\") && isPathText(value);
-}
-
-function isComponent(component: string): boolean {
-  return component !== "" && component !== "." && component !== "..";
-}
-
-function isSourceComponent(component: string): boolean {
-  const folded = component.toLowerCase();
-  return folded !== ".git" && folded !== "node_modules";
-}
-
-export function unmanagedSourcePath(value: string): boolean {
-  return value.split("/").every(isSourceComponent);
-}
-
-export const workspacePath = z
-  .string()
-  .refine(
-    (value) => isPosixText(value) && value.split("/").every(isComponent),
-    "Expected a workspace-relative path",
-  );
 const directoryBase = z.union([z.literal("."), workspacePath]);
 
 function compareBytes(left: Uint8Array, right: Uint8Array): number {
@@ -146,84 +127,6 @@ export const EntryMetadataSchema = z.strictObject({
   mode: permissionMask,
 });
 
-function stepLink(resolved: string[], component: string): boolean {
-  if (component === "" || !isPosixText(component) || !isSourceComponent(component)) {
-    return false;
-  }
-  if (component === "..") {
-    return resolved.pop() !== undefined;
-  }
-  if (component !== ".") {
-    resolved.push(component);
-  }
-  return true;
-}
-
-function nextLink(
-  components: ArrayIterator<string>,
-  resolved: string[],
-  symlinks: ReadonlyMap<string, string>,
-): { path: string; target: string } | false | undefined {
-  for (const component of components) {
-    if (!stepLink(resolved, component)) {
-      return false;
-    }
-    if (!isComponent(component)) {
-      continue;
-    }
-    const path = resolved.join("/");
-    const target = symlinks.get(path);
-    if (target !== undefined) {
-      return { path, target };
-    }
-  }
-  return undefined;
-}
-
-function linkFrame(
-  path: string,
-  target: string,
-): { path: string; components: ArrayIterator<string> } {
-  return { path, components: target.split("/").values() };
-}
-
-function followLink(
-  path: string,
-  target: string,
-  symlinks: ReadonlyMap<string, string>,
-  completed: Map<string, readonly string[]>,
-): boolean {
-  // Use an explicit stack so a valid chain is not limited by the JavaScript call stack.
-  const active = new Set([path]);
-  const stack = [linkFrame(path, target)];
-  let resolved = path.split("/").slice(0, -1);
-  for (let frame = stack.at(-1); frame !== undefined; frame = stack.at(-1)) {
-    const next = nextLink(frame.components, resolved, symlinks);
-    if (next === false) {
-      return false;
-    }
-    if (next === undefined) {
-      completed.set(frame.path, resolved);
-      resolved = [...resolved];
-      active.delete(frame.path);
-      stack.pop();
-      continue;
-    }
-    if (active.has(next.path)) {
-      return false;
-    }
-    const cached = completed.get(next.path);
-    if (cached !== undefined) {
-      resolved = [...cached];
-      continue;
-    }
-    resolved.pop();
-    active.add(next.path);
-    stack.push(linkFrame(next.path, next.target));
-  }
-  return true;
-}
-
 export const regularFilePath = workspacePath.refine(
   (path) => !isDeniedFileBasename(path),
   "Denied regular filename",
@@ -236,7 +139,7 @@ const directoryEntry = EntryMetadataSchema.extend({
 const symlinkEntry = EntryMetadataSchema.extend({
   type: z.literal("symlink"),
   size: z.literal(0),
-  link: z.string(),
+  link: linkTarget,
 });
 const manifestEntry = z.discriminatedUnion("type", [
   observedFile.extend({ path: regularFilePath }),
@@ -244,9 +147,8 @@ const manifestEntry = z.discriminatedUnion("type", [
   symlinkEntry,
 ]);
 
-const noSymlinks: ReadonlyMap<string, string> = new Map();
 export const ManifestEntrySchema = manifestEntry.refine(
-  (entry) => entry.type !== "symlink" || followLink(entry.path, entry.link, noSymlinks, new Map()),
+  (entry) => entry.type !== "symlink" || confinedLink(entry.path, entry.link),
   "Unsafe symlink target",
 );
 
@@ -264,21 +166,21 @@ function validManifest(entries: readonly z.infer<typeof ManifestEntrySchema>[]):
 }
 
 function confinedManifestLinks(entries: readonly z.infer<typeof manifestEntry>[]): boolean {
-  const symlinks = new Map(
-    entries.flatMap((entry) => (entry.type === "symlink" ? [[entry.path, entry.link]] : [])),
+  return confinedLinks(
+    new Map(
+      entries.flatMap((entry) => (entry.type === "symlink" ? [[entry.path, entry.link]] : [])),
+    ),
   );
-  const completed = new Map<string, readonly string[]>();
-  for (const [path, target] of symlinks) {
-    if (!completed.has(path) && !followLink(path, target, symlinks, completed)) {
-      return false;
-    }
-  }
-  return true;
 }
 
+// Links are resolved only in a tree whose every path has its parents.
+const treeShape = {
+  error: "Expected unique source paths with directory parents",
+  abort: true,
+};
 const workspaceInspection = z
   .array(z.discriminatedUnion("type", [observedFile, directoryEntry, symlinkEntry]))
-  .refine(validManifest, "Expected unique source paths with directory parents")
+  .refine(validManifest, treeShape)
   .refine(confinedManifestLinks, "Unsafe symlink target");
 
 /** Inspections may include stale denied regular files so planning can remove them. */
@@ -291,7 +193,7 @@ export const SyncPlanRequestSchema = request(
   z.strictObject({
     manifest: z
       .array(manifestEntry)
-      .refine(validManifest, "Expected unique source paths with directory parents")
+      .refine(validManifest, treeShape)
       // The full manifest validates every regular entry, including the final file reached by a link.
       .refine(confinedManifestLinks, "Unsafe symlink target"),
   }),
@@ -302,13 +204,15 @@ export function parseSyncPlanWireArgs(
 ): z.infer<typeof syncPlanWireArgs> | undefined {
   return syncPlanWireArgs.safeParse(value).data;
 }
-const sourcePaths = z
-  .array(workspacePath.refine(unmanagedSourcePath, "Managed path"))
-  .refine(sortedPaths, "Expected UTF-8 byte order");
+const sourcePaths = (path: typeof workspacePath): z.ZodArray<typeof workspacePath> =>
+  z
+    .array(path.refine(unmanagedSourcePath, "Managed path"))
+    .refine(sortedPaths, "Expected UTF-8 byte order");
 export const SyncPlanResponseSchema = z.strictObject({
   planId: Identifier,
-  need: sourcePaths,
-  remove: sourcePaths,
+  need: sourcePaths(workspacePath),
+  // Names retained entries, which a process in the workspace can nest past the path limit.
+  remove: sourcePaths(observedPath),
 });
 const syncApplyWireArgs = z.strictObject({
   planId: Identifier,
@@ -423,7 +327,7 @@ export const SyncOutRequestSchema = request(
   z.strictObject({ since: GitOidSchema }),
 );
 export const WriteBackRefusalSchema = z.strictObject({
-  path: workspacePath.optional(),
+  path: observedPath.optional(),
   reason: z.enum(["denied-path", "unsafe-entry", "secret-content"]),
 });
 const base = GitOidSchema;
@@ -474,7 +378,7 @@ export const FsResponseSchema = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal(["list", "glob"]),
-    paths: z.array(workspacePath).refine(sortedPaths, "Expected UTF-8 byte order"),
+    paths: z.array(observedPath).refine(sortedPaths, "Expected UTF-8 byte order"),
   }),
 ]);
 
