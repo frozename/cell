@@ -53,6 +53,7 @@ const paused: Partial<CommandResult> = {
 /** Records the boundary calls a lifecycle makes in the shared event log. */
 class RecordingBoundary extends InvocationBoundary {
   stopOutcome: () => Promise<void> = () => Promise.resolve();
+  fenceOutcome: () => Promise<void> = () => Promise.resolve();
   private readonly log: string[];
 
   constructor(log: string[]) {
@@ -64,9 +65,9 @@ class RecordingBoundary extends InvocationBoundary {
     this.log.push(`invalidate ${container}`);
   }
 
-  override fence(): Promise<void> {
+  override async fence(): Promise<void> {
     this.log.push("fence");
-    return Promise.resolve();
+    await this.fenceOutcome();
   }
 
   override clearAfterReap(): Promise<void> {
@@ -405,15 +406,79 @@ test("a dependency detach cancels invocations and forgets the old scratch proof"
   expect(f.retired.size).toBe(0);
 });
 
-// Kills: aborting the client of a whole-unit invocation, whose stop the reap proves instead.
-test("a reap leaves a whole-unit invocation's client to the unit stop", async () => {
-  const f = fixture();
-  await started(f, "check");
-  const client = new AbortController();
-  register(f, "check", { ...invocation(f, { wasLaunched: true, state: "launched" }), client });
-  await f.lifecycle.reap(leaseId);
-  expect(client.signal.aborted).toBe(false);
-});
+// Kills: restarting a whole-unit lease while an exec client is still running, or without aborting
+// the client first, which lets it start its workload in the restarted unit.
+test.each(["check", "build"] as const)(
+  "a %s unit restarts only after its aborted exec client has exited",
+  async (kind) => {
+    const f = fixture();
+    await started(f, kind);
+    const client = new AbortController();
+    const exit = Promise.withResolvers<number>();
+    register(f, "exec", {
+      ...invocation(f, { wasLaunched: true, state: "launched" }),
+      client,
+      clientExit: exit.promise,
+    });
+    const before = f.log.length;
+    const reaping = f.lifecycle.reap(leaseId);
+    await Bun.sleep(100);
+    expect(client.signal.aborted).toBe(true);
+    expect(f.log.slice(before)).toEqual([`invalidate ${unit}`, "fence", "stop"]);
+    expect(f.invocations.get(leaseId)?.get("exec")?.cleaned).toBeUndefined();
+    exit.resolve(143);
+    await reaping;
+    expect(f.log.slice(before + 3)).toEqual(["clear", "start", "scratch"]);
+    expect(f.invocations.get(leaseId)?.get("exec")?.cleaned).toBe(true);
+  },
+);
+
+// Kills: reporting a check or build workload as stopped, or restarting its unit, while an exec
+// client cannot be shown to have exited.
+test.each(["check", "build"] as const)(
+  "a %s lease whose exec client does not exit is retired with its unit stopped",
+  async (kind) => {
+    const f = fixture();
+    await started(f, kind);
+    const entry = register(f, "exec", {
+      ...invocation(f, { wasLaunched: true, state: "launched" }),
+      clientExit: new Promise<number>(() => undefined),
+    });
+    const before = f.log.length;
+    const reaping = f.lifecycle.provenCleanup(leaseId, () => f.lifecycle.reap(leaseId));
+    expect(await rejectionReason(reaping)).toContain(
+      "slot must be retired: command cleanup could not be proven: invocation clients did not exit",
+    );
+    expect(f.log.slice(before)).toEqual([`invalidate ${unit}`, "fence", "stop"]);
+    expect(f.invocations.get(leaseId)?.get("exec")).toBe(entry);
+    expect(entry.cleaned).toBeUndefined();
+    expect(f.retired).toEqual(new Set([leaseId]));
+  },
+  10_000,
+);
+
+// Kills: giving up a release before the container removal when a placement write has not settled,
+// reporting that release as proven, or forgetting the lease so a second release cannot finish it.
+test.each(["terminal", "scratch"] as const)(
+  "a %s release removes the container although placement writes have not settled",
+  async (kind) => {
+    const f = fixture();
+    await started(f, kind);
+    f.boundary.fenceOutcome = (): Promise<void> =>
+      Promise.reject(new Error("invocation placement did not settle"));
+    const before = f.log.length;
+    expect(await rejectionReason(f.lifecycle.release(leaseId))).toContain(
+      "slot must be retired: command cleanup could not be proven: invocation placement did not",
+    );
+    expect(f.log.slice(before)).toEqual([`invalidate ${unit}`, "fence", "rm", "volume remove"]);
+    expect(f.retired).toEqual(new Set([leaseId]));
+    expect(f.lifecycle.currentGeneration(leaseId)).toBeDefined();
+    f.boundary.fenceOutcome = (): Promise<void> => Promise.resolve();
+    expect(await rejectionReason(f.lifecycle.release(leaseId))).toBe("resolved");
+    expect(f.log.at(-1)).toBe("clear");
+    expect(f.lifecycle.currentGeneration(leaseId)).toBeUndefined();
+  },
+);
 
 // Kills: a reap for a caller that no longer owns the lease, or one that does not cancel pending
 // invocations, fence them, wait for exec clients or clear leaves between stop and start.
