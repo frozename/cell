@@ -108,3 +108,34 @@ test("an over-cap upload tries a bounded run of earlier recorded files and the n
   expect(new Set(tried).size).toBe(20);
   expect(tried).toHaveLength(20);
 });
+
+// Kills: a bounded examination that stops at the end of the index instead of starting over, so the
+// blobs before the remembered position are never examined again.
+test("a bounded examination starts over at the end of the index", async () => {
+  await using f = await contentFixture();
+  await f.store.upload("client-a", "check", alpha, alpha.data, holder("alpha"));
+  await f.store.upload("client-a", "check", bravo, bravo.data);
+  expect(await f.store.collectWhenIdle({ limit: 2, scan: 2 })).toEqual({
+    removed: 1,
+    bytes: bravo.size,
+  });
+  f.store.release("client-a", "check", "alpha");
+  expect(await f.store.collectWhenIdle({ limit: 2, scan: 2 })).toEqual({
+    removed: 1,
+    bytes: alpha.size,
+  });
+});
+
+// Kills: examining the index for an upload larger than the cap, which can never fit, so each such
+// upload pays an examination and moves the position the next one starts from.
+test("an upload larger than the cap examines nothing", async () => {
+  await using f = await contentFixture({}, { maxBytes: 1100 });
+  const [oldest] = await seedIndex(f, 1100, 1);
+  if (oldest === undefined) throw new Error("seeded blobs");
+  const large = blob("x".repeat(1101));
+  expect(await refusal(f.store.upload("client-a", "check", large, large.data))).toMatchObject({
+    code: "store-full",
+  });
+  expect(await f.store.collectWhenIdle({ limit: 1, scan: 1 })).toEqual({ removed: 1, bytes: 1 });
+  expect(f.store.findMissing("client-a", "check", [oldest])).toEqual([oldest]);
+});
