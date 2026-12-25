@@ -11,7 +11,7 @@ some of them; the other timings quoted below come from constants in the code.
 A `check` or `build` exec ends with a whole-unit reap, on the critical path of the exec response:
 
 - `needsWholeUnit` (`packages/executor/src/exec/core.ts`) is true for `check` and `build`. For
-  these kinds `LinuxLifecycle.usesInvocationGate` (`container.ts`) is false, so the exec runs
+  these kinds `ContainerLifecycle.usesInvocationGate` (`container.ts`) is false, so the exec runs
   without the exec wrapper and without a per-invocation cgroup leaf.
 - An exec that arrives through the node is supervised by `runStructuredExec` (`core.ts`). For these
   kinds it calls `unit.kill()` however the exec ended (`killOnEnd`, or `watchCancellation` on a
@@ -19,7 +19,7 @@ A `check` or `build` exec ends with a whole-unit reap, on the critical path of t
   reap. An exec run directly on the backend (`spawnIn`, `spawnInStream`) reaches the same reap
   through `stopExecution`, called from `afterExit` and on any failure or abort after launch. Both
   run `reap` inside `provenCleanup`; a reap failure retires the lease and fails the exec.
-- `LinuxLifecycle.reap` (`container.ts`) runs under the per-lease teardown queue
+- `ContainerLifecycle.reap` (`container.ts`) runs under the per-lease teardown queue
   (`teardown.ts`). It cancels invocations and any workspace batch, then `restartUnit`: fence
   invocation leaves, `podman stop --time 0` (2 s bound), clear stopped-unit cgroup leaves,
   `podman start` (5 s bound). Between the stop and the clearing, `restartUnit` also waits for exec
@@ -196,7 +196,7 @@ fallback 1 and 2 in 3.1.
 
 Upper bound of the gain: the part of today's reap that is on the response path, which is the stop
 and the start. The scratch proof is not part of it, because it already runs after the response
-(`LinuxLifecycle.reap`, `container.ts`). The code bounds the reap at 2 s for stop, 5 s for start
+(`ContainerLifecycle.reap`, `container.ts`). The code bounds the reap at 2 s for stop, 5 s for start
 and 10 s for the scratch check, but those are deadlines, not typical times.
 
 The CI harness (`test/e2e/harness.ts`) reports `execOverheadS` as exec verb time minus child time,
