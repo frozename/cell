@@ -82,3 +82,36 @@ test("an ingest over the cap collects only as many unreferenced bytes as it need
   expect(f.table("content_blobs")).toHaveLength(3);
   expect(f.blobFiles()).toHaveLength(3);
 });
+
+// Kills: collecting before knowing whether collection can make room, so an upload larger than the
+// cap empties every other client's unreferenced blobs and is refused anyway.
+test("an ingest larger than the cap is refused without collecting anything", async () => {
+  await using f = await contentFixture({}, { maxBytes: 20 });
+  for (const entry of [alpha, bravo, chars]) {
+    await f.store.upload("client-b", "check", entry, entry.data);
+  }
+  const large = blob("a blob larger than the whole cap");
+  expect(await refusal(f.store.upload("client-a", "check", large, large.data))).toMatchObject({
+    code: "store-full",
+  });
+  expect(f.store.findMissing("client-b", "check", [alpha, bravo, chars])).toEqual([]);
+  expect(f.blobFiles()).toHaveLength(3);
+});
+
+// Kills: collecting when even every unreferenced blob together would not make room, so a refused
+// ingest still drops the cache the cap had room for.
+test("an ingest that collection cannot make room for keeps the unreferenced blobs", async () => {
+  await using f = await contentFixture({}, { maxBytes: 15 });
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  await f.store.upload("client-a", "check", bravo, bravo.data, holder("bravo"));
+  await f.store.upload("client-a", "check", chars, chars.data, holder("chars"));
+  const pair = blob("delta-echo");
+  expect(
+    await refusal(f.store.upload("client-a", "check", pair, pair.data, holder("pair"))),
+  ).toMatchObject({ code: "store-full" });
+  expect(f.store.findMissing("client-a", "check", [alpha, bravo, chars, pair])).toEqual([
+    { sha256: pair.sha256, size: pair.size },
+  ]);
+  expect(f.blobFiles()).toHaveLength(3);
+  expect(f.table("content_unlinks")).toEqual([]);
+});
