@@ -403,6 +403,7 @@ packages/<package>/package.json
 packages/<package>/README.md (where tracked)
 packages/<package>/src/
 packages/contract/fixtures/sandbox-v1/exit-table.json
+packages/backends/fixtures/seccomp/{check-build.json,terminal.json,NOTICE,LICENSE.Apache-2.0}
 ```
 
 The five packages are `@cell/backends`, `@cell/contract`, `@cell/executor`, `@cell/node`, and

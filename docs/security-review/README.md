@@ -91,7 +91,7 @@ The threat model is the one in [SECURITY.md](../../SECURITY.md#threat-model). In
 
 The following is open. Items come from the "Not claimed yet" list in [SECURITY.md](../../SECURITY.md#not-claimed-yet) and from this record's own gaps.
 
-- Per-kind seccomp or a verified default profile.
+- The seccomp profile of a default deployment (the shipped per-kind profiles are opt-in), the `runsc` runtime, and a profile for the `git-in` importer container.
 - In-lease privilege-gain attempts, and resource enforcement under saturation for PIDs, memory and CPU beyond the adversarial cases.
 - General workspace confinement, cross-lease confinement and credential absence across all inputs and mounts.
 - Hard byte and inode caps on every workspace, and on dependency fills.

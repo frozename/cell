@@ -203,7 +203,7 @@ To check that a vendored snapshot matches the cell commit it records, and how fa
 
 To see what a pin change would bring in, compare two commits with `bun scripts/snapshot-impact.ts compare <base-sha> <head-sha> [--json]`. It classifies each changed snapshot path by package and impact level; see [Comparing two snapshots](./docs/embedding.md#comparing-two-snapshots). The level does not show whether the contract changed; [Checking the contract effect](./docs/embedding.md#checking-the-contract-effect) lists the read-only checks.
 
-The snapshot contains `cell-snapshot.json` (schema `cell-snapshot/v1`), `verify-snapshot.ts`, `LICENSE`, `images/Containerfile`, the runtime packages `@cell/backends`, `@cell/contract`, `@cell/executor`, `@cell/node`, and `@cell/sdk`, plus `packages/contract/fixtures/sandbox-v1/exit-table.json`. It excludes `@cell/conformance`. Consumers pin Bun 1.4.3 and `zod` exactly 4.6.6.
+The snapshot contains `cell-snapshot.json` (schema `cell-snapshot/v1`), `verify-snapshot.ts`, `LICENSE`, `images/Containerfile`, the runtime packages `@cell/backends`, `@cell/contract`, `@cell/executor`, `@cell/node`, and `@cell/sdk`, plus `packages/contract/fixtures/sandbox-v1/exit-table.json` and the Linux backend's seccomp profiles with their licence and notice under `packages/backends/fixtures/seccomp/`. It excludes `@cell/conformance`. Consumers pin Bun 1.4.3 and `zod` exactly 4.6.6.
 
 The sandbox image in `images/Containerfile` is based on digest-pinned `oven/bun:1.4.3`, installs `ca-certificates` and `git`, and runs as `USER 1000:1000`.
 
@@ -279,7 +279,7 @@ These items are planned, not built:
 - **Control client for offer, list, and events (#132).**
 - **Behavioural conformance suite (#121).**
 - **Per-lease disk and inode quota (#76).**
-- **Per-kind seccomp profile (#81).**
+- **gVisor (`runsc`) overhead measurement, and seccomp profiles on by default (#81).** The per-kind profiles and the runtime option are built and opt-in.
 - **Operator guide (#120).**
 - **Automatic class selection (#135).**
 - **Hermetic check-result cache (#134).**

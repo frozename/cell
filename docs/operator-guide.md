@@ -172,6 +172,27 @@ Each import holds its bundle and up to `maxExpandedBytes` plus 16 MiB of importe
 
 To turn the import off again, drain the node until no terminal or scratch lease is active, set `gitIn` back to `off` (or omit it) and `gitImport` back to `false`, and restart. Terminal and scratch classes are then no longer offered, and no unit offers an importer.
 
+## Seccomp profiles and the OCI runtime
+
+By default a Linux unit runs under the seccomp profile and the OCI runtime that the host's Podman defaults select, and the backend probe checks neither. Two Linux backend options change that. Both are off by default, and with both unset the Podman commands the backend runs are the same as before the options existed.
+
+`seccompProfiles: true` creates every unit under a profile that the backend ships: `check-build` for check and build leases, for the probe unit and for dependency fetch units, and `terminal` for terminal and scratch leases. Each profile is the default profile of containers/common 0.57.4, which is the one Podman 4.9 applies on Ubuntu 24.04, resolved for a unit that holds no capability, with these further denials:
+
+- `keyctl`, `add_key` and `request_key` fail with `EPERM`. No lease workload uses the kernel keyring, and keys are kernel state that the unit's memory, PID and storage limits do not bound.
+- `unshare` and `clone` fail with `EPERM` when they ask for a new user namespace, and `setns` fails with `EPERM`. Inside a new user namespace a process holds every capability over the namespaces it creates next, which reopens kernel interfaces that the unit's empty capability set keeps closed. `clone3` fails with `ENOSYS`, because a filter cannot read its flags; the C library then falls back to `clone`.
+- In `check-build` only, `ptrace`, `process_vm_readv` and `process_vm_writev` fail with `EPERM`. A check or build that traces a process, for example with `strace`, a debugger or LeakSanitizer, fails under this profile. Run it on a terminal lease, or leave the option off.
+
+The backend writes the profiles to `<state root>/seccomp/` under names that include a digest of their content, and puts back a missing or altered file before each unit create and each probe. With the option on, the probe fails unless Podman recorded exactly that profile for the probe unit and a process inside the unit reports seccomp filter mode. The profile JSON, the baseline, and the notice that lists every change are in [`packages/backends/fixtures/seccomp`](../packages/backends/fixtures/seccomp/NOTICE).
+
+`ociRuntime` names the runtime Podman creates units with: `"crun"` or `"runsc"`. It is a runtime name that the host's `containers.conf` resolves, never a path, and any other value fails backend construction. Unset, Podman uses the host's default runtime. With it set, the probe fails unless Podman reports that runtime for the probe unit.
+
+- `crun` is the runtime the backend is built and tested on.
+- `runsc` (gVisor) is accepted only after proof. The backend creates no lease unit and no fetch unit under it until a probe in the same process has passed with its own unit created under `runsc`, and it stops creating them again when a later probe fails. Its overhead has not been measured, the repository's CI does not run it, and whether gVisor applies an OCI seccomp profile depends on gVisor's own configuration. Keep production on the host default or on `crun` until that measurement exists.
+
+The `git-in` importer's short-lived container is not covered by either option and keeps the host's defaults.
+
+Either option applies to units created after it is set. To turn one on or off, drain the node, change the option and restart, so that no lease runs under the previous setting. The files under `<state root>/seccomp/` are not read once the option is off and can be removed.
+
 ## Upgrade
 
 1. Drain: start no new work on the old build. Have the operator drain the node (or restart it with `initialDraining`) and let running leases finish or expire. Check `health()`, which reports `draining` once the drain has taken effect, and the snapshot.
