@@ -39,8 +39,13 @@ function emulateSpecialModes(fs: WorkspaceFilesystem, setgidTree: boolean): void
   };
 }
 
-export function portableDependencyFilesystem(): WorkspaceFilesystem {
-  const fs = portableWorkspaceFilesystem();
+/**
+ * `fs` is the filesystem whose refusals are overridden. A test passes its own, with the rename
+ * hooked, to act between two steps of the override.
+ */
+export function portableDependencyFilesystem(
+  fs: WorkspaceFilesystem = portableWorkspaceFilesystem(),
+): WorkspaceFilesystem {
   const [, , action, staging] = Bun.argv;
   emulateSpecialModes(
     fs,
@@ -58,17 +63,23 @@ export function portableDependencyFilesystem(): WorkspaceFilesystem {
       const fd = fs.childDirectory(parent, name);
       if (fd === undefined) {
         // A concurrent discard moved the entry after the refusal. Asking again gets the answer
-        // podman unshare gets at once, a missing entry, instead of the refusal that went stale.
-        move(parent, name, destination, leaf);
+        // podman unshare gets at once, instead of the refusal that went stale: a missing entry,
+        // or the move of a read-only entry published at the name since. Only the override can
+        // make that move, so the bare rename here would fail it with a second refusal.
+        fs.moveEntry(parent, name, destination, leaf);
         return;
       }
       // Unlike podman unshare, this fixture has no DAC override for a read-only source directory.
       const previousMode = fstatSync(fd).mode & 0o7777;
+      // A mode that already has the write bit needs no change. On a published entry that bit is
+      // a concurrent discard's, which clears it after its own move: restoring a mode read inside
+      // that window would put the bit back on the tree in trash after the other cleared it.
+      const readOnly = (previousMode & 0o200) === 0;
       try {
-        fchmodSync(fd, previousMode | 0o200);
+        if (readOnly) fchmodSync(fd, previousMode | 0o200);
         move(parent, name, destination, leaf);
       } finally {
-        fchmodSync(fd, previousMode);
+        if (readOnly) fchmodSync(fd, previousMode);
         fs.closeFd(fd);
       }
     }

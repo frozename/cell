@@ -1,12 +1,13 @@
 import type { DependencyFetcher, LinuxDependencyRetention } from "@cell/backends";
 import type { DependencyPreparer, FillOutcome } from "@cell/executor";
 
-import { beforeAll, expect } from "bun:test";
+import { beforeAll, expect, spyOn } from "bun:test";
 import { chmod, lstat, mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
+import { DependencyCache } from "#linux-dependency-cache";
 
 import { inputs, registry, signal, tuple } from "../linux/dependency-fixtures.js";
 import { image, limits, podman, root, workspaceRoot } from "./backend-fixture.js";
@@ -132,10 +133,9 @@ async function fill(
   return result;
 }
 
-function claimFor(
-  cacheKey: string,
-  result: Extract<FillOutcome, { ok: true }>,
-): Parameters<LinuxDependencyRetention["remove"]>[0] {
+type Claim = Parameters<LinuxDependencyRetention["remove"]>[0];
+
+function claimFor(cacheKey: string, result: Extract<FillOutcome, { ok: true }>): Claim {
   if (result.publication === undefined) throw new Error("Expected a retention publication");
   return {
     ...tuple,
@@ -156,6 +156,77 @@ async function exists(path: string): Promise<boolean> {
     () => false,
   );
 }
+
+/** The inode of each tree in trash: a move to trash keeps it, so it names the generation. */
+async function trashedInodes(state: Retained): Promise<bigint[]> {
+  const trash = join(state.cacheRoot, "trash");
+  return await Promise.all(
+    (await readdir(trash)).map(
+      async (name) => (await lstat(join(trash, name), { bigint: true })).ino,
+    ),
+  );
+}
+
+interface InPlaceRace {
+  readonly outcomes: PromiseSettledResult<"removed" | "unknown">[];
+  /** Collectors that found the entry in place and ran the helper's discard on it. */
+  readonly discards: number;
+  /** What trash held once both discards had ended and before either collector removed from it. */
+  readonly trashed: bigint[];
+}
+
+/**
+ * Races two restarted collectors on one claim without timing. Each discard is held until both
+ * collectors have found the entry in place, so both helpers start on an entry that is still
+ * there. Each collector is held again until both discards have ended, and trash is read then,
+ * before either removes from it.
+ */
+async function raceInPlace(state: Retained, claim: Claim): Promise<InPlaceRace> {
+  const discard = Reflect.get(DependencyCache.prototype, "discard");
+  const started = Promise.withResolvers<undefined>();
+  const ended = Promise.withResolvers<bigint[]>();
+  let discards = 0;
+  let finished = 0;
+  let trashed: Promise<bigint[]> | undefined;
+  const readTrash = (): void => {
+    trashed ??= trashedInodes(state);
+    ended.resolve(trashed);
+  };
+  const spy = spyOn(DependencyCache.prototype, "discard").mockImplementation(async function (
+    this: DependencyCache,
+    ...args: Parameters<DependencyCache["discard"]>
+  ): Promise<void> {
+    discards += 1;
+    if (discards === 2) started.resolve(undefined);
+    await started.promise;
+    try {
+      await discard.apply(this, args);
+    } finally {
+      finished += 1;
+      if (finished === 2) readTrash();
+    }
+    await ended.promise;
+  });
+  const collect = async (): Promise<"removed" | "unknown"> => {
+    try {
+      return await restarted(state).remove(claim);
+    } finally {
+      // A collector that ends without a discard fails the round; it must not hold the other.
+      started.resolve(undefined);
+      readTrash();
+    }
+  };
+  try {
+    const outcomes = await Promise.allSettled([collect(), collect()]);
+    return { outcomes, discards, trashed: await ended.promise };
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+// The holds fix what each collector has seen, not which helper's rename the kernel takes first,
+// so the round repeats to meet both orders.
+const inPlaceRounds = 20;
 
 beforeAll(async () => {
   if (!ready) return;
@@ -184,6 +255,28 @@ test("concurrent restarted collectors remove a generation already moved to trash
     expect(await exists(entry(state, cacheKey))).toBe(false);
     expect(await readdir(join(state.cacheRoot, "trash"))).toEqual([]);
     expect(await restarted(state).remove(claim)).toBe("removed");
+  });
+}, 120_000);
+
+// Kills: failing or reporting unknown for the collector whose in-place discard lost the rename to the other's, moving a tree to trash for each discard, or leaving the generation in place or in trash once both report it removed.
+test("concurrent restarted collectors discard a generation still in place exactly once", async () => {
+  await withRetained("in-place", async (state) => {
+    const dependencies = await preparer(state, "retention-in-place");
+    for (let round = 0; round < inPlaceRounds; round += 1) {
+      const cacheKey = `${"4".repeat(62)}${String(round).padStart(2, "0")}`;
+      const result = await fill(dependencies, cacheKey);
+      const { ino } = await lstat(entry(state, cacheKey), { bigint: true });
+      expect(await raceInPlace(state, claimFor(cacheKey, result))).toEqual({
+        outcomes: [
+          { status: "fulfilled", value: "removed" },
+          { status: "fulfilled", value: "removed" },
+        ],
+        discards: 2,
+        trashed: [ino],
+      });
+      expect(await exists(entry(state, cacheKey))).toBe(false);
+      expect(await readdir(join(state.cacheRoot, "trash"))).toEqual([]);
+    }
   });
 }, 120_000);
 
