@@ -7,12 +7,14 @@ import { randomBytes } from "node:crypto";
 import type { ControlUnitLease, ControlUnits } from "../control-plane/types.js";
 import type { StoredLease } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
+import type { NodeCheckCache } from "./check-cache.js";
 import type { NodeServiceDependencies } from "./types.js";
 import type { WorkspaceAdoptEvent } from "./workspace-adopt.js";
 
 import { type LeaseContentStore, leaseContentStore } from "../content-lease.js";
 import { isCredentialValue } from "../credentials.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
+import { leaseCheckCache } from "./check-cache.js";
 import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
 
 /** `start` has already proven the backend provisions workspaces; this narrows the type only. */
@@ -66,6 +68,7 @@ export class RuntimeRegistry {
   private readonly workspaceReuse: WorkspaceReuse;
   private readonly observeStop: ObserveStop;
   private readonly onWorkspaceAdopt: (event: WorkspaceAdoptEvent) => void;
+  private readonly checkCache: NodeCheckCache | undefined;
 
   constructor(
     deps: NodeServiceDependencies,
@@ -75,6 +78,7 @@ export class RuntimeRegistry {
     workspaceReuse: WorkspaceReuse,
     observeStop: ObserveStop = (): void => undefined,
     onWorkspaceAdopt: (event: WorkspaceAdoptEvent) => void = (): void => undefined,
+    checkCache?: NodeCheckCache,
   ) {
     this.deps = deps;
     this.store = store;
@@ -83,6 +87,7 @@ export class RuntimeRegistry {
     this.workspaceReuse = workspaceReuse;
     this.observeStop = observeStop;
     this.onWorkspaceAdopt = onWorkspaceAdopt;
+    this.checkCache = checkCache;
     this.publish = createWorkspacePublisher(store);
   }
 
@@ -167,6 +172,7 @@ export class RuntimeRegistry {
           prepareNetwork: this.prepareNetwork(flavour, classId),
         },
         ...(content === undefined ? {} : { content }),
+        ...leaseCheckCache(this.deps, this.checkCache, lease, options?.image),
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
         beforeUnitReplacement: this.store.markUnitReplacement.bind(this.store, leaseId),

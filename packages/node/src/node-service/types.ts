@@ -100,6 +100,17 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
    * a hardened importer; without one the verb stays unimplemented.
    */
   readonly gitIn?: "off" | "on";
+  /**
+   * Shadow run of the in-memory check-result cache, default off. Every check still runs; one whose
+   * inputs match an earlier pass is compared with it and counted in `snapshot().checkCache`. The
+   * limits are positive integers and bound one cache shared by the node's check leases. No cached
+   * result is ever served.
+   */
+  readonly checkCache?: {
+    readonly mode: "shadow";
+    readonly maxEntries: number;
+    readonly maxBytes: number;
+  };
   /** Monotonic milliseconds for exec timings; defaults to `performance.now`. Tests inject it. */
   readonly monotonicMs?: () => number;
 } & Pick<

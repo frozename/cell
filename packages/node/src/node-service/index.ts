@@ -2,6 +2,7 @@ import type { AdmissionCatalogue } from "../admission-catalogue.js";
 import type { ControlPlaneDependencies } from "../control-plane/types.js";
 import type { ExecTimingSink } from "../data-plane/exec-timeline.js";
 import type { DataPlaneDependencies } from "../data-plane/types.js";
+import type { NodeCheckCache } from "./check-cache.js";
 import type { ExecTimingsMode, NodeService, NodeServiceDependencies } from "./types.js";
 
 import { scheduleContentCollection } from "../content-collection.js";
@@ -14,6 +15,7 @@ import { LeaseStore } from "../lease-store.js";
 import { invalidConfiguration } from "../node-service-error.js";
 import { resolveLeaseRetentionDays } from "../retention.js";
 import { Activities } from "./activities.js";
+import { parseCheckCache } from "./check-cache.js";
 import { createHandlers } from "./handlers.js";
 import { createHealth, type NodeHealth, provisionableBackend } from "./health.js";
 import { createLeaseStoreAdapter } from "./lease-store-adapter.js";
@@ -97,9 +99,15 @@ function openObservedStore(
   observations: ReturnType<typeof createObservations>;
   stateOpened: () => void;
   store: LeaseStore;
+  checkCache: NodeCheckCache | undefined;
 } {
+  const cache = parseCheckCache(deps.checkCache);
   // Rejects an invalid mode before the store opens; the data plane reads it again for its sink.
-  const observations = createObservations(parseExecTimings(deps.execTimings) !== "off");
+  const observations = createObservations(
+    parseExecTimings(deps.execTimings) !== "off",
+    cache !== undefined,
+  );
+  const checkCache = cache && { cache, onShadow: observations.recordShadow.bind(observations) };
   const logger = createNodeLogger(
     deps.node,
     deps.onLog?.bind(deps),
@@ -110,7 +118,7 @@ function openObservedStore(
   const store = new LeaseStore(deps.databasePath, now, undefined, (event) => {
     logger.event(event);
   });
-  return { logger, observations, stateOpened, store };
+  return { logger, observations, stateOpened, store, checkCache };
 }
 
 function countOrphanUnits(
@@ -280,7 +288,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
   const admission = serviceAdmission(deps, parseGitIn(deps.gitIn));
   const now = deps.epochSeconds ?? currentEpochSeconds;
   const { createSettleS, inventoryTimeoutMs } = inventoryLimits(deps);
-  const { logger, observations, stateOpened, store } = openObservedStore(deps, now);
+  const { logger, observations, stateOpened, store, checkCache } = openObservedStore(deps, now);
   try {
     stateOpened();
     const inventory = unitInventory(deps, store, now, createSettleS, inventoryTimeoutMs);
@@ -305,6 +313,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       (event) => {
         logger.workspaceAdopt(event, now());
       },
+      checkCache,
     );
     const controlDeps = { ...deps, admission, units: registry.units };
     const {
