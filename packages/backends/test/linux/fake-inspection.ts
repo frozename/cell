@@ -11,6 +11,7 @@ export type BadInspection =
   | "readonly"
   | "runtime"
   | "seccomp-absent"
+  | "seccomp-extra"
   | "seccomp-other"
   | "security-opt-substring"
   | "tmpfs-option"
@@ -113,7 +114,9 @@ function fakeInspection(
         Privileged: false,
         SecurityOpt: [
           bad === "security-opt-substring" ? "prefix-no-new-privileges" : "no-new-privileges",
-          ...(bad === "seccomp-other" ? ["seccomp=/elsewhere/profile.json"] : []),
+          ...(bad === "seccomp-other" || bad === "seccomp-extra"
+            ? ["seccomp=/elsewhere/profile.json"]
+            : []),
           ...(bad === "seccomp-absent" || bad === "seccomp-other" ? [] : [CREATED_SECCOMP]),
         ],
         ReadonlyRootfs: bad !== "readonly",

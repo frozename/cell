@@ -1,7 +1,7 @@
 import type { OciRuntime } from "@cell/backends";
 
 import { BackendConfigError } from "@cell/backends";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getuid } from "node:process";
@@ -138,6 +138,63 @@ test("runsc creates no lease unit until the probe has passed with it", async () 
   }
 });
 
+// Kills: a first create the runsc gate refused being undone as if it had run: the refusal runs no
+// command, so removing the unit and its volumes after it removes what was never created; or a
+// lease that the refusal leaves unable to create its unit once a probe has passed.
+test("a lazy lease the runsc gate refuses runs no podman command and stays usable", async () => {
+  const uid = getuid?.() ?? 0;
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      ociRuntime: "runsc",
+      lazyLeaseContainer: true,
+      identityProvider: () => ({ uid, gid: 2000 }),
+    },
+  });
+  try {
+    const { unit } = await openLease(state, "held");
+    const before = await fakeCalls(state.callLog);
+    expect(await rejectionReason(state.backend.startUnit("held"))).toContain(UNPROVEN);
+    expect(await fakeCalls(state.callLog)).toEqual(before);
+    expect(await state.backend.probe()).toMatchObject({ available: true });
+    await state.backend.startUnit("held");
+    const created = (await fakeCalls(state.argvLog)).filter(
+      (argv) => verb(argv) === "create" && argv.includes("cell-held"),
+    );
+    expect(created.map((argv) => argv.slice(0, 5))).toEqual([
+      ["--runtime", "runsc", "create", "--name", "cell-held"],
+    ]);
+    await unit.cleanup();
+  } finally {
+    await cleanup(state.root);
+  }
+}, 30_000);
+
+const GATE_CLOSED =
+  "OCI runtime runsc: the backend probe failed, so no unit is created under it until a probe passes";
+
+// Kills: a probe failure that closes the runsc gate without a word, so that units refused after
+// it leave nothing in the log that says which event closed it; the same line from every failed
+// probe while the gate is already closed; or the line under a runtime that has no gate.
+test.each([
+  ["runsc", 1],
+  ["crun", 0],
+] as const)("a failed probe under %s logs that the gate closed %d time(s)", async (name, times) => {
+  // workspaceSync makes the fake remove the probe workspace, so that a second probe can run.
+  const state = await harness({ workspaceSync: true, dependencyOptions: { ociRuntime: name } });
+  const errors = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    expect((await state.backend.probe()).available).toBe(true);
+    expect(errors.mock.calls.filter(([message]) => message === GATE_CLOSED)).toHaveLength(0);
+    await writeFile(join(state.root, "dependency-create-fail"), "");
+    expect((await state.backend.probe()).available).toBe(false);
+    expect((await state.backend.probe()).available).toBe(false);
+    expect(errors.mock.calls.filter(([message]) => message === GATE_CLOSED)).toHaveLength(times);
+  } finally {
+    errors.mockRestore();
+    await cleanup(state.root);
+  }
+});
+
 /**
  * The podman commands one failed dependency fill runs, and its fetch unit's create argv with the
  * fixture's own directories and the fill's random names replaced, so two fixtures compare.
@@ -250,6 +307,35 @@ test("runsc creates no fetch unit until the probe has passed with it", async () 
     expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject(refused);
     expect(await fetchCreates(state.argvLog)).toEqual(underRunsc);
   } finally {
+    await cleanup(state.root);
+    await cleanup(control);
+  }
+}, 30_000);
+
+// Kills: a fill the runsc gate refused that leaves no trace: its outcome is the same bare
+// "unavailable" as a registry fault, so the log line is all that names the gate.
+test("a fill the runsc gate refuses logs the refusal", async () => {
+  const uid = getuid?.() ?? 0;
+  const control = await mkdtemp("/tmp/cfu-");
+  const state = await dependencyHarness({
+    dependencyOptions: {
+      dependencyFetchControlRoot: control,
+      ociRuntime: "runsc",
+      lazyLeaseContainer: true,
+      identityProvider: () => ({ uid, gid: 2000 }),
+    },
+  });
+  const errors = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const { dependencies } = await openLease(state);
+    await dependencies.suspend();
+    expect(await dependencies.fill(tuple, inputs, signal)).toMatchObject({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(errors.mock.calls).toContainEqual([`dependency fetch unit not created: ${UNPROVEN}`]);
+  } finally {
+    errors.mockRestore();
     await cleanup(state.root);
     await cleanup(control);
   }

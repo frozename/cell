@@ -40,8 +40,8 @@ test("the probe creates its unit with the runtime and the check-build profile", 
 });
 
 // Kills: a probe that passes when Podman did not record the profile on its unit, recorded
-// another one, or the kernel reports no filter in force inside it; or when the unit runs under
-// a runtime other than the configured one.
+// another one, recorded a second one beside it, or the kernel reports no filter in force inside
+// it; or when the unit runs under a runtime other than the configured one.
 test.each([
   [
     "no seccomp option",
@@ -52,6 +52,11 @@ test.each([
     "another seccomp profile",
     { badInspection: "seccomp-other" },
     "probe seccomp profile: observed another profile, expected the shipped check-build profile",
+  ],
+  [
+    "a second seccomp profile",
+    { badInspection: "seccomp-extra" },
+    "probe seccomp profile: observed more than one profile, expected the shipped check-build profile",
   ],
   ["no seccomp filter", { seccompMode: 0 }, "probe seccomp mode: observed 0, expected 2"],
   ["strict seccomp", { seccompMode: 1 }, "probe seccomp mode: observed 1, expected 2"],
@@ -74,6 +79,7 @@ test.each([
 test.each([
   { badInspection: "seccomp-absent" },
   { badInspection: "seccomp-other" },
+  { badInspection: "seccomp-extra" },
   { badInspection: "runtime" },
   { seccompMode: 0 },
 ] as const)("with no engine option the probe still accepts a unit with %p", async (settings) => {
