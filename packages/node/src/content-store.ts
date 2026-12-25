@@ -88,6 +88,12 @@ function claimRoot(root: string): Database {
 const ROOM_SCAN = 1024;
 const ROOM_SCAN_BYTES = 1024;
 
+/**
+ * After the files of the blobs it evicted, an upload making room tries at most this many files
+ * recorded earlier, so files whose removal keeps failing cost each upload a bounded retry.
+ */
+const ROOM_BACKLOG = 16;
+
 /** The most files a deferred unlink pass takes in one step before it yields to the event loop. */
 const DEFERRED_UNLINK_STEP = 64;
 
@@ -96,6 +102,9 @@ interface Recorded {
   readonly namespace: string;
   readonly file: string;
 }
+
+/** Before every recorded file in key order. */
+const FIRST: Recorded = { namespace: "", file: "" };
 
 function transient(kind: string): ContentHolder {
   return { holder: `${kind}:${randomBytes(12).toString("hex")}`, scope: "" };
@@ -115,6 +124,11 @@ interface SweepBounds {
   readonly enough?: boolean;
   /** Leave the unlinks recorded while a sync apply is in its busy window. */
   readonly idle?: boolean;
+  /**
+   * After its own files, the sweep tries at most this many files recorded earlier. Without it, a
+   * sweep with a limit tries what its own files left of the limit, and one without tries them all.
+   */
+  readonly backlog?: number;
 }
 
 function collectionBound(bound: number | undefined): void {
@@ -155,6 +169,9 @@ export class ClientContentStore {
   // The row key of the last blob a scan-bounded sweep examined. The next one starts after it, so
   // blobs that are held are passed over once a turn of the index, not once a sweep.
   private examined = 0;
+  // The last earlier recorded file a bounded sweep tried. The next one starts after it, so files
+  // whose removal keeps failing cannot take every attempt from the ones recorded behind them.
+  private tried = FIRST;
   // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
   // once at open and kept in step with every committed insert and delete.
   private indexedBytes: number;
@@ -287,7 +304,7 @@ export class ClientContentStore {
   // One walk over the recorded drop files in key order, a bounded step per turn of the event loop,
   // so a file whose removal fails is passed over instead of tried again in the same walk.
   private async finishDeferred(): Promise<void> {
-    let after: Recorded | undefined = { namespace: "", file: "" };
+    let after: Recorded | undefined = FIRST;
     while (after !== undefined) {
       await setImmediate();
       after = await this.deferredStep(after);
@@ -300,14 +317,29 @@ export class ClientContentStore {
       this.deferred = true;
       return undefined;
     }
-    const step = this.db
+    const step = this.recorded(after, DEFERRED_UNLINK_STEP);
+    return (await this.unlink(step, true)) ? step.at(-1) : undefined;
+  }
+
+  // At most `count` files recorded for dropping, in key order after the given one.
+  private recorded(after: Recorded, count: number): Recorded[] {
+    return this.db
       .query<Recorded, [string, string, number]>(
         `SELECT namespace, file FROM content_unlinks
          WHERE reason = 'drop' AND (namespace, file) > (?, ?)
          ORDER BY namespace, file LIMIT ?`,
       )
-      .all(after.namespace, after.file, DEFERRED_UNLINK_STEP);
-    return (await this.unlink(step, true)) ? step.at(-1) : undefined;
+      .all(after.namespace, after.file, count);
+  }
+
+  // The earlier recorded files a sweep tries after its own. A bounded read continues after the
+  // last file the previous one tried and starts over once it has reached the end.
+  private earlier(count: number): Recorded[] {
+    if (count === UNBOUNDED) return this.recorded(FIRST, UNBOUNDED);
+    if (count <= 0) return [];
+    const rows = this.recorded(this.tried, count);
+    this.tried = rows.length < count ? FIRST : (rows.at(-1) ?? FIRST);
+    return rows;
   }
 
   private blob(namespace: string, blob: ContentBlob): BlobRow | undefined {
@@ -460,6 +492,7 @@ export class ClientContentStore {
         scan: ROOM_SCAN + Math.ceil(size / ROOM_SCAN_BYTES),
         enough: true,
         idle: true,
+        backlog: ROOM_BACKLOG,
       });
     }
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
@@ -758,13 +791,8 @@ export class ClientContentStore {
   // Unindex unreferenced blobs within the bounds and unlink their files, then files recorded for
   // dropping earlier. A sweep with a limit unlinks at most that many files in all, its own first,
   // so a backlog of recorded files never makes one bounded pass larger than its limit.
-  private async sweep({
-    limit,
-    bytes,
-    scan,
-    enough,
-    idle,
-  }: SweepBounds): Promise<ContentCollection> {
+  private async sweep(bounds: SweepBounds): Promise<ContentCollection> {
+    const { limit, bytes, scan, enough, idle } = bounds;
     const doomed = immediate(this.db, () => {
       const walk = walkUnreferenced(this.db, scan === undefined ? 0 : this.examined, {
         limit,
@@ -786,12 +814,8 @@ export class ClientContentStore {
     this.indexedBytes -= sizeOf(doomed);
     const collected = { removed: doomed.length, bytes: sizeOf(doomed) };
     if (!(await this.unlink(doomed, idle))) return collected;
-    const earlier = this.db
-      .query<Recorded, [number]>(
-        "SELECT namespace, file FROM content_unlinks WHERE reason = 'drop' LIMIT ?",
-      )
-      .all(limit === UNBOUNDED ? UNBOUNDED : limit - doomed.length);
-    await this.unlink(earlier, idle);
+    const left = limit === UNBOUNDED ? UNBOUNDED : limit - doomed.length;
+    await this.unlink(this.earlier(bounds.backlog ?? left), idle);
     return collected;
   }
 }
