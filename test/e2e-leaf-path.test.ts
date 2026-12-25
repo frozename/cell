@@ -66,6 +66,38 @@ test("only complete leaf lines parse, and the capture lets other stderr through"
   }
 });
 
+/** What a stderr writer installed after the backend was built receives from one terminal exec. */
+async function lateWriterLines(value: string): Promise<string[]> {
+  const child = Bun.spawn(
+    [process.execPath, join(ROOT, "packages/backends/test/linux/leaf-timings-child.ts")],
+    { env: { ...process.env, CELL_LEAF_TIMINGS: value }, stdout: "pipe", stderr: "pipe" },
+  );
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  const lines: unknown = JSON.parse(stdout);
+  return Array.isArray(lines) ? lines.map(String) : [];
+}
+
+// Kills: a backend that binds stderr when it is built, so a capture installed later misses its
+// lines; one that does not read CELL_LEAF_TIMINGS by itself, or times while it is unset; or a line
+// the backend writes that the scenario does not parse.
+test("the capture takes the line of a backend that read the variable itself", async () => {
+  expect(await lateWriterLines("")).toEqual([]);
+  const lines = await lateWriterLines("1");
+  expect(lines).toHaveLength(1);
+  const capture = captureLeafTimings();
+  try {
+    for (const written of lines) console.error(written);
+    expect(capture.timings).toMatchObject([{ outcome: "reclaimed" }]);
+  } finally {
+    capture.restore();
+  }
+}, 60_000);
+
 /** The fake backend, recording what each lease was and which stops the caller asked for. */
 function recordedBackend(onKill: () => void): {
   readonly backend: IsolationBackend;

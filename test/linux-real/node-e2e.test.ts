@@ -509,6 +509,12 @@ test("one exec per lease publishes the leaf path beside the whole-unit reap", as
   cleanups.push(() => podmanCommand(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", own]));
   try {
     for (const path of ["workspaces", "dependencies"]) await mkdir(join(own, path));
+    // Installed before the backend exists, so no line it writes can go around it.
+    const capture = captureLeafTimings();
+    cleanups.push(() => {
+      capture.restore();
+      return Promise.resolve();
+    });
     const [linux] = backendsForPlatform("linux", {
       root,
       workspaceRoot: join(own, "workspaces"),
@@ -523,11 +529,6 @@ test("one exec per lease publishes the leaf path beside the whole-unit reap", as
     if (linux === undefined) throw new Error("Missing Linux backend");
     // The probe decides whether terminal execs run behind the gate.
     expect(await linux.probe()).toMatchObject({ available: true });
-    const capture = captureLeafTimings();
-    cleanups.push(() => {
-      capture.restore();
-      return Promise.resolve();
-    });
     const timed = readEnv("CELL_LEAF_TIMINGS") !== undefined;
     const rounds: LeafRound[] = [];
     for (let index = 0; index < leafRounds; index++)

@@ -57,9 +57,10 @@ export class LeafTimer {
   }
 
   /**
-   * Records how long the start gate held the placed root: from the root's start to this call. The
-   * uptime is read beside the invocation, not awaited by it, and an unreadable one leaves the
-   * figure out of the line.
+   * Records the time from the root's start until its placement was verified, which is this call. The
+   * gate opens earlier, as soon as the root has moved, so this is an upper bound of the gate's hold
+   * and its end can overlap the payload's run. The uptime is read beside the invocation, not awaited
+   * by it, and an unreadable one leaves the figure out of the line.
    */
   placed({ startTime }: ExecRoot): void {
     const placedAt = this.clock();
@@ -98,10 +99,15 @@ export interface LeafTimings {
   readonly begin: () => LeafTimer;
 }
 
+// Looks stderr's writer up for each line: a harness may replace it after the backend was built.
+function writeStderr(line: string): void {
+  console.error(line);
+}
+
 /** Undefined unless CELL_LEAF_TIMINGS is set, so an unmeasured invocation carries no timer. */
 export function leafTimingsFromEnv(
   source?: EnvSource,
-  write: Write = console.error,
+  write: Write = writeStderr,
   { clock = (): number => performance.now(), uptimeS = hostUptimeS }: LeafTimingSources = {},
 ): LeafTimings | undefined {
   if (readEnv("CELL_LEAF_TIMINGS", source) === undefined) return undefined;
