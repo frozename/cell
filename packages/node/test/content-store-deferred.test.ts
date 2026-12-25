@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { nodeContentFiles } from "../src/content-files.js";
 import { ClientContentStore } from "../src/content-store.js";
@@ -119,11 +119,39 @@ test("a store closed under a deferred unlink pass leaves the files to the next o
   await using f = await contentFixture({}, { maxBytes: 10 });
   const closeWindow = f.store.busyWindow();
   await uploadUnreferenced(f, 20);
-  closeWindow();
-  f.store.close();
-  await Bun.sleep(50);
+  const log = spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    closeWindow();
+    f.store.close();
+    await Bun.sleep(50);
+  } finally {
+    log.mockRestore();
+  }
   f.store = await ClientContentStore.open({ root: f.root, maxBytes: 10 });
   expect(finished(f)).toBe(true);
+});
+
+// Kills: a failed deferred unlink pass that leaves no trace, or one that logs the error, whose
+// message can carry store-root paths.
+test("a failed deferred unlink pass logs a fixed line and nothing of the error", async () => {
+  await using f = await contentFixture({}, { maxBytes: 10 });
+  const closeWindow = f.store.busyWindow();
+  await uploadUnreferenced(f, 5);
+  const logged = Promise.withResolvers<undefined>();
+  const log = spyOn(console, "error").mockImplementation(() => {
+    logged.resolve(undefined);
+  });
+  try {
+    closeWindow();
+    f.store.close();
+    expect(
+      await Promise.race([logged.promise, Bun.sleep(2000).then(() => "silent")]),
+    ).toBeUndefined();
+    expect(log.mock.calls).toEqual([["Content store unlink pass failed"]]);
+  } finally {
+    log.mockRestore();
+  }
+  f.store = await ClientContentStore.open({ root: f.root, maxBytes: 10 });
 });
 
 // Kills: running the first step of the deferred pass inside the call that closes the window, which
