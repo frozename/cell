@@ -258,7 +258,7 @@ over this outcome and returns only `rc`.
 into the client repository. Nothing in the SDK calls it, and the node does not serve `sync-out` yet.
 
 ```ts
-const result = await applyWriteBack({ git, root, leaseId, response, body, fs });
+const result = await applyWriteBack({ git, root, leaseId, response, body, fs, signal });
 ```
 
 Pass the reply line parsed with `SyncOutResponseSchema` and every byte that followed it. `git` and
@@ -286,24 +286,57 @@ Protected names, credential filenames and link targets are compared as a case-in
 would. The first two are compared as NTFS would too, without trailing dots or spaces and without a
 `:` stream suffix. A link is therefore also refused if a component matches an entry only after
 folding case or Unicode form, or if any directory above it holds a subdirectory or link that differs
-from a sibling only in that way. Commit messages are checked for credential content too. The new
-commits together may hold at most 512 MiB of distinct objects.
+from a sibling only in that way. Commit messages are checked for credential content too.
 
-The pack is measured before Git imports it. It may hold at most 1,000,000 objects. The inflated
-streams, the objects that its deltas produce, and the client's own objects that its deltas name as
-bases may each add up to at most 512 MiB. A chain of deltas may be at most 250 deep; Git writes 50 by
-default, so a node must not raise `pack.depth` above 250. A pack over a limit is `rejected` as
-`oversized` and none of its objects is stored.
+Except for the depth of a chain, each limit below covers the whole bundle, not one tree or one
+commit. It is checked while the work is counted, before more is kept, and a bundle over a limit is
+`rejected` as `oversized`. The first five apply before Git imports the pack, so none of its objects
+is stored.
+
+| Limit                                                                | Value     |
+| -------------------------------------------------------------------- | --------- |
+| Objects in the pack                                                  | 1,000,000 |
+| Inflated streams of the pack                                         | 512 MiB   |
+| Objects of the pack once its deltas are applied                      | 512 MiB   |
+| Deltas in one chain                                                  | 250       |
+| The client's own objects that deltas name as bases                   | 256 MiB   |
+| Commits between `base` and `head`                                    | 100,000   |
+| Distinct commits, trees and blobs of the new commits' complete trees | 1,000,000 |
+| Bytes of those objects                                               | 512 MiB   |
+| Bytes of the distinct trees among them                               | 64 MiB    |
+| Entries of those trees                                               | 1,000,000 |
+| Bytes of the distinct link targets                                   | 16 MiB    |
+| Steps to resolve links                                               | 4,194,304 |
+
+In addition, the tree of any one commit may expand to at most 1,000,000 files and directories and
+512 MiB of files, a path may hold 4096 bytes, a link target 4096 bytes, and a link may pass through
+40 links. A step is one entry of a tree on a link's path, one directory above it, one component of a
+target or 64 bytes of one.
+
+An ordinary repository stays far below these limits. An unusually large one meets the tree entries
+first: a directory with many entries is counted again in every commit that changes it, so 20 commits
+that each change a directory of 50,000 files reach the limit. If names average more than about 39
+bytes, the bytes of the trees run out before their entries. Next come the 512 MiB of distinct
+objects, because the files of `base` count too, and the 256 MiB of bases, if many large files
+change. Git writes delta chains of 50 by default, so a node must not raise `pack.depth` above 250.
+
+At all limits together the call is estimated to need about 2 GB in the client process, besides
+`body`. The memory of the Git processes it starts is not counted in that.
 
 A delta may name its base by object only if the client holds that object, at the size the delta
 declares, and the pack does not hold it too. Git writes thin bundles this way. The client adds those
-bases to the pack itself before the import.
+bases to the pack itself before the import, after checking the checksum of the pack it received.
+
+The limits bound the work of a call, not its time. Pass `signal`, for example
+`AbortSignal.timeout(ms)`, to set a deadline: an abort kills the running Git command, and the call
+throws the signal's reason without creating a ref. It takes effect while Git runs, not while the
+client itself is parsing or scanning, and no longer once the ref is being created.
 
 The scratch `git-patch` format is not supported and is `rejected`. Objects of a bundle that fails
 after import can stay in the object store, unreferenced, until Git prunes them. If the import itself
 fails, Git can leave its temporary file, `objects/pack/tmp_pack_*`, which `git prune` removes too.
 Each such reply can add one file of at most the size of its pack and the bases added to it. The call
-throws only when Git, the repository or `fs` itself fails.
+throws only when Git, the repository or `fs` itself fails, or when `signal` aborts it.
 
 ## Credentials and the forced command
 
