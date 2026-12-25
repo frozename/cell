@@ -310,10 +310,12 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   /**
-   * Runs the create command. A failure that leaves the container's existence open is recorded and
-   * keeps the unit's volumes, which the container may hold: the lease's next removal takes both.
-   * The volumes were created for this attempt, and a container that held earlier ones would have
-   * refused their replacement, so the name cannot belong to an earlier container.
+   * Runs the create command. Only a refusal by the engine can mean that another container holds the
+   * name; after any other end the client's messages prove nothing. A failure that leaves the
+   * container's existence open is recorded and keeps the unit's volumes, which the container may
+   * hold: the lease's next removal takes both. The volumes were created for this attempt, and a
+   * container that held earlier ones would have refused their replacement, so the name cannot
+   * belong to an earlier container.
    */
   private async runCreate(
     leaseId: string,
@@ -330,8 +332,7 @@ export class ContainerLifecycle implements FetchLease {
       throw error;
     }
     if (created.code === 0) return;
-    if (!creation.ambiguous || (creation.answered && this.dialect.nameConflict("create", created)))
-      throw await this.createFailure(container, created);
+    if (!creation.ambiguous) throw await this.createFailure(container, created);
     this.ambiguousCreations.set(leaseId, creation);
     throw this.dialect.failure("create", created);
   }

@@ -66,7 +66,10 @@ export interface RuntimeDialect {
     readonly start: readonly string[];
   };
   removeArgv: (container: string) => string[];
-  /** Whether a failed create of the unit or of its tmpfs volumes means another unit holds the name. */
+  /**
+   * Whether a failed create of the unit or of its tmpfs volumes means another unit holds the name.
+   * For the unit it is asked only about a create the engine refused.
+   */
   nameConflict: (step: "create" | "create-volumes", result: CommandResult) => boolean;
   /** Whether a removal's own exit proved the unit gone. */
   removed: (result: CommandResult) => boolean;

@@ -332,6 +332,57 @@ test.each([
   TEST_TIMEOUT_MS,
 );
 
+/** The client creates the container, prints an unrelated message, and ends as given. */
+const endsAfterCreating =
+  (end: string) =>
+  (root: string): string =>
+    `: > '${root}/container'; ${MENTIONS_A_NAME}; ${end}`;
+
+// Kills: taking the message of a client that ended without the engine's refusal for the answer
+// that another container holds the name, on an eager creation or on a lease's first use, so that
+// the container it created stays.
+test.each([
+  ["is killed", "kill -KILL $$"],
+  ["faults", "kill -SEGV $$"],
+  ["crashes", "exit 2"],
+  ["fails", "exit 1"],
+] as const)(
+  "a creation that %s is no name conflict, whatever it printed, and its unit is removed",
+  async (_case, end) => {
+    const eager = await engine(endsAfterCreating(end));
+    try {
+      const lease = runtime(eager, await workspace(eager));
+      expect(await lease.start()).toMatchObject({ ok: false });
+      expect(await removals(eager.argvLog)).toBe(1);
+      expect(await published(eager)).toBe(false);
+      expect(lease.isRetired()).toBe(false);
+      expect(lease.isCleanupUnproven()).toBe(false);
+    } finally {
+      await cleanup(eager.root);
+    }
+    const lazy = await engine(endsAfterCreating(end), {
+      dependencyOptions: { lazyLeaseContainer: true },
+    });
+    try {
+      const { backend } = lazy;
+      const workspaceRoot = await workspace(lazy);
+      const unit = await backend.createLease({ leaseId, kind: "check", limits, workspaceRoot });
+      const { signal } = new AbortController();
+      const call = { leaseId, execId: "first", cwd: ".", env: {}, stdin: null, limits, signal };
+      const first = await rejectionReason(backend.spawnIn({ ...call, argv: ["tool"] }));
+      expect(first).not.toBe("resolved");
+      expect(first).not.toContain("name conflict");
+      expect(first).not.toContain("slot must be retired");
+      expect(await removals(lazy.argvLog)).toBe(1);
+      expect(await published(lazy)).toBe(false);
+      await unit.cleanup();
+    } finally {
+      await cleanup(lazy.root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);
+
 // Kills: reporting a removal the engine refused as an ordinary failure, or offering no way to ask
 // for it again.
 test(
