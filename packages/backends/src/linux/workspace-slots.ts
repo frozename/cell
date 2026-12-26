@@ -171,6 +171,9 @@ type Detour =
   | { readonly clear: WorkspaceSlotBinding; readonly reservation: Reservation }
   | { readonly wait: readonly Promise<StageClear>[] };
 
+/** What one turn in the queue gave: the result, or the rest of the work to do outside the queue. */
+type Turn<T> = { readonly value: T } | { readonly rest: () => Promise<T> };
+
 /** One bind in progress. `failures` holds why each slot it tried, or waited for, is not usable. */
 interface Claim {
   readonly leaseId: string;
@@ -192,8 +195,11 @@ export class WorkspaceSlots {
   private queue: Promise<unknown> = Promise.resolve();
   /** Slots whose stage is being cleared outside the queue; no bind may take one of them. */
   private readonly clearing = new Map<string, Reservation>();
-  /** Leases whose bind left the queue, each with a promise that resolves once the bind ends. */
-  private readonly allocating = new Map<string, Promise<undefined>>();
+  /**
+   * For each lease with operations outside the queue, the end of the last of them in call order.
+   * A later operation of the lease follows it; the entry goes with the last operation.
+   */
+  private readonly leaving = new Map<string, Promise<undefined>>();
   /** Slots whose stage last failed to clear, tried after the others that need clearing. */
   private readonly uncleared = new Set<string>();
 
@@ -220,20 +226,45 @@ export class WorkspaceSlots {
   }
 
   /**
-   * Runs one operation on the leases in the queue, after any bind of theirs already in progress,
-   * so a release that follows a bind also releases a slot that is still being cleared.
+   * Runs one operation on the leases in the queue, after every earlier operation of theirs that is
+   * still outside it, so a release that follows a bind also releases a slot being cleared.
    */
-  private async inOrder<T>(leaseIds: readonly string[], run: () => Promise<T>): Promise<T> {
-    for (;;) {
-      const turn = await this.exclusive(async () => {
-        const pending = leaseIds
-          .map((id) => this.allocating.get(id))
-          .find((bind) => bind !== undefined);
-        return pending === undefined ? { value: await run() } : { pending };
-      });
-      if ("value" in turn) return turn.value;
-      await turn.pending;
+  private inOrder<T>(leaseIds: readonly string[], run: () => Promise<T>): Promise<T> {
+    return this.inTurns(leaseIds, async () => ({ value: await run() }));
+  }
+
+  /**
+   * As `inOrder`, for an operation that may leave the queue. Every operation takes its first turn
+   * in call order, and one that leaves takes its place behind its leases' earlier ones in that same
+   * turn. So it waits only for operations called before it, and no two can wait for each other.
+   */
+  private async inTurns<T>(leaseIds: readonly string[], run: () => Promise<Turn<T>>): Promise<T> {
+    const ended = Promise.withResolvers<undefined>();
+    const first = await this.exclusive(async () => {
+      const earlier = leaseIds.map((id) => this.leaving.get(id)).filter((end) => end !== undefined);
+      const wait: Turn<T> = { rest: () => this.follow(earlier, run) };
+      const turn = earlier.length === 0 ? await run() : wait;
+      if ("rest" in turn) for (const id of leaseIds) this.leaving.set(id, ended.promise);
+      return turn;
+    });
+    if ("value" in first) return first.value;
+    try {
+      return await first.rest();
+    } finally {
+      for (const id of leaseIds)
+        if (this.leaving.get(id) === ended.promise) this.leaving.delete(id);
+      ended.resolve(undefined);
     }
+  }
+
+  /** Runs an operation that waited. The ends it waits for resolve however those operations end. */
+  private async follow<T>(
+    earlier: readonly Promise<undefined>[],
+    run: () => Promise<Turn<T>>,
+  ): Promise<T> {
+    await Promise.all(earlier);
+    const turn = await this.exclusive(run);
+    return "value" in turn ? turn.value : await turn.rest();
   }
 
   private async readRaw(): Promise<SlotRecord & { readonly holdsPresent: boolean }> {
@@ -556,21 +587,17 @@ export class WorkspaceSlots {
     if (slot !== undefined && !this.owns(slot))
       throw new Error("workspace slot is not in the configured pool");
     const claim: Claim = { leaseId, slot, failures: new Map() };
-    const ended = Promise.withResolvers<undefined>();
-    const first = await this.inOrder([leaseId], async () => {
+    return await this.inTurns([leaseId], async () => {
       const step = await this.claim(claim);
-      if (!("binding" in step)) this.allocating.set(leaseId, ended.promise);
-      return step;
+      return "binding" in step ? { value: step } : { rest: () => this.finish(claim, step) };
     });
-    if ("binding" in first) return first;
-    try {
-      let step: Allocation | Detour = first;
-      while (!("binding" in step)) step = await this.detour(claim, step);
-      return step;
-    } finally {
-      this.allocating.delete(leaseId);
-      ended.resolve(undefined);
-    }
+  }
+
+  /** Takes a bind that left the queue to its end. */
+  private async finish(claim: Claim, detour: Detour): Promise<Allocation> {
+    let step: Allocation | Detour = detour;
+    while (!("binding" in step)) step = await this.detour(claim, step);
+    return step;
   }
 
   /** One turn of a bind in the queue, from a fresh read of the record. */

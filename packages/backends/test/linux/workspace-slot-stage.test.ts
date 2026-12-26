@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdirSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -191,11 +192,11 @@ async function withPool(
 }
 
 /** Fails instead of hanging when the work waits for a clear the test still holds. */
-async function prompt<T>(work: Promise<T>): Promise<T> {
+async function prompt<T>(work: Promise<T>, withinMs = 2000): Promise<T> {
   const late = Promise.withResolvers<T>();
   const timer = setTimeout(() => {
     late.reject(new Error("held up by a clear"));
-  }, 2000);
+  }, withinMs);
   try {
     return await Promise.race([work, late.promise]);
   } finally {
@@ -406,3 +407,190 @@ test("a restart during a clear finds the slot unbound and clears it again", asyn
     expect((await restarted.slots.binding("lease-b"))?.slot).toBe("slot-0");
   });
 });
+
+// Kills: letting an operation that waited for a bind re-enter the queue behind later operations of its lease.
+test("a waiting operation keeps its place when other leases have work queued", async () => {
+  await withPool(slots, ["slot-0"], async ({ root }) => {
+    const cleared = Promise.withResolvers<undefined>();
+    const queued = Promise.withResolvers<Promise<unknown>>();
+    let writes = 0;
+    const pool = new WorkspaceSlots(root, slots, {
+      clearStage: async (directory): Promise<void> => {
+        await cleared.promise;
+        await rm(join(directory, ".stage"), { recursive: true });
+      },
+      // The first record written is that of the first bind, which the operations below follow.
+      beforeCommitRename: (): void => {
+        writes += 1;
+        if (writes > 1) return;
+        const others = ["lease-b", "lease-c", "lease-d"].map((id) => pool.binding(id));
+        queued.resolve(Promise.all([...others, pool.forget("lease-a")]));
+      },
+    });
+    const early = [
+      pool.allocate("lease-a", "slot-0"),
+      pool.forget("lease-a"),
+      pool.allocate("lease-a", "slot-0"),
+    ];
+    expect(await waits(Promise.race(early))).toBe(true);
+    cleared.resolve(undefined);
+    await prompt(Promise.all(early));
+    await prompt(queued.promise);
+    expect(await pool.binding("lease-a")).toBeUndefined();
+  });
+});
+
+// Kills: running a call for another lease before an earlier call when no clear is in progress.
+test("operations of different leases keep their call order when no clear is in progress", async () => {
+  await withPool(["slot-0"], [], async ({ slots: pool }) => {
+    const calls = [
+      pool.allocate("lease-a", "slot-0"),
+      pool.forget("lease-a"),
+      pool.allocate("lease-b", "slot-0"),
+    ];
+    await prompt(Promise.all(calls));
+    expect((await pool.binding("lease-b"))?.slot).toBe("slot-0");
+  });
+});
+
+/** The outcome of an operation in a form two runs can be compared by. */
+async function outcomeOf(work: Promise<unknown>): Promise<string> {
+  return await work.then(
+    (value) => (value === undefined ? "done" : JSON.stringify(value)),
+    (error: unknown) => String(error),
+  );
+}
+
+/** A repeatable source of integers below `limit`. */
+type Draw = (limit: number) => number;
+
+function seeded(seed: number): Draw {
+  let state = seed;
+  return (limit) => {
+    state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+    return (state >>> 8) % limit;
+  };
+}
+
+interface Expected {
+  state: "bound" | "held" | "unbound";
+  /** Whether each clear made for this lease succeeds, in the order the clears are expected. */
+  readonly clears: boolean[];
+}
+
+/**
+ * Leases that each use their own slot, so what an operation gives depends only on the earlier
+ * operations of its lease, however the leases interleave.
+ */
+class Interleaving {
+  readonly pool: WorkspaceSlots;
+  readonly unplanned: string[] = [];
+  private readonly clearing = new Set<string>();
+  private readonly draw: Draw;
+  private readonly leases: Map<string, Expected>;
+
+  constructor(root: string, names: readonly string[], draw: Draw) {
+    this.draw = draw;
+    this.leases = new Map(names.map((name) => [name, { state: "unbound", clears: [] }]));
+    this.pool = new WorkspaceSlots(root, names, {
+      clearStage: async (directory, leaseId): Promise<void> => {
+        this.clearing.add(leaseId);
+        await this.clear(directory, leaseId).finally(() => this.clearing.delete(leaseId));
+      },
+      // A slot being bound has an empty stage; filled here, its next bind has to clear it again.
+      beforeCommitRename: (): void => {
+        for (const name of names)
+          if (!this.clearing.has(name) && existsSync(join(root, name, ".stage")))
+            mkdirSync(join(root, name, ".stage", "batch"), { recursive: true });
+      },
+    });
+  }
+
+  private at(name: string): Expected {
+    const lease = this.leases.get(name);
+    if (lease === undefined) throw new Error("unknown lease");
+    return lease;
+  }
+
+  private async clear(directory: string, name: string): Promise<void> {
+    const succeeds = this.at(name).clears.shift();
+    if (succeeds === undefined) this.unplanned.push(name);
+    await Bun.sleep(this.draw(4));
+    if (succeeds !== true) throw new Error("clear failed");
+    await rm(join(directory, ".stage"), { recursive: true });
+  }
+
+  private bind(name: string): [Promise<unknown>, string] {
+    const lease = this.at(name);
+    const work = this.pool
+      .allocate(name, name)
+      .then(({ binding, created }) => [binding.slot, created]);
+    if (lease.state === "bound") return [work, JSON.stringify([name, false])];
+    if (lease.state === "held")
+      return [work, "Error: workspace slot is held by a quarantined tree"];
+    const succeeds = this.draw(4) > 0;
+    lease.clears.push(succeeds);
+    if (!succeeds) return [work, "Error: workspace slot stage could not be cleared"];
+    lease.state = "bound";
+    return [work, JSON.stringify([name, true])];
+  }
+
+  /** Never moves anything, because no lease has a workspace directory, and reports why. */
+  private transfer(donor: string, adopter: string): [Promise<unknown>, string] {
+    return [
+      this.pool.transfer(donor, adopter),
+      this.at(donor).state === "bound"
+        ? "Error: donor workspace directory is missing"
+        : "Error: donor lease has no workspace slot binding",
+    ];
+  }
+
+  /** Starts one operation and returns it with the outcome its lease's call order gives. */
+  start(): [Promise<unknown>, string] {
+    const names = [...this.leases.keys()];
+    const name = names[this.draw(names.length)] ?? "";
+    const lease = this.at(name);
+    const { state } = lease;
+    switch (this.draw(8)) {
+      case 0:
+      case 1:
+        if (state === "bound") lease.state = "unbound";
+        return [this.pool.forget(name), "done"];
+      case 2:
+        if (state === "bound") lease.state = "held";
+        return [this.pool.hold(name), "done"];
+      case 3:
+        if (state === "held") lease.state = "unbound";
+        return [this.pool.releaseHold(name), "done"];
+      case 4:
+        return [
+          this.pool.binding(name).then((binding) => binding?.slot),
+          state === "bound" ? JSON.stringify(name) : "done",
+        ];
+      case 5:
+        return this.transfer(name, names.find((other) => other !== name) ?? "");
+      default:
+        return this.bind(name);
+    }
+  }
+}
+
+// Kills: any order of waiting operations that differs from their lease's call order, blocks for good, or lets a failure reach later operations; and keeping a lease's place after its operations end.
+test("random interleavings give each lease the outcomes of its call order", async () => {
+  const draw = seeded(20_260_726);
+  for (let round = 0; round < 40; round += 1)
+    await withPool(slots, slots, async ({ root }) => {
+      const run = new Interleaving(root, slots, draw);
+      const outcomes: Promise<string>[] = [];
+      const expected: string[] = [];
+      for (let count = 0; count < 40; count += 1) {
+        const [work, outcome] = run.start();
+        outcomes.push(outcomeOf(work));
+        expected.push(outcome);
+        if (draw(3) === 0) await Bun.sleep(draw(3));
+      }
+      expect(await prompt(Promise.all(outcomes), 15_000)).toEqual(expected);
+      expect(run.unplanned).toEqual([]);
+      expect(Reflect.get(run.pool, "leaving")).toEqual(new Map());
+    });
+}, 30_000);
