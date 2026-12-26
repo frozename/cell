@@ -211,10 +211,18 @@ export class WorkspaceRemoval {
   /**
    * Removes the whole stage under a slot no lease is bound to, whichever lease left it. Staged
    * entries can belong to a subordinate uid, so only the helper's user namespace can remove them.
+   * Past the deadline the whole helper is stopped, so it does not act on a stage created later.
    */
   async clearStage(parent: string, leaseId: string, timeoutMs: number): Promise<void> {
     safeLeaseName(leaseId);
-    await this.removeAt({ parent: await realPath(parent), tree: STAGE_LEAF }, leaseId, timeoutMs);
+    await this.move(
+      "Podman workspace stage removal",
+      "remove-tree",
+      await realPath(parent),
+      leaseId,
+      undefined,
+      { treeName: STAGE_LEAF, timeoutMs },
+    );
   }
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
@@ -342,18 +350,23 @@ export class WorkspaceRemoval {
   }
 
   /**
-   * Run one move helper. Only a confirmed end (the helper exited, or it was
-   * stopped and its whole process group observed gone) is a settled failure
-   * the caller may measure after; otherwise the rename may still land and the
-   * outcome is unsettled.
+   * Run one helper whose end must be known: a move, or the removal of a slot's
+   * stage. Only a confirmed end (the helper exited, or it was stopped and its
+   * whole process group observed gone) is a settled failure the caller may
+   * measure after; otherwise the change may still land and the outcome is
+   * unsettled.
    */
   private async move(
     operation: string,
-    action: "adopt-tree" | "quarantine-tree",
+    action: "adopt-tree" | "quarantine-tree" | "remove-tree",
     parent: string,
     leaseId: string,
     targetId?: string,
-    placement: { readonly treeName?: string; readonly targetParent?: string } = {},
+    placement: {
+      readonly treeName?: string;
+      readonly targetParent?: string;
+      readonly timeoutMs?: number;
+    } = {},
   ): Promise<void> {
     const outcome = await this.runMove({
       ...this.command(
@@ -367,7 +380,7 @@ export class WorkspaceRemoval {
           placement.targetParent,
         ),
       ),
-      timeoutMs: this.treeTimeoutMs,
+      timeoutMs: placement.timeoutMs ?? this.treeTimeoutMs,
       outputMaxBytes: 4096,
     });
     if (outcome.kind === "unconfirmed")

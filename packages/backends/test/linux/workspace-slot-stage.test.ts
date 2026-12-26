@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+
+import { WorkspaceSlots } from "#linux-workspace-slots";
 
 import { cleanup, harness, rejectionReason } from "./harness.js";
 
@@ -71,7 +83,7 @@ test("a fresh binding to a slot with an empty stage launches no helper", async (
   }
 });
 
-// Kills: binding a slot whose stage was not cleared, letting that slot stop or delay every other binding, or never trying it again.
+// Kills: binding a slot whose stage was not cleared, clearing a slot while another is ready, or never trying it again.
 test("a slot whose stage cannot be cleared is refused and the others stay available", async () => {
   const state = await slotted();
   try {
@@ -84,15 +96,15 @@ test("a slot whose stage cannot be cleared is refused and the others stay availa
     expect(await backend.createWorkspace("lease-a")).toBe(
       join(root, "workspaces", "slot-1", "workspace"),
     );
-    expect(await clears(state, "slot-0")).toBe(1);
     expect(await backend.createWorkspace("lease-b")).toBe(
       join(root, "workspaces", "slot-2", "workspace"),
     );
-    // The slot that failed is tried only once no other is free.
-    expect(await clears(state, "slot-0")).toBe(1);
+    // A slot that needs clearing is used only once no other is ready.
+    expect(await clears(state, "slot-0")).toBe(0);
     expect(await rejectionReason(backend.createWorkspace("lease-c"))).toContain(
       "workspace slot stage could not be cleared",
     );
+    expect(await clears(state, "slot-0")).toBe(1);
     expect(await rejectionReason(backend.createWorkspace("lease-c", "slot-0"))).toContain(
       "workspace slot stage could not be cleared",
     );
@@ -105,4 +117,292 @@ test("a slot whose stage cannot be cleared is refused and the others stay availa
   } finally {
     await release(state);
   }
+});
+
+/** One clear the pool asked for, which ends only when the test ends it. */
+interface HeldClear {
+  readonly slot: string;
+  readonly leaseId: string;
+  succeed(): Promise<void>;
+  fail(): void;
+}
+
+interface Pool {
+  readonly slots: WorkspaceSlots;
+  readonly root: string;
+  /** Every clear so far, in order. */
+  readonly clears: HeldClear[];
+  /** Resolves with the clear at `index` once the pool asks for it. */
+  readonly clear: (index: number) => Promise<HeldClear>;
+  /** A pool over the same directories, as after a restart. */
+  readonly restart: () => Pool;
+}
+
+function heldPool(root: string, names: readonly string[]): Pool {
+  const clears: HeldClear[] = [];
+  const slots = new WorkspaceSlots(root, names, {
+    clearStage: async (directory, leaseId): Promise<void> => {
+      const end = Promise.withResolvers<undefined>();
+      clears.push({
+        slot: basename(directory),
+        leaseId,
+        succeed: async () => {
+          await rm(join(directory, ".stage"), { recursive: true });
+          end.resolve(undefined);
+        },
+        fail: () => {
+          end.reject(new Error("clear failed"));
+        },
+      });
+      await end.promise;
+    },
+  });
+  return {
+    slots,
+    root,
+    clears,
+    clear: async (index): Promise<HeldClear> => {
+      for (let waited = 0; waited < 5000; waited += 1) {
+        const held = clears[index];
+        if (held !== undefined) return held;
+        await Bun.sleep(1);
+      }
+      throw new Error(`clear ${String(index)} never started`);
+    },
+    restart: (): Pool => heldPool(root, names),
+  };
+}
+
+/** Runs the body over a pool of `names`, whose `leftover` slots hold a staged batch. */
+async function withPool(
+  names: readonly string[],
+  leftover: readonly string[],
+  body: (pool: Pool) => Promise<void>,
+): Promise<void> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "cell-slot-stage-")));
+  try {
+    for (const name of names) await mkdir(join(root, name));
+    for (const name of leftover)
+      await mkdir(join(root, name, ".stage", "batch"), { recursive: true });
+    await body(heldPool(root, names));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+/** Fails instead of hanging when the work waits for a clear the test still holds. */
+async function prompt<T>(work: Promise<T>): Promise<T> {
+  const late = Promise.withResolvers<T>();
+  const timer = setTimeout(() => {
+    late.reject(new Error("held up by a clear"));
+  }, 2000);
+  try {
+    return await Promise.race([work, late.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** True when the work has not ended after a while in which unblocked work would. */
+async function waits(work: Promise<unknown>): Promise<boolean> {
+  const ended = work.then(
+    () => false,
+    () => false,
+  );
+  return await Promise.race([ended, Bun.sleep(100).then(() => true)]);
+}
+
+async function boundSlot(work: ReturnType<WorkspaceSlots["allocate"]>): Promise<string> {
+  return (await work).binding.slot;
+}
+
+// Kills: holding the pool's queue while a stage is cleared.
+test("clearing one slot holds up no binding, lookup, hold or release of another", async () => {
+  await withPool(slots, ["slot-0"], async ({ slots: pool, clear, clears }) => {
+    const first = pool.allocate("lease-a", "slot-0");
+    const held = await clear(0);
+    expect(held).toMatchObject({ slot: "slot-0", leaseId: "lease-a" });
+    expect(await prompt(boundSlot(pool.allocate("lease-b")))).toBe("slot-1");
+    expect((await prompt(pool.binding("lease-b")))?.slot).toBe("slot-1");
+    await prompt(pool.hold("lease-b"));
+    expect(await prompt(pool.heldSlot("lease-b"))).toBe("slot-1");
+    expect(await prompt(boundSlot(pool.allocate("lease-c", "slot-2")))).toBe("slot-2");
+    await prompt(pool.forget("lease-c"));
+    await prompt(pool.releaseHold("lease-b"));
+    expect(await prompt(boundSlot(pool.allocate("lease-d")))).toBe("slot-1");
+    await held.succeed();
+    expect(await boundSlot(first)).toBe("slot-0");
+    expect(clears).toHaveLength(1);
+  });
+});
+
+// Kills: handing a slot out, or launching a second clear, while its stage is being cleared.
+test("bindings that need a slot being cleared wait for it and share its outcome", async () => {
+  await withPool(["slot-0"], ["slot-0"], async ({ slots: pool, clear, clears }) => {
+    const first = pool.allocate("lease-a");
+    const held = await clear(0);
+    const others = [pool.allocate("lease-b"), pool.allocate("lease-c", "slot-0")];
+    const reasons = Promise.all(others.map(rejectionReason));
+    expect(await waits(reasons)).toBe(true);
+    await held.succeed();
+    expect(await boundSlot(first)).toBe("slot-0");
+    expect(await reasons).toEqual([
+      "Error: workspace slot pool is exhausted",
+      "Error: workspace slot is already bound to another lease",
+    ]);
+    expect(clears).toHaveLength(1);
+  });
+});
+
+// Kills: binding after a failed clear, retrying it for every waiting lease, or keeping the slot reserved afterwards.
+test("a failed clear refuses the slot to every binding that waited, and a later one tries again", async () => {
+  await withPool(["slot-0"], ["slot-0"], async ({ slots: pool, root, clear, clears }) => {
+    const refused = Promise.all(
+      [pool.allocate("lease-a"), pool.allocate("lease-b"), pool.allocate("lease-c", "slot-0")].map(
+        rejectionReason,
+      ),
+    );
+    const held = await clear(0);
+    expect(await waits(refused)).toBe(true);
+    held.fail();
+    const reason = "Error: workspace slot stage could not be cleared";
+    expect(await refused).toEqual([reason, reason, reason]);
+    expect(clears).toHaveLength(1);
+    expect(await pool.binding("lease-a")).toBeUndefined();
+    expect(await readdir(join(root, "slot-0", ".stage"))).toEqual(["batch"]);
+    const again = pool.allocate("lease-b");
+    await (await clear(1)).succeed();
+    expect(await boundSlot(again)).toBe("slot-0");
+  });
+});
+
+// Kills: binding a slot whose clear reported success but left something behind.
+test("a clear that leaves the stage in place does not bind the slot", async () => {
+  await withPool(["slot-0"], ["slot-0"], async ({ root }) => {
+    const pool = new WorkspaceSlots(root, ["slot-0"], {
+      clearStage: (): Promise<void> => Promise.resolve(),
+    });
+    expect(await rejectionReason(pool.allocate("lease-a"))).toBe(
+      "Error: workspace slot stage could not be cleared",
+    );
+    expect(await pool.binding("lease-a")).toBeUndefined();
+  });
+});
+
+// Kills: trying a slot whose clear failed before another that also needs clearing, or clearing one slot for two leases.
+test("concurrent bindings clear different slots, and a failed one moves on", async () => {
+  await withPool(slots, slots, async ({ slots: pool, clear }) => {
+    const first = pool.allocate("lease-a");
+    const failing = await clear(0);
+    const second = pool.allocate("lease-b");
+    const other = await clear(1);
+    expect([failing.slot, other.slot]).toEqual(["slot-0", "slot-1"]);
+    failing.fail();
+    const next = await clear(2);
+    expect(next).toMatchObject({ slot: "slot-2", leaseId: "lease-a" });
+    await next.succeed();
+    expect(await boundSlot(first)).toBe("slot-2");
+    await other.succeed();
+    expect(await boundSlot(second)).toBe("slot-1");
+  });
+});
+
+// Kills: forgetting between binds that a slot's clear failed, so every bind waits for it again while another could be cleared.
+test("a slot whose clear failed is tried after the others that need clearing", async () => {
+  await withPool(["slot-0", "slot-1"], ["slot-0", "slot-1"], async ({ slots: pool, clear }) => {
+    const refused = rejectionReason(pool.allocate("lease-a", "slot-0"));
+    (await clear(0)).fail();
+    expect(await refused).toBe("Error: workspace slot stage could not be cleared");
+    const next = pool.allocate("lease-b");
+    const held = await clear(1);
+    expect(held.slot).toBe("slot-1");
+    await held.succeed();
+    expect(await boundSlot(next)).toBe("slot-1");
+  });
+});
+
+// Kills: keeping the slot or the lease reserved when the binding cannot be written after a clear.
+test("a binding that cannot be recorded after a clear leaves the slot to the next one", async () => {
+  await withPool(["slot-0"], ["slot-0"], async ({ root }) => {
+    const cleared = Promise.withResolvers<undefined>();
+    let writes = 0;
+    const pool = new WorkspaceSlots(root, ["slot-0"], {
+      clearStage: async (directory): Promise<void> => {
+        await cleared.promise;
+        await rm(join(directory, ".stage"), { recursive: true });
+      },
+      beforeCommitRename: (): void => {
+        writes += 1;
+        if (writes === 1) throw new Error("write failed");
+      },
+    });
+    const first = rejectionReason(pool.allocate("lease-a"));
+    const second = pool.allocate("lease-b");
+    expect(await waits(second)).toBe(true);
+    cleared.resolve(undefined);
+    expect(await first).toBe("Error: write failed");
+    expect(await prompt(boundSlot(second))).toBe("slot-0");
+    expect(await prompt(pool.binding("lease-a"))).toBeUndefined();
+  });
+});
+
+// Kills: letting a clear in progress delay a release or the bind that takes the released slot.
+test("a slot released during a clear can be bound at once", async () => {
+  await withPool(["slot-0", "slot-1"], ["slot-0"], async ({ slots: pool, clear }) => {
+    expect(await boundSlot(pool.allocate("lease-a"))).toBe("slot-1");
+    const clearing = pool.allocate("lease-b");
+    const held = await clear(0);
+    await prompt(pool.forget("lease-a"));
+    expect(await prompt(boundSlot(pool.allocate("lease-c")))).toBe("slot-1");
+    await held.succeed();
+    expect(await boundSlot(clearing)).toBe("slot-0");
+  });
+});
+
+// Kills: a release, hold, lookup, transfer or repeated bind of a lease acting before the bind it follows, which would leave the slot bound to a released lease.
+test("operations on a lease being bound keep their order", async () => {
+  await withPool(slots, ["slot-0"], async ({ slots: pool, clear }) => {
+    const bound = pool.allocate("lease-a", "slot-0");
+    const held = await clear(0);
+    const lookup = pool.binding("lease-a");
+    const repeated = pool.allocate("lease-a");
+    const forgotten = pool.forget("lease-a");
+    const after = forgotten.then(() => pool.binding("lease-a"));
+    expect(await waits(Promise.race([lookup, repeated, forgotten]))).toBe(true);
+    await held.succeed();
+    expect((await bound).created).toBe(true);
+    expect((await lookup)?.slot).toBe("slot-0");
+    expect(await repeated).toMatchObject({ binding: { slot: "slot-0" }, created: false });
+    expect(await after).toBeUndefined();
+    expect(await boundSlot(pool.allocate("lease-b", "slot-0"))).toBe("slot-0");
+  });
+  await withPool(slots, ["slot-0"], async ({ slots: pool, root, clear }) => {
+    expect(await boundSlot(pool.allocate("donor", "slot-1"))).toBe("slot-1");
+    await mkdir(join(root, "slot-1", "workspace"));
+    const adopter = pool.allocate("adopter", "slot-0");
+    const held = await clear(0);
+    const moved = pool.transfer("donor", "adopter");
+    expect(await waits(moved)).toBe(true);
+    await held.succeed();
+    expect(await boundSlot(adopter)).toBe("slot-0");
+    expect((await moved).slot).toBe("slot-1");
+    expect(await pool.binding("donor")).toBeUndefined();
+    expect(await boundSlot(pool.allocate("lease-b", "slot-0"))).toBe("slot-0");
+  });
+});
+
+// Kills: recording a binding before its stage is cleared, which a restart would then trust.
+test("a restart during a clear finds the slot unbound and clears it again", async () => {
+  await withPool(["slot-0"], ["slot-0"], async (pool) => {
+    const interrupted = rejectionReason(pool.slots.allocate("lease-a"));
+    const held = await pool.clear(0);
+    const restarted = pool.restart();
+    expect(await restarted.slots.binding("lease-a")).toBeUndefined();
+    const again = restarted.slots.allocate("lease-b");
+    await (await restarted.clear(0)).succeed();
+    expect(await boundSlot(again)).toBe("slot-0");
+    held.fail();
+    expect(await interrupted).toBe("Error: workspace slot stage could not be cleared");
+    expect((await restarted.slots.binding("lease-b"))?.slot).toBe("slot-0");
+  });
 });

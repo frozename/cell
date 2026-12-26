@@ -192,6 +192,44 @@ test("only an unconfirmed helper makes a move unsettled", async () => {
   expect(await removal.adopt("donor", "adopted")).toBe("/adopted");
 });
 
+// Kills: clearing a slot's stage through the plain runner, whose timeout can leave the helper running, or without its own deadline.
+test("a slot's stage is cleared by a helper whose end is confirmed", async () => {
+  const requests: Parameters<MoveRunner>[0][] = [];
+  let outcome: MoveExit = { kind: "stopped" };
+  const removal = new WorkspaceRemoval(
+    "/",
+    { argv: (_kind, action, args): string[] => ["/helper", action, ...args] },
+    (argv) => ({ argv, env: {} }),
+    () => Promise.reject(new Error("the clear must not use the plain runner")),
+    60_000,
+    (move) => {
+      requests.push(move);
+      return Promise.resolve(outcome);
+    },
+  );
+  const cleared = async (): Promise<string> =>
+    await removal.clearStage("/", "lease-a", 1234).then(
+      () => "cleared",
+      (error: unknown) => String(error),
+    );
+  expect(await cleared()).toContain("did not finish; its helper was stopped");
+  outcome = { kind: "unconfirmed" };
+  expect(await cleared()).toContain("helper exit could not be confirmed");
+  outcome = {
+    kind: "exited",
+    code: 0,
+    stdout: new Uint8Array(),
+    stderr: new Uint8Array(),
+    outputLimitReached: false,
+  };
+  expect(await cleared()).toBe("cleared");
+  expect(requests).toHaveLength(3);
+  for (const { argv, timeoutMs } of requests) {
+    expect([argv[1], argv[2], argv.at(-1)]).toEqual(["remove-tree", "/", ".stage"]);
+    expect(timeoutMs).toBe(1234);
+  }
+});
+
 // Kills: a move helper that never receives its stdin input, or a stdout cap that drops the
 // revalidate-adopt walk at the 4 KiB diagnostic cap or silently truncates it past the request's.
 test("a move helper reads its stdin and reports stdout up to the request's cap", async () => {
