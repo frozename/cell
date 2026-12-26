@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +18,18 @@ function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
     start(controller): void {
       for (const chunk of chunks) controller.enqueue(chunk);
       controller.close();
+    },
+  });
+}
+
+/** A stream that always has its next chunk ready. */
+function readyStream(count: number, size: number): ReadableStream<Uint8Array> {
+  let left = count;
+  return new ReadableStream<Uint8Array>({
+    pull(controller): void {
+      controller.enqueue(new Uint8Array(size));
+      left -= 1;
+      if (left === 0) controller.close();
     },
   });
 }
@@ -87,6 +99,36 @@ test.each([10, 2 * MIB])("a stream longer than its limit of %d is refused", asyn
   const { chunks } = chunksOf([limit, 1]);
   const collected = collectStream(streamOf(chunks), limit);
   expect(await collected.catch((error: unknown) => error)).toBeInstanceOf(RangeError);
+});
+
+// Kills: growing the reservation to the whole limit at once, or in steps that follow the limit or
+// the size reached rather than what was received.
+test("a large output's buffer is at most 4 MiB ahead of what was received", async () => {
+  const resize = spyOn(ArrayBuffer.prototype, "resize");
+  try {
+    const { chunks, whole } = chunksOf(Array.from({ length: 40 }, () => MIB / 2));
+    const collected = await collectStream(streamOf(chunks), 528 * MIB);
+    expect(collected.byteLength).toBe(whole.byteLength);
+    const sizes = resize.mock.calls.map(([size]) => size / MIB);
+    // Each step is taken when the next chunk does not fit; the last call ends the buffer.
+    expect(sizes).toEqual([5, 9, 13, 17, 21, 20]);
+  } finally {
+    resize.mockRestore();
+  }
+});
+
+// Kills: collecting a stream that always has more to give without yielding the event loop. Reads
+// of a process's pipe yield by themselves, so only a stream in memory shows it.
+test("collecting a stream that is always ready yields about once a MiB", async () => {
+  let turns = 0;
+  let turn = setImmediate(function count() {
+    turns += 1;
+    turn = setImmediate(count);
+  });
+  const collected = await collectStream(readyStream(1024, 64 * 1024), 64 * MIB);
+  clearImmediate(turn);
+  expect(collected.byteLength).toBe(64 * MIB);
+  expect(turns).toBeGreaterThanOrEqual(60);
 });
 
 // Kills: returning a buffer that something the output is handed to refuses, reads wrongly or reads
@@ -236,9 +278,7 @@ test.each(["stdout", "stderr"])(
   60_000,
 );
 
-// Kills: copying the output in one step, growing a buffer the runtime fills with zeroes in one step,
-// or reading a stream that always has more to give without yielding. The median allows for a run that
-// another process held up.
+// Kills: copying the output in one step. The median allows for a run that another process held up.
 test.each(["stdout", "stderr"])(
   "collecting a command's %s at the largest limit repeatedly leaves the event loop free",
   async (stream) => {
