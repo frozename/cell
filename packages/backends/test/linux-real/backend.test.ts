@@ -189,6 +189,42 @@ test("rootless Podman streams more than one MiB of interleaved output with CPU a
   expect(result.cpuS).toBeGreaterThan(0);
 }, 60_000);
 
+// Kills: an exec whose stderr is not read again after a line too short to deliver at once, so the
+// command blocks on a full pipe until its deadline.
+test("rootless Podman delivers short lines and then 1 MiB of stderr", async () => {
+  const large = 1_048_576;
+  const leaseId = "stderr-progress";
+  await startLease(leaseId, "terminal");
+  const command = (execId: string, short: string): SpawnInArgs => ({
+    ...request(leaseId, execId),
+    argv: ["/bin/sh", "-c", `(${short} head -c ${String(large)} /dev/zero | tr '\\000' e) >&2`],
+    limits: { ...limits, timeoutS: 10, outputMaxBytes: 2 * large },
+  });
+  const filler = "e".repeat(large);
+  const {
+    code,
+    timedOut,
+    stderr: collected,
+  } = await backend.execUnit(command("stderr-progress-collected", "echo note; sleep 0.5;"));
+  expect({ code, timedOut }).toEqual({ code: 0, timedOut: false });
+  expect(collected.byteLength).toBe(5 + large);
+  expect(new TextDecoder().decode(collected) === `note\n${filler}`).toBe(true);
+  // A consumer that asks for bytes while the first line is being read earns the stream one further
+  // read by itself, so the streamed command writes two.
+  const stream = await backend.spawnInStream(
+    command("stderr-progress-streamed", "echo note; sleep 0.5; echo more; sleep 0.5;"),
+  );
+  const [stdout, stderr, result] = await Promise.all([
+    new Response(stream.stdout).text(),
+    new Response(stream.stderr).text(),
+    stream.exited,
+  ]);
+  expect(result).toMatchObject({ rc: 0, timedOut: false, outputLimitReached: false });
+  expect(stdout).toBe("");
+  expect(stderr.length).toBe(10 + large);
+  expect(stderr === `note\nmore\n${filler}`).toBe(true);
+}, 60_000);
+
 // Kills: Podman inspection accepts an unsafe user namespace, writable root, network, or image volume.
 test("rootless Podman inspection reports the configured isolation facts", async () => {
   await startLease("isolation", "check");
