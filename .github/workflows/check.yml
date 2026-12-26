@@ -54,6 +54,9 @@ jobs:
         run: bun run lint
       - name: typecheck (every project)
         run: bun run typecheck
+      - name: mutation lists apply to the fix code
+        # Only checks that each listed mutant still matches its file once; it runs no mutant.
+        run: bun scripts/mutation-pass.ts --list
       - name: test (one process per file)
         run: bun run test
       - name: report workspace sync fsync count on Linux (informational)

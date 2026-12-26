@@ -156,6 +156,40 @@ test("workspace sync refuses while an exec is pending", async () => {
   }
 });
 
+// Kills: a complete inspection that does not check for a pending or launched invocation first. Its
+// rows would come from a workspace an exec can still change, and an exec launched while it holds
+// the workspace gate would run against it.
+test("the complete inspection refuses while an exec is pending or launched", async () => {
+  const scratch = holdScratch();
+  const state = await harness({
+    workspaceSync: true,
+    sleepLongGate: true,
+    internals: { run: scratch.run },
+  });
+  let running: Promise<CommandResult> | undefined;
+  try {
+    const unit = await open(state);
+    const applier = unit.workspaceApplier;
+    const inspect = applier?.inspectComplete?.bind(applier);
+    if (inspect === undefined) throw new Error("expected a complete workspace inspector");
+    const outcome = (): Promise<string> => rejectionReason(inspect(args.signal));
+    await scratch.entered;
+    running = state.backend.spawnIn({ ...args, argv: ["sleep-long"] });
+    expect(await outcome()).toContain("invocation is running");
+    scratch.release();
+    await argumentLogged(state.argvLog, SLEEP_LONG_ENTERED);
+    expect(await outcome()).toContain("invocation is running");
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    expect((await running).code).toBe(0);
+    expect(await outcome()).toBe("resolved");
+  } finally {
+    scratch.release();
+    await writeFile(join(state.root, SLEEP_LONG_RELEASE), "");
+    await running?.catch(() => undefined);
+    await cleanup(state.root);
+  }
+});
+
 // Kills: a lease spawn's backend backstop that only logs, leaving the workload running after its
 // Podman client outlived the executor's deadline.
 test("a lease spawn's backend backstop stops the invocation", async () => {

@@ -28,6 +28,7 @@ test("check:ci replays every blocking CI gate", async () => {
     "bun run format:check",
     "bun run lint",
     "bun run typecheck",
+    "bun scripts/mutation-pass.ts --list",
     "bun run test",
     "bash scripts/test-secret-scan.sh",
     "bun audit",
@@ -37,6 +38,23 @@ test("check:ci replays every blocking CI gate", async () => {
       replayed: true,
     });
   }
+});
+
+// Kills: the stale-mutant check moved to a separate or non-blocking job, limited to one OS, or
+// replaced by a run of the mutation pass itself, which edits source files and takes hours.
+test("CI checks on every OS that each listed mutant still applies, and runs none", async () => {
+  for (const os of ["Linux", "macOS"] as const) {
+    const passes = (await loadSteps(ROOT, os)).filter((step) => step.run.includes("mutation-pass"));
+    expect(passes).toEqual([
+      {
+        name: "mutation lists apply to the fix code",
+        run: "bun scripts/mutation-pass.ts --list",
+      },
+    ]);
+  }
+  const workflow = await Bun.file(join(ROOT, ".github/workflows/check.yml")).text();
+  const step = workflow.slice(workflow.indexOf("name: mutation lists apply to the fix code"));
+  expect(step.slice(0, step.indexOf("- name:"))).not.toContain("continue-on-error");
 });
 
 // Kills: provisioning steps (CI tool downloads) replayed locally, or real gates mistaken for them.

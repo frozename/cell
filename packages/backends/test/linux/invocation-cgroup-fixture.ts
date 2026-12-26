@@ -246,7 +246,7 @@ export async function runPlacementShellWithStderr(
         if [ "$builtin_printf" = 31 ] && { [ "$mode" = reuse ] || [ "$mode" = moved ]; }; then
           command printf '31 (replacement) S 1 ${"0 ".repeat(17)}456 0\\n' > "$base/proc/31/stat"
         fi
-        if [ "$builtin_printf" != 32 ] || [ "$mode" != stranded ]; then
+        if [ "$builtin_printf" != 32 ] || { [ "$mode" != stranded ] && [ "$mode" != move-refused ]; }; then
           command printf '0::%s\\n' "$group_for_write" > "$base/proc/$builtin_printf/cgroup"
         fi
         command printf "$@"
@@ -260,6 +260,8 @@ export async function runPlacementShellWithStderr(
           live-elsewhere:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; mode=stranded ;;
           unreadable:31) command printf '0::/\\n' > "$base/proc/32/cgroup"; chmod 000 "$base/proc/32/stat"; mode=stranded ;;
           cgroup-unreadable:31) /bin/rm -- "$base/proc/32/cgroup" ;;
+          # The kernel refuses the helper's move: the write fails and the helper stays in the unit.
+          move-refused:32) return 1 ;;
           # The helper is inside do_exit (PF_EXITING, 0x4) and still running: the kernel accepts
           # its write but skips the move, so it stays in the unit until it becomes a zombie.
           exiting-unmoved:31)

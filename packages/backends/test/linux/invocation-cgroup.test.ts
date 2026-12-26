@@ -24,6 +24,7 @@ import {
   root,
   rootPid,
   runPlacementShell,
+  runPlacementShellWithStderr,
   unitCgroup,
 } from "./invocation-cgroup-fixture.js";
 
@@ -349,6 +350,16 @@ test("the writer stops at a live helper whose cgroup cannot be read", async () =
   });
   expect(result.writes).toBe("31\n");
   expect(result.code).not.toBe(0);
+});
+
+// Kills: going on after a live helper could not be moved, so that the later check reports a helper
+// that is not in the leaf instead of the move that failed.
+test("the writer stops at a live helper whose move fails and names the move", async () => {
+  const script = await capturedPlacementScript();
+  const result = await runPlacementShellWithStderr(script, "move-refused");
+  expect(result.code).not.toBe(0);
+  expect(result.writes).toBe("31\n32\n");
+  expect(result.stderr).toEndWith("cell-cgroup: helper: move failed\n");
 });
 
 // Kills: losing track of a helper when the root exits right after its move.

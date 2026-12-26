@@ -138,9 +138,9 @@ export const fix244Dependencies: MutantSet = {
     {
       id: "244-515",
       file: CACHE,
-      find: "    const { trash } = await this.layout();\n    assertOpen();\n    this.verified.delete(entry);\n    const result = await runDependencyHelper(",
+      find: "    const { trash } = await this.layout();\n    assertOpen();\n    this.verified.delete(entry);\n    const result = await this.capped(entry, (limits) =>",
       replace:
-        "    const { trash } = await this.layout();\n    this.verified.delete(entry);\n    const result = await runDependencyHelper(",
+        "    const { trash } = await this.layout();\n    this.verified.delete(entry);\n    const result = await this.capped(entry, (limits) =>",
       change: "publish a cache entry for a closed lease",
       tests: DEPENDENCY_TESTS,
     },

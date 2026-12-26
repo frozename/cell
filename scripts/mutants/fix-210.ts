@@ -128,7 +128,7 @@ export const fix210: MutantSet = {
     {
       id: "210-14",
       file: DISPATCH,
-      find: '  if (args.verb !== "sync-apply") return { release: () => undefined };',
+      find: '  if (args.verb !== "sync-apply" && args.verb !== "git-in") return { release: () => undefined };',
       replace: "  return { release: () => undefined };",
       change: "skip the early refusal and the body reservation",
       tests: NODE_TESTS,
@@ -161,8 +161,9 @@ export const fix210: MutantSet = {
     {
       id: "210-18",
       file: DISPATCH,
-      find: "      requiresReadyWorkspace: requiresReady,\n    },\n    args.args.planId,",
-      replace: "      requiresReadyWorkspace: true,\n    },\n    args.args.planId,",
+      find: '      requiresReadyWorkspace: requiresReady,\n    },\n    args.verb === "sync-apply" ? args.args.planId : undefined,',
+      replace:
+        '      requiresReadyWorkspace: true,\n    },\n    args.verb === "sync-apply" ? args.args.planId : undefined,',
       change: "precheck sync-apply as requiring a ready workspace",
       tests: NODE_TESTS,
     },
@@ -217,8 +218,8 @@ export const fix210: MutantSet = {
     {
       id: "210-25",
       file: ADAPTER,
-      find: '        return "unavailable";\n      return registry',
-      replace: '        return "reject";\n      return registry',
+      find: '        return "unavailable";\n      if (planId === undefined) return undefined;',
+      replace: '        return "reject";\n      if (planId === undefined) return undefined;',
       change: "precheck reports an unavailable workspace as a rejected plan",
       tests: NODE_TESTS,
     },
