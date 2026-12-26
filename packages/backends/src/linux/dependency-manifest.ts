@@ -76,51 +76,111 @@ export function usageRecord({ bytes, inodes }: TreeUsage): Buffer {
   return Buffer.from(`${JSON.stringify({ bytes, inodes })}\n`);
 }
 
-const open = '[["';
-const between = '],["';
-const close = "]]\n";
-/** Above the longest entry a manifest can hold for a path the kernel resolves. */
-const entryCharacters = 1024 * 1024;
+const quote = 0x22;
+const backslash = 0x5c;
+const comma = 0x2c;
+const openBracket = 0x5b;
+const closeBracket = 0x5d;
+const openBrace = 0x7b;
+const closeBrace = 0x7d;
+
+function isSpace(code: number): boolean {
+  return code === 0x20 || code === 0x0a || code === 0x0d || code === 0x09;
+}
+
+function invalidManifest(): Error {
+  return new Error("Invalid dependency manifest");
+}
 
 /**
- * Reads the usage of a tree published before usage was recorded, from its manifest, one entry at a
- * time. A quote inside a JSON string is always escaped, so `],["` only ever separates two entries.
+ * Reads the usage of a tree published before usage was recorded, from its manifest, holding one
+ * entry at a time. It accepts what JSON.parse of the whole manifest accepts: a comma ends an entry
+ * only outside every string and nested value, so a path or link target may hold any text, and
+ * JSON.parse checks each entry.
  */
 export class ManifestUsageReader {
   private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  /** The start of the current entry, from earlier chunks. */
   private pending = "";
+  /** Open arrays and objects, the manifest's own array included. */
+  private depth = 0;
   private opened = false;
+  private quoted = false;
+  private escaped = false;
   private bytes = 0;
   private inodes = 0;
 
   add(chunk: Uint8Array): void {
     this.bytes += chunk.byteLength;
-    this.pending += this.decoder.decode(chunk, { stream: true });
-    if (!this.opened) {
-      if (this.pending.length < open.length) return;
-      if (!this.pending.startsWith(open)) throw new Error("Invalid dependency manifest");
-      this.pending = this.pending.slice(open.length);
-      this.opened = true;
+    const text = this.decoder.decode(chunk, { stream: true });
+    let start = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      const entry = this.opened;
+      if (!this.delimits(text.charCodeAt(index))) continue;
+      if (entry) this.count(this.pending + text.slice(start, index));
+      this.pending = "";
+      start = index + 1;
     }
-    const entries = this.pending.split(between);
-    this.pending = entries.pop() ?? "";
-    for (const entry of entries) this.count(entry);
-    if (this.pending.length > entryCharacters) throw new Error("Invalid dependency manifest");
+    this.pending += text.slice(start);
   }
 
   /** The files' and the manifest's bytes, as a publish records them. */
   usage(): TreeUsage {
-    this.pending += this.decoder.decode();
-    if (!this.opened || !this.pending.endsWith(close))
-      throw new Error("Invalid dependency manifest");
-    this.count(this.pending.slice(0, -close.length));
+    this.decoder.decode();
+    if (!this.opened || this.depth !== 0) throw invalidManifest();
     return decodeTreeUsage({ bytes: this.bytes, inodes: this.inodes });
   }
 
-  private count(fields: string): void {
-    const entry: unknown = JSON.parse(`["${fields}]`);
-    if (!Array.isArray(entry)) throw new Error("Invalid dependency manifest");
+  /** Whether the character is a comma or a bracket of the manifest's own array. */
+  private delimits(code: number): boolean {
+    if (this.quoted) return this.readQuoted(code);
+    return this.depth === 0 ? this.readOutside(code) : this.readValue(code);
+  }
+
+  private readQuoted(code: number): false {
+    if (this.escaped) this.escaped = false;
+    else if (code === backslash) this.escaped = true;
+    else if (code === quote) this.quoted = false;
+    return false;
+  }
+
+  /** Only space surrounds the manifest's array. */
+  private readOutside(code: number): boolean {
+    if (isSpace(code)) return false;
+    if (code !== openBracket || this.opened) throw invalidManifest();
+    this.opened = true;
+    this.depth = 1;
+    return true;
+  }
+
+  private readValue(code: number): boolean {
+    switch (code) {
+      case quote:
+        this.quoted = true;
+        return false;
+      case comma:
+        return this.depth === 1;
+      case openBracket:
+      case openBrace:
+        this.depth += 1;
+        return false;
+      case closeBracket:
+      case closeBrace:
+        this.depth -= 1;
+        if (this.depth === 0 && code === closeBrace) throw invalidManifest();
+        return this.depth === 0;
+      default:
+        return false;
+    }
+  }
+
+  private count(text: string): void {
+    // An array without entries ends once, with nothing but space before the bracket.
+    if (this.depth === 0 && this.inodes === 0 && /^[ \t\n\r]*$/u.test(text)) return;
+    const entry: unknown = JSON.parse(text);
+    if (!Array.isArray(entry)) throw invalidManifest();
     const [, type, , size] = entry as unknown[];
+    if (typeof type !== "string") throw invalidManifest();
     const { bytes } = decodeTreeUsage({ bytes: size, inodes: 1 });
     if (type === "f") this.bytes += bytes;
     this.inodes += 1;
