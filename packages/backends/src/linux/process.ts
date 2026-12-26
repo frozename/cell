@@ -605,12 +605,17 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
     controller: ReadableStreamDefaultController<Uint8Array>,
   ): Promise<void> => {
     try {
-      const result = await readers[index].read();
-      if (result.done) {
-        finishOutput(index, controller);
-        return;
-      }
-      const payload = index === 1 ? metrics.push(result.value) : result.value;
+      let payload: Uint8Array;
+      // The metrics tail can withhold a whole read, and a stream is not pulled again for a pull that
+      // delivered nothing, so one pull reads until there are bytes to deliver or the output ends.
+      do {
+        const result = await readers[index].read();
+        if (result.done) {
+          finishOutput(index, controller);
+          return;
+        }
+        payload = index === 1 ? metrics.push(result.value) : result.value;
+      } while (payload.byteLength === 0);
       if (!budget.closed) enqueueCapped(controller, payload, budget, cap, closeOutputs);
     } catch (error) {
       ended[index] = true;
