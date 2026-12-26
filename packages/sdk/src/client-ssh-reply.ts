@@ -61,6 +61,7 @@ function readError(reply: SshReply, stderr: string, executing: boolean): void {
           stderr: childStderr(lines),
         }
       : {},
+    error.code,
   );
 }
 

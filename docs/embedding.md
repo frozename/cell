@@ -421,7 +421,10 @@ Classify tRPC errors by `error.data.code` on HTTP and the equivalent code on an 
 Data-plane SSH exits are 0 for a successful non-execution verb or the child's rc for a verified
 execution result. A final protocol error line carries a code and matching status. Status 65 covers
 `reject`, `lease_invalid` and `quota`. Status 69 covers `unavailable`, `tool_missing` and
-`preempted`. Do not forward those protocol statuses or lines as check results. See
+`preempted`. Do not forward those protocol statuses or lines as check results. The SDK reports the code
+as `refusal` on its `DeferError`. After `unavailable` on a verb other than `exec` or `run`, the same
+request can be sent again after a pause, within a bound the caller sets, or another candidate tried;
+for those two it does not prove that the command never started. See
 [§4.7](contracts/sandbox-v1.md#47-errors-refusal-and-result-precedence) for precedence and terminal
 mappings, including SSH establishment failure as `ssh`.
 

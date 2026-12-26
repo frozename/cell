@@ -1,6 +1,7 @@
 import type {
   AcquireRequest,
   AcquireResponse,
+  DataPlaneErrorCode,
   DeferReason,
   EpochS,
   ExecRequest,
@@ -27,11 +28,18 @@ export class DeferError extends Error {
   override readonly name = "DeferError";
   readonly reason: DeferReason;
   readonly output: Partial<ClientOutput>;
+  /** The node's own code when it refused a data-plane request, where `reason` covers several. */
+  readonly refusal: DataPlaneErrorCode | undefined;
 
-  constructor(reason: DeferReason, output: Partial<ClientOutput> = {}) {
+  constructor(
+    reason: DeferReason,
+    output: Partial<ClientOutput> = {},
+    refusal?: DataPlaneErrorCode,
+  ) {
     super(reason);
     this.reason = reason;
     this.output = output;
+    this.refusal = refusal;
   }
 }
 
