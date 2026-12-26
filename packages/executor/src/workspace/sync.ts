@@ -25,6 +25,7 @@ import {
 } from "./content.js";
 import { withChangedParents } from "./parent-times.js";
 import { calculatePlan } from "./plan.js";
+import { RunningInstall } from "./running-install.js";
 import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./sync-errors.js";
 import {
   canonicalArchive,
@@ -85,7 +86,7 @@ export class WorkspaceSync {
   private ready: boolean;
   private busy = false;
   private needsInspection = false;
-  private installing: Promise<undefined> | undefined;
+  readonly install = new RunningInstall();
   private readonly now: () => number;
   private readonly nextId: () => string;
   private readonly applier: WorkspaceApplier;
@@ -164,14 +165,6 @@ export class WorkspaceSync {
       plan.lease === lease &&
       plan.generation === this.generation
     );
-  }
-
-  /**
-   * The end of an install that an ended lease left running, which still reads its archive's
-   * entries; undefined while none runs. Never rejects.
-   */
-  installEnd(): Promise<undefined> | undefined {
-    return this.installing;
   }
 
   requiresInspection(): boolean {
@@ -274,17 +267,6 @@ export class WorkspaceSync {
       return await Promise.race([operation, stopped]);
     } finally {
       signal.removeEventListener("abort", abort);
-    }
-  }
-
-  private async tracked(install: Promise<void>): Promise<void> {
-    const end = Promise.withResolvers<undefined>();
-    this.installing = end.promise;
-    try {
-      await install;
-    } finally {
-      this.installing = undefined;
-      end.resolve(undefined);
     }
   }
 
@@ -425,7 +407,7 @@ export class WorkspaceSync {
     await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
     const installed = this.applier.installEntries(install, signal, ...offered);
-    await this.untilTermination(this.tracked(installed), signal);
+    await this.untilTermination(this.install.watch(installed), signal);
     const manifest = await this.stageManifest(plan, leaseState, signal, fence);
     this.checkLease(leaseState, signal);
     if (!manifest.commit()) reject();

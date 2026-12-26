@@ -586,7 +586,7 @@ export class LeaseRuntime {
         return failed(this.leaseError() ?? syncError(error));
       } finally {
         // Not awaited: the lease's cleanup may be what ends an install, and it waits for this.
-        inUse.resolve(sync.installEnd());
+        inUse.resolve(sync.install.end());
       }
     });
   }
