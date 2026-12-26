@@ -4,6 +4,7 @@ import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./p
 
 import { provesAbsence } from "./absence.js";
 import { diskGiBToBytes, TMPFS_PAGE_ALIGN_BYTES, tmpfsMountSizes } from "./disk-quota.js";
+import { lineHas } from "./engine-message.js";
 import { FETCH_UNIT_PREFIX } from "./fetch-argv.js";
 import { runCommandWithExitProof } from "./process.js";
 import { isSafeId, LEASE_UNIT_PREFIX, PROBE_UNIT_PREFIX, text } from "./validation.js";
@@ -106,7 +107,8 @@ export function sandboxTmpfsMount(volume: SandboxTmpfsVolume): string {
 }
 
 function missingVolume(result: CommandResult): boolean {
-  return /no such volume|volume .* not found/i.test(text(result.stderr));
+  const message = text(result.stderr);
+  return /no such volume/i.test(message) || lineHas(message, /volume /i, / not found/i);
 }
 
 function settled(result: CommandResult): boolean {

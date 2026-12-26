@@ -13,6 +13,7 @@ import type { LinuxBackendOptions, OciRuntime } from "./types.js";
 
 import { provesAbsence } from "./absence.js";
 import { BackendConfigError } from "./backend-config-error.js";
+import { lineHas } from "./engine-message.js";
 import { type DependencyBindSources, dependencyMemberPath } from "./paths.js";
 import { podmanFailure } from "./process.js";
 import { seccompProfileName, SeccompProfiles } from "./seccomp-profiles.js";
@@ -266,8 +267,10 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   nameConflict(step: "create" | "create-volumes", result: CommandResult): boolean {
-    const pattern = step === "create" ? /already exists|name .* in use/i : /in use|being used/i;
-    return pattern.test(text(result.stderr));
+    const message = text(result.stderr);
+    return step === "create"
+      ? /already exists/i.test(message) || lineHas(message, /name /i, / in use/i)
+      : /in use|being used/i.test(message);
   }
 
   removed(result: CommandResult): boolean {
@@ -275,11 +278,9 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   missing(result: CommandResult): boolean {
-    return (
-      !result.timedOut &&
-      !result.outputLimitReached &&
-      /no such container|container .* not found/i.test(text(result.stderr))
-    );
+    if (result.timedOut || result.outputLimitReached) return false;
+    const message = text(result.stderr);
+    return /no such container/i.test(message) || lineHas(message, /container /i, / not found/i);
   }
 
   existsArgv(container: string): string[] {
