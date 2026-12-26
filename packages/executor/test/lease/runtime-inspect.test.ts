@@ -245,3 +245,44 @@ test("does not return a completed inspection plan after the lease ends", async (
   expect(await plan).toMatchObject({ ok: false, error: { code: "preempted" } });
   await stop;
 });
+
+// Kills: letting an entry past the path limits fail every plan, so that the lease could never be
+// synchronized again, or leaving it out of the removals.
+test("a retained tree with entries past the path limits is planned, cleaned and made ready", async () => {
+  const wide = "w".repeat(256);
+  const { runtime, removed } = fixture(() =>
+    Promise.resolve([
+      { path: wide, type: "directory", mode: 0o755, mtimeNs: 0n },
+      { path: `${wide}/ref`, type: "symlink", link: "x", mtimeNs: 0n },
+    ]),
+  );
+  await runtime.start();
+  expect(await runtime.syncPlan([])).toMatchObject({
+    ok: true,
+    reply: { need: [], remove: [wide, `${wide}/ref`] },
+  });
+  expect(await runtime.syncApply({ planId: "plan-1", bytes: 1024, entries: [] })).toMatchObject({
+    ok: true,
+  });
+  expect(removed).toEqual([wide, `${wide}/ref`]);
+  expect(runtime.isReady()).toBe(true);
+});
+
+// Kills: accepting a manifest entry past the limits, inspecting before the manifest is refused, or
+// refusing it with another code.
+test.each([
+  ["path", { path: "a".repeat(256), link: "x" }],
+  ["link target", { path: "ref", link: "a".repeat(4096) }],
+])("a manifest with a %s past the limits is refused before any mutation", async (_label, entry) => {
+  let inspected = 0;
+  const { runtime, removed } = fixture(() => {
+    inspected++;
+    return Promise.resolve([{ path: "old", type: "other" }]);
+  });
+  await runtime.start();
+  expect(
+    await runtime.syncPlan([{ ...entry, type: "symlink", size: 0, mtime: 0, mode: 0 }]),
+  ).toMatchObject({ ok: false, error: { code: "reject" } });
+  expect({ inspected, removed }).toEqual({ inspected: 0, removed: [] });
+  expect(await runtime.syncPlan([])).toMatchObject({ ok: true, reply: { remove: ["old"] } });
+});

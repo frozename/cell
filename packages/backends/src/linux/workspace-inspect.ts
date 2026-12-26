@@ -1,6 +1,7 @@
 import type { RevalidationRow } from "@cell/executor";
 import type { BigIntStats } from "node:fs";
 
+import { workspacePath } from "@cell/contract";
 import { SyncQuota, SyncReject } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { read } from "node:fs";
@@ -139,10 +140,18 @@ class WorkspaceInspection {
         mtimeNs: stat.mtimeNs,
       });
       // The executor marks setuid/sticky directories stale. Reporting children would orphan them.
-      if ((stat.mode & 0o5000n) === 0n) await this.walk(fd, path + "/");
+      if ((stat.mode & 0o5000n) === 0n && this.descends(path)) await this.walk(fd, path + "/");
     } finally {
       this.fs.closeFd(fd);
     }
+  }
+
+  /**
+   * Sync planning removes a directory past the path limits with all it holds, so what lies below
+   * is not listed. A revalidation still proves every entry of the tree it would reuse.
+   */
+  private descends(path: string): boolean {
+    return this.mode === "revalidate" || workspacePath.safeParse(path).success;
   }
 
   private async protectedDirectory(fd: number, path: string): Promise<void> {

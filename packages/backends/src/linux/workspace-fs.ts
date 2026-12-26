@@ -562,7 +562,7 @@ export class WorkspaceFilesystem {
     }
   }
 
-  moveEntry(fromFd: number, key: string, toFd: number, name: string): void {
+  moveEntry(fromFd: number, key: string | Buffer, toFd: number, name: string): void {
     if (this.native.renameat(fromFd, component(key), toFd, component(name)) !== 0)
       filesystemFailure(this.native.errno());
   }

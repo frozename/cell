@@ -11,7 +11,12 @@ import { linuxWorkspaceFilesystem } from "./workspace-fs.js";
 import { WorkspaceInput } from "./workspace-input.js";
 import { readManagedViews } from "./workspace-inspect-input.js";
 import { inspectWorkspace } from "./workspace-inspect.js";
-import { batchExit, inspectionOutputMaxBytes, readinessFrame } from "./workspace-protocol.js";
+import {
+  batchExit,
+  inspectionOutputMaxBytes,
+  maxBatchEntries,
+  readinessFrame,
+} from "./workspace-protocol.js";
 import { revalidationVerdict } from "./workspace-revalidate.js";
 import { WorkspaceRemovalTree } from "./workspace-source.js";
 import {
@@ -29,15 +34,21 @@ function target(path: string): { parts: string[]; name: string } {
 }
 
 /**
- * The dirty directories that still exist. One at or under a path the batch removed went
- * with it; its parent's flush covers the removal. If a directory entry reinstalled it, that
- * entry flushes itself; anything else there now, such as a file, is not a directory to flush.
+ * The paths that lie below no other one. Removing these removes the rest with them, so no
+ * directory a removal leaves dirty is itself removed, and the path to each subtree is opened once.
+ * Last first, as the batch orders them.
  */
-function existing(keys: Iterable<string>, removed: ReadonlySet<string>): string[] {
-  return [...keys].filter((key) => {
-    const parts = key.split("/");
-    return !parts.some((_, i) => removed.has(parts.slice(0, i + 1).join("/")));
-  });
+function outermost(paths: readonly string[]): string[] {
+  // NUL is in no path and sorts before every name, so what lies below a path directly follows it.
+  const ordered = paths.map((path) => path.replaceAll("/", "\0")).sort();
+  const kept: string[] = [];
+  let last: string | undefined;
+  for (const path of ordered) {
+    if (last !== undefined && path.startsWith(last)) continue;
+    kept.push(path.replaceAll("\0", "/"));
+    last = `${path}\0`;
+  }
+  return kept.toReversed();
 }
 
 class MarkerlessFailure extends Error {}
@@ -74,16 +85,15 @@ class WorkspaceTransaction {
 
   /**
    * Removes `paths` and records each removal's parent in `dirty` without flushing it, so a
-   * directory both removed from and renamed into is flushed once. Returns the paths removed.
+   * directory both removed from and renamed into is flushed once.
    */
   private async removePaths(
     workspaceFd: number,
     paths: readonly string[],
     managedViews: readonly string[],
     dirty: Set<string>,
-  ): Promise<ReadonlySet<string>> {
-    const removed = new Set<string>();
-    if (paths.length === 0) return removed;
+  ): Promise<void> {
+    if (paths.length === 0) return;
     // Under `podman unshare` the mount check cannot see the container's view
     // binds at <member>/node_modules, so refuse before the first removal any
     // path that is a managed view or an ancestor of one. The root view and the
@@ -96,15 +106,17 @@ class WorkspaceTransaction {
     }
     const { dev } = await this.fs.entryStat(workspaceFd);
     const id = await this.fs.mountId(workspaceFd);
+    const subtrees = outermost(paths);
     const tree = new WorkspaceRemovalTree(
       this.fs,
       { dev, id },
       () => {
         this.input.check();
       },
-      this.removalEntryLimit,
+      // The limit is on content the plan does not name.
+      (this.removalEntryLimit ?? maxBatchEntries) + paths.length - subtrees.length,
     );
-    for (const path of paths) {
+    for (const path of subtrees) {
       await setImmediate();
       this.input.check();
       const { parts, name } = target(path);
@@ -114,12 +126,10 @@ class WorkspaceTransaction {
         await tree.checkMount(parentFd);
         await tree.remove(parentFd, name);
         dirty.add(parts.join("/"));
-        removed.add(path);
       } finally {
         this.fs.closeFd(parentFd);
       }
     }
-    return removed;
   }
 
   private async syncDirectories(workspaceFd: number, keys: Iterable<string>): Promise<void> {
@@ -150,14 +160,13 @@ class WorkspaceTransaction {
     managedViews: readonly string[],
   ): Promise<void> {
     const dirty = new Set<string>();
-    let removed: ReadonlySet<string>;
     try {
-      removed = await this.removePaths(workspaceFd, paths, managedViews, dirty);
+      await this.removePaths(workspaceFd, paths, managedViews, dirty);
     } catch (error) {
       await this.syncDirectoriesQuietly(workspaceFd, dirty);
       throw error;
     }
-    await this.syncDirectories(workspaceFd, existing(dirty, removed));
+    await this.syncDirectories(workspaceFd, dirty);
   }
 
   private async prepareEntry(
@@ -290,14 +299,14 @@ class WorkspaceTransaction {
     await permit();
     const dirty = new Set<string>();
     try {
-      const removed = await this.removePaths(workspaceFd, batch.remove, batch.managedViews, dirty);
+      await this.removePaths(workspaceFd, batch.remove, batch.managedViews, dirty);
       await this.publishAll(
         batchFd,
         workspaceFd,
         [...directories, ...ordered.filter(({ entry }) => entry.type !== "directory")],
         dirty,
       );
-      await this.syncUnfinished(workspaceFd, dirty, directories, removed);
+      await this.syncUnfinished(workspaceFd, dirty, directories);
       for (const { entry } of directories.reverse()) {
         this.input.check();
         await this.finishDirectory(workspaceFd, entry, dirty);
@@ -318,11 +327,10 @@ class WorkspaceTransaction {
     workspaceFd: number,
     dirty: Set<string>,
     directories: readonly { readonly entry: InstallEntry }[],
-    removed: ReadonlySet<string>,
   ): Promise<void> {
     const finished = new Set(directories.map(({ entry }) => entry.path));
     const unfinished = [...dirty].filter((key) => !finished.has(key));
-    await this.syncDirectories(workspaceFd, existing(unfinished, removed));
+    await this.syncDirectories(workspaceFd, unfinished);
     for (const key of unfinished) dirty.delete(key);
   }
 
