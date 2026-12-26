@@ -30,11 +30,19 @@ and stops after release. After the evidence exec and before the sibling starts, 
   long as the slice does;
 - the container's state from `podman container inspect`: its status, exit code and OOM flag.
 
+The waits for the slice's start and stop and for the inspection are bounded to 15 seconds each. An
+inspection that does not end in time counts as a state that was not read. A slice that does not start
+in time fails the case before its unit is created, and one that does not stop in time fails the
+cleanup.
+
 These readings are required in addition to the unit's own evidence and never replace it. The case
 fails when the first `memory.max` is missing or wrong, when the container state was not read, when the
 slice records no kill, or when it has no limit witness of its own. That witness is a positive `oom`
 counter or a peak within 16 MiB of the limit; a peak more than 16 MiB above the limit always fails.
 Nothing is retried.
+
+A sibling unit that does not start is recorded as an exec without a result: the case fails on the
+sibling's conditions and still prints the readings taken before it.
 
 The limit witness is `memory.events.oom` greater than zero or `memory.peak` within 16 MiB of the
 limit. The case fails unless at least one readable value witnesses the limit, so it also fails when
