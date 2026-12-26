@@ -117,7 +117,7 @@ function observe(input: HandleDataPlaneInput, counter: Counter): void {
 
 function bodyFailure(
   input: HandleDataPlaneInput,
-  code: Exclude<Awaited<ReturnType<typeof validateBody>>, ParsedArgs>,
+  code: Exclude<Awaited<ReturnType<typeof validateBody>>, ParsedArgs | "stopped">,
 ): Outcome {
   if (code !== "quota") observe(input, "decodeGuardTrips");
   return failure(errors[code === "archiveQuota" ? "quota" : code]);
@@ -157,6 +157,24 @@ function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Author
   return release === undefined ? { refused: failure(errors.bodyBudget) } : { release };
 }
 
+async function receive(
+  input: HandleDataPlaneInput,
+  pipe: RequestPipe,
+  header: RequestHeader,
+  args: ParsedArgs,
+  auth: Authorized,
+  output: ReplyPipe,
+): Promise<Outcome> {
+  const authorized = (): boolean => typeof authorize(input, header) !== "string";
+  const validated = await validateBody(pipe, args, auth.lease, authorized);
+  // Admission states why the lease no longer allows the request, as it does after any body.
+  if (validated === "stopped") return await operate(input, header, args, auth, output);
+  if (typeof validated === "string") return bodyFailure(input, validated);
+  if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
+  output.timeline?.enter("admit");
+  return await operate(input, header, validated, auth, output);
+}
+
 async function dispatch(
   input: HandleDataPlaneInput,
   pipe: RequestPipe,
@@ -192,11 +210,7 @@ async function dispatch(
   const reservation = reserveBody(input, args, auth);
   if ("refused" in reservation) return observed(reservation.refused);
   try {
-    const validated = await validateBody(pipe, args, auth.lease);
-    if (typeof validated === "string") return observed(bodyFailure(input, validated));
-    if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
-    output.timeline?.enter("admit");
-    return observed(await operate(input, parsed.header, validated, auth, output));
+    return observed(await receive(input, pipe, parsed.header, args, auth, output));
   } finally {
     reservation.release();
   }

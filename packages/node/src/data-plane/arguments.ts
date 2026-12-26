@@ -14,7 +14,13 @@ import {
   type SignalRequest,
   SignalRequestSchema,
 } from "@cell/contract";
-import { type ArchiveReader, SyncQuota, SyncReject, TarArchiveReader } from "@cell/executor";
+import {
+  type ArchiveReader,
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  TarArchiveReader,
+} from "@cell/executor";
 
 import type { DataPlaneExecRequest, DataPlaneLease, DataPlaneStructuredRequest } from "./types.js";
 
@@ -179,13 +185,17 @@ async function inspectArchive(
   args: Extract<ParsedArgs, { verb: "sync-apply" }>,
   body: Uint8Array,
   lease: DataPlaneLease,
-): Promise<ParsedArgs | Failure | "archiveQuota"> {
+  authorized: () => boolean,
+): Promise<ParsedArgs | Failure | "archiveQuota" | "stopped"> {
   try {
     const archive = TarArchiveReader.takingOwnershipOf(body);
-    const inspected = await archive.inspectOwned();
+    const inspected = await archive.inspectOwned(undefined, () => {
+      if (!authorized()) throw new SyncLeaseInvalid();
+    });
     return inspected.expandedBytes > transferLimit(lease) ? "quota" : { ...args, archive };
   } catch (error) {
     if (error instanceof SyncQuota) return "archiveQuota";
+    if (error instanceof SyncLeaseInvalid) return "stopped";
     // Archive policy runs after workspace admission, unlike byte framing and quota checks.
     if (error instanceof SyncReject) return args;
     throw error;
@@ -201,11 +211,16 @@ export function validateArguments(
   return parse(header, lease);
 }
 
+/**
+ * Reads the body and checks it. No activity is held yet, so nothing aborts a long check when the
+ * lease ends: `authorized` is asked at each of its yields, and "stopped" means it answered no.
+ */
 export async function validateBody(
   pipe: RequestPipe,
   args: ParsedArgs,
   lease: DataPlaneLease,
-): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota"> {
+  authorized: () => boolean,
+): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota" | "stopped"> {
   let body: Uint8Array | undefined;
   try {
     body = await pipe.body(
@@ -216,5 +231,5 @@ export async function validateBody(
   }
   if (body === undefined) return "reject";
   if (args.verb === "git-in") return { ...args, body };
-  return args.verb === "sync-apply" ? await inspectArchive(args, body, lease) : args;
+  return args.verb === "sync-apply" ? await inspectArchive(args, body, lease, authorized) : args;
 }

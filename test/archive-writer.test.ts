@@ -27,3 +27,23 @@ test("round trips ordered entries", async () => {
   expect(result[2]?.data).toEqual(new Uint8Array());
   expect(result[3]?.link).toBe("dir/target");
 });
+
+// Kills: a node limit on PAX values or metadata that the longest paths, links and times pass.
+test("the reader accepts the longest entries the writer can describe", async () => {
+  const longest = (index: number): string =>
+    `${String(index).padStart(4, "0")}/${"d".repeat(249)}/`.padEnd(3840, `${"d".repeat(255)}/`) +
+    "f".repeat(255);
+  const input = Array.from({ length: 2000 }, (_, index) => ({
+    path: longest(index),
+    type: "symlink" as const,
+    mode: 0o777,
+    mtime: Number.MAX_SAFE_INTEGER,
+    link: "l".repeat(4095),
+  }));
+  expect(input[0]?.path).toHaveLength(4095);
+  const body = new Uint8Array(await new Response(prepareArchive(input).stream()).arrayBuffer());
+  const { entries: result } = await TarArchiveReader.takingOwnershipOf(body).read();
+  expect(result.map(({ path, link }) => ({ path, link }))).toEqual(
+    input.map(({ path, link }) => ({ path, link })),
+  );
+});

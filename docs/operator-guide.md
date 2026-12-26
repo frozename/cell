@@ -200,6 +200,8 @@ missed history.
 
 Sync-apply reservations are wire-byte reservations. The node data plane buffers a body once, hands ownership of that buffer to archive parsing, and keeps file payloads as views of the single copy through validation and the installation handoff; archives supplied through the public in-process API are still defensively copied. Reference local peak-RSS growth was about 1.01x the 64 MiB body and 1.001x the opt-in 512 MiB body, so no additional body-copy multiplier is needed in the reservation.
 
+An uploaded archive holds at most 100,000 entries, 1 MiB of PAX metadata per header, 64 MiB of it in total and 1000 global PAX headers; past any of these the upload is refused as over quota. A PAX modification time longer than 64 characters, or a path, link target or size longer than any a manifest can hold, is refused as invalid. The parse yields the event loop about once per MiB, and stops at the next yield once the lease has ended.
+
 ### Admission keys
 
 `admission` is the nested object on `NodeServiceDependencies`. The node supplies `databasePath`, `epochSeconds`, `snapshot` and `activeLeaseCount` itself, so they are not configurable here. Provide measured gate inputs, not a verdict: the node owns the thresholds and the acquire queue.

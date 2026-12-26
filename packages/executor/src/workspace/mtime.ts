@@ -1,4 +1,9 @@
+/** Longer than any tar writer's decimal seconds, nanoseconds and sign. */
+export const maxTimestampLength = 64;
+
 export function paxMilliseconds(value: string): bigint {
+  // An entry's timestamp is parsed several times, and one global record can set every entry's.
+  if (value.length > maxTimestampLength) throw new Error("PAX timestamp too long");
   const negative = value.startsWith("-");
   const unsigned = negative ? value.slice(1) : value;
   const parts = unsigned.split(".");
