@@ -14,7 +14,10 @@ import {
   memoryExhaustContained,
 } from "../linux-real/adversarial/criteria.js";
 import { describeAdversarialFailure } from "../linux-real/adversarial/failure-summary.js";
-import { runMemoryExhaust } from "../linux-real/adversarial/memory-exhaust.js";
+import {
+  runMemoryExhaust,
+  runReportedMemoryExhaust,
+} from "../linux-real/adversarial/memory-exhaust.js";
 import { ADVERSARIAL_BOUNDS } from "../linux-real/adversarial/types.js";
 
 const SIBLING = "adv-memory-sibling";
@@ -50,6 +53,7 @@ const limitRead = exec(0, `memory.max=${String(LIMIT)}\nmemory-limit-read\n`);
 interface FakeHost {
   readonly container?: ContainerState | undefined;
   readonly counters?: Partial<HostMemoryCounters>;
+  readonly siblingRefused?: boolean;
 }
 
 const alive: ContainerState = { status: "running", exitCode: 0, oomKilled: false };
@@ -66,7 +70,7 @@ interface FakeUnit {
 /** A harness whose workload unit answers its execs in order; `undefined` is an exec that threw. */
 function fakeUnit(
   replies: readonly (CommandResult | undefined)[],
-  { container, counters }: FakeHost = { container: alive },
+  { container, counters, siblingRefused }: FakeHost = { container: alive },
 ): FakeUnit {
   const scripts: string[] = [];
   const steps: string[] = [];
@@ -76,7 +80,9 @@ function fakeUnit(
     start: (leaseId, kind) => {
       kinds.set(leaseId, kind);
       steps.push(`start ${leaseId}`);
-      return Promise.resolve();
+      return leaseId === SIBLING && siblingRefused === true
+        ? Promise.reject(new Error("start failed at /operator-local-path"))
+        : Promise.resolve();
     },
     run: (leaseId, script) => {
       if (leaseId === SIBLING) return Promise.resolve(exec(0, "ok\n"));
@@ -551,4 +557,50 @@ test("the memory workload runs in a unit that outlives its exec", async () => {
   await runMemoryExhaust(unit.harness, unit.host);
   expect(unit.kinds.get("adv-memory-exhaust")).toBe("terminal");
   expect(unit.scripts).toHaveLength(3);
+});
+
+// Kills: a sibling that did not start ending the run before the readings are reported, or being
+// judged by an exec that cannot have reached it.
+test("a sibling that does not start fails the case, with the evidence still printed", async () => {
+  const unit = fakeUnit([limitRead, killed, evidence()], {
+    container: alive,
+    siblingRefused: true,
+  });
+  const lines: string[] = [];
+  const result = await runReportedMemoryExhaust(unit.harness, unit.host, (line) => {
+    lines.push(line);
+  });
+  expect(memoryExhaustContained(result)).toBe(false);
+  expect(result.sibling.observed).toBe(false);
+  expect(lines).toHaveLength(1);
+  const [line = ""] = lines;
+  expect(line).toStartWith("memory-exhaust evidence: {");
+  expect(line).not.toContain("operator-local-path");
+  expect(JSON.parse(line.slice(line.indexOf("{")))).toMatchObject({
+    failedConditions: [
+      "sibling-observed",
+      "sibling-exit-zero",
+      "sibling-not-timed-out",
+      "sibling-output-not-truncated",
+      "sibling-completion-marker",
+      "sibling-output-ok",
+    ],
+    stage: "allocator-ended",
+    containerStatus: "running",
+    hostOomKillEvents: 1,
+    hostMemoryPeakBytes: LIMIT,
+  });
+});
+
+// Kills: printing the evidence only when the case fails, which leaves nothing to compare a rare
+// failure with.
+test("the evidence is printed once when the case passes", async () => {
+  const unit = fakeUnit([limitRead, killed, evidence()]);
+  const lines: string[] = [];
+  const result = await runReportedMemoryExhaust(unit.harness, unit.host, (line) => {
+    lines.push(line);
+  });
+  expect(memoryExhaustContained(result)).toBe(true);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('"failedConditions":[]');
 });

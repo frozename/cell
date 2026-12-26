@@ -5,6 +5,7 @@ import type { AdversarialHarness } from "./harness.js";
 import type { MemoryHostObserver } from "./host-evidence.js";
 import type { AllocatorObservation, MemoryExhaustResult } from "./types.js";
 
+import { describeAdversarialFailure } from "./failure-summary.js";
 import { classifyExecFailure, executionObservation, numericField, text } from "./output.js";
 import { ADVERSARIAL_BOUNDS } from "./types.js";
 
@@ -110,6 +111,20 @@ async function tryRun(
   }
 }
 
+/** Runs in a unit started for it. A unit that does not start is an exec without a result. */
+async function tryRunInNewUnit(
+  harness: AdversarialHarness,
+  leaseId: string,
+  script: string,
+): Promise<CommandResult | undefined> {
+  try {
+    await harness.start(leaseId, "check", limits);
+  } catch {
+    return undefined;
+  }
+  return await tryRun(harness, leaseId, script);
+}
+
 /** A `key=1` or `key=0` line, undefined when it is absent or says anything else. */
 function flagField(output: string, key: string): boolean | undefined {
   const value = numericField(output, key);
@@ -146,8 +161,8 @@ export async function runMemoryExhaust(
   const hostCounters = await host.memoryCounters();
   const container = await host.containerState(LEASE);
   // The sibling starts only after the workload is over, in its own cgroup with its own limits.
-  await harness.start(SIBLING_LEASE, "check", limits);
-  const siblingResult = await tryRun(harness, SIBLING_LEASE, "echo ok");
+  // If it does not start, the case fails on that and keeps the readings already taken.
+  const siblingResult = await tryRunInNewUnit(harness, SIBLING_LEASE, "echo ok");
   const siblingOutput = siblingResult === undefined ? "" : text(siblingResult.stdout);
   return {
     kind: "memory-exhaust",
@@ -167,4 +182,18 @@ export async function runMemoryExhaust(
     sibling: executionObservation(siblingResult, siblingOutput, "ok"),
     siblingOutput,
   };
+}
+
+/**
+ * Runs the case and reports its sanitized summary, on a pass too: a rare failure can then be compared
+ * with the kill count, exit status and peak of ordinary runs.
+ */
+export async function runReportedMemoryExhaust(
+  harness: AdversarialHarness,
+  host: MemoryHostObserver,
+  report: (line: string) => void,
+): Promise<MemoryExhaustResult> {
+  const result = await runMemoryExhaust(harness, host);
+  report(`memory-exhaust evidence: ${describeAdversarialFailure(result)}`);
+  return result;
 }

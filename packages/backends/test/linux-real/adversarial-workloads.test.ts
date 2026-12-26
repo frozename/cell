@@ -20,7 +20,7 @@ import {
   evidenceSliceName,
   userSliceCgroup,
 } from "./adversarial/host-evidence.js";
-import { runMemoryExhaust } from "./adversarial/memory-exhaust.js";
+import { runReportedMemoryExhaust } from "./adversarial/memory-exhaust.js";
 import { runNetworkAttempt } from "./adversarial/network-attempt.js";
 import { runProcProbe } from "./adversarial/proc-probe.js";
 import { podman } from "./backend-fixture.js";
@@ -78,17 +78,15 @@ async function runProvisionedDiskFill(): Promise<DiskFillResult> {
   return await runDiskFill(diskHarness, slot);
 }
 
-// The sanitized summary is printed on a pass too: a rare failure can then be compared with the kill
-// count, exit status and peak of ordinary runs.
-async function runReportedMemoryExhaust(): Promise<AdversarialResult> {
+async function runPreparedMemoryExhaust(): Promise<AdversarialResult> {
   const uid = getuid?.();
   if (uid === undefined) throw new Error("Linux service identity is unavailable");
   const host = createMemoryHostObserver({ cgroup: userSliceCgroup(uid, evidenceSlice), podman });
   // Prepared here, not in beforeAll: a slice that cannot start must fail this case alone.
   await memoryHarness.prepare();
-  const result = await runMemoryExhaust(memoryHarness, host);
-  console.error(`memory-exhaust evidence: ${describeAdversarialFailure(result)}`);
-  return result;
+  return await runReportedMemoryExhaust(memoryHarness, host, (line) => {
+    console.error(line);
+  });
 }
 
 const runners: Record<AdversarialCaseName, Runner> = {
@@ -96,7 +94,7 @@ const runners: Record<AdversarialCaseName, Runner> = {
   "disk-fill": runProvisionedDiskFill,
   "proc-probe": runProcProbe,
   "network-attempt": runNetworkAttempt,
-  "memory-exhaust": runReportedMemoryExhaust,
+  "memory-exhaust": runPreparedMemoryExhaust,
 };
 
 async function cleanupHarnesses(): Promise<void> {
