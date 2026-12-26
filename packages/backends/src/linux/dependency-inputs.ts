@@ -183,7 +183,7 @@ async function declaredMembers(
   patterns: string[],
 ): Promise<ReadonlySet<string>> {
   const members = new Set<string>();
-  for (const pattern of new Set(patterns)) {
+  for (const pattern of patterns) {
     const parts = pattern.split("/");
     const target = parts.pop() ?? "";
     if (parts.some((part) => part.startsWith(".") || part.toLowerCase() === "node_modules"))

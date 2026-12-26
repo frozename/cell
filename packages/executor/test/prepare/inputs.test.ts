@@ -1,5 +1,6 @@
 import {
   DEFAULT_DEPENDENCY_INPUT_LIMITS,
+  type DependencyInputs,
   expandMembers,
   type MemberDirectory,
   parseMemberPatterns,
@@ -488,6 +489,7 @@ test("default lockfile, manifest, member and patch caps match the prepare policy
     lockfileBytes: 32 * 1024 * 1024,
     manifestBytes: 1024 * 1024,
     memberCount: 512,
+    patternCount: 1024,
     patchCount: 1024,
     patchFileBytes: 1024 * 1024,
     patchTotalBytes: 8 * 1024 * 1024,
@@ -563,6 +565,39 @@ test("member parser accepts arrays and package lists with literal and final-star
   expect(parseMemberPatterns(patterns)).toEqual(patterns);
   expect(parseMemberPatterns({ packages: patterns })).toEqual(patterns);
   expect(parseMemberPatterns(undefined)).toEqual([]);
+});
+
+// Kills: returning or counting a repeated pattern again, changing the order of the others, or moving
+// the default limit by one.
+test("member parser keeps the first of repeated patterns and limits the distinct ones", () => {
+  const distinct = Array.from({ length: 1024 }, (_, index) => `packages/m${String(index)}`);
+  expect(parseMemberPatterns(distinct.flatMap((pattern) => [pattern, pattern]))).toEqual(distinct);
+  expect(parseMemberPatterns([...distinct, ...distinct])).toEqual(distinct);
+  expect(() => parseMemberPatterns([...distinct, "apps/*"])).toThrow("Too many workspace patterns");
+});
+
+function withPatterns(patterns: readonly string[]): DependencyInputs {
+  const root = JSON.parse(new TextDecoder().decode(inputs.rootManifest)) as Record<string, unknown>;
+  return { ...inputs, rootManifest: bytes(JSON.stringify({ ...root, workspaces: patterns })) };
+}
+
+// Kills: a result that depends on how often a pattern is repeated, a member matched by neither its
+// own path nor its parent's final star, or ignoring a configured pattern limit.
+test("repeated patterns give the result of one, up to the configured number", () => {
+  const validate = (patterns: readonly string[], patternCount: number): unknown => {
+    const { members } = validateDependencyInputs(withPatterns(patterns), requestDigest, [origin], {
+      patternCount,
+    });
+    return members;
+  };
+  const once = ["packages/*", "packages/tools/*"];
+  const paths = inputs.members.map(({ path }) => path);
+  const expected = validateDependencyInputs(inputs, requestDigest, [origin]).members;
+  expect(validate(once, 2)).toEqual(expected);
+  expect(validate([...once, ...once, ...once], 2)).toEqual(expected);
+  expect(validate([...paths, ...paths], paths.length)).toEqual(expected);
+  expect(() => validate(once, 1)).toThrow("Too many workspace patterns");
+  expect(() => validate(["apps/*", "apps/*"], 2)).toThrow("Undeclared workspace member");
 });
 
 const invalidPatterns = [
