@@ -132,10 +132,11 @@ export interface LinuxBackendOptions {
    */
   readonly gitImport?: boolean;
   /**
-   * The most `git-in` imports this backend runs at once, default 2. Each import holds its bundle
-   * and up to `maxExpandedBytes` plus 16 MiB of importer output in the node process, outside any
-   * cgroup, and runs its own 2 GiB, one-CPU container outside the lease's limits; an import past
-   * the bound is refused as `unavailable`. Must be a positive integer.
+   * The most `git-in` imports this backend runs at once, default 2, each counted until its tree
+   * is published or its publication has failed. Until then it holds its bundle and up to
+   * `maxExpandedBytes` plus 16 MiB of importer output in the node process, outside any cgroup. It
+   * also runs its own 2 GiB, one-CPU container outside the lease's limits. An import past the
+   * bound is refused as `unavailable`. Must be a positive integer.
    */
   readonly gitImportConcurrency?: number;
   /**

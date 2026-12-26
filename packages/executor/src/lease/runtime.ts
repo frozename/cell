@@ -571,17 +571,22 @@ export class LeaseRuntime {
     )
       return Promise.resolve(failed(refusal ?? execErrors.unavailable));
     return this.run(async () => {
+      const inUse = Promise.withResolvers<undefined>();
       try {
-        const imported = await gitImport(input.head, input.body, this.lifetime.signal);
+        const { head, body } = input;
+        const imported = await gitImport(head, body, this.lifetime.signal, inUse.promise);
         const before = this.leaseError();
         if (before !== undefined) return failed(before);
         if (!imported.ok) return failed(gitRefusal(imported.reason));
-        await this.publishImport(sync, applier, imported.entries, input.body.byteLength);
+        await this.publishImport(sync, applier, imported.entries, body.byteLength);
         const ended = this.leaseError();
         return ended === undefined ? { ok: true, reply: { head: imported.head } } : failed(ended);
       } catch (error) {
         if (needsRetirement(error)) this.retire("Dependency view detach could not be proven");
         return failed(this.leaseError() ?? syncError(error));
+      } finally {
+        // Not awaited: the lease's cleanup may be what ends an install, and it waits for this.
+        inUse.resolve(sync.installEnd());
       }
     });
   }

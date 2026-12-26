@@ -86,9 +86,16 @@ export interface IsolationUnit {
    * Checks an untrusted `git-in` bundle in the backend's hardened importer and returns the head
    * commit's tree, without touching the workspace. A unit without a hardened importer omits it,
    * and the node then leaves git-in unimplemented for its lease. `signal` aborts when the lease
-   * ends; the importer then stops its work and reports `unavailable`.
+   * ends; the importer then stops its work and reports `unavailable`. `inUse` settles once the
+   * caller no longer uses the returned entries, whatever became of them; an importer that bounds
+   * the trees held at once counts this one until then. Without it, the caller's use ends at return.
    */
-  gitImport?(head: string, body: Uint8Array, signal?: AbortSignal): Promise<GitImportOutcome>;
+  gitImport?(
+    head: string,
+    body: Uint8Array,
+    signal?: AbortSignal,
+    inUse?: Promise<void>,
+  ): Promise<GitImportOutcome>;
   spawn(options: IsolationSpawnOptions): Promise<IsolationChild>;
   /**
    * Kill the registered invocation with the given ID, or stop the whole unit when no ID is given.
