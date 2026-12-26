@@ -20,12 +20,13 @@ export const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 
 export const root = join(tmpdir(), "cell-podman-integration");
-export const workspaceRoot = join(root, "workspaces");
-const dependencyRoot = join(root, "dependencies");
 
 export type UnitKind = "check" | "build" | "terminal" | "scratch";
 
 export interface AdversarialHarnessOptions {
+  /** Defaults to the shared `root`. A workspace root must lie below it. */
+  readonly stateRoot?: string;
+  readonly podmanPath?: string;
   readonly workspaceRoot?: string;
   readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
   /** A systemd slice to create the units in. The harness starts it first and stops it last. */
@@ -53,19 +54,20 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
 }
 
 function makeBackend(
+  stateRoot: string,
   workspaces: string,
-  { workspaceSlots, evidenceSlice }: AdversarialHarnessOptions,
+  { podmanPath, workspaceSlots, evidenceSlice }: AdversarialHarnessOptions,
 ): LinuxContainerBackend {
   const identity = serviceIdentity();
   return new LinuxContainerBackend({
-    root,
+    root: stateRoot,
     workspaceRoot: workspaces,
-    dependencyRoot,
+    dependencyRoot: join(stateRoot, "dependencies"),
     imageAllowlist: [image],
-    podmanPath: "/usr/bin/podman",
-    home: join(root, "podman", "home"),
-    configHome: join(root, "podman", "config"),
-    containersConfig: join(root, "podman", "containers.conf"),
+    podmanPath: podmanPath ?? "/usr/bin/podman",
+    home: join(stateRoot, "podman", "home"),
+    configHome: join(stateRoot, "podman", "config"),
+    containersConfig: join(stateRoot, "podman", "containers.conf"),
     serviceUid: identity.uid,
     serviceGid: identity.gid,
     identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
@@ -78,8 +80,9 @@ function makeBackend(
 // Errors thrown here escape the failure summary and reach test output verbatim, and the
 // underlying ones carry workspace roots, uids and podman stderr. Only fixed text leaves.
 export function createHarness(options: AdversarialHarnessOptions = {}): AdversarialHarness {
-  const workspaces = options.workspaceRoot ?? workspaceRoot;
-  const backend = makeBackend(workspaces, options);
+  const stateRoot = options.stateRoot ?? root;
+  const workspaces = options.workspaceRoot ?? join(stateRoot, "workspaces");
+  const backend = makeBackend(stateRoot, workspaces, options);
   const label = options.label ?? "default";
   const leases = new Set<string>();
   const { evidenceSlice } = options;
@@ -89,11 +92,11 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
     async prepare(): Promise<void> {
       try {
         await mkdir(workspaces, { recursive: true });
-        await mkdir(dependencyRoot, { recursive: true });
-        await mkdir(join(root, "podman", "home"), { recursive: true });
-        await mkdir(join(root, "podman", "config"), { recursive: true });
+        await mkdir(join(stateRoot, "dependencies"), { recursive: true });
+        await mkdir(join(stateRoot, "podman", "home"), { recursive: true });
+        await mkdir(join(stateRoot, "podman", "config"), { recursive: true });
         await writeFile(
-          join(root, "podman", "containers.conf"),
+          join(stateRoot, "podman", "containers.conf"),
           '[engine]\ncgroup_manager = "systemd"\n',
         );
       } catch {
