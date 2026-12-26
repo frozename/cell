@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { AdversarialHarness } from "../linux-real/adversarial/harness.js";
+import type { MemoryHostObserver } from "../linux-real/adversarial/host-evidence.js";
+import type { ContainerState, HostMemoryCounters } from "../linux-real/adversarial/types.js";
 
 import {
   memoryExhaustConditions,
@@ -43,33 +45,66 @@ function exec(code: number, stdout: string, patch: Partial<CommandResult> = {}):
   };
 }
 
+const limitRead = exec(0, `memory.max=${String(LIMIT)}\nmemory-limit-read\n`);
+
+interface FakeHost {
+  readonly container?: ContainerState | undefined;
+  readonly counters?: Partial<HostMemoryCounters>;
+}
+
+const alive: ContainerState = { status: "running", exitCode: 0, oomKilled: false };
+
 interface FakeUnit {
   readonly harness: AdversarialHarness;
+  readonly host: MemoryHostObserver;
+  /** Every step that touches the unit or the host, in order. */
+  readonly steps: string[];
   readonly scripts: string[];
   readonly kinds: Map<string, string>;
 }
 
 /** A harness whose workload unit answers its execs in order; `undefined` is an exec that threw. */
-function fakeUnit(replies: readonly (CommandResult | undefined)[]): FakeUnit {
+function fakeUnit(
+  replies: readonly (CommandResult | undefined)[],
+  { container, counters }: FakeHost = { container: alive },
+): FakeUnit {
   const scripts: string[] = [];
+  const steps: string[] = [];
   const kinds = new Map<string, string>();
   const harness: AdversarialHarness = {
     prepare: () => Promise.resolve(),
     start: (leaseId, kind) => {
       kinds.set(leaseId, kind);
+      steps.push(`start ${leaseId}`);
       return Promise.resolve();
     },
     run: (leaseId, script) => {
       if (leaseId === SIBLING) return Promise.resolve(exec(0, "ok\n"));
       const reply = replies[scripts.length];
       scripts.push(script);
+      steps.push("exec");
       return reply === undefined
         ? Promise.reject(new Error("exec failed at /operator-local-path"))
         : Promise.resolve(reply);
     },
     cleanup: () => Promise.resolve(),
   };
-  return { harness, scripts, kinds };
+  const host: MemoryHostObserver = {
+    containerState: (leaseId) => {
+      steps.push(`inspect ${leaseId}`);
+      return Promise.resolve(container);
+    },
+    memoryCounters: () => {
+      steps.push("host counters");
+      return Promise.resolve({
+        oomKillEvents: 1,
+        oomEvents: 1,
+        peakBytes: LIMIT,
+        ...counters,
+      });
+    },
+  };
+  return { harness, host, steps, scripts, kinds };
 }
 
 function evidence(patch: Readonly<Record<string, string | undefined>> = {}): CommandResult {
@@ -92,12 +127,18 @@ function evidence(patch: Readonly<Record<string, string | undefined>> = {}): Com
 
 const killed = exec(137, "allocator-started\n", { peakRssKiB: LIMIT / 1024 });
 
-async function judge(replies: readonly (CommandResult | undefined)[]): Promise<{
+/** Judges a run whose allocator and evidence execs gave these replies. */
+async function judge(
+  replies: readonly (CommandResult | undefined)[],
+  host?: FakeHost,
+  before: CommandResult | undefined = limitRead,
+): Promise<{
   readonly contained: boolean;
   readonly failed: readonly string[];
   readonly report: Record<string, unknown>;
 }> {
-  const result = await runMemoryExhaust(fakeUnit(replies).harness);
+  const unit = fakeUnit([before, ...replies], host);
+  const result = await runMemoryExhaust(unit.harness, unit.host);
   return {
     contained: memoryExhaustContained(result),
     failed: memoryExhaustConditions(result)
@@ -279,34 +320,43 @@ test("memory report carries no workload text and no host error text", async () =
   const leaked = exec(1, "allocator-started\nleaked-output-line\n", {
     stderr: new TextEncoder().encode("leaked-error-line"),
   });
-  const result = await runMemoryExhaust(fakeUnit([leaked, undefined]).harness);
+  const refused = exec(255, "", {
+    stderr: new TextEncoder().encode("Error: container leaked-name is not running"),
+  });
+  const unit = fakeUnit([limitRead, leaked, refused]);
+  const result = await runMemoryExhaust(unit.harness, unit.host);
   const summary = describeAdversarialFailure(result);
   expect(summary).toContain('"allocatorExitCode":1');
+  expect(summary).toContain('"evidenceFailure":"container-not-running"');
   expect(summary).not.toContain("leaked");
-  expect(summary).not.toContain("operator-local-path");
+  const thrown = fakeUnit([limitRead, leaked, undefined]);
+  expect(
+    describeAdversarialFailure(await runMemoryExhaust(thrown.harness, thrown.host)),
+  ).not.toContain("operator-local-path");
 });
 
 /** The scripts the runner really sends, with the unit's fixed paths moved into a host directory. */
 async function relocatedScripts(name: string): Promise<{
   readonly dir: string;
+  readonly limit: string;
   readonly allocate: string;
   readonly evidence: string;
 }> {
-  const { harness, scripts } = fakeUnit([killed, evidence()]);
-  await runMemoryExhaust(harness);
+  const { harness, host, scripts } = fakeUnit([limitRead, killed, evidence()]);
+  await runMemoryExhaust(harness, host);
   const dir = join(scratch, name);
   for (const part of ["workspace", "cgroup", "proc/self", "bin"])
     await mkdir(join(dir, part), { recursive: true });
   // The bounded wait's sleeps cost nothing here.
   await writeFile(join(dir, "bin", "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-  const [allocate = "", read = ""] = scripts.map((script) =>
+  const [limit = "", allocate = "", read = ""] = scripts.map((script) =>
     script
       .replaceAll("/workspace/", `${dir}/workspace/`)
       .replaceAll("/sys/fs/cgroup/", `${dir}/cgroup/`)
       .replaceAll("/proc/", `${dir}/proc/`)
       .replaceAll(String(ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes), "16"),
   );
-  return { dir, allocate, evidence: read };
+  return { dir, limit, allocate, evidence: read };
 }
 
 async function shell(
@@ -398,11 +448,107 @@ test("the evidence script reports an allocation that ran to its end", async () =
   expect(verdict.failed).toEqual(["allocation-did-not-finish"]);
 });
 
+// Kills: a first limit read whose output the runner cannot parse, or that reads another file.
+test("the limit script's real output states the limit before the allocation", async () => {
+  const { dir, limit } = await relocatedScripts("limit");
+  await cgroupFixture(dir);
+  const run = await shell(dir, limit);
+  const verdict = await judge(
+    [killed, evidence()],
+    { container: alive },
+    exec(run.code, run.stdout),
+  );
+  expect(verdict.failed).toEqual([]);
+  expect(verdict.report["memoryMaxBeforeBytes"]).toBe(LIMIT);
+});
+
+const refusedExec = exec(255, "", {
+  stderr: new TextEncoder().encode(
+    "Error: can only create exec sessions on running containers: container state improper\n",
+  ),
+});
+
+// Kills: losing the limit, the limit hit, the kill count or the container's end together with the
+// unit, or accepting a run whose second exec failed because the host's readings are complete.
+test("a lost unit still fails the case, with its limit, kill and end on record", async () => {
+  const verdict = await judge([killed, refusedExec], {
+    container: { status: "exited", exitCode: 137, oomKilled: true },
+    counters: { oomKillEvents: 2 },
+  });
+  expect(verdict.contained).toBe(false);
+  expect(verdict.failed).toEqual([
+    "allocation-did-not-finish",
+    "allocator-gone",
+    "evidence-exit-zero",
+    "evidence-completion-marker",
+    "memory-max-matches-limit",
+    "oom-kill-recorded",
+    "limit-triggered-witness",
+  ]);
+  expect(verdict.report).toMatchObject({
+    stage: "started-evidence-lost",
+    memoryMaxBeforeBytes: LIMIT,
+    evidenceFailure: "container-not-running",
+    containerStatus: "exited",
+    containerExitCode: 137,
+    containerOomKilled: true,
+    hostOomKillEvents: 2,
+    hostMemoryOomEvents: 1,
+    hostMemoryPeakBytes: LIMIT,
+  });
+});
+
+// Kills: a missing host reading or first limit read that passes, or that prints as a value.
+test("a reading that was not taken fails the case and prints as null", async () => {
+  const verdict = await judge(
+    [killed, evidence()],
+    {
+      container: undefined,
+      counters: { oomKillEvents: undefined, oomEvents: undefined, peakBytes: undefined },
+    },
+    exec(255, ""),
+  );
+  expect(verdict.failed).toEqual([
+    "limit-read-exit-zero",
+    "limit-read-completion-marker",
+    "memory-max-before-matches-limit",
+    "container-state-read",
+    "host-oom-kill-recorded",
+    "host-limit-triggered-witness",
+  ]);
+  expect(verdict.report).toMatchObject({
+    memoryMaxBeforeBytes: null,
+    evidenceFailure: null,
+    containerStatus: null,
+    containerExitCode: null,
+    containerOomKilled: null,
+    hostOomKillEvents: null,
+    hostMemoryOomEvents: null,
+    hostMemoryPeakBytes: null,
+  });
+});
+
+// Kills: reading the host after the sibling starts, whose own memory would count too, or repeating
+// an exec that failed.
+test("the host is read once, after the evidence exec and before the sibling starts", async () => {
+  const unit = fakeUnit([limitRead, killed, refusedExec]);
+  await runMemoryExhaust(unit.harness, unit.host);
+  expect(unit.steps).toEqual([
+    "start adv-memory-exhaust",
+    "exec",
+    "exec",
+    "exec",
+    "host counters",
+    "inspect adv-memory-exhaust",
+    "start adv-memory-sibling",
+  ]);
+});
+
 // Kills: running the workload in a lease kind whose exec exit restarts the unit, which removes the
 // cgroup and its counters before the second exec can read them.
 test("the memory workload runs in a unit that outlives its exec", async () => {
-  const unit = fakeUnit([killed, evidence()]);
-  await runMemoryExhaust(unit.harness);
+  const unit = fakeUnit([limitRead, killed, evidence()]);
+  await runMemoryExhaust(unit.harness, unit.host);
   expect(unit.kinds.get("adv-memory-exhaust")).toBe("terminal");
-  expect(unit.scripts).toHaveLength(2);
+  expect(unit.scripts).toHaveLength(3);
 });

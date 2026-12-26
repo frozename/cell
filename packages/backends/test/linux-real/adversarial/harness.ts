@@ -8,6 +8,8 @@ import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
+import { userSystemctl } from "./host-evidence.js";
+
 /**
  * The real-Podman side of the adversarial set: one rootless backend rooted where the other
  * linux-real suites root theirs (so the image and storage are shared), a unit lifecycle, and
@@ -26,6 +28,8 @@ export type UnitKind = "check" | "build" | "terminal" | "scratch";
 export interface AdversarialHarnessOptions {
   readonly workspaceRoot?: string;
   readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
+  /** A systemd slice to create the units in. The harness starts it first and stops it last. */
+  readonly evidenceSlice?: string;
   /** Fixed, path-free name of the harness, the only identifier its failures may carry. */
   readonly label?: string;
 }
@@ -50,7 +54,7 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
 
 function makeBackend(
   workspaces: string,
-  workspaceSlots: readonly WorkspaceSlotConfig[] | undefined,
+  { workspaceSlots, evidenceSlice }: AdversarialHarnessOptions,
 ): LinuxContainerBackend {
   const identity = serviceIdentity();
   return new LinuxContainerBackend({
@@ -67,6 +71,7 @@ function makeBackend(
     identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
     envAllowlist: [],
     ...(workspaceSlots === undefined ? {} : { workspaceSlots }),
+    ...(evidenceSlice === undefined ? {} : { cgroupParentSlice: evidenceSlice }),
   });
 }
 
@@ -74,9 +79,11 @@ function makeBackend(
 // underlying ones carry workspace roots, uids and podman stderr. Only fixed text leaves.
 export function createHarness(options: AdversarialHarnessOptions = {}): AdversarialHarness {
   const workspaces = options.workspaceRoot ?? workspaceRoot;
-  const backend = makeBackend(workspaces, options.workspaceSlots);
+  const backend = makeBackend(workspaces, options);
   const label = options.label ?? "default";
   const leases = new Set<string>();
+  const { evidenceSlice } = options;
+  let sliceStarted = false;
   let invocations = 0;
   return {
     async prepare(): Promise<void> {
@@ -91,6 +98,10 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
         );
       } catch {
         throw new Error(`workspace prepare failed (${label})`);
+      }
+      if (evidenceSlice !== undefined) {
+        await userSystemctl("start", evidenceSlice, serviceIdentity().uid);
+        sliceStarted = true;
       }
     },
     async start(leaseId, kind, limits): Promise<void> {
@@ -129,6 +140,13 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
           await backend.removeWorkspaceTree(leaseId);
         } catch {
           failures.push(new Error(`workspace removal ${leaseId} failed`));
+        }
+      }
+      if (evidenceSlice !== undefined && sliceStarted) {
+        try {
+          await userSystemctl("stop", evidenceSlice, serviceIdentity().uid);
+        } catch {
+          failures.push(new Error("evidence slice stop failed"));
         }
       }
       if (failures.length > 0) {

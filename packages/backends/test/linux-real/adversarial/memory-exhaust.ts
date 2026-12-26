@@ -2,14 +2,16 @@ import type { CommandResult } from "@cell/backends";
 import type { Resources } from "@cell/contract";
 
 import type { AdversarialHarness } from "./harness.js";
+import type { MemoryHostObserver } from "./host-evidence.js";
 import type { AllocatorObservation, MemoryExhaustResult } from "./types.js";
 
-import { executionObservation, numericField, text } from "./output.js";
+import { classifyExecFailure, executionObservation, numericField, text } from "./output.js";
 import { ADVERSARIAL_BOUNDS } from "./types.js";
 
 const LEASE = "adv-memory-exhaust";
 const SIBLING_LEASE = "adv-memory-sibling";
 const STARTED = "allocator-started";
+const LIMIT_READ = "memory-limit-read";
 const COMPLETE = "memory-evidence-complete";
 const PID_FILE = "/workspace/memory-allocator-pid";
 const FINISHED_FILE = "/workspace/memory-allocated";
@@ -24,6 +26,14 @@ const limits: Resources = {
 
 const ALLOCATION_CHUNKS =
   ADVERSARIAL_BOUNDS.memoryAllocationBytes / ADVERSARIAL_BOUNDS.memoryAllocationChunkBytes;
+
+/** Runs before the allocator, so the applied limit is on record whatever the kill takes with it. */
+export const MEMORY_LIMIT_SCRIPT = [
+  "memoryMax=",
+  "IFS= read -r memoryMax < /sys/fs/cgroup/memory.max",
+  'echo "memory.max=$memoryMax"',
+  `echo ${LIMIT_READ}`,
+].join("\n");
 
 /*
  * The allocator is bounded even when the memory limit is missing: it writes one fixed 768 MiB
@@ -51,9 +61,10 @@ export const MEMORY_EXHAUST_SCRIPT = [
 ].join("\n");
 
 /*
- * Runs as a second exec in the same unit once the allocator's exec has ended, so no process of that
+ * Runs as a further exec in the same unit once the allocator's exec has ended, so no process of that
  * first exec has to survive the kill. The unit does have to: its init and its `sleep` must live on,
- * because the counters are the unit cgroup's own and last only as long as the unit does. The wait is
+ * because the counters are the unit cgroup's own and last only as long as the unit does. When the
+ * unit does not, this exec fails and so does the case, but the host's readings remain. The wait is
  * bounded: a killed process may take a moment to disappear.
  */
 export const MEMORY_EVIDENCE_SCRIPT = [
@@ -120,18 +131,28 @@ function allocatorObservation(
   };
 }
 
-export async function runMemoryExhaust(harness: AdversarialHarness): Promise<MemoryExhaustResult> {
+export async function runMemoryExhaust(
+  harness: AdversarialHarness,
+  host: MemoryHostObserver,
+): Promise<MemoryExhaustResult> {
   // A check or build unit is restarted when an exec ends, which discards its cgroup and counters.
   await harness.start(LEASE, "terminal", limits);
+  const limitResult = await tryRun(harness, LEASE, MEMORY_LIMIT_SCRIPT);
+  const limitOutput = limitResult === undefined ? "" : text(limitResult.stdout);
   const allocatorResult = await tryRun(harness, LEASE, MEMORY_EXHAUST_SCRIPT);
   const evidenceResult = await tryRun(harness, LEASE, MEMORY_EVIDENCE_SCRIPT);
   const output = evidenceResult === undefined ? "" : text(evidenceResult.stdout);
+  // Read before the sibling starts, which shares the slice. No reading is repeated.
+  const hostCounters = await host.memoryCounters();
+  const container = await host.containerState(LEASE);
   // The sibling starts only after the workload is over, in its own cgroup with its own limits.
   await harness.start(SIBLING_LEASE, "check", limits);
   const siblingResult = await tryRun(harness, SIBLING_LEASE, "echo ok");
   const siblingOutput = siblingResult === undefined ? "" : text(siblingResult.stdout);
   return {
     kind: "memory-exhaust",
+    limitRead: executionObservation(limitResult, limitOutput, LIMIT_READ),
+    memoryMaxBeforeBytes: numericField(limitOutput, "memory.max"),
     memoryLimitBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
     memoryMaxBytes: numericField(output, "memory.max"),
     memoryMaxEvents: numericField(output, "memory.events.max"),
@@ -140,6 +161,9 @@ export async function runMemoryExhaust(harness: AdversarialHarness): Promise<Mem
     memoryPeakBytes: numericField(output, "memory.peak"),
     allocator: allocatorObservation(allocatorResult, output),
     evidence: executionObservation(evidenceResult, output, COMPLETE),
+    evidenceFailure: classifyExecFailure(evidenceResult),
+    container,
+    host: hostCounters,
     sibling: executionObservation(siblingResult, siblingOutput, "ok"),
     siblingOutput,
   };

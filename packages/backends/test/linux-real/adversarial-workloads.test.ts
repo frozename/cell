@@ -1,5 +1,6 @@
 import { readEnv } from "@cell/executor";
 import { afterAll, beforeAll, expect } from "bun:test";
+import { getuid } from "node:process";
 
 import type { DiskFillSlot } from "./adversarial/disk-fill.js";
 import type { AdversarialHarness } from "./adversarial/harness.js";
@@ -14,9 +15,15 @@ import { runDiskFill } from "./adversarial/disk-fill.js";
 import { describeAdversarialFailure } from "./adversarial/failure-summary.js";
 import { runForkBomb } from "./adversarial/fork-bomb.js";
 import { createHarness } from "./adversarial/harness.js";
+import {
+  createMemoryHostObserver,
+  evidenceSliceName,
+  userSliceCgroup,
+} from "./adversarial/host-evidence.js";
 import { runMemoryExhaust } from "./adversarial/memory-exhaust.js";
 import { runNetworkAttempt } from "./adversarial/network-attempt.js";
 import { runProcProbe } from "./adversarial/proc-probe.js";
+import { podman } from "./backend-fixture.js";
 import { realPodmanGate, realPodmanTest } from "./preflight.js";
 
 type Runner = (harness: AdversarialHarness) => Promise<AdversarialResult>;
@@ -53,6 +60,8 @@ if (ready && slot === undefined && !requireAll) {
 }
 
 const harness = createHarness({ label: "shared" });
+const evidenceSlice = evidenceSliceName();
+const memoryHarness = createHarness({ label: "memory-exhaust", evidenceSlice });
 const diskHarness =
   slot === undefined
     ? undefined
@@ -71,8 +80,13 @@ async function runProvisionedDiskFill(): Promise<DiskFillResult> {
 
 // The sanitized summary is printed on a pass too: a rare failure can then be compared with the kill
 // count, exit status and peak of ordinary runs.
-async function runReportedMemoryExhaust(shared: AdversarialHarness): Promise<AdversarialResult> {
-  const result = await runMemoryExhaust(shared);
+async function runReportedMemoryExhaust(): Promise<AdversarialResult> {
+  const uid = getuid?.();
+  if (uid === undefined) throw new Error("Linux service identity is unavailable");
+  const host = createMemoryHostObserver({ cgroup: userSliceCgroup(uid, evidenceSlice), podman });
+  // Prepared here, not in beforeAll: a slice that cannot start must fail this case alone.
+  await memoryHarness.prepare();
+  const result = await runMemoryExhaust(memoryHarness, host);
   console.error(`memory-exhaust evidence: ${describeAdversarialFailure(result)}`);
   return result;
 }
@@ -86,7 +100,7 @@ const runners: Record<AdversarialCaseName, Runner> = {
 };
 
 async function cleanupHarnesses(): Promise<void> {
-  const harnesses = [harness, ...(diskHarness === undefined ? [] : [diskHarness])];
+  const harnesses = [harness, memoryHarness, ...(diskHarness === undefined ? [] : [diskHarness])];
   const failures: Error[] = [];
   for (const candidate of harnesses) {
     try {
