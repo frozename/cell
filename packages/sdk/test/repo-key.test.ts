@@ -197,6 +197,24 @@ test("normalizeRemote unifies equivalent remote spellings", () => {
   }
 });
 
+// Kills: keeping some of the slashes that end a remote path, removing others, or doing so in work
+// that grows with the square of a run, which passes the time a test has.
+test("normalizeRemote removes every slash that ends a path", () => {
+  const run = "/".repeat(120_000);
+  for (const slashes of ["", "/", "//", run]) {
+    expect(normalizeRemote(`git@example.com:team/project${slashes}`)).toBe(
+      "example.com/team/project",
+    );
+    expect(normalizeRemote(`git@example.com:team/project${slashes}.git${slashes}`)).toBe(
+      "example.com/team/project",
+    );
+  }
+  expect(normalizeRemote(`git@example.com:team${run}project`)).toBe(
+    `example.com/team${run}project`,
+  );
+  expect(normalizeRemote(`git@example.com:${run}`)).toBeUndefined();
+});
+
 // Kills: collapsing distinct ports or path case into one repository key.
 test("normalizeRemote keeps non-default ports and path case distinct", () => {
   expect(normalizeRemote("https://example.com:8443/team/project")).toBe(
