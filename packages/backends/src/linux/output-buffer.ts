@@ -46,13 +46,19 @@ class OutputBuffer {
 
   /**
    * The output in a buffer of exactly its length. A resizable one keeps its reservation, which is
-   * address space without memory, until it is released: fixing its length would copy it.
+   * address space without memory, until it is released: fixing its length would copy it. It is
+   * returned as a new object over the same memory because the runtime counts a buffer when it is
+   * created and not when it grows. Finished outputs it had not counted would not make it collect
+   * them, and would pile up.
    */
   finish(): Uint8Array {
     const { buffer } = this.bytes;
-    if (buffer.resizable) buffer.resize(this.length);
-    else if (this.length < buffer.byteLength) return this.bytes.slice(0, this.length);
-    return new Uint8Array(buffer, 0, this.length);
+    if (!buffer.resizable) {
+      if (this.length < buffer.byteLength) return this.bytes.slice(0, this.length);
+      return new Uint8Array(buffer, 0, this.length);
+    }
+    buffer.resize(this.length);
+    return new Uint8Array(buffer.transfer(), 0, this.length);
   }
 
   private grow(needed: number): void {
@@ -80,6 +86,11 @@ class OutputBuffer {
  * as it goes. The memory held is in proportion to the bytes received, never to the limit. A chunk
  * must own its buffer, which is freed once copied. The result must not be resized: whatever reads
  * it shares its buffer.
+ *
+ * The buffer of a result over `PLAIN_MAX_BYTES` is resizable, as is that of every view of it, such
+ * as the entries of a Git import. The runtime's `crypto.subtle.digest` and the callback forms of
+ * `node:zlib`, such as `gzip`, refuse such a view, and a `structuredClone` of one reserves as much
+ * address space again: hand these a copy made with `slice`.
  */
 export async function collectStream(
   stream: ReadableStream<Uint8Array>,

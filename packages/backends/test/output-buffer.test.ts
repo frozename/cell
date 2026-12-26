@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { rm } from "node:fs/promises";
@@ -22,12 +23,17 @@ function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
   });
 }
 
-/** A stream that always has its next chunk ready. */
+/**
+ * A stream that always has its next chunk ready. The runtime is not told how large the chunks
+ * are, since each is grown after it was created, so what it knows of comes from the collector.
+ */
 function readyStream(count: number, size: number): ReadableStream<Uint8Array> {
   let left = count;
   return new ReadableStream<Uint8Array>({
     pull(controller): void {
-      controller.enqueue(new Uint8Array(size));
+      const buffer = new ArrayBuffer(0, { maxByteLength: size });
+      buffer.resize(size);
+      controller.enqueue(new Uint8Array(buffer));
       left -= 1;
       if (left === 0) controller.close();
     },
@@ -129,6 +135,16 @@ test("collecting a stream that is always ready yields about once a MiB", async (
   clearImmediate(turn);
   expect(collected.byteLength).toBe(64 * MIB);
   expect(turns).toBeGreaterThanOrEqual(60);
+});
+
+// Kills: returning the buffer object that was grown, whose growth the runtime does not count, so
+// that finished outputs would not make it collect them.
+test("the runtime counts the full size of a collected output", async () => {
+  Bun.gc(true);
+  const before = heapStats().extraMemorySize;
+  const collected = await collectStream(readyStream(64, MIB), 528 * MIB);
+  const counted = heapStats().extraMemorySize - before;
+  expect(counted).toBeGreaterThanOrEqual(collected.byteLength);
 });
 
 // Kills: returning a buffer that something the output is handed to refuses, reads wrongly or reads
@@ -278,12 +294,19 @@ test.each(["stdout", "stderr"])(
   60_000,
 );
 
-// Kills: copying the output in one step. The median allows for a run that another process held up.
-test.each(["stdout", "stderr"])(
-  "collecting a command's %s at the largest limit repeatedly leaves the event loop free",
-  async (stream) => {
+// Kills: copying the output in one step, or keeping finished outputs from being collected. The median
+// allows for a run that another process held up. When the runtime collects a finished output is its
+// own choice, later where the marker's filter also allocates, so each bound leaves room for some.
+test.each([
+  ["stdout", 2.5],
+  ["stderr", 4.5],
+])(
+  "collecting a command's %s at the largest limit repeatedly leaves the event loop free and grows by less than %d outputs",
+  async (stream, outputs) => {
     const bytes = 528 * MIB;
-    expect((await collections(bytes, bytes, 9, stream)).medianGapMs).toBeLessThan(GAP_LIMIT_MS);
+    const { grownBytes, medianGapMs } = await collections(bytes, bytes, 9, stream);
+    expect(medianGapMs).toBeLessThan(GAP_LIMIT_MS);
+    expect(grownBytes).toBeLessThan(outputs * bytes);
   },
   60_000,
 );
