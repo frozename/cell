@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
 
 import type { LeaseEvent, StoredLease } from "./lease-schema.js";
-import type { WorkspaceState } from "./workspace-state.js";
 
 type Admit<Failure> = {
   id: string;
@@ -24,18 +23,18 @@ export class LeaseActivityStore {
   private readonly db: Database;
   private readonly mutate: Mutate;
   private readonly lookup: (id: string) => StoredLease | null;
-  private readonly workspace: (id: string) => WorkspaceState;
+  private readonly workspaceReady: (id: string) => boolean;
 
   constructor(
     db: Database,
     mutate: Mutate,
     lookup: (id: string) => StoredLease | null,
-    workspace: (id: string) => WorkspaceState,
+    workspaceReady: (id: string) => boolean,
   ) {
     this.db = db;
     this.mutate = mutate;
     this.lookup = lookup;
-    this.workspace = workspace;
+    this.workspaceReady = workspaceReady;
   }
 
   admit<Failure extends string>(
@@ -61,7 +60,8 @@ export class LeaseActivityStore {
     if (lease?.client !== client) return { ok: false, code: "lease_invalid" };
     if (lease.state === "preempted") return { ok: false, code: "preempted" };
     if (lease.state !== "active") return { ok: false, code: "lease_invalid" };
-    if ((requiresReady && !this.workspace(id).ready) || conflict())
+    // An unready workspace outranks a reused ID, and a refusal must not consume a fresh one.
+    if (conflict() || (requiresReady && !this.workspaceReady(id)))
       return { ok: false, code: "unavailable" };
     if (execId !== undefined && !this.recordId(id, execId)) return { ok: false, code: "replay" };
     if (!idleNeutral) {

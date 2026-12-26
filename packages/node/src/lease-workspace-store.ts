@@ -65,15 +65,21 @@ export class LeaseWorkspaceStore {
    * The persisted row is authoritative for live readiness when read by begin under
    * lease-transition exclusion after authenticating and checking the lease is live.
    * WorkspaceSync's in-memory flag is a cache that may only be stricter.
+   * Select no other column: SQLite holds a 0 or 1 in the record header, but a manifest or
+   * a later column costs a walk over every page the manifest occupies.
    */
-  loadWorkspace(id: string): WorkspaceState {
-    if (this.workspaceRecovery === "complete") {
-      const workspace = this.readWorkspace(id);
-      if (workspace.ready) return workspace;
-    }
-    return { manifest: [], ready: false };
+  isWorkspaceReady(id: string): boolean {
+    if (this.workspaceRecovery !== "complete") return false;
+    const row = this.db
+      .query<{ ready: unknown }, [string]>(
+        `SELECT w.ready FROM workspaces AS w
+          JOIN leases AS l ON l.id = w.leaseId WHERE w.leaseId = ? AND l.state = 'active'`,
+      )
+      .get(id);
+    return row?.ready === 1;
   }
 
+  /** Validates every stored entry, so only recovery, which restores them, may call it. */
   private readWorkspace(id: string): WorkspaceRecord {
     return parseWorkspace(
       // An ended lease's retained row is only a reuse hint, never live readiness.

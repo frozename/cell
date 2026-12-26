@@ -50,6 +50,15 @@ async function publish(store: LeaseStore): Promise<void> {
   expect((await stage(store, manifest, undefined, fence)).commit()).toBe(true);
 }
 
+function expectPublished(store: LeaseStore, path: string, entries: readonly ManifestEntry[]): void {
+  expect(store.isWorkspaceReady(grant.id)).toBe(true);
+  using read = new Database(path);
+  const row = read
+    .query<{ manifest: string }, [string]>("SELECT manifest FROM workspaces WHERE leaseId = ?")
+    .get(grant.id);
+  expect(JSON.parse(row?.manifest ?? "null")).toEqual(entries);
+}
+
 async function expectUnrecoverable(
   path: string,
   reason: string,
@@ -57,7 +66,7 @@ async function expectUnrecoverable(
 ): Promise<void> {
   const recovered = new LeaseStore(path, clock, () => new Set([grant.id]));
   expect(await recovered.recoverWorkspaces(resolveBackend)).toEqual(new Map());
-  expect(recovered.loadWorkspace(grant.id).ready).toBe(false);
+  expect(recovered.isWorkspaceReady(grant.id)).toBe(false);
   recovered.close();
   const reopened = new LeaseStore(path, clock);
   expect(reopened.list(grant.client).leases).toMatchObject([
@@ -147,7 +156,7 @@ test.each([
   write.run("PRAGMA ignore_check_constraints = ON");
   if (sql !== "") write.run(sql);
   const reopened = new LeaseStore(database.path, clock);
-  expect(reopened.loadWorkspace(grant.id)).toEqual({ manifest: [], ready: false });
+  expect(reopened.isWorkspaceReady(grant.id)).toBe(false);
   reopened.close();
   await expectUnrecoverable(database.path, reason);
 });
@@ -217,14 +226,14 @@ test("publishing after invalidation advances the persisted manifest generation",
   const store = await openLease(database.path);
   await publish(store);
   const fence = store.markWorkspaceUnready(grant.id);
-  expect(store.loadWorkspace(grant.id).ready).toBe(false);
+  expect(store.isWorkspaceReady(grant.id)).toBe(false);
   expect((await stage(store, desired, undefined, fence)).commit()).toBe(true);
   using read = new Database(database.path);
   expect(read.query("SELECT ready, generation FROM workspaces").get()).toEqual({
     ready: 1,
     generation: 2,
   });
-  expect(store.loadWorkspace(grant.id)).toEqual({ ready: true, manifest: desired });
+  expectPublished(store, database.path, desired);
   store.close();
 });
 
@@ -427,7 +436,7 @@ test("invalidation persists across restart and cannot restore the previous manif
   const sync = managedSync(store, observingApplier([]));
   expect(sync.isReady()).toBe(true);
   sync.invalidate(grant.id);
-  expect(store.loadWorkspace(grant.id)).toEqual({ manifest: [], ready: false });
+  expect(store.isWorkspaceReady(grant.id)).toBe(false);
   expect(sync.isReady()).toBe(false);
   expect(() => sync.plan(grant.id, active, desired)).toThrow(SyncReject);
   store.close();
@@ -471,7 +480,7 @@ test("only the current unready generation can publish, once", async () => {
     current,
   );
   expect(publishCurrent.commit()).toBe(true);
-  expect(store.loadWorkspace(grant.id)).toEqual({ manifest: desired, ready: true });
+  expectPublished(store, database.path, desired);
   expect(publishCurrent.commit()).toBe(false);
   store.close();
 });
@@ -490,7 +499,7 @@ test("workspace reads and writes refuse before and during recovery", async () =>
   const rows = read.query("SELECT * FROM workspaces ORDER BY leaseId");
   const before = rows.all();
   const checkGate = (): void => {
-    expect(store.loadWorkspace(grant.id)).toEqual({ manifest: [], ready: false });
+    expect(store.isWorkspaceReady(grant.id)).toBe(false);
     expect(() => store.markWorkspaceUnready(grant.id)).toThrow(SyncLeaseInvalid);
     expect(store.commitWorkspace(second.id, desired, new AbortController().signal, fence)).toBe(
       false,
@@ -505,7 +514,7 @@ test("workspace reads and writes refuse before and during recovery", async () =>
   checkGate();
   probe.resolve(false);
   expect(await recovery).toEqual(new Map([[grant.id, { manifest, ready: true }]]));
-  expect(store.loadWorkspace(grant.id)).toEqual({ manifest, ready: true });
+  expectPublished(store, database.path, manifest);
   store.close();
 });
 
@@ -618,7 +627,7 @@ test.each(["incremental", "batch"])(
             applyBatch: async (remove, _entries, signal, prepare): Promise<void> => {
               calls.push("batch");
               expect(remove).toEqual(["old"]);
-              expect(store.loadWorkspace(grant.id).ready).toBe(false);
+              expect(store.isWorkspaceReady(grant.id)).toBe(false);
               const publication = await prepare(signal);
               expect(publication.admit()).toBe(true);
               await publication.commit(signal);
@@ -638,7 +647,7 @@ test.each(["incremental", "batch"])(
       ),
     ).toEqual({ applied: 0, bytes: 0 });
     expect(calls).toEqual(mode === "incremental" ? ["remove", "install"] : ["batch"]);
-    expect(store.loadWorkspace(grant.id)).toEqual({ manifest: keep, ready: true });
+    expectPublished(store, database.path, keep);
     store.close();
   },
 );

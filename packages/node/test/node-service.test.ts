@@ -58,7 +58,7 @@ test("an invocation ID survives completion, resync and database reopen", async (
   const reopened = new LeaseStore(f.path, () => f.base.state.now);
   try {
     await reopened.recoverWorkspaces(() => f.deps.resolveBackend(granted.flavour, granted.class));
-    expect(reopened.loadWorkspace(granted.leaseId).ready).toBe(true);
+    expect(reopened.isWorkspaceReady(granted.leaseId)).toBe(true);
     expect(
       reopened.activity.admit({
         id: granted.leaseId,
