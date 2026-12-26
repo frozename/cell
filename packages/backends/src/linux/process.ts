@@ -450,10 +450,9 @@ async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: numb
 
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const result = streamPodmanProcess(request);
-  const limit = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
   const [stdout, stderr, exit] = await Promise.all([
-    collectStream(result.stdout, limit),
-    collectStream(result.stderr, limit),
+    collectStream(result.stdout),
+    collectStream(result.stderr),
     result.exited,
   ]);
   return {

@@ -2,9 +2,12 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { execPath } from "node:process";
 
-import { collectStream, grownCapacity } from "../src/linux/output-buffer.js";
+import { collectStream } from "../src/linux/output-buffer.js";
 
 const MIB = 1024 * 1024;
+
+/** Well above the few milliseconds a paced collection needs, and below what one long step takes. */
+const GAP_LIMIT_MS = 12;
 
 function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -15,57 +18,96 @@ function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
   });
 }
 
-// Kills: losing, repeating or reordering bytes when the buffer grows, returning its unused tail,
-// or a buffer that cannot hold output of exactly its limit or of no limit at all.
+// Kills: losing, repeating or reordering bytes where a chunk ends on, before or past the end of a
+// segment, returning the unwritten rest of the last segment, or keeping a copied chunk's memory.
 test("chunks of any size arrive in full and in order", async () => {
-  const sizes = [0, 1, 7, 0, 63, 64, 65, 1000, 4096, 3];
+  const segment = 16 * 1024;
+  const sizes = [0, 1, 7, 0, 63, 4096, segment, segment - 1, 3 * segment + 5, 2 * MIB + 9, 3];
   const total = sizes.reduce((sum, size) => sum + size, 0);
   const whole = Uint8Array.from({ length: total }, (_, index) => (index * 31) % 251);
-  for (const limit of [total, total + 1, 64 * total, Number.POSITIVE_INFINITY]) {
-    let offset = 0;
-    const chunks = sizes.map((size) => whole.slice(offset, (offset += size)));
-    expect(await collectStream(streamOf(chunks), limit)).toEqual(whole);
-  }
-  expect((await collectStream(streamOf([]), total)).byteLength).toBe(0);
+  let offset = 0;
+  const chunks = sizes.map((size) => whole.slice(offset, (offset += size)));
+  const collected = await collectStream(streamOf(chunks));
+  expect(collected.byteLength).toBe(total);
+  expect(collected.buffer.byteLength).toBe(total);
+  expect(Buffer.compare(collected, whole)).toBe(0);
+  expect(chunks.map((chunk) => chunk.byteLength)).toEqual(sizes.map(() => 0));
+  expect([...(await collectStream(streamOf([whole.slice(0, segment)])))]).toEqual([
+    ...whole.subarray(0, segment),
+  ]);
+  expect((await collectStream(streamOf([]))).byteLength).toBe(0);
 });
 
-// Kills: a growth step that copies most of the output at once, holding it twice and stalling the
-// event loop for the copy, which is what growing by a fixed factor does when it ends at the limit.
-test("growing never copies more than an eighth of the limit", () => {
-  for (const limit of [4096, MIB, 528 * MIB]) {
-    for (const first of [1, 100, 4095, 65_536].filter((size) => size <= limit)) {
-      let capacity = grownCapacity(first, limit);
-      expect(capacity).toBeGreaterThanOrEqual(first);
-      while (capacity < limit) {
-        expect(capacity).toBeLessThanOrEqual(limit / 8);
-        const next = grownCapacity(capacity + 1, limit);
-        expect(next).toBeGreaterThan(capacity);
-        capacity = next;
-      }
-      expect(capacity).toBe(limit);
-    }
-  }
-});
+interface Collections {
+  readonly grownBytes: number;
+  readonly medianGapMs: number;
+}
 
-async function collectedMemory(bytes: number, stream: string): Promise<number> {
+/** Collects `bytes` of output `runs` times, with pauses, in one process of their own. */
+async function collections(
+  bytes: number,
+  limit: number,
+  runs: number,
+  stream: string,
+): Promise<Collections> {
   const child = Bun.spawn({
-    cmd: [execPath, join(import.meta.dir, "collect-memory-child.ts"), String(bytes), stream],
+    cmd: [
+      execPath,
+      join(import.meta.dir, "collect-memory-child.ts"),
+      ...[bytes, limit, runs].map(String),
+      stream,
+    ],
     stdout: "pipe",
     stderr: "inherit",
   });
   const report: unknown = JSON.parse(await new Response(child.stdout).text());
   expect(await child.exited).toBe(0);
-  expect(report).toEqual({ intact: true, grownKiB: expect.any(Number) as number });
-  return (report as { readonly grownKiB: number }).grownKiB * 1024;
+  expect(report).toEqual({
+    gapsMs: expect.any(Array) as number[],
+    grownKiB: expect.any(Number) as number,
+    intact: true,
+  });
+  const { gapsMs, grownKiB } = report as {
+    readonly gapsMs: readonly number[];
+    readonly grownKiB: number;
+  };
+  expect(gapsMs).toHaveLength(runs);
+  const medianGapMs = gapsMs.toSorted((a, b) => a - b)[Math.floor(runs / 2)] ?? Infinity;
+  return { grownBytes: grownKiB * 1024, medianGapMs };
 }
 
-// Kills: collecting the chunks first and joining them after, or leaving each copied chunk to the
-// garbage collector, either of which holds the output about twice; or one lost or changed byte.
+// Kills: joining the output while all its segments are still held, or leaving each copied segment
+// to the garbage collector or to the allocator, any of which holds the output about twice; or one
+// lost or changed byte.
 test.each(["stdout", "stderr"])(
   "a command's %s at the limit is held about once",
   async (stream) => {
     const bytes = 256 * MIB;
-    expect(await collectedMemory(bytes, stream)).toBeLessThan(1.5 * bytes);
+    expect((await collections(bytes, bytes, 1, stream)).grownBytes).toBeLessThan(1.5 * bytes);
+  },
+  60_000,
+);
+
+// Kills: reserving memory for the whole limit when the output is far below it, which costs a
+// process that has collected before that much memory and one long step to fill it.
+test.each(["stdout", "stderr"])(
+  "a command's %s far below the limit costs memory in proportion to it, each time",
+  async (stream) => {
+    const { grownBytes, medianGapMs } = await collections(20 * MIB, 528 * MIB, 9, stream);
+    expect(grownBytes).toBeLessThan(160 * MIB);
+    expect(medianGapMs).toBeLessThan(GAP_LIMIT_MS);
+  },
+  60_000,
+);
+
+// Kills: joining the output in one step, or into a buffer the runtime fills with zeroes first; or
+// reading a stream that always has more to give without yielding. The median allows for a run that
+// another process held up.
+test.each(["stdout", "stderr"])(
+  "collecting a command's %s at the largest limit repeatedly leaves the event loop free",
+  async (stream) => {
+    const bytes = 528 * MIB;
+    expect((await collections(bytes, bytes, 9, stream)).medianGapMs).toBeLessThan(GAP_LIMIT_MS);
   },
   60_000,
 );
