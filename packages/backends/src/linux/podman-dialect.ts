@@ -56,6 +56,11 @@ export function seccompArgs(profile: string | undefined): string[] {
   return profile === undefined ? [] : [`--security-opt=seccomp=${profile}`];
 }
 
+/** The slice option of a create or a run, which every container carries when one is configured. */
+export function cgroupParentArgs(slice: string | undefined): string[] {
+  return slice === undefined ? [] : ["--cgroup-parent", slice];
+}
+
 /**
  * No container keeps a log. The backend reads a container's output only from the client attached
  * to it and never through `podman logs`, while the host's default driver would also copy that
@@ -105,7 +110,7 @@ export function sandboxHardeningArgs(args: {
     String(args.limits.cpuPct / 100),
     "--userns=auto",
     "--user=1000:1000",
-    ...(args.cgroupParent === undefined ? [] : ["--cgroup-parent", args.cgroupParent]),
+    ...cgroupParentArgs(args.cgroupParent),
   ];
 }
 

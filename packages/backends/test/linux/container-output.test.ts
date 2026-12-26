@@ -28,6 +28,7 @@ function containerArgvs(cgroupParent?: string): Record<string, string[]> {
       image,
       bundle: { format: "sha1", head: "a".repeat(40), pack: new Uint8Array(10) },
       resources: { memGiB: 2, cpuPct: 100, pids: 64 },
+      cgroupParent,
     }),
   };
 }
@@ -43,5 +44,19 @@ test("every container the backend makes keeps no log of its output", () => {
   for (const [kind, argv] of Object.entries(containerArgvs())) {
     const logging = options(argv).filter((value) => value.startsWith("--log"));
     expect({ kind, logging }).toEqual({ kind, logging: ["--log-driver=none"] });
+  }
+});
+
+// Kills: a kind of container that is created outside the configured slice, or one that names a
+// cgroup parent when none is configured.
+test("every container the backend makes runs under the configured slice", () => {
+  for (const [parent, expected] of [
+    ["fixture.slice", ["fixture.slice"]],
+    [undefined, []],
+  ] as const) {
+    for (const [kind, argv] of Object.entries(containerArgvs(parent))) {
+      const parents = options(argv).filter((_, index) => argv[index - 1] === "--cgroup-parent");
+      expect({ kind, parents }).toEqual({ kind, parents: [...expected] });
+    }
   }
 });

@@ -271,10 +271,14 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   /**
    * The importer runs its own short-lived container, never the lease's, with the lease's image
-   * and the backend's engine options, behind the backend-wide import bound.
+   * and the backend's engine options and slice, behind the backend-wide import bound.
    */
   private gitImporter(image: string): GatedGitImporter {
-    return this.gitImportGate.importer({ ...this.gitImportPodman(), image });
+    return this.gitImportGate.importer({
+      ...this.gitImportPodman(),
+      image,
+      cgroupParent: this.cgroupParentSlice,
+    });
   }
 
   private gitImportPodman(): GitImportPodman {
