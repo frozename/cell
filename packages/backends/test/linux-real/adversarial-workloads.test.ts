@@ -118,9 +118,11 @@ beforeAll(async () => {
   await diskHarness?.prepare();
 });
 
+// Longer than the default hook limit, so a slice stop that hits its own bound is reported and the
+// harnesses after it are still cleaned up.
 afterAll(async () => {
   if (ready) await cleanupHarnesses();
-});
+}, 60_000);
 
 for (const adversarial of ADVERSARIAL_CASES) {
   const test = adversarial.requiresProjectQuota ? quotaTest : plainTest;

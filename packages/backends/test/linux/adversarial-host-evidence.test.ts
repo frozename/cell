@@ -162,6 +162,22 @@ test("a failed inspection is a state that was not read", async () => {
   expect(await host.containerState("adv-memory-exhaust")).toBeUndefined();
 });
 
+// Kills: waiting for an inspection without a bound, or leaving its process behind once it is given
+// up.
+test("an inspection that never ends is a state that was not read", async () => {
+  const signals: AbortSignal[] = [];
+  const host = createMemoryHostObserver({
+    cgroup: scratch,
+    podman: (_args, signal) => {
+      signals.push(signal);
+      return new Promise<string>(() => undefined);
+    },
+    timeoutMs: 20,
+  });
+  expect(await host.containerState("adv-memory-exhaust")).toBeUndefined();
+  expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+});
+
 // Kills: a slice shared between runs, whose counters would include an earlier kill, or a dash in
 // its name, which systemd reads as a nested slice at another path.
 test("every run gets its own top-level slice", () => {
@@ -184,13 +200,37 @@ test("the slice is driven through the user manager and a refusal is an error", a
     `#!/bin/sh\necho "$* $XDG_RUNTIME_DIR" >> '${log}'\n[ "$2" != stop ]\n`,
   );
   await chmod(systemctl, 0o755);
-  await userSystemctl("start", "a.slice", 1234, systemctl);
+  await userSystemctl("start", "a.slice", 1234, { systemctl });
   expect(await readFile(log, "utf8")).toBe("--user start a.slice /run/user/1234\n");
   let refusal: unknown;
   try {
-    await userSystemctl("stop", "a.slice", 1234, systemctl);
+    await userSystemctl("stop", "a.slice", 1234, { systemctl });
   } catch (error) {
     refusal = error;
   }
   expect(refusal).toEqual(new Error("evidence slice stop failed"));
+});
+
+async function processExists(pid: string): Promise<boolean> {
+  const child = Bun.spawn({ cmd: ["/bin/ps", "-p", pid], stdout: "ignore", stderr: "ignore" });
+  return (await child.exited) === 0;
+}
+
+// Kills: waiting for the user manager without a bound, reporting a slice whose start never ended as
+// started, or leaving the abandoned command running.
+test("a slice command that never ends is stopped and is an error", async () => {
+  const systemctl = join(scratch, "systemctl-hangs");
+  const pidFile = join(scratch, "systemctl-hangs.pid");
+  await writeFile(systemctl, `#!/bin/sh\necho $$ > '${pidFile}'\nexec /bin/sleep 60\n`);
+  await chmod(systemctl, 0o755);
+  let refusal: unknown;
+  try {
+    await userSystemctl("start", "a.slice", 1234, { systemctl, timeoutMs: 2000 });
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toEqual(new Error("evidence slice start failed"));
+  const pid = (await readFile(pidFile, "utf8")).trim();
+  while (await processExists(pid)) await Bun.sleep(20);
+  expect(pid).toMatch(/^\d+$/);
 });
