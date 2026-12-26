@@ -118,11 +118,12 @@ refuse another's. Arguments of a request without a body are built only after the
 The transport must bound what the node cannot see:
 
 - Limit concurrent data-plane sessions per authenticated client, and in total across clients. Up to
-  `headerBudgetPerClientBytes` can be held for each connected client, and the arguments of its running
-  operations can take a few times the size of their headers, so choose the total, or a smaller budget,
-  for the memory the host has. A session lasts as long as its command: allow each client one per lease
-  and a few more for signals. With OpenSSH, set `MaxSessions` and `MaxStartups` for the data-plane
-  account and cap its connections.
+  `headerBudgetPerClientBytes` can be held for each connected client. The operations that run at once
+  can take about eight times the size of their headers at their peak: eight full-size manifests of
+  one client, about 118 MiB of headers, take about 1 GiB. Choose the total, or a smaller budget, for
+  the memory the host has. A session lasts as long as its command: allow each client one per lease and
+  a few more for signals. With OpenSSH, set `MaxSessions` and `MaxStartups` for the data-plane account
+  and cap its connections.
 - Pass the input through under backpressure. Do not collect a request before calling `service.handle`,
   and buffer no more than a few chunks per session, because the node counts only what it has read.
 - Pass the client's end of input on as soon as it arrives, and end the session when `service.handle`
