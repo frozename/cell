@@ -125,7 +125,7 @@ export const fix244Backend: MutantSet = {
     {
       id: "244-410",
       file: BACKEND,
-      find: "    } catch (error) {\n      await this.lifecycle.removeProbeWorkspace(workspace);\n      throw error;",
+      find: "    } catch (error) {\n      await this.lifecycle.discardWorkspace(args.leaseId, workspace);\n      throw error;",
       replace: "    } catch (error) {\n      throw error;",
       change: "leave the workspace of a failed unslotted create",
       tests: BACKEND_TESTS,
