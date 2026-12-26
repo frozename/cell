@@ -211,6 +211,25 @@ export function validateArguments(
   return parse(header, lease);
 }
 
+/** Reads exactly `bytes` and then the end of input. */
+async function readToEnd(
+  pipe: RequestPipe,
+  bytes: number,
+): Promise<Uint8Array | "reject" | "bodyTimeout"> {
+  try {
+    return (await pipe.body(bytes)) ?? "reject";
+  } catch (error) {
+    return error instanceof ReadDeadlineExceeded ? "bodyTimeout" : "reject";
+  }
+}
+
+export async function validateEnd(
+  pipe: RequestPipe,
+): Promise<"reject" | "bodyTimeout" | undefined> {
+  const end = await readToEnd(pipe, 0);
+  return typeof end === "string" ? end : undefined;
+}
+
 /**
  * Reads the body and checks it. No activity is held yet, so nothing aborts a long check when the
  * lease ends: `authorized` is asked at each of its yields, and "stopped" means it answered no.
@@ -221,15 +240,11 @@ export async function validateBody(
   lease: DataPlaneLease,
   authorized: () => boolean,
 ): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota" | "stopped"> {
-  let body: Uint8Array | undefined;
-  try {
-    body = await pipe.body(
-      args.verb === "sync-apply" || args.verb === "git-in" ? args.args.bytes : 0,
-    );
-  } catch (error) {
-    return error instanceof ReadDeadlineExceeded ? "bodyTimeout" : "reject";
-  }
-  if (body === undefined) return "reject";
-  if (args.verb === "git-in") return { ...args, body };
-  return args.verb === "sync-apply" ? await inspectArchive(args, body, lease, authorized) : args;
+  // The end of any other request's input came before its arguments were built.
+  if (args.verb !== "sync-apply" && args.verb !== "git-in") return args;
+  const body = await readToEnd(pipe, args.args.bytes);
+  if (typeof body === "string") return body;
+  return args.verb === "git-in"
+    ? { ...args, body }
+    : await inspectArchive(args, body, lease, authorized);
 }

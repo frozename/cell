@@ -186,17 +186,20 @@ missed history.
 
 ### Transport limits and streams
 
-| Key                                                                    | Meaning                                                                                                            |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| [`bodyBudgetBytes`](../packages/node/src/data-plane/types.ts)          | Node-wide limit on reserved sync-apply bytes. The default is 1 GiB.                                                |
-| [`bodyBudgetPerClientBytes`](../packages/node/src/data-plane/types.ts) | Reserved sync bytes one client may hold. By default the larger of half the budget and the largest single transfer. |
-| [`bodyMinBytesPerSecond`](../packages/node/src/data-plane/types.ts)    | Minimum sustained sync-apply body rate once the grace ends. The default is 1 MiB/s.                                |
-| [`bodyRateGraceMs`](../packages/node/src/data-plane/types.ts)          | Grace before the rate floor applies. The default is 5 seconds.                                                     |
-| [`readDeadlineMs`](../packages/node/src/data-plane/types.ts)           | Time allowed separately for a request header and for body framing. The default is 60 seconds.                      |
-| [`eventPageSize`](../packages/node/src/control-plane/types.ts)         | Events returned per page of a `sandbox.events` stream. The default is 64.                                          |
-| [`pollMs`](../packages/node/src/control-plane/types.ts)                | Polling interval for event streams and the default admission scheduler. The default is 250 milliseconds.           |
-| [`maxStreamS`](../packages/node/src/control-plane/types.ts)            | Optional maximum lifetime of one event stream, in seconds.                                                         |
-| [`maxStreamsPerClient`](../packages/node/src/control-plane/types.ts)   | Concurrent event streams per client before `TOO_MANY_REQUESTS`. The default is 8.                                  |
+| Key                                                                      | Meaning                                                                                                                                     |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`maxRequestsPerClient`](../packages/node/src/data-plane/types.ts)       | Data-plane requests one client may have open at once. The default is 128. A command that has started no longer counts.                      |
+| [`maxRequestsPerLease`](../packages/node/src/data-plane/types.ts)        | The same limit for one lease. The default is 8.                                                                                             |
+| [`headerBudgetPerClientBytes`](../packages/node/src/data-plane/types.ts) | Request header bytes held for one client, half of them at most for one lease. Headers up to 64 KiB are not counted. The default is 128 MiB. |
+| [`bodyBudgetBytes`](../packages/node/src/data-plane/types.ts)            | Node-wide limit on reserved sync-apply bytes. The default is 1 GiB.                                                                         |
+| [`bodyBudgetPerClientBytes`](../packages/node/src/data-plane/types.ts)   | Reserved sync bytes one client may hold. By default the larger of half the budget and the largest single transfer.                          |
+| [`bodyMinBytesPerSecond`](../packages/node/src/data-plane/types.ts)      | Minimum sustained sync-apply body rate once the grace ends. The default is 1 MiB/s.                                                         |
+| [`bodyRateGraceMs`](../packages/node/src/data-plane/types.ts)            | Grace before the rate floor applies. The default is 5 seconds.                                                                              |
+| [`readDeadlineMs`](../packages/node/src/data-plane/types.ts)             | Time allowed separately for a request header and for body framing. The default is 60 seconds.                                               |
+| [`eventPageSize`](../packages/node/src/control-plane/types.ts)           | Events returned per page of a `sandbox.events` stream. The default is 64.                                                                   |
+| [`pollMs`](../packages/node/src/control-plane/types.ts)                  | Polling interval for event streams and the default admission scheduler. The default is 250 milliseconds.                                    |
+| [`maxStreamS`](../packages/node/src/control-plane/types.ts)              | Optional maximum lifetime of one event stream, in seconds.                                                                                  |
+| [`maxStreamsPerClient`](../packages/node/src/control-plane/types.ts)     | Concurrent event streams per client before `TOO_MANY_REQUESTS`. The default is 8.                                                           |
 
 Sync-apply reservations are wire-byte reservations. The node data plane buffers a body once, hands ownership of that buffer to archive parsing, and keeps file payloads as views of the single copy through validation and the installation handoff; archives supplied through the public in-process API are still defensively copied. Reference local peak-RSS growth was about 1.01x the 64 MiB body and 1.001x the opt-in 512 MiB body, so no additional body-copy multiplier is needed in the reservation.
 

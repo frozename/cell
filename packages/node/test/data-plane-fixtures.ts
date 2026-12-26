@@ -96,6 +96,11 @@ type Options = {
   onPull?: (count: number) => void;
   onCancel?: () => void;
   eofAfterMs?: number;
+  eofWhen?: Promise<unknown>;
+  limits?: Pick<
+    DataPlaneDependencies,
+    "maxRequestsPerClient" | "maxRequestsPerLease" | "headerBudgetPerClientBytes"
+  >;
   begin?: DataPlaneDependencies["leaseStore"]["begin"];
   handlers?: Partial<DataPlaneVerbHandlers>;
   execTimings?: DataPlaneDependencies["execTimings"];
@@ -152,10 +157,11 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
   let eofTimer: ReturnType<typeof setTimeout> | undefined;
   const stdin = new ReadableStream<Uint8Array>(
     {
-      pull(controller): void {
+      async pull(controller): Promise<void> {
         pulls++;
         options.onPull?.(pulls);
         const item = chunks.next();
+        if (item.done === true) await options.eofWhen;
         if (item.done !== true) controller.enqueue(item.value);
         else if (options.eofAfterMs === undefined) controller.close();
         else
@@ -182,6 +188,7 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
       : { bodyMinBytesPerSecond: options.bodyMinBytesPerSecond }),
     ...(options.bodyRateGraceMs === undefined ? {} : { bodyRateGraceMs: options.bodyRateGraceMs }),
     ...(options.execTimings === undefined ? {} : { execTimings: options.execTimings }),
+    ...options.limits,
     node: options.node ?? claims.node,
     execTokenKey: key,
     now(): number {

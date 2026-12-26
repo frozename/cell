@@ -632,6 +632,8 @@ For every data-plane verb, stop at the first failing stage in this order:
 7. Check workspace readiness and conflicting live operations (`unavailable`), subject to the exceptions in section 4.
 8. Apply the verb-specific policy and result checks below.
 
+A node may bound the requests it has open and the header bytes it holds, for each client and for each lease. It refuses a request past such a bound as `unavailable`, either before stage 1 or between stages 5 and 6, and then no operation has started: a client may send the same request again once another of its requests has ended. What one client holds must not make the node refuse another client's request in this way.
+
 If the lease is preempted while the operation is live, abort it with `preempted`. If it is released or expires while the operation is live, abort it with `lease_invalid`. Do not complete an operation successfully after its lease has terminated.
 
 | Verb(s)                   | Condition                                                                                                 | Error code or other result                         |

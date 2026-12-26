@@ -23,6 +23,7 @@ export const errors = {
   quota: { code: "quota", sshExit: 65, message: "Request exceeds lease limits" },
   unavailable: { code: "unavailable", sshExit: 69, message: "Workspace unavailable" },
   bodyBudget: { code: "unavailable", sshExit: 69, message: "Sync body capacity unavailable" },
+  capacity: { code: "unavailable", sshExit: 69, message: "Request capacity unavailable" },
   bodyTimeout: { code: "unavailable", sshExit: 69, message: "Request body deadline exceeded" },
   replay: { code: "reject", sshExit: 65, message: "Exec ID already used" },
   backend: { code: "unavailable", sshExit: 69, message: "Backend unavailable" },

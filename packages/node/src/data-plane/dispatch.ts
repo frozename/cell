@@ -8,11 +8,15 @@ import {
   type ParsedArgs,
   validateArguments,
   validateBody,
+  validateEnd,
 } from "./arguments.js";
 import { reserveSyncBody } from "./body-budget.js";
 import { applyPolicy, idleNeutralVerbs, isImplemented, workspacePolicy } from "./policy.js";
+import { RequestPlace } from "./request-places.js";
 import { errors, failure, type Outcome, ReplyPipe } from "./result.js";
-import { readHeader, RequestPipe } from "./wire.js";
+import { readRequestLine, type RequestLine, RequestPipe } from "./wire.js";
+
+type Credentials = Pick<RequestHeader, "verb" | "execToken">;
 
 type Authorized = {
   lease: DataPlaneLease;
@@ -22,7 +26,7 @@ type Authorized = {
 
 function authorize(
   { clientId, deps }: HandleDataPlaneInput,
-  header: RequestHeader,
+  header: Credentials,
   lookup = (id: string): DataPlaneLease | undefined => deps.leaseStore.lookup(id),
 ): Authorized | "lease_invalid" | "preempted" | "grant" {
   const bound: { value?: Omit<Authorized, "claims"> } = {};
@@ -53,10 +57,11 @@ function authorize(
 
 async function operate(
   input: HandleDataPlaneInput,
-  header: RequestHeader,
+  header: Credentials,
   args: ParsedArgs,
   auth: Authorized,
   output: ReplyPipe,
+  place: RequestPlace,
 ): Promise<Outcome> {
   const { deps, clientId } = input;
   const idleNeutral = (args.verb === "version" ? "hello" : args.verb) in idleNeutralVerbs;
@@ -83,6 +88,7 @@ async function operate(
     },
   );
   if (!activity.ok) return failure(errors[activity.code]);
+  if (exclusive) place.leave();
 
   let result: Outcome = failure(errors.operation);
   try {
@@ -127,6 +133,11 @@ function archiveRejected(args: ParsedArgs): boolean {
   return args.verb === "sync-apply" && args.archive === undefined;
 }
 
+function rejectionCounter(verb: RequestHeader["verb"]): Counter | undefined {
+  if (verb === "sync-plan" || verb === "sync-apply") return "syncRejects";
+  return verb === "git-in" ? "gitInRejects" : undefined;
+}
+
 function isRejection(outcome: Outcome): boolean {
   return !outcome.ok && (outcome.error.code === "reject" || outcome.error.code === "quota");
 }
@@ -157,60 +168,82 @@ function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Author
   return release === undefined ? { refused: failure(errors.bodyBudget) } : { release };
 }
 
-async function receive(
+/**
+ * Builds the arguments at the last moment they are needed: after the end of input for a request
+ * without a body, so an input left open holds only the counted bytes of its line, and before the
+ * body for the others, whose few arguments then replace the line.
+ */
+async function receiveArguments(
   input: HandleDataPlaneInput,
   pipe: RequestPipe,
-  header: RequestHeader,
+  line: RequestLine,
+  lease: DataPlaneLease,
+  place: RequestPlace,
+): Promise<ParsedArgs | Outcome> {
+  const hasBody = line.verb === "sync-apply" || line.verb === "git-in";
+  const end = hasBody ? undefined : await validateEnd(pipe);
+  if (end !== undefined) return bodyFailure(input, end);
+  const { json, header } = line.take();
+  const args = validateArguments(json, header, lease);
+  if (args === "duplicateKeys") {
+    observe(input, "decodeGuardTrips");
+    return failure(errors.reject);
+  }
+  if (typeof args === "string") return failure(errors[args]);
+  if (hasBody) place.holdHeader(0);
+  return args;
+}
+
+async function receiveBody(
+  input: HandleDataPlaneInput,
+  pipe: RequestPipe,
+  line: RequestLine,
   args: ParsedArgs,
   auth: Authorized,
   output: ReplyPipe,
+  place: RequestPlace,
 ): Promise<Outcome> {
-  const authorized = (): boolean => typeof authorize(input, header) !== "string";
+  const authorized = (): boolean => typeof authorize(input, line) !== "string";
   const validated = await validateBody(pipe, args, auth.lease, authorized);
   // Admission states why the lease no longer allows the request, as it does after any body.
-  if (validated === "stopped") return await operate(input, header, args, auth, output);
+  if (validated === "stopped") return await operate(input, line, args, auth, output, place);
   if (typeof validated === "string") return bodyFailure(input, validated);
   if (archiveRejected(validated)) observe(input, "decodeGuardTrips");
   output.timeline?.enter("admit");
-  return await operate(input, header, validated, auth, output);
+  return await operate(input, line, validated, auth, output, place);
 }
 
 async function dispatch(
   input: HandleDataPlaneInput,
   pipe: RequestPipe,
   output: ReplyPipe,
+  place: RequestPlace,
 ): Promise<Outcome> {
-  const parsed = await readHeader(pipe, input.originalCommand);
-  if (parsed === undefined) {
+  const line = await readRequestLine(pipe, input.originalCommand, (bytes) =>
+    place.holdHeader(bytes),
+  );
+  if (line === "capacity") return failure(errors.capacity);
+  if (line === "malformed") {
     observe(input, "decodeGuardTrips");
     return failure(errors.header);
   }
-  const { verb } = parsed.header;
-  const counter =
-    verb === "sync-plan" || verb === "sync-apply"
-      ? "syncRejects"
-      : verb === "git-in"
-        ? "gitInRejects"
-        : undefined;
+  const { verb } = line;
+  const counter = rejectionCounter(verb);
   function observed(outcome: Outcome): Outcome {
     if (counter !== undefined && isRejection(outcome)) observe(input, counter);
     return outcome;
   }
-  const auth = authorize(input, parsed.header);
+  const auth = authorize(input, line);
   if (typeof auth === "string") return observed(failure(errors[auth]));
-  if (parsed.header.verb === "exec" || parsed.header.verb === "run")
-    output.timeline?.identify(auth.lease.id);
-  if (!isImplemented(parsed.header.verb, auth.lease)) return failure(errors.implementation);
-  const args = validateArguments(parsed.json, parsed.header, auth.lease);
-  if (args === "duplicateKeys") {
-    observe(input, "decodeGuardTrips");
-    return observed(failure(errors.reject));
-  }
-  if (typeof args === "string") return observed(failure(errors[args]));
+  if (verb === "exec" || verb === "run") output.timeline?.identify(auth.lease.id);
+  if (!isImplemented(verb, auth.lease)) return failure(errors.implementation);
+  if (!place.bind(auth.lease.id)) return failure(errors.capacity);
+  const args = await receiveArguments(input, pipe, line, auth.lease, place);
+  if ("ok" in args) return observed(args);
   const reservation = reserveBody(input, args, auth);
   if ("refused" in reservation) return observed(reservation.refused);
   try {
-    return observed(await receive(input, pipe, parsed.header, args, auth, output));
+    return observed(await receiveBody(input, pipe, line, args, auth, output, place));
   } finally {
     reservation.release();
   }
@@ -218,6 +251,9 @@ async function dispatch(
 
 export async function handleDataPlane(input: HandleDataPlaneInput): Promise<number> {
   const output = new ReplyPipe(input, input.deps.execTimings);
+  // Refused before a byte is read: what the client already holds bounds what it may add.
+  const place = RequestPlace.open(input.clientId, input.deps);
+  if (place === undefined) return output.finish(failure(errors.capacity));
   const pipe = new RequestPipe(
     input.stdin,
     input.deps.readDeadlineMs,
@@ -226,11 +262,12 @@ export async function handleDataPlane(input: HandleDataPlaneInput): Promise<numb
   );
   let outcome: Outcome;
   try {
-    outcome = await dispatch(input, pipe, output);
+    outcome = await dispatch(input, pipe, output, place);
   } catch {
     outcome = failure(errors.operation);
   } finally {
     pipe.close();
+    place.release();
   }
   return output.finish(outcome);
 }

@@ -12,23 +12,29 @@ const defaultBodyMinBytesPerSecond = 1024 * 1024;
 const defaultBodyRateGraceMs = 5_000;
 
 export class ReadDeadlineExceeded extends Error {}
+class HeaderBudgetExceeded extends Error {}
+
+/** Told the bytes about to be allocated for the header line; false refuses the request. */
+type HoldHeader = (allocated: number) => boolean;
 
 class Bytes {
   private data = new Uint8Array(0);
   private length = 0;
   private readonly cap: number;
+  private readonly hold: HoldHeader;
 
-  constructor(cap: number) {
+  constructor(cap: number, hold: HoldHeader) {
     this.cap = cap;
+    this.hold = hold;
   }
 
   append(chunk: Uint8Array): boolean {
     const needed = this.length + chunk.length;
     if (needed > this.cap) return false;
     if (needed > this.data.length) {
-      const grown = new Uint8Array(
-        Math.min(this.cap, Math.max(4096, needed, 2 * this.data.length)),
-      );
+      const allocated = Math.min(this.cap, Math.max(4096, needed, 2 * this.data.length));
+      if (!this.hold(allocated)) throw new HeaderBudgetExceeded();
+      const grown = new Uint8Array(allocated);
       grown.set(this.data);
       this.data = grown;
     }
@@ -61,12 +67,12 @@ export class RequestPipe {
     this.bodyRateGraceMs = bodyRateGraceMs;
   }
 
-  header(): Promise<Uint8Array | undefined> {
-    return this.withDeadline((end) => this.readHeader(end));
+  header(hold: HoldHeader): Promise<Uint8Array | undefined> {
+    return this.withDeadline((end) => this.readHeader(end, hold));
   }
 
-  private async readHeader(end: number): Promise<Uint8Array | undefined> {
-    const line = new Bytes(maxLineBytes);
+  private async readHeader(end: number, hold: HoldHeader): Promise<Uint8Array | undefined> {
+    const line = new Bytes(maxLineBytes, hold);
     for (;;) {
       const chunk = await this.readBefore(end);
       if (chunk.done) return undefined;
@@ -77,7 +83,9 @@ export class RequestPipe {
         continue;
       }
       if (!line.append(chunk.value.subarray(0, lfIndex))) return undefined;
-      this.pending = chunk.value.subarray(lfIndex + 1);
+      // An empty view would keep the whole chunk while the end of input is awaited.
+      this.pending =
+        lfIndex + 1 === chunk.value.length ? undefined : chunk.value.subarray(lfIndex + 1);
       return line.value();
     }
   }
@@ -252,27 +260,48 @@ export function uniqueJsonKeys(json: string, outerOnly: boolean): boolean {
   return true;
 }
 
-export async function readHeader(
+type ParsedLine = { readonly json: string; readonly header: RequestHeader };
+
+/** An outer header that has been checked. Its arguments stay unparsed bytes until they are taken. */
+export class RequestLine {
+  readonly verb: RequestHeader["verb"];
+  readonly execToken: string;
+  private bytes: Uint8Array | undefined;
+
+  constructor(bytes: Uint8Array, { verb, execToken }: RequestHeader) {
+    this.bytes = bytes;
+    this.verb = verb;
+    this.execToken = execToken;
+  }
+
+  /** Parses the arguments once, letting go of the bytes. */
+  take(): ParsedLine {
+    if (this.bytes === undefined) throw new TypeError("The request line is already taken");
+    const json = utf8.decode(this.bytes);
+    this.bytes = undefined;
+    return { json, header: RequestHeaderSchema.parse(JSON.parse(json)) };
+  }
+}
+
+// Synchronous, so nothing parsed here outlives the call.
+function checkLine(bytes: Uint8Array, command: string): RequestLine | undefined {
+  if (!withinJsonBounds(bytes, maxHeaderValues(command), maxJsonDepth)) return undefined;
+  const json = utf8.decode(bytes);
+  const parsed = RequestHeaderSchema.safeParse(JSON.parse(json));
+  if (!parsed.success || parsed.data.verb !== command || !uniqueJsonKeys(json, true))
+    return undefined;
+  return new RequestLine(bytes, parsed.data);
+}
+
+export async function readRequestLine(
   pipe: RequestPipe,
   command: string,
-): Promise<
-  | {
-      readonly json: string;
-      readonly header: RequestHeader;
-    }
-  | undefined
-> {
+  hold: HoldHeader,
+): Promise<RequestLine | "malformed" | "capacity"> {
   try {
-    const line = await pipe.header();
-    if (line === undefined || !withinJsonBounds(line, maxHeaderValues(command), maxJsonDepth))
-      return undefined;
-    const json = utf8.decode(line);
-    const decoded: unknown = JSON.parse(json);
-    const parsed = RequestHeaderSchema.safeParse(decoded);
-    if (!parsed.success || parsed.data.verb !== command || !uniqueJsonKeys(json, true))
-      return undefined;
-    return { json, header: parsed.data };
-  } catch {
-    return undefined;
+    const bytes = await pipe.header(hold);
+    return (bytes === undefined ? undefined : checkLine(bytes, command)) ?? "malformed";
+  } catch (error) {
+    return error instanceof HeaderBudgetExceeded ? "capacity" : "malformed";
   }
 }
