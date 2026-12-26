@@ -1,4 +1,4 @@
-import { paxMilliseconds } from "./mtime.js";
+import { maxTimestampLength, paxMilliseconds } from "./mtime.js";
 import { SyncReject } from "./sync-errors.js";
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -59,7 +59,17 @@ export function validateTimestamp(value: string): string {
 
 // Only these overrides affect the decoded entry. Ignore recognized ancillary PAX metadata
 // rather than carrying it into the applier, and never guess how an unknown extension works.
-const paxOverrides = new Set(["path", "linkpath", "size", "mtime"]);
+// The limits are in bytes. A global record applies to every later entry, so its value is refused
+// where the record is read, once, and not at each entry that would parse it again. The path and
+// link limits are those of a workspace manifest; a directory's path may add a slash.
+const maxPathBytes = 4095;
+const maxSizeDigits = String(Number.MAX_SAFE_INTEGER).length;
+const paxOverrides: ReadonlyMap<string, number> = new Map([
+  ["path", maxPathBytes + 1],
+  ["linkpath", maxPathBytes],
+  ["size", maxSizeDigits],
+  ["mtime", maxTimestampLength],
+]);
 const ignoredPaxKeys = new Set([
   "atime",
   "ctime",
@@ -94,11 +104,13 @@ function readPaxRecord(
   seen.add(key);
   // xattr values can contain binary data, which has no meaning in this profile.
   if (xattrPrefixes.some((prefix) => key.startsWith(prefix) && key.length > prefix.length)) return;
-  const applies = paxOverrides.has(key);
-  if (!applies && !ignoredPaxKeys.has(key)) rejectMalformedTar();
-  const value = text(record.subarray(equals + 1));
+  const limit = paxOverrides.get(key);
+  if (limit === undefined && !ignoredPaxKeys.has(key)) rejectMalformedTar();
+  const bytes = record.subarray(equals + 1);
+  if (limit !== undefined && bytes.length > limit) rejectMalformedTar();
+  const value = text(bytes);
   if (value.includes("\0")) rejectMalformedTar();
-  if (applies) overrides.set(key, value);
+  if (limit !== undefined) overrides.set(key, value);
 }
 
 export function pax(bytes: Uint8Array): Map<string, string> {
