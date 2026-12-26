@@ -601,10 +601,28 @@ const memoryAcceptances: readonly [string, Partial<MemoryExhaustResult>][] = [
   ],
   ["the host reports only its oom counter", { host: hostCounters({ peakBytes: undefined }) }],
   ["the host reports only its peak", { host: hostCounters({ oomEvents: 0 }) }],
+  [
+    "the host peak is exactly the slack below the limit and nothing else witnesses it",
+    {
+      host: hostCounters({
+        oomEvents: 0,
+        peakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes,
+      }),
+    },
+  ],
+  [
+    "the host peak is exactly the slack above the limit and nothing else witnesses it",
+    {
+      host: hostCounters({
+        oomEvents: 0,
+        peakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes + ADVERSARIAL_BOUNDS.memoryPeakSlackBytes,
+      }),
+    },
+  ],
 ];
 
-// Kills: demanding both limit witnesses on a host that reports only one, or rejecting a peak that
-// sits within slack of the limit.
+// Kills: demanding both limit witnesses on a host that reports only one, or dropping the slack on
+// either side of the limit, which rejects a peak that sits exactly on its edge.
 test.each(memoryAcceptances)("memory criterion accepts when %s", (_name, patch) => {
   expect(memoryExhaustContained(memoryFixture(patch))).toBe(true);
 });
