@@ -19,6 +19,7 @@ import {
   maxPaxMetadataBytes,
   maxTotalPaxMetadataBytes,
 } from "./transfer-limits.js";
+import { WorkPacer } from "./work-pacer.js";
 
 type ArchiveContents = { readonly bytes: number; readonly entries: ArchiveEntry[] };
 
@@ -82,9 +83,11 @@ class Parser {
   private globalPaxHeaders = 0;
 
   private readonly stream: TarStream;
+  private readonly pacer: WorkPacer;
 
-  constructor(stream: TarStream) {
+  constructor(stream: TarStream, pacer: WorkPacer) {
     this.stream = stream;
+    this.pacer = pacer;
   }
 
   async read(): Promise<ArchiveEntry[]> {
@@ -95,6 +98,7 @@ class Parser {
         return this.entries;
       }
       await this.processHeaderBlock(block);
+      await this.pacer.spend(tarBlockBytes);
     }
   }
 
@@ -102,7 +106,7 @@ class Parser {
     if (this.localPaxAttributes !== undefined) rejectMalformedTar();
     const second = await this.stream.take(tarBlockBytes);
     if (second.some((byte) => byte !== 0)) rejectMalformedTar();
-    await this.stream.readTrailingZeroBlocks();
+    await this.stream.readTrailingZeroBlocks(this.pacer);
   }
 
   private async readPaxAttributes(global: boolean, size: number): Promise<void> {
@@ -115,7 +119,7 @@ class Parser {
       this.globalPaxHeaders > maxGlobalPaxHeaders
     )
       throw new SyncQuota();
-    const values = pax(await readBlockAlignedPayload(this.stream, size));
+    const values = await pax(await readBlockAlignedPayload(this.stream, size), this.pacer);
     if (global) {
       for (const [key, value] of values) {
         if (value === "") this.globalPaxAttributes.delete(key);
@@ -167,7 +171,9 @@ async function parseSource(
   try {
     if (source === undefined) rejectMalformedTar();
     stream = new TarStream(source, signal, ownedBytes);
-    const entries = await new Parser(stream).read();
+    // An owned body has already arrived, so no read of it gives other work a turn.
+    const pacer = new WorkPacer(() => signal?.throwIfAborted());
+    const entries = await new Parser(stream, pacer).read();
     signal?.throwIfAborted();
     return { bytes: stream.bytes, entries };
   } catch (error) {

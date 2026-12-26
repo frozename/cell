@@ -1,3 +1,5 @@
+import type { WorkPacer } from "./work-pacer.js";
+
 import { maxTimestampLength, paxMilliseconds } from "./mtime.js";
 import { SyncReject } from "./sync-errors.js";
 
@@ -113,7 +115,7 @@ function readPaxRecord(
   if (limit !== undefined) overrides.set(key, value);
 }
 
-export function pax(bytes: Uint8Array): Map<string, string> {
+export async function pax(bytes: Uint8Array, pacer: WorkPacer): Promise<Map<string, string>> {
   const overrides = new Map<string, string>();
   const seen = new Set<string>();
   let offset = 0;
@@ -132,6 +134,7 @@ export function pax(bytes: Uint8Array): Map<string, string> {
     )
       rejectMalformedTar();
     readPaxRecord(bytes.subarray(space + 1, end - 1), seen, overrides);
+    await pacer.spend(length);
     offset = end;
   }
   return overrides;

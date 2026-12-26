@@ -1,3 +1,5 @@
+import type { WorkPacer } from "./work-pacer.js";
+
 import { SyncQuota } from "./sync-errors.js";
 import { rejectMalformedTar } from "./tar-fields.js";
 import { maxArchiveWireBytes } from "./transfer-limits.js";
@@ -6,6 +8,8 @@ export const tarBlockBytes = 512;
 
 /** Smallest buffer a streamed read starts with, unless the whole read is smaller. */
 const minReadCapacity = 64 * 1024;
+
+const zeros = new Uint8Array(64 * 1024);
 
 /**
  * Single-use cursor over one source iterator. `ownedBytes` is the length of a complete body the
@@ -94,11 +98,17 @@ export class TarStream {
     return result;
   }
 
-  async readTrailingZeroBlocks(): Promise<void> {
+  /** Compares the rest with zeros in slices, not blocks, because a body can be mostly padding. */
+  async readTrailingZeroBlocks(pacer: WorkPacer): Promise<void> {
+    let length = 0;
     while (this.offset !== this.chunk.length || (await this.refill())) {
-      const block = await this.take(tarBlockBytes);
-      if (block.some((byte) => byte !== 0)) rejectMalformedTar();
+      const slice = this.chunk.subarray(this.offset, this.offset + zeros.length);
+      if (Buffer.compare(slice, zeros.subarray(0, slice.length)) !== 0) rejectMalformedTar();
+      this.offset += slice.length;
+      length += slice.length;
+      await pacer.spend(slice.length);
     }
+    if (length % tarBlockBytes !== 0) rejectMalformedTar();
   }
 
   close(): void {
