@@ -12,7 +12,13 @@ import {
   validateTimestamp,
 } from "./tar-fields.js";
 import { tarBlockBytes, TarStream } from "./tar-stream.js";
-import { maxArchiveEntries, maxEntryPayloadBytes, maxPaxMetadataBytes } from "./transfer-limits.js";
+import {
+  maxArchiveEntries,
+  maxEntryPayloadBytes,
+  maxGlobalPaxHeaders,
+  maxPaxMetadataBytes,
+  maxTotalPaxMetadataBytes,
+} from "./transfer-limits.js";
 
 type ArchiveContents = { readonly bytes: number; readonly entries: ArchiveEntry[] };
 
@@ -72,6 +78,8 @@ class Parser {
   private localPaxAttributes: Map<string, string> | undefined;
   private readonly globalPaxAttributes = new Map<string, string>();
   private expanded = 0;
+  private paxBytes = 0;
+  private globalPaxHeaders = 0;
 
   private readonly stream: TarStream;
 
@@ -99,7 +107,14 @@ class Parser {
 
   private async readPaxAttributes(global: boolean, size: number): Promise<void> {
     if (this.localPaxAttributes !== undefined) rejectMalformedTar();
-    if (size > maxPaxMetadataBytes) throw new SyncQuota();
+    this.paxBytes += size;
+    if (global) this.globalPaxHeaders += 1;
+    if (
+      size > maxPaxMetadataBytes ||
+      this.paxBytes > maxTotalPaxMetadataBytes ||
+      this.globalPaxHeaders > maxGlobalPaxHeaders
+    )
+      throw new SyncQuota();
     const values = pax(await readBlockAlignedPayload(this.stream, size));
     if (global) {
       for (const [key, value] of values) {
