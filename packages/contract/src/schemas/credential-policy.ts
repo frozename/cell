@@ -38,8 +38,10 @@ const keyCredentialPattern = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/;
 const pgpCredentialPattern = /-----BEGIN PGP PRIVATE[ ]KEY BLOCK-----/;
 const ageCredentialPattern = /(?<![A-Za-z0-9_-])AGE-SECRET-KEY-[A-Z0-9]+/;
 const awsCredentialPattern = /(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9_-])/;
-const privateKeyCredentialPattern =
-  /-----BEGIN (?! )(?:[A-Z0-9]| (?=[A-Z0-9]))*(?<![A-Z0-9])PRIVATE KEY-----/;
+// A repeated group makes the engine give up on a very long label and report no match, so this takes
+// the label as one run of single characters and `isPrivateKeyLabel` checks its words. The closing
+// dashes are only looked at, since they can open the next header.
+const privateKeyHeaderPattern = /-----BEGIN ([A-Z0-9 ]*)(?=-----)/g;
 
 // Open-ended token rules have no longest match, but no trailing context either: their
 // minimum-length match cannot be rescinded by later bytes. The private-key rule is
@@ -75,11 +77,6 @@ const boundedCredentialPatterns: readonly BoundedCredentialPattern[] = [
     rightContextBytes: 1,
     pattern: awsCredentialPattern,
   },
-];
-
-const credentialPatterns = [
-  ...boundedCredentialPatterns.map(({ pattern }) => pattern),
-  privateKeyCredentialPattern,
 ];
 
 const scanChunkBytes = 16 * 1024;
@@ -449,9 +446,27 @@ export async function hasNoCredentialContentPaced(
   return step.value;
 }
 
+/** Whether a header's label is any words, one space after each, and then the words of a key. */
+function isPrivateKeyLabel(label: string): boolean {
+  return ` ${label}`.endsWith(" PRIVATE KEY") && !` ${label}`.includes("  ");
+}
+
+function hasPrivateKeyText(text: string): boolean {
+  for (const [, label] of text.matchAll(privateKeyHeaderPattern)) {
+    if (label !== undefined && isPrivateKeyLabel(label)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Text and its UTF-8 bytes give the same answer, in work linear in their length. */
 export function hasNoCredentialContent(value: string | Uint8Array): boolean {
   if (typeof value !== "string") {
     return hasNoCredentialBytes(value);
   }
-  return !credentialPatterns.some((pattern) => pattern.test(value));
+  return (
+    !boundedCredentialPatterns.some(({ pattern }) => pattern.test(value)) &&
+    !hasPrivateKeyText(value)
+  );
 }

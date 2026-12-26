@@ -467,7 +467,7 @@ test.each(["file", "link", "message"])("refuses credential content in a %s", asy
   });
 });
 
-// Kills: scanning content as a string, where a long label run makes the private-key pattern give up.
+// Kills: scanning only the first private-key header of a file, or giving up on its long label.
 test("refuses a private key after a very long label", async () => {
   await refuses("secret-content", async (fixture) => {
     const begin = "-----BEGIN ";

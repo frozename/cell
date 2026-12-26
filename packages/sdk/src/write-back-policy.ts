@@ -137,7 +137,6 @@ export function commitTree(data: Uint8Array): string {
 }
 
 export function checkContent(data: Uint8Array): void {
-  // As a string, a long label run would make the private-key pattern give up without a match.
   if (!hasNoCredentialContent(data)) reject("secret-content");
 }
 
