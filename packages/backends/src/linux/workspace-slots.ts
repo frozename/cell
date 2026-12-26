@@ -1,3 +1,4 @@
+import { isMoveUnsettled } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import {
@@ -62,7 +63,8 @@ export interface WorkspaceSlotInternals {
   readonly quarantined?: (leaseId: string) => Promise<boolean>;
   /**
    * Removes the leftover stage under a slot directory from inside the user namespace, on behalf of
-   * the lease being bound. Without it the service user removes what it can.
+   * the lease being bound. It rejects with WorkspaceMoveUnsettled when the helper may still run.
+   * Without it the service user removes what it can.
    */
   readonly clearStage?: (slotDirectory: string, leaseId: string) => Promise<void>;
   /**
@@ -202,6 +204,11 @@ export class WorkspaceSlots {
   private readonly leaving = new Map<string, Promise<undefined>>();
   /** Slots whose stage last failed to clear, tried after the others that need clearing. */
   private readonly uncleared = new Set<string>();
+  /**
+   * Slots whose stage helper was not seen to end, each with why no bind may use it. The helper
+   * could still remove what a new binding stages, so only a restart of the process ends this.
+   */
+  private readonly unsettled = new Map<string, Error>();
 
   constructor(
     root: string,
@@ -603,6 +610,7 @@ export class WorkspaceSlots {
   /** One turn of a bind in the queue, from a fresh read of the record. */
   private async claim(claim: Claim): Promise<Allocation | Detour> {
     const { leaseId, slot } = claim;
+    for (const [name, reason] of this.unsettled) claim.failures.set(name, reason);
     await this.sweepStaleRecords();
     let record = await this.read();
     const existing = record.bindings[leaseId];
@@ -688,7 +696,8 @@ export class WorkspaceSlots {
   /**
    * Staging content a crashed lease left behind would count against the reused slot's project
    * quota, so every fresh binding starts from an empty staging directory. A released lease leaves
-   * its stage empty, which needs no helper; a slot whose stage cannot be cleared is not bound.
+   * its stage empty, which needs no helper; a slot whose stage cannot be cleared is not bound, and
+   * one whose helper may still run is not used again by this process.
    */
   private async clearLeftover(
     { slot, stage }: WorkspaceSlotBinding,
@@ -699,8 +708,15 @@ export class WorkspaceSlots {
         rm(stage, { recursive: true, force: true }));
       if (!(await this.removeEmptyStage(stage))) throw new Error("workspace slot stage remains");
     } catch (error) {
-      this.uncleared.add(slot);
-      const failure = new Error("workspace slot stage could not be cleared", { cause: error });
+      const running = isMoveUnsettled(error);
+      const failure = new Error(
+        running
+          ? "workspace slot is out of use because its stage helper may still run"
+          : "workspace slot stage could not be cleared",
+        { cause: error },
+      );
+      if (running) this.unsettled.set(slot, failure);
+      else this.uncleared.add(slot);
       console.error(`Workspace slot ${slot} skipped: ${failure.message}`);
       return failure;
     }

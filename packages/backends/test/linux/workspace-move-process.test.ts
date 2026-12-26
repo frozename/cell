@@ -210,11 +210,15 @@ test("a slot's stage is cleared by a helper whose end is confirmed", async () =>
   const cleared = async (): Promise<string> =>
     await removal.clearStage("/", "lease-a", 1234).then(
       () => "cleared",
-      (error: unknown) => String(error),
+      (error: unknown) => `${isMoveUnsettled(error) ? "unsettled" : "settled"}: ${String(error)}`,
     );
-  expect(await cleared()).toContain("did not finish; its helper was stopped");
+  expect(await cleared()).toBe(
+    "settled: Error: Podman workspace stage removal did not finish; its helper was stopped",
+  );
   outcome = { kind: "unconfirmed" };
-  expect(await cleared()).toContain("helper exit could not be confirmed");
+  expect(await cleared()).toBe(
+    "unsettled: Error: Podman workspace stage removal helper exit could not be confirmed",
+  );
   outcome = {
     kind: "exited",
     code: 0,

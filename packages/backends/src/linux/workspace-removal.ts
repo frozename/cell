@@ -211,7 +211,9 @@ export class WorkspaceRemoval {
   /**
    * Removes the whole stage under a slot no lease is bound to, whichever lease left it. Staged
    * entries can belong to a subordinate uid, so only the helper's user namespace can remove them.
-   * Past the deadline the whole helper is stopped, so it does not act on a stage created later.
+   * Past the deadline the helper's process group is stopped. When every process of it is seen to
+   * be gone, the helper cannot act on a stage created later; otherwise this rejects with
+   * WorkspaceMoveUnsettled, and the caller must keep the slot out of use.
    */
   async clearStage(parent: string, leaseId: string, timeoutMs: number): Promise<void> {
     safeLeaseName(leaseId);

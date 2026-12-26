@@ -1,3 +1,4 @@
+import { WorkspaceMoveUnsettled } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync } from "node:fs";
 import {
@@ -125,7 +126,7 @@ interface HeldClear {
   readonly slot: string;
   readonly leaseId: string;
   succeed(): Promise<void>;
-  fail(): void;
+  fail(error?: Error): void;
 }
 
 interface Pool {
@@ -151,8 +152,8 @@ function heldPool(root: string, names: readonly string[]): Pool {
           await rm(join(directory, ".stage"), { recursive: true });
           end.resolve(undefined);
         },
-        fail: () => {
-          end.reject(new Error("clear failed"));
+        fail: (error = new Error("clear failed")) => {
+          end.reject(error);
         },
       });
       await end.promise;
@@ -594,3 +595,25 @@ test("random interleavings give each lease the outcomes of its call order", asyn
       expect(Reflect.get(run.pool, "leaving")).toEqual(new Map());
     });
 }, 30_000);
+
+// Kills: using a slot again while the helper that cleared it may still run, keeping any other slot out of use, or keeping the slot so after a restart.
+test("a slot whose helper's end is unconfirmed stays out of use until a restart", async () => {
+  await withPool(["slot-0", "slot-1"], ["slot-0", "slot-1"], async (pool) => {
+    const reason = "Error: workspace slot is out of use because its stage helper may still run";
+    const first = rejectionReason(pool.slots.allocate("lease-a", "slot-0"));
+    const waiting = rejectionReason(pool.slots.allocate("lease-b", "slot-0"));
+    (await pool.clear(0)).fail(new WorkspaceMoveUnsettled("exit not confirmed"));
+    expect(await first).toBe(reason);
+    expect(await waiting).toBe(reason);
+    // The stage is gone, so nothing but the unconfirmed end keeps the slot from being bound.
+    await rm(join(pool.root, "slot-0", ".stage"), { recursive: true });
+    expect(await rejectionReason(pool.slots.allocate("lease-a", "slot-0"))).toBe(reason);
+    const other = pool.slots.allocate("lease-a");
+    const held = await pool.clear(1);
+    expect(held.slot).toBe("slot-1");
+    await held.succeed();
+    expect(await boundSlot(other)).toBe("slot-1");
+    expect(await rejectionReason(pool.slots.allocate("lease-b"))).toBe(reason);
+    expect(await boundSlot(pool.restart().slots.allocate("lease-b"))).toBe("slot-0");
+  });
+});
