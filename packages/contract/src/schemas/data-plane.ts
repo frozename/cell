@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { boundedArray, boundedTuple } from "./bounded-elements.js";
 import { ExecTokenSchema, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 import {
@@ -45,6 +46,11 @@ export type CacheKey = z.infer<typeof CacheKeySchema>;
 const permissionMask = NonnegativeInt.max(0o777);
 const transferBytes = NonnegativeInt.max(536870912);
 const maxInlineBytes = 1048576;
+/** Entries one `sync-plan` manifest may hold; a sync archive carries no more. */
+export const MAX_MANIFEST_ENTRIES = 100_000;
+/** Arguments and environment entries one command may hold, each counted separately. */
+export const MAX_ARGV_ENTRIES = 65_536;
+export const MAX_ENV_ENTRIES = 65_536;
 const nonnegative = z.number().nonnegative();
 
 const directoryBase = z.union([z.literal("."), workspacePath]);
@@ -191,14 +197,17 @@ export function parseWorkspaceInspection(value: unknown): ManifestEntry[] | unde
 export const SyncPlanRequestSchema = request(
   z.literal("sync-plan"),
   z.strictObject({
-    manifest: z
-      .array(manifestEntry)
+    manifest: boundedArray(MAX_MANIFEST_ENTRIES, manifestEntry)
       .refine(validManifest, treeShape)
       // The full manifest validates every regular entry, including the final file reached by a link.
       .refine(confinedManifestLinks, "Unsafe symlink target"),
   }),
 );
-const syncPlanWireArgs = z.strictObject({ manifest: z.array(z.unknown()) });
+const syncPlanWireArgs = z.strictObject({
+  manifest: z.custom<unknown[]>(
+    (value) => Array.isArray(value) && value.length <= MAX_MANIFEST_ENTRIES,
+  ),
+});
 export function parseSyncPlanWireArgs(
   value: unknown,
 ): z.infer<typeof syncPlanWireArgs> | undefined {
@@ -252,19 +261,25 @@ const childText = z
   .refine((value) => !value.includes("\0"), "Unexpected NUL in command data")
   .refine(hasNoCredentialContent, "Credential content in command data");
 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const wireArg = z.string().refine((value) => !value.includes("\0"), "Unexpected NUL in argv");
+const isEnvMap = (value: unknown): value is object =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  Object.keys(value).length <= MAX_ENV_ENTRIES;
+const boundedEnv = z.custom<object>(
+  isEnvMap,
+  `Expected an environment map of at most ${String(MAX_ENV_ENTRIES)} entries`,
+);
 // Policy needs every own key; copying through a Zod record drops the prototype setter name.
 const wireEnv = z.custom<Record<string, string>>(
   (value) =>
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
+    isEnvMap(value) &&
     Object.entries(value).every(([key, text]) => envName.test(key) && typeof text === "string"),
 );
 const execWireArgs = z.strictObject({
   execId: OpaqueCursor,
-  argv: z
-    .tuple([z.string().min(1)], z.string())
-    .refine((argv) => argv.every((arg) => !arg.includes("\0")), "Unexpected NUL in argv"),
+  argv: boundedTuple(MAX_ARGV_ENTRIES, wireArg.min(1), wireArg),
   cwd: directoryBase,
   env: wireEnv,
   timeoutS: PositiveInt,
@@ -275,9 +290,9 @@ export function parseExecWireArgs(value: unknown): z.infer<typeof execWireArgs> 
   return execWireArgs.safeParse(value).data;
 }
 export const ExecArgsSchema = execWireArgs.omit({ stdin: true }).extend({
-  argv: z.tuple([childText.min(1)], childText),
+  argv: boundedTuple(MAX_ARGV_ENTRIES, childText.min(1), childText),
   cwd: directoryBase.refine(hasNoCredentialContent, "Credential content in cwd"),
-  env: z.record(z.string().regex(envName), childText),
+  env: boundedEnv.pipe(z.record(z.string().regex(envName), childText)),
 });
 
 export const ExecRequestSchema = request(
