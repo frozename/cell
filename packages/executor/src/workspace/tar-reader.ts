@@ -166,19 +166,28 @@ async function parseSource(
   source: AsyncIterable<Uint8Array> | undefined,
   signal: AbortSignal | undefined,
   ownedBytes?: number,
+  check?: () => void,
 ): Promise<ArchiveContents> {
   let stream: TarStream | undefined;
   try {
     if (source === undefined) rejectMalformedTar();
     stream = new TarStream(source, signal, ownedBytes);
     // An owned body has already arrived, so no read of it gives other work a turn.
-    const pacer = new WorkPacer(() => signal?.throwIfAborted());
+    const pacer = new WorkPacer(() => {
+      signal?.throwIfAborted();
+      check?.();
+    });
     const entries = await new Parser(stream, pacer).read();
     signal?.throwIfAborted();
     return { bytes: stream.bytes, entries };
   } catch (error) {
     if (signal?.aborted === true) throw new SyncLeaseInvalid();
-    if (error instanceof SyncQuota || error instanceof SyncReject) throw error;
+    if (
+      error instanceof SyncQuota ||
+      error instanceof SyncReject ||
+      error instanceof SyncLeaseInvalid
+    )
+      throw error;
     return rejectMalformedTar();
   } finally {
     stream?.close();
@@ -188,10 +197,11 @@ async function parseSource(
 function parseOwned(
   state: OwnedArchiveState,
   signal: AbortSignal | undefined,
+  check?: () => void,
 ): Promise<ArchiveContents> {
   const source = state.source;
   state.source = undefined;
-  return parseSource(source, signal, state.bodyBytes);
+  return parseSource(source, signal, state.bodyBytes, check);
 }
 
 /**
@@ -249,12 +259,12 @@ export class TarArchiveReader implements ArchiveReader {
     return reader;
   }
 
-  #parse(signal?: AbortSignal): Promise<ArchiveContents> {
+  #parse(signal?: AbortSignal, check?: () => void): Promise<ArchiveContents> {
     const owned = ownedArchives.get(this);
-    if (owned !== undefined) return parseOwned(owned, signal);
+    if (owned !== undefined) return parseOwned(owned, signal, check);
     const source = this.source;
     this.source = undefined;
-    return parseSource(source, signal);
+    return parseSource(source, signal, undefined, check);
   }
 
   async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
@@ -263,9 +273,13 @@ export class TarArchiveReader implements ArchiveReader {
     return await this.#parse(signal);
   }
 
-  /** Parses without exposing entries, allowing WorkspaceSync to take their sole owned references. */
-  async inspectOwned(signal?: AbortSignal): Promise<OwnedTarArchiveInspection> {
-    const archive = await this.#parse(signal);
+  /**
+   * Parses without exposing entries, allowing WorkspaceSync to take their sole owned references.
+   * The parse yields the event loop. An aborted signal ends it at the next yield, and so does
+   * `check`, which runs after every yield, by throwing SyncLeaseInvalid.
+   */
+  async inspectOwned(signal?: AbortSignal, check?: () => void): Promise<OwnedTarArchiveInspection> {
+    const archive = await this.#parse(signal, check);
     const owned = ownedArchives.get(this);
     if (owned !== undefined) owned.retained = archive;
     return {
