@@ -17,7 +17,6 @@ import type { LinuxBackendInternals } from "./backend-internals.js";
 import type { LinuxDependencyRetention } from "./dependency-retention.js";
 import type { ExecutionArgs } from "./execution.js";
 import type { GitImportPodman } from "./git-import-container.js";
-import type { GitBundleImporter } from "./git-import.js";
 import type { HelperLauncher } from "./helper-launcher.js";
 import type { InvocationState } from "./invocation-state.js";
 import type {
@@ -45,7 +44,11 @@ import {
 import { ExecEnvSweep } from "./exec-env-file.js";
 import { LinuxExecutions } from "./executions.js";
 import { FirstUse } from "./first-use.js";
-import { DEFAULT_GIT_IMPORT_CONCURRENCY, GitImportGate } from "./git-import-gate.js";
+import {
+  DEFAULT_GIT_IMPORT_CONCURRENCY,
+  type GatedGitImporter,
+  GitImportGate,
+} from "./git-import-gate.js";
 import { InvocationBoundary, placementBudgetFromEnv } from "./invocation-boundary.js";
 import { InvocationCgroup } from "./invocation-cgroup.js";
 import { type InvocationProbe, probeInvocationBoundary } from "./invocation-probe.js";
@@ -270,7 +273,7 @@ export class LinuxContainerBackend implements IsolationBackend {
    * The importer runs its own short-lived container, never the lease's, with the lease's image
    * and the backend's engine options, behind the backend-wide import bound.
    */
-  private gitImporter(image: string): Pick<GitBundleImporter, "import"> {
+  private gitImporter(image: string): GatedGitImporter {
     return this.gitImportGate.importer({ ...this.gitImportPodman(), image });
   }
 

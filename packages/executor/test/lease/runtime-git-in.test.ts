@@ -38,7 +38,8 @@ const tree: readonly GitImportEntry[] = [
   { path: "main", type: "symlink", link: "src/main.ts" },
 ];
 
-type Import = (head: string, body: Uint8Array, signal?: AbortSignal) => Promise<GitImportOutcome>;
+type Import = NonNullable<IsolationUnit["gitImport"]>;
+type Install = (signal: AbortSignal | undefined) => Promise<void>;
 
 interface Fixture {
   readonly runtime: LeaseRuntime;
@@ -49,7 +50,11 @@ interface Fixture {
   readonly imports: { head: string; bytes: number }[];
 }
 
-function fixture(kind: SandboxKind, gitImport: Import | undefined): Fixture {
+function fixture(
+  kind: SandboxKind,
+  gitImport: Import | undefined,
+  install: Install = () => Promise.resolve(),
+): Fixture {
   const state: LeaseState = { state: "active", expiresAt: 10_000 };
   const installed: ArchiveEntry[][] = [];
   const removed: string[][] = [];
@@ -71,9 +76,9 @@ function fixture(kind: SandboxKind, gitImport: Import | undefined): Fixture {
         removed.push([...paths]);
         return Promise.resolve();
       },
-      installEntries(entries): Promise<void> {
+      installEntries(entries, signal): Promise<void> {
         installed.push([...entries]);
-        return Promise.resolve();
+        return install(signal);
       },
     },
     ...(gitImport === undefined
@@ -83,9 +88,10 @@ function fixture(kind: SandboxKind, gitImport: Import | undefined): Fixture {
             requested: string,
             bytes: Uint8Array,
             signal?: AbortSignal,
+            inUse?: Promise<void>,
           ): Promise<GitImportOutcome> => {
             imports.push({ head: requested, bytes: bytes.byteLength });
-            return gitImport(requested, bytes, signal);
+            return gitImport(requested, bytes, signal, inUse);
           },
         }),
   };
@@ -393,3 +399,88 @@ test("hashing a large import yields the event loop between files", async () => {
   await ticked.promise;
   expect(order).toEqual(["tick", "imported"]);
 });
+
+/** Accepts `entries` and records whether the runtime has said that it is done with them. */
+function watched(entries: readonly GitImportEntry[]): { accept: Import; done: () => number } {
+  let done = 0;
+  return {
+    accept: (requested, _bytes, _signal, inUse): Promise<GitImportOutcome> => {
+      void inUse?.then(() => {
+        done += 1;
+      });
+      return Promise.resolve({ ok: true, head: requested, entries });
+    },
+    done: (): number => done,
+  };
+}
+
+// Kills: telling the importer that its entries are done with once it has returned them, or never.
+test("an import's entries stay in use until they are published", async () => {
+  const { accept: importer, done } = watched(tree);
+  const reached = Promise.withResolvers<undefined>();
+  const hold = Promise.withResolvers<undefined>();
+  const f = fixture("terminal", importer, async () => {
+    reached.resolve(undefined);
+    await hold.promise;
+  });
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  const importing = f.runtime.gitIn({ head, body });
+  await reached.promise;
+  await Bun.sleep(5);
+  expect(done()).toBe(0);
+  hold.resolve(undefined);
+  expect(await importing).toMatchObject({ ok: true });
+  expect(done()).toBe(1);
+});
+
+// Kills: keeping an import's entries in use after their publication failed, at whichever step.
+test.each([
+  ["whose install fails", tree],
+  ["whose tree is refused", [file("a/../b", "x")]],
+])("an import %s is done with its entries", async (_name, entries) => {
+  const { accept: importer, done } = watched(entries);
+  const f = fixture("terminal", importer, () => Promise.reject(new Error("install failed")));
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  expect(await f.runtime.gitIn({ head, body })).toMatchObject({ ok: false });
+  expect(done()).toBe(1);
+});
+
+// Kills: keeping the entries of an import in use when its lease ended before they were published.
+test("an import whose lease ended first is done with its entries", async () => {
+  const { accept: importer, done } = watched(tree);
+  const f = fixture("terminal", (...args) => {
+    f.state.state = "released";
+    return importer(...args);
+  });
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  expect(await f.runtime.gitIn({ head, body })).toMatchObject({ ok: false });
+  expect(f.installed).toEqual([]);
+  expect(done()).toBe(1);
+});
+
+// Kills: calling the entries done with at the lease's end while an install still reads them, or
+// making the lease's end wait for that install, which its cleanup may be what ends.
+test.each(["finishes", "fails"])(
+  "a lease's end leaves entries in use until a late install %s",
+  async (end) => {
+    const { accept: importer, done } = watched(tree);
+    const reached = Promise.withResolvers<undefined>();
+    const hold = Promise.withResolvers<undefined>();
+    const f = fixture("terminal", importer, async () => {
+      reached.resolve(undefined);
+      await hold.promise;
+    });
+    expect(await f.runtime.start()).toMatchObject({ ok: true });
+    const importing = f.runtime.gitIn({ head, body });
+    await reached.promise;
+    f.state.state = "released";
+    await f.runtime.terminate("released");
+    expect(await importing).toMatchObject({ ok: false, error: { code: "lease_invalid" } });
+    await Bun.sleep(5);
+    expect(done()).toBe(0);
+    if (end === "fails") hold.reject(new Error("install failed"));
+    else hold.resolve(undefined);
+    await Bun.sleep(5);
+    expect(done()).toBe(1);
+  },
+);
