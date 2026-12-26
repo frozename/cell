@@ -20,7 +20,10 @@ export interface CommandRequest {
   readonly onHostDrainBound?: () => Promise<void>;
   readonly onBackendDeadline?: () => Promise<void>;
   readonly onExit?: () => void;
-  /** Receives the actual child exit, even if the command returns an earlier synthetic timeout. */
+  /**
+   * Receives the actual child exit, even if the command returns an earlier synthetic timeout. A
+   * runner calls it as soon as the child exists, so a rejection without it means that none started.
+   */
   readonly trackExit?: (exit: Promise<number>, pid: number) => void;
 }
 

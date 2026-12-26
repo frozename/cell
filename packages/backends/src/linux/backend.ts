@@ -534,7 +534,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     try {
       await this.lifecycle.create(args, workspace);
     } catch (error) {
-      await this.lifecycle.removeProbeWorkspace(workspace);
+      await this.lifecycle.discardWorkspace(args.leaseId, workspace);
       throw error;
     }
   }
@@ -554,7 +554,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
       if (!created) throw error;
-      const removed = await this.lifecycle.removeProbeWorkspace(binding.workspace);
+      const removed = await this.lifecycle.discardWorkspace(args.leaseId, binding.workspace);
       // A binding this call created is released with the workspace it created. When the removal
       // failed the tree is still there and the binding stays with it: a direct createUnit lease
       // has no GC row that would ever retry the removal, so the binding now holds the slot —

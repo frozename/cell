@@ -117,6 +117,9 @@ const failed = (stderr: string): Partial<CommandResult> => ({
   stderr: encoder.encode(stderr),
 });
 
+/** An engine's refusal of a unit create, the only end of one whose message is its answer. */
+const refused = (stderr: string): Partial<CommandResult> => ({ ...failed(stderr), code: 125 });
+
 async function created(answer?: (argv: readonly string[]) => Partial<CommandResult>): Promise<{
   readonly lifecycle: ContainerLifecycle;
   readonly verbs: string[];
@@ -151,8 +154,8 @@ test("create, start, restart and remove run the dialect's commands", async () =>
 // Kills: a create failure, or a name conflict, that the lifecycle maps with Podman's wording or
 // Podman's stderr patterns instead of the dialect's.
 test.each([
-  ["a refused create", failed("refused"), "alt create 7"],
-  ["a name another unit holds", failed("name taken"), "isolation unit name conflict: name taken"],
+  ["a refused create", refused("refused"), "alt create 125"],
+  ["a name another unit holds", refused("name taken"), "isolation unit name conflict: name taken"],
 ] as const)("%s maps through the dialect", async (_case, answer, expected) => {
   const unitLifecycle = lifecycle((argv) => (argv[0] === "alt-create" ? answer : {})).lifecycle;
   const creation = unitLifecycle.create({ leaseId, kind: "terminal", limits, image }, workspace);

@@ -1,6 +1,6 @@
 import type { Resources, SandboxKind } from "@cell/contract";
 
-import { needsWholeUnit } from "@cell/executor";
+import { needsWholeUnit, UnitRemovalUnproven } from "@cell/executor";
 
 import type {
   FetchCreateCommandResult,
@@ -29,6 +29,7 @@ import {
   sweepOrphanSandboxVolumes,
   type VolumeSweepResult,
 } from "./tmpfs-volumes.js";
+import { UnitCreation } from "./unit-creation.js";
 import { awaitInvocationClients, startUnit, stopUnit } from "./unit-restart.js";
 import { assertValidExecId, safeLeaseName, text } from "./validation.js";
 
@@ -86,6 +87,12 @@ export class ContainerLifecycle implements FetchLease {
    * stop, reap, pause or remove.
    */
   private readonly uncreated = new Map<string, UncreatedUnit>();
+  /**
+   * The failed creation of each lease whose container may still exist or appear. An entry goes
+   * only once a removal has proven the container gone, and until then its lease is retired, or
+   * about to be, so that nothing creates over it.
+   */
+  private readonly ambiguousCreations = new Map<string, UnitCreation>();
   /** Each lease's scratch check for its latest start, as the outcome it settles to. */
   private readonly scratchProofs = new Map<string, Promise<ScratchOutcome>>();
   /** Counts each lease's scratch checks, so a check a later start replaced stops retrying. */
@@ -118,10 +125,24 @@ export class ContainerLifecycle implements FetchLease {
     const { leaseId } = args;
     this.assertCanCreate(leaseId);
     const generation = Symbol();
-    await this.dependencies.teardown.stop(leaseId, async () => {
-      await this.createContainer(args, workspace);
-      this.generations.set(leaseId, generation);
-    });
+    let unproven: Error | undefined;
+    try {
+      await this.dependencies.teardown.stop(leaseId, async () => {
+        try {
+          await this.createContainer(args, workspace);
+        } catch (error) {
+          if (this.ambiguousCreations.has(leaseId)) unproven = await this.removeOrRetire(leaseId);
+          throw error;
+        }
+        this.generations.set(leaseId, generation);
+      });
+    } catch (error) {
+      // A release that joined this creation may have proven the removal, or failed in its place.
+      if (unproven === undefined || !this.ambiguousCreations.has(leaseId)) throw error;
+      throw new UnitRemovalUnproven(error, unproven, async () => {
+        if (this.ambiguousCreations.has(leaseId)) await this.release(leaseId);
+      });
+    }
     if (!this.isCurrentGeneration(leaseId, generation))
       throw new Error("isolation lease is stopping or closed");
     return generation;
@@ -168,8 +189,10 @@ export class ContainerLifecycle implements FetchLease {
       this.dependencies.workspaceGate.assertIdle(leaseId);
       // The create may outlive this process; the node treats the call like a unit replacement.
       pending.args.beforeUnitReplacement?.();
+      let created = false;
       try {
         await this.createContainer(pending.args, pending.workspace);
+        created = true;
         await this.start(leaseId);
       } catch (error) {
         // A command whose exit could not be proven may still create the unit after any removal,
@@ -177,7 +200,11 @@ export class ContainerLifecycle implements FetchLease {
         if (error instanceof Error && error.message.startsWith("slot must be retired:"))
           this.dependencies.retiredLeases.add(leaseId);
         // A create refused before it ran has already put the lease back.
-        else if (!this.uncreated.has(leaseId)) await this.uncreate(leaseId, pending, error);
+        else if (!this.uncreated.has(leaseId)) {
+          if (created || this.ambiguousCreations.has(leaseId))
+            await this.removeFailedFirstUse(leaseId, error);
+          await this.uncreate(leaseId, pending);
+        }
         throw error;
       }
     });
@@ -186,25 +213,24 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   /**
-   * Puts a lease whose first create or start failed, with every command's exit proven, back to
-   * having no container, so the lease stays usable and its next first use creates again. That
-   * needs the attempt's container proven gone; otherwise the lease is retired, since a retry would
-   * create over it.
+   * Removes the container a failed first use made, or may have made. When it cannot be proven gone
+   * the lease is retired, since a retry would create over it.
    */
-  private async uncreate(leaseId: string, pending: UncreatedUnit, failure: unknown): Promise<void> {
+  private async removeFailedFirstUse(leaseId: string, failure: unknown): Promise<void> {
     this.scratchProofs.delete(leaseId);
     this.scratchGenerations.delete(leaseId);
-    const removed = await this.remove(safeLeaseName(leaseId));
-    if (!removed.removed) {
-      this.dependencies.retiredLeases.add(leaseId);
-      throw new AggregateError(
-        [failure, removed.error],
-        "slot must be retired: failed unit removal",
-        {
-          cause: removed.error,
-        },
-      );
-    }
+    const unproven = await this.removeOrRetire(leaseId);
+    if (unproven !== undefined)
+      throw new AggregateError([failure, unproven], "slot must be retired: failed unit removal", {
+        cause: unproven,
+      });
+  }
+
+  /**
+   * Puts a lease whose first use failed, and left no container, back to having none, so the lease
+   * stays usable and its next first use creates again.
+   */
+  private async uncreate(leaseId: string, pending: UncreatedUnit): Promise<void> {
     this.uncreated.set(leaseId, pending);
     await this.dependencies.uncreatedLeases.mark(leaseId).catch((error: unknown) => {
       console.error("uncreated lease mark restore failed", error);
@@ -266,9 +292,22 @@ export class ContainerLifecycle implements FetchLease {
       cgroupParent: this.dependencies.cgroupParentSlice,
     });
     this.ownedUnits.add(container);
-    const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, args.limits);
+    try {
+      await this.createVolumes(container, args.limits);
+      await this.runCreate(args.leaseId, container, argv);
+    } catch (error) {
+      // Without a container nothing holds the volumes the attempt may have left, so the orphan
+      // sweep may take them.
+      if (!this.ambiguousCreations.has(args.leaseId)) this.ownedUnits.delete(container);
+      throw error;
+    }
+    this.dependencies.kinds.set(args.leaseId, args.kind);
+    this.limits.set(args.leaseId, args.limits);
+  }
+
+  private async createVolumes(container: string, limits: Resources): Promise<void> {
+    const volumes = await createSandboxTmpfsVolumes(this.dependencies, container, limits);
     if (volumes !== undefined) {
-      this.ownedUnits.delete(container);
       if (this.dialect.nameConflict("create-volumes", volumes)) {
         throw new UnitNameConflictError(
           `isolation unit name conflict: ${text(volumes.stderr).slice(0, 4096).trim()}`,
@@ -276,20 +315,42 @@ export class ContainerLifecycle implements FetchLease {
       }
       throw this.dialect.failure("create-volumes", volumes);
     }
-    const created = await this.dependencies.run(this.dependencies.base(argv));
-    if (created.code !== 0) throw await this.createFailure(container, created);
-    this.dependencies.kinds.set(args.leaseId, args.kind);
-    this.limits.set(args.leaseId, args.limits);
   }
 
   /**
-   * The error for a failed unit create. The unit was not created, so nothing holds its volumes:
+   * Runs the create command. Only a refusal by the engine can mean that another container holds the
+   * name; after any other end the client's messages prove nothing. A failure that leaves the
+   * container's existence open is recorded and keeps the unit's volumes, which the container may
+   * hold: the lease's next removal takes both. The volumes were created for this attempt, and a
+   * container that held earlier ones would have refused their replacement, so the name cannot
+   * belong to an earlier container.
+   */
+  private async runCreate(
+    leaseId: string,
+    container: string,
+    argv: readonly string[],
+  ): Promise<void> {
+    const creation = new UnitCreation();
+    let created: CommandResult;
+    try {
+      created = await creation.run(this.dependencies.run, this.dependencies.base(argv));
+    } catch (error) {
+      if (creation.ambiguous) this.ambiguousCreations.set(leaseId, creation);
+      throw error;
+    }
+    if (created.code === 0) return;
+    if (!creation.ambiguous) throw await this.createFailure(container, created);
+    this.ambiguousCreations.set(leaseId, creation);
+    throw this.dialect.failure("create", created);
+  }
+
+  /**
+   * The error for a refused unit create. The unit was not created, so nothing holds its volumes:
    * they are removed here, and a removal that cannot be proven is logged and named in the error;
    * the next create of the same unit replaces them, and the orphan volume sweep reclaims them.
    */
   private async createFailure(container: string, created: CommandResult): Promise<Error> {
     const volumesLeft = await removeSandboxTmpfsVolumes(this.dependencies, container);
-    this.ownedUnits.delete(container);
     const unproven =
       volumesLeft === undefined ? "" : this.dialect.failure("volume-removal", volumesLeft).message;
     if (unproven !== "") console.error(unproven);
@@ -405,6 +466,13 @@ export class ContainerLifecycle implements FetchLease {
     return () => this.ownedUnits.delete(container);
   }
 
+  /** Removes the workspace of a failed direct creation, unless its unit may still have it bound. */
+  async discardWorkspace(leaseId: string, path: string): Promise<RemovalResult> {
+    if (this.ambiguousCreations.has(leaseId))
+      return { removed: false, error: new Error("unit creation may still use the workspace") };
+    return await this.removeProbeWorkspace(path);
+  }
+
   async removeProbeWorkspace(path: string): Promise<RemovalResult> {
     try {
       const removed = await this.dependencies.run(
@@ -454,7 +522,7 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   async release(leaseId: string): Promise<void> {
-    const container = safeLeaseName(leaseId);
+    safeLeaseName(leaseId);
     this.cancelInvocations(leaseId);
     await this.dependencies.teardown.remove(leaseId, async () => {
       this.closing.add(leaseId);
@@ -466,7 +534,7 @@ export class ContainerLifecycle implements FetchLease {
       if (this.fetchLifecycle.fetchRegistered(leaseId)) await this.endFetch(leaseId);
       const removed = this.uncreated.has(leaseId)
         ? await this.discardUncreated(leaseId)
-        : await this.remove(container);
+        : await this.removeUnit(leaseId);
       if (!removed.removed) {
         this.dependencies.retiredLeases.add(leaseId);
         throw new Error(`slot must be retired: ${removed.error.message}`, { cause: removed.error });
@@ -733,6 +801,28 @@ export class ContainerLifecycle implements FetchLease {
   private assertNotRetired(leaseId: string): void {
     if (this.isRetired(leaseId))
       throw new Error("slot must be retired: lease cleanup could not be proven");
+  }
+
+  /**
+   * Removes a lease's container and volumes. After an ambiguous creation the removal counts as
+   * proven only when it started once that creation was over; before that it still removes what
+   * exists, and reports that the container may yet appear.
+   */
+  private async removeUnit(leaseId: string): Promise<RemovalResult> {
+    const over = (await this.ambiguousCreations.get(leaseId)?.over()) ?? true;
+    const removed = await this.remove(safeLeaseName(leaseId));
+    if (!removed.removed) return removed;
+    if (!over) return { removed: false, error: new Error("unit creation may still finish") };
+    this.ambiguousCreations.delete(leaseId);
+    return removed;
+  }
+
+  /** Removes a failed creation's unit; retires the lease and returns why when that is unproven. */
+  private async removeOrRetire(leaseId: string): Promise<Error | undefined> {
+    const removed = await this.removeUnit(leaseId);
+    if (removed.removed) return undefined;
+    this.dependencies.retiredLeases.add(leaseId);
+    return removed.error;
   }
 
   /** A failed removal that says the unit was already gone counts only once Podman confirms it. */

@@ -74,9 +74,9 @@ export const fix244Container: MutantSet = {
     {
       id: "244-306",
       file: CONTAINER,
-      find: "      await this.createContainer(args, workspace);\n      this.generations.set(leaseId, generation);",
+      find: "        try {\n          await this.createContainer(args, workspace);\n        } catch (error) {\n          if (this.ambiguousCreations.has(leaseId)) unproven = await this.removeOrRetire(leaseId);\n          throw error;\n        }\n        this.generations.set(leaseId, generation);\n",
       replace:
-        "      this.generations.set(leaseId, generation);\n      await this.createContainer(args, workspace);",
+        "        this.generations.set(leaseId, generation);\n        try {\n          await this.createContainer(args, workspace);\n        } catch (error) {\n          if (this.ambiguousCreations.has(leaseId)) unproven = await this.removeOrRetire(leaseId);\n          throw error;\n        }\n",
       change: "record the generation before the unit exists",
       tests: CONTAINER_TESTS,
     },
@@ -196,9 +196,8 @@ export const fix244Container: MutantSet = {
     {
       id: "244-321",
       file: CONTAINER,
-      find: "    const container = safeLeaseName(leaseId);\n    this.cancelInvocations(leaseId);\n    await this.dependencies.teardown.remove(",
-      replace:
-        "    const container = safeLeaseName(leaseId);\n    await this.dependencies.teardown.remove(",
+      find: "    safeLeaseName(leaseId);\n    this.cancelInvocations(leaseId);\n    await this.dependencies.teardown.remove(",
+      replace: "    safeLeaseName(leaseId);\n    await this.dependencies.teardown.remove(",
       change: "release without cancelling pending invocations",
       tests: CONTAINER_TESTS,
     },
