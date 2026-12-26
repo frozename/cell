@@ -46,4 +46,18 @@ for (let run = 0; run < runs; run += 1) {
   gapsMs.push(collected.gapMs);
   intact &&= collected.intact;
 }
-stdout.write(JSON.stringify({ gapsMs, grownKiB: resourceUsage().maxRSS - before, intact }));
+
+/** How long as many bytes as the limit take to copy in one step. */
+function oneStepCopyMs(): number {
+  const source = new Uint8Array(outputMaxBytes).fill(1);
+  const started = performance.now();
+  const copy = source.slice();
+  const tookMs = performance.now() - started;
+  intact &&= copy.at(-1) === 1;
+  return tookMs;
+}
+
+// Read before the copies below, whose memory is not the collector's.
+const grownKiB = resourceUsage().maxRSS - before;
+const copiesMs = Array.from({ length: 3 }, oneStepCopyMs);
+stdout.write(JSON.stringify({ copiesMs, gapsMs, grownKiB, intact }));

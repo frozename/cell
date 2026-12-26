@@ -11,9 +11,6 @@ import { runPodmanProcess, streamPodmanProcess } from "../src/linux/process.js";
 
 const MIB = 1024 * 1024;
 
-/** Well above the few milliseconds a paced collection needs, and below what one long step takes. */
-const GAP_LIMIT_MS = 12;
-
 function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     start(controller): void {
@@ -235,7 +232,10 @@ test("many short writes on both streams arrive in full, each read in a buffer of
 
 interface Collections {
   readonly grownBytes: number;
-  readonly medianGapMs: number;
+  /** The event loop's longest wait in the collection that held it up least. */
+  readonly leastGapMs: number;
+  /** What one step over the whole limit takes in the same process, just after the collections. */
+  readonly stepMs: number;
 }
 
 /** Collects `bytes` of output `runs` times, with pauses, in one process of their own. */
@@ -258,17 +258,20 @@ async function collections(
   const report: unknown = JSON.parse(await new Response(child.stdout).text());
   expect(await child.exited).toBe(0);
   expect(report).toEqual({
+    copiesMs: expect.any(Array) as number[],
     gapsMs: expect.any(Array) as number[],
     grownKiB: expect.any(Number) as number,
     intact: true,
   });
-  const { gapsMs, grownKiB } = report as {
+  const { copiesMs, gapsMs, grownKiB } = report as {
+    readonly copiesMs: readonly number[];
     readonly gapsMs: readonly number[];
     readonly grownKiB: number;
   };
   expect(gapsMs).toHaveLength(runs);
-  const medianGapMs = gapsMs.toSorted((a, b) => a - b)[Math.floor(runs / 2)] ?? Infinity;
-  return { grownBytes: grownKiB * 1024, medianGapMs };
+  expect(copiesMs).toHaveLength(3);
+  const stepMs = copiesMs.toSorted((a, b) => a - b)[1] ?? 0;
+  return { grownBytes: grownKiB * 1024, leastGapMs: Math.min(...gapsMs), stepMs };
 }
 
 // Kills: copying the collected output into another buffer at the end, or gathering it in parts that
@@ -284,19 +287,21 @@ test.each(["stdout", "stderr"])(
 
 // Kills: taking memory for the whole limit, rather than address space alone, when the output is
 // far below it, which costs that much memory and one long step to fill it.
+// The step is in every run, so the run that waited least shows it. The bound is a part of what such a
+// step takes here and now, so a busy or slow machine moves both.
 test.each(["stdout", "stderr"])(
   "a command's %s far below the limit costs memory in proportion to it, each time",
   async (stream) => {
-    const { grownBytes, medianGapMs } = await collections(20 * MIB, 528 * MIB, 9, stream);
+    const { grownBytes, leastGapMs, stepMs } = await collections(20 * MIB, 528 * MIB, 9, stream);
     expect(grownBytes).toBeLessThan(160 * MIB);
-    expect(medianGapMs).toBeLessThan(GAP_LIMIT_MS);
+    expect(leastGapMs).toBeLessThan(stepMs / 3);
   },
   60_000,
 );
 
-// Kills: copying the output in one step, or keeping finished outputs from being collected. The median
-// allows for a run that another process held up. When the runtime collects a finished output is its
-// own choice, later where the marker's filter also allocates, so each bound leaves room for some.
+// Kills: copying the output in one step, or keeping finished outputs from being collected. The wait
+// is bounded as above. When the runtime collects a finished output is its own choice, later where the
+// marker's filter also allocates, so each bound leaves room for some.
 test.each([
   ["stdout", 2.5],
   ["stderr", 4.5],
@@ -304,8 +309,8 @@ test.each([
   "collecting a command's %s at the largest limit repeatedly leaves the event loop free and grows by less than %d outputs",
   async (stream, outputs) => {
     const bytes = 528 * MIB;
-    const { grownBytes, medianGapMs } = await collections(bytes, bytes, 9, stream);
-    expect(medianGapMs).toBeLessThan(GAP_LIMIT_MS);
+    const { grownBytes, leastGapMs, stepMs } = await collections(bytes, bytes, 9, stream);
+    expect(leastGapMs).toBeLessThan(stepMs / 3);
     expect(grownBytes).toBeLessThan(outputs * bytes);
   },
   60_000,
