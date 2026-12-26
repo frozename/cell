@@ -353,6 +353,29 @@ async function device(path: string): Promise<bigint> {
   return await nearestExisting(path, statDevice);
 }
 
+type MountTableRead = (
+  buffer: Uint8Array,
+  offset: number,
+  length: number,
+) => Promise<{ readonly bytesRead: number }>;
+
+/**
+ * Reads the mount table until the reader reports its end: the kernel returns it in pieces, so a
+ * short read is not the whole table. Undefined when the table is larger than the cap, because a
+ * truncated table cannot prove which mount covers a path.
+ */
+export async function readMountTable(read: MountTableRead): Promise<string | undefined> {
+  // One byte past the cap tells a table that fills the cap from one that exceeds it.
+  const contents = new Uint8Array(MOUNTINFO_MAX_BYTES + 1);
+  let length = 0;
+  while (length < contents.length) {
+    const { bytesRead } = await read(contents, length, contents.length - length);
+    if (bytesRead === 0) return text(contents.subarray(0, length));
+    length += bytesRead;
+  }
+  return undefined;
+}
+
 async function readMountinfo(): Promise<string | undefined> {
   let handle: FileHandle;
   try {
@@ -362,13 +385,9 @@ async function readMountinfo(): Promise<string | undefined> {
     throw error;
   }
   try {
-    const contents = new Uint8Array(MOUNTINFO_MAX_BYTES);
-    const { bytesRead } = await handle.read(contents, 0, MOUNTINFO_MAX_BYTES, null);
-    if (bytesRead === MOUNTINFO_MAX_BYTES) {
-      const tail = new Uint8Array(1);
-      if ((await handle.read(tail, 0, 1, null)).bytesRead > 0) return undefined;
-    }
-    return text(contents.subarray(0, bytesRead));
+    return await readMountTable((buffer, offset, length) =>
+      handle.read(buffer, offset, length, null),
+    );
   } finally {
     await handle.close();
   }
@@ -429,7 +448,10 @@ function mountinfoEntry(line: string): MountinfoEntry | undefined {
   return { point: unescapeMountPoint(point), mountOptions, superOptions };
 }
 
-/** The mount entry whose point covers the path with the longest mount point wins. */
+/**
+ * The mount entry whose point covers the path with the longest mount point wins. Of two mounts at
+ * one point the later is in effect: it was mounted over the earlier.
+ */
 function coveringEntry(mountinfo: string, realPath: string): MountinfoEntry | undefined {
   let covering: MountinfoEntry | undefined;
   for (const line of mountinfo.split("\n")) {
@@ -437,7 +459,7 @@ function coveringEntry(mountinfo: string, realPath: string): MountinfoEntry | un
     if (
       parsed !== undefined &&
       mountCovers(parsed.point, realPath) &&
-      (covering === undefined || parsed.point.length > covering.point.length)
+      (covering === undefined || parsed.point.length >= covering.point.length)
     )
       covering = parsed;
   }

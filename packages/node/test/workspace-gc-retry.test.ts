@@ -179,6 +179,7 @@ test("measurement and partial removal failures are reported and retried from the
   ).toEqual(zero);
   expect(receipt(db, id)).toEqual({ state: "claimed", bytes: null, inodes: null });
   expect(f.removals).toEqual([]);
+  f.advance(60);
   expect(
     await collectUnderPressure({
       ...pressure,
@@ -193,6 +194,7 @@ test("measurement and partial removal failures are reported and retried from the
   ).toEqual(zero);
   expect(f.reap()).toEqual([]);
   expect(receipt(db, id)).toEqual({ state: "removing", ...usage });
+  f.advance(60);
   const published: LeaseEvent[] = [];
   const options = {
     ...pressure,

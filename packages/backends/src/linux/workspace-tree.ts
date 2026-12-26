@@ -71,28 +71,72 @@ async function assertUnmounted(command: TreeCommand, path: string): Promise<void
   }
 }
 
+/** Multiply linked inodes one measurement remembers, which bounds the helper's memory. */
+const HARDLINK_LIMIT = 250_000;
+
+/**
+ * Sums a walk's allocated bytes and names from `find` lines. Every name counts as an inode, but an
+ * inode's blocks are charged once: on its first name, while at most `hardlinkLimit` multiply linked
+ * inodes are remembered. Each name of an inode past the limit is charged its share of the blocks,
+ * rounded up to a whole block, so a tree that holds all names of its inodes is never measured below
+ * its size, or above it by more than one block a name.
+ */
+export class TreeUsageCounter {
+  private readonly hardlinkLimit: number;
+  private readonly hardlinks = new Set<number | string>();
+  private device: string | undefined;
+  private blocks = 0n;
+  private names = 0n;
+
+  constructor(hardlinkLimit = HARDLINK_LIMIT) {
+    this.hardlinkLimit = hardlinkLimit;
+  }
+
+  add(line: string): void {
+    const fields = /^([a-z?]) (\d+):(\d+) (\d+) (\d+)$/u.exec(line);
+    if (fields === null) throw new SyncUnavailable("invalid workspace measurement");
+    const [, type = "", device = "", inode = "", links = "", allocated = ""] = fields;
+    this.names++;
+    // Directory link counts include child directories rather than hardlinks to the entry.
+    this.blocks +=
+      type === "d" || links === "1"
+        ? BigInt(allocated)
+        : this.linkedBlocks(this.key(device, inode), BigInt(allocated), BigInt(links));
+  }
+
+  usage(): { readonly bytes: bigint; readonly inodes: bigint } {
+    return { bytes: this.blocks * 512n, inodes: this.names };
+  }
+
+  /** A walk stays on one device, so its inode number alone, a much smaller key, almost always does. */
+  private key(device: string, inode: string): number | string {
+    this.device ??= device;
+    const id = Number(inode);
+    return device === this.device && Number.isSafeInteger(id) ? id : `${device}:${inode}`;
+  }
+
+  private linkedBlocks(key: number | string, allocated: bigint, links: bigint): bigint {
+    if (this.hardlinks.has(key)) return 0n;
+    if (this.hardlinks.size >= this.hardlinkLimit) {
+      const holders = links === 0n ? 1n : links;
+      return (allocated + holders - 1n) / holders;
+    }
+    this.hardlinks.add(key);
+    return allocated;
+  }
+}
+
 async function measure(command: TreeCommand, leaseId: string): Promise<void> {
-  let blocks = 0n;
-  let inodes = 0n;
-  const hardlinks = new Set<string>();
+  const counter = new TreeUsageCounter();
   const { code } = await command(
     ["/usr/bin/find", "-P", "./" + leaseId, "-xdev", "-printf", "%y %D:%i %n %b\\n"],
     (line) => {
-      const [, type, key, links, allocated] = /^([a-z?]) (\d+:\d+) (\d+) (\d+)$/u.exec(line) ?? [];
-      if (key === undefined || allocated === undefined)
-        throw new SyncUnavailable("invalid workspace measurement");
-      inodes++;
-      // Count every name but charge shared blocks once. Directory link
-      // counts include child directories rather than hardlinks to the entry.
-      if (type !== "d" && links !== "1") {
-        if (hardlinks.has(key)) return;
-        hardlinks.add(key);
-      }
-      blocks += BigInt(allocated);
+      counter.add(line);
     },
   );
+  const { bytes, inodes } = counter.usage();
   if (code !== 0 || inodes === 0n) throw new SyncUnavailable("could not measure workspace");
-  await Bun.write(Bun.stdout, `${String(blocks * 512n)}\t${String(inodes)}\n`);
+  await Bun.write(Bun.stdout, `${String(bytes)}\t${String(inodes)}\n`);
 }
 
 async function remove(command: TreeCommand, leaseId: string): Promise<void> {
