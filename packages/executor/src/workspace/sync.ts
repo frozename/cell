@@ -29,6 +29,7 @@ import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./s
 import {
   canonicalArchive,
   manifestInput,
+  payloadBytes,
   type Plan,
   reject,
   validateArchive,
@@ -36,7 +37,8 @@ import {
   validateSupplied,
 } from "./sync-input.js";
 import { transferOwnedArchive } from "./tar-reader.js";
-import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
+import { maxArchiveWireBytes } from "./transfer-limits.js";
+import { WorkPacer } from "./work-pacer.js";
 
 export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
@@ -305,20 +307,7 @@ export class WorkspaceSync {
     if (canonical.bytes > maxArchiveWireBytes) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();
     // Supplied files land in the workspace too, so they count against the same budgets.
-    let total = supplied;
-    for (const entry of canonical.entries as unknown[]) {
-      if (
-        typeof entry !== "object" ||
-        entry === null ||
-        !("size" in entry) ||
-        typeof entry.size !== "number" ||
-        !Number.isSafeInteger(entry.size) ||
-        entry.size < 0
-      )
-        reject();
-      total += entry.size;
-      if (total > maxEntryPayloadBytes) throw new SyncQuota();
-    }
+    const total = payloadBytes(canonical.entries, supplied);
     const remaining = this.remainingStorage();
     if (!Number.isSafeInteger(remaining) || remaining < 0) reject();
     if (total > remaining) throw new SyncQuota();
@@ -357,17 +346,24 @@ export class WorkspaceSync {
     }
   }
 
-  private prepareMutation(
+  /** Validation yields the event loop, and an ended lease stops it at the next yield. */
+  private pacer(leaseState: () => LeaseState, signal: AbortSignal): WorkPacer {
+    return new WorkPacer(() => {
+      this.checkLease(leaseState, signal);
+    });
+  }
+
+  private async prepareMutation(
     plan: Plan,
     entries: readonly ArchiveEntry[],
     bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
-  ): void {
+  ): Promise<void> {
     this.mutationFence = undefined;
     // Once admitted, even an apply that fails validation must remain unready after restart.
     this.beforeMutation?.(plan.lease);
-    validateArchive(plan, entries, bytes);
+    await validateArchive(plan, entries, bytes, this.pacer(leaseState, signal));
     this.checkLease(leaseState, signal);
     this.ready = false;
     this.generation += 1;
@@ -382,7 +378,7 @@ export class WorkspaceSync {
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<void> {
-    this.prepareMutation(plan, entries, bytes, leaseState, signal);
+    await this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
     const install = withChangedParents(
       plan.manifest,
@@ -425,7 +421,7 @@ export class WorkspaceSync {
     let files: SuppliedFiles;
     try {
       files = await this.untilTermination(suppliedFiles(supplied, pin), signal);
-      validateSupplied(plan, files.entries);
+      await validateSupplied(plan, files.entries, this.pacer(leaseState, signal));
     } catch (error) {
       if (error instanceof SyncLeaseInvalid) throw error;
       // The store failed the node, not the client: a fresh plan asks for the bytes instead.
@@ -522,7 +518,6 @@ export class WorkspaceSync {
     this.busy = true;
     const idle = this.content?.busy();
     try {
-      // Without supplied files nothing is awaited, so the default path is unchanged.
       const none = (plan.supplied ?? []).length === 0;
       const supplied = none ? NOTHING_SUPPLIED : await this.readSupplied(plan, leaseState, signal);
       this.ready = false;

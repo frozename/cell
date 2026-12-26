@@ -45,6 +45,7 @@ import {
   type WorkspacePublisher,
   WorkspaceSync,
 } from "../workspace/sync.js";
+import { ownedEntriesReader } from "../workspace/tar-reader.js";
 import { gitRefusal, gitWorkspace, permitsGitIn } from "./git-in.js";
 
 type Termination = Exclude<LeaseState["state"], "active">;
@@ -591,7 +592,9 @@ export class LeaseRuntime {
     imported: readonly GitImportEntry[],
     bytes: number,
   ): Promise<void> {
-    const { manifest, archive } = await gitWorkspace(imported);
+    const { manifest, archive } = await gitWorkspace(imported, () => {
+      if (this.leaseError() !== undefined) throw new SyncLeaseInvalid();
+    });
     const plan = await this.planWorkspace(sync, applier, manifest);
     const entries = plan.need.flatMap((path) => {
       const entry = archive.get(path);
@@ -604,9 +607,7 @@ export class LeaseRuntime {
       this.lifetime.signal,
       plan.planId,
       bytes,
-      {
-        read: () => Promise.resolve({ bytes, entries }),
-      },
+      ownedEntriesReader({ bytes, entries }),
     );
     this.inspectedWanted = undefined;
   }

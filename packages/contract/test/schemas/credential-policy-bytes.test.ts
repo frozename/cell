@@ -191,3 +191,65 @@ test("byte scanning is equivalent to whole-string scanning over generated inputs
     );
   }
 });
+
+const scanStepBytes = 16 * scanChunkBytes;
+
+/** Scans in steps, recording what each one examined. */
+async function paced(bytes: Uint8Array): Promise<{ clean: boolean; steps: number[] }> {
+  const steps: number[] = [];
+  const clean = await contract.hasNoCredentialContentPaced(bytes, (examined) => {
+    steps.push(examined);
+    return steps.length % 2 === 0 ? Promise.resolve() : undefined;
+  });
+  return { clean, steps };
+}
+
+// Kills: a scan in steps that loses its state between two steps, so a marker or a private-key
+// label that crosses a step boundary, or one byte beside it, is judged differently.
+test("a scan in steps agrees with the whole scan across step boundaries", async () => {
+  const label = privateKeyMarker("A".repeat(scanStepBytes + 17) + " B2");
+  const markers = [...crossingCredentials.map(([, marker]) => marker), privateKeyMarker("A B C")];
+  for (const marker of markers) {
+    for (let overlap = 0; overlap <= marker.length; overlap += 1) {
+      const bytes = new Uint8Array(scanStepBytes + marker.length);
+      bytes.set(ascii(marker), scanStepBytes - overlap);
+      expect((await paced(bytes)).clean).toBe(false);
+      bytes[scanStepBytes] = 1;
+      expect((await paced(bytes)).clean).toBe(contract.hasNoCredentialContent(bytes));
+    }
+  }
+  for (const text of [label, label.replace(" B2", "  B2"), label.replace("KEY-----", "KEY----")]) {
+    const bytes = new Uint8Array(scanStepBytes * 3);
+    bytes.set(ascii(text), scanStepBytes - 5);
+    expect((await paced(bytes)).clean).toBe(text !== label);
+    expect(contract.hasNoCredentialContent(bytes)).toBe(text !== label);
+  }
+});
+
+// Kills: a step whose size grows with the content, including inside one long private-key label.
+test("every scan step examines a bounded number of bytes", async () => {
+  const size = scanStepBytes * 4 + 5;
+  const dashes = new Uint8Array(size).fill(45);
+  const label = new Uint8Array(size).fill(65);
+  label.set(ascii("-----BEGIN "), 3);
+  for (const bytes of [dashes, label]) {
+    const { clean, steps } = await paced(bytes);
+    expect(clean).toBe(true);
+    expect(Math.max(...steps)).toBeLessThanOrEqual(scanStepBytes + 16);
+    // The bounded rules and the private-key rule each cover all of the content.
+    expect(steps.reduce((total, step) => total + step, 0)).toBe(2 * size);
+  }
+});
+
+// Kills: a scan that goes on, or reports a result, after its caller ended it between two steps.
+test("a rejected pause ends the scan with that error", async () => {
+  let steps = 0;
+  const ended = await contract
+    .hasNoCredentialContentPaced(new Uint8Array(scanStepBytes * 4), () => {
+      steps += 1;
+      return steps === 2 ? Promise.reject(new Error("ended")) : undefined;
+    })
+    .then(String, String);
+  expect(ended).toBe("Error: ended");
+  expect(steps).toBe(2);
+});

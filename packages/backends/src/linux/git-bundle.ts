@@ -34,6 +34,8 @@ export interface GitImportLimits {
   readonly maxBlobBytes: number;
   readonly maxExpandedBytes: number;
   readonly maxPathBytes: number;
+  /** The length of every entry's full path added up; the later path checks read all of it. */
+  readonly maxTotalPathBytes: number;
 }
 
 export const DEFAULT_GIT_IMPORT_LIMITS: GitImportLimits = Object.freeze({
@@ -43,7 +45,9 @@ export const DEFAULT_GIT_IMPORT_LIMITS: GitImportLimits = Object.freeze({
   maxEntries: 100_000,
   maxBlobBytes: 64 * 1024 * 1024,
   maxExpandedBytes: MAX_TRANSFER_BYTES,
-  maxPathBytes: 4096,
+  // The contract's own path limit: the walk holds only each name to the contract's path rules.
+  maxPathBytes: 4095,
+  maxTotalPathBytes: 16 * 1024 * 1024,
 });
 
 export type GitObjectFormat = "sha1" | "sha256";

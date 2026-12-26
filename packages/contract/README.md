@@ -16,7 +16,7 @@ The only entry point is `@cell/contract` (`src/index.ts`). It exports runtime va
 - **Data-plane protocol.** `DATA_PLANE_PROTOCOL`, the protocol number a node reports in its `hello` response.
 - **Exit table.** `EXIT_TABLE`, loaded from `fixtures/sandbox-v1/exit-table.json`.
 - **Markers and trailer.** `formatTimeoutMarker`, `formatDeferMarker`, `neutralizeChildLine`, `parseMarkers`, `encodeRcTrailer`, `parseRcTrailer`.
-- **Schemas.** Control-plane, data-plane, error, export, node-service, claim, kind, class and verb schemas, named `*Schema`, with the helpers that go with them (`encodeDataPlaneError`, `decodeDataPlaneError`, `decodeExecToken`, `replaySandboxEvents`, `hasNoCredentialContent`, `isDeniedFileBasename`, and similar).
+- **Schemas.** Control-plane, data-plane, error, export, node-service, claim, kind, class and verb schemas, named `*Schema`, with the helpers that go with them (`encodeDataPlaneError`, `decodeDataPlaneError`, `decodeExecToken`, `replaySandboxEvents`, `hasNoCredentialContent`, `hasNoCredentialContentPaced`, `isDeniedFileBasename`, and similar).
 
 Types are exported alongside the values and are erased at runtime.
 

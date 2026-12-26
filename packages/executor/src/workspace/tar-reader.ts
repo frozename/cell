@@ -191,6 +191,21 @@ export function transferOwnedArchive(
   return parseOwned(owned, signal);
 }
 
+/**
+ * A reader over entries the node built itself and never changes again. WorkspaceSync takes them
+ * as they are instead of copying an archive of any size in one synchronous step.
+ */
+export function ownedEntriesReader(contents: ArchiveContents): ArchiveReader {
+  const reader: ArchiveReader = { read: () => Promise.resolve(contents) };
+  ownedArchives.set(reader, {
+    bodyBytes: contents.bytes,
+    source: undefined,
+    retained: contents,
+    exposed: false,
+  });
+  return reader;
+}
+
 /** Reads one archive once, buffering the decoded entries for WorkspaceSync. */
 export class TarArchiveReader implements ArchiveReader {
   private source: AsyncIterable<Uint8Array> | undefined;

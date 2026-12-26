@@ -109,6 +109,7 @@ test("the @cell/contract entry point exports exactly this runtime surface", () =
     "formatTimeoutMarker",
     "hasKindVerbs",
     "hasNoCredentialContent",
+    "hasNoCredentialContentPaced",
     "isContractVersion",
     "isDeniedFileBasename",
     "isFlavour",
