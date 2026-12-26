@@ -16,6 +16,7 @@ import { GitImportContainer } from "./git-import-container.js";
 import { importedEntries, type ImportedEntry, parseObjectBatch, treeRows } from "./git-tree.js";
 import {
   engineArgs,
+  NO_CONTAINER_LOG,
   seccompArgs,
   type UnitEngine,
   type UnitEngineOptions,
@@ -139,6 +140,7 @@ export function gitImportArgv(args: {
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    NO_CONTAINER_LOG,
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     ...seccompArgs(args.engine?.seccompProfile),

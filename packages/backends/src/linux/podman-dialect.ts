@@ -56,6 +56,14 @@ export function seccompArgs(profile: string | undefined): string[] {
   return profile === undefined ? [] : [`--security-opt=seccomp=${profile}`];
 }
 
+/**
+ * No container keeps a log. The backend reads a container's output only from the client attached
+ * to it and never through `podman logs`, while the host's default driver would also copy that
+ * output, which can be client content, into the journal or a file that no lease limit covers.
+ * The attached client receives the output under any driver.
+ */
+export const NO_CONTAINER_LOG = "--log-driver=none";
+
 export function sandboxHardeningArgs(args: {
   readonly container: string;
   readonly entrypoint: string;
@@ -73,6 +81,7 @@ export function sandboxHardeningArgs(args: {
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    NO_CONTAINER_LOG,
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     ...seccompArgs(args.seccompProfile),

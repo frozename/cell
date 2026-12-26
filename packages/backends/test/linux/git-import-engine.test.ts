@@ -81,6 +81,7 @@ function goldenImportRun(name: string, head: string, packBytes: number): string[
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    "--log-driver=none",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--read-only",
