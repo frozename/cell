@@ -735,6 +735,22 @@ export class ContainerLifecycle implements FetchLease {
       throw new Error("slot must be retired: lease cleanup could not be proven");
   }
 
+  /** A failed removal that says the unit was already gone counts only once Podman confirms it. */
+  private async provenMissing(container: string, removed: CommandResult): Promise<boolean> {
+    if (!this.dialect.missing(removed)) return false;
+    try {
+      const checked = await this.dependencies.run(
+        this.dependencies.base(this.dialect.existsArgv(container), {
+          timeoutMs: 10_000,
+          outputMaxBytes: 4096,
+        }),
+      );
+      return this.dialect.absent(checked);
+    } catch {
+      return false;
+    }
+  }
+
   async remove(container: string): Promise<RemovalResult> {
     try {
       // A scratch check exec racing the removal would outlive the unit, waiting on it for seconds.
@@ -745,7 +761,7 @@ export class ContainerLifecycle implements FetchLease {
           outputMaxBytes: 4096,
         }),
       );
-      if (this.dialect.removed(removed)) {
+      if (this.dialect.removed(removed) || (await this.provenMissing(container, removed))) {
         const volumes = await removeSandboxTmpfsVolumes(this.dependencies, container);
         if (volumes === undefined) {
           this.ownedUnits.delete(container);

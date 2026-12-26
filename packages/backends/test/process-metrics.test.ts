@@ -349,6 +349,37 @@ test("escalates to SIGKILL for a client that ignores SIGTERM without delaying th
   expect(exited).toBe(true);
 });
 
+// Kills: waiting without a bound, after the deadline, for input that a client ignoring SIGTERM
+// never reads, whether the input is bytes or a stream that stays open.
+test.each(["bytes", "stream"] as const)(
+  "settles after the deadline while a client leaves its %s input unread",
+  async (kind) => {
+    // More than any pipe buffers, so the write cannot finish while nothing reads it.
+    const bytes = new Uint8Array(4 * 1_048_576);
+    const started = Date.now();
+    let exited = false;
+    const { exited: settled } = streamPodmanProcess({
+      argv: ["/bin/sh", "-c", "trap '' TERM; exec /bin/sleep 4"],
+      env: {},
+      stdin:
+        kind === "bytes"
+          ? bytes
+          : new ReadableStream<Uint8Array>({
+              start(controller): void {
+                controller.enqueue(bytes);
+              },
+            }),
+      timeoutMs: 100,
+      onExit: (): void => {
+        exited = true;
+      },
+    });
+    expect(await settled).toMatchObject({ rc: 124, timedOut: true });
+    expect(exited).toBe(false);
+    expect(Date.now() - started).toBeLessThan(3_000);
+  },
+);
+
 // Kills: an abort signal stops only with SIGTERM and never escalates.
 test("escalates to SIGKILL after an abort signal", async () => {
   const controller = new AbortController();

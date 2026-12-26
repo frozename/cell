@@ -45,7 +45,8 @@ export interface UnitObservation {
  * The container-engine side of the lease unit lifecycle: the argv for create, start, restart and
  * remove, and how each one's result reads. The lifecycle keeps the ordering, deadlines, output
  * bounds and lease bookkeeping, so a dialect changes what is run and how its failures read, never
- * when it runs or how many commands a verb spawns.
+ * when it runs or how many commands a verb spawns. A removal spawns one more, the absence check,
+ * only when its own result says the unit was missing.
  */
 export interface RuntimeDialect {
   /**
@@ -67,8 +68,17 @@ export interface RuntimeDialect {
   removeArgv: (container: string) => string[];
   /** Whether a failed create of the unit or of its tmpfs volumes means another unit holds the name. */
   nameConflict: (step: "create" | "create-volumes", result: CommandResult) => boolean;
-  /** Whether a removal proved the unit gone, including a unit that was already gone. */
+  /** Whether a removal's own exit proved the unit gone. */
   removed: (result: CommandResult) => boolean;
+  /**
+   * Whether a failed removal says the unit was already gone. This reads an error message, so it
+   * only decides that the unit's absence is worth checking; `absent` is the proof.
+   */
+  missing: (result: CommandResult) => boolean;
+  /** Asks the engine whether the unit exists, without changing anything. */
+  existsArgv: (container: string) => string[];
+  /** Whether the answer to `existsArgv` proves the unit absent; anything inconclusive does not. */
+  absent: (result: CommandResult) => boolean;
   /** The error for a failed step; without a result, the command never reported one. */
   failure: (step: UnitStep, result?: CommandResult) => Error;
   /**

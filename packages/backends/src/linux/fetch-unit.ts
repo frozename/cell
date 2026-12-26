@@ -14,6 +14,7 @@ import type { DependencyFetchOutcome, DependencyFetchRequest } from "./dependenc
 import type { UnitEngine } from "./podman-dialect.js";
 import type { CommandRequest, CommandResult, ExitProvenCommandResult } from "./process.js";
 
+import { provesAbsence } from "./absence.js";
 import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO } from "./dependency-cache.js";
 import { record } from "./dependency-inputs.js";
@@ -129,15 +130,7 @@ async function fetchContainerAbsent(commands: DependencyCommands, name: string):
   const result = await commands.run(
     commands.base(["container", "exists", name], { timeoutMs: 10_000, outputMaxBytes: 4096 }),
   );
-  // Podman uses 1 for absence, printing nothing, and 125 when it could not check storage.
-  return (
-    result.code === 1 &&
-    !result.timedOut &&
-    !result.outputLimitReached &&
-    !result.streamsClosedByBound &&
-    result.stdout.length === 0 &&
-    result.stderr.length === 0
-  );
+  return provesAbsence(result);
 }
 
 export async function removeDependencyFetchContainer(
