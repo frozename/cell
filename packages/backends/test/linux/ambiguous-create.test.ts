@@ -614,3 +614,42 @@ test.each([
   },
   TEST_TIMEOUT_MS,
 );
+
+// Kills: giving up a unit's claim on its volumes while its creation can still have made the
+// container, so that the orphan sweep takes volumes the container is about to use; or keeping the
+// claim once the unit is proven gone.
+test(
+  "an ambiguous creation keeps its volumes from the orphan sweep until its unit is gone",
+  async () => {
+    const state = await harness({ workspaceSync: true });
+    const { root, argvLog, backend } = state;
+    try {
+      await writeFile(
+        join(root, "podman-hook"),
+        `case "$5 \${10:-}" in
+          "create "*) kill -KILL $$ ;;
+          "rm cell-${leaseId}") exit 125 ;;
+        esac\n`,
+      );
+      const lease = runtime(state, await workspace(state));
+      expect(await lease.start()).toMatchObject({ ok: false });
+      expect(lease.isCleanupUnproven()).toBe(true);
+      await repairEngine(state);
+      const volume = `cell-${leaseId}-tmp`;
+      await writeFile(join(root, "dangling-volumes"), `${volume}\n`);
+      const swept = async (): Promise<boolean> =>
+        (await readFile(argvLog, "utf8")).includes(`volume\nremove\n${volume}\n`);
+      await backend.probe();
+      expect(await readFile(argvLog, "utf8")).toContain("volume\nls\n");
+      expect(await swept()).toBe(false);
+      await lease.terminate("released");
+      expect(lease.isCleanupUnproven()).toBe(false);
+      await writeFile(argvLog, "");
+      await backend.probe();
+      expect(await swept()).toBe(true);
+    } finally {
+      await cleanup(root);
+    }
+  },
+  TEST_TIMEOUT_MS,
+);

@@ -2,6 +2,7 @@ import { WorkPacer } from "@cell/executor";
 import { isAbsolute } from "node:path";
 
 import type { GitImportPodman } from "./git-import-container.js";
+import type { CommandResult } from "./process.js";
 
 import {
   DEFAULT_GIT_IMPORT_LIMITS,
@@ -19,7 +20,6 @@ import {
   type UnitEngine,
   type UnitEngineOptions,
 } from "./podman-dialect.js";
-import { type CommandResult, runPodmanProcess } from "./process.js";
 import { isDigestImage } from "./validation.js";
 
 export type GitImportResult =
@@ -289,7 +289,7 @@ export class GitBundleImporter {
     const container = GitImportContainer.create(this.options);
     let result: CommandResult;
     try {
-      result = await runPodmanProcess({
+      result = await container.run({
         argv: [
           ...this.options.podman,
           ...gitImportArgv({
@@ -306,7 +306,6 @@ export class GitBundleImporter {
         outputMaxBytes: this.limits.maxExpandedBytes + LISTING_SLACK_BYTES,
         // A client that ignores its stop could still create the container after its removal.
         escalateKill: true,
-        trackExit: container.trackClient,
         ...(signal === undefined ? {} : { signal }),
       });
     } catch {

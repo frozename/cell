@@ -15,23 +15,35 @@ const REFUSED_EXIT_CODES: ReadonlySet<number> = new Set([125, 126, 127]);
 const ORDERLY_EXIT_CODES: ReadonlySet<number> = new Set([0, 1, ...REFUSED_EXIT_CODES]);
 
 /**
- * One run of the engine's create command, and what it proves about the container. The engine has
+ * One run of an engine command that creates a container, and what it proves about it. The engine has
  * no daemon: only the create's own processes can still make the container appear, so a removal
  * proves the container absent only when it starts after they have ended.
  */
 export class UnitCreation {
   private exit: Promise<number> | undefined;
-  /**
-   * Who still held the client's output when the command returned: nobody, a process other than the
-   * client, which had exited, or possibly the client itself, which had not been seen to exit.
-   */
-  private outputHeldBy: "nobody" | "survivor" | "unknown" = "unknown";
+  /** The end of the client's output; unset while nothing can tell that it ended. */
+  private outputEnd: Promise<void> | undefined;
+  /** Whether a process other than the client, which had exited, still held its output. */
+  private survived = false;
   private refused = false;
+  private readonly followOutput: boolean;
+
+  /**
+   * `followOutput` keeps reading the output of a client that left another process holding it, so
+   * that the creation is over once that process ends; otherwise such a creation is never over.
+   */
+  constructor(options: { readonly followOutput?: boolean } = {}) {
+    this.followOutput = options.followOutput ?? false;
+  }
 
   async run(
     run: (request: CommandRequest) => Promise<CommandResult>,
     request: CommandRequest,
   ): Promise<CommandResult> {
+    let followed: Promise<void> | undefined;
+    const trackOutputEnd = (ended: Promise<void>): void => {
+      followed = ended;
+    };
     try {
       const result = await run({
         ...request,
@@ -39,10 +51,11 @@ export class UnitCreation {
           this.exit = exit;
           request.trackExit?.(exit, pid);
         },
+        ...(this.followOutput ? { trackOutputEnd } : {}),
       });
       if (!result.timedOut) this.exit ??= Promise.resolve(result.code);
-      if (!result.streamsClosedByBound) this.outputHeldBy = "nobody";
-      else if (!result.timedOut) this.outputHeldBy = "survivor";
+      this.outputEnd = result.streamsClosedByBound ? followed : Promise.resolve();
+      this.survived = result.streamsClosedByBound && !result.timedOut;
       // An exit code is the engine's final word only from a client that exited by its deadline and
       // left no process holding its output.
       const ended = !result.timedOut && !result.streamsClosedByBound;
@@ -55,6 +68,11 @@ export class UnitCreation {
     }
   }
 
+  /** Whether a client was ever launched, so that a container may exist. */
+  get started(): boolean {
+    return this.exit !== undefined;
+  }
+
   /** Whether a create that failed may still have made the container, or may yet make it. */
   get ambiguous(): boolean {
     return !this.refused;
@@ -64,12 +82,14 @@ export class UnitCreation {
    * Whether no process of the create is left. The rootless client waits for the process it
    * re-executes itself as and passes signals on to it, so an orderly exit ends both. After any
    * other exit that process may live on, and still holds the client's output. A create whose exit
-   * was never exposed is never over.
+   * was never exposed is never over. Waits up to `waitMs` for the exit, and as long again for the
+   * output to end.
    */
-  async over(): Promise<boolean> {
+  async over(waitMs = CLIENT_EXIT_WAIT_MS): Promise<boolean> {
     const { exit } = this;
-    if (exit === undefined || this.outputHeldBy === "survivor") return false;
-    if (!(await waitWithin(exit, CLIENT_EXIT_WAIT_MS).catch(() => false))) return false;
-    return this.outputHeldBy === "nobody" || ORDERLY_EXIT_CODES.has(await exit);
+    if (exit === undefined) return false;
+    if (!(await waitWithin(exit, waitMs).catch(() => false))) return false;
+    if (!this.survived && ORDERLY_EXIT_CODES.has(await exit)) return true;
+    return this.outputEnd !== undefined && (await waitWithin(this.outputEnd, waitMs));
   }
 }

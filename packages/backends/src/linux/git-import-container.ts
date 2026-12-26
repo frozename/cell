@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 
 import { provesAbsence } from "./absence.js";
 import { hostProcessAlive } from "./exec-env-file.js";
-import { type CommandResult, runPodmanProcess, waitWithin } from "./process.js";
+import { type CommandRequest, type CommandResult, runPodmanProcess } from "./process.js";
+import { UnitCreation } from "./unit-creation.js";
 import { text } from "./validation.js";
 
 export interface GitImportPodman {
@@ -13,8 +14,8 @@ export interface GitImportPodman {
 
 const REMOVE_TIMEOUT_MS = 30_000;
 const QUERY_TIMEOUT_MS = 10_000;
-/** A stopped client gets SIGKILL after a second, so one still alive past this is stuck. */
-const CLIENT_EXIT_WAIT_MS = 5_000;
+/** A stopped client gets SIGKILL after a second, so a creation not over by then is stuck. */
+const CREATION_WAIT_MS = 5_000;
 
 /** The name records the creating host process, so a sweep can tell owners apart. */
 const CONTAINER_NAME = /^cell-git-import-([1-9][0-9]{0,9})-[0-9a-f]{24}$/u;
@@ -35,7 +36,7 @@ function management(podman: GitImportPodman, argv: readonly string[]): Promise<C
 export class GitImportContainer {
   readonly name: string;
   private readonly podman: GitImportPodman;
-  private client: Promise<number> | undefined;
+  private readonly creation = new UnitCreation({ followOutput: true });
   private removing: Promise<boolean> | undefined;
   private reported = false;
 
@@ -68,14 +69,14 @@ export class GitImportContainer {
       .map((name) => new GitImportContainer(podman, name));
   }
 
-  /** Records the client that runs the container; until it exits, it could still create it. */
-  readonly trackClient = (exit: Promise<number>): void => {
-    this.client = exit;
-  };
+  /** Runs the client that creates the container; until that is over, it could still appear. */
+  run(request: CommandRequest): Promise<CommandResult> {
+    return this.creation.run(runPodmanProcess, request);
+  }
 
   /** Whether a client was ever launched, so that a container may exist. */
   get started(): boolean {
-    return this.client !== undefined;
+    return this.creation.started;
   }
 
   /** Records that the container is gone: `--rm` removed it, or its client never started. */
@@ -96,12 +97,21 @@ export class GitImportContainer {
   }
 
   private async removeAndProve(): Promise<boolean> {
-    const settled =
-      this.client === undefined || (await waitWithin(this.client, CLIENT_EXIT_WAIT_MS));
-    // The outcome is not the proof: a removal that failed may have found the container gone.
-    await management(this.podman, ["rm", "--force", "--ignore", "--time", "0", this.name]);
-    if (!settled) return false;
+    // A leftover was listed, so its creation has already made the container.
+    const over = !this.started || (await this.creation.over(0));
+    await this.forceRemove();
+    if (!over) {
+      // Ending the container also ends a client process that still ran it. The container may have
+      // appeared since the first removal, so only one that starts after the creation counts.
+      if (!(await this.creation.over(CREATION_WAIT_MS))) return false;
+      await this.forceRemove();
+    }
     return provesAbsence(await management(this.podman, ["container", "exists", this.name]));
+  }
+
+  /** The outcome is no proof: a removal that failed may have found the container gone. */
+  private async forceRemove(): Promise<void> {
+    await management(this.podman, ["rm", "--force", "--ignore", "--time", "0", this.name]);
   }
 
   private report(): void {

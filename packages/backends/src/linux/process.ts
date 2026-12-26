@@ -25,6 +25,11 @@ export interface CommandRequest {
    * runner calls it as soon as the child exists, so a rejection without it means that none started.
    */
   readonly trackExit?: (exit: Promise<number>, pid: number) => void;
+  /**
+   * Receives the end of the client's output: that no process holds it any more. The runner then
+   * keeps reading, and dropping, what arrives after its drain bounds instead of closing its end.
+   */
+  readonly trackOutputEnd?: (ended: Promise<void>) => void;
 }
 
 export type StreamCommandRequest = Omit<CommandRequest, "stdin"> & {
@@ -369,7 +374,8 @@ async function finishStream(
     }
     if (!drained) {
       child.kill();
-      for (const reader of readers) void reader.cancel().catch(() => undefined);
+      if (request.trackOutputEnd === undefined)
+        for (const reader of readers) void reader.cancel().catch(() => undefined);
     }
     return {
       rc: outcome.rc,
@@ -547,6 +553,7 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
   const budget = { count: 0, reached: false, closed: false };
   const metrics = new MetricsTail(request.metricsMarker, request.streamsClosedMarker);
   const streamProgress = createStreamProgress();
+  request.trackOutputEnd?.(Promise.all(streamProgress.ended).then(() => undefined));
   let drainTask: Promise<void> | undefined;
   const state: OutputState = {
     budget,
