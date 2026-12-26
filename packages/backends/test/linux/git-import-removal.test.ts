@@ -23,6 +23,12 @@ type Switch =
   | "hold"
   | "ignore-stop"
   | "fail-run"
+  | "late"
+  | "leave-late"
+  | "leave-none"
+  | "leave-attached"
+  | "kill-client"
+  | "finish"
   | "rm-fails"
   | "rm-lies"
   | "exists-fails"
@@ -39,7 +45,10 @@ const calls = async (): Promise<string[]> =>
 /**
  * A fake Podman that keeps a file for each container it runs. `hold` makes a run wait until it
  * is stopped, for at most about 20 seconds, and leaves its container behind, as a stopped client
- * does.
+ * does. With `late` the client creates its container only once `finish` exists. The `leave-`
+ * switches make it leave a process that holds its output: one that creates the container after
+ * `finish`, one that ends then without a container, or one that ends with its container. The
+ * client then waits for its stop, or with `kill-client` is killed at once.
  */
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "cell-git-removal-"));
@@ -56,6 +65,20 @@ case "$1" in
   run)
     name=$5
     echo "run $name" >> calls
+    finished() { while [ -d '${root}' ] && [ ! -e finish ]; do /bin/sleep 0.02; done; }
+    if [ -e late ]; then finished; : > "containers/$name"; exit 0; fi
+    left=
+    if [ -e leave-late ]; then left=1; ( finished; : > "containers/$name"; echo late >> calls ) & fi
+    if [ -e leave-none ]; then left=1; finished & fi
+    if [ -e leave-attached ]; then
+      left=1; : > "containers/$name"
+      while [ -e "containers/$name" ]; do /bin/sleep 0.02; done &
+    fi
+    if [ -n "$left" ]; then
+      : > left
+      if [ -e kill-client ]; then kill -KILL $$; fi
+      exec /bin/sleep 20
+    fi
     : > "containers/$name"
     if [ -e ignore-stop ]; then
       trap '' TERM; i=0; while [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done
@@ -71,6 +94,7 @@ case "$1" in
     if [ -e rm-lies ]; then exit 0; fi
     /bin/rm -f "containers/$last" ;;
   container)
+    echo "exists $last" >> calls
     if [ -e exists-fails ]; then exit 125; fi
     if [ -e exists-noisy ]; then echo 'store is locked' >&2; exit 1; fi
     if [ -e exists-held ]; then /bin/sleep 1 & exit 1; fi
@@ -175,20 +199,89 @@ test("a client that ignores its stop is ended before its container is proven gon
 }, 30_000);
 
 // Kills: calling a container gone because Podman does not know it, while the client that creates
-// it has not exited and could still do so; or never proving it gone once that client has.
+// it has not exited and could still do so; never proving it gone once that client has; or not
+// removing a container that appeared while the removal waited for the client.
 test("a container is not proven gone before its client has exited", async () => {
   const container = GitImportContainer.create(access());
-  const client = Promise.withResolvers<number>();
-  container.trackClient(client.promise);
-  expect(await containers()).toEqual([]);
+  await set("late");
+  const running = container.run({
+    argv: [podman, "run", "--rm", "--interactive", "--name", container.name],
+    env: {},
+  });
+  await eventually(async () => (await runs()) === 1);
   expect(await container.remove()).toBe(false);
   expect(errors.mock.calls).toEqual([
     [`git import container not proven removed: ${container.name}`],
   ]);
-  await writeFile(join(root, "containers", container.name), "");
-  client.resolve(137);
-  expect(await container.remove()).toBe(true);
+  const removals = async (): Promise<number> =>
+    (await calls()).filter((call) => call.startsWith("rm ")).length;
+  const before = await removals();
+  const removing = container.remove();
+  await eventually(async () => (await removals()) > before);
+  // Lets that removal end, so that only another one can remove the container.
+  await Bun.sleep(200);
+  await set("finish");
+  expect(await removing).toBe(true);
+  await running;
   expect(await containers()).toEqual([]);
+}, 30_000);
+
+/** Runs an import whose client leaves a process behind, and stops it unless it is killed. */
+async function importLeaving(gate: GitImportGate, left: Switch, killed: boolean): Promise<void> {
+  await set(left);
+  if (killed) await set("kill-client");
+  const lifetime = new AbortController();
+  const importing = importWith(gate, lifetime.signal);
+  await eventually(() => Bun.file(join(root, "left")).exists());
+  if (!killed) lifetime.abort();
+  // A killed client's exit code is that of a container the kernel killed.
+  expect(await importing).toEqual(killed ? { ok: false, reason: "resource-limit" } : unavailable);
+  await unset(left);
+  await unset("kill-client");
+}
+
+// Kills: taking the client's exit for the end of the creation while a process it left still holds
+// its output, so that the slot is free before a container that process creates; or keeping the
+// slot for good once that process has ended.
+test.each([
+  ["stopped", "creates the container", "leave-late", false],
+  ["stopped", "creates nothing", "leave-none", false],
+  ["killed", "creates the container", "leave-late", true],
+  ["killed", "creates nothing", "leave-none", true],
+] as const)(
+  "a %s client's process that later %s keeps the slot until it ends",
+  async (_end, _outcome, left, killed) => {
+    const gate = new GitImportGate(1);
+    await importLeaving(gate, left, killed);
+    expect(await importWith(gate)).toEqual(unavailable);
+    expect(await runs()).toBe(1);
+    expect(errors.mock.calls).toHaveLength(1);
+    await set("finish");
+    if (left === "leave-late") await eventually(async () => (await calls()).includes("late"));
+    await eventually(() => imported(gate));
+    expect(await containers()).toEqual([]);
+    expect(errors.mock.calls).toHaveLength(1);
+  },
+  30_000,
+);
+
+// Kills: leaving the slot to a later import when the removal of the container is what ends the
+// process the client left, or waiting for that process before the removal.
+test("a stopped import whose container still ran frees its slot at once", async () => {
+  const gate = new GitImportGate(1);
+  const started = performance.now();
+  await importLeaving(gate, "leave-attached", false);
+  expect(performance.now() - started).toBeLessThan(5_000);
+  expect(await containers()).toEqual([]);
+  expect(errors.mock.calls).toEqual([]);
+  expect(await imported(gate)).toBe(true);
+}, 30_000);
+
+// Kills: asking Podman anything more for an import that ran to its end.
+test("an import that ran to its end makes no other Podman call", async () => {
+  expect(await imported(new GitImportGate(1))).toBe(true);
+  expect(await calls()).toHaveLength(1);
+  expect(await runs()).toBe(1);
 }, 30_000);
 
 // Kills: counting an unproven container against every slot, or not against the bound at all once
