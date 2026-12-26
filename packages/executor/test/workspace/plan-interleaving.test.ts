@@ -39,6 +39,7 @@ const paths = files.map(({ path }) => path).toSorted();
 
 /** What the workspace calls, for a test that has to act at that moment. */
 interface Hooks {
+  /** Pins nothing if it throws. */
   readonly pin?: (f: Fixture) => void;
   readonly release?: (f: Fixture) => void;
   readonly nextId?: (f: Fixture) => string;
@@ -66,8 +67,8 @@ function fixture(held: (blob: ContentBlob) => boolean = () => true, hooks: Hooks
   const content: WorkspaceContentStore = {
     pin(blobs): ContentPin {
       pins += 1;
-      pinned.add(blobs);
       hooks.pin?.(f);
+      pinned.add(blobs);
       return {
         held: new Set(blobs.filter(held).map(({ sha256 }) => sha256)),
         read: () => hooks.read?.() ?? Promise.reject(new Error("not read here")),
@@ -158,6 +159,27 @@ test("a plan pins its files in batches and releases them with the plan", async (
   const none = fixture(() => false);
   expect(await none.plan(files)).toEqual({ planId: "plan-1", need: paths, remove: [] });
   expect(none.pinned.size).toBe(0);
+});
+
+// Kills: keeping the pins of earlier batches, or failing the plan, when the store fails on a later
+// one, or going on to pin the batches after it.
+test.each([1, 2, 3])("a store that fails on batch %i leaves nothing pinned", async (failing) => {
+  let released = 0;
+  const f = fixture(() => true, {
+    pin(f) {
+      if (f.pins() === failing) throw new Error("store unavailable");
+    },
+    release() {
+      released += 1;
+    },
+  });
+  expect(await f.plan(files)).toEqual({ planId: "plan-1", need: paths, remove: [] });
+  expect(f.pins()).toBe(failing);
+  expect(released).toBe(failing - 1);
+  expect(f.pinned.size).toBe(0);
+  // Once the store works again, the next plan is supplied from it.
+  expect(await f.plan(files)).toEqual({ planId: "plan-2", need: [], remove: [] });
+  expect(f.pinned.size).toBe(3);
 });
 
 // Kills: issuing a plan, or keeping what it pinned, when its lease ends at any of its yields, going
