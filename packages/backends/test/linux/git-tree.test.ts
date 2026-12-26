@@ -198,6 +198,33 @@ test.each([".github", "git", ".gitignore", "a.git", "node_modules2", ".gitmodule
   },
 );
 
+const suffixes = ["", ".", " ", ". .", " . ", "\t", "\u00a0", ". x", ".x", " .é", "\u200c. \u200c"];
+
+// Kills: removing more or less than the final run of dots and spaces from a name, or reading that
+// run before the ignorable code points between them are gone.
+test("a name keeps its meaning under any ending", () => {
+  const strip = (name: string): string =>
+    name.replaceAll(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu, "").replace(/[. ]+$/u, "");
+  const spellings = [".git", "git~1", ".gitmodules", "node_modules", "gitmod~3", "gi7eba~2"];
+  for (const base of [...spellings, ".gi", "a", "..", " ", ""]) {
+    for (const first of suffixes) {
+      for (const second of suffixes) {
+        const name = base + first + second;
+        expect([name, isProtectedComponent(name)]).toEqual([name, spellings.includes(strip(name))]);
+      }
+    }
+  }
+});
+
+// Kills: folding that tries every run of dots and spaces from each of its places, whose work grows
+// with the square of the run and passes the time a test has.
+test("a long run of dots and spaces folds in linear work", () => {
+  const run = ". ".repeat(60_000);
+  expect(isProtectedComponent(`${run}x`)).toBe(false);
+  expect(isProtectedComponent(`.git${run}x`)).toBe(false);
+  expect(isProtectedComponent(`.git${run}`)).toBe(true);
+});
+
 // Kills: skipping the entry, per-blob, expanded-byte or path-length bounds.
 test("walk bounds refuse oversized trees", async () => {
   const entries: Raw[] = [
@@ -434,6 +461,22 @@ test.each([
   expect(await linkEntries(links)).toBe(reason);
 });
 
+// Kills: resolving a link component longer than any name, measuring one in characters rather than
+// bytes, or holding only a target's first component to the limit.
+test("a link component is held to the length of a name", async () => {
+  for (const [part, reason] of [
+    ["a".repeat(255), "accepted"],
+    ["a".repeat(256), "unsafe-entry"],
+    ["é".repeat(127) + "a", "accepted"],
+    ["é".repeat(128), "unsafe-entry"],
+    [".".repeat(4095), "unsafe-entry"],
+    [".".repeat(4094) + "a", "unsafe-entry"],
+  ] as const) {
+    expect(await linkEntries([["l", part]])).toBe(reason);
+    if (part.length < 4000) expect(await linkEntries([["l", `d/${part}/e`]])).toBe(reason);
+  }
+});
+
 // Kills: dropping the credential scan of file content or link targets.
 test("credential content is refused in files and links", async () => {
   const secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
@@ -466,6 +509,16 @@ function deepLinks(count: number): Promise<string> {
 test("link resolution work is bounded across the whole tree", async () => {
   expect(await deepLinks(10)).toBe("accepted");
   expect(await deepLinks(40)).toBe("oversized");
+});
+
+// Kills: a link work bound that counts the paths components resolve to but not the folding of each
+// component's own name.
+test("folding the names of link components counts towards the work bound", async () => {
+  const target = Array.from({ length: 15 }, () => "n".repeat(255)).join("/");
+  const longNames = (count: number): Promise<string> =>
+    linkEntries(Array.from({ length: count }, (_, index) => [`l${String(index)}`, target]));
+  expect(await longNames(1000)).toBe("accepted");
+  expect(await longNames(3000)).toBe("oversized");
 });
 
 // Kills: a link work bound that an ordinary tree of many short links reaches.

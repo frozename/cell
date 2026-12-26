@@ -35,12 +35,17 @@ const NUL = 0x00;
 const LF = 0x0a;
 const MAX_LINK_HOPS = 40;
 const MAX_LINK_BYTES = 4096;
+/** The longest name a file can have, so no longer link component can name an entry. */
+const MAX_NAME_BYTES = 255;
 /**
- * Total link resolution work per tree. A component costs the length of the path it resolves to
- * and a fixed part, never less than the workspace's own link check spends on it.
+ * Total link resolution work per tree. A component costs the length of the path it resolves to,
+ * the folding of its own name and a fixed part, never less than the workspace's own link check
+ * spends on it.
  */
 const MAX_LINK_COST = 128 * 1024 * 1024;
 const LINK_STEP_COST = 64;
+/** Folding reads each character of a name several times; a path character is only looked up. */
+const FOLD_CHAR_COST = 8;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function refuse(reason: GitImportRefusalReason): never {
@@ -70,14 +75,20 @@ function hasControl(text: string): boolean {
   return false;
 }
 
+/** Reads from the end, so the work is linear however the dots and spaces are spread. */
+function withoutTrailingDotsAndSpaces(name: string): string {
+  let end = name.length;
+  while (name[end - 1] === "." || name[end - 1] === " ") end -= 1;
+  return name.slice(0, end);
+}
+
 /** Folds the HFS+ and NTFS spellings that a checkout could resolve to `.git` or `node_modules`. */
 export function isProtectedComponent(component: string): boolean {
-  const folded = component
+  const visible = component
     .split("")
     .filter((char) => !hfsIgnorable.has(char.charCodeAt(0)))
-    .join("")
-    .replace(/[. ]+$/u, "")
-    .toLowerCase();
+    .join("");
+  const folded = withoutTrailingDotsAndSpaces(visible).toLowerCase();
   return (
     folded === ".git" ||
     folded === "git~1" ||
@@ -329,10 +340,10 @@ function childStep(parent: LinkStep | undefined, part: string, walk: LinkWalk): 
 
 function stepLink(stack: LinkStack, part: string, walk: LinkWalk): boolean {
   const next = childStep(stack.at(-1), part, walk);
-  charge(walk, next.length);
+  charge(walk, next.length + part.length * FOLD_CHAR_COST);
   if (part === "" || part === ".") return true;
   if (part === "..") return stack.pop() !== undefined;
-  if (isProtectedComponent(part)) return false;
+  if (Buffer.byteLength(part) > MAX_NAME_BYTES || isProtectedComponent(part)) return false;
   if (next.node?.link === undefined) {
     stack.push(next);
     return true;
@@ -344,7 +355,8 @@ function stepLink(stack: LinkStack, part: string, walk: LinkWalk): boolean {
 /**
  * Resolves `link`, read in the directory `stack` names, through the imported tree's own links
  * exactly as the kernel would, leaving the result in `stack`; false when it leaves the root,
- * crosses a protected component or does not settle. Each component costs constant work here.
+ * crosses a protected component, holds a component longer than a name can be or does not settle.
+ * Each component costs work in proportion to its own length here.
  */
 function resolveLink(stack: LinkStack, link: string, walk: LinkWalk): boolean {
   if (link.startsWith("/")) return false;

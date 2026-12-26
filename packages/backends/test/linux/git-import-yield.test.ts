@@ -106,19 +106,31 @@ test("parsing many objects lets other work run throughout", async () => {
   expect(await turnsDuring(parse)).toBeGreaterThanOrEqual(14);
 });
 
-// Kills: resolving every link of a tree in one synchronous pass.
-test("resolving many links lets other work run throughout", async () => {
-  const link = bytes("x/".repeat(100) + "x");
+/** `count` links to one target. */
+function linkRows(count: number, target: string): Parameters<typeof importedEntries> {
+  const link = bytes(target);
   const objects = new Map<string, GitObject>([[objectId(1), { type: "blob", data: link }]]);
-  const rows = Array.from({ length: 1000 }, (_, index): GitTreeRow => ({
+  const rows = Array.from({ length: count }, (_, index): GitTreeRow => ({
     path: `l${String(index)}`,
     kind: "symlink",
     oid: objectId(1),
     size: link.byteLength,
   }));
-  const pacer = new WorkPacer(() => undefined);
+  return [rows, objects, new WorkPacer(() => undefined)];
+}
+
+// Kills: resolving every link of a tree in one synchronous pass.
+test("resolving many links lets other work run throughout", async () => {
+  const args = linkRows(1000, "x/".repeat(100) + "x");
   // The rows alone take 4 yields.
-  expect(await turnsDuring(() => importedEntries(rows, objects, pacer))).toBeGreaterThanOrEqual(12);
+  expect(await turnsDuring(() => importedEntries(...args))).toBeGreaterThanOrEqual(12);
+});
+
+// Kills: pacing link resolution by the paths it reaches but not by the names it folds.
+test("folding long link components lets other work run throughout", async () => {
+  const args = linkRows(400, Array.from({ length: 15 }, () => "n".repeat(255)).join("/"));
+  // The rows and the paths alone take 14 yields.
+  expect(await turnsDuring(() => importedEntries(...args))).toBeGreaterThanOrEqual(20);
 });
 
 // Kills: scanning a blob again for every path that holds it.
