@@ -66,14 +66,16 @@ export class MetricsTail {
       (closedMarker === undefined ? 0 : new TextEncoder().encode(`\n${closedMarker}\n`).byteLength);
   }
 
+  /** Returns the output no later byte can turn into a marker: the chunk itself without markers. */
   push(chunk: Uint8Array): Uint8Array {
     if (this.finalized) return new Uint8Array();
+    if (this.window === 0) return chunk;
     const combined = new Uint8Array(this.tail.byteLength + chunk.byteLength);
     combined.set(this.tail);
     combined.set(chunk, this.tail.byteLength);
     const emitted = Math.max(0, combined.byteLength - this.window);
     this.tail = combined.slice(emitted);
-    return combined.slice(0, emitted);
+    return combined.subarray(0, emitted);
   }
 
   finish(): Uint8Array {

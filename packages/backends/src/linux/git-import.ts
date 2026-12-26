@@ -216,9 +216,10 @@ async function settle(
  * bundle, object and entry that fails policy is refused; the importer fails closed.
  *
  * Host memory: an import holds the bundle body (at most `maxBundleBytes`) and the container's
- * object output (at most `maxExpandedBytes` plus 16 MiB) at once, outside any cgroup; parsed
- * objects and returned entries share the output buffer rather than copy it. A caller that runs
- * imports concurrently bounds their number by that sum.
+ * object output (at most `maxExpandedBytes` plus 16 MiB) at once, outside any cgroup. The output
+ * is collected into one buffer as it arrives, and parsed objects and returned entries share that
+ * buffer rather than copy it. A caller that runs imports concurrently bounds their number by that
+ * sum.
  */
 export class GitBundleImporter {
   private readonly limits: GitImportLimits;

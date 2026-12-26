@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 
 import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
 import { MetricsTail } from "./metrics.js";
+import { collectStream, releaseChunk } from "./output-buffer.js";
 
 export interface CommandRequest {
   readonly argv: readonly string[];
@@ -169,16 +170,6 @@ export async function runCommandWithExitProof(
 }
 
 const DEFAULT_OUTPUT_MAX = 1_048_576;
-
-function joinBytes(chunks: readonly Uint8Array[]): Uint8Array {
-  const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0));
-  let offset = 0;
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return result;
-}
 
 function isClosedInput(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
@@ -416,7 +407,7 @@ function enqueueCapped(
   closeOutputs: () => void,
 ): void {
   const remaining = Math.max(cap - budget.count, 0);
-  const accepted = payload.slice(0, remaining);
+  const accepted = payload.subarray(0, remaining);
   budget.count += accepted.byteLength;
   if (accepted.byteLength > 0) controller.enqueue(accepted);
   // Output of exactly the cap is within the limit; only a byte beyond it sets the flag.
@@ -457,21 +448,12 @@ async function requireCleanupWithin(cleanup: () => Promise<void>, deadline: numb
   }
 }
 
-async function collectStream(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  const reader = stream.getReader();
-  for (;;) {
-    const item = await reader.read();
-    if (item.done) return joinBytes(chunks);
-    chunks.push(item.value);
-  }
-}
-
 export async function runPodmanProcess(request: CommandRequest): Promise<CommandResult> {
   const result = streamPodmanProcess(request);
+  const limit = request.outputMaxBytes ?? DEFAULT_OUTPUT_MAX;
   const [stdout, stderr, exit] = await Promise.all([
-    collectStream(result.stdout),
-    collectStream(result.stderr),
+    collectStream(result.stdout, limit),
+    collectStream(result.stderr, limit),
     result.exited,
   ]);
   return {
@@ -622,8 +604,10 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
           return;
         }
         payload = index === 1 ? metrics.push(result.value) : result.value;
+        if (payload !== result.value) releaseChunk(result.value);
       } while (payload.byteLength === 0);
-      if (!budget.closed) enqueueCapped(controller, payload, budget, cap, closeOutputs);
+      if (budget.closed) releaseChunk(payload);
+      else enqueueCapped(controller, payload, budget, cap, closeOutputs);
     } catch (error) {
       ended[index] = true;
       streamProgress.finish(index);
