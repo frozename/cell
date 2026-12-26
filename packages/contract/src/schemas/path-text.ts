@@ -8,8 +8,11 @@ const maxPathBytes = 4095;
 const encoder = new TextEncoder();
 
 function fits(value: string, maxBytes: number): boolean {
-  // A string never has more UTF-16 units than UTF-8 bytes, so an oversized one is not encoded.
-  return value.length <= maxBytes && encoder.encode(value).length <= maxBytes;
+  // A UTF-16 unit takes one to three UTF-8 bytes, so only a length in between needs encoding.
+  return (
+    value.length <= maxBytes &&
+    (value.length * 3 <= maxBytes || encoder.encode(value).length <= maxBytes)
+  );
 }
 
 export function isPathText(value: string): boolean {

@@ -1,3 +1,5 @@
+import type { WorkPacer } from "./work-pacer.js";
+
 // Bounded like the kernel's own symlink limit: a chain this long, or a loop, is refused.
 const MAX_LINK_HOPS = 40;
 
@@ -55,65 +57,101 @@ function descend({ node, below }: Position, component: string): Position {
   return child === undefined ? { node, below: below + 1 } : { node: child, below: 0 };
 }
 
-/** Move by one component, through the link it names if any; undefined when it must be refused. */
-function advance(
-  at: Position,
-  component: string,
+const isName = (component: string): boolean =>
+  component !== "" && component !== "." && component !== "..";
+
+/** Move by one component without following a link; undefined when it must be refused. */
+function move(at: Position, component: string, isProtected: IsProtected): Position | undefined {
+  if (component === "..") return ascend(at);
+  if (!isName(component)) return at;
+  return isProtected(component) ? undefined : descend(at, component);
+}
+
+const isRelative = (link: string): boolean => link !== "" && !link.startsWith("/");
+
+/** The target of the symlink a step led to, which the walk follows before its next step. */
+function linkAt({ node, below }: Position, component: string): string | undefined {
+  return isName(component) && below === 0 ? node.link : undefined;
+}
+
+/** Yields the length of each path or target before the work it stands for is done. */
+type Steps<T> = Generator<number, T, undefined>;
+
+function* walk(
+  node: PathNode,
+  link: string,
   depth: number,
   isProtected: IsProtected,
-): Reached | undefined {
-  if (component === "" || component === ".") return { at, hops: 0 };
-  if (component === "..") {
-    const parent = ascend(at);
-    return parent === undefined ? undefined : { at: parent, hops: 0 };
+): Steps<Reached | undefined> {
+  yield link.length;
+  let at = ascend({ node, below: 0 });
+  let hops = 0;
+  for (const component of link.split("/")) {
+    at = at === undefined ? undefined : move(at, component, isProtected);
+    if (at === undefined) return undefined;
+    const crossed = linkAt(at, component);
+    if (crossed === undefined) continue;
+    const target = yield* resolve(at.node, crossed, depth + 1, isProtected);
+    if (target === undefined) return undefined;
+    at = target.at;
+    hops += target.hops + 1;
+    if (hops > MAX_LINK_HOPS) return undefined;
   }
-  if (isProtected(component)) return undefined;
-  const next = descend(at, component);
-  if (next.below > 0 || next.node.link === undefined) return { at: next, hops: 0 };
-  const target = resolve(next.node, next.node.link, depth + 1, isProtected);
-  return target === undefined ? undefined : { at: target.at, hops: target.hops + 1 };
+  return at === undefined ? undefined : { at, hops };
 }
 
 /**
  * Resolve `link`, read at `node` after crossing `depth` links; undefined when it leaves the root,
  * crosses a protected component or more than MAX_LINK_HOPS links in all.
  */
-function resolve(
+function* resolve(
   node: PathNode,
   link: string,
   depth: number,
   isProtected: IsProtected,
-): Reached | undefined {
-  if (node.resolved !== undefined) return node.resolved;
-  if (link === "" || link.startsWith("/") || depth > MAX_LINK_HOPS) return undefined;
-  let at = ascend({ node, below: 0 });
-  let hops = 0;
-  for (const component of link.split("/")) {
-    const reached = at === undefined ? undefined : advance(at, component, depth, isProtected);
-    if (reached === undefined) return undefined;
-    at = reached.at;
-    hops += reached.hops;
-    if (hops > MAX_LINK_HOPS) return undefined;
-  }
-  node.resolved = at === undefined ? undefined : { at, hops };
+): Steps<Reached | undefined> {
+  if (node.resolved === undefined && isRelative(link) && depth <= MAX_LINK_HOPS)
+    node.resolved = yield* walk(node, link, depth, isProtected);
   return node.resolved;
 }
+
+function* refusedLinkSteps(
+  links: ReadonlyMap<string, string>,
+  isProtected: IsProtected,
+): Steps<string | undefined> {
+  const root = pathNode(undefined);
+  const nodes: { readonly path: string; readonly link: string; readonly node: PathNode }[] = [];
+  for (const [path, link] of links) {
+    yield path.length;
+    const node = insert(root, path);
+    node.link = link;
+    nodes.push({ path, link, node });
+  }
+  for (const { path, link, node } of nodes)
+    if ((yield* resolve(node, link, 0, isProtected)) === undefined) return path;
+  return undefined;
+}
+
+/** What walking a path or a target costs for each character of it. */
+const COST_PER_CHARACTER = 16;
 
 /**
  * The path of the first link that must be refused, resolving each against the tree's own
  * symlinks. The helper never resolves a link on disk, so this walk uses only the reported rows:
  * a chain such as `d -> .` and `e -> d/..` is followed through `d` exactly as the kernel would.
- * Each target is walked once, so the work is linear in the total length of the paths and targets.
+ * Each target is walked once, so the work is linear in the total length of the paths and targets,
+ * and the event loop is yielded between them.
  */
-export function refusedLink(
+export async function refusedLink(
   links: ReadonlyMap<string, string>,
   isProtected: IsProtected,
-): string | undefined {
-  const root = pathNode(undefined);
-  const nodes = [...links].map(([path, link]) => {
-    const node = insert(root, path);
-    node.link = link;
-    return { path, link, node };
-  });
-  return nodes.find(({ node, link }) => resolve(node, link, 0, isProtected) === undefined)?.path;
+  pacer: WorkPacer,
+): Promise<string | undefined> {
+  const steps = refusedLinkSteps(links, isProtected);
+  let step = steps.next();
+  while (step.done !== true) {
+    await pacer.spend(COST_PER_CHARACTER * step.value);
+    step = steps.next();
+  }
+  return step.value;
 }

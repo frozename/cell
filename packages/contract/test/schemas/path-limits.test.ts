@@ -72,13 +72,18 @@ test("a path is limited to 4095 bytes of UTF-8", () => {
 test.each([
   ["ASCII", pathOf(maxPathBytes), pathOf(maxPathBytes + 1)],
   ["two-byte", "é".repeat(2047) + "a", "é".repeat(2048)],
-])("a link target is limited to 4095 bytes of UTF-8: %s", (_label, longest, tooLong) => {
+])("a link target is limited to 4095 bytes of UTF-8: %s", async (_label, longest, tooLong) => {
   expect(planned([symlink("ref", longest)])).toBe(true);
   expect(planned([symlink("ref", tooLong)])).toBe(false);
   expect(contract.ManifestEntrySchema.safeParse(symlink("ref", longest)).success).toBe(true);
   expect(contract.ManifestEntrySchema.safeParse(symlink("ref", tooLong)).success).toBe(false);
-  expect(contract.parseWorkspaceInspection([symlink("ref", longest)])).toHaveLength(1);
-  expect(contract.parseWorkspaceInspection([symlink("ref", tooLong)])).toBeUndefined();
+  const unpaced = (): undefined => undefined;
+  expect(
+    await contract.parseWorkspaceInspectionPaced([symlink("ref", longest)], unpaced),
+  ).toHaveLength(1);
+  expect(
+    await contract.parseWorkspaceInspectionPaced([symlink("ref", tooLong)], unpaced),
+  ).toBeUndefined();
 });
 
 // Kills: applying the path limits to the removal list, so that a plan could not name an entry the

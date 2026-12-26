@@ -4,7 +4,7 @@ import type {
   WorkspaceRevalidationRequest,
 } from "@cell/executor";
 
-import { revalidateWorkspaceTree } from "@cell/executor";
+import { revalidateWorkspaceTree, WorkPacer } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
@@ -58,10 +58,16 @@ function revalidateRows(
   rows: RevalidationRow[],
   seen: WorkspaceRevalidationRequest[],
 ): void {
-  f.controls.revalidate = (request): Promise<WorkspaceRevalidation> => {
+  f.controls.revalidate = async (request): Promise<WorkspaceRevalidation> => {
     seen.push(request);
-    return Promise.resolve(
-      revalidateWorkspaceTree(rows, request.manifest, request.managedViews, isProtected),
+    return await Promise.resolve(
+      await revalidateWorkspaceTree(
+        rows,
+        request.manifest,
+        request.managedViews,
+        isProtected,
+        new WorkPacer(() => undefined),
+      ),
     );
   };
 }

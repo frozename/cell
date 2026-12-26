@@ -24,25 +24,26 @@ const request = (
   args: unknown,
 ): { verb: string; execToken: string; args: unknown } => ({ verb, execToken, args });
 
+const inspected = (entries: unknown): ReturnType<typeof contract.parseWorkspaceInspectionPaced> =>
+  contract.parseWorkspaceInspectionPaced(entries, () => undefined);
+
 // Kills: bypassing workspace inspection's uniqueness or directory-parent validation.
 test.each([
   ["duplicate path", [dir, dir]],
   ["missing directory parent", [file]],
-] as const)("workspace inspection rejects %s", (_label, entries) => {
-  expect(contract.parseWorkspaceInspection(entries)).toBeUndefined();
+] as const)("workspace inspection rejects %s", async (_label, entries) => {
+  expect(await inspected(entries)).toBeUndefined();
 });
 
 // Kills: omitting the resolved-link confinement check from inspection.
-test("workspace inspection rejects a symlink escaping the root", () => {
-  expect(
-    contract.parseWorkspaceInspection([dir, { ...link, link: "../../outside" }]),
-  ).toBeUndefined();
+test("workspace inspection rejects a symlink escaping the root", async () => {
+  expect(await inspected([dir, { ...link, link: "../../outside" }])).toBeUndefined();
 });
 
 // Kills: reusing the desired manifest's denied regular filename filter for inspections.
-test("workspace inspection accepts a stale denied regular file for removal", () => {
+test("workspace inspection accepts a stale denied regular file for removal", async () => {
   const stale: contract.ManifestEntry = { ...file, type: "file", path: ".env" };
-  expect(contract.parseWorkspaceInspection([stale])).toEqual([stale]);
+  expect(await inspected([stale])).toEqual([stale]);
   expect(contract.ManifestEntrySchema.safeParse(stale).success).toBe(false);
 });
 

@@ -3,6 +3,7 @@ import {
   deriveActionKey,
   deriveInputTreeDigest,
   type InspectedEntry,
+  WorkPacer,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
 
@@ -138,8 +139,8 @@ const link = { path: "link", type: "symlink", mtimeNs: 1_000_000n, link: "src/a.
 const tree: readonly InspectedEntry[] = [directory, file, link];
 
 // Kills: a changed domain tag, version, entry order or framing that does not bump the digest version.
-test("the v2 input tree digest is pinned", () => {
-  expect(deriveInputTreeDigest(tree)).toBe(
+test("the v2 input tree digest is pinned", async () => {
+  expect(await deriveInputTreeDigest(tree, new WorkPacer(() => undefined))).toBe(
     "498582f84ca46af93bc9121319edd57617e59b706ea39a7f8e17471c7d55455c",
   );
 });
@@ -153,24 +154,36 @@ test.each<[string, readonly InspectedEntry[]]>([
   ["file path", [directory, { ...file, path: "src/b.ts" }, link]],
   ["symlink target", [directory, file, { ...link, link: "src" }]],
   ["missing entry", [directory, file]],
-])("a different %s gives a different input tree digest", (_name, changed) => {
-  const digest = deriveInputTreeDigest(changed);
+])("a different %s gives a different input tree digest", async (_name, changed) => {
+  const digest = await deriveInputTreeDigest(changed, new WorkPacer(() => undefined));
   expect(digest).toMatch(/^[0-9a-f]{64}$/);
-  expect(digest).not.toBe(deriveInputTreeDigest(tree));
+  expect(digest).not.toBe(await deriveInputTreeDigest(tree, new WorkPacer(() => undefined)));
 });
 
 // Kills: leaving the dependency mount point directories out of the tree digest.
-test("dependency mount points change the input tree digest, in any order", () => {
-  const mounted = deriveInputTreeDigest(tree, ["node_modules", "src/node_modules"]);
+test("dependency mount points change the input tree digest, in any order", async () => {
+  const mounted = await deriveInputTreeDigest(tree, new WorkPacer(() => undefined), [
+    "node_modules",
+    "src/node_modules",
+  ]);
   expect(mounted).toMatch(/^[0-9a-f]{64}$/);
-  expect(mounted).not.toBe(deriveInputTreeDigest(tree));
-  expect(mounted).not.toBe(deriveInputTreeDigest(tree, ["node_modules"]));
-  expect(deriveInputTreeDigest(tree, ["src/node_modules", "node_modules"])).toBe(mounted);
+  expect(mounted).not.toBe(await deriveInputTreeDigest(tree, new WorkPacer(() => undefined)));
+  expect(mounted).not.toBe(
+    await deriveInputTreeDigest(tree, new WorkPacer(() => undefined), ["node_modules"]),
+  );
+  expect(
+    await deriveInputTreeDigest(tree, new WorkPacer(() => undefined), [
+      "src/node_modules",
+      "node_modules",
+    ]),
+  ).toBe(mounted);
 });
 
 // Kills: hashing entries in inspection order instead of a canonical order.
-test("inspection order does not change the input tree digest", () => {
-  expect(deriveInputTreeDigest([...tree].reverse())).toBe(deriveInputTreeDigest(tree));
+test("inspection order does not change the input tree digest", async () => {
+  expect(await deriveInputTreeDigest([...tree].reverse(), new WorkPacer(() => undefined))).toBe(
+    await deriveInputTreeDigest(tree, new WorkPacer(() => undefined)),
+  );
 });
 
 // Kills: digesting a tree that holds entries the manifest cannot describe, instead of refusing.
@@ -178,6 +191,6 @@ test.each<[string, readonly InspectedEntry[]]>([
   ["special file", [...tree, { path: "fifo", type: "other" }]],
   ["setuid file", [directory, { ...file, mode: 0o4755 }]],
   ["duplicate path", [...tree, file]],
-])("a tree with a %s gives no input tree digest", (_name, inspected) => {
-  expect(deriveInputTreeDigest(inspected)).toBeUndefined();
+])("a tree with a %s gives no input tree digest", async (_name, inspected) => {
+  expect(await deriveInputTreeDigest(inspected, new WorkPacer(() => undefined))).toBeUndefined();
 });

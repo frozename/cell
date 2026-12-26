@@ -1,12 +1,19 @@
 import {
+  isWorkspaceTreePaced,
   type ManifestEntry,
   ManifestEntrySchema,
-  parseWorkspaceInspection,
   SyncPlanResponseSchema,
   workspacePath,
 } from "@cell/contract";
 
+import type { WorkPacer } from "./work-pacer.js";
+
+import { inByteOrder } from "./path-order.js";
 import { SyncReject } from "./sync-errors.js";
+import { inspections, isCheckedInspection } from "./validated.js";
+
+/** What checking and converting a row costs for each character of its path and link target. */
+const ROW_COST_PER_CHARACTER = 8;
 
 export type InspectedEntry =
   | { path: string; type: "file"; size: number; mtimeNs: bigint; mode: number; sha256: string }
@@ -78,48 +85,92 @@ function convert(entry: InspectedEntry): ManifestEntry | undefined {
   return ManifestEntrySchema.safeParse(link).success ? link : undefined;
 }
 
-function validateStaleParents(
-  entries: readonly ManifestEntry[],
-  stale: readonly string[],
-  raw: readonly InspectedEntry[],
-): void {
-  // A revalidation walk descends into a directory past the path limits, unlike one whose mode
-  // alone makes it stale, so entries below it are reported and removed with it.
-  const overlong = raw.filter(
-    (entry) => entry.type === "directory" && !withinPathLimits(entry.path),
-  );
-  const directories = new Set(
-    [...entries.filter((entry) => entry.type === "directory"), ...overlong].map(({ path }) => path),
-  );
-  for (const path of stale) {
-    const slash = path.lastIndexOf("/");
-    if (slash !== -1 && !directories.has(path.slice(0, slash))) throw new SyncReject();
+/** The rows, checked unless their parser has done so. */
+function* checkedRows(raw: readonly InspectedEntry[]): Generator<InspectedEntry, void, undefined> {
+  if (isCheckedInspection(raw)) {
+    yield* raw;
+    return;
   }
-}
-
-export function classifyInspection(raw: readonly InspectedEntry[]): {
-  entries: ManifestEntry[];
-  stale: string[];
-} {
-  if (!Array.isArray(raw)) throw new SyncReject();
-  let entries: ManifestEntry[] = [];
-  const stale: string[] = [];
   const paths = new Set<string>();
   for (const entry of raw) {
     if (!validShape(entry) || paths.has(entry.path)) throw new SyncReject();
     paths.add(entry.path);
+    yield entry;
+  }
+}
+
+/** Requires each stale path's parent to be an entry's directory or one of `overlong`. */
+async function validateStaleParents(
+  entries: readonly ManifestEntry[],
+  stale: readonly string[],
+  overlong: readonly string[],
+  pacer: WorkPacer,
+): Promise<void> {
+  const directories = new Set(overlong);
+  for (const { path, type } of entries) {
+    if (type === "directory") directories.add(path);
+    await pacer.spend(path.length);
+  }
+  for (const path of stale) {
+    const slash = path.lastIndexOf("/");
+    if (slash !== -1 && !directories.has(path.slice(0, slash))) throw new SyncReject();
+    await pacer.spend(path.length);
+  }
+}
+
+function isArray(value: unknown): boolean {
+  return Array.isArray(value);
+}
+
+export interface ClassifiedInspection {
+  /** Every entry a manifest can describe. */
+  readonly entries: ManifestEntry[];
+  /** The paths of all others, in the order of their UTF-8 bytes. */
+  readonly stale: string[];
+}
+
+interface ConvertedRows extends ClassifiedInspection {
+  // A revalidation walk descends into a directory past the path limits, unlike one whose mode
+  // alone makes it stale, so entries below it are reported and removed with it.
+  readonly overlong: string[];
+}
+
+async function convertRows(
+  raw: readonly InspectedEntry[],
+  pacer: WorkPacer,
+): Promise<ConvertedRows> {
+  const rows: ConvertedRows = { entries: [], stale: [], overlong: [] };
+  for (const entry of checkedRows(raw)) {
     const converted = convert(entry);
-    if (converted === undefined) stale.push(entry.path);
-    else entries.push(converted);
+    if (converted !== undefined) rows.entries.push(converted);
+    else {
+      rows.stale.push(entry.path);
+      if (entry.type === "directory" && !withinPathLimits(entry.path))
+        rows.overlong.push(entry.path);
+    }
+    const length = entry.path.length + (entry.type === "symlink" ? entry.link.length : 0);
+    await pacer.spend(ROW_COST_PER_CHARACTER * length);
   }
-  if (parseWorkspaceInspection(entries) === undefined) {
-    stale.push(...entries.filter((entry) => entry.type === "symlink").map((entry) => entry.path));
+  return rows;
+}
+
+/**
+ * Sorts an inspection's rows into entries and stale paths, yielding the event loop in between.
+ * `pacer` ends the work early by throwing at a yield.
+ */
+export async function classifyInspection(
+  raw: readonly InspectedEntry[],
+  pacer: WorkPacer,
+): Promise<ClassifiedInspection> {
+  if (!isArray(raw)) throw new SyncReject();
+  const { stale, overlong, ...converted } = await convertRows(raw, pacer);
+  let { entries } = converted;
+  // Each entry is valid by its conversion, which leaves only the tree they form.
+  if (!(await isWorkspaceTreePaced(entries, pacer.spend))) {
+    for (const { path, type } of entries) if (type === "symlink") stale.push(path);
     entries = entries.filter((entry) => entry.type !== "symlink");
-    if (parseWorkspaceInspection(entries) === undefined) throw new SyncReject();
+    if (!(await isWorkspaceTreePaced(entries, pacer.spend))) throw new SyncReject();
   }
-  validateStaleParents(entries, stale, raw);
-  stale.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  if (!SyncPlanResponseSchema.safeParse({ planId: "inspection", need: [], remove: stale }).success)
-    throw new SyncReject();
-  return { entries, stale };
+  await validateStaleParents(entries, stale, overlong, pacer);
+  return { entries: inspections.mark(entries), stale: await inByteOrder(stale, pacer) };
 }

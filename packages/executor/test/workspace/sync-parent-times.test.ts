@@ -91,7 +91,7 @@ async function applyOnce(
     initial,
     true,
   );
-  const plan = sync.plan("lease", active, desired);
+  const plan = await sync.plan("lease", active, desired);
   const reader = {
     read: (): Promise<{ entries: ArchiveEntry[]; bytes: number }> =>
       Promise.resolve({ entries: archive, bytes: 10 }),

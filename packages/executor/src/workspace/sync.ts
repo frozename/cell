@@ -1,8 +1,4 @@
-import {
-  type ManifestEntry,
-  parseWorkspaceInspection,
-  type SyncPlanResponse,
-} from "@cell/contract";
+import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
 import type {
   ArchiveEntry,
@@ -29,16 +25,17 @@ import { RunningInstall } from "./running-install.js";
 import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./sync-errors.js";
 import {
   canonicalArchive,
-  manifestInput,
   payloadBytes,
   type Plan,
   reject,
   validateArchive,
   validateDesiredManifest,
+  validateInspected,
   validateSupplied,
 } from "./sync-input.js";
 import { transferOwnedArchive } from "./tar-reader.js";
 import { maxArchiveWireBytes } from "./transfer-limits.js";
+import { planResponses } from "./validated.js";
 import { WorkPacer } from "./work-pacer.js";
 
 export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
@@ -61,6 +58,14 @@ export type {
 
 function byteOrder(left: ArchiveEntry, right: ArchiveEntry): number {
   return Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
+}
+
+/** What a plan is calculated from; it is issued only if none of it has changed since. */
+interface PlanBase {
+  readonly generation: number;
+  readonly snapshot: ManifestEntry[] | undefined;
+  readonly stale: readonly string[];
+  readonly needsInspection: boolean;
 }
 
 /**
@@ -171,54 +176,113 @@ export class WorkspaceSync {
     return this.needsInspection || this.snapshot === undefined;
   }
 
-  plan(
+  /**
+   * Plans the changes that make the workspace match `desired`. The event loop is yielded during
+   * the work, and an ended lease stops it at the next yield. An apply, an invalidation or another
+   * plan's inspection that comes in between makes this plan unavailable, so none is issued for a
+   * workspace that has moved on.
+   */
+  async plan(
     lease: string,
     leaseState: () => LeaseState,
     desired: ManifestEntry[],
     inspected?: ManifestEntry[],
     stale: readonly string[] = [],
-  ): SyncPlanResponse {
+  ): Promise<SyncPlanResponse> {
     this.checkLease(leaseState);
     try {
-      const manifest = validateDesiredManifest(desired);
-      const inspectedInput = inspected === undefined ? undefined : manifestInput(inspected);
+      const pacer = this.pacer(leaseState);
+      const start = this.planBase();
+      const manifest = await validateDesiredManifest(desired, pacer);
       this.checkLease(leaseState);
-      if (this.busy) throw new SyncUnavailable();
-      if (this.needsInspection || inspected !== undefined || this.snapshot === undefined) {
-        const actual = parseWorkspaceInspection(inspectedInput);
-        if (actual === undefined) reject();
-        this.snapshot = actual;
-        this.stale = [...stale];
-        this.needsInspection = false;
-      }
-      const id = this.nextId();
-      for (const [issued, expiry] of this.ids) {
-        if (this.now() >= expiry) this.ids.delete(issued);
-      }
-      if (this.ids.has(id)) reject();
-      let response: SyncPlanResponse;
-      try {
-        response = calculatePlan(this.snapshot, manifest, id, this.stale);
-      } catch {
-        return reject();
-      }
-      const expiry = this.checkLease(leaseState);
-      this.ids.set(id, expiry);
-      const content = planWithContent(response, manifest, this.content);
-      this.current?.pin?.release();
-      this.current = {
-        lease,
-        generation: this.generation,
-        response: content.response,
-        manifest,
-        supplied: content.supplied,
-        pin: content.pin,
-      };
-      return structuredClone(content.response);
+      this.checkBase(start);
+      const base = await this.inspectedBase(start, inspected, stale, pacer);
+      return await this.issue(lease, leaseState, manifest, base, pacer);
     } catch (error) {
       this.checkLease(leaseState);
       throw error;
     }
+  }
+
+  private planBase(): PlanBase {
+    const { generation, snapshot, stale, needsInspection } = this;
+    return { generation, snapshot, stale, needsInspection };
+  }
+
+  private checkBase(base: PlanBase): void {
+    if (
+      this.busy ||
+      this.generation !== base.generation ||
+      this.snapshot !== base.snapshot ||
+      this.needsInspection !== base.needsInspection
+    )
+      throw new SyncUnavailable();
+  }
+
+  /** Takes `inspected` as the snapshot, or requires a snapshot that needs no inspection. */
+  private async inspectedBase(
+    start: PlanBase,
+    inspected: ManifestEntry[] | undefined,
+    stale: readonly string[],
+    pacer: WorkPacer,
+  ): Promise<PlanBase & { readonly snapshot: ManifestEntry[] }> {
+    if (inspected === undefined) {
+      if (start.needsInspection || start.snapshot === undefined) reject();
+      return { ...start, snapshot: start.snapshot };
+    }
+    const snapshot = await validateInspected(inspected, pacer);
+    this.checkBase(start);
+    this.snapshot = snapshot;
+    this.stale = [...stale];
+    this.needsInspection = false;
+    return { ...this.planBase(), snapshot };
+  }
+
+  /** Calculates the plan, then checks and issues it in one step without a yield. */
+  private async issue(
+    lease: string,
+    leaseState: () => LeaseState,
+    manifest: ManifestEntry[],
+    base: PlanBase & { readonly snapshot: ManifestEntry[] },
+    pacer: WorkPacer,
+  ): Promise<SyncPlanResponse> {
+    const id = this.nextId();
+    this.checkId(id);
+    const response = await calculatePlan(base.snapshot, manifest, id, pacer, base.stale);
+    this.checkLease(leaseState);
+    const content = await planWithContent(response, manifest, this.content, pacer);
+    try {
+      const expiry = this.checkLease(leaseState);
+      this.checkBase(base);
+      this.checkId(id);
+      this.ids.set(id, expiry);
+    } catch (error) {
+      await content.pin?.releasePaced();
+      throw error;
+    }
+    const replaced = this.current?.pin;
+    this.current = {
+      lease,
+      generation: this.generation,
+      response: content.response,
+      manifest,
+      supplied: content.supplied,
+      pin: content.pin,
+    };
+    if (replaced !== undefined) {
+      await replaced.releasePaced();
+      this.checkLease(leaseState);
+    }
+    // A copy, so that the caller cannot change the plan that apply follows.
+    const { planId, need, remove } = content.response;
+    return planResponses.mark({ planId, need: [...need], remove: [...remove] });
+  }
+
+  private checkId(id: string): void {
+    for (const [issued, expiry] of this.ids) {
+      if (this.now() >= expiry) this.ids.delete(issued);
+    }
+    if (this.ids.has(id)) reject();
   }
 
   invalidate(lease: string): void {
@@ -348,8 +412,8 @@ export class WorkspaceSync {
     }
   }
 
-  /** Validation yields the event loop, and an ended lease stops it at the next yield. */
-  private pacer(leaseState: () => LeaseState, signal: AbortSignal): WorkPacer {
+  /** The work yields the event loop, and an ended lease stops it at the next yield. */
+  private pacer(leaseState: () => LeaseState, signal?: AbortSignal): WorkPacer {
     return new WorkPacer(() => {
       this.checkLease(leaseState, signal);
     });

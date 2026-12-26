@@ -31,14 +31,14 @@ function create(): WorkspaceSync {
 }
 
 // Kills: reporting a plan that was never issued, was issued to another lease, or has been replaced as available.
-test("hasPlan matches only the current plan issued to the same lease", () => {
+test("hasPlan matches only the current plan issued to the same lease", async () => {
   const sync = create();
   expect(sync.hasPlan("lease", "plan1")).toBe(false);
-  const first = sync.plan("lease", active, [file]);
+  const first = await sync.plan("lease", active, [file]);
   expect(sync.hasPlan("lease", first.planId)).toBe(true);
   expect(sync.hasPlan("other", first.planId)).toBe(false);
   expect(sync.hasPlan("lease", "plan-unknown")).toBe(false);
-  const second = sync.plan("lease", active, [file]);
+  const second = await sync.plan("lease", active, [file]);
   expect(sync.hasPlan("lease", second.planId)).toBe(true);
   expect(sync.hasPlan("lease", first.planId)).toBe(false);
 });
@@ -49,10 +49,10 @@ test("hasPlan is false once the plan is consumed or the workspace is invalidated
   const source: ArchiveReader = {
     read: () => Promise.resolve({ entries: [], bytes: 0 }),
   };
-  const consumed = sync.plan("lease", active, []);
+  const consumed = await sync.plan("lease", active, []);
   await sync.apply("lease", active, new AbortController().signal, consumed.planId, 0, source);
   expect(sync.hasPlan("lease", consumed.planId)).toBe(false);
-  const stale = sync.plan("lease", active, []);
+  const stale = await sync.plan("lease", active, []);
   sync.invalidate("lease");
   expect(sync.hasPlan("lease", stale.planId)).toBe(false);
 });

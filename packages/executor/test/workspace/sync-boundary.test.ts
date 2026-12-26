@@ -87,7 +87,7 @@ function planSync(
   query: () => LeaseState,
   desired: ManifestEntry[],
   inspected?: ManifestEntry[],
-): SyncPlanResponse {
+): Promise<SyncPlanResponse> {
   let queries = leaseQueries.get(sync);
   if (queries === undefined) {
     queries = new Map();
@@ -110,7 +110,7 @@ function applySync(
 }
 
 // Kills: invoking accessors or caller-owned array methods during canonicalization.
-test("rejects hostile arrays and accessors", () => {
+test("rejects hostile arrays and accessors", async () => {
   const { sync, calls } = fixture();
   let reads = 0;
   const desired = [
@@ -122,9 +122,11 @@ test("rejects hostile arrays and accessors", () => {
       },
     },
   ];
-  expect(() =>
-    planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), desired),
-  ).toThrow(SyncReject);
+  expect(
+    await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), desired).catch(
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncReject);
   expect(reads).toBe(0);
   expect(calls).toEqual([]);
 });
@@ -138,21 +140,27 @@ test("maps throwing array accessors to reject", async () => {
       throw new Error("hostile");
     },
   });
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   expect(await failure(applySync(sync, "lease", plan.planId, 10, reader(entries)))).toBeInstanceOf(
     SyncReject,
   );
 });
 
 // Kills: stripping unknown fields or synthesizing a missing required symlink mode.
-test("preserves strict manifest schema fields", () => {
+test("preserves strict manifest schema fields", async () => {
   const { sync } = fixture();
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  expect(() => planSync(sync, "lease", query, [{ ...file, link: "a" } as ManifestEntry])).toThrow(
-    SyncReject,
-  );
+  expect(
+    await planSync(sync, "lease", query, [{ ...file, link: "a" } as ManifestEntry]).catch(
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncReject);
   const missing = { path: "link", type: "symlink", link: "a", size: 0, mtime: 1000 };
-  expect(() => planSync(sync, "lease", query, [missing as ManifestEntry])).toThrow(SyncReject);
+  expect(
+    await planSync(sync, "lease", query, [missing as ManifestEntry]).catch(
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(SyncReject);
 });
 
 // Kills: retaining caller-owned archive data across removal.
@@ -175,7 +183,7 @@ test("a public caller mutating submitted bytes cannot change what is installed",
     () => Promise.resolve({ commit: () => true }),
   );
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  const plan = planSync(sync, "lease", query, [file]);
+  const plan = await planSync(sync, "lease", query, [file]);
   await applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, data: source }]));
   expect(installed).toBe(97);
 });
@@ -188,7 +196,7 @@ test("copies multi-MiB byte arrays without enumerating their keys", async () => 
   const size = source.length;
   const sha256 = createHash("sha256").update(source).digest("hex");
   const { sync, calls } = fixture();
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
     { ...file, size, sha256 },
   ]);
   const started = performance.now();
@@ -219,7 +227,7 @@ test("copies only indexed byte data without invoking expandos", async () => {
     },
   });
   const { sync, calls } = fixture();
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   expect(
     await applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, data: source }])),
   ).toEqual({
@@ -235,7 +243,10 @@ test("rejects archive entries out of plan order before mutation", async () => {
   const { sync, calls } = fixture();
   const dir: ManifestEntry = { path: "dir", type: "directory", size: 0, mtime: 1000, mode: 0o755 };
   const child = { ...file, path: "dir/a" };
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [child, dir]);
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
+    child,
+    dir,
+  ]);
   expect(plan.need).toEqual(["dir", "dir/a"]);
   const parent: ArchiveEntry = { ...dir, mtime: "1", data: new Uint8Array(), sparse: false };
   expect(
@@ -258,7 +269,7 @@ test("reads unknown plans and enforces expanded size first", async () => {
   };
   expect(await failure(applySync(sync, "lease", "unknown", 10, source))).toBeInstanceOf(SyncReject);
   expect(reads).toBe(1);
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [file]);
   expect(
     await failure(
       applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, size: 536870913 }])),
@@ -290,7 +301,7 @@ test("accepts exact limits and rejects one over", async () => {
       () => remaining,
     );
     const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-    const plan = planSync(sync, "lease", query, [file]);
+    const plan = await planSync(sync, "lease", query, [file]);
     const result = await failure(
       applySync(sync, "lease", plan.planId, request, reader([{ ...entry, size }], archive)),
     );
@@ -324,7 +335,7 @@ test("samples conflict after the body and enforces quota first", async () => {
     () => Promise.resolve({ commit: () => true }),
   );
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  const plan = planSync(sync, "lease", query, [file]);
+  const plan = await planSync(sync, "lease", query, [file]);
   const first = applySync(sync, "lease", plan.planId, 10, reader([entry]));
   await inRemoval;
   expect(
@@ -351,7 +362,7 @@ test("rejects typed array subclasses", async () => {
   class Evil extends Uint8Array {}
   const { sync, calls } = fixture();
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  const plan = sync.plan("lease", query, [file]);
+  const plan = await sync.plan("lease", query, [file]);
   expect(
     await failure(
       sync.apply(
@@ -368,7 +379,7 @@ test("rejects typed array subclasses", async () => {
 });
 
 // Kills: looking up Object.hasOwn after reading an untrusted manifest accessor.
-test("captures own-property checks before reading manifest accessors", () => {
+test("captures own-property checks before reading manifest accessors", async () => {
   const { sync } = fixture();
   const original = Object.hasOwn;
   const link = {
@@ -382,9 +393,11 @@ test("captures own-property checks before reading manifest accessors", () => {
     mtime: 1000,
   };
   try {
-    expect(() =>
-      sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [link as ManifestEntry]),
-    ).toThrow(SyncReject);
+    expect(
+      await sync
+        .plan("lease", () => ({ state: "active", expiresAt: 100 }), [link as ManifestEntry])
+        .catch((error: unknown) => error),
+    ).toBeInstanceOf(SyncReject);
   } finally {
     Object.hasOwn = original;
   }
@@ -400,7 +413,9 @@ test("rejects a directory carrying nonzero payload", async () => {
     mtime: 1000,
     mode: 0o644,
   };
-  const plan = planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [directory]);
+  const plan = await planSync(sync, "lease", () => ({ state: "active", expiresAt: 100 }), [
+    directory,
+  ]);
   expect(
     await failure(
       applySync(sync, "lease", plan.planId, 10, reader([{ ...entry, type: "directory" }])),

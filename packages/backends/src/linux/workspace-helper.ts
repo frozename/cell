@@ -569,7 +569,7 @@ async function revalidateAdoptAction(
   if (await publishPending(fs, path, key)) return batchExit.pending;
   const rows = await walkedRows(fs, `${path}/${from}`, inspect);
   await Bun.write(Bun.stdout, rows);
-  const verdict = revalidationVerdict(Buffer.from(rows), [], managedViews);
+  const verdict = await revalidationVerdict(Buffer.from(rows), [], managedViews);
   if (verdict.verdict === "tainted" || verdict.verdict === "unproven") return batchExit.refused;
   try {
     await workspaceMoveAction(fs, parentFd, path, "adopt-tree", [from, to], command);

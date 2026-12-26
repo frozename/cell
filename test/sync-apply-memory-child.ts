@@ -78,7 +78,7 @@ const sync = new WorkspaceSync(
   true,
 );
 const leaseState = (): LeaseState => ({ state: "active", expiresAt: 100 });
-const plan = sync.plan("lease", leaseState, [manifest]);
+const plan = await sync.plan("lease", leaseState, [manifest]);
 
 Bun.gc(true);
 const baseline = process.memoryUsage().rss;

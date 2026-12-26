@@ -15,6 +15,7 @@ import {
   runCachedCheck,
   type ShadowOutcome,
   type StructuredExecResult,
+  WorkPacer,
   type WorkspaceApplier,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
@@ -38,7 +39,7 @@ const synced = {
   sha256: "b".repeat(64),
 } as const satisfies InspectedEntry;
 const workspace: readonly InspectedEntry[] = [synced];
-const tree = deriveInputTreeDigest(workspace) ?? "";
+const tree = (await deriveInputTreeDigest(workspace, new WorkPacer(() => undefined))) ?? "";
 
 interface Child {
   readonly stdout?: string;

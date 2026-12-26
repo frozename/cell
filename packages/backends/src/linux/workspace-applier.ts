@@ -1,6 +1,6 @@
 import type { PrepareWorkspacePublication, WorkspaceApplier } from "@cell/executor";
 
-import { SyncLeaseInvalid, SyncUnavailable } from "@cell/executor";
+import { SyncLeaseInvalid, SyncUnavailable, WorkPacer } from "@cell/executor";
 import { dirname } from "node:path";
 
 import type { HelperLauncher } from "./helper-launcher.js";
@@ -149,8 +149,13 @@ function isolatedInspect(
     // exec, and the runtime fences plans against changes to the workspace generation.
     return await gate.apply(leaseId, signal, async (active) => {
       const request = command(helperArguments(controls.launcher, "inspect", workspace, leaseId));
+      const pacer = new WorkPacer(() => {
+        checkWorkspaceLease(active);
+      });
       const input =
-        wanted === undefined ? request : { ...request, stdin: encodeWantedFiles(wanted) };
+        wanted === undefined
+          ? request
+          : { ...request, stdin: await encodeWantedFiles(wanted, pacer) };
       return await runWorkspaceInspection(input, run, inspectionTimeoutMs, active);
     });
   };

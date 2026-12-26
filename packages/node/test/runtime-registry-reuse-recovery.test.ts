@@ -4,7 +4,7 @@ import type {
   WorkspaceStorageBudget,
 } from "@cell/executor";
 
-import { revalidateWorkspaceTree } from "@cell/executor";
+import { revalidateWorkspaceTree, WorkPacer } from "@cell/executor";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
@@ -46,9 +46,15 @@ test("a synced donor is adopted clean through the real end and acquire path", as
   await ready(f.service, donor);
   await release(f, donor.leaseId);
   // The real verdict lattice over an empty disk tree; only the stored hint varies.
-  f.controls.revalidate = (request): Promise<WorkspaceRevalidation> =>
-    Promise.resolve(
-      revalidateWorkspaceTree([], request.manifest, request.managedViews, () => false),
+  f.controls.revalidate = async (request): Promise<WorkspaceRevalidation> =>
+    await Promise.resolve(
+      await revalidateWorkspaceTree(
+        [],
+        request.manifest,
+        request.managedViews,
+        () => false,
+        new WorkPacer(() => undefined),
+      ),
     );
   const grant = await lease(f.service, f, shared());
   expect(f.controls.adoptions).toEqual([[donor.leaseId, grant.leaseId]]);
@@ -70,10 +76,16 @@ test("a donor that ran an exec after its sync is still adopted against its last 
   await release(f, donor.leaseId);
   expect(workspaceRow(f.path, donor.leaseId)).toMatchObject({ manifest: "[]", ready: 0 });
   const seen: unknown[] = [];
-  f.controls.revalidate = (request): Promise<WorkspaceRevalidation> => {
+  f.controls.revalidate = async (request): Promise<WorkspaceRevalidation> => {
     seen.push(request.manifest);
-    return Promise.resolve(
-      revalidateWorkspaceTree([], request.manifest, request.managedViews, () => false),
+    return await Promise.resolve(
+      await revalidateWorkspaceTree(
+        [],
+        request.manifest,
+        request.managedViews,
+        () => false,
+        new WorkPacer(() => undefined),
+      ),
     );
   };
   const grant = await lease(f.service, f, shared());

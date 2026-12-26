@@ -46,6 +46,7 @@ import {
   WorkspaceSync,
 } from "../workspace/sync.js";
 import { ownedEntriesReader } from "../workspace/tar-reader.js";
+import { WorkPacer } from "../workspace/work-pacer.js";
 import { gitRefusal, gitWorkspace, permitsGitIn } from "./git-in.js";
 
 type Termination = Exclude<LeaseState["state"], "active">;
@@ -480,9 +481,12 @@ export class LeaseRuntime {
     const required = sync.requiresInspection();
     const previous = this.inspectedWanted;
     if (!required && previous === undefined)
-      return sync.plan(this.options.leaseId, this.leaseState, manifest);
+      return await sync.plan(this.options.leaseId, this.leaseState, manifest);
     if (applier.inspect === undefined) throw new SyncUnavailable();
-    const desired = validateDesiredManifest(manifest);
+    const pacer = new WorkPacer(() => {
+      if (this.leaseError() !== undefined) throw new SyncLeaseInvalid();
+    });
+    const desired = await validateDesiredManifest(manifest, pacer);
     const wanted = desired.flatMap(({ type, path, size }) =>
       type === "file" ? [{ path, size }] : [],
     );
@@ -491,13 +495,14 @@ export class LeaseRuntime {
       previous?.size === wanted.length &&
       wanted.every(({ path, size }) => previous.get(path) === size)
     )
-      return sync.plan(this.options.leaseId, this.leaseState, desired);
-    const { entries, stale } = classifyInspection(
+      return await sync.plan(this.options.leaseId, this.leaseState, desired);
+    const { entries, stale } = await classifyInspection(
       await applier.inspect(this.lifetime.signal, wanted),
+      pacer,
     );
     // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
     this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
-    return sync.plan(this.options.leaseId, this.leaseState, desired, entries, stale);
+    return await sync.plan(this.options.leaseId, this.leaseState, desired, entries, stale);
   }
 
   syncApply(input: LeaseRuntimeSyncApplyInput): Promise<LeaseRuntimeResult<SyncApplyResponse>> {

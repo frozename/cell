@@ -87,9 +87,11 @@ test("rejects non-decoded values without invoking the applier", async () => {
   const custom = Object.assign(Object.create({ inherited: true }) as object, file) as ManifestEntry;
   for (const value of [badManifest, custom]) {
     const { sync, calls } = fixture();
-    expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [value])).toThrow(
-      SyncReject,
-    );
+    expect(
+      await sync
+        .plan("lease", () => ({ state: "active", expiresAt: 100 }), [value])
+        .catch((error: unknown) => error),
+    ).toBeInstanceOf(SyncReject);
     expect(calls).toEqual([]);
   }
   const originalFrom = Object.getOwnPropertyDescriptor(Buffer, "from");
@@ -105,7 +107,7 @@ test("rejects non-decoded values without invoking the applier", async () => {
     for (const value of [poisoned, { ...entry, data: new Bytes([97]) }]) {
       const { sync, calls } = fixture();
       const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-      const plan = sync.plan("lease", query, [file]);
+      const plan = await sync.plan("lease", query, [file]);
       expect(
         await failure(
           sync.apply(
@@ -138,11 +140,13 @@ test("rejects malformed symlink modes in manifests and archives", async () => {
   for (const mode of ["bad", undefined, -1, 0.5, NaN, 0o1000, 0o4777]) {
     const { sync, calls } = fixture();
     const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-    expect(() => sync.plan("lease", query, [{ ...link, mode } as ManifestEntry])).toThrow(
-      SyncReject,
-    );
+    expect(
+      await sync
+        .plan("lease", query, [{ ...link, mode } as ManifestEntry])
+        .catch((error: unknown) => error),
+    ).toBeInstanceOf(SyncReject);
     if (typeof mode === "number" && mode > 0o777) continue;
-    const plan = sync.plan("lease", query, [link]);
+    const plan = await sync.plan("lease", query, [link]);
     const upload = {
       ...entry,
       path: "link",
@@ -173,7 +177,7 @@ test("rejects nonzero symlink payload", async () => {
     mtime: 1000,
     mode: 0,
   };
-  const plan = sync.plan("lease", query, [link]);
+  const plan = await sync.plan("lease", query, [link]);
   expect(
     await failure(
       sync.apply(
@@ -200,7 +204,7 @@ test("rejects a directory payload with zero declared size", async () => {
     mtime: 1000,
     mode: 0o644,
   };
-  const plan = sync.plan("lease", query, [directory]);
+  const plan = await sync.plan("lease", query, [directory]);
   const upload: ArchiveEntry = { ...entry, path: "dir", type: "directory", size: 0 };
   expect(
     await failure(
@@ -211,14 +215,16 @@ test("rejects a directory payload with zero declared size", async () => {
 });
 
 // Kills: returning a validation rejection after the lease expires during validation.
-test("lease termination takes precedence over an invalid manifest", () => {
+test("lease termination takes precedence over an invalid manifest", async () => {
   let checks = 0;
   const { sync } = fixture();
   const query = (): LeaseState => ({
     state: ++checks === 1 ? "active" : "released",
     expiresAt: 100,
   });
-  expect(() => sync.plan("lease", query, [{ ...file, size: -1 }])).toThrow(SyncLeaseInvalid);
+  expect(
+    await sync.plan("lease", query, [{ ...file, size: -1 }]).catch((error: unknown) => error),
+  ).toBeInstanceOf(SyncLeaseInvalid);
 });
 
 // Kills: staging publication without checking the lease after installation.
@@ -241,7 +247,7 @@ test("does not stage publication when installation releases the lease", async ()
     },
   );
   const query = (): LeaseState => ({ state: active ? "active" : "released", expiresAt: 100 });
-  const plan = sync.plan("lease", query, [file]);
+  const plan = await sync.plan("lease", query, [file]);
   expect(
     await failure(
       sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([entry])),
@@ -267,14 +273,14 @@ test("publishes and retains the full manifest", async () => {
     },
   );
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  const plan = sync.plan("lease", query, [file]);
+  const plan = await sync.plan("lease", query, [file]);
   await sync.apply("lease", query, new AbortController().signal, plan.planId, 10, reader([entry]));
   expect(published).toEqual([file]);
-  expect(sync.plan("lease", query, [file]).need).toEqual([]);
+  expect((await sync.plan("lease", query, [file])).need).toEqual([]);
 });
 
 // Kills: omitting the lease check after plan calculation.
-test("checks lease after calculating a plan", () => {
+test("checks lease after calculating a plan", async () => {
   let now = 0;
   const sync = new WorkspaceSync(
     () => now,
@@ -288,9 +294,11 @@ test("checks lease after calculating a plan", () => {
     },
     (): Promise<{ commit(): boolean }> => Promise.resolve({ commit: () => true }),
   );
-  expect(() => sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file])).toThrow(
-    SyncLeaseInvalid,
-  );
+  expect(
+    await sync
+      .plan("lease", () => ({ state: "active", expiresAt: 100 }), [file])
+      .catch((error: unknown) => error),
+  ).toBeInstanceOf(SyncLeaseInvalid);
 });
 
 // Kills: omitting the lease check after archive validation or after removal.
@@ -314,7 +322,7 @@ test("checks lease at each mutation boundary", async () => {
       },
       (): Promise<{ commit(): boolean }> => Promise.resolve({ commit: () => true }),
     );
-    const plan = sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
+    const plan = await sync.plan("lease", () => ({ state: "active", expiresAt: 100 }), [file]);
     const query = (): LeaseState => ({
       state: ++checks >= expiredCheck ? "released" : "active",
       expiresAt: 100,
@@ -346,11 +354,11 @@ test("releases consumed and expired plan identifiers", async () => {
   expect(ids).toBeInstanceOf(Map);
   if (!(ids instanceof Map)) throw new Error("Missing plan identifiers");
   const query = (): LeaseState => ({ state: "active", expiresAt: now + 100 });
-  const first = sync.plan("lease", query, [file]);
+  const first = await sync.plan("lease", query, [file]);
   await sync.apply("lease", query, new AbortController().signal, first.planId, 10, reader([entry]));
   expect(ids.has(first.planId)).toBe(false);
-  const second = sync.plan("lease", query, [file]);
+  const second = await sync.plan("lease", query, [file]);
   now = 101;
-  sync.plan("lease", query, [file]);
+  await sync.plan("lease", query, [file]);
   expect(ids.has(second.planId)).toBe(false);
 });

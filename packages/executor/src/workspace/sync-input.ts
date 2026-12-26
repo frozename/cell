@@ -1,18 +1,18 @@
 import {
   hasNoCredentialContentPaced,
   type ManifestEntry,
-  SyncPlanRequestSchema,
   type SyncPlanResponse,
 } from "@cell/contract";
 import { createHash } from "node:crypto";
 
-import type { ContentPin } from "./content.js";
+import type { PlanPin } from "./content.js";
 import type { ArchiveEntry } from "./sync-types.js";
 import type { WorkPacer } from "./work-pacer.js";
 
 import { paxMilliseconds } from "./mtime.js";
 import { SyncQuota, SyncReject } from "./sync-errors.js";
 import { maxEntryPayloadBytes } from "./transfer-limits.js";
+import { inspections, manifests } from "./validated.js";
 
 export interface Plan {
   lease: string;
@@ -21,7 +21,7 @@ export interface Plan {
   manifest: ManifestEntry[];
   /** Files the node supplies from the client's content store; absent when the store is off. */
   supplied?: readonly Extract<ManifestEntry, { type: "file" }>[];
-  pin?: ContentPin | undefined;
+  pin?: PlanPin | undefined;
 }
 
 export function reject(): never {
@@ -158,7 +158,8 @@ function copyBytes(value: object): Uint8Array {
   return result;
 }
 
-function copyObject(value: object, array: boolean): unknown {
+/** Copies one own property per step. */
+function* copySteps(value: object, array: boolean): Generator<undefined, unknown, undefined> {
   const result: unknown[] | Record<string, unknown> = array ? [] : {};
   for (const key of ownKeys(value)) {
     const descriptor = dataDescriptor(value, key);
@@ -169,9 +170,17 @@ function copyObject(value: object, array: boolean): unknown {
       writable: true,
       configurable: true,
     });
+    yield;
   }
   if (array) (result as unknown[]).length = (value as unknown[]).length;
   return result;
+}
+
+function copyObject(value: object, array: boolean): unknown {
+  const steps = copySteps(value, array);
+  let step = steps.next();
+  while (step.done !== true) step = steps.next();
+  return step.value;
 }
 
 function copyInput(value: unknown): unknown {
@@ -186,39 +195,72 @@ function copyInput(value: unknown): unknown {
   return copyObject(value, array);
 }
 
-function canonicalInput(value: unknown): unknown {
+function orReject<T>(copy: () => T): T {
   try {
-    return copyInput(value);
+    return copy();
   } catch {
     return reject();
   }
 }
 
-export function manifestInput(value: unknown): unknown {
-  const copy = canonicalInput(value);
-  if (arrayIsArray(copy)) {
-    for (const item of copy as unknown[]) {
-      if (
-        typeof item === "object" &&
-        item !== null &&
-        "type" in item &&
-        item.type === "symlink" &&
-        hasOwn(item, "mode")
-      ) {
-        const mode: unknown = Reflect.get(item, "mode");
-        if (!Number.isInteger(mode) || typeof mode !== "number" || mode < 0 || mode > 0o777)
-          reject();
-        defineProperty(item, "mode", { value: 0 });
-      }
-    }
+function canonicalInput(value: unknown): unknown {
+  return orReject(() => copyInput(value));
+}
+
+function ignoreLinkMode(item: unknown): void {
+  if (
+    typeof item !== "object" ||
+    item === null ||
+    !("type" in item) ||
+    item.type !== "symlink" ||
+    !hasOwn(item, "mode")
+  )
+    return;
+  const mode: unknown = Reflect.get(item, "mode");
+  if (!Number.isInteger(mode) || typeof mode !== "number" || mode < 0 || mode > 0o777) reject();
+  defineProperty(item, "mode", { value: 0 });
+}
+
+/**
+ * A copy of a caller's entries that the caller can no longer reach. The event loop is yielded
+ * between entries, and each is copied whole between two yields.
+ */
+async function entriesInput(value: unknown, pacer: WorkPacer): Promise<unknown> {
+  if (!arrayIsArray(value) || getPrototypeOf(value) !== Array.prototype) return reject();
+  const steps = orReject(() => copySteps(value, true));
+  let step = orReject(() => steps.next());
+  while (step.done !== true) {
+    await pacer.spend(0);
+    step = orReject(() => steps.next());
+  }
+  const copy = step.value as unknown[];
+  for (const item of copy) {
+    ignoreLinkMode(item);
+    await pacer.spend(0);
   }
   return copy;
 }
 
-export function validateDesiredManifest(value: unknown): ManifestEntry[] {
-  const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest: manifestInput(value) });
-  if (!parsed.success) return reject();
-  return parsed.data.manifest;
+/** `pacer` ends the validation early by throwing at a yield. */
+export async function validateDesiredManifest(
+  value: unknown,
+  pacer: WorkPacer,
+): Promise<ManifestEntry[]> {
+  const known = manifests.known(value);
+  if (known === undefined)
+    return (await manifests.parse(await entriesInput(value, pacer), pacer)) ?? reject();
+  if (!known.some(({ type, mode }) => type === "symlink" && mode !== 0)) return known;
+  return manifests.mark(
+    known.map((entry) => (entry.type === "symlink" ? { ...entry, mode: 0 } : entry)),
+  );
+}
+
+export async function validateInspected(
+  value: unknown,
+  pacer: WorkPacer,
+): Promise<ManifestEntry[]> {
+  const input = inspections.known(value) ?? (await entriesInput(value, pacer));
+  return (await inspections.parse(input, pacer)) ?? reject();
 }
 
 export function canonicalArchive(value: unknown): { bytes: number; entries: ArchiveEntry[] } {

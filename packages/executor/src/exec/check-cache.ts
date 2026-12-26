@@ -6,6 +6,9 @@ import type { InspectedEntry } from "../workspace/inspection.js";
 import type { RevalidationRow } from "../workspace/revalidation.js";
 import type { ExecOptions, StructuredExecResult } from "./types.js";
 
+import { SyncLeaseInvalid } from "../workspace/sync-errors.js";
+import { checkedInspection, isCheckedInspection } from "../workspace/validated.js";
+import { WorkPacer } from "../workspace/work-pacer.js";
 import {
   type ActionDependencyView,
   type ActionToolchain,
@@ -227,9 +230,10 @@ function mountpoints(
 }
 
 function ordinary(rows: readonly RevalidationRow[]): InspectedEntry[] {
-  return rows.filter(
+  const entries = rows.filter(
     (row): row is InspectedEntry => row.type !== "protected" && row.type !== "hardlink",
   );
+  return isCheckedInspection(rows) ? checkedInspection(entries) : entries;
 }
 
 // The tree is inspected at check time, not taken from the last sync: an earlier exec in the lease,
@@ -244,7 +248,11 @@ async function inputTreeDigest(
   try {
     const rows = await applier.inspectComplete(options.signal);
     const mounts = mountpoints(rows, dependencies);
-    return mounts === undefined ? undefined : deriveInputTreeDigest(ordinary(rows), mounts);
+    if (mounts === undefined) return undefined;
+    const pacer = new WorkPacer(() => {
+      if (options.signal.aborted) throw new SyncLeaseInvalid();
+    });
+    return await deriveInputTreeDigest(ordinary(rows), pacer, mounts);
   } catch {
     return undefined;
   }

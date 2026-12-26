@@ -3,6 +3,9 @@ import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 import type { ArchiveEntry, ContentSource, SuppliedContent } from "./sync-types.js";
 
 import { paxTime } from "./parent-times.js";
+import { inByteOrder } from "./path-order.js";
+import { entriesByPath } from "./plan.js";
+import { WorkPacer } from "./work-pacer.js";
 
 /** A blob named by its SHA-256 digest (64 lowercase hex characters) and its exact byte length. */
 export interface ContentBlob {
@@ -45,7 +48,10 @@ export interface ContentHold {
  * consult another client's blobs, so what it reports holding reveals nothing about anyone else.
  */
 export interface WorkspaceContentStore {
-  /** Find which of the blobs this client's store holds and pin them, in one atomic step. */
+  /**
+   * Find which of the blobs this client's store holds and pin them, in one atomic step. A plan
+   * with many files calls it for one batch after another and holds every pin it returned.
+   */
   pin(blobs: readonly ContentBlob[]): ContentPin;
   /**
    * Offer validated uploaded bytes. The store recomputes each digest and refuses a mismatch. The
@@ -72,7 +78,7 @@ export interface ContentPlan {
   readonly response: SyncPlanResponse;
   /** Planned files the node supplies from the store instead of the archive, by path order. */
   readonly supplied: readonly FileEntry[];
-  readonly pin: ContentPin | undefined;
+  readonly pin: PlanPin | undefined;
 }
 
 function storable(entry: ManifestEntry | undefined): entry is FileEntry {
@@ -89,30 +95,106 @@ export function manifestBlobs(manifest: readonly ManifestEntry[]): ContentBlob[]
   return blobsOf(manifest.filter(storable));
 }
 
+/** Blobs asked for in one call to the store, which answers it in one synchronous step. */
+const PIN_BATCH = 1024;
+/** What pinning or releasing one blob costs, so that every full batch ends in a yield. */
+const PIN_COST = 1024;
+
+/** What one plan holds in the store: a pin for each batch, used as one. */
+export class PlanPin implements ContentPin {
+  readonly held = new Set<string>();
+  private readonly pins: ContentPin[] = [];
+  private readonly pinOf = new Map<string, ContentPin>();
+
+  add(pin: ContentPin): void {
+    this.pins.push(pin);
+    for (const sha256 of pin.held) {
+      this.held.add(sha256);
+      this.pinOf.set(sha256, pin);
+    }
+  }
+
+  async read(sha256: string): Promise<Uint8Array> {
+    const pin = this.pinOf.get(sha256);
+    if (pin === undefined) throw new Error("Blob is not pinned");
+    return await pin.read(sha256);
+  }
+
+  source(sha256: string): string | undefined {
+    return this.pinOf.get(sha256)?.source?.(sha256);
+  }
+
+  release(): void {
+    for (const pin of this.pins) pin.release();
+  }
+
+  /** Releases everything, yielding the event loop between batches. */
+  async releasePaced(): Promise<void> {
+    const pacer = new WorkPacer(() => undefined);
+    for (const pin of this.pins) {
+      pin.release();
+      await pacer.spend(PIN_BATCH * PIN_COST);
+    }
+  }
+}
+
+/** Pins what the store holds; undefined when the store fails. A throw leaves nothing pinned. */
+async function pinHeld(
+  store: WorkspaceContentStore,
+  files: readonly FileEntry[],
+  pacer: WorkPacer,
+): Promise<PlanPin | undefined> {
+  const byDigest = new Map<string, ContentBlob>();
+  for (const { sha256, size } of files) {
+    byDigest.set(sha256, { sha256, size });
+    await pacer.spend(0);
+  }
+  // Neighbouring digests are neighbours in a store's index too, which keeps a batch cheap.
+  const digests = await inByteOrder(byDigest.keys(), pacer);
+  const pinned = new PlanPin();
+  for (let start = 0; start < digests.length; start += PIN_BATCH) {
+    const batch = digests.slice(start, start + PIN_BATCH).flatMap((digest) => {
+      const blob = byDigest.get(digest);
+      return blob === undefined ? [] : [blob];
+    });
+    try {
+      pinned.add(store.pin(batch));
+    } catch {
+      await pinned.releasePaced();
+      return undefined;
+    }
+    try {
+      await pacer.spend(batch.length * PIN_COST);
+    } catch (error) {
+      await pinned.releasePaced();
+      throw error;
+    }
+  }
+  return pinned;
+}
+
 /**
  * FindMissing planning: a needed file whose digest this client's store already holds leaves
  * `need` and is supplied by the node, so the client uploads only the absent digests. Without a
- * store the response is returned as is. A store failure only costs the saving.
+ * store the response is returned as is. A store failure only costs the saving. The event loop is
+ * yielded between batches, and a throw at a yield leaves nothing pinned.
  */
-export function planWithContent(
+export async function planWithContent(
   response: SyncPlanResponse,
   manifest: readonly ManifestEntry[],
   store: WorkspaceContentStore | undefined,
-): ContentPlan {
+  pacer: WorkPacer,
+): Promise<ContentPlan> {
   const unchanged = { response, supplied: [], pin: undefined };
   if (store === undefined) return unchanged;
-  const planned = new Map(manifest.map((entry) => [entry.path, entry]));
+  const planned = await entriesByPath(manifest, pacer);
   const candidates = response.need.map((path) => planned.get(path)).filter(storable);
   if (candidates.length === 0) return unchanged;
-  let pin: ContentPin;
-  try {
-    pin = store.pin(blobsOf(candidates));
-  } catch {
-    return unchanged;
-  }
+  const pin = await pinHeld(store, candidates, pacer);
+  if (pin === undefined) return unchanged;
   const supplied = candidates.filter(({ sha256 }) => pin.held.has(sha256));
   if (supplied.length === 0) {
-    pin.release();
+    await pin.releasePaced();
     return unchanged;
   }
   const omitted = new Set(supplied.map(({ path }) => path));

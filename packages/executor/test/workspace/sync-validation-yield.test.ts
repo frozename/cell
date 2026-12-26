@@ -10,6 +10,8 @@ import {
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
+import { turnsDuring } from "./turns.js";
+
 const MIB = 1024 * 1024;
 
 /** Names in the byte order the plan asks for them in. */
@@ -22,7 +24,7 @@ interface Fixture {
   readonly sync: WorkspaceSync;
 }
 
-function fixture(contents: readonly Uint8Array[], planned = contents): Fixture {
+async function fixture(contents: readonly Uint8Array[], planned = contents): Promise<Fixture> {
   const installs: string[][] = [];
   const state: LeaseState = { state: "active", expiresAt: 100 };
   const sync = new WorkspaceSync(
@@ -56,34 +58,12 @@ function fixture(contents: readonly Uint8Array[], planned = contents): Fixture {
     data,
     sparse: false,
   }));
-  sync.plan("lease", () => state, manifest);
+  await sync.plan("lease", () => state, manifest);
   const apply = (): Promise<unknown> =>
     sync.apply("lease", () => state, new AbortController().signal, "plan", 0, {
       read: () => Promise.resolve({ bytes: 0, entries }),
     });
   return { state, installs, apply, sync };
-}
-
-/** Runs `work` while counting the event loop turns other work gets; `turn` sees each count. */
-async function turnsDuring(
-  work: () => Promise<unknown>,
-  turn: (count: number) => void = () => undefined,
-): Promise<{ outcome: unknown; turns: number }> {
-  let turns = 0;
-  let running = true;
-  const next = (): void => {
-    if (!running) return;
-    turns += 1;
-    turn(turns);
-    setImmediate(next);
-  };
-  setImmediate(next);
-  const outcome = await work().then(
-    () => "applied",
-    (error: unknown) => error,
-  );
-  running = false;
-  return { outcome, turns };
 }
 
 // Kills: hashing or scanning an archive in one synchronous pass, for one large file or for many
@@ -92,9 +72,9 @@ test.each([
   ["one large file", [new Uint8Array(8 * MIB).fill(45)]],
   ["many small files", Array.from({ length: 4096 }, (_, index) => Uint8Array.of(index & 255, 1))],
 ])("validating %s lets other work run throughout", async (_name, contents) => {
-  const f = fixture(contents);
+  const f = await fixture(contents);
   const { outcome, turns } = await turnsDuring(f.apply);
-  expect(outcome).toBe("applied");
+  expect(outcome).toMatchObject({ applied: contents.length });
   expect(f.installs).toHaveLength(1);
   expect(turns).toBeGreaterThanOrEqual(16);
 });
@@ -102,7 +82,7 @@ test.each([
 // Kills: an apply that goes on, or installs what it had validated so far, after its lease ended
 // while the validation yielded.
 test("a lease that ends while its archive is validated installs nothing", async () => {
-  const f = fixture([new Uint8Array(16 * MIB)]);
+  const f = await fixture([new Uint8Array(16 * MIB)]);
   const { outcome, turns } = await turnsDuring(f.apply, (count) => {
     if (count === 4) f.state.state = "released";
   });
@@ -119,13 +99,13 @@ test("repeated content is still checked against every entry's digest", async () 
   const clean = new TextEncoder().encode("a".repeat(secret.length));
   const credential = new TextEncoder().encode(secret);
   for (const f of [
-    fixture([clean, credential], [clean, clean]),
-    fixture([clean, credential], [clean, credential]),
+    await fixture([clean, credential], [clean, clean]),
+    await fixture([clean, credential], [clean, credential]),
   ]) {
     expect(await f.apply().then(String, (error: unknown) => error)).toBeInstanceOf(SyncReject);
     expect(f.installs).toEqual([]);
   }
-  const repeated = fixture([clean, clean]);
+  const repeated = await fixture([clean, clean]);
   await repeated.apply();
   expect(repeated.installs).toEqual([["f0000", "f0001"]]);
 });

@@ -1,13 +1,17 @@
 import type { ManifestEntry } from "@cell/contract";
 
 import { SyncPlanResponseSchema } from "@cell/contract";
-import { SyncQuota, SyncReject } from "@cell/executor";
+import { SyncQuota, SyncReject, type WorkPacer } from "@cell/executor";
 
 import { maxBatchEntries, maxHeaderBytes } from "./workspace-protocol.js";
 
 type WantedFile = Pick<ManifestEntry, "path" | "size">;
 
-export function encodeWantedFiles(wanted: readonly WantedFile[]): Uint8Array {
+/** The event loop is yielded between files; `pacer` ends the work early by throwing at a yield. */
+export async function encodeWantedFiles(
+  wanted: readonly WantedFile[],
+  pacer: WorkPacer,
+): Promise<Uint8Array> {
   if (wanted.length > maxBatchEntries) throw new SyncQuota();
   const chunks: Buffer[] = [Buffer.from("[")];
   let bytes = 2;
@@ -17,6 +21,7 @@ export function encodeWantedFiles(wanted: readonly WantedFile[]): Uint8Array {
     bytes += chunk.length;
     if (bytes > maxHeaderBytes) throw new SyncQuota();
     chunks.push(chunk);
+    await pacer.spend(0);
   }
   chunks.push(Buffer.from("]"));
   return Buffer.concat(chunks, bytes);

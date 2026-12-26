@@ -1,4 +1,10 @@
-import { type ManifestEntry, type SyncPlanResponse, SyncPlanResponseSchema } from "@cell/contract";
+import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
+
+import type { WorkPacer } from "./work-pacer.js";
+
+import { inByteOrder } from "./path-order.js";
+import { SyncReject } from "./sync-errors.js";
+import { planResponses } from "./validated.js";
 
 function sameEntry(left: ManifestEntry, right: ManifestEntry): boolean {
   if (left.type !== right.type || left.size !== right.size || left.mtime !== right.mtime) {
@@ -13,40 +19,59 @@ function sameEntry(left: ManifestEntry, right: ManifestEntry): boolean {
   return left.type !== "file" || (right.type === "file" && left.sha256 === right.sha256);
 }
 
-function byteOrder(left: string, right: string): number {
-  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+export async function entriesByPath(
+  entries: readonly ManifestEntry[],
+  pacer: WorkPacer,
+): Promise<ReadonlyMap<string, ManifestEntry>> {
+  const byPath = new Map<string, ManifestEntry>();
+  for (const entry of entries) {
+    byPath.set(entry.path, entry);
+    await pacer.spend(0);
+  }
+  return byPath;
 }
 
-export function calculatePlan(
+function isProtected(path: string): boolean {
+  return path.split("/").some((part) => [".git", "node_modules"].includes(part.toLowerCase()));
+}
+
+/**
+ * The entries to transfer and to remove, each list in the order of its paths' UTF-8 bytes. The
+ * caller must not change the inputs before the promise settles; `pacer` ends the work early by
+ * throwing at a yield.
+ */
+export async function calculatePlan(
   current: readonly ManifestEntry[],
   desired: readonly ManifestEntry[],
   planId: string,
+  pacer: WorkPacer,
   stale: readonly string[] = [],
-): SyncPlanResponse {
-  const old = new Map(current.map((entry) => [entry.path, entry]));
-  const next = new Map(desired.map((entry) => [entry.path, entry]));
-  const need = desired
-    .filter((entry) => {
-      const previous = old.get(entry.path);
-      return previous === undefined || !sameEntry(previous, entry);
-    })
-    .map(({ path }) => path)
-    .sort(byteOrder);
-  const removed = current
-    .filter((entry) => {
-      const replacement = next.get(entry.path);
-      return replacement?.type !== entry.type;
-    })
-    .map(({ path }) => path)
-    .sort(byteOrder);
-  const remove = [
-    ...new Set([
-      ...removed,
-      ...stale.filter(
-        (path) =>
-          !path.split("/").some((part) => [".git", "node_modules"].includes(part.toLowerCase())),
-      ),
-    ]),
-  ].sort(byteOrder);
-  return SyncPlanResponseSchema.parse({ planId, need, remove });
+): Promise<SyncPlanResponse> {
+  const old = await entriesByPath(current, pacer);
+  const next = await entriesByPath(desired, pacer);
+  const need: string[] = [];
+  for (const entry of desired) {
+    const previous = old.get(entry.path);
+    if (previous === undefined || !sameEntry(previous, entry)) need.push(entry.path);
+    await pacer.spend(0);
+  }
+  const remove = new Set<string>();
+  for (const { path, type } of current) {
+    if (next.get(path)?.type !== type) remove.add(path);
+    await pacer.spend(0);
+  }
+  for (const path of stale) {
+    if (!isProtected(path)) remove.add(path);
+    await pacer.spend(path.length);
+  }
+  const response = await planResponses.parse(
+    {
+      planId,
+      need: await inByteOrder(need, pacer),
+      remove: await inByteOrder(remove, pacer),
+    },
+    pacer,
+  );
+  if (response === undefined) throw new SyncReject();
+  return response;
 }

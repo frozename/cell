@@ -327,7 +327,7 @@ test("WorkspaceSync holds one pause through removals, installations and manifest
       [old],
       true,
     );
-    const plan = sync.plan("sync", lease, [next, added]);
+    const plan = await sync.plan("sync", lease, [next, added]);
     expect(plan).toMatchObject({ need: ["after", "before"], remove: ["before"] });
     expect(
       await sync.apply("sync", lease, new AbortController().signal, plan.planId, 6, {
@@ -342,7 +342,7 @@ test("WorkspaceSync holds one pause through removals, installations and manifest
   }
 });
 
-function replacementSync(
+async function replacementSync(
   applier: WorkspaceApplier,
   lease: () => LeaseState,
   signal: AbortSignal,
@@ -369,9 +369,9 @@ function replacementSync(
     [before],
     true,
   );
-  const plan = sync.plan("sync", lease, [after]);
+  const plan = await sync.plan("sync", lease, [after]);
   expect(plan).toMatchObject({ need: ["new"], remove: ["old"] });
-  return sync.apply("sync", lease, signal, plan.planId, 3, {
+  return await sync.apply("sync", lease, signal, plan.planId, 3, {
     read: () => Promise.resolve({ bytes: 3, entries: [file("new")] }),
   });
 }
@@ -654,7 +654,7 @@ test("an empty sync commits without a helper", async () => {
       state.applier,
       () => Promise.resolve({ commit: () => true }),
     );
-    const plan = sync.plan("sync", lease, []);
+    const plan = await sync.plan("sync", lease, []);
     expect(
       await sync.apply("sync", lease, new AbortController().signal, plan.planId, 0, {
         read: () => Promise.resolve({ bytes: 0, entries: [] }),
@@ -686,7 +686,7 @@ test("a partial removal can be replanned on the same lease", async () => {
       [dir],
       true,
     );
-    const first = sync.plan("sync", lease, []);
+    const first = await sync.plan("sync", lease, []);
     const reader = {
       read: (): Promise<{ bytes: number; entries: ArchiveEntry[] }> =>
         Promise.resolve({ bytes: 0, entries: [] }),
@@ -702,7 +702,7 @@ test("a partial removal can be replanned on the same lease", async () => {
     expect((await lstat(managed)).isDirectory()).toBe(true);
     await cleanup(managed);
     await state.applier.removeEntries(["dir/untracked"]);
-    const retry = sync.plan("sync", lease, [], [dir]);
+    const retry = await sync.plan("sync", lease, [], [dir]);
     expect(
       await sync.apply("sync", lease, new AbortController().signal, retry.planId, 0, reader),
     ).toEqual({ applied: 0, bytes: 0 });

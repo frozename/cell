@@ -8,6 +8,7 @@ import {
   type LeaseState,
   SyncLeaseInvalid,
   SyncReject,
+  WorkPacer,
   type WorkspaceApplier,
   WorkspaceSync,
 } from "@cell/executor";
@@ -166,7 +167,12 @@ test("a clean workspace restores readiness and identical need/remove after resta
   using database = temporaryDatabase();
   const store = await openLease(database.path);
   await publish(store);
-  const before = calculatePlan(manifest, desired, "before-restart");
+  const before = await calculatePlan(
+    manifest,
+    desired,
+    "before-restart",
+    new WorkPacer(() => undefined),
+  );
   expect(before).toMatchObject({ need: ["new"], remove: ["old"] });
   store.close();
   const reopened = new LeaseStore(database.path, clock);
@@ -187,11 +193,21 @@ test("a clean workspace restores readiness and identical need/remove after resta
     publish: createWorkspacePublisher(reopened),
   });
   expect(sync.isReady()).toBe(true);
-  const { need, remove, planId } = calculatePlan(restored.manifest, desired, "after-restart");
+  const { need, remove, planId } = await calculatePlan(
+    restored.manifest,
+    desired,
+    "after-restart",
+    new WorkPacer(() => undefined),
+  );
   expect({ need, remove }).toEqual({ need: before.need, remove: before.remove });
   expect(planId).not.toBe(before.planId);
-  expect(sync.plan(grant.id, active, desired)).toEqual({
-    ...calculatePlan(restored.manifest, desired, "after-restart"),
+  expect(await sync.plan(grant.id, active, desired)).toEqual({
+    ...(await calculatePlan(
+      restored.manifest,
+      desired,
+      "after-restart",
+      new WorkPacer(() => undefined),
+    )),
     need: before.need,
     remove: before.remove,
   });
@@ -318,7 +334,7 @@ test.each(["batch", "incremental"])(
       undefined,
       (id) => store.markWorkspaceUnready(id),
     );
-    const plan = sync.plan(
+    const plan = await sync.plan(
       grant.id,
       active,
       manifest.filter(({ path }) => path === "keep"),
@@ -374,7 +390,7 @@ test("incremental remove and install both see durable invalidation in a reopened
       return store.markWorkspaceUnready(id);
     },
   );
-  const plan = sync.plan(grant.id, active, desired);
+  const plan = await sync.plan(grant.id, active, desired);
   const error: unknown = await sync
     .apply(grant.id, active, new AbortController().signal, plan.planId, 0, {
       read: () =>
@@ -438,7 +454,9 @@ test("invalidation persists across restart and cannot restore the previous manif
   sync.invalidate(grant.id);
   expect(store.isWorkspaceReady(grant.id)).toBe(false);
   expect(sync.isReady()).toBe(false);
-  expect(() => sync.plan(grant.id, active, desired)).toThrow(SyncReject);
+  expect(
+    await sync.plan(grant.id, active, desired).catch((error: unknown) => error),
+  ).toBeInstanceOf(SyncReject);
   store.close();
   await expectUnrecoverable(database.path, "workspace_unready");
 });
@@ -557,7 +575,7 @@ test.each(["released", "expired", "idle-due", "preempted", "unknown"])(
     const calls: string[] = [];
     const sync = managedSync(store, observingApplier(calls));
     const id = mode === "unknown" ? "unknown" : grant.id;
-    const plan = sync.plan(id, active, manifest);
+    const plan = await sync.plan(id, active, manifest);
     switch (mode) {
       case "released":
         expect(store.release(id, grant.client).changed).toBe(true);
@@ -596,7 +614,7 @@ test("missing planned entries leave the reopened workspace unready", async () =>
   await publish(store);
   const calls: string[] = [];
   const sync = managedSync(store, observingApplier(calls));
-  const plan = sync.plan(grant.id, active, desired);
+  const plan = await sync.plan(grant.id, active, desired);
   expect(plan.need).toEqual(["new"]);
   const error: unknown = await sync
     .apply(grant.id, active, new AbortController().signal, plan.planId, 0, emptyArchive)
@@ -635,7 +653,7 @@ test.each(["incremental", "batch"])(
           },
     );
     const keep = manifest.filter(({ path }) => path === "keep");
-    const plan = sync.plan(grant.id, active, keep);
+    const plan = await sync.plan(grant.id, active, keep);
     expect(
       await sync.apply(
         grant.id,

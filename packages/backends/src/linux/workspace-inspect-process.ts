@@ -1,7 +1,14 @@
 import type { InspectedEntry } from "@cell/executor";
 
 import { SyncPlanResponseSchema } from "@cell/contract";
-import { SyncLeaseInvalid, SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
+import {
+  checkedInspection,
+  SyncLeaseInvalid,
+  SyncQuota,
+  SyncReject,
+  SyncUnavailable,
+  WorkPacer,
+} from "@cell/executor";
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
@@ -53,40 +60,58 @@ export function entry(value: unknown): InspectedEntry {
   return file(row, keys, path, mode, mtimeNs);
 }
 
-export function parseInspectionRows<T extends { readonly path: string }>(
-  bytes: Uint8Array,
-  parse: (value: unknown) => T,
-): T[] {
-  const entries: T[] = [];
-  const paths = new Set<string>();
+const lineFeed = 10;
+/** What parsing a row costs for each of its bytes. */
+const rowCostPerByte = 4;
+
+function parsedRow<T>(bytes: Uint8Array, decoder: TextDecoder, parse: (value: unknown) => T): T {
   try {
-    const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    for (let start = 0; start < output.length;) {
-      const end = output.indexOf("\n", start);
-      if (end === -1 || entries.length === maxBatchEntries) throw new SyncReject();
-      const inspected = parse(JSON.parse(output.slice(start, end)));
-      if (paths.has(inspected.path)) throw new SyncReject();
-      paths.add(inspected.path);
-      entries.push(inspected);
-      start = end + 1;
-    }
+    return parse(JSON.parse(decoder.decode(bytes)));
   } catch {
     throw new SyncReject();
   }
-  return entries;
 }
 
-function inspectResult<T extends { readonly path: string }>(
+/**
+ * The rows of an inspection, one JSON text a line, each checked with `parse`. The event loop is
+ * yielded between rows, and `pacer` ends the work early by throwing at a yield.
+ */
+export async function parseInspectionRows<T extends { readonly path: string }>(
+  bytes: Uint8Array,
+  parse: (value: unknown) => T,
+  pacer: WorkPacer,
+): Promise<T[]> {
+  const entries: T[] = [];
+  const paths = new Set<string>();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(lineFeed, start);
+    if (end === -1 || entries.length === maxBatchEntries) throw new SyncReject();
+    const row = parsedRow(bytes.subarray(start, end), decoder, parse);
+    if (paths.has(row.path)) throw new SyncReject();
+    paths.add(row.path);
+    entries.push(row);
+    await pacer.spend(rowCostPerByte * (end - start));
+    start = end + 1;
+  }
+  return checkedInspection(entries);
+}
+
+async function inspectResult<T extends { readonly path: string }>(
   result: CommandResult,
   parse: (value: unknown) => T,
-): T[] {
+  signal: AbortSignal,
+): Promise<T[]> {
   if (result.outputLimitReached) throw new SyncQuota();
   if (result.timedOut) throw new SyncUnavailable("Linux workspace inspection timed out");
   if (result.code === batchExit.reject) throw new SyncReject();
   if (result.code === batchExit.quota) throw new SyncQuota();
   if (result.code === batchExit.cancelled) throw new SyncLeaseInvalid();
   if (result.code !== 0) throw new SyncUnavailable("Linux workspace inspection failed");
-  return parseInspectionRows(result.stdout, parse);
+  const pacer = new WorkPacer(() => {
+    checkWorkspaceLease(signal);
+  });
+  return await parseInspectionRows(result.stdout, parse, pacer);
 }
 
 /** Run a helper inspection action and check each row it reports with parse. */
@@ -107,7 +132,7 @@ export async function runInspectionAction<T extends { readonly path: string }>(
     throw new SyncUnavailable("Linux workspace inspection failed", { cause });
   });
   checkWorkspaceLease(signal);
-  return inspectResult(result, parse);
+  return await inspectResult(result, parse, signal);
 }
 
 export async function runWorkspaceInspection(

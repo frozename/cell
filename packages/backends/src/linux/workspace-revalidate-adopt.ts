@@ -1,4 +1,5 @@
 import {
+  parseManifest,
   type ReusableRevalidation,
   revalidateWorkspaceTree,
   type SuspectRevalidation,
@@ -15,7 +16,7 @@ import type { WorkspaceRemoval } from "./workspace-removal.js";
 
 import { encodeManagedViews } from "./workspace-inspect-input.js";
 import { batchExit } from "./workspace-protocol.js";
-import { revalidationVerdict } from "./workspace-revalidate.js";
+import { revalidationVerdict, unendingPacer } from "./workspace-revalidate.js";
 import { protectedComponent } from "./workspace-source.js";
 
 /**
@@ -43,30 +44,43 @@ function failed(code: number, verdict?: ReusableRevalidation): WorkspaceAdoption
   return verdict === undefined ? { kind: "failed", error } : { kind: "failed", verdict, error };
 }
 
+interface LaunchInput {
+  /** The request with its stored manifest validated, so that the verdict need not do it again. */
+  readonly request: WorkspaceRevalidationRequest;
+  readonly bytes: Uint8Array;
+}
+
 /**
  * The input the one launch needs, or undefined when it cannot carry the request: a stored
  * manifest or view list no verdict can trust is refused whatever the walk finds, so it takes
  * the separate revalidation, which reports the taint the walk finds first and never renames.
  */
-function launchInput(request: WorkspaceRevalidationRequest): Uint8Array | undefined {
-  const inputs = revalidateWorkspaceTree(
+async function launchInput(
+  request: WorkspaceRevalidationRequest,
+): Promise<LaunchInput | undefined> {
+  const pacer = unendingPacer();
+  const { managedViews } = request;
+  const manifest = await parseManifest(request.manifest, pacer);
+  const inputs = await revalidateWorkspaceTree(
     [],
-    request.manifest,
-    request.managedViews,
+    manifest,
+    managedViews,
     protectedComponent,
+    pacer,
   );
-  return inputs.verdict === "unproven" ? undefined : encodeManagedViews(request.managedViews);
+  const bytes = inputs.verdict === "unproven" ? undefined : encodeManagedViews(managedViews);
+  return bytes === undefined ? undefined : { request: { ...request, manifest }, bytes };
 }
 
 /** An exit that reached the walk's end: the rows on stdout are the walk the helper judged. */
-function judgedExit(
+async function judgedExit(
   exit: Extract<MoveExit, { kind: "exited" }>,
   request: WorkspaceRevalidationRequest,
   workspace: string,
-): WorkspaceAdoptionAttempt {
+): Promise<WorkspaceAdoptionAttempt> {
   const verdict = exit.outputLimitReached
     ? unproven("budget-exceeded")
-    : revalidationVerdict(exit.stdout, request.manifest, request.managedViews);
+    : await revalidationVerdict(exit.stdout, request.manifest, request.managedViews);
   // The helper refused and moved nothing; a node verdict that disagrees proves nothing either.
   if (exit.code === batchExit.refused)
     return { kind: "refused", verdict: suspect(verdict) ? verdict : unproven("inspector-failed") };
@@ -77,11 +91,11 @@ function judgedExit(
   return failed(exit.code, verdict);
 }
 
-function attemptOf(
+async function attemptOf(
   exit: MoveExit,
   request: WorkspaceRevalidationRequest,
   workspace: string,
-): WorkspaceAdoptionAttempt {
+): Promise<WorkspaceAdoptionAttempt> {
   if (exit.kind === "unconfirmed")
     return {
       kind: "failed",
@@ -97,7 +111,7 @@ function attemptOf(
   // Any other exit may follow the rename; only the helper's own outcomes carry a judged walk.
   if (exit.code !== 0 && exit.code !== batchExit.refused && exit.code !== batchExit.adoptFailed)
     return failed(exit.code);
-  return judgedExit(exit, request, workspace);
+  return await judgedExit(exit, request, workspace);
 }
 
 /**
@@ -115,14 +129,14 @@ export async function revalidateAndAdoptTree(
   timeoutMs: number,
   separately: () => Promise<WorkspaceAdoptionAttempt>,
 ): Promise<WorkspaceAdoptionAttempt> {
-  const input = launchInput(request);
+  const input = await launchInput(request);
   if (input === undefined) return await separately();
   let exit: MoveExit;
   try {
-    exit = await removal.revalidateAdopt(request.leaseId, newLeaseId, input, timeoutMs);
+    exit = await removal.revalidateAdopt(request.leaseId, newLeaseId, input.bytes, timeoutMs);
   } catch (error) {
     // Nothing was launched, but a failure is never read as proof that nothing moved.
     return { kind: "failed", error };
   }
-  return attemptOf(exit, request, join(workspaceRoot, newLeaseId));
+  return await attemptOf(exit, input.request, join(workspaceRoot, newLeaseId));
 }

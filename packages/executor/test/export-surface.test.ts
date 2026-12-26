@@ -14,6 +14,9 @@ test("workspace index export surface is unchanged", () => {
     "WorkPacer",
     "WorkspaceSync",
     "calculatePlan",
+    "checkedInspection",
+    "parseManifest",
+    "parsePlanResponse",
     "paxMilliseconds",
     "revalidateWorkspaceTree",
   ]);
