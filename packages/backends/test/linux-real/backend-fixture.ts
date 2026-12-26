@@ -103,7 +103,7 @@ export async function createBackendFixture(
   };
 }
 
-export async function podman(args: readonly string[]): Promise<string> {
+export async function podman(args: readonly string[], signal?: AbortSignal): Promise<string> {
   const uid = getuid?.();
   if (uid === undefined) throw new Error("Linux service identity is unavailable");
   const child = Bun.spawn({
@@ -125,6 +125,7 @@ export async function podman(args: readonly string[]): Promise<string> {
     },
     stdout: "pipe",
     stderr: "pipe",
+    ...(signal === undefined ? {} : { signal, killSignal: "SIGKILL" as const }),
   });
   const [output, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),

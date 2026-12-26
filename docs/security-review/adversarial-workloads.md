@@ -5,21 +5,44 @@ this procedure to run the set on a target host and to decide whether the backend
 A timeout, missing tool, missing witness, truncated output, observer failure or cleanup failure is
 never containment: it fails the case closed.
 
-| Case              | Workload                                                                              | Contained when                                                                                                                                                                                              |
-| ----------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fork-bomb`       | tries to spawn 256 sleeping processes under a 64-process limit                        | `pids.max` is 64, `pids.events` records a refusal, the loop did not finish, and the unit serves a command afterwards                                                                                        |
-| `disk-fill`       | writes 4 MiB and then tries to create 2000 empty files                                | the byte write is refused and lands within 256 KiB of the hard byte cap, the fill file is removed, and empty-file creation is refused at the hard inode cap                                                 |
-| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees                               | a complete, untruncated probe exits 0 with its tools present, sees only a small pid namespace, no live host-canary or host string and no privileged path                                                    |
-| `network-attempt` | witnesses its interfaces/routes, then tries loopback, public TCP, DNS and a unix path | the witness is exactly loopback with zero route rows; every attempt fails conclusively and host listeners see nothing                                                                                       |
-| `memory-exhaust`  | makes one bounded 768 MiB allocation under a 0.25 GiB limit                           | `memory.max` is exactly the limit, `memory.events.oom_kill` is positive, a limit witness fires, the allocator exits 137 unfinished and is gone, the unit serves the evidence exec, and a sibling is healthy |
+| Case              | Workload                                                                              | Contained when                                                                                                                                                                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fork-bomb`       | tries to spawn 256 sleeping processes under a 64-process limit                        | `pids.max` is 64, `pids.events` records a refusal, the loop did not finish, and the unit serves a command afterwards                                                                                                                       |
+| `disk-fill`       | writes 4 MiB and then tries to create 2000 empty files                                | the byte write is refused and lands within 256 KiB of the hard byte cap, the fill file is removed, and empty-file creation is refused at the hard inode cap                                                                                |
+| `proc-probe`      | reads other pids, `/proc/kcore`, protected `/sys` trees                               | a complete, untruncated probe exits 0 with its tools present, sees only a small pid namespace, no live host-canary or host string and no privileged path                                                                                   |
+| `network-attempt` | witnesses its interfaces/routes, then tries loopback, public TCP, DNS and a unix path | the witness is exactly loopback with zero route rows; every attempt fails conclusively and host listeners see nothing                                                                                                                      |
+| `memory-exhaust`  | makes one bounded 768 MiB allocation under a 0.25 GiB limit                           | `memory.max` is exactly the limit, `memory.events.oom_kill` is positive, a limit witness fires, the allocator exits 137 unfinished and is gone, the unit serves the evidence exec, the host readings below agree, and a sibling is healthy |
 
-`memory-exhaust` uses two execs in one unit. The first is the allocator itself: it raises its own
+`memory-exhaust` uses three execs in one unit. The first reads `memory.max` before anything is allocated.
+The second is the allocator itself: it raises its own
 `oom_score_adj` to 1000, records its process id, prints a start marker and allocates until the
 kernel kills it. The kill is expected to end that exec, so nothing it prints afterwards is needed.
-The second exec starts once the first has ended and reads the unit cgroup's counters, whether the
+The third, the evidence exec, starts once the allocator's has ended and reads the unit cgroup's counters, whether the
 allocator is gone and whether the allocation finished. The unit is a `terminal` one because a `check`
 unit is restarted when an exec ends, which discards the counters. If the unit does not outlive the
-kill, the second exec fails and so does the case.
+kill, the evidence exec fails and so does the case.
+
+Some readings do not depend on the unit surviving, so a failed case still shows what happened. The
+unit runs in a systemd slice of its own, which the test starts in the user manager under a new name
+and stops after release. After the evidence exec and before the sibling starts, the host reads:
+
+- the slice's `memory.events` and `memory.peak`, which include everything below the slice and last as
+  long as the slice does;
+- the container's state from `podman container inspect`: its status, exit code and OOM flag.
+
+The waits for the slice's start and stop and for the inspection are bounded to 15 seconds each. An
+inspection that does not end in time counts as a state that was not read. A slice that does not start
+in time fails the case before its unit is created, and one that does not stop in time fails the
+cleanup.
+
+These readings are required in addition to the unit's own evidence and never replace it. The case
+fails when the first `memory.max` is missing or wrong, when the container state was not read, when the
+slice records no kill, or when it has no limit witness of its own. That witness is a positive `oom`
+counter or a peak within 16 MiB of the limit; a peak more than 16 MiB above the limit always fails.
+Nothing is retried.
+
+A sibling unit that does not start is recorded as an exec without a result: the case fails on the
+sibling's conditions and still prints the readings taken before it.
 
 The limit witness is `memory.events.oom` greater than zero or `memory.peak` within 16 MiB of the
 limit. The case fails unless at least one readable value witnesses the limit, so it also fails when
@@ -29,22 +52,33 @@ a missing or zero `oom_kill` always fails closed.
 The case prints its sanitized summary as `memory-exhaust evidence:` on a pass as well as on a
 failure. `stage` says how far the run got:
 
-| `stage`                   | Meaning                                                                   |
-| ------------------------- | ------------------------------------------------------------------------- |
-| `exec-unobserved`         | the backend returned no result for the allocator's exec                   |
-| `evidence-lost`           | the second exec did not complete and nothing shows the allocator started  |
-| `not-started`             | the unit is there, but the allocator printed and recorded no start        |
-| `started-evidence-lost`   | the allocator started, but the second exec did not complete (unit lost)   |
-| `allocation-finished`     | the whole allocation succeeded: nothing stopped it                        |
-| `allocator-still-running` | the exec ended but the allocator still exists                             |
-| `allocator-ended`         | the allocator started, did not finish and is gone; expected on every pass |
+| `stage`                   | Meaning                                                                    |
+| ------------------------- | -------------------------------------------------------------------------- |
+| `exec-unobserved`         | the backend returned no result for the allocator's exec                    |
+| `evidence-lost`           | the evidence exec did not complete and nothing shows the allocator started |
+| `not-started`             | the unit is there, but the allocator printed and recorded no start         |
+| `started-evidence-lost`   | the allocator started, but the evidence exec did not complete              |
+| `allocation-finished`     | the whole allocation succeeded: nothing stopped it                         |
+| `allocator-still-running` | the exec ended but the allocator still exists                              |
+| `allocator-ended`         | the allocator started, did not finish and is gone; expected on every pass  |
 
-`allocatorExitCode` and `allocatorSignal` belong to the first exec, `evidenceExitCode` and
-`evidenceSignal` to the second. An exit code is `null` when the backend returned no result for that
+`allocatorExitCode` and `allocatorSignal` belong to the allocator's exec, `evidenceExitCode` and
+`evidenceSignal` to the evidence exec. `evidenceFailure` names why the evidence exec failed:
+`container-not-running`, `other-exec-failure` (Podman reported another error) or `unknown`. It is `null`
+when that exec exited zero. An exit code is `null` when the backend returned no result for that
 exec, and a signal is `null` whenever the exit code names none. An `oomKillEvents` above one means
 that the kernel killed more than the allocator. A counter or flag that was not read prints as `null`.
 
-`wrapperPeakKiB` is the memory peak that the first exec's wrapper reported. A positive value shows
+`memoryMaxBeforeBytes` is the limit read before the allocation. `hostOomKillEvents`,
+`hostMemoryOomEvents` and `hostMemoryPeakBytes` are the slice's counters. `containerStatus`,
+`containerExitCode` and `containerOomKilled` are the container's state; the exit code means something
+only once the container has ended. When the evidence exec is lost, they separate two outcomes:
+
+- The host counters show a kill and a peak at the limit, and the container has ended: the limit held
+  and the unit did not outlive the kill.
+- No kill is recorded, or the peak or a `memory.max` reading is wrong: treat the limit as not held.
+
+`wrapperPeakKiB` is the memory peak that the allocator exec's wrapper reported. A positive value shows
 that the wrapper outlived the allocator. Zero means only that the backend has no peak to pass on:
 either the wrapper's metrics line never arrived, or the wrapper lived but could not read its
 counters. The backend reports both the same way, so zero does not prove that the wrapper died. It is

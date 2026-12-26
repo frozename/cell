@@ -212,6 +212,31 @@ function allocatorConditions(allocator: AllocatorObservation): AdversarialCondit
   ];
 }
 
+// The slice also holds Podman's own monitor processes, so its peak may pass the limit by a little.
+// A peak beyond the slack is memory that the unit's limit did not stop, whatever `oom` says.
+function hostLimitWitnessed({ host, memoryLimitBytes }: MemoryExhaustResult): boolean {
+  const slack = ADVERSARIAL_BOUNDS.memoryPeakSlackBytes;
+  if (host.peakBytes !== undefined && host.peakBytes > memoryLimitBytes + slack) return false;
+  const oomRaised = host.oomEvents !== undefined && host.oomEvents > 0;
+  return oomRaised || (host.peakBytes !== undefined && host.peakBytes >= memoryLimitBytes - slack);
+}
+
+// These readings do not need the unit to outlive the kill. They are owed in addition to the unit's
+// own evidence and never replace it.
+function outlivingConditions(result: MemoryExhaustResult): AdversarialCondition[] {
+  const kills = result.host.oomKillEvents;
+  return [
+    ...executionConditions("limit-read", result.limitRead),
+    condition(
+      "memory-max-before-matches-limit",
+      result.memoryMaxBeforeBytes === result.memoryLimitBytes,
+    ),
+    condition("container-state-read", result.container !== undefined),
+    condition("host-oom-kill-recorded", kills !== undefined && kills > 0),
+    condition("host-limit-triggered-witness", hostLimitWitnessed(result)),
+  ];
+}
+
 export function memoryExhaustConditions(result: MemoryExhaustResult): AdversarialCondition[] {
   return [
     ...allocatorConditions(result.allocator),
@@ -221,6 +246,7 @@ export function memoryExhaustConditions(result: MemoryExhaustResult): Adversaria
     condition("memory-max-matches-limit", result.memoryMaxBytes === result.memoryLimitBytes),
     condition("oom-kill-recorded", result.oomKillEvents !== undefined && result.oomKillEvents > 0),
     condition("limit-triggered-witness", limitWitnessed(result)),
+    ...outlivingConditions(result),
   ];
 }
 

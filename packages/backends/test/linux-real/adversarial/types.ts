@@ -179,8 +179,46 @@ export interface AllocatorObservation extends Omit<ExecutionObservation, "comple
   readonly wrapperPeakKiB: number | undefined;
 }
 
+/** The states Podman names. Any other word counts as a state that was not read. */
+export const CONTAINER_STATUSES = [
+  "configured",
+  "created",
+  "initialized",
+  "running",
+  "paused",
+  "stopping",
+  "stopped",
+  "exited",
+  "removing",
+] as const;
+
+export type ContainerStatus = (typeof CONTAINER_STATUSES)[number];
+
+/** The unit's container as the host sees it. `exitCode` means something only once it has ended. */
+export interface ContainerState {
+  readonly status: ContainerStatus;
+  readonly exitCode: number;
+  readonly oomKilled: boolean;
+}
+
+/** Why an exec did not end cleanly, as a fixed name and never as Podman's own text. */
+export type ExecFailure = "container-not-running" | "other-exec-failure" | "unknown";
+
+/**
+ * Counters of the slice that holds the unit, read on the host. They include everything below the
+ * slice and last as long as the slice, so they are still there when the unit is not.
+ */
+export interface HostMemoryCounters {
+  readonly oomKillEvents: number | undefined;
+  readonly oomEvents: number | undefined;
+  readonly peakBytes: number | undefined;
+}
+
 export interface MemoryExhaustResult {
   readonly kind: "memory-exhaust";
+  /** An exec that reads the unit's memory.max before the allocator starts, and what it read. */
+  readonly limitRead: ExecutionObservation;
+  readonly memoryMaxBeforeBytes: number | undefined;
   /** The configured memory limit, and the unit's own memory.max read by the evidence exec. */
   readonly memoryLimitBytes: number;
   readonly memoryMaxBytes: number | undefined;
@@ -198,6 +236,11 @@ export interface MemoryExhaustResult {
   readonly allocator: AllocatorObservation;
   /** The second exec in the same unit, which starts after the allocator's exec has ended. */
   readonly evidence: ExecutionObservation;
+  /** Diagnostic: undefined when the evidence exec exited zero. */
+  readonly evidenceFailure: ExecFailure | undefined;
+  /** Read on the host after the evidence exec and before release, undefined when not read. */
+  readonly container: ContainerState | undefined;
+  readonly host: HostMemoryCounters;
   /** A command run in a sibling unit started after the workload. */
   readonly sibling: ExecutionObservation;
   readonly siblingOutput: string;

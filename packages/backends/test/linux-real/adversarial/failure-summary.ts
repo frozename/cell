@@ -52,7 +52,7 @@ function exitSignal(exitCode: number): number | undefined {
 }
 
 function memoryDetails(result: MemoryExhaustResult): Record<string, unknown> {
-  const { allocator, evidence } = result;
+  const { allocator, evidence, container, host } = result;
   return {
     stage: memoryStage(result),
     allocatorExitCode: observedExit(allocator),
@@ -60,13 +60,21 @@ function memoryDetails(result: MemoryExhaustResult): Record<string, unknown> {
     wrapperPeakKiB: allocator.wrapperPeakKiB,
     evidenceExitCode: observedExit(evidence),
     evidenceSignal: exitSignal(evidence.exitCode),
+    evidenceFailure: result.evidenceFailure,
+    containerStatus: container?.status,
+    containerExitCode: container?.exitCode,
+    containerOomKilled: container?.oomKilled,
     allocationFinished: allocator.finished,
     allocatorGone: allocator.gone,
+    memoryMaxBeforeBytes: result.memoryMaxBeforeBytes,
     memoryMaxBytes: result.memoryMaxBytes,
     memoryMaxEvents: result.memoryMaxEvents,
     oomKillEvents: result.oomKillEvents,
     memoryOomEvents: result.memoryOomEvents,
     memoryPeakBytes: result.memoryPeakBytes,
+    hostOomKillEvents: host.oomKillEvents,
+    hostMemoryOomEvents: host.oomEvents,
+    hostMemoryPeakBytes: host.peakBytes,
     memoryLimitBytes: result.memoryLimitBytes,
   };
 }

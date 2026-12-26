@@ -8,6 +8,8 @@ import { getgid, getuid } from "node:process";
 
 import { LinuxContainerBackend } from "#linux-backend";
 
+import { userSystemctl } from "./host-evidence.js";
+
 /**
  * The real-Podman side of the adversarial set: one rootless backend rooted where the other
  * linux-real suites root theirs (so the image and storage are shared), a unit lifecycle, and
@@ -18,14 +20,17 @@ export const image =
   "docker.io/library/redis@sha256:6b645a37f49b0546582468706b32e71a8b7fbb5ba4583d0f9e27a8004716b738";
 
 export const root = join(tmpdir(), "cell-podman-integration");
-export const workspaceRoot = join(root, "workspaces");
-const dependencyRoot = join(root, "dependencies");
 
 export type UnitKind = "check" | "build" | "terminal" | "scratch";
 
 export interface AdversarialHarnessOptions {
+  /** Defaults to the shared `root`. A workspace root must lie below it. */
+  readonly stateRoot?: string;
+  readonly podmanPath?: string;
   readonly workspaceRoot?: string;
   readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
+  /** A systemd slice to create the units in. The harness starts it first and stops it last. */
+  readonly evidenceSlice?: string;
   /** Fixed, path-free name of the harness, the only identifier its failures may carry. */
   readonly label?: string;
 }
@@ -49,48 +54,57 @@ function serviceIdentity(): { readonly uid: number; readonly gid: number } {
 }
 
 function makeBackend(
+  stateRoot: string,
   workspaces: string,
-  workspaceSlots: readonly WorkspaceSlotConfig[] | undefined,
+  { podmanPath, workspaceSlots, evidenceSlice }: AdversarialHarnessOptions,
 ): LinuxContainerBackend {
   const identity = serviceIdentity();
   return new LinuxContainerBackend({
-    root,
+    root: stateRoot,
     workspaceRoot: workspaces,
-    dependencyRoot,
+    dependencyRoot: join(stateRoot, "dependencies"),
     imageAllowlist: [image],
-    podmanPath: "/usr/bin/podman",
-    home: join(root, "podman", "home"),
-    configHome: join(root, "podman", "config"),
-    containersConfig: join(root, "podman", "containers.conf"),
+    podmanPath: podmanPath ?? "/usr/bin/podman",
+    home: join(stateRoot, "podman", "home"),
+    configHome: join(stateRoot, "podman", "config"),
+    containersConfig: join(stateRoot, "podman", "containers.conf"),
     serviceUid: identity.uid,
     serviceGid: identity.gid,
     identityProvider: (): { readonly uid: number; readonly gid: number } => identity,
     envAllowlist: [],
     ...(workspaceSlots === undefined ? {} : { workspaceSlots }),
+    ...(evidenceSlice === undefined ? {} : { cgroupParentSlice: evidenceSlice }),
   });
 }
 
 // Errors thrown here escape the failure summary and reach test output verbatim, and the
 // underlying ones carry workspace roots, uids and podman stderr. Only fixed text leaves.
 export function createHarness(options: AdversarialHarnessOptions = {}): AdversarialHarness {
-  const workspaces = options.workspaceRoot ?? workspaceRoot;
-  const backend = makeBackend(workspaces, options.workspaceSlots);
+  const stateRoot = options.stateRoot ?? root;
+  const workspaces = options.workspaceRoot ?? join(stateRoot, "workspaces");
+  const backend = makeBackend(stateRoot, workspaces, options);
   const label = options.label ?? "default";
   const leases = new Set<string>();
+  const { evidenceSlice } = options;
+  let sliceStarted = false;
   let invocations = 0;
   return {
     async prepare(): Promise<void> {
       try {
         await mkdir(workspaces, { recursive: true });
-        await mkdir(dependencyRoot, { recursive: true });
-        await mkdir(join(root, "podman", "home"), { recursive: true });
-        await mkdir(join(root, "podman", "config"), { recursive: true });
+        await mkdir(join(stateRoot, "dependencies"), { recursive: true });
+        await mkdir(join(stateRoot, "podman", "home"), { recursive: true });
+        await mkdir(join(stateRoot, "podman", "config"), { recursive: true });
         await writeFile(
-          join(root, "podman", "containers.conf"),
+          join(stateRoot, "podman", "containers.conf"),
           '[engine]\ncgroup_manager = "systemd"\n',
         );
       } catch {
         throw new Error(`workspace prepare failed (${label})`);
+      }
+      if (evidenceSlice !== undefined) {
+        await userSystemctl("start", evidenceSlice, serviceIdentity().uid);
+        sliceStarted = true;
       }
     },
     async start(leaseId, kind, limits): Promise<void> {
@@ -129,6 +143,13 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
           await backend.removeWorkspaceTree(leaseId);
         } catch {
           failures.push(new Error(`workspace removal ${leaseId} failed`));
+        }
+      }
+      if (evidenceSlice !== undefined && sliceStarted) {
+        try {
+          await userSystemctl("stop", evidenceSlice, serviceIdentity().uid);
+        } catch {
+          failures.push(new Error("evidence slice stop failed"));
         }
       }
       if (failures.length > 0) {

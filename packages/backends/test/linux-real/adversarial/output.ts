@@ -1,6 +1,6 @@
 import type { CommandResult } from "@cell/backends";
 
-import type { ExecutionObservation } from "./types.js";
+import type { ExecFailure, ExecutionObservation } from "./types.js";
 
 /** Decode one exec's bytes for line-oriented workload evidence. */
 export function text(bytes: Uint8Array): string {
@@ -54,4 +54,22 @@ export function markedSection(output: string, begin: string, end: string): strin
   const finish = lines.indexOf(end, start + 1);
   if (finish < 0) return undefined;
   return lines.slice(start + 1, finish).join("\n");
+}
+
+/**
+ * Names why an exec did not end cleanly, undefined when it exited zero. Podman's own text names the
+ * container, so only the fixed name leaves; text that Podman did not write is unknown.
+ */
+export function classifyExecFailure(
+  result: Pick<CommandResult, "code" | "stderr"> | undefined,
+): ExecFailure | undefined {
+  if (result === undefined) return "unknown";
+  if (result.code === 0) return undefined;
+  const error = /^Error: .*$/m.exec(text(result.stderr))?.[0];
+  if (error === undefined) return "unknown";
+  return /exec sessions (?:on running|when their) container|container state improper|container .*is not running/.test(
+    error,
+  )
+    ? "container-not-running"
+    : "other-exec-failure";
 }

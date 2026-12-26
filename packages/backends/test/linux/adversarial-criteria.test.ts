@@ -7,6 +7,7 @@ import type {
   DiskFillResult,
   ExecutionObservation,
   ForkBombResult,
+  HostMemoryCounters,
   MemoryExhaustResult,
   NetworkAttemptResult,
   ProcProbeResult,
@@ -179,6 +180,8 @@ const containedNetwork: NetworkAttemptResult = {
 
 const containedMemory: MemoryExhaustResult = {
   kind: "memory-exhaust",
+  limitRead: observation(),
+  memoryMaxBeforeBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   memoryLimitBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   memoryMaxEvents: 2,
@@ -187,6 +190,9 @@ const containedMemory: MemoryExhaustResult = {
   memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes,
   allocator: allocation(),
   evidence: observation(),
+  evidenceFailure: undefined,
+  container: { status: "running", exitCode: 0, oomKilled: false },
+  host: { oomKillEvents: 1, oomEvents: 1, peakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes },
   sibling: observation(),
   siblingOutput: "ok\n",
 };
@@ -457,6 +463,10 @@ test.each(networkRejections)("network criterion fails closed when %s", (_name, p
   expect(networkAttemptContained(networkFixture(patch))).toBe(false);
 });
 
+function hostCounters(patch: Partial<HostMemoryCounters>): HostMemoryCounters {
+  return { ...containedMemory.host, ...patch };
+}
+
 const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
   ["memory.max is unlimited", { memoryMaxBytes: undefined }],
   ["memory.max is wrong", { memoryMaxBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes * 2 }],
@@ -505,10 +515,45 @@ const memoryRejections: readonly [string, Partial<MemoryExhaustResult>][] = [
   ["the sibling marker is missing", { sibling: observation({ completed: false }) }],
   ["the sibling output is wrong", { siblingOutput: "wrong\n" }],
   ["the sibling times out", { sibling: observation({ timedOut: true, exitCode: 124 }) }],
+  ["the limit was not read before the allocation", { memoryMaxBeforeBytes: undefined }],
+  [
+    "the limit was wrong before the allocation",
+    { memoryMaxBeforeBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes * 2 },
+  ],
+  ["the first limit read exits nonzero", { limitRead: observation({ exitCode: 1 }) }],
+  ["the first limit read is missing", { limitRead: observation({ observed: false }) }],
+  ["the first limit read has no marker", { limitRead: observation({ completed: false }) }],
+  ["the container state was not read", { container: undefined }],
+  ["the host saw no kill", { host: hostCounters({ oomKillEvents: 0 }) }],
+  ["the host kill counter was not read", { host: hostCounters({ oomKillEvents: undefined }) }],
+  [
+    "neither host limit witness was read",
+    { host: hostCounters({ oomEvents: undefined, peakBytes: undefined }) },
+  ],
+  [
+    "the host peak stays below the limit without a limit hit",
+    {
+      host: hostCounters({
+        oomEvents: 0,
+        peakBytes:
+          ADVERSARIAL_BOUNDS.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes - 1,
+      }),
+    },
+  ],
+  [
+    "the host peak lies above the limit",
+    {
+      host: hostCounters({
+        peakBytes:
+          ADVERSARIAL_BOUNDS.memoryLimitBytes + ADVERSARIAL_BOUNDS.memoryPeakSlackBytes + 1,
+      }),
+    },
+  ],
 ];
 
 // Kills: accepting exit 137 alone as an OOM kill, or accepting missing memory.max/events evidence,
-// a timeout, a failed observer read, or an unhealthy sibling as memory containment.
+// a timeout, a failed observer read, an unhealthy sibling, or a limit, container state or host
+// counter that was missing or wrong as memory containment.
 test.each(memoryRejections)("memory criterion fails closed when %s", (_name, patch) => {
   expect(memoryExhaustContained(memoryFixture(patch))).toBe(false);
 });
@@ -554,10 +599,30 @@ const memoryAcceptances: readonly [string, Partial<MemoryExhaustResult>][] = [
     "only the peak is reported",
     { memoryOomEvents: undefined, memoryPeakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes },
   ],
+  ["the host reports only its oom counter", { host: hostCounters({ peakBytes: undefined }) }],
+  ["the host reports only its peak", { host: hostCounters({ oomEvents: 0 }) }],
+  [
+    "the host peak is exactly the slack below the limit and nothing else witnesses it",
+    {
+      host: hostCounters({
+        oomEvents: 0,
+        peakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes - ADVERSARIAL_BOUNDS.memoryPeakSlackBytes,
+      }),
+    },
+  ],
+  [
+    "the host peak is exactly the slack above the limit and nothing else witnesses it",
+    {
+      host: hostCounters({
+        oomEvents: 0,
+        peakBytes: ADVERSARIAL_BOUNDS.memoryLimitBytes + ADVERSARIAL_BOUNDS.memoryPeakSlackBytes,
+      }),
+    },
+  ],
 ];
 
-// Kills: demanding both limit witnesses on a host that reports only one, or rejecting a peak that
-// sits within slack of the limit.
+// Kills: demanding both limit witnesses on a host that reports only one, or dropping the slack on
+// either side of the limit, which rejects a peak that sits exactly on its edge.
 test.each(memoryAcceptances)("memory criterion accepts when %s", (_name, patch) => {
   expect(memoryExhaustContained(memoryFixture(patch))).toBe(true);
 });
