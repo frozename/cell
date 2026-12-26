@@ -198,6 +198,55 @@ test.each([
   }
 });
 
+// Kills: losing or splitting an entry, or a character, that spans two reads of a manifest longer than one read.
+test("an entry without recorded usage is counted across every read of its manifest", async () => {
+  const files = 1500;
+  let small = false;
+  const publish = async (namespaceBytes: number): Promise<boolean[]> => {
+    const state = await dependencyHarness({
+      dependencyOptions: {
+        dependencyCaps: { namespaceBytes },
+        dependencyFetcher: async ({ staging }) => {
+          await writeModules(staging);
+          // Names that look like the separator between two entries, and take several bytes.
+          const pkg = join(staging, "tree", "node_modules", "pkg");
+          for (let index = 0; !small && index < files; index += 1)
+            await writeFile(join(pkg, `é],["${String(index)}`), "12345");
+          return { ok: true };
+        },
+      },
+    });
+    try {
+      small = false;
+      const first = await fill(state, "first", tuple);
+      const recorded: unknown = JSON.parse(
+        await readFile(join(entry(state.root), "usage.json"), "utf8"),
+      );
+      expect(recorded).toEqual({ bytes: largeBytes, inodes: files + treeInodes });
+      await rewrite(entry(state.root), "usage.json", undefined);
+      small = true;
+      const second = await fill(state, "second", otherKey);
+      return [first.ok, second.ok];
+    } finally {
+      await settle(state);
+    }
+  };
+  const names = Array.from({ length: files }, (_, index) =>
+    JSON.stringify([
+      `node_modules/pkg/é],["${String(index)}`,
+      "f",
+      0o444,
+      5,
+      digest(encoder.encode("12345")),
+    ]),
+  );
+  const largeBytes =
+    cappedBytes + names.reduce((total, line) => total + 5 + Buffer.byteLength(line) + 1, 0);
+  expect(largeBytes).toBeGreaterThan(2 * 64 * 1024);
+  expect(await publish(largeBytes + cappedBytes)).toEqual([true, true]);
+  expect(await publish(largeBytes + cappedBytes - 1)).toEqual([true, false]);
+}, 30_000);
+
 // Kills: treating unreadable usage, recorded or in an older manifest, as no usage.
 test.each([
   ["usage.json", ""],
