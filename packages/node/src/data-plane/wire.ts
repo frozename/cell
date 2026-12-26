@@ -2,6 +2,8 @@ import type { ReadableStreamDefaultReader } from "node:stream/web";
 
 import { type RequestHeader, RequestHeaderSchema } from "@cell/contract";
 
+import { maxHeaderValues, withinJsonBounds } from "./json-bounds.js";
+
 export const maxLineBytes = 16 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lf = 10;
@@ -59,11 +61,11 @@ export class RequestPipe {
     this.bodyRateGraceMs = bodyRateGraceMs;
   }
 
-  header(): Promise<string | undefined> {
+  header(): Promise<Uint8Array | undefined> {
     return this.withDeadline((end) => this.readHeader(end));
   }
 
-  private async readHeader(end: number): Promise<string | undefined> {
+  private async readHeader(end: number): Promise<Uint8Array | undefined> {
     const line = new Bytes(maxLineBytes);
     for (;;) {
       const chunk = await this.readBefore(end);
@@ -76,7 +78,7 @@ export class RequestPipe {
       }
       if (!line.append(chunk.value.subarray(0, lfIndex))) return undefined;
       this.pending = chunk.value.subarray(lfIndex + 1);
-      return utf8.decode(line.value());
+      return line.value();
     }
   }
 
@@ -261,8 +263,10 @@ export async function readHeader(
   | undefined
 > {
   try {
-    const json = await pipe.header();
-    if (json === undefined) return undefined;
+    const line = await pipe.header();
+    if (line === undefined || !withinJsonBounds(line, maxHeaderValues(command), maxJsonDepth))
+      return undefined;
+    const json = utf8.decode(line);
     const decoded: unknown = JSON.parse(json);
     const parsed = RequestHeaderSchema.safeParse(decoded);
     if (!parsed.success || parsed.data.verb !== command || !uniqueJsonKeys(json, true))

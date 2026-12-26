@@ -40,6 +40,8 @@ The sole cursor input is `lastEventId`. An explicit resume sends it in the JSON 
 
 Unless specified otherwise, fields are required, `?` means absent or present with the stated type (not `null`), and enums are closed. Numbers must be finite and integer fields must be JSON safe integers. General identifiers are case-sensitive, nonempty, at most 128 bytes of printable ASCII (0x20–0x7E) and must not contain `@@`. These bounds apply to the control credential's `iss` field, node, client, lease, class, workspace, repository, plan, cache, execution, event and workload identifiers, and host architecture. Where a field has a more specific grammar, that grammar also applies. Paths, digests, SSH host and user fields, and credential encodings have their own rules. The request and lease `tag` and acquire refusal `detail` may be empty but are at most 256 bytes of the same printable ASCII without `@@`. Neither refusal `detail` nor data-plane ERR `message` may start with `llamactl sandbox: `, `sandbox-exec: `, `testhost-run: ` or `testhost-exec: `. `EpochS` is an integer Unix timestamp in UTC seconds. An expiry is exclusive. Durations use seconds unless a field ends in `Ms`.
 
+A control request's JSON input is at most 65536 bytes in UTF-8. Refuse a longer one as tRPC `BAD_REQUEST` before parsing it.
+
 Nodes must not use client-supplied identifiers (`repoKey`, `tag`, `client` or other request identifiers) as filesystem path components, shell text or option strings unless encoded or hashed first into a form safe for that context, for example a SHA-256 hex digest.
 
 ### 3.1 Classes and limits
@@ -621,7 +623,7 @@ The message for `lease_invalid` is always exactly `Invalid lease`. Messages must
 
 For every data-plane verb, stop at the first failing stage in this order:
 
-1. Validate the outer header and match its verb to the SSH command (`reject`). Do not validate the verb arguments or read the body at this stage.
+1. Validate the outer header and match its verb to the SSH command (`reject`). Do not validate the verb arguments or read the body at this stage. Before parsing the line, a node may refuse one that nests deeper, or holds more JSON values, than any valid request for the verb.
 2. Verify the token's MAC and claims, including expiry and the node, SSH client and lease bindings (`lease_invalid`). An absent lease record cannot satisfy the binding.
 3. Check lease state. A lease in state `preempted` returns `preempted` for any verb, even if it was preempted before the request. A released or expired lease returns `lease_invalid`.
 4. Require the signed and live grants, including the separate maintenance grant for `gc` (`reject`).

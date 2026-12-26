@@ -163,6 +163,13 @@ cap concurrent SSE streams per authenticated client. The node also enforces
 `TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
 authorization for `drain` separate from client credentials.
 
+Control handlers take input that the transport has already parsed, so the transport bounds it: refuse
+a request whose JSON input is over 65,536 bytes as `BAD_REQUEST` before parsing it, for every
+procedure, and count the bytes received rather than trusting a declared length. Every valid control
+input is far smaller. The data plane parses its own header: the node counts a header's JSON values
+and nesting before it builds any of them, and refuses one that holds more than a valid request for
+that verb can.
+
 Lease retention removes only a prefix of the event log. The cursor floor is the first event
 at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
 comes first. Replay from a retained `lastEventId` is gap-free. Return `BAD_REQUEST` for a
