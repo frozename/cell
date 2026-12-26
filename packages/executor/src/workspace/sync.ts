@@ -19,6 +19,7 @@ import {
   suppliedFiles,
   type WorkspaceContentStore,
 } from "./content.js";
+import { liveLeaseExpiry, untilTermination } from "./live-lease.js";
 import { withChangedParents } from "./parent-times.js";
 import { calculatePlan } from "./plan.js";
 import { RunningInstall } from "./running-install.js";
@@ -28,6 +29,7 @@ import {
   payloadBytes,
   type Plan,
   reject,
+  validateApplyRequest,
   validateArchive,
   validateDesiredManifest,
   validateInspected,
@@ -295,54 +297,7 @@ export class WorkspaceSync {
   }
 
   private checkLease(query: () => LeaseState, signal?: AbortSignal): number {
-    const state: unknown = query();
-    const now = this.now();
-    if (
-      typeof state !== "object" ||
-      state === null ||
-      !("state" in state) ||
-      !("expiresAt" in state) ||
-      typeof state.expiresAt !== "number" ||
-      !Number.isSafeInteger(state.expiresAt) ||
-      state.expiresAt < 0 ||
-      !Number.isFinite(now) ||
-      (state.state !== "active" &&
-        state.state !== "released" &&
-        state.state !== "expired" &&
-        state.state !== "preempted")
-    )
-      reject();
-    if (state.state === "preempted") throw new SyncPreempted();
-    if (state.state !== "active" || now >= state.expiresAt || signal?.aborted === true)
-      throw new SyncLeaseInvalid();
-    return state.expiresAt;
-  }
-
-  private async untilTermination<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-    let abort = (): void => undefined;
-    const stopped = new Promise<never>((_resolve, rejectOperation) => {
-      abort = (): void => {
-        rejectOperation(new SyncLeaseInvalid());
-      };
-      signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
-    });
-    try {
-      return await Promise.race([operation, stopped]);
-    } finally {
-      signal.removeEventListener("abort", abort);
-    }
-  }
-
-  private validateRequest(planId: string, bytes: number): void {
-    if (
-      typeof planId !== "string" ||
-      planId.length === 0 ||
-      !Number.isSafeInteger(bytes) ||
-      bytes < 0
-    )
-      reject();
-    if (bytes > maxArchiveWireBytes) throw new SyncQuota();
+    return liveLeaseExpiry(query(), this.now(), signal);
   }
 
   private async canonicalReaderArchive(
@@ -352,11 +307,11 @@ export class WorkspaceSync {
   ): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
     const owned = transferOwnedArchive(reader, signal);
     if (owned !== undefined) {
-      const archive = await this.untilTermination(owned, signal);
+      const archive = await untilTermination(owned, signal);
       this.checkLease(leaseState, signal);
       return archive;
     }
-    const archive: unknown = await this.untilTermination(reader.read(signal), signal);
+    const archive: unknown = await untilTermination(reader.read(signal), signal);
     this.checkLease(leaseState, signal);
     return canonicalArchive(archive);
   }
@@ -387,7 +342,7 @@ export class WorkspaceSync {
     fence: number | undefined,
   ): Promise<{ commit(): boolean }> {
     this.checkLease(leaseState, signal);
-    const commit = await this.untilTermination(
+    const commit = await untilTermination(
       this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal, fence),
       signal,
     );
@@ -468,10 +423,10 @@ export class WorkspaceSync {
       await this.applier.applyBatch(plan.response.remove, install, signal, prepare, ...offered);
       return;
     }
-    await this.untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
+    await untilTermination(this.applier.removeEntries(plan.response.remove, signal), signal);
     this.checkLease(leaseState, signal);
     const installed = this.applier.installEntries(install, signal, ...offered);
-    await this.untilTermination(this.install.watch(installed), signal);
+    await untilTermination(this.install.watch(installed), signal);
     const manifest = await this.stageManifest(plan, leaseState, signal, fence);
     this.checkLease(leaseState, signal);
     if (!manifest.commit()) reject();
@@ -487,7 +442,7 @@ export class WorkspaceSync {
     const { supplied = [], pin } = plan;
     let files: SuppliedFiles;
     try {
-      files = await this.untilTermination(suppliedFiles(supplied, pin), signal);
+      files = await untilTermination(suppliedFiles(supplied, pin), signal);
       await validateSupplied(plan, files.entries, this.pacer(leaseState, signal));
     } catch (error) {
       if (error instanceof SyncLeaseInvalid) throw error;
@@ -539,7 +494,7 @@ export class WorkspaceSync {
     reader: ArchiveReader,
   ): Promise<{ applied: number; bytes: number }> {
     this.checkLease(leaseState, signal);
-    this.validateRequest(planId, bytes);
+    validateApplyRequest(planId, bytes);
     const pending = this.current;
     const supplied =
       pending?.response.planId === planId && pending.lease === lease

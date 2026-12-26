@@ -11,7 +11,7 @@ import type { WorkPacer } from "./work-pacer.js";
 
 import { paxMilliseconds } from "./mtime.js";
 import { SyncQuota, SyncReject } from "./sync-errors.js";
-import { maxEntryPayloadBytes } from "./transfer-limits.js";
+import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 import { inspections, manifests } from "./validated.js";
 
 export interface Plan {
@@ -26,6 +26,17 @@ export interface Plan {
 
 export function reject(): never {
   throw new SyncReject();
+}
+
+export function validateApplyRequest(planId: string, bytes: number): void {
+  if (
+    typeof planId !== "string" ||
+    planId.length === 0 ||
+    !Number.isSafeInteger(bytes) ||
+    bytes < 0
+  )
+    reject();
+  if (bytes > maxArchiveWireBytes) throw new SyncQuota();
 }
 
 const hashChunkBytes = 1024 * 1024;
