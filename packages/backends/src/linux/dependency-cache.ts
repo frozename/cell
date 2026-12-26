@@ -16,7 +16,7 @@ import type { DependencyCaps, LinuxBackendOptions } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
 import {
-  manifestUsage,
+  decodeTreeUsage,
   namespaceCapped,
   NamespaceLocks,
   type TreeLimits,
@@ -26,8 +26,12 @@ import {
 import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { missing, patchPath, readChunks, record } from "./dependency-inputs.js";
+import { ManifestUsageReader, usageFile } from "./dependency-manifest.js";
 import { dependencyMemberPath } from "./paths.js";
 import { confinedPath, realPath, safeVolumeSource, text } from "./validation.js";
+
+/** Above the longest record of two safe integers. */
+const usageRecordCap = 128;
 
 type CacheAddress = Pick<CacheTuple, "namespace" | "cacheKey">;
 
@@ -316,15 +320,18 @@ export class DependencyCache {
   /** Undefined unless the manifest is a private read-only file of the service. */
   async manifestDigest(entry: string): Promise<string | undefined> {
     const digest = createHash("sha256");
-    const read = await this.readManifest(entry, (chunk) => digest.update(chunk));
+    const read = await this.readRecord(entry, "manifest.json", (chunk) => digest.update(chunk));
     return read ? digest.digest("hex") : undefined;
   }
 
-  private async readManifest(
+  /** False unless the file beside the tree is a private read-only file of the service. */
+  private async readRecord(
     entry: string,
+    name: "manifest.json" | typeof usageFile,
     consume: (chunk: Uint8Array) => void,
+    cap?: number,
   ): Promise<boolean> {
-    const path = join(entry, "manifest.json");
+    const path = join(entry, name);
     if (!(await inspect(entry, path)).isFile()) return false;
     const file = await confinedIO(
       entry,
@@ -336,7 +343,7 @@ export class DependencyCache {
       const info = await file.stat();
       if (!info.isFile() || info.uid !== this.serviceUid || fileMode(info.mode) !== 0o444)
         return false;
-      for await (const chunk of readChunks(file.fd)) consume(chunk);
+      for await (const chunk of readChunks(file.fd, cap)) consume(chunk);
       return true;
     } finally {
       await file.close();
@@ -345,8 +352,8 @@ export class DependencyCache {
 
   /**
    * Usage of every tree published in the entry's namespace except the entry itself, which the
-   * publish replaces. A tree whose manifest cannot be read has unknown usage, so the publish
-   * fails rather than risk exceeding the cap.
+   * publish replaces. A tree whose usage cannot be read has unknown usage, so the publish fails
+   * rather than risk exceeding the cap.
    */
   private async namespaceUsage(entry: string): Promise<TreeUsage> {
     const { root } = await this.layout();
@@ -368,17 +375,41 @@ export class DependencyCache {
     for (const child of children) {
       const sibling = join(namespace, child.name);
       if (sibling === entry) continue;
-      const chunks: Uint8Array[] = [];
-      if (
-        !child.isDirectory() ||
-        !(await this.readManifest(sibling, (chunk) => chunks.push(chunk)))
-      )
-        throw new Error("Dependency namespace usage unavailable");
-      const usage = manifestUsage(text(Buffer.concat(chunks)));
+      if (!child.isDirectory()) throw new Error("Dependency namespace usage unavailable");
+      const usage = (await this.recordedUsage(sibling)) ?? (await this.manifestUsage(sibling));
       bytes += usage.bytes;
       inodes += usage.inodes;
     }
     return { bytes, inodes };
+  }
+
+  /** Undefined for a tree published before usage was recorded. */
+  private async recordedUsage(entry: string): Promise<TreeUsage | undefined> {
+    const chunks: Uint8Array[] = [];
+    try {
+      const read = await this.readRecord(
+        entry,
+        usageFile,
+        (chunk) => chunks.push(chunk),
+        usageRecordCap,
+      );
+      if (!read) throw new Error("Dependency namespace usage unavailable");
+    } catch (error) {
+      if (missing(error)) return undefined;
+      throw error;
+    }
+    return decodeTreeUsage(JSON.parse(text(Buffer.concat(chunks))));
+  }
+
+  /** Counts the manifest as it is read, so neither its size nor its parse holds up the process. */
+  private async manifestUsage(entry: string): Promise<TreeUsage> {
+    const reader = new ManifestUsageReader();
+    const add = (chunk: Uint8Array): void => {
+      reader.add(chunk);
+    };
+    if (!(await this.readRecord(entry, "manifest.json", add)))
+      throw new Error("Dependency namespace usage unavailable");
+    return reader.usage();
   }
 
   /** Runs one publish under the caps; a namespace cap holds the namespace until it ends. */
