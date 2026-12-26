@@ -8,6 +8,7 @@ import {
 } from "./types.js";
 
 export interface PatchLimits {
+  readonly patchCount: number;
   readonly patchFileBytes: number;
   readonly patchTotalBytes: number;
 }
@@ -21,10 +22,13 @@ export function isPatchMap(value: unknown): value is Record<string, unknown> | u
 export function readPatchMap(
   value: unknown,
   registryKeys: ReadonlySet<string>,
+  maxEntries: number,
 ): Map<string, string> {
   if (!isPatchMap(value)) throw new PrepareInputError("Invalid patched dependencies map");
+  const entries = Object.entries(value ?? {});
+  if (entries.length > maxEntries) throw new PrepareInputError("Too many patched dependencies");
   const result = new Map<string, string>();
-  for (const [key, path] of Object.entries(value ?? {})) {
+  for (const [key, path] of entries) {
     if (!registryKeys.has(key))
       throw new PrepareInputError("Patch key does not name a registry package");
     if (typeof path !== "string" || !path.endsWith(".patch") || !isConfinedPatchPath(path))

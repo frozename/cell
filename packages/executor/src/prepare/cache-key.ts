@@ -70,9 +70,13 @@ export function computePatchSetDigest(
   const count = Buffer.alloc(8);
   count.writeBigUInt64BE(BigInt(ordered.length));
   const hash = createHash("sha256").update(count);
+  // Entries may share a file, so the work must follow the file bytes and not the entry count.
+  const fileDigests = new Map<Uint8Array, Uint8Array>();
   for (const { key, path, bytes } of ordered) {
     appendFields(hash, [key, Buffer.from(path, "utf8")]);
-    hash.update(createHash("sha256").update(bytes).digest());
+    const fileDigest = fileDigests.get(bytes) ?? createHash("sha256").update(bytes).digest();
+    fileDigests.set(bytes, fileDigest);
+    hash.update(fileDigest);
   }
   return hash.digest();
 }

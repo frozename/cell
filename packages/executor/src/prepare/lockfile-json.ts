@@ -1,3 +1,5 @@
+import { PrepareInputError } from "./types.js";
+
 const maxDepth = 64;
 const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
 const whitespace = /^[ \t\r\n]$/u;
@@ -13,6 +15,20 @@ interface ParsedLockfileJson {
 
 export type ObjectKeyOrder = (object: Readonly<Record<string, unknown>>) => readonly string[];
 
+/** Counts every parsed JSON value, primitives included, across all inputs that share it. */
+export class JsonValueBudget {
+  private remaining: number;
+
+  constructor(limit: number) {
+    this.remaining = limit;
+  }
+
+  take(): void {
+    if (this.remaining <= 0) throw new PrepareInputError("Dependency inputs exceed value limit");
+    this.remaining -= 1;
+  }
+}
+
 class DependencyJsonParser {
   private at = 0;
   private versionToken: string | undefined;
@@ -20,15 +36,18 @@ class DependencyJsonParser {
   private readonly digits = /\d+/uy;
   private readonly source: string;
   private readonly lockfile: boolean;
+  private readonly budget: JsonValueBudget;
   private readonly keyOrder: WeakMap<object, readonly string[]> | undefined;
 
   constructor(
     source: string,
     dialect: "lockfile" | "manifest",
+    budget: JsonValueBudget,
     keyOrder?: WeakMap<object, readonly string[]>,
   ) {
     this.source = source;
     this.lockfile = dialect === "lockfile";
+    this.budget = budget;
     this.keyOrder = keyOrder;
   }
 
@@ -59,6 +78,7 @@ class DependencyJsonParser {
   }
 
   private value(depth: number): unknown {
+    this.budget.take();
     this.skipWhitespace();
     const start = this.source[this.at];
     if (start === "{" || start === "[") {
@@ -163,13 +183,16 @@ class DependencyJsonParser {
   }
 }
 
-export function parseLockfileJson(source: string): ParsedLockfileJson {
-  return new DependencyJsonParser(source, "lockfile").parse();
+export function parseLockfileJson(source: string, budget: JsonValueBudget): ParsedLockfileJson {
+  return new DependencyJsonParser(source, "lockfile", budget).parse();
 }
 
-export function parseManifestJson(source: string): { value: unknown; keysOf: ObjectKeyOrder } {
+export function parseManifestJson(
+  source: string,
+  budget: JsonValueBudget,
+): { value: unknown; keysOf: ObjectKeyOrder } {
   const keyOrder = new WeakMap<object, readonly string[]>();
-  const { value } = new DependencyJsonParser(source, "manifest", keyOrder).parse();
+  const { value } = new DependencyJsonParser(source, "manifest", budget, keyOrder).parse();
   // Bun resolves selector collisions in source order, even for integer-like package names.
   return { value, keysOf: (object) => keyOrder.get(object) ?? [] };
 }

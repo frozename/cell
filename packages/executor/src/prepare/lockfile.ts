@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 
-import { type ObjectKeyOrder, parseLockfileJson, parseManifestJson } from "./lockfile-json.js";
+import {
+  JsonValueBudget,
+  type ObjectKeyOrder,
+  parseLockfileJson,
+  parseManifestJson,
+} from "./lockfile-json.js";
 import {
   hasAllowedTupleMetadata,
   hasCaseCollision,
@@ -32,14 +37,21 @@ export interface DependencyInputLimits extends PatchLimits {
   readonly lockfileBytes: number;
   readonly manifestBytes: number;
   readonly memberCount: number;
+  /** JSON values, primitives included, in the lockfile and all manifests together. */
+  readonly valueCount: number;
 }
 
 export const DEFAULT_DEPENDENCY_INPUT_LIMITS: Readonly<DependencyInputLimits> = Object.freeze({
   lockfileBytes: 32 * 1024 * 1024,
   manifestBytes: 1024 * 1024,
   memberCount: 512,
+  // The largest patch map seen in a set of public bun.lock files has 26 entries.
+  patchCount: 1024,
   patchFileBytes: 1024 * 1024,
   patchTotalBytes: 8 * 1024 * 1024,
+  // The largest public bun.lock sampled (2.4 MB, 8,484 packages) holds 74,725 values. Bun writes
+  // 8 to 9 values for each package, so this is over six times that file: about 55,000 packages.
+  valueCount: 500_000,
 });
 
 export function selectLockfile(
@@ -80,7 +92,8 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function parseBytes<T>(bytes: Uint8Array, message: string, parse: (text: string) => T): T {
   try {
     return parse(decoder.decode(bytes));
-  } catch {
+  } catch (error) {
+    if (error instanceof PrepareInputError) throw error;
     throw new PrepareInputError(message);
   }
 }
@@ -102,13 +115,14 @@ function validateLockfileKeys(lock: Record<string, unknown>): void {
 export function parseBunLock(
   bytes: Uint8Array,
   maxBytes = DEFAULT_DEPENDENCY_INPUT_LIMITS.lockfileBytes,
+  budget = new JsonValueBudget(DEFAULT_DEPENDENCY_INPUT_LIMITS.valueCount),
 ): BunLock {
   checkLockfileSize(bytes, maxBytes);
   const {
     value: lock,
     versionToken,
     configToken,
-  } = parseBytes(bytes, "Invalid Bun lockfile", parseLockfileJson);
+  } = parseBytes(bytes, "Invalid Bun lockfile", (text) => parseLockfileJson(text, budget));
   if (!isRecord(lock)) throw new PrepareInputError("Invalid Bun lockfile");
   const { lockfileVersion, configVersion = 0, workspaces, packages } = lock;
   // Bun 1.4.3 writes v2 with the same workspace, package and config shapes checked here as v1.
@@ -234,7 +248,7 @@ export function validateLockfilePolicy(
   registryOrigins: readonly string[],
 ): void {
   validateLockedWorkspaces(lock, members);
-  validateLockedPackages(lock, registryOrigins);
+  validateLockedPackages(lock, registryOrigins, DEFAULT_DEPENDENCY_INPUT_LIMITS.patchCount);
 }
 
 function validateLockedWorkspaces(lock: BunLock, members: readonly string[]): void {
@@ -249,6 +263,7 @@ function validateLockedWorkspaces(lock: BunLock, members: readonly string[]): vo
 function validateLockedPackages(
   lock: BunLock,
   registryOrigins: readonly string[],
+  maxPatches: number,
 ): {
   catalogs: ReturnType<typeof readCatalogs>;
   overrides: ReturnType<typeof readLockedOverrides>;
@@ -271,7 +286,7 @@ function validateLockedPackages(
     catalogs: readCatalogs(lock),
     overrides: readLockedOverrides(lock, packageNames),
     registryKeys,
-    patches: readPatchMap(lock["patchedDependencies"], registryKeys),
+    patches: readPatchMap(lock["patchedDependencies"], registryKeys, maxPatches),
   };
 }
 
@@ -279,11 +294,16 @@ function checkManifestSize(bytes: Uint8Array, maxBytes: number): void {
   if (bytes.byteLength > maxBytes) throw new PrepareInputError("Manifest exceeds size limit");
 }
 
-function parseManifest(bytes: Uint8Array): {
+function parseManifest(
+  bytes: Uint8Array,
+  budget: JsonValueBudget,
+): {
   fields: Record<string, unknown>;
   keysOf: ObjectKeyOrder;
 } {
-  const { value, keysOf } = parseBytes(bytes, "Invalid package.json", parseManifestJson);
+  const { value, keysOf } = parseBytes(bytes, "Invalid package.json", (text) =>
+    parseManifestJson(text, budget),
+  );
   if (!isRecord(value)) throw new PrepareInputError("Invalid package.json");
   return { fields: value, keysOf };
 }
@@ -322,24 +342,29 @@ export function validateDependencyInputs(
   const { rootManifest } = inputs;
   if (rootManifest === null) throw new PrepareInputError("Root package.json is missing");
   checkManifestSize(rootManifest, limits.manifestBytes);
-  const { fields: root, keysOf } = parseManifest(rootManifest);
+  const budget = new JsonValueBudget(limits.valueCount);
+  const { fields: root, keysOf } = parseManifest(rootManifest, budget);
   const members = validateMembers(inputs.members, parseMemberPatterns(root["workspaces"]), limits);
-  const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes);
+  const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes, budget);
   validateLockedWorkspaces(
     lock,
     members.map(({ path }) => path),
   );
   validateWorkspaceManifest(root, lock.workspaces[""]);
   for (const { path, manifest } of members) {
-    const { fields } = parseManifest(manifest);
+    const { fields } = parseManifest(manifest, budget);
     if (Object.hasOwn(fields, "patchedDependencies"))
       throw new PrepareInputError("Workspace members cannot declare patched dependencies");
     validateWorkspaceManifest(fields, lock.workspaces[path]);
   }
-  const policy = validateLockedPackages(lock, origins);
+  const policy = validateLockedPackages(lock, origins, limits.patchCount);
   validateManifestCatalogs(root, policy.catalogs);
   validateManifestOverrides(root, keysOf, policy.overrides);
-  const rootPatches = readPatchMap(root["patchedDependencies"], policy.registryKeys);
+  const rootPatches = readPatchMap(
+    root["patchedDependencies"],
+    policy.registryKeys,
+    limits.patchCount,
+  );
   // The typed API requires patches, but older in-process providers omit it.
   const candidate: unknown = inputs.patches;
   const supplied = candidate === undefined ? [] : candidate;
