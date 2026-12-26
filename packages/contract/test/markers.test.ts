@@ -133,6 +133,61 @@ test("selects the bunx command token", () => {
   );
 });
 
+// Kills: dropping trailing separators, the root path or a repeated separator from the basename rule.
+test("names the last path component of the timeout command", () => {
+  for (const [path, token] of [
+    ["task", "task"],
+    ["/workspace/task", "task"],
+    ["/workspace/task///", "task"],
+    ["//workspace//task", "task"],
+    ["/", "/"],
+    ["///", "/"],
+    ["", ""],
+  ] as const) {
+    expect(contract.formatTimeoutMarker([path], 1)).toBe(
+      `sandbox-exec: ${token} timed out after 1s`,
+    );
+  }
+});
+
+// Kills: finding the end of the last path component again from every separator before it.
+test("builds the timeout marker in time linear in the command text", () => {
+  const separators = "/".repeat(131_072);
+  const started = performance.now();
+  expect(contract.formatTimeoutMarker([`${separators}task`], 1)).toBe(
+    "sandbox-exec: task timed out after 1s",
+  );
+  expect(contract.formatTimeoutMarker(["bun", `${separators}task${separators}`], 1)).toBe(
+    "sandbox-exec: task timed out after 1s",
+  );
+  expect(performance.now() - started).toBeLessThan(1_000);
+});
+
+// Kills: an unbounded token, a bound below the longest file name, or bounding before the selection.
+test("bounds the command text in the timeout marker to the longest file name", () => {
+  const longest = "n".repeat(255);
+  for (const name of [longest, `${longest}n`, longest.repeat(100)]) {
+    for (const argv of [[`/workspace/${name}`], ["bun", `/workspace/${name}`]] as const) {
+      const marker = contract.formatTimeoutMarker(argv, 1);
+      expect(marker).toBe(`sandbox-exec: ${longest} timed out after 1s`);
+      expect(contract.parseMarkers(marker, 124).marker).toEqual({ kind: "timeout" });
+    }
+  }
+});
+
+// Kills: bounding the encoded token, which can split an escape, or a cut the parser rejects.
+test("parses a bounded timeout marker whose token needs escapes", () => {
+  for (const [name, token] of [
+    ["\u0080".repeat(256), "\\u0080".repeat(255)],
+    ['"'.repeat(256), '\\"'.repeat(255)],
+    [`${"n".repeat(254)}\u{1f600}`, `${"n".repeat(254)}\\ud83d`],
+  ] as const) {
+    const marker = contract.formatTimeoutMarker([name], 1);
+    expect(marker).toBe(`sandbox-exec: ${token} timed out after 1s`);
+    expect(contract.parseMarkers(marker, 124).marker).toEqual({ kind: "timeout" });
+  }
+});
+
 // Kills: accepting trailing spaces after a timeout marker.
 test("rejects trailing spaces after timeout markers", () => {
   expect(contract.parseMarkers("sandbox-exec: test timed out after 1s ", 124).marker).toBeNull();

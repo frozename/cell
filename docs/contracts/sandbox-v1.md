@@ -695,7 +695,7 @@ The fixed v1 Bun built-in subcommand list (including aliases and reserved comman
 
 `a`, `add`, `audit`, `auth`, `build`, `bun`, `c`, `check`, `ci`, `cloud`, `completions`, `config`, `create`, `dedupe`, `deploy`, `discord`, `exec`, `fuzzilli`, `getcompletes`, `help`, `i`, `info`, `init`, `install`, `link`, `list`, `login`, `logout`, `outdated`, `patch`, `patch-commit`, `pm`, `prune`, `publish`, `r`, `remove`, `repl`, `rm`, `run`, `test`, `uninstall`, `unlink`, `up`, `update`, `upgrade`, `use`, `whoami`, `why`, `x`.
 
-Encode the selected basename as JSON string contents without the surrounding quotes. Use the short escapes `\b`, `\t`, `\n`, `\f` and `\r` where applicable and lowercase `\u00xx` for the other characters in U+0000 through U+001F and U+007F through U+009F. Escape `"` and `\`, and leave other characters unchanged. `<s>` is `exec.args.timeoutS` as an unsigned decimal integer without leading zeros. Encode the complete line in UTF-8 and terminate it with exactly one LF on both the SSH and CLI streams.
+Keep at most the first 255 UTF-16 code units of the selected basename, which holds any name a Linux filesystem can store. Encode the result as JSON string contents without the surrounding quotes. Use the short escapes `\b`, `\t`, `\n`, `\f` and `\r` where applicable and lowercase `\u00xx` for the other characters in U+0000 through U+001F and U+007F through U+009F. Write an unpaired surrogate, including one the bound leaves, as lowercase `\udxxx`. Escape `"` and `\`, and leave other characters unchanged. `<s>` is `exec.args.timeoutS` as an unsigned decimal integer without leading zeros. Encode the complete line in UTF-8 and terminate it with exactly one LF on both the SSH and CLI streams.
 
 Failure to verdict summary:
 

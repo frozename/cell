@@ -7,9 +7,16 @@ const BUN_COMMANDS = new Set(
   ),
 );
 
+// The longest name Linux filesystems store is 255 bytes, and no name has more UTF-16 units than
+// bytes, so the bound never shortens the name of a program that ran.
+const maxTokenLength = 255;
+
+// A scan from the end, because an end-anchored pattern retries at every separator before it.
 function basename(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || (path.startsWith("/") ? "/" : "");
+  let end = path.length;
+  while (end > 0 && path[end - 1] === "/") end -= 1;
+  if (end === 0) return path.slice(0, 1);
+  return path.slice(path.lastIndexOf("/", end - 1) + 1, end);
 }
 
 export function formatTimeoutMarker(argv: readonly [string, ...string[]], seconds: number): string {
@@ -27,7 +34,7 @@ export function formatTimeoutMarker(argv: readonly [string, ...string[]], second
   ) {
     token = basename(next);
   }
-  return `sandbox-exec: ${encodeToken(token)} timed out after ${String(seconds)}s`;
+  return `sandbox-exec: ${encodeToken(token.slice(0, maxTokenLength))} timed out after ${String(seconds)}s`;
 }
 
 function encodeToken(token: string): string {
