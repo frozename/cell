@@ -194,6 +194,8 @@ export class LinuxContainerBackend implements IsolationBackend {
         : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots, {
             quarantined: (leaseId): Promise<boolean> =>
               this.workspaceRemoval.hasQuarantinedTree(leaseId),
+            clearStage: (slot, leaseId): Promise<void> =>
+              this.workspaceRemoval.clearStage(slot, leaseId, this.workspaceStagingTimeoutMs),
           });
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,

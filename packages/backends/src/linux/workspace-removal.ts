@@ -12,7 +12,7 @@ import { realPath, safeLeaseName, text } from "./validation.js";
 import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
 import { commandMoveRunner, type MoveExit, type MoveRunner } from "./workspace-move-process.js";
 import { inspectionOutputMaxBytes } from "./workspace-protocol.js";
-import { absentTreeExit } from "./workspace-tree.js";
+import { absentTreeExit, STAGE_LEAF } from "./workspace-tree.js";
 
 /** Where a lease's tree lives: the parent directory and the walked directory name. */
 export interface WorkspaceTreePosition {
@@ -195,10 +195,26 @@ export class WorkspaceRemoval {
         stageTimeoutMs,
       );
     }
-    if (tree === undefined) return;
-    const result = await this.treeCommand("remove-tree", tree, leaseId, this.treeTimeoutMs);
+    if (tree !== undefined) await this.removeAt(tree, leaseId, this.treeTimeoutMs);
+  }
+
+  private async removeAt(
+    tree: WorkspaceTreePosition,
+    leaseId: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const result = await this.treeCommand("remove-tree", tree, leaseId, timeoutMs);
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace removal", result);
+  }
+
+  /**
+   * Removes the whole stage under a slot no lease is bound to, whichever lease left it. Staged
+   * entries can belong to a subordinate uid, so only the helper's user namespace can remove them.
+   */
+  async clearStage(parent: string, leaseId: string, timeoutMs: number): Promise<void> {
+    safeLeaseName(leaseId);
+    await this.removeAt({ parent: await realPath(parent), tree: STAGE_LEAF }, leaseId, timeoutMs);
   }
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {

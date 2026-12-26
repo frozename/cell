@@ -10,6 +10,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
 } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -52,13 +53,18 @@ interface SlotRecord {
   readonly holds: Record<string, string>;
 }
 
-/** Injectable seams the backend and the tests use; production passes neither. */
+/** Seams the backend supplies and the tests replace. */
 export interface WorkspaceSlotInternals {
   /**
    * Reports whether a lease has a tree parked under quarantine, so a legacy record — one
    * written before holds existed — can migrate its binding into a hold on read.
    */
   readonly quarantined?: (leaseId: string) => Promise<boolean>;
+  /**
+   * Removes the leftover stage under a slot directory from inside the user namespace, on behalf of
+   * the lease being bound. Without it the service user removes what it can.
+   */
+  readonly clearStage?: (slotDirectory: string, leaseId: string) => Promise<void>;
   /**
    * Crash-injection seam: runs after the temporary record is written and fsynced and before
    * the rename commits it, so a test can prove the record survives a crash there untouched.
@@ -159,6 +165,8 @@ export class WorkspaceSlots {
   private readonly path: string;
   private readonly internals: WorkspaceSlotInternals;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Slots whose stage last failed to clear, tried only once no other slot is free. */
+  private readonly uncleared = new Set<string>();
 
   constructor(
     root: string,
@@ -390,15 +398,52 @@ export class WorkspaceSlots {
    * finished, not a free slot: the next lease would inherit a directory it did not create, and
    * the exclusive workspace mkdir could not recreate it.
    */
-  private async free(record: SlotRecord): Promise<string | undefined> {
+  private async *free(record: SlotRecord): AsyncGenerator<string> {
     const held = new Set([...Object.values(record.bindings), ...Object.keys(record.holds)]);
-    for (const { name: slot } of this.slots) {
-      if (held.has(slot)) continue;
+    const names = this.slots.map(({ name }) => name).filter((slot) => !held.has(slot));
+    const ordered = [
+      ...names.filter((slot) => !this.uncleared.has(slot)),
+      ...names.filter((slot) => this.uncleared.has(slot)),
+    ];
+    for (const slot of ordered) {
       if (!(await this.provisioned(slot))) continue;
       if (await this.workspaceExists(this.layout(slot).workspace)) continue;
-      return slot;
+      yield slot;
     }
-    return undefined;
+  }
+
+  /** The first free slot whose stage is proven empty; one that is not leaves the others usable. */
+  private async claimFree(record: SlotRecord, leaseId: string): Promise<WorkspaceSlotBinding> {
+    let failure: Error | undefined;
+    for await (const slot of this.free(record)) {
+      const layout = this.layout(slot);
+      try {
+        await this.freshStage(layout, leaseId);
+        return layout;
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+        console.error(`Workspace slot ${slot} skipped: ${failure.message}`);
+      }
+    }
+    throw failure ?? new Error("workspace slot pool is exhausted");
+  }
+
+  private async claimRequested(
+    record: SlotRecord,
+    leaseId: string,
+    slot: string,
+  ): Promise<WorkspaceSlotBinding> {
+    if (Object.values(record.bindings).includes(slot))
+      throw new Error("workspace slot is already bound to another lease");
+    if (record.holds[slot] !== undefined)
+      throw new Error("workspace slot is held by a quarantined tree");
+    if (!(await this.provisioned(slot))) throw new Error("workspace slot is not provisioned");
+    const layout = this.layout(slot);
+    // An explicitly requested slot is held to the same rule free() applies: a leftover
+    // workspace directory is residue from a lease that never finished, not a free slot.
+    if (await this.workspaceExists(layout.workspace)) throw new Error("workspace slot is not free");
+    await this.freshStage(layout, leaseId);
+    return layout;
   }
 
   /** True when `slot` names an entry of the configured pool. */
@@ -454,23 +499,10 @@ export class WorkspaceSlots {
             return { binding: this.layout(existing), created: false };
           record = await this.holdStaleBinding(record, leaseId, existing);
         }
-        if (slot !== undefined && Object.values(record.bindings).includes(slot))
-          throw new Error("workspace slot is already bound to another lease");
-        if (slot !== undefined && record.holds[slot] !== undefined)
-          throw new Error("workspace slot is held by a quarantined tree");
-        const chosen: string | undefined = slot ?? (await this.free(record));
-        if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
-        if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
-        const layout = this.layout(chosen);
-        // An explicitly requested slot is held to the same rule free() applies: a leftover
-        // workspace directory is residue from a lease that never finished, not a free slot.
-        if (await this.workspaceExists(layout.workspace))
-          throw new Error("workspace slot is not free");
-        // Staging content a crashed lease left behind would count against the reused slot's
-        // project quota, so every fresh binding starts from an empty staging directory.
-        await rm(layout.stage, { recursive: true, force: true });
-        await this.makeStage(layout.stage);
-        record.bindings[leaseId] = chosen;
+        const layout = await (slot === undefined
+          ? this.claimFree(record, leaseId)
+          : this.claimRequested(record, leaseId, slot));
+        record.bindings[leaseId] = layout.slot;
         await this.write(record);
         return { binding: layout, created: true };
       },
@@ -510,6 +542,34 @@ export class WorkspaceSlots {
   private async parkedUnderQuarantine(leaseId: string): Promise<boolean> {
     if (this.internals.quarantined === undefined) return false;
     return await this.internals.quarantined(leaseId);
+  }
+
+  /**
+   * Staging content a crashed lease left behind would count against the reused slot's project
+   * quota, so every fresh binding starts from an empty staging directory. A released lease leaves
+   * its stage empty, which needs no helper; a slot whose stage cannot be cleared is not bound.
+   */
+  private async freshStage(layout: WorkspaceSlotBinding, leaseId: string): Promise<void> {
+    try {
+      if (!(await this.removeEmptyStage(layout.stage)))
+        await (this.internals.clearStage?.(dirname(layout.stage), leaseId) ??
+          rm(layout.stage, { recursive: true, force: true }));
+    } catch (error) {
+      this.uncleared.add(layout.slot);
+      throw new Error("workspace slot stage could not be cleared", { cause: error });
+    }
+    this.uncleared.delete(layout.slot);
+    await this.makeStage(layout.stage);
+  }
+
+  /** False when something is left at the stage's name. */
+  private async removeEmptyStage(stage: string): Promise<boolean> {
+    try {
+      await confinedIO<Promise<void>, []>(this.root, stage, rmdir);
+      return true;
+    } catch (error) {
+      return isMissing(error);
+    }
   }
 
   /** Creates the slot's staging directory. Provisioning owns the slot directory itself. */
