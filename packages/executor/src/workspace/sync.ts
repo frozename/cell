@@ -28,6 +28,7 @@ import {
   canonicalArchive,
   payloadBytes,
   type Plan,
+  type PlanBase,
   reject,
   validateApplyRequest,
   validateArchive,
@@ -60,14 +61,6 @@ export type {
 
 function byteOrder(left: ArchiveEntry, right: ArchiveEntry): number {
   return Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
-}
-
-/** What a plan is calculated from; it is issued only if none of it has changed since. */
-interface PlanBase {
-  readonly generation: number;
-  readonly snapshot: ManifestEntry[] | undefined;
-  readonly stale: readonly string[];
-  readonly needsInspection: boolean;
 }
 
 /**

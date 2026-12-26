@@ -14,6 +14,14 @@ import { SyncQuota, SyncReject } from "./sync-errors.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 import { inspections, manifests } from "./validated.js";
 
+/** What a plan is calculated from; it is issued only if none of it has changed since. */
+export interface PlanBase {
+  readonly generation: number;
+  readonly snapshot: ManifestEntry[] | undefined;
+  readonly stale: readonly string[];
+  readonly needsInspection: boolean;
+}
+
 export interface Plan {
   lease: string;
   generation: number;
