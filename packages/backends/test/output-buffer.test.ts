@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execPath } from "node:process";
 
@@ -19,24 +22,125 @@ function streamOf(chunks: readonly Uint8Array[]): ReadableStream<Uint8Array> {
   });
 }
 
-// Kills: losing, repeating or reordering bytes where a chunk ends on, before or past the end of a
-// segment, returning the unwritten rest of the last segment, or keeping a copied chunk's memory.
-test("chunks of any size arrive in full and in order", async () => {
-  const segment = 16 * 1024;
-  const sizes = [0, 1, 7, 0, 63, 4096, segment, segment - 1, 3 * segment + 5, 2 * MIB + 9, 3];
+/** Bytes in chunks of the given sizes, and all of them in one array. */
+function chunksOf(sizes: readonly number[]): { chunks: Uint8Array[]; whole: Uint8Array } {
   const total = sizes.reduce((sum, size) => sum + size, 0);
   const whole = Uint8Array.from({ length: total }, (_, index) => (index * 31) % 251);
   let offset = 0;
-  const chunks = sizes.map((size) => whole.slice(offset, (offset += size)));
-  const collected = await collectStream(streamOf(chunks));
-  expect(collected.byteLength).toBe(total);
-  expect(collected.buffer.byteLength).toBe(total);
+  return { chunks: sizes.map((size) => whole.slice(offset, (offset += size))), whole };
+}
+
+function reservedBytes({ buffer }: Uint8Array): number {
+  if (!(buffer instanceof ArrayBuffer)) throw new Error("not an ArrayBuffer");
+  return buffer.maxByteLength;
+}
+
+// Kills: losing, repeating or reordering bytes where the buffer grows, moves to a reservation or
+// is full, returning a buffer longer than the output, or keeping a copied chunk's memory.
+test("chunks of any size arrive in full and in order", async () => {
+  const small = [0, 1, 7, 0, 63, 4096, 16 * 1024, 100_003];
+  const large = [...small, MIB, 5 * MIB + 9, 3, 4 * MIB, 2 * MIB, 1];
+  for (const sizes of [[], [0], [1], small, [MIB], [MIB, 1], [MIB - 1, 1, 1], large]) {
+    const { chunks, whole } = chunksOf(sizes);
+    for (const limit of [whole.byteLength, 528 * MIB]) {
+      const given = chunks.map((chunk) => chunk.slice());
+      const collected = await collectStream(streamOf(given), limit);
+      expect(collected.byteLength).toBe(whole.byteLength);
+      expect(collected.buffer.byteLength).toBe(whole.byteLength);
+      expect(Buffer.compare(collected, whole)).toBe(0);
+      expect(given.map((chunk) => chunk.byteLength)).toEqual(sizes.map(() => 0));
+    }
+  }
+});
+
+// Kills: reserving address space for an output of at most 1 MiB, as nearly every command's is,
+// whether its limit is large, small or the default.
+test("an output of at most 1 MiB comes in a plain buffer of its own size", async () => {
+  for (const sizes of [[], [5], [5, 6, 7], [MIB - 1, 1]]) {
+    const { chunks, whole } = chunksOf(sizes);
+    const collected = await collectStream(streamOf(chunks), 528 * MIB);
+    expect(reservedBytes(collected)).toBe(whole.byteLength);
+  }
+  const byDefault = await runPodmanProcess({
+    argv: ["/bin/sh", "-c", `yes | head -c ${String(MIB + 1)}`],
+    env: { PATH: "/usr/bin:/bin" },
+  });
+  expect(byDefault.outputLimitReached).toBe(true);
+  expect(byDefault.stdout.byteLength).toBe(MIB);
+  expect(reservedBytes(byDefault.stdout)).toBe(MIB);
+});
+
+// Kills: reserving more than the limit, or asking for a reservation the runtime refuses when the
+// limit is higher than any buffer can be.
+test.each([
+  [3 * MIB, 3 * MIB],
+  [Number.POSITIVE_INFINITY, 4096 * MIB],
+])("an output over 1 MiB under a limit of %d is reserved %d bytes", async (limit, reserved) => {
+  const { chunks, whole } = chunksOf([MIB, MIB, 9]);
+  const collected = await collectStream(streamOf(chunks), limit);
   expect(Buffer.compare(collected, whole)).toBe(0);
-  expect(chunks.map((chunk) => chunk.byteLength)).toEqual(sizes.map(() => 0));
-  expect([...(await collectStream(streamOf([whole.slice(0, segment)])))]).toEqual([
-    ...whole.subarray(0, segment),
-  ]);
-  expect((await collectStream(streamOf([]))).byteLength).toBe(0);
+  expect(reservedBytes(collected)).toBe(reserved);
+});
+
+// Kills: growing past the limit the caller set, for an output held in either kind of buffer.
+test.each([10, 2 * MIB])("a stream longer than its limit of %d is refused", async (limit) => {
+  const { chunks } = chunksOf([limit, 1]);
+  const collected = collectStream(streamOf(chunks), limit);
+  expect(await collected.catch((error: unknown) => error)).toBeInstanceOf(RangeError);
+});
+
+// Kills: returning a buffer that something the output is handed to refuses, reads wrongly or reads
+// past the end of, or that changes its size or content.
+test("a large output is accepted wherever outputs go", async () => {
+  const { chunks, whole } = chunksOf([MIB, 2 * MIB + 5]);
+  const collected = await collectStream(streamOf(chunks), 528 * MIB);
+  const part = collected.subarray(1001, 2 * MIB + 1);
+  const expected = Buffer.from(whole.slice(1001, 2 * MIB + 1));
+  const same = (bytes: Uint8Array): void => {
+    expect(Buffer.compare(bytes, expected)).toBe(0);
+  };
+  const path = join(tmpdir(), `cell-output-${crypto.randomUUID()}`);
+
+  same(Buffer.from(part.buffer, part.byteOffset, part.byteLength));
+  same(Buffer.concat([part]));
+  same(Uint8Array.from(part));
+  expect(new TextDecoder().decode(part)).toBe(new TextDecoder().decode(expected));
+  expect(new DataView(part.buffer, part.byteOffset, part.byteLength).getUint32(8)).toBe(
+    expected.readUInt32BE(8),
+  );
+  expect(createHash("sha256").update(part).digest("hex")).toBe(
+    createHash("sha256").update(expected).digest("hex"),
+  );
+  same(await new Response(part).bytes());
+  const echoed = await runPodmanProcess({
+    argv: ["/bin/cat"],
+    env: {},
+    stdin: part,
+    outputMaxBytes: 4 * MIB,
+  });
+  same(echoed.stdout);
+  try {
+    await Bun.write(path, part);
+    same(await Bun.file(path).bytes());
+  } finally {
+    await rm(path, { force: true });
+  }
+  expect(collected.buffer.byteLength).toBe(whole.byteLength);
+  expect(Buffer.compare(collected, whole)).toBe(0);
+});
+
+// Kills: resizing a collected output anywhere else, which would change it under every view of it.
+test("only the collector resizes a buffer", async () => {
+  const root = join(import.meta.dir, "..", "src");
+  const resizing: string[] = [];
+  for await (const path of new Bun.Glob("**/*.ts").scan(root))
+    if (
+      /\.(?:resize|transferToFixedLength)\(|\bmaxByteLength\b/u.test(
+        await Bun.file(join(root, path)).text(),
+      )
+    )
+      resizing.push(path);
+  expect(resizing).toEqual(["linux/output-buffer.ts"]);
 });
 
 // Kills: freeing a read's buffer while another read shares it. The collector frees each read once
@@ -109,9 +213,8 @@ async function collections(
   return { grownBytes: grownKiB * 1024, medianGapMs };
 }
 
-// Kills: joining the output while all its segments are still held, or leaving each copied segment
-// to the garbage collector or to the allocator, any of which holds the output about twice; or one
-// lost or changed byte.
+// Kills: copying the collected output into another buffer at the end, or gathering it in parts that
+// are joined, either of which can hold the output about twice; or one lost or changed byte.
 test.each(["stdout", "stderr"])(
   "a command's %s at the limit is held about once",
   async (stream) => {
@@ -121,8 +224,8 @@ test.each(["stdout", "stderr"])(
   60_000,
 );
 
-// Kills: reserving memory for the whole limit when the output is far below it, which costs a
-// process that has collected before that much memory and one long step to fill it.
+// Kills: taking memory for the whole limit, rather than address space alone, when the output is
+// far below it, which costs that much memory and one long step to fill it.
 test.each(["stdout", "stderr"])(
   "a command's %s far below the limit costs memory in proportion to it, each time",
   async (stream) => {
@@ -133,8 +236,8 @@ test.each(["stdout", "stderr"])(
   60_000,
 );
 
-// Kills: joining the output in one step, or into a buffer the runtime fills with zeroes first; or
-// reading a stream that always has more to give without yielding. The median allows for a run that
+// Kills: copying the output in one step, growing a buffer the runtime fills with zeroes in one step,
+// or reading a stream that always has more to give without yielding. The median allows for a run that
 // another process held up.
 test.each(["stdout", "stderr"])(
   "collecting a command's %s at the largest limit repeatedly leaves the event loop free",
