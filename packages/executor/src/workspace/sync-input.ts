@@ -10,7 +10,8 @@ import type { ContentPin } from "./content.js";
 import type { ArchiveEntry } from "./sync-types.js";
 
 import { paxMilliseconds } from "./mtime.js";
-import { SyncReject } from "./sync-errors.js";
+import { SyncQuota, SyncReject } from "./sync-errors.js";
+import { maxEntryPayloadBytes } from "./transfer-limits.js";
 
 export interface Plan {
   lease: string;
@@ -205,4 +206,23 @@ export function canonicalArchive(value: unknown): { bytes: number; entries: Arch
   )
     reject();
   return { bytes: copy.bytes as number, entries: copy.entries as ArchiveEntry[] };
+}
+
+/** Adds the declared entry sizes to `supplied`, refusing the first that passes the payload limit. */
+export function payloadBytes(entries: readonly unknown[], supplied: number): number {
+  let total = supplied;
+  for (const entry of entries) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      !("size" in entry) ||
+      typeof entry.size !== "number" ||
+      !Number.isSafeInteger(entry.size) ||
+      entry.size < 0
+    )
+      reject();
+    total += entry.size;
+    if (total > maxEntryPayloadBytes) throw new SyncQuota();
+  }
+  return total;
 }

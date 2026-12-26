@@ -29,6 +29,7 @@ import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./s
 import {
   canonicalArchive,
   manifestInput,
+  payloadBytes,
   type Plan,
   reject,
   validateArchive,
@@ -36,7 +37,7 @@ import {
   validateSupplied,
 } from "./sync-input.js";
 import { transferOwnedArchive } from "./tar-reader.js";
-import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
+import { maxArchiveWireBytes } from "./transfer-limits.js";
 
 export type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "./content.js";
 export {
@@ -305,20 +306,7 @@ export class WorkspaceSync {
     if (canonical.bytes > maxArchiveWireBytes) throw new SyncQuota();
     if (canonical.bytes !== bytes) reject();
     // Supplied files land in the workspace too, so they count against the same budgets.
-    let total = supplied;
-    for (const entry of canonical.entries as unknown[]) {
-      if (
-        typeof entry !== "object" ||
-        entry === null ||
-        !("size" in entry) ||
-        typeof entry.size !== "number" ||
-        !Number.isSafeInteger(entry.size) ||
-        entry.size < 0
-      )
-        reject();
-      total += entry.size;
-      if (total > maxEntryPayloadBytes) throw new SyncQuota();
-    }
+    const total = payloadBytes(canonical.entries, supplied);
     const remaining = this.remainingStorage();
     if (!Number.isSafeInteger(remaining) || remaining < 0) reject();
     if (total > remaining) throw new SyncQuota();
