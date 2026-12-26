@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { execPath } from "node:process";
 
 import { collectStream } from "../src/linux/output-buffer.js";
+import { runPodmanProcess, streamPodmanProcess } from "../src/linux/process.js";
 
 const MIB = 1024 * 1024;
 
@@ -36,6 +37,38 @@ test("chunks of any size arrive in full and in order", async () => {
     ...whole.subarray(0, segment),
   ]);
   expect((await collectStream(streamOf([]))).byteLength).toBe(0);
+});
+
+// Kills: freeing a read's buffer while another read shares it. The collector frees each read once
+// copied, so no two reads of the process may be parts of one buffer, however short and close.
+test("many short writes on both streams arrive in full, each read in a buffer of its own", async () => {
+  const lines = 200;
+  const request = {
+    argv: [
+      "/bin/sh",
+      "-c",
+      `i=0; while [ $i -lt ${String(lines)} ]; do echo "out $i"; echo "err $i" >&2; ` +
+        `[ $((i % 4)) -eq 0 ] && sleep 0.005; i=$((i + 1)); done`,
+    ],
+    env: { PATH: "/usr/bin:/bin" },
+  };
+  const written = (name: string): string =>
+    Array.from({ length: lines }, (_, index) => `${name} ${String(index)}\n`).join("");
+
+  const streamed = streamPodmanProcess(request);
+  const [out, err] = await Promise.all([
+    Array.fromAsync(streamed.stdout),
+    Array.fromAsync(streamed.stderr),
+  ]);
+  const reads = [...out, ...err];
+  expect(Math.min(out.length, err.length)).toBeGreaterThan(10);
+  expect(new Set(reads.map((read) => read.buffer)).size).toBe(reads.length);
+  expect(Buffer.concat(out).toString()).toBe(written("out"));
+  expect((await streamed.exited).rc).toBe(0);
+
+  const collected = await runPodmanProcess(request);
+  expect(Buffer.from(collected.stdout).toString()).toBe(written("out"));
+  expect(Buffer.from(collected.stderr).toString()).toBe(written("err"));
 });
 
 interface Collections {
