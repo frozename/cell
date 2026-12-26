@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 
+import { provesAbsence } from "./absence.js";
 import { hostProcessAlive } from "./exec-env-file.js";
 import { type CommandResult, runPodmanProcess, waitWithin } from "./process.js";
 import { text } from "./validation.js";
@@ -100,14 +101,7 @@ export class GitImportContainer {
     // The outcome is not the proof: a removal that failed may have found the container gone.
     await management(this.podman, ["rm", "--force", "--ignore", "--time", "0", this.name]);
     if (!settled) return false;
-    const found = await management(this.podman, ["container", "exists", this.name]);
-    // Podman uses 1 for absence, printing nothing, and 125 when it could not check storage.
-    return (
-      found.code === 1 &&
-      !found.timedOut &&
-      found.stdout.byteLength === 0 &&
-      found.stderr.byteLength === 0
-    );
+    return provesAbsence(await management(this.podman, ["container", "exists", this.name]));
   }
 
   private report(): void {

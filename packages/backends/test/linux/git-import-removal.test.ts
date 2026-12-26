@@ -27,6 +27,7 @@ type Switch =
   | "rm-lies"
   | "exists-fails"
   | "exists-noisy"
+  | "exists-held"
   | "ps-fails";
 const set = (name: Switch): Promise<void> => writeFile(join(root, name), "");
 const unset = (name: Switch): Promise<void> => rm(join(root, name), { force: true });
@@ -72,6 +73,7 @@ case "$1" in
   container)
     if [ -e exists-fails ]; then exit 125; fi
     if [ -e exists-noisy ]; then echo 'store is locked' >&2; exit 1; fi
+    if [ -e exists-held ]; then /bin/sleep 1 & exit 1; fi
     [ -e "containers/$last" ] ;;
   ps)
     echo ps >> calls
@@ -136,7 +138,7 @@ const imported = async (gate: GitImportGate): Promise<boolean> =>
 // Kills: freeing an import's slot when its container's removal failed, only claimed to succeed or
 // could not be checked; dropping that outcome without a log line; or never trying again, so the
 // slot stays taken after the container is gone.
-test.each(["rm-fails", "rm-lies", "exists-fails", "exists-noisy"] as const)(
+test.each(["rm-fails", "rm-lies", "exists-fails", "exists-noisy", "exists-held"] as const)(
   "with %s an aborted import keeps its slot until its container is proven gone",
   async (fault) => {
     const gate = new GitImportGate(1);
