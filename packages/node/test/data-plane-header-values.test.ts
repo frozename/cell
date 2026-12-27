@@ -110,8 +110,11 @@ test.each([
 ])(
   "a full-size %s header of %s elements is refused within bounded memory",
   async (verb, item) => {
+    const program = join(import.meta.dir, "data-plane-header-memory-child.ts");
+    // WHY: a program's reported peak can start at the peak of the process that spawned it, so a small
+    // shell stands between the test runner and the program, and stays there until the program ends.
     const child = Bun.spawn(
-      [execPath, join(import.meta.dir, "data-plane-header-memory-child.ts"), verb, item],
+      ["/bin/sh", "-c", '"$@"; exit $?', "sh", execPath, program, verb, item],
       { stdout: "pipe", stderr: "pipe" },
     );
     const [code, stdout, stderr] = await Promise.all([
