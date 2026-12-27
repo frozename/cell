@@ -2,7 +2,16 @@
 // the equivalent Darwin libc ABI and a temp-directory statfs implementation.
 import { suffix } from "bun:ffi";
 import { appendFileSync, constants, fstatSync, openSync, writeFileSync } from "node:fs";
-import { appendFile, copyFile, link, stat, statfs, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  chmod,
+  copyFile,
+  link,
+  readdir,
+  stat,
+  statfs,
+  writeFile,
+} from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -218,6 +227,14 @@ export function portableWorkspaceFilesystem(): WorkspaceFilesystem {
   return fs;
 }
 
+// The real helper owns its user namespace, so directory permissions do not stop it. Whether rm
+// removes an empty directory its caller cannot read depends on the system, so grant access first.
+async function grantAccess(directory: string): Promise<void> {
+  await chmod(directory, 0o700);
+  for (const entry of await readdir(directory, { withFileTypes: true }))
+    if (entry.isDirectory()) await grantAccess(join(directory, entry.name));
+}
+
 const portableTreeCommand: TreeCommand = async (argv, onLine) => {
   const parent = Bun.argv[3];
   const measuring = argv[0] === "/usr/bin/find";
@@ -246,6 +263,7 @@ const portableTreeCommand: TreeCommand = async (argv, onLine) => {
     await runTreeCommand(["/bin/rm", "-f", "--", join(leaf, "first")]);
     return { code: 1, stdout: "" };
   }
+  await grantAccess(leaf);
   return await runTreeCommand(["/bin/rm", "-rf", "--", leaf]);
 };
 
