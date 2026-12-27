@@ -15,7 +15,9 @@ import {
 import { GitImportContainer } from "./git-import-container.js";
 import { importedEntries, type ImportedEntry, parseObjectBatch, treeRows } from "./git-tree.js";
 import {
+  cgroupParentArgs,
   engineArgs,
+  NO_CONTAINER_LOG,
   seccompArgs,
   type UnitEngine,
   type UnitEngineOptions,
@@ -40,6 +42,8 @@ export interface GitImporterOptions extends GitImportPodman {
   readonly timeoutMs?: number;
   /** The engine options the backend creates its units with; none leaves the host's defaults. */
   readonly engine?: UnitEngine | undefined;
+  /** The systemd slice the backend creates its units under; none leaves Podman's own choice. */
+  readonly cgroupParent?: string | undefined;
   /**
    * Receives a container that an ended import could not prove removed, before that import
    * reports its result. The receiver owns removing it.
@@ -126,6 +130,7 @@ export function gitImportArgv(args: {
   readonly bundle: Pick<ParsedGitBundle, "format" | "head" | "pack">;
   readonly resources: GitImportResources;
   readonly engine?: UnitEngineOptions | undefined;
+  readonly cgroupParent?: string | undefined;
 }): string[] {
   const { pack, format, head } = args.bundle;
   const scratch = scratchBytes(pack.byteLength);
@@ -139,6 +144,7 @@ export function gitImportArgv(args: {
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    NO_CONTAINER_LOG,
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     ...seccompArgs(args.engine?.seccompProfile),
@@ -152,6 +158,7 @@ export function gitImportArgv(args: {
     `${String(args.resources.memGiB)}g`,
     "--cpus",
     String(args.resources.cpuPct / 100),
+    ...cgroupParentArgs(args.cgroupParent),
     // Podman 4.9.3 checks --tmpfs options against an allowlist with no nr_inodes=, and an option
     // outside it fails the run with exit 125 before the container starts. The inode count stays
     // bounded without it: the script writes a fixed handful of files whatever the bundle holds
@@ -209,9 +216,10 @@ async function settle(
  * bundle, object and entry that fails policy is refused; the importer fails closed.
  *
  * Host memory: an import holds the bundle body (at most `maxBundleBytes`) and the container's
- * object output (at most `maxExpandedBytes` plus 16 MiB) at once, outside any cgroup; parsed
- * objects and returned entries share the output buffer rather than copy it. A caller that runs
- * imports concurrently bounds their number by that sum.
+ * object output (at most `maxExpandedBytes` plus 16 MiB) at once, outside any cgroup. The output
+ * ends in one buffer of its own size, and parsed objects and returned entries share that buffer
+ * rather than copy it. A caller that runs imports concurrently bounds their number by that
+ * sum.
  */
 export class GitBundleImporter {
   private readonly limits: GitImportLimits;
@@ -276,7 +284,7 @@ export class GitBundleImporter {
     bundle: ParsedGitBundle,
     signal: AbortSignal | undefined,
   ): Promise<CommandResult | "unavailable"> {
-    const { engine, image } = this.options;
+    const { cgroupParent, engine, image } = this.options;
     // Before the container: an import the engine options do not allow yet runs nothing. It then
     // reports only "unavailable", so the reason is logged here.
     try {
@@ -298,6 +306,7 @@ export class GitBundleImporter {
             bundle,
             resources: this.resources,
             engine: engine?.options,
+            cgroupParent,
           }),
         ],
         stdin: bundle.pack,

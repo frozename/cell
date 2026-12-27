@@ -33,6 +33,7 @@ test("the probe unit create and start argv are byte-identical to the podman-wire
         "--network=none",
         "--pull=never",
         "--image-volume=ignore",
+        "--log-driver=none",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--read-only",

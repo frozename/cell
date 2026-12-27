@@ -114,6 +114,7 @@ const HARDENING = [
   "--network=none",
   "--pull=never",
   "--image-volume=ignore",
+  "--log-driver=none",
   "--cap-drop=ALL",
   "--security-opt=no-new-privileges",
   "--read-only",

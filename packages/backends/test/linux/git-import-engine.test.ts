@@ -81,6 +81,7 @@ function goldenImportRun(name: string, head: string, packBytes: number): string[
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    "--log-driver=none",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--read-only",
@@ -190,6 +191,25 @@ test.each(["terminal", "scratch"] as const)(
     }
   },
 );
+
+// Kills: a backend that does not hand its configured slice to the importer, so that an import runs
+// outside the parent its lease units run under.
+test("an import container runs under the backend's configured slice", async () => {
+  const state = await harness({
+    cgroupParent: "cell.slice",
+    dependencyOptions: { gitImport: true },
+  });
+  try {
+    const routed = await routeImports(state);
+    const trip = await roundTrip(state);
+    const unit = await leaseUnit(state, "git-slice", "terminal");
+    expect(await unit.gitImport?.(trip.head, trip.body)).toMatchObject({ ok: true });
+    const { run } = await importRun(routed, trip);
+    expect(run.filter((_, index) => run[index - 1] === "--cgroup-parent")).toEqual(["cell.slice"]);
+  } finally {
+    await cleanup(state.root);
+  }
+});
 
 // Kills: an import container left on the host's default profile and runtime while lease and
 // fetch units are not; one under the lease kind's own terminal profile, which allows tracing; an

@@ -13,6 +13,7 @@ import type { LinuxBackendOptions, OciRuntime } from "./types.js";
 
 import { provesAbsence } from "./absence.js";
 import { BackendConfigError } from "./backend-config-error.js";
+import { lineHas } from "./engine-message.js";
 import { type DependencyBindSources, dependencyMemberPath } from "./paths.js";
 import { podmanFailure } from "./process.js";
 import { seccompProfileName, SeccompProfiles } from "./seccomp-profiles.js";
@@ -56,6 +57,19 @@ export function seccompArgs(profile: string | undefined): string[] {
   return profile === undefined ? [] : [`--security-opt=seccomp=${profile}`];
 }
 
+/** The slice option of a create or a run, which every container carries when one is configured. */
+export function cgroupParentArgs(slice: string | undefined): string[] {
+  return slice === undefined ? [] : ["--cgroup-parent", slice];
+}
+
+/**
+ * No container keeps a log. The backend reads a container's output only from the client attached
+ * to it and never through `podman logs`, while the host's default driver would also copy that
+ * output, which can be client content, into the journal or a file that no lease limit covers.
+ * The attached client receives the output under any driver.
+ */
+export const NO_CONTAINER_LOG = "--log-driver=none";
+
 export function sandboxHardeningArgs(args: {
   readonly container: string;
   readonly entrypoint: string;
@@ -73,6 +87,7 @@ export function sandboxHardeningArgs(args: {
     "--network=none",
     "--pull=never",
     "--image-volume=ignore",
+    NO_CONTAINER_LOG,
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     ...seccompArgs(args.seccompProfile),
@@ -96,7 +111,7 @@ export function sandboxHardeningArgs(args: {
     String(args.limits.cpuPct / 100),
     "--userns=auto",
     "--user=1000:1000",
-    ...(args.cgroupParent === undefined ? [] : ["--cgroup-parent", args.cgroupParent]),
+    ...cgroupParentArgs(args.cgroupParent),
   ];
 }
 
@@ -252,8 +267,10 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   nameConflict(step: "create" | "create-volumes", result: CommandResult): boolean {
-    const pattern = step === "create" ? /already exists|name .* in use/i : /in use|being used/i;
-    return pattern.test(text(result.stderr));
+    const message = text(result.stderr);
+    return step === "create"
+      ? /already exists/i.test(message) || lineHas(message, /name /i, / in use/i)
+      : /in use|being used/i.test(message);
   }
 
   removed(result: CommandResult): boolean {
@@ -261,11 +278,9 @@ export class PodmanDialect implements RuntimeDialect {
   }
 
   missing(result: CommandResult): boolean {
-    return (
-      !result.timedOut &&
-      !result.outputLimitReached &&
-      /no such container|container .* not found/i.test(text(result.stderr))
-    );
+    if (result.timedOut || result.outputLimitReached) return false;
+    const message = text(result.stderr);
+    return /no such container/i.test(message) || lineHas(message, /container /i, / not found/i);
   }
 
   existsArgv(container: string): string[] {
