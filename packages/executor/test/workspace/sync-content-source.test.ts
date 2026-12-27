@@ -136,7 +136,7 @@ const manifest = [file("a", "alpha"), file("b", "bravo"), file("c", "charlie")];
 const offered = (sha256: string): string => `/store/${sha256}`;
 
 async function apply(sync: WorkspaceSync): Promise<unknown> {
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   expect(plan.need).toEqual(["a"]);
   const signal = new AbortController().signal;
   return await sync

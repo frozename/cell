@@ -103,7 +103,7 @@ function recordingSync(
 }
 
 async function applyKept(sync: WorkspaceSync, texts: readonly string[]): Promise<void> {
-  const plan = sync.plan(
+  const plan = await sync.plan(
     "lease-1",
     active,
     texts.map((text) => file(text, text)),
@@ -182,7 +182,7 @@ test("an uploaded file is never offered a store file", async () => {
     leaseContentStore(f.store, "client-a", "check", "lease-1"),
     1,
   );
-  const plan = sync.plan("lease-1", active, [file("kept", "kept"), file("new", "uploaded")]);
+  const plan = await sync.plan("lease-1", active, [file("kept", "kept"), file("new", "uploaded")]);
   expect(plan.need).toEqual(["new"]);
   await sync.apply("lease-1", active, new AbortController().signal, plan.planId, 1024, {
     read: () => Promise.resolve({ entries: [archived("new", "uploaded")], bytes: 1024 }),

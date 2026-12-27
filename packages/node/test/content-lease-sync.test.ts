@@ -77,7 +77,7 @@ test("a collection during a slow upload record keeps the supplied blobs of the p
   await f.store.upload("client-a", "check", kept, kept.data);
   const content = leaseContentStore(f.store, "client-a", "check", "lease-1");
   const sync = workspaceSync(content);
-  const plan = sync.plan("lease-1", active, [file("a", large), file("k", "kept")]);
+  const plan = await sync.plan("lease-1", active, [file("a", large), file("k", "kept")]);
   expect(plan.need).toEqual(["a"]);
   const applying = sync.apply(
     "lease-1",
@@ -105,7 +105,7 @@ test("an upload recorded after a newer apply published is left collectable", asy
   const content = leaseContentStore(f.store, "client-a", "check", "lease-1");
   const sync = workspaceSync(content);
   const signal = new AbortController().signal;
-  const first = sync.plan("lease-1", active, [file("a", alpha)]);
+  const first = await sync.plan("lease-1", active, [file("a", alpha)]);
   const applying = sync.apply(
     "lease-1",
     active,
@@ -115,7 +115,7 @@ test("an upload recorded after a newer apply published is left collectable", asy
     reader([archived("a", alpha)]),
   );
   await gate.started;
-  const second = sync.plan("lease-1", active, [file("b", "bravo")]);
+  const second = await sync.plan("lease-1", active, [file("b", "bravo")]);
   await sync.apply(
     "lease-1",
     active,

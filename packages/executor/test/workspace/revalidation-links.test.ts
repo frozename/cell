@@ -1,4 +1,4 @@
-import { revalidateWorkspaceTree, type RevalidationRow } from "@cell/executor";
+import { revalidateWorkspaceTree, type RevalidationRow, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 const isProtected = (name: string): boolean => name === ".git" || name === "node_modules";
@@ -16,15 +16,21 @@ const symlink = (path: string, link: string): RevalidationRow => ({
 });
 
 /** The path of the first link the walk refuses, or undefined when every link is accepted. */
-function refused(rows: readonly RevalidationRow[]): string | undefined {
-  const result = revalidateWorkspaceTree(rows, [], [], isProtected);
+async function refused(rows: readonly RevalidationRow[]): Promise<string | undefined> {
+  const result = await revalidateWorkspaceTree(
+    rows,
+    [],
+    [],
+    isProtected,
+    new WorkPacer(() => undefined),
+  );
   return result.verdict === "tainted" && result.reason === "escaping-symlink"
     ? result.path
     : undefined;
 }
 
 /** Counts path text handled while `run` executes: map lookups by key length, joins by result length. */
-function pathWork(run: () => void): number {
+async function pathWork(run: () => Promise<void>): Promise<number> {
   let work = 0;
   const get = Object.getOwnPropertyDescriptor(Map.prototype, "get");
   const join = Object.getOwnPropertyDescriptor(Array.prototype, "join");
@@ -47,7 +53,7 @@ function pathWork(run: () => void): number {
     },
   });
   try {
-    run();
+    await run();
   } finally {
     Reflect.defineProperty(Map.prototype, "get", get);
     Reflect.defineProperty(Array.prototype, "join", join);
@@ -55,29 +61,29 @@ function pathWork(run: () => void): number {
   return work;
 }
 
-function expectLinear(rows: readonly RevalidationRow[]): void {
+async function expectLinear(rows: readonly RevalidationRow[]): Promise<void> {
   const text = rows.reduce(
     (total, row) => total + row.path.length + (row.type === "symlink" ? row.link.length : 0),
     0,
   );
   let link: string | undefined;
-  const work = pathWork(() => {
-    link = refused(rows);
+  const work = await pathWork(async () => {
+    link = await refused(rows);
   });
   expect(link).toBeUndefined();
   expect(work).toBeLessThanOrEqual(12 * text);
 }
 
 // Kills: rebuilding or looking up the whole resolved path for each component of a target.
-test("revalidating a target of the longest length is linear", () => {
+test("revalidating a target of the longest length is linear", async () => {
   const longest = Array.from({ length: 2048 }, () => "a").join("/");
-  expectLinear([symlink("other", "x"), symlink("ref", longest)]);
+  await expectLinear([symlink("other", "x"), symlink("ref", longest)]);
 });
 
 // Kills: copying a resolved prefix at each hop, or resolving a crossed link again for each link.
-test("revalidating many links through one long target adds up, not multiplies", () => {
+test("revalidating many links through one long target adds up, not multiplies", async () => {
   const target = Array.from({ length: 1000 }, () => "a").join("/");
-  expectLinear([
+  await expectLinear([
     // Puts every name of the target on the way to a link, so that each step looks one up.
     symlink(`${target}/leaf`, "."),
     symlink("long", target),
@@ -88,16 +94,16 @@ test("revalidating many links through one long target adds up, not multiplies", 
 });
 
 // Kills: moving the hop limit by one, or counting only the links a target names itself.
-test("a walk may cross 40 links in all, counted through the links it crosses", () => {
+test("a walk may cross 40 links in all, counted through the links it crosses", async () => {
   const chain = (links: number): RevalidationRow[] =>
     Array.from({ length: links }, (_, index) =>
       symlink(`l${String(index)}`, `l${String(index + 1)}`),
     );
-  expect(refused(chain(41))).toBeUndefined();
-  expect(refused(chain(42))).toBe("l0");
+  expect(await refused(chain(41))).toBeUndefined();
+  expect(await refused(chain(42))).toBe("l0");
   const twice = symlink("twice", "l0/../l0");
-  expect(refused([twice, ...chain(20)])).toBeUndefined();
-  expect(refused([twice, ...chain(21)])).toBe("twice");
+  expect(await refused([twice, ...chain(20)])).toBeUndefined();
+  expect(await refused([twice, ...chain(21)])).toBe("twice");
 });
 
 // The walk before it kept a position in the tree instead of a path, for comparison only.
@@ -152,7 +158,7 @@ const common = ["a", "b", "x", "y", "z", "w", "..", "..", ".", "", "absent"];
 
 // Kills: any change of verdict or of the reported link against the path-based walk: hop counting,
 // `..` after a hop or past an absent name, loops, escapes, protected names and empty components.
-test("the walk agrees with the path-based walk on generated trees", () => {
+test("the walk agrees with the path-based walk on generated trees", async () => {
   const pick = generator(167);
   const one = (values: readonly string[]): string => values[pick(values.length)] ?? "a";
   const differing: unknown[] = [];
@@ -171,7 +177,7 @@ test("the walk agrees with the path-based walk on generated trees", () => {
       ...directories.map(directory),
       ...[...links].map(([path, to]) => symlink(path, to)),
     ];
-    if (refused(rows) !== expected) differing.push([...links]);
+    if ((await refused(rows)) !== expected) differing.push([...links]);
     seen[expected === undefined ? "accepted" : "refused"] += 1;
   }
   expect(differing).toEqual([]);
@@ -180,7 +186,7 @@ test("the walk agrees with the path-based walk on generated trees", () => {
 });
 
 // Kills: a hop total that differs from the path-based walk when crossed links share hops.
-test("the walk agrees with the path-based walk near the hop limit", () => {
+test("the walk agrees with the path-based walk near the hop limit", async () => {
   const pick = generator(168);
   const differing: unknown[] = [];
   const seen = { accepted: 0, refused: 0 };
@@ -192,7 +198,7 @@ test("the walk agrees with the path-based walk near the hop limit", () => {
     }
     const ordered = pick(2) === 0 ? links : new Map([...links].reverse());
     const expected = referenceRefused(ordered);
-    if (refused([...ordered].map(([path, to]) => symlink(path, to))) !== expected)
+    if ((await refused([...ordered].map(([path, to]) => symlink(path, to)))) !== expected)
       differing.push([...ordered]);
     seen[expected === undefined ? "accepted" : "refused"] += 1;
   }

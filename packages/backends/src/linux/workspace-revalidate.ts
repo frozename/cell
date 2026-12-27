@@ -5,7 +5,7 @@ import type {
   WorkspaceUnprovenReason,
 } from "@cell/executor";
 
-import { revalidateWorkspaceTree, SyncReject } from "@cell/executor";
+import { revalidateWorkspaceTree, SyncReject, WorkPacer } from "@cell/executor";
 import { join } from "node:path";
 
 import type { HelperLauncher } from "./helper-launcher.js";
@@ -69,6 +69,11 @@ export function revalidationRow(value: unknown): RevalidationRow {
   return entry(value);
 }
 
+/** Paces work that has to reach its verdict. */
+export function unendingPacer(): WorkPacer {
+  return new WorkPacer(() => undefined);
+}
+
 function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
   return { verdict: "unproven", reason };
 }
@@ -76,20 +81,22 @@ function unproven(reason: WorkspaceUnprovenReason): WorkspaceRevalidation {
 /**
  * The verdict over a revalidation walk's output. The revalidate-adopt helper runs it over its
  * own rows with an empty manifest, which decides only whether the tree is suspect; the node
- * runs it over the same rows with the stored manifest for the verdict it binds.
+ * runs it over the same rows with the stored manifest for the verdict it binds. The event loop is
+ * yielded during the work. Nothing ends it early: the caller holds the donor until the verdict.
  */
-export function revalidationVerdict(
+export async function revalidationVerdict(
   output: Uint8Array,
   manifest: unknown,
   managedViews: readonly string[],
-): WorkspaceRevalidation {
+): Promise<WorkspaceRevalidation> {
+  const pacer = unendingPacer();
   let rows: RevalidationRow[];
   try {
-    rows = parseInspectionRows(output, revalidationRow);
+    rows = await parseInspectionRows(output, revalidationRow, pacer);
   } catch {
     return unproven("inspector-failed");
   }
-  return revalidateWorkspaceTree(rows, manifest, managedViews, protectedComponent);
+  return await revalidateWorkspaceTree(rows, manifest, managedViews, protectedComponent, pacer);
 }
 
 /**
@@ -162,6 +169,6 @@ export class WorkspaceRevalidator {
     if (result.outputLimitReached || result.code === batchExit.quota)
       return unproven("budget-exceeded");
     if (result.code !== 0) return unproven("inspector-failed");
-    return revalidationVerdict(result.stdout, request.manifest, request.managedViews);
+    return await revalidationVerdict(result.stdout, request.manifest, request.managedViews);
   }
 }

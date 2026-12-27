@@ -49,7 +49,7 @@ type Fixture = {
   readonly installed: () => Uint8Array | undefined;
 };
 
-function fixture(beforeInstall?: () => void): Fixture {
+async function fixture(beforeInstall?: () => void): Promise<Fixture> {
   let installed: Uint8Array | undefined;
   const sync = new WorkspaceSync(
     () => 0,
@@ -66,7 +66,7 @@ function fixture(beforeInstall?: () => void): Fixture {
   );
   const leaseState = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const data = Uint8Array.of(payloadByte);
-  const plan = sync.plan("lease", leaseState, [
+  const plan = await sync.plan("lease", leaseState, [
     {
       path: "payload",
       type: "file",
@@ -119,7 +119,7 @@ test("prototype reflection cannot bypass the defensive archive copy", async () =
   const body = archiveBody();
   const reader = new TarArchiveReader(oneChunk(body));
   shadowPrototypeMethods(reader, body);
-  const current = fixture(() => {
+  const current = await fixture(() => {
     body[512] = 98;
   });
   await apply(current, body, reader);
@@ -131,7 +131,7 @@ test("a public reader cannot forge archive ownership", async () => {
   const body = archiveBody();
   const reader = new TarArchiveReader(oneChunk(body));
   Reflect.set(reader, "owned", true);
-  const current = fixture();
+  const current = await fixture();
   await apply(current, body, reader);
   expect(current.installed()?.buffer).not.toBe(body.buffer);
 });
@@ -141,7 +141,7 @@ test("trusted archive ownership installs views over the received body", async ()
   const body = archiveBody();
   const reader = TarArchiveReader.takingOwnershipOf(body);
   await reader.inspectOwned();
-  const current = fixture();
+  const current = await fixture();
   await apply(current, body, reader);
   expect(current.installed()?.buffer).toBe(body.buffer);
 });

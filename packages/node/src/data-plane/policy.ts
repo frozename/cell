@@ -10,9 +10,8 @@ import {
   ProbeResponseSchema,
   SignalResponseSchema,
   SyncApplyResponseSchema,
-  SyncPlanRequestSchema,
-  SyncPlanResponseSchema,
 } from "@cell/contract";
+import { parseManifest, parsePlanResponse, WorkPacer } from "@cell/executor";
 
 import type { ExecLeaseBinding } from "../credentials.js";
 import type { ParsedArgs } from "./arguments.js";
@@ -154,7 +153,6 @@ async function execute(
 }
 
 const replySchemas = {
-  "sync-plan": SyncPlanResponseSchema,
   "sync-apply": SyncApplyResponseSchema,
   prepare: PrepareResponseSchema,
   gc: GcResponseSchema,
@@ -162,7 +160,7 @@ const replySchemas = {
 };
 
 async function structured(
-  request: DataPlaneStructuredRequest,
+  request: Exclude<DataPlaneStructuredRequest, { verb: "sync-plan" }>,
   context: Context,
   handlers: DataPlaneVerbHandlers,
 ): Promise<Outcome> {
@@ -170,6 +168,26 @@ async function structured(
   return result.ok
     ? checked(replySchemas[request.verb].safeParse(result.reply))
     : failure(result.error);
+}
+
+/**
+ * The largest manifest and reply take long to validate, so both yield the event loop. A request
+ * whose lease has ended stops at the next yield, and the activity then reports how it ended.
+ */
+async function syncPlan(
+  value: unknown,
+  context: Context,
+  handlers: DataPlaneVerbHandlers,
+): Promise<Outcome> {
+  const pacer = new WorkPacer(() => {
+    context.signal.throwIfAborted();
+  });
+  const manifest = await parseManifest(value, pacer);
+  if (manifest === undefined) return failure(errors.policy);
+  const result = await handlers.structured({ verb: "sync-plan", args: { manifest } }, context);
+  if (!result.ok) return failure(result.error);
+  const reply = await parsePlanResponse(result.reply, pacer);
+  return reply === undefined ? failure(errors.operation) : structuredResult(reply);
 }
 
 export async function applyPolicy(input: {
@@ -187,12 +205,8 @@ export async function applyPolicy(input: {
       return hello(context.lease, signedVerbs, binding);
     case "probe":
       return probe(context.lease, args.args.bun);
-    case "sync-plan": {
-      const parsed = SyncPlanRequestSchema.shape.args.safeParse(args.args);
-      return parsed.success
-        ? await structured({ verb: args.verb, args: parsed.data }, context, handlers)
-        : failure(errors.policy);
-    }
+    case "sync-plan":
+      return await syncPlan(args.args.manifest, context, handlers);
     case "sync-apply":
       return args.archive === undefined
         ? failure(errors.policy)

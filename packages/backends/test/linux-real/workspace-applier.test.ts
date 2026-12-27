@@ -287,7 +287,7 @@ test.each(["commit", "abort"] as const)(
         },
       );
       const apply = async (path: string, content: string): Promise<void> => {
-        const plan = sync.plan(leaseId, lease, [manifestFile(path, content)]);
+        const plan = await sync.plan(leaseId, lease, [manifestFile(path, content)]);
         const entry = file(path, content);
         await sync.apply(leaseId, lease, abort.signal, plan.planId, entry.size, {
           read: () => Promise.resolve({ bytes: entry.size, entries: [entry] }),

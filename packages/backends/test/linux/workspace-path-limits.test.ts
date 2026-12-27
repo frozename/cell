@@ -1,4 +1,4 @@
-import { calculatePlan, type InspectedEntry } from "@cell/executor";
+import { calculatePlan, type InspectedEntry, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { mkdir, readdir, realpath, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -58,10 +58,11 @@ test.each([
         (await unit.workspaceApplier?.inspect?.(signal)) ?? [];
       const paths = reported(names);
       expect(rows.map(({ path }) => path)).toEqual(paths);
-      const { remove } = calculatePlan(
+      const { remove } = await calculatePlan(
         [],
         [],
         "plan",
+        new WorkPacer(() => undefined),
         rows.map(({ path }) => path),
       );
       expect(remove).toHaveLength(paths.length);

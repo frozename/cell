@@ -11,7 +11,8 @@
   "imports": {
     "#prepare-cache-key": "./src/prepare/cache-key.ts",
     "#prepare-lockfile": "./src/prepare/lockfile.ts",
-    "#workspace-inspection": "./src/workspace/inspection.ts"
+    "#workspace-inspection": "./src/workspace/inspection.ts",
+    "#workspace-path-order": "./src/workspace/path-order.ts"
   },
   "scripts": {
     "test": "bun test",

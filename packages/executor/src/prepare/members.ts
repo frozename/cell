@@ -33,15 +33,26 @@ function patternSegments(pattern: string): string[] {
   return segments;
 }
 
-export function parseMemberPatterns(workspaces: unknown): string[] {
+/** Distinct patterns a workspaces declaration may hold, unless the caller sets another limit. */
+export const DEFAULT_PATTERN_COUNT = 1024;
+
+/** The distinct patterns in the order they are first declared; a repeated one adds nothing. */
+export function parseMemberPatterns(
+  workspaces: unknown,
+  maxPatterns = DEFAULT_PATTERN_COUNT,
+): string[] {
   if (workspaces === undefined) return [];
   const values = isRecord(workspaces) ? workspacePackages(workspaces) : workspaces;
   if (!Array.isArray(values)) throw new PrepareInputError("Invalid workspaces declaration");
-  return values.map((pattern: unknown) => {
+  const patterns = new Set<string>();
+  for (const pattern of values as readonly unknown[]) {
     if (typeof pattern !== "string") throw new PrepareInputError("Invalid workspace pattern");
+    if (patterns.has(pattern)) continue;
     patternSegments(pattern);
-    return pattern;
-  });
+    if (patterns.size === maxPatterns) throw new PrepareInputError("Too many workspace patterns");
+    patterns.add(pattern);
+  }
+  return [...patterns];
 }
 
 const workspaceKeys = new Set(["packages", "overrides", "resolutions", "catalog", "catalogs"]);
@@ -77,10 +88,10 @@ export function expandMembers(
   return members;
 }
 
-export function isDeclaredMember(path: string, patterns: readonly string[]): boolean {
+export function isDeclaredMember(path: string, patterns: ReadonlySet<string>): boolean {
   const segments = path.split("/");
   if (!segments.every(isVisibleSegment)) return false;
   const base = segments.slice(0, -1).join("/");
   const glob = base === "" ? "*" : base + "/*";
-  return patterns.includes(path) || patterns.includes(glob);
+  return patterns.has(path) || patterns.has(glob);
 }

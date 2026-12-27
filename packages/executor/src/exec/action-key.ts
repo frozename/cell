@@ -4,9 +4,13 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
 import type { InspectedEntry } from "../workspace/inspection.js";
+import type { WorkPacer } from "../workspace/work-pacer.js";
 
 import { appendFields } from "../prepare/cache-key.js";
 import { classifyInspection } from "../workspace/inspection.js";
+import { inByteOrder } from "../workspace/path-order.js";
+import { entriesByPath } from "../workspace/plan.js";
+import { SyncReject } from "../workspace/sync-errors.js";
 
 /** Identity of everything outside the workspace that the check runs with. */
 export interface ActionToolchain {
@@ -145,12 +149,16 @@ function manifestFields(entry: ManifestEntry): Uint8Array[] {
   ];
 }
 
-function classified(inspected: readonly InspectedEntry[]): ManifestEntry[] | undefined {
+async function classified(
+  inspected: readonly InspectedEntry[],
+  pacer: WorkPacer,
+): Promise<ManifestEntry[] | undefined> {
   try {
-    const { entries, stale } = classifyInspection(inspected);
+    const { entries, stale } = await classifyInspection(inspected, pacer);
     return stale.length === 0 ? entries : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof SyncReject) return undefined;
+    throw error;
   }
 }
 
@@ -159,23 +167,24 @@ function classified(inspected: readonly InspectedEntry[]): ManifestEntry[] | und
  * entry the manifest cannot describe. Content, size, mode, mtime and symlink targets all count.
  * mountpoints names the empty dependency mount point directories the inspection reported as
  * protected rows; they are keyed by path, the views mounted on them by the dependency view.
+ * The event loop is yielded during the work, and `pacer` ends it early by throwing at a yield.
  */
-export function deriveInputTreeDigest(
+export async function deriveInputTreeDigest(
   inspected: readonly InspectedEntry[],
+  pacer: WorkPacer,
   mountpoints: readonly string[] = [],
-): string | undefined {
-  const entries = classified(inspected);
+): Promise<string | undefined> {
+  const entries = await classified(inspected, pacer);
   if (entries === undefined) return undefined;
-  const sorted = entries
-    .map((entry): [Uint8Array, ManifestEntry] => [text(entry.path), entry])
-    .sort((left, right) => Buffer.compare(left[0], right[0]));
-  const mounts = mountpoints.map(text).sort((left, right) => Buffer.compare(left, right));
+  const byPath = await entriesByPath(entries, pacer);
   const hash = createHash("sha256").update("cell.exec.inputTree.v2\0");
-  appendFields(hash, [
-    count(sorted.length),
-    ...sorted.flatMap(([, entry]) => manifestFields(entry)),
-    count(mounts.length),
-    ...mounts,
-  ]);
+  appendFields(hash, [count(entries.length)]);
+  for (const path of await inByteOrder(byPath.keys(), pacer)) {
+    const entry = byPath.get(path);
+    if (entry !== undefined) appendFields(hash, manifestFields(entry));
+    await pacer.spend(path.length);
+  }
+  appendFields(hash, [count(mountpoints.length)]);
+  appendFields(hash, (await inByteOrder(mountpoints, pacer)).map(text));
   return hash.digest("hex");
 }

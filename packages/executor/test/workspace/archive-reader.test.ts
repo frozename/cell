@@ -216,7 +216,7 @@ test("applies a real tar through WorkspaceSync", async () => {
     state: "active" as const,
     expiresAt: 100,
   });
-  const plan = sync.plan("lease", lease, [
+  const plan = await sync.plan("lease", lease, [
     { path: "dir", type: "directory", size: 0, mtime: 946684800000, mode: 0o755 },
     {
       path: goldenPath,

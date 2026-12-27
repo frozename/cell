@@ -67,7 +67,7 @@ test("sync apply rejects a credential crossing the scan chunk boundary", async (
     true,
   );
   const leaseState = (): LeaseState => ({ state: "active", expiresAt: 100 });
-  const plan = sync.plan("lease", leaseState, [manifest]);
+  const plan = await sync.plan("lease", leaseState, [manifest]);
   const reader: ArchiveReader = {
     read: () => Promise.resolve({ bytes: payload.length, entries: [entry] }),
   };

@@ -19,7 +19,7 @@ import {
   validateManifestOverrides,
   validateWorkspaceManifest,
 } from "./lockfile-specs.js";
-import { isDeclaredMember, parseMemberPatterns } from "./members.js";
+import { DEFAULT_PATTERN_COUNT, isDeclaredMember, parseMemberPatterns } from "./members.js";
 import { isPatchMap, type PatchLimits, readPatchMap, validatePatches } from "./patches.js";
 import {
   type DependencyInputs,
@@ -37,6 +37,8 @@ export interface DependencyInputLimits extends PatchLimits {
   readonly lockfileBytes: number;
   readonly manifestBytes: number;
   readonly memberCount: number;
+  /** Distinct patterns in the root manifest's workspaces declaration. */
+  readonly patternCount: number;
   /** JSON values, primitives included, in the lockfile and all manifests together. */
   readonly valueCount: number;
 }
@@ -45,6 +47,7 @@ export const DEFAULT_DEPENDENCY_INPUT_LIMITS: Readonly<DependencyInputLimits> = 
   lockfileBytes: 32 * 1024 * 1024,
   manifestBytes: 1024 * 1024,
   memberCount: 512,
+  patternCount: DEFAULT_PATTERN_COUNT,
   // The largest patch map seen in a set of public bun.lock files has 26 entries.
   patchCount: 1024,
   patchFileBytes: 1024 * 1024,
@@ -315,9 +318,10 @@ function validateMembers(
 ): DependencyInputs["members"] {
   if (members.length > limits.memberCount)
     throw new PrepareInputError("Too many workspace members");
+  const declared = new Set(patterns);
   const seen = new Set<string>();
   for (const { path, manifest } of members) {
-    if (!isDeclaredMember(path, patterns))
+    if (!isDeclaredMember(path, declared))
       throw new PrepareInputError("Undeclared workspace member");
     if (seen.has(path)) throw new PrepareInputError("Duplicate workspace member");
     seen.add(path);
@@ -344,7 +348,8 @@ export function validateDependencyInputs(
   checkManifestSize(rootManifest, limits.manifestBytes);
   const budget = new JsonValueBudget(limits.valueCount);
   const { fields: root, keysOf } = parseManifest(rootManifest, budget);
-  const members = validateMembers(inputs.members, parseMemberPatterns(root["workspaces"]), limits);
+  const patterns = parseMemberPatterns(root["workspaces"], limits.patternCount);
+  const members = validateMembers(inputs.members, patterns, limits);
   const lock = parseBunLock(lockfile.bytes, limits.lockfileBytes, budget);
   validateLockedWorkspaces(
     lock,

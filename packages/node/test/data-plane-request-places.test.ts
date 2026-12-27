@@ -5,6 +5,7 @@ import { expect, test } from "bun:test";
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
 import { RequestPlace } from "../src/data-plane/request-places.js";
+import { RequestPipe } from "../src/data-plane/wire.js";
 import {
   encode,
   exchange,
@@ -109,6 +110,62 @@ test("an open input holds no parsed arguments", async () => {
   } finally {
     expect(await finish([held])).toEqual([0]);
   }
+});
+
+interface ReadLine {
+  readonly pipe: RequestPipe;
+  readonly chunk: WeakRef<ArrayBuffer>;
+  readonly end: () => void;
+}
+
+/** Reads a header line that fills its chunk; the input then stays open until `end` is called. */
+async function readToChunkEnd(): Promise<ReadLine> {
+  const bytes = new Uint8Array(MiB).fill(32);
+  bytes[bytes.length - 1] = 10;
+  let next: Uint8Array | undefined = bytes;
+  const eof = Promise.withResolvers<undefined>();
+  const pipe = new RequestPipe(
+    new ReadableStream<Uint8Array>(
+      {
+        async pull(controller): Promise<void> {
+          if (next === undefined) {
+            await eof.promise;
+            controller.close();
+            return;
+          }
+          controller.enqueue(next);
+          next = undefined;
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+  );
+  expect((await pipe.header(() => true))?.length).toBe(MiB - 1);
+  return {
+    pipe,
+    chunk: new WeakRef(bytes.buffer),
+    end: (): void => {
+      eof.resolve(undefined);
+    },
+  };
+}
+
+// Kills: keeping the input chunk, as an empty view of its end does, once the line is read or while
+// the end of input is awaited.
+test("a line that ends its chunk lets the chunk go before the input ends", async () => {
+  const read: ReadLine[] = [];
+  for (let index = 0; index < 16; index += 1) read.push(await readToChunkEnd());
+  const kept = async (): Promise<number> => {
+    await Bun.sleep(0);
+    Bun.gc(true);
+    return read.filter(({ chunk }) => chunk.deref() !== undefined).length;
+  };
+  // A chunk or two may still be named by the stack, which the collector scans conservatively.
+  expect(await kept()).toBeLessThan(4);
+  const ends = read.map(({ pipe }) => pipe.body(0));
+  expect(await kept()).toBeLessThan(4);
+  for (const { end } of read) end();
+  expect((await Promise.all(ends)).every((body) => body?.length === 0)).toBe(true);
 });
 
 // Kills: taking a remainder after the line for no remainder at all.

@@ -15,7 +15,7 @@ const symlink = (path: string, link: string): contract.ManifestEntry => ({
 });
 
 /** Counts path text handled while `run` executes: map lookups by key length, joins by result length. */
-function pathWork(run: () => void): number {
+async function pathWork(run: () => Promise<void>): Promise<number> {
   let work = 0;
   const get = Object.getOwnPropertyDescriptor(Map.prototype, "get");
   const join = Object.getOwnPropertyDescriptor(Array.prototype, "join");
@@ -38,7 +38,7 @@ function pathWork(run: () => void): number {
     },
   });
   try {
-    run();
+    await run();
   } finally {
     Reflect.defineProperty(Map.prototype, "get", get);
     Reflect.defineProperty(Array.prototype, "join", join);
@@ -54,25 +54,25 @@ function textOf(entries: readonly contract.ManifestEntry[]): number {
   );
 }
 
+const inspected = async (entries: unknown): Promise<boolean> =>
+  (await contract.parseWorkspaceInspectionPaced(entries, () => undefined)) !== undefined;
+
 const parsers = [
-  [
-    "inspection",
-    (entries: unknown): boolean => contract.parseWorkspaceInspection(entries) !== undefined,
-  ],
+  ["inspection", inspected],
   [
     "manifest",
-    (manifest: unknown): boolean =>
-      contract.SyncPlanRequestSchema.shape.args.safeParse({ manifest }).success,
+    (manifest: unknown): Promise<boolean> =>
+      Promise.resolve(contract.SyncPlanRequestSchema.shape.args.safeParse({ manifest }).success),
   ],
 ] as const;
 
-function expectLinear(
-  accepts: (entries: unknown) => boolean,
+async function expectLinear(
+  accepts: (entries: unknown) => Promise<boolean>,
   entries: readonly contract.ManifestEntry[],
-): void {
+): Promise<void> {
   let accepted = false;
-  const work = pathWork(() => {
-    accepted = accepts(entries);
+  const work = await pathWork(async () => {
+    accepted = await accepts(entries);
   });
   expect(accepted).toBe(true);
   expect(work).toBeLessThanOrEqual(8 * textOf(entries));
@@ -81,30 +81,39 @@ function expectLinear(
 const longest = Array.from({ length: 2048 }, () => "a").join("/");
 
 // Kills: rebuilding or looking up the whole resolved path for each component of a target.
-test.each(parsers)("resolving a target of the longest length is linear: %s", (_label, accepts) => {
-  expectLinear(accepts, [symlink("ref", longest)]);
-  expectLinear(accepts, [symlink("other", "x"), symlink("ref", longest)]);
-});
+test.each(parsers)(
+  "resolving a target of the longest length is linear: %s",
+  async (_label, accepts) => {
+    await expectLinear(accepts, [symlink("ref", longest)]);
+    await expectLinear(accepts, [symlink("other", "x"), symlink("ref", longest)]);
+  },
+);
 
 // Kills: copying a resolved prefix at each hop, so that hops multiply by the prefix length.
-test.each(parsers)("hops through a long prefix add up, not multiply: %s", (_label, accepts) => {
-  const parts = Array.from({ length: 1000 }, () => "d");
-  const prefix = parts.join("/");
-  const hops = Array.from({ length: 800 }, () => "here").join("/");
-  expectLinear(accepts, [
-    ...parts.map((_, index) => directory(parts.slice(0, index + 1).join("/"))),
-    symlink(`${prefix}/here`, "."),
-    ...Array.from({ length: 40 }, (_, index) => symlink(`${prefix}/l${String(index)}`, hops)),
-  ]);
-});
+test.each(parsers)(
+  "hops through a long prefix add up, not multiply: %s",
+  async (_label, accepts) => {
+    const parts = Array.from({ length: 1000 }, () => "d");
+    const prefix = parts.join("/");
+    const hops = Array.from({ length: 800 }, () => "here").join("/");
+    await expectLinear(accepts, [
+      ...parts.map((_, index) => directory(parts.slice(0, index + 1).join("/"))),
+      symlink(`${prefix}/here`, "."),
+      ...Array.from({ length: 40 }, (_, index) => symlink(`${prefix}/l${String(index)}`, hops)),
+    ]);
+  },
+);
 
 // Kills: resolving a link again each time another link crosses it.
-test.each(parsers)("a link crossed by many others is resolved once: %s", (_label, accepts) => {
-  const links = Array.from({ length: 18 }, (_, index) =>
-    symlink(`l${String(index + 1)}`, `l${String(index)}/l${String(index)}`),
-  );
-  expectLinear(accepts, [...links.reverse(), symlink("l0", ".")]);
-});
+test.each(parsers)(
+  "a link crossed by many others is resolved once: %s",
+  async (_label, accepts) => {
+    const links = Array.from({ length: 18 }, (_, index) =>
+      symlink(`l${String(index + 1)}`, `l${String(index)}/l${String(index)}`),
+    );
+    await expectLinear(accepts, [...links.reverse(), symlink("l0", ".")]);
+  },
+);
 
 // The resolver before it kept a position in the tree instead of a path, for comparison only.
 function referenceStep(resolved: string[], component: string): boolean {
@@ -171,7 +180,7 @@ function generatedLinks(pick: (below: number) => number): Map<string, string> {
 
 // Kills: any change of verdict against the path-based resolver: order of hops, `..` after a hop or
 // past an absent name, cycles, escapes, protected names and links whose target is absent.
-test("resolution agrees with the path-based resolver on generated trees", () => {
+test("resolution agrees with the path-based resolver on generated trees", async () => {
   const pick = generator(166);
   const differing: unknown[] = [];
   const seen = { confined: 0, refused: 0, alone: 0 };
@@ -179,8 +188,7 @@ test("resolution agrees with the path-based resolver on generated trees", () => 
     const links = generatedLinks(pick);
     const entries = [...links].map(([path, link]) => symlink(path, link));
     const confined = referenceConfined(links);
-    const accepted =
-      contract.parseWorkspaceInspection([...directories.map(directory), ...entries]) !== undefined;
+    const accepted = await inspected([...directories.map(directory), ...entries]);
     if (accepted !== confined) differing.push([...links]);
     for (const entry of entries) {
       const alone = referenceResolve(entry.path, links.get(entry.path) ?? "", new Map(), new Set());

@@ -115,14 +115,22 @@ before any operation starts, so it can be sent again once another request has en
 kept per client, within a process, and have no total across clients: one client's requests never
 refuse another's. Arguments of a request without a body are built only after the end of its input.
 
+The node decodes a header line in one step that does not yield the event loop, and the time it takes
+grows with the line, which holds at most 16 MiB. For a `sync-plan` that step covers the whole
+manifest as JSON. Validating the manifest and planning come after it and do yield.
+
 The transport must bound what the node cannot see:
 
 - Limit concurrent data-plane sessions per authenticated client, and in total across clients. Up to
-  `headerBudgetPerClientBytes` can be held for each connected client, and the arguments of its running
-  operations can take a few times the size of their headers, so choose the total, or a smaller budget,
-  for the memory the host has. A session lasts as long as its command: allow each client one per lease
-  and a few more for signals. With OpenSSH, set `MaxSessions` and `MaxStartups` for the data-plane
-  account and cap its connections.
+  `headerBudgetPerClientBytes` can be held for each connected client, and the operations that run at
+  once take many times the size of their headers at their peak. The memory follows the number of
+  manifest entries more than their length, so the factor is about nine for full-size manifests and up
+  to about eighteen for manifests of many short entries. Eight manifests of 100,000 entries take about
+  1 GiB either way, whether their headers hold 118 MiB or 56 MiB. The factor is higher still when
+  fewer run at once: allow about 300 MiB for a single manifest of 100,000 entries. Choose the total,
+  or a smaller budget, for the memory the host has. A session lasts as long as its command: allow each
+  client one per lease and a few more for signals. With OpenSSH, set `MaxSessions` and `MaxStartups`
+  for the data-plane account and cap its connections.
 - Pass the input through under backpressure. Do not collect a request before calling `service.handle`,
   and buffer no more than a few chunks per session, because the node counts only what it has read.
 - Pass the client's end of input on as soon as it arrives, and end the session when `service.handle`

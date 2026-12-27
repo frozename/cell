@@ -1,4 +1,10 @@
+import type { Steps } from "./steps.js";
+
+import { textCost } from "./bounded-elements.js";
 import { isComponent, isPosixText, isSourceComponent } from "./path-text.js";
+
+/** What moving from one symlink to the next costs. */
+const linkCost = 128;
 
 /** One name on the way to a symlink, in a tree that holds only those names. */
 interface PathNode {
@@ -81,11 +87,13 @@ function frame(link: PathNode, target: string): Frame {
   return { link, components: target.split("/").values() };
 }
 
-function resolves(link: PathNode, target: string): boolean {
+function* resolves(link: PathNode, target: string): Steps<boolean> {
   // Use an explicit stack so a valid chain is not limited by the JavaScript call stack.
   const stack = [frame(link, target)];
   let at: Position | undefined = ascend({ node: link, below: 0 });
+  yield textCost(target.length);
   for (let top = stack.at(-1); top !== undefined; top = stack.at(-1)) {
+    yield linkCost;
     const reached = at === undefined ? undefined : walk(top.components, at);
     if (reached === undefined) return false;
     at = reached.at;
@@ -99,6 +107,7 @@ function resolves(link: PathNode, target: string): boolean {
       return false;
     } else {
       stack.push(frame(next, next.target));
+      yield textCost(next.target.length);
       at = ascend(at);
     }
   }
@@ -117,13 +126,19 @@ export function confinedLink(path: string, target: string): boolean {
  * Whether every symlink resolves inside the workspace through the others, without a cycle. Each
  * target is walked once, so the work is linear in the total length of the paths and targets.
  */
-export function confinedLinks(links: ReadonlyMap<string, string>): boolean {
-  if (![...links.values()].every(isPosixText)) return false;
+export function* confinedLinkSteps(links: ReadonlyMap<string, string>): Steps<boolean> {
   const root = pathNode(undefined);
-  const nodes = [...links].map(([path, target]) => {
+  const nodes: { readonly link: PathNode; readonly target: string }[] = [];
+  for (const [path, target] of links) {
+    if (!isPosixText(target)) return false;
     const link = insert(root, path);
     link.target = target;
-    return { link, target };
-  });
-  return nodes.every(({ link, target }) => link.resolved !== undefined || resolves(link, target));
+    nodes.push({ link, target });
+    yield linkCost + textCost(path.length);
+  }
+  for (const { link, target } of nodes) {
+    if (link.resolved === undefined && !(yield* resolves(link, target))) return false;
+    yield linkCost;
+  }
+  return true;
 }

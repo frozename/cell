@@ -13,7 +13,7 @@ import type {
 import type { BigIntStats } from "node:fs";
 
 import { protectedComponent } from "@cell/backends";
-import { revalidateThenAdopt, revalidateWorkspaceTree } from "@cell/executor";
+import { revalidateThenAdopt, revalidateWorkspaceTree, WorkPacer } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
@@ -170,11 +170,12 @@ export function fakeBackend(options: FakeOptions = {}): {
     } catch {
       return { verdict: "unproven", reason: "inspector-failed" };
     }
-    return revalidateWorkspaceTree(
+    return await revalidateWorkspaceTree(
       rows,
       request.manifest,
       request.managedViews,
       protectedComponent,
+      new WorkPacer(() => undefined),
     );
   };
   const adopt = async (donorId: string, newLeaseId: string): Promise<string> => {

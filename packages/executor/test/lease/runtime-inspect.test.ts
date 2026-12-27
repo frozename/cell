@@ -5,8 +5,8 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { LeaseRuntime } from "@cell/executor";
-import { expect, test } from "bun:test";
+import { LeaseRuntime, WorkspaceSync } from "@cell/executor";
+import { expect, spyOn, test } from "bun:test";
 
 import { FakeBackend } from "../exec/fakes.js";
 
@@ -195,14 +195,16 @@ test("replaces stale paths after an apply failure", async () => {
 // Kills: passing an unrelated signal to the inspector.
 test("aborts the inspection signal on termination", async () => {
   const pending = Promise.withResolvers<readonly InspectedEntry[]>();
+  const called = Promise.withResolvers<undefined>();
   let signal: AbortSignal | undefined;
   const { runtime } = fixture((received) => {
     signal = received;
+    called.resolve(undefined);
     return pending.promise;
   });
   await runtime.start();
   const plan = runtime.syncPlan([]);
-  await Promise.resolve();
+  await called.promise;
   const stop = runtime.terminate("preempted");
   expect(signal?.aborted).toBe(true);
   pending.resolve([]);
@@ -227,23 +229,28 @@ test("reports termination before a missing inspector", async () => {
 
 // Kills: plan-ignores-lease-end.
 test("does not return a completed inspection plan after the lease ends", async () => {
-  const pending = Promise.withResolvers<readonly InspectedEntry[]>();
-  let stop: Promise<unknown> | undefined;
-  const { runtime } = fixture(() => {
-    // End the lease after the synchronous plan checks but before syncPlan can return the reply.
-    void pending.promise.then(() => {
-      queueMicrotask(() => {
-        stop = runtime.terminate("preempted");
-      });
-    });
-    return pending.promise;
-  });
+  const { runtime } = fixture(() => Promise.resolve([]));
   await runtime.start();
-  const plan = runtime.syncPlan([]);
-  await Promise.resolve();
-  pending.resolve([]);
-  expect(await plan).toMatchObject({ ok: false, error: { code: "preempted" } });
-  await stop;
+  const plan = Object.getOwnPropertyDescriptor(WorkspaceSync.prototype, "plan")?.value as (
+    ...args: Parameters<WorkspaceSync["plan"]>
+  ) => ReturnType<WorkspaceSync["plan"]>;
+  let stop: Promise<unknown> | undefined;
+  // The lease ends once the plan is issued, but before syncPlan can return the reply.
+  const issued = spyOn(WorkspaceSync.prototype, "plan").mockImplementation(async function (
+    this: WorkspaceSync,
+    ...args
+  ) {
+    const reply = await plan.apply(this, args);
+    stop = runtime.terminate("preempted");
+    return reply;
+  });
+  try {
+    expect(await runtime.syncPlan([])).toMatchObject({ ok: false, error: { code: "preempted" } });
+    expect(issued).toHaveBeenCalledTimes(1);
+  } finally {
+    issued.mockRestore();
+    await stop;
+  }
 });
 
 // Kills: letting an entry past the path limits fail every plan, so that the lease could never be

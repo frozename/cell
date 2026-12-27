@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { boundedArray, boundedTuple } from "./bounded-elements.js";
+import { boundedArray, boundedTuple, elementSteps, textCost } from "./bounded-elements.js";
 import { ExecTokenSchema, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
 import {
@@ -11,14 +11,16 @@ import {
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
-import { confinedLink, confinedLinks } from "./link-resolution.js";
+import { confinedLink, confinedLinkSteps } from "./link-resolution.js";
 import {
   isPathText,
+  isSourceComponent,
   linkTarget,
   observedPath,
   unmanagedSourcePath,
   workspacePath,
 } from "./path-text.js";
+import { runSteps, runStepsPaced, type Spent, type Steps } from "./steps.js";
 import { Identifier, OpaqueCursor } from "./text.js";
 import { type DataPlaneVerb, DataPlaneVerbSchema } from "./verbs.js";
 
@@ -56,29 +58,28 @@ const nonnegative = z.number().nonnegative();
 const directoryBase = z.union([z.literal("."), workspacePath]);
 
 function compareBytes(left: Uint8Array, right: Uint8Array): number {
-  for (const [index, byte] of left.entries()) {
-    const other = right[index];
-    if (other === undefined) {
-      return 1;
-    }
-    if (byte !== other) {
-      return byte - other;
-    }
+  const shared = Math.min(left.length, right.length);
+  for (let index = 0; index < shared; index++) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
   }
   return left.length - right.length;
 }
 
-export function sortedPaths(paths: readonly string[]): boolean {
+/** Whether each path comes after the one before it, by its UTF-8 bytes. */
+function ascending(): (path: string) => boolean {
   const encoder = new TextEncoder();
   let previous: Uint8Array | undefined;
-  for (const path of paths) {
+  return (path) => {
     const current = encoder.encode(path);
-    if (previous !== undefined && compareBytes(previous, current) >= 0) {
-      return false;
-    }
+    const ordered = previous === undefined || compareBytes(previous, current) < 0;
     previous = current;
-  }
-  return true;
+    return ordered;
+  };
+}
+
+export function sortedPaths(paths: readonly string[]): boolean {
+  return paths.every(ascending());
 }
 
 const inlineBase64 = z
@@ -158,25 +159,38 @@ export const ManifestEntrySchema = manifestEntry.refine(
   "Unsafe symlink target",
 );
 
-function validManifest(entries: readonly z.infer<typeof ManifestEntrySchema>[]): boolean {
-  const byPath = new Map(entries.map(({ path, type }) => [path, type]));
-  return (
-    byPath.size === entries.length &&
-    entries.every(({ path }) => {
-      const parent = path.slice(0, path.lastIndexOf("/"));
-      return (
-        unmanagedSourcePath(path) && (!path.includes("/") || byPath.get(parent) === "directory")
-      );
-    })
-  );
+type TreeEntry = z.infer<typeof manifestEntry>;
+const treeEntryCost = 256;
+const listedEntryCost = 128;
+
+/** Unique source paths, each below a directory entry. */
+function* treeShapeSteps(entries: readonly TreeEntry[]): Steps<boolean> {
+  const types = new Map<string, TreeEntry["type"]>();
+  for (const { path, type } of entries) {
+    types.set(path, type);
+    yield treeEntryCost + path.length;
+  }
+  if (types.size !== entries.length) return false;
+  for (const { path } of entries) {
+    // The other components belong to the parents, which are entries themselves.
+    const slash = path.lastIndexOf("/");
+    if (
+      !isSourceComponent(path.slice(slash + 1)) ||
+      (slash !== -1 && types.get(path.slice(0, slash)) !== "directory")
+    )
+      return false;
+    yield treeEntryCost + path.length;
+  }
+  return true;
 }
 
-function confinedManifestLinks(entries: readonly z.infer<typeof manifestEntry>[]): boolean {
-  return confinedLinks(
-    new Map(
-      entries.flatMap((entry) => (entry.type === "symlink" ? [[entry.path, entry.link]] : [])),
-    ),
-  );
+function* treeLinkSteps(entries: readonly TreeEntry[]): Steps<boolean> {
+  const links = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.type === "symlink") links.set(entry.path, entry.link);
+    yield listedEntryCost;
+  }
+  return yield* confinedLinkSteps(links);
 }
 
 // Links are resolved only in a tree whose every path has its parents.
@@ -184,23 +198,65 @@ const treeShape = {
   error: "Expected unique source paths with directory parents",
   abort: true,
 };
-const workspaceInspection = z
-  .array(z.discriminatedUnion("type", [observedFile, directoryEntry, symlinkEntry]))
-  .refine(validManifest, treeShape)
-  .refine(confinedManifestLinks, "Unsafe symlink target");
+const inspectedEntry = z.discriminatedUnion("type", [observedFile, directoryEntry, symlinkEntry]);
 
-/** Inspections may include stale denied regular files so planning can remove them. */
-export function parseWorkspaceInspection(value: unknown): ManifestEntry[] | undefined {
-  return workspaceInspection.safeParse(value).data;
+function* entrySteps(
+  value: unknown,
+  max: number,
+  element: z.ZodType<ManifestEntry>,
+): Steps<ManifestEntry[] | undefined> {
+  const taken = yield* elementSteps(
+    value,
+    max,
+    () => element,
+    (entry) => entry.path.length + (entry.type === "symlink" ? entry.link.length : 0),
+  );
+  if (!taken.ok) return undefined;
+  const { items } = taken;
+  return (yield* treeShapeSteps(items)) && (yield* treeLinkSteps(items)) ? items : undefined;
+}
+
+/**
+ * The `manifest` of a `SyncPlanRequestSchema` request, validated in bounded steps so that a host
+ * can let other work run. `spent` receives the cost of each step. The caller must not change the
+ * value before the promise settles.
+ */
+export async function parseManifestPaced(
+  value: unknown,
+  spent: Spent,
+): Promise<ManifestEntry[] | undefined> {
+  return await runStepsPaced(entrySteps(value, MAX_MANIFEST_ENTRIES, manifestEntry), spent);
+}
+
+/**
+ * Validates an inspection in the same steps. It may include stale denied regular files, so that
+ * planning can remove them.
+ */
+export async function parseWorkspaceInspectionPaced(
+  value: unknown,
+  spent: Spent,
+): Promise<ManifestEntry[] | undefined> {
+  return await runStepsPaced(entrySteps(value, Infinity, inspectedEntry), spent);
+}
+
+/** Whether entries that are each valid also form a workspace tree, checked in the same steps. */
+export async function isWorkspaceTreePaced(
+  entries: readonly ManifestEntry[],
+  spent: Spent,
+): Promise<boolean> {
+  function* steps(): Steps<boolean> {
+    return (yield* treeShapeSteps(entries)) && (yield* treeLinkSteps(entries));
+  }
+  return await runStepsPaced(steps(), spent);
 }
 
 export const SyncPlanRequestSchema = request(
   z.literal("sync-plan"),
   z.strictObject({
     manifest: boundedArray(MAX_MANIFEST_ENTRIES, manifestEntry)
-      .refine(validManifest, treeShape)
+      .refine((entries) => runSteps(treeShapeSteps(entries)), treeShape)
       // The full manifest validates every regular entry, including the final file reached by a link.
-      .refine(confinedManifestLinks, "Unsafe symlink target"),
+      .refine((entries) => runSteps(treeLinkSteps(entries)), "Unsafe symlink target"),
   }),
 );
 const syncPlanWireArgs = z.strictObject({
@@ -213,16 +269,48 @@ export function parseSyncPlanWireArgs(
 ): z.infer<typeof syncPlanWireArgs> | undefined {
   return syncPlanWireArgs.safeParse(value).data;
 }
+const sourcePath = workspacePath.refine(unmanagedSourcePath, "Managed path");
+const observedSourcePath = observedPath.refine(unmanagedSourcePath, "Managed path");
 const sourcePaths = (path: typeof workspacePath): z.ZodArray<typeof workspacePath> =>
-  z
-    .array(path.refine(unmanagedSourcePath, "Managed path"))
-    .refine(sortedPaths, "Expected UTF-8 byte order");
+  z.array(path).refine(sortedPaths, "Expected UTF-8 byte order");
 export const SyncPlanResponseSchema = z.strictObject({
   planId: Identifier,
-  need: sourcePaths(workspacePath),
+  need: sourcePaths(sourcePath),
   // Names retained entries, which a process in the workspace can nest past the path limit.
-  remove: sourcePaths(observedPath),
+  remove: sourcePaths(observedSourcePath),
 });
+
+const pathList = z.custom<unknown[]>((value) => Array.isArray(value));
+const syncPlanWireResponse = SyncPlanResponseSchema.extend({ need: pathList, remove: pathList });
+
+function* pathSteps(paths: unknown[], path: typeof workspacePath): Steps<string[] | undefined> {
+  const taken = yield* elementSteps(
+    paths,
+    Infinity,
+    () => path,
+    ({ length }) => length,
+  );
+  if (!taken.ok) return undefined;
+  const inOrder = ascending();
+  for (const item of taken.items) {
+    if (!inOrder(item)) return undefined;
+    yield textCost(item.length);
+  }
+  return taken.items;
+}
+
+/** A `SyncPlanResponseSchema` value, validated in the same steps as `parseManifestPaced`. */
+export async function parseSyncPlanResponsePaced(
+  value: unknown,
+  spent: Spent,
+): Promise<SyncPlanResponse | undefined> {
+  const response = syncPlanWireResponse.safeParse(value).data;
+  if (response === undefined) return undefined;
+  const need = await runStepsPaced(pathSteps(response.need, sourcePath), spent);
+  if (need === undefined) return undefined;
+  const remove = await runStepsPaced(pathSteps(response.remove, observedSourcePath), spent);
+  return remove === undefined ? undefined : { planId: response.planId, need, remove };
+}
 const syncApplyWireArgs = z.strictObject({
   planId: Identifier,
   bytes: NonnegativeInt,

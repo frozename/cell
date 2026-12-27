@@ -141,13 +141,13 @@ const manifest = [file("a", "alpha"), file("b", "bravo", 0o755), file("c", "char
 test("FindMissing planning asks only for files whose digest the client's store lacks", async () => {
   const store = fakeStore(["bravo"]);
   const { sync, installed } = workspace(store);
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   expect(plan.need).toEqual(["a", "c"]);
   expect(store.pinned).toEqual([
     [
       { sha256: sha(encoder.encode("alpha")), size: 5 },
-      { sha256: sha(encoder.encode("bravo")), size: 5 },
       { sha256: sha(encoder.encode("charlie")), size: 7 },
+      { sha256: sha(encoder.encode("bravo")), size: 5 },
     ],
   ]);
   const reply = await sync.apply(
@@ -185,8 +185,8 @@ test("without a store the plan and the install are exactly as before", async () 
   const off = workspace();
   const empty = fakeStore();
   const on = workspace(empty);
-  const plain = off.sync.plan(lease, active, manifest);
-  const planned = on.sync.plan(lease, active, manifest);
+  const plain = await off.sync.plan(lease, active, manifest);
+  const planned = await on.sync.plan(lease, active, manifest);
   expect(planned).toEqual(plain);
   expect(plain.need).toEqual(["a", "b", "c"]);
   const entries = [archived("a", "alpha"), archived("b", "bravo", 0o755), archived("c", "charlie")];
@@ -199,10 +199,10 @@ test("without a store the plan and the install are exactly as before", async () 
 });
 
 // Kills: consulting the store for directories or empty files, which carry no bytes to save.
-test("only non-empty files are looked up", () => {
+test("only non-empty files are looked up", async () => {
   const store = fakeStore([""]);
   const { sync } = workspace(store);
-  const plan = sync.plan(lease, active, [
+  const plan = await sync.plan(lease, active, [
     { path: "d", type: "directory", size: 0, mtime: 0, mode: 0o755 },
     file("d/empty", ""),
   ]);
@@ -211,12 +211,12 @@ test("only non-empty files are looked up", () => {
 });
 
 // Kills: keeping a superseded plan's pin, which would hold its blobs against collection forever.
-test("a replaced plan releases its pin", () => {
+test("a replaced plan releases its pin", async () => {
   const store = fakeStore(["alpha"]);
   const { sync } = workspace(store);
-  sync.plan(lease, active, manifest);
+  await sync.plan(lease, active, manifest);
   expect(store.releases).toEqual([]);
-  sync.plan(lease, active, manifest);
+  await sync.plan(lease, active, manifest);
   expect(store.releases).toEqual([1]);
   sync.invalidate(lease);
   expect(store.releases).toEqual([1, 2]);
@@ -228,7 +228,7 @@ test("a replaced plan releases its pin", () => {
 test("supplied bytes that do not match the planned digest are never installed", async () => {
   const store = fakeStore(["bravo"]);
   const { sync, installed, marks } = workspace(store);
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   store.corrupt = true;
   const applying = sync.apply(
     lease,
@@ -257,7 +257,7 @@ test("supplied bytes that do not match the planned digest are never installed", 
 test("a failed apply still closes the store's busy window and planning opens none", async () => {
   const store = fakeStore(["bravo"]);
   const { sync } = workspace(store);
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   expect(store.events).toEqual([]);
   store.corrupt = true;
   const outcome = await sync
@@ -282,11 +282,11 @@ test("a failing store costs only the saving", async () => {
   const store = fakeStore(["bravo"]);
   store.failPin = true;
   const { sync } = workspace(store);
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   expect(plan.need).toEqual(["a", "b", "c"]);
   store.failPin = false;
   store.failIngest = true;
-  const next = sync.plan(lease, active, manifest);
+  const next = await sync.plan(lease, active, manifest);
   const reply = await sync.apply(
     lease,
     active,
@@ -303,7 +303,7 @@ test("a failing store costs only the saving", async () => {
 test("supplied files count against the remaining workspace storage", async () => {
   const store = fakeStore(["charlie"]);
   const { sync, installed } = workspace(store, () => 11);
-  const plan = sync.plan(lease, active, manifest);
+  const plan = await sync.plan(lease, active, manifest);
   expect(plan.need).toEqual(["a", "b"]);
   const applying = sync.apply(
     lease,
@@ -340,7 +340,7 @@ test("recording uploaded content happens after the busy window and never retains
   };
   const { sync } = workspace(store);
   const signal = new AbortController().signal;
-  const first = sync.plan(lease, active, [file("a", "alpha")]);
+  const first = await sync.plan(lease, active, [file("a", "alpha")]);
   const applying = sync.apply(
     lease,
     active,
@@ -351,8 +351,8 @@ test("recording uploaded content happens after the busy window and never retains
   );
   await started.promise;
   const planned: { second?: SyncPlanResponse } = {};
-  expect(() => {
-    planned.second = sync.plan(lease, active, [file("b", "bravo")]);
+  expect(async () => {
+    planned.second = await sync.plan(lease, active, [file("b", "bravo")]);
   }).not.toThrow();
   const { second } = planned;
   if (second === undefined) throw new Error("no second plan");

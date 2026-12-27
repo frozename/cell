@@ -82,14 +82,16 @@ async function failure(operation: Promise<unknown>): Promise<unknown> {
 }
 
 // Kills: omitting the lease check after manifest validation.
-test("rechecks expiry after manifest validation", () => {
+test("rechecks expiry after manifest validation", async () => {
   let checks = 0;
   const { sync } = fixture();
-  expect(() =>
-    sync.plan("lease", () => ({ state: ++checks >= 2 ? "released" : "active", expiresAt: 100 }), [
-      file,
-    ]),
-  ).toThrow(SyncLeaseInvalid);
+  expect(
+    await sync
+      .plan("lease", () => ({ state: ++checks >= 2 ? "released" : "active", expiresAt: 100 }), [
+        file,
+      ])
+      .catch((error: unknown) => error),
+  ).toBeInstanceOf(SyncLeaseInvalid);
 });
 
 // Kills: reporting a stale plan after termination while reading the archive.
@@ -130,11 +132,13 @@ test("refuses all conflicting operations while mutation is live", async () => {
   );
   const query = (): LeaseState => ({ state: "active", expiresAt: 100 });
   const signal = new AbortController().signal;
-  const plan = sync.plan("lease", query, [file]);
+  const plan = await sync.plan("lease", query, [file]);
   const first = sync.apply("lease", query, signal, plan.planId, 10, reader([entry]));
   await pendingRemoval;
   try {
-    expect(() => sync.plan("lease", query, [file])).toThrow(SyncUnavailable);
+    expect(await sync.plan("lease", query, [file]).catch((error: unknown) => error)).toBeInstanceOf(
+      SyncUnavailable,
+    );
     expect(() => {
       sync.invalidate("lease");
     }).toThrow(SyncUnavailable);
