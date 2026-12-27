@@ -7,6 +7,7 @@ import {
 
 import type { WriteBackBudget } from "./write-back-budget.js";
 
+import { withoutTrailing } from "./trailing-run.js";
 import { reject } from "./write-back-rejection.js";
 
 interface TreeEntry {
@@ -61,9 +62,7 @@ function foldName(name: string): string {
 
 /** The folded name of the file NTFS would open: no stream suffix and no trailing dots or spaces. */
 function ntfsName(name: string): string {
-  return foldName(name)
-    .replace(/:.*$/su, "")
-    .replace(/[. ]+$/u, "");
+  return withoutTrailing(foldName(name).replace(/:.*$/su, ""), ". ");
 }
 
 /** Matches the case, Unicode, HFS+ and NTFS spellings that a checkout may resolve to a protected name. */
@@ -138,7 +137,6 @@ export function commitTree(data: Uint8Array): string {
 }
 
 export function checkContent(data: Uint8Array): void {
-  // As a string, a long label run would make the private-key pattern give up without a match.
   if (!hasNoCredentialContent(data)) reject("secret-content");
 }
 

@@ -63,6 +63,30 @@ test.each(cases)(
   },
 );
 
+// The most a value can hold: a request line has 16 MiB, and decoded stdin has 1 MiB.
+const longest = { argv: 16_000_000, env: 16_000_000, stdin: 1_000_000 } as const;
+
+// Kills: a content check that gives up on a private-key label as long as a field can hold, so the
+// command reaches its handler.
+test.each([
+  ["argv", longest.argv],
+  ["env", longest.env],
+  ["stdin", longest.stdin],
+  ["argv", 128 * 1024],
+  ["env", 128 * 1024],
+] as const)("a private-key label in %s of %d characters is refused", async (field, length) => {
+  const patch = fields[field];
+  if (patch === undefined) throw new Error("Expected a command field");
+  const key = (gap: string): string =>
+    "-----BEGIN " + "A".repeat(length) + gap + "PRIVATE" + " KEY-----";
+  const refused = await send("exec", patch(key(" ")));
+  expect(refused.stderr).toBe(refusal);
+  expect(refused.calls).not.toContain("handle exec");
+  // Two spaces end no label, so only the marker is refused and not the length.
+  const accepted = await send("exec", patch(key("  ")));
+  expect(accepted.calls).toContain("handle exec");
+});
+
 // Kills: passing on an environment value that a NUL byte would cut short.
 test("an environment value with a NUL byte is refused before the handler runs", async () => {
   const refused = await send("exec", { env: { LABEL: "a\0b" } });

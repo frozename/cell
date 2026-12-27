@@ -224,6 +224,20 @@ test("folds HFS+, NTFS and case spellings of the protected names", () => {
   expect(ordinary.filter(isProtectedName)).toEqual([]);
 });
 
+// Kills: removing more or less than the final run of dots and spaces from a name, or doing so in
+// work that grows with the square of a run, which passes the time a test has.
+test("a protected name is recognised under any run of trailing dots and spaces", () => {
+  const run = ". ".repeat(60_000);
+  for (const ending of ["", ".", " ", ". .", " . ", run]) {
+    expect(isProtectedName(`.git${ending}`)).toBe(true);
+    expect(isProtectedName(`Node_Modules${ending}:x`)).toBe(true);
+    expect(isProtectedName(`.git${ending}\t`)).toBe(false);
+    expect(isProtectedName(`${ending}x`)).toBe(false);
+  }
+  expect(isProtectedName(`.git${run}x`)).toBe(false);
+  expect(isProtectedName(run)).toBe(false);
+});
+
 // Kills: checking only the head commit, which hides what an earlier new commit holds.
 test("refuses a denied path that a later commit removes", async () => {
   await refuses("denied-path", async (fixture) => {
@@ -453,7 +467,7 @@ test.each(["file", "link", "message"])("refuses credential content in a %s", asy
   });
 });
 
-// Kills: scanning content as a string, where a long label run makes the private-key pattern give up.
+// Kills: scanning only the first private-key header of a file, or giving up on its long label.
 test("refuses a private key after a very long label", async () => {
   await refuses("secret-content", async (fixture) => {
     const begin = "-----BEGIN ";

@@ -2,6 +2,8 @@ import { AcquireRequestSchema } from "@cell/contract";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
+import { withoutTrailing } from "./trailing-run.js";
+
 export type RepoKeyExec = (
   args: readonly string[],
 ) => Promise<{ exitCode: number; stdout: string }>;
@@ -49,9 +51,9 @@ function scpRemote(url: string): RemoteParts | undefined {
 
 function cleanPath(path: string): string {
   const unrooted = path.startsWith("/") ? path.slice(1) : path;
-  const noTrail = unrooted.replace(/\/+$/, "");
+  const noTrail = withoutTrailing(unrooted, "/");
   if (!noTrail.endsWith(".git")) return noTrail;
-  return noTrail.slice(0, -".git".length).replace(/\/+$/, "");
+  return withoutTrailing(noTrail.slice(0, -".git".length), "/");
 }
 
 /** Lowercase host plus path of a git remote URL, or undefined when it names no network host. */
