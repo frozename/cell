@@ -86,6 +86,23 @@ test("exchanges one exact hello header and returns the reply line unchanged", as
   ]);
 });
 
+// Kills: hiding the code of a node refusal behind its shared defer reason, or reporting one for another failure.
+test("a node refusal carries its code, and a refused request can be sent again", async () => {
+  const answers = [
+    reply("", encodeDataPlaneError({ code: "unavailable", sshExit: 69, message: "Busy" }).line, 69),
+    reply("", encodeDataPlaneError({ code: "quota", sshExit: 65, message: "Full" }).line, 65),
+    reply("not a reply"),
+    reply(hello()),
+  ].values();
+  const { exchange } = scripted(() => answers.next().value ?? reply());
+  const data = await createExchangeConnect(exchange)(grant());
+  const send = (): Promise<unknown> => data.hello(helloRequest).catch(captureError);
+  expect(await send()).toMatchObject({ reason: "client_error", refusal: "unavailable" });
+  expect(await send()).toMatchObject({ reason: "client_error", refusal: "quota" });
+  expect(await send()).toMatchObject({ reason: "transport", refusal: undefined });
+  expect(await send()).toBe(hello());
+});
+
 // Kills: writing the archive out of order or accepting a sync-apply receipt with the wrong byte count.
 test.each([4, 5])("streams the exact sync-apply body with receipt bytes %i", async (bytes) => {
   const { exchange, calls } = scripted(() => reply(JSON.stringify({ applied: 0, bytes }) + "\n"));

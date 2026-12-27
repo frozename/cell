@@ -90,18 +90,43 @@ type NodeService = {
 
 Supply these groups of `NodeServiceDependencies`:
 
-| Purpose                     | Fields                                                                                                                                                                                                                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                  |
-| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                             |
-| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                      |
-| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
+| Purpose                     | Fields                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                                                                                               |
+| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                                                                                                          |
+| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                                                                                                   |
+| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `maxRequestsPerClient`, `maxRequestsPerLease`, `headerBudgetPerClientBytes`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
 
 Optional `admission.maxPending` (default 1024) and `admission.maxPendingPerClient` (default 64)
 bound queued acquires. An acquire that would have to queue beyond either bound is refused at once
 as `ConcurrencyCap`, with `detail` `AcquireQueueFull` or `ClientAcquireQueueFull`. Acquires that
 are granted or refused without waiting are not counted. The node bounds queue depth only: the
 transport still rate-limits acquire requests.
+
+The node bounds the data-plane requests it holds for one client and for one lease. A request counts
+from the call to `service.handle` until it ends, or, if its operation needs exclusive workspace
+access, until that operation starts: a lease runs one such operation at a time. `maxRequestsPerClient`
+(default 128) is checked before a byte is read, and `maxRequestsPerLease` (default 8) once the token is
+verified. `headerBudgetPerClientBytes` (default 128 MiB) bounds the memory allocated for one client's
+header lines until their requests end, and half of it bounds one lease. Headers up to 64 KiB do not
+count towards it. An explicit budget below 32 MiB therefore refuses the largest header a client may
+send. A request past any of these is refused as `unavailable` before its arguments are built and
+before any operation starts, so it can be sent again once another request has ended. The counts are
+kept per client, within a process, and have no total across clients: one client's requests never
+refuse another's. Arguments of a request without a body are built only after the end of its input.
+
+The transport must bound what the node cannot see:
+
+- Limit concurrent data-plane sessions per authenticated client, and in total across clients. Up to
+  `headerBudgetPerClientBytes` can be held for each connected client, and the arguments of its running
+  operations can take a few times the size of their headers, so choose the total, or a smaller budget,
+  for the memory the host has. A session lasts as long as its command: allow each client one per lease
+  and a few more for signals. With OpenSSH, set `MaxSessions` and `MaxStartups` for the data-plane
+  account and cap its connections.
+- Pass the input through under backpressure. Do not collect a request before calling `service.handle`,
+  and buffer no more than a few chunks per session, because the node counts only what it has read.
+- Pass the client's end of input on as soon as it arrives, and end the session when `service.handle`
+  returns, even if the client is still sending.
 
 Concurrent sync bodies from one client are limited to a share of the node budget, first
 reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
@@ -162,6 +187,13 @@ cap concurrent SSE streams per authenticated client. The node also enforces
 `maxStreamsPerClient` (default 8) and answers an over-limit `events` call with
 `TOO_MANY_REQUESTS`, which the transport maps to the tRPC code of the same name. Keep operator
 authorization for `drain` separate from client credentials.
+
+Control handlers take input that the transport has already parsed, so the transport bounds it: refuse
+a request whose JSON input is over 65,536 bytes as `BAD_REQUEST` before parsing it, for every
+procedure, and count the bytes received rather than trusting a declared length. Every valid control
+input is far smaller. The data plane parses its own header: the node counts a header's JSON values
+and nesting before it builds any of them, and refuses one that holds more than a valid request for
+that verb can.
 
 Lease retention removes only a prefix of the event log. The cursor floor is the first event
 at or after the cutoff or belonging to a lease that is not eligible for pruning, whichever
@@ -389,7 +421,10 @@ Classify tRPC errors by `error.data.code` on HTTP and the equivalent code on an 
 Data-plane SSH exits are 0 for a successful non-execution verb or the child's rc for a verified
 execution result. A final protocol error line carries a code and matching status. Status 65 covers
 `reject`, `lease_invalid` and `quota`. Status 69 covers `unavailable`, `tool_missing` and
-`preempted`. Do not forward those protocol statuses or lines as check results. See
+`preempted`. Do not forward those protocol statuses or lines as check results. The SDK reports the code
+as `refusal` on its `DeferError`. After `unavailable` on a verb other than `exec` or `run`, the same
+request can be sent again after a pause, within a bound the caller sets, or another candidate tried;
+for those two it does not prove that the command never started. See
 [§4.7](contracts/sandbox-v1.md#47-errors-refusal-and-result-precedence) for precedence and terminal
 mappings, including SSH establishment failure as `ssh`.
 

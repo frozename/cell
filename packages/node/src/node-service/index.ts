@@ -62,27 +62,34 @@ function serviceAdmission(
   };
 }
 
+const requestLimitKeys = [
+  "maxRequestsPerClient",
+  "maxRequestsPerLease",
+  "headerBudgetPerClientBytes",
+] as const;
+const flowLimitKeys = [
+  ...requestLimitKeys,
+  "bodyBudgetBytes",
+  "bodyBudgetPerClientBytes",
+  "bodyMinBytesPerSecond",
+  "bodyRateGraceMs",
+  "readDeadlineMs",
+] as const;
+
 function dataPlaneFlowLimits(
   deps: NodeServiceDependencies,
-): Pick<
-  DataPlaneDependencies,
-  | "bodyBudgetBytes"
-  | "bodyBudgetPerClientBytes"
-  | "bodyMinBytesPerSecond"
-  | "bodyRateGraceMs"
-  | "readDeadlineMs"
-> {
-  return {
-    ...(deps.bodyBudgetBytes === undefined ? {} : { bodyBudgetBytes: deps.bodyBudgetBytes }),
-    ...(deps.bodyBudgetPerClientBytes === undefined
-      ? {}
-      : { bodyBudgetPerClientBytes: deps.bodyBudgetPerClientBytes }),
-    ...(deps.bodyMinBytesPerSecond === undefined
-      ? {}
-      : { bodyMinBytesPerSecond: deps.bodyMinBytesPerSecond }),
-    ...(deps.bodyRateGraceMs === undefined ? {} : { bodyRateGraceMs: deps.bodyRateGraceMs }),
-    ...(deps.readDeadlineMs === undefined ? {} : { readDeadlineMs: deps.readDeadlineMs }),
-  };
+): Pick<DataPlaneDependencies, (typeof flowLimitKeys)[number]> {
+  return Object.fromEntries(
+    flowLimitKeys.flatMap((key) => (deps[key] === undefined ? [] : [[key, deps[key]]])),
+  );
+}
+
+function checkRequestLimits(deps: NodeServiceDependencies): void {
+  for (const key of requestLimitKeys) {
+    const limit = deps[key];
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0))
+      throw invalidConfiguration("Invalid data-plane request limit");
+  }
 }
 
 function parseExecTimings(value: unknown): ExecTimingsMode {
@@ -135,10 +142,11 @@ function currentEpochSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function inventoryLimits(deps: NodeServiceDependencies): {
+function serviceLimits(deps: NodeServiceDependencies): {
   createSettleS: number;
   inventoryTimeoutMs: number;
 } {
+  checkRequestLimits(deps);
   const createSettleS = deps.unconfirmedGraceS ?? 60;
   const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
   if (
@@ -287,7 +295,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
   const activities = new Activities();
   const admission = serviceAdmission(deps, parseGitIn(deps.gitIn));
   const now = deps.epochSeconds ?? currentEpochSeconds;
-  const { createSettleS, inventoryTimeoutMs } = inventoryLimits(deps);
+  const { createSettleS, inventoryTimeoutMs } = serviceLimits(deps);
   const { logger, observations, stateOpened, store, checkCache } = openObservedStore(deps, now);
   try {
     stateOpened();

@@ -127,6 +127,12 @@ export type DataPlaneDependencies = {
   readonly bodyBudgetBytes?: number;
   /** Reserved sync-body bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
   readonly bodyBudgetPerClientBytes?: number;
+  /** Requests one client may have open at once, from arrival; an exclusive operation stops counting once it holds the workspace. Defaults to 128. */
+  readonly maxRequestsPerClient?: number;
+  /** The same limit for the requests of one lease, applied once the token is verified. Defaults to 8. */
+  readonly maxRequestsPerLease?: number;
+  /** Header bytes held for one client's requests until they end; half of it bounds one lease. Headers up to 64 KiB are not counted. Defaults to 128 MiB. */
+  readonly headerBudgetPerClientBytes?: number;
   /** Minimum sustained sync-apply body rate once the grace period ends. Defaults to 1 MiB/s. */
   readonly bodyMinBytesPerSecond?: number;
   /** Grace period before the sync-apply body rate floor is enforced. Defaults to 5 s. */

@@ -115,6 +115,9 @@ export type NodeServiceDependencies = Omit<ControlPlaneDependencies, "units"> & 
   readonly monotonicMs?: () => number;
 } & Pick<
     DataPlaneDependencies,
+    | "maxRequestsPerClient"
+    | "maxRequestsPerLease"
+    | "headerBudgetPerClientBytes"
     | "bodyBudgetBytes"
     | "bodyBudgetPerClientBytes"
     | "bodyMinBytesPerSecond"
