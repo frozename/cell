@@ -106,7 +106,7 @@ export class LeaseStore {
         this.db,
         this.mutate.bind(this),
         this.lookupLease.bind(this),
-        this.loadWorkspace.bind(this),
+        this.isWorkspaceReady.bind(this),
       );
       this.restart(liveLeaseIds);
     } catch (error) {
@@ -533,13 +533,9 @@ export class LeaseStore {
     return { changed, transitions };
   }
 
-  /**
-   * The persisted row is authoritative for live readiness when read by begin under
-   * lease-transition exclusion after authenticating and checking the lease is live.
-   * WorkspaceSync's in-memory flag is a cache that may only be stricter.
-   */
-  loadWorkspace(id: string): WorkspaceState {
-    return this.workspaces.loadWorkspace(id);
+  /** The persisted readiness of a live lease's workspace, without reading its manifest. */
+  isWorkspaceReady(id: string): boolean {
+    return this.workspaces.isWorkspaceReady(id);
   }
 
   markWorkspaceUnready(id: string): number {
