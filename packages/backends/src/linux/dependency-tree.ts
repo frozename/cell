@@ -1,14 +1,25 @@
 import { SyncReject } from "@cell/executor";
 import { Buffer } from "node:buffer";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, type Hash, randomBytes } from "node:crypto";
 import { fchmod, fchown } from "node:fs";
 import { basename, dirname } from "node:path";
 import { promisify } from "node:util";
 
-import type { TreeLimits } from "./dependency-caps.js";
+import type { TreeLimits, TreeUsage } from "./dependency-caps.js";
 import type { Identity, WorkspaceFilesystem } from "./workspace-fs.js";
 
 import { directoryNames, missing, readChunks } from "./dependency-inputs.js";
+import {
+  emptyManifestBytes,
+  manifestChunks,
+  type ManifestEntry,
+  manifestFieldBytes,
+  manifestPathBytes,
+  type TreeBounds,
+  treeBounds,
+  usageFile,
+  usageRecord,
+} from "./dependency-manifest.js";
 
 export class InvalidDependencyTree extends Error {}
 
@@ -18,6 +29,7 @@ export interface PublishPlan {
   readonly inputs: readonly string[];
   readonly members: readonly string[];
   readonly limits?: TreeLimits;
+  readonly bounds?: TreeBounds;
 }
 
 interface TreeContext {
@@ -28,11 +40,10 @@ interface TreeContext {
   readonly allowed: ReadonlyMap<string, boolean> | undefined;
   readonly entries: ManifestEntry[];
   readonly limits: TreeLimits;
-  /** Regular-file bytes walked so far, so a cap stops the walk before it hashes past it. */
-  readonly walked: { bytes: number };
+  readonly bounds: TreeBounds;
+  /** Charged as the walk goes, so a cap or a bound stops it before it hashes or retains past it. */
+  readonly walked: { fileBytes: number; pathBytes: number; manifestBytes: number };
 }
-
-type ManifestEntry = readonly [string, "d" | "f" | "l", number, number, string];
 
 const own = promisify(fchown);
 const chmod = promisify(fchmod);
@@ -54,6 +65,7 @@ async function rootContext(
   owner: Identity,
   allowed?: ReadonlyMap<string, boolean>,
   limits: TreeLimits = {},
+  bounds: TreeBounds = treeBounds,
 ): Promise<TreeContext> {
   return {
     fs,
@@ -63,7 +75,8 @@ async function rootContext(
     mount: await fs.mountId(fd),
     entries: [],
     limits,
-    walked: { bytes: 0 },
+    bounds,
+    walked: { fileBytes: 0, pathBytes: 0, manifestBytes: emptyManifestBytes },
   };
 }
 
@@ -72,9 +85,30 @@ function reserveEntry(ctx: TreeContext): void {
   if (ctx.limits.inodes !== undefined && ctx.entries.length >= ctx.limits.inodes) overQuota();
 }
 
-function chargeBytes(ctx: TreeContext, size: bigint): void {
-  ctx.walked.bytes += Number(size);
-  if (ctx.limits.bytes !== undefined && ctx.walked.bytes > ctx.limits.bytes) overQuota();
+/** What the walked entries count toward the caps. */
+function walkedUsage({ walked, entries }: TreeContext): TreeUsage {
+  return { bytes: walked.fileBytes + walked.manifestBytes, inodes: entries.length };
+}
+
+function checkBytes(ctx: TreeContext): void {
+  if (ctx.limits.bytes !== undefined && walkedUsage(ctx).bytes > ctx.limits.bytes) overQuota();
+}
+
+function chargeFile(ctx: TreeContext, size: bigint): void {
+  ctx.walked.fileBytes += Number(size);
+  checkBytes(ctx);
+}
+
+function chargeManifest(ctx: TreeContext, bytes: number): void {
+  ctx.walked.manifestBytes += bytes;
+  if (ctx.walked.manifestBytes > ctx.bounds.manifestBytes) overQuota();
+  checkBytes(ctx);
+}
+
+function chargePath(ctx: TreeContext, path: string): void {
+  ctx.walked.pathBytes += Buffer.byteLength(path);
+  if (ctx.walked.pathBytes > ctx.bounds.pathBytes) overQuota();
+  chargeManifest(ctx, manifestPathBytes(path));
 }
 
 async function checkedStat(
@@ -146,7 +180,7 @@ async function walkFile(
   try {
     const stat = await checkedStat(ctx, fd);
     if (!stat.isFile()) invalid();
-    chargeBytes(ctx, stat.size);
+    chargeFile(ctx, stat.size);
     await applyMode(ctx, fd, mode);
     const { size, digest } = await hashFile(fd);
     if (BigInt(size) !== stat.size) invalid();
@@ -210,10 +244,11 @@ async function walkDirectory(
     const path = prefix === "" ? name : `${prefix}/${name}`;
     const allowed = ctx.allowed?.get(path);
     if (ctx.allowed !== undefined && !insideModules && allowed === undefined) invalid();
+    chargePath(ctx, path);
     // Reserve the directory's slot before visiting children.
     const index = ctx.entries.length;
     ctx.entries.push([path, "d", 0, 0, ""]);
-    ctx.entries[index] = await walkEntry(
+    const entry = await walkEntry(
       ctx,
       fd,
       name,
@@ -221,13 +256,10 @@ async function walkDirectory(
       insideModules || allowed === true || ctx.allowed === undefined,
       insideModules || ctx.allowed === undefined,
     );
+    chargeManifest(ctx, manifestFieldBytes(entry));
+    ctx.entries[index] = entry;
   }
   await applyMode(ctx, fd, 0o555);
-}
-
-function manifestBytes(entries: ManifestEntry[]): Uint8Array {
-  entries.sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
-  return Buffer.from(JSON.stringify(entries) + "\n");
 }
 
 function allowedPaths(members: readonly string[]): Map<string, boolean> {
@@ -295,8 +327,11 @@ function removeInputs(
   }
 }
 
-async function* singleChunk(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
-  yield await Promise.resolve(bytes);
+async function* hashedChunks(chunks: Iterable<Uint8Array>, hash: Hash): AsyncGenerator<Uint8Array> {
+  for (const chunk of chunks) {
+    hash.update(chunk);
+    yield await Promise.resolve(chunk);
+  }
 }
 
 async function prepareManifest(
@@ -306,7 +341,7 @@ async function prepareManifest(
   owner: Identity,
 ): Promise<{ manifestSha256: string; bytes: number; inodes: number }> {
   const allowed = allowedPaths(plan.members);
-  const ctx = await rootContext(fs, dir, owner, allowed, plan.limits);
+  const ctx = await rootContext(fs, dir, owner, allowed, plan.limits, plan.bounds);
   if ((modeOf((await fs.entryStat(dir)).mode) & 0o6000) !== 0) invalid();
   await removeTree(ctx, dir, "cache");
   for await (const name of directoryNames(fs, dir)) {
@@ -322,12 +357,15 @@ async function prepareManifest(
   } finally {
     fs.closeFd(tree);
   }
-  const manifest = manifestBytes(ctx.entries);
-  await fs.stageFile(dir, "manifest.json", 0o444, owner, singleChunk(manifest));
+  const manifest = createHash("sha256");
+  const chunks = hashedChunks(manifestChunks(ctx.entries), manifest);
+  await fs.stageFile(dir, "manifest.json", 0o444, owner, chunks);
+  const usage = hashedChunks([usageRecord(walkedUsage(ctx))], createHash("sha256"));
+  await fs.stageFile(dir, usageFile, 0o444, owner, usage);
   await applyMode(ctx, dir, 0o555);
   return {
-    manifestSha256: createHash("sha256").update(manifest).digest("hex"),
-    bytes: ctx.entries.reduce((total, entry) => total + (entry[1] === "f" ? entry[3] : 0), 0),
+    manifestSha256: manifest.digest("hex"),
+    bytes: ctx.walked.fileBytes,
     inodes: ctx.entries.length,
   };
 }
@@ -398,6 +436,7 @@ export async function verifyDependencyTree(
   fs: WorkspaceFilesystem,
   entry: string,
   owner: Identity,
+  bounds: TreeBounds = treeBounds,
 ): Promise<boolean> {
   const parent = openEntryNamespace(fs, entry);
   if (parent === undefined) return false;
@@ -405,28 +444,47 @@ export async function verifyDependencyTree(
     const dir = fs.childDirectory(parent, basename(entry));
     if (dir === undefined) return false;
     try {
-      await verifyManifest(fs, dir, owner);
+      await verifyManifest(fs, dir, owner, bounds);
       return true;
     } finally {
       fs.closeFd(dir);
     }
   } catch (error) {
-    if (error instanceof SyncReject || missing(error)) invalid();
+    // No publish leaves a tree over the bounds, so such an entry is replaced like any other bad one.
+    if (error instanceof SyncReject || error instanceof DependencyTreeQuota || missing(error))
+      invalid();
     throw error;
   } finally {
     fs.closeFd(parent);
   }
 }
 
+/** Checks a file beside the tree against the bytes a publish writes there. */
+async function verifyRecord(
+  ctx: TreeContext,
+  dir: number,
+  name: string,
+  chunks: Iterable<Uint8Array>,
+): Promise<void> {
+  const hash = createHash("sha256");
+  for (const chunk of chunks) hash.update(chunk);
+  const [, , , , digest] = await walkFile(ctx, dir, name, name, 0o444);
+  if (digest !== hash.digest("hex")) invalid();
+}
+
 async function verifyManifest(
   fs: WorkspaceFilesystem,
   dir: number,
   owner: Identity,
+  bounds: TreeBounds,
 ): Promise<void> {
-  const ctx = await rootContext(fs, dir, owner);
+  const ctx = await rootContext(fs, dir, owner, undefined, undefined, bounds);
   await applyMode(ctx, dir, 0o555);
-  for await (const name of directoryNames(fs, dir)) {
-    if (name.toString() !== "tree" && name.toString() !== "manifest.json") invalid();
+  let recorded = false;
+  for await (const raw of directoryNames(fs, dir)) {
+    const name = raw.toString();
+    if (name === usageFile) recorded = true;
+    else if (name !== "tree" && name !== "manifest.json") invalid();
   }
   const tree = fs.openBatch(dir, "tree");
   try {
@@ -436,13 +494,10 @@ async function verifyManifest(
   } finally {
     fs.closeFd(tree);
   }
-  const expected = manifestBytes(ctx.entries);
-  const manifest = await walkFile(ctx, dir, "manifest.json", "manifest.json", 0o444);
-  if (
-    manifest[3] !== expected.length ||
-    manifest[4] !== createHash("sha256").update(expected).digest("hex")
-  )
-    invalid();
+  const usage = usageRecord(walkedUsage(ctx));
+  await verifyRecord(ctx, dir, "manifest.json", manifestChunks(ctx.entries));
+  // An entry published before usage was recorded has none.
+  if (recorded) await verifyRecord(ctx, dir, usageFile, [usage]);
 }
 
 function openEntryNamespace(fs: WorkspaceFilesystem, entry: string): number | undefined {

@@ -205,7 +205,7 @@ test("publication normalizes modes and replaces an orphan without changing manif
     expect(first).toMatchObject({ ok: true, inodes: 3, bytes: 9 });
     const root = entry(state.root);
     const manifest = await readFile(join(root, "manifest.json"));
-    expect((await readdir(root)).sort()).toEqual(["manifest.json", "tree"]);
+    expect((await readdir(root)).sort()).toEqual(["manifest.json", "tree", "usage.json"]);
     expect(await readdir(join(root, "tree"))).toEqual(["node_modules"]);
     const paths = [
       "",
@@ -214,10 +214,11 @@ test("publication normalizes modes and replaces an orphan without changing manif
       "tree/node_modules",
       "tree/node_modules/plain",
       "tree/node_modules/tool",
+      "usage.json",
     ];
     expect(
       await Promise.all(paths.map(async (path) => (await lstat(join(root, path))).mode & 0o7777)),
-    ).toEqual([0o555, 0o444, 0o555, 0o555, 0o444, 0o555]);
+    ).toEqual([0o555, 0o444, 0o555, 0o555, 0o444, 0o555, 0o444]);
     reverse = true;
     expect(await dependencies.fill(tuple, patched, signal)).toEqual(first);
     expect(await readFile(join(root, "manifest.json"))).toEqual(manifest);

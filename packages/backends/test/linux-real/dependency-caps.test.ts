@@ -23,6 +23,17 @@ const containersConfig = join(root, "podman", "containers.conf");
 // The published tree is node_modules, pkg, pkg/locked, pkg/index.js (16 bytes) and pkg/locked/data (15 bytes).
 const treeBytes = 31;
 const treeInodes = 5;
+// The byte caps also charge the manifest, whose size does not depend on the digests' values.
+const digest = "0".repeat(64);
+const cappedBytes =
+  treeBytes +
+  `${JSON.stringify([
+    ["node_modules", "d", 0o555, 0, ""],
+    ["node_modules/pkg", "d", 0o555, 0, ""],
+    ["node_modules/pkg/index.js", "f", 0o444, 16, digest],
+    ["node_modules/pkg/locked", "d", 0o555, 0, ""],
+    ["node_modules/pkg/locked/data", "f", 0o444, 15, digest],
+  ])}\n`.length;
 
 type Caps = NonNullable<LinuxBackendOptions["dependencyCaps"]>;
 
@@ -132,7 +143,7 @@ beforeAll(async () => {
 // Kills: a real publish that ignores the fill caps, or leaves the over-cap read-only staging tree behind.
 test("a tree over the real fill caps fails with quota and publishes nothing", async () => {
   for (const [name, caps] of [
-    ["fill-bytes", { fillBytes: treeBytes - 1 }],
+    ["fill-bytes", { fillBytes: cappedBytes - 1 }],
     ["fill-inodes", { fillInodes: treeInodes - 1 }],
   ] as const) {
     await withCaps(name, caps, async (state) => {
@@ -151,7 +162,7 @@ test("a tree over the real fill caps fails with quota and publishes nothing", as
 // Kills: a real namespace cap that ignores trees already published, or counts the entry being replaced.
 test("a second real tree over the namespace caps is refused and the first is kept", async () => {
   for (const [name, caps] of [
-    ["namespace-bytes", { namespaceBytes: 2 * treeBytes - 1 }],
+    ["namespace-bytes", { namespaceBytes: 2 * cappedBytes - 1 }],
     ["namespace-inodes", { namespaceInodes: 2 * treeInodes - 1 }],
   ] as const) {
     await withCaps(name, caps, async (state) => {

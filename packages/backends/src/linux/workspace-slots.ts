@@ -1,3 +1,4 @@
+import { isMoveUnsettled } from "@cell/executor";
 import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import {
@@ -10,6 +11,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
 } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -52,13 +54,19 @@ interface SlotRecord {
   readonly holds: Record<string, string>;
 }
 
-/** Injectable seams the backend and the tests use; production passes neither. */
+/** Seams the backend supplies and the tests replace. */
 export interface WorkspaceSlotInternals {
   /**
    * Reports whether a lease has a tree parked under quarantine, so a legacy record — one
    * written before holds existed — can migrate its binding into a hold on read.
    */
   readonly quarantined?: (leaseId: string) => Promise<boolean>;
+  /**
+   * Removes the leftover stage under a slot directory from inside the user namespace, on behalf of
+   * the lease being bound. It rejects with WorkspaceMoveUnsettled when the helper may still run.
+   * Without it the service user removes what it can.
+   */
+  readonly clearStage?: (slotDirectory: string, leaseId: string) => Promise<void>;
   /**
    * Crash-injection seam: runs after the temporary record is written and fsynced and before
    * the rename commits it, so a test can prove the record survives a crash there untouched.
@@ -147,6 +155,34 @@ function decodeRecord(contents: string): DecodedRecord {
   return { bindings, holds, holdsPresent };
 }
 
+interface Allocation {
+  readonly binding: WorkspaceSlotBinding;
+  readonly created: boolean;
+}
+
+/** How one clear of a slot's stage ended, for every lease that waited for it. */
+interface StageClear {
+  readonly slot: string;
+  readonly failure: Error | undefined;
+}
+
+type Reservation = ReturnType<typeof Promise.withResolvers<StageClear>>;
+
+/** A bind that must leave the queue: to clear the slot it reserved, or to wait for other clears. */
+type Detour =
+  | { readonly clear: WorkspaceSlotBinding; readonly reservation: Reservation }
+  | { readonly wait: readonly Promise<StageClear>[] };
+
+/** What one turn in the queue gave: the result, or the rest of the work to do outside the queue. */
+type Turn<T> = { readonly value: T } | { readonly rest: () => Promise<T> };
+
+/** One bind in progress. `failures` holds why each slot it tried, or waited for, is not usable. */
+interface Claim {
+  readonly leaseId: string;
+  readonly slot: string | undefined;
+  readonly failures: Map<string, Error>;
+}
+
 /**
  * The persisted lease-to-slot binding. It lives under the workspaces root so a backend restart
  * can still resolve removal and GC for a retained workspace, and so two leases can never bind the
@@ -159,6 +195,20 @@ export class WorkspaceSlots {
   private readonly path: string;
   private readonly internals: WorkspaceSlotInternals;
   private queue: Promise<unknown> = Promise.resolve();
+  /** Slots whose stage is being cleared outside the queue; no bind may take one of them. */
+  private readonly clearing = new Map<string, Reservation>();
+  /**
+   * For each lease with operations outside the queue, the end of the last of them in call order.
+   * A later operation of the lease follows it; the entry goes with the last operation.
+   */
+  private readonly leaving = new Map<string, Promise<undefined>>();
+  /** Slots whose stage last failed to clear, tried after the others that need clearing. */
+  private readonly uncleared = new Set<string>();
+  /**
+   * Slots whose stage helper was not seen to end, each with why no bind may use it. The helper
+   * could still remove what a new binding stages, so only a restart of the process ends this.
+   */
+  private readonly unsettled = new Map<string, Error>();
 
   constructor(
     root: string,
@@ -180,6 +230,48 @@ export class WorkspaceSlots {
       () => undefined,
     );
     return next;
+  }
+
+  /**
+   * Runs one operation on the leases in the queue, after every earlier operation of theirs that is
+   * still outside it, so a release that follows a bind also releases a slot being cleared.
+   */
+  private inOrder<T>(leaseIds: readonly string[], run: () => Promise<T>): Promise<T> {
+    return this.inTurns(leaseIds, async () => ({ value: await run() }));
+  }
+
+  /**
+   * As `inOrder`, for an operation that may leave the queue. Every operation takes its first turn
+   * in call order, and one that leaves takes its place behind its leases' earlier ones in that same
+   * turn. So it waits only for operations called before it, and no two can wait for each other.
+   */
+  private async inTurns<T>(leaseIds: readonly string[], run: () => Promise<Turn<T>>): Promise<T> {
+    const ended = Promise.withResolvers<undefined>();
+    const first = await this.exclusive(async () => {
+      const earlier = leaseIds.map((id) => this.leaving.get(id)).filter((end) => end !== undefined);
+      const wait: Turn<T> = { rest: () => this.follow(earlier, run) };
+      const turn = earlier.length === 0 ? await run() : wait;
+      if ("rest" in turn) for (const id of leaseIds) this.leaving.set(id, ended.promise);
+      return turn;
+    });
+    if ("value" in first) return first.value;
+    try {
+      return await first.rest();
+    } finally {
+      for (const id of leaseIds)
+        if (this.leaving.get(id) === ended.promise) this.leaving.delete(id);
+      ended.resolve(undefined);
+    }
+  }
+
+  /** Runs an operation that waited. The ends it waits for resolve however those operations end. */
+  private async follow<T>(
+    earlier: readonly Promise<undefined>[],
+    run: () => Promise<Turn<T>>,
+  ): Promise<T> {
+    await Promise.all(earlier);
+    const turn = await this.exclusive(run);
+    return "value" in turn ? turn.value : await turn.rest();
   }
 
   private async readRaw(): Promise<SlotRecord & { readonly holdsPresent: boolean }> {
@@ -390,15 +482,83 @@ export class WorkspaceSlots {
    * finished, not a free slot: the next lease would inherit a directory it did not create, and
    * the exclusive workspace mkdir could not recreate it.
    */
-  private async free(record: SlotRecord): Promise<string | undefined> {
+  private async *free(record: SlotRecord): AsyncGenerator<string> {
     const held = new Set([...Object.values(record.bindings), ...Object.keys(record.holds)]);
     for (const { name: slot } of this.slots) {
       if (held.has(slot)) continue;
       if (!(await this.provisioned(slot))) continue;
       if (await this.workspaceExists(this.layout(slot).workspace)) continue;
-      return slot;
+      yield slot;
     }
-    return undefined;
+  }
+
+  /**
+   * The first free slot whose stage is empty. Only when there is none is a leftover stage
+   * cleared, or another lease's clear waited for; a slot that is not usable leaves the others so.
+   */
+  private async claimFree(
+    record: SlotRecord,
+    { failures }: Claim,
+  ): Promise<Detour | WorkspaceSlotBinding> {
+    const leftover: WorkspaceSlotBinding[] = [];
+    const wait: Promise<StageClear>[] = [];
+    for await (const slot of this.free(record)) {
+      if (failures.has(slot)) continue;
+      const layout = this.layout(slot);
+      const reserved = this.clearing.get(slot);
+      if (reserved !== undefined) wait.push(reserved.promise);
+      else if (!(await this.removeEmptyStage(layout.stage))) leftover.push(layout);
+      else if (await this.madeStage(layout, failures)) return layout;
+    }
+    const next = leftover.find(({ slot }) => !this.uncleared.has(slot)) ?? leftover[0];
+    if (next !== undefined) return this.reserve(next);
+    if (wait.length > 0) return { wait };
+    throw [...failures.values()].at(-1) ?? new Error("workspace slot pool is exhausted");
+  }
+
+  /** Records why a slot's stage could not be created, so the next free slot is tried. */
+  private async madeStage(
+    { slot, stage }: WorkspaceSlotBinding,
+    failures: Map<string, Error>,
+  ): Promise<boolean> {
+    try {
+      await this.makeStage(stage);
+      return true;
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      failures.set(slot, failure);
+      console.error(`Workspace slot ${slot} skipped: ${failure.message}`);
+      return false;
+    }
+  }
+
+  private reserve(clear: WorkspaceSlotBinding): Detour {
+    const reservation = Promise.withResolvers<StageClear>();
+    this.clearing.set(clear.slot, reservation);
+    return { clear, reservation };
+  }
+
+  private async claimRequested(
+    record: SlotRecord,
+    { failures }: Claim,
+    slot: string,
+  ): Promise<Detour | WorkspaceSlotBinding> {
+    if (Object.values(record.bindings).includes(slot))
+      throw new Error("workspace slot is already bound to another lease");
+    if (record.holds[slot] !== undefined)
+      throw new Error("workspace slot is held by a quarantined tree");
+    if (!(await this.provisioned(slot))) throw new Error("workspace slot is not provisioned");
+    const layout = this.layout(slot);
+    // An explicitly requested slot is held to the same rule free() applies: a leftover
+    // workspace directory is residue from a lease that never finished, not a free slot.
+    if (await this.workspaceExists(layout.workspace)) throw new Error("workspace slot is not free");
+    const failure = failures.get(slot);
+    if (failure !== undefined) throw failure;
+    const reserved = this.clearing.get(slot);
+    if (reserved !== undefined) return { wait: [reserved.promise] };
+    if (!(await this.removeEmptyStage(layout.stage))) return this.reserve(layout);
+    await this.makeStage(layout.stage);
+    return layout;
   }
 
   /** True when `slot` names an entry of the configured pool. */
@@ -421,60 +581,81 @@ export class WorkspaceSlots {
    * the admitted slot. A slot under a quarantine hold is never free and never allocated — not
    * even to the lease that holds it — until the hold is released.
    *
+   * A leftover stage is cleared outside the queue, with its slot reserved, so only binds that
+   * need that slot wait for it. The record is read again afterwards and the binding is written
+   * only then, so a clear that fails or is interrupted leaves the slot unbound.
+   *
    * `created` reports whether this call wrote the binding: a caller that must not disturb a
    * pre-existing binding — a workspace mkdir failure that would otherwise forget it — can tell
    * the two apart instead of racing a separate read against this allocation.
    */
-  async allocate(
-    leaseId: string,
-    slot?: string,
-  ): Promise<{ readonly binding: WorkspaceSlotBinding; readonly created: boolean }> {
+  async allocate(leaseId: string, slot?: string): Promise<Allocation> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
     if (slot !== undefined && !this.owns(slot))
       throw new Error("workspace slot is not in the configured pool");
-    return await this.exclusive(
-      async (): Promise<{
-        readonly binding: WorkspaceSlotBinding;
-        readonly created: boolean;
-      }> => {
-        await this.sweepStaleRecords();
-        let record = await this.read();
-        const existing = record.bindings[leaseId];
-        if (existing !== undefined) {
-          // The binding converts into a hold only while the lease's tree is parked under
-          // quarantine and no hold is recorded for it yet — the window a failed hold write
-          // leaves behind, matching the narrowed forget and reclaim guards. A recorded hold
-          // already fences the quarantined slot on its own, so the live binding stands and
-          // the call returns it: converting it too would strand the tree it points at once
-          // the purge releases every hold. A stale hold for this lease can still mask a
-          // second failed hold write in a compound state; the node never quarantines one
-          // lease twice, so that state is not reachable today.
-          const alreadyHeld = Object.values(record.holds).includes(leaseId);
-          if (!(await this.parkedUnderQuarantine(leaseId)) || alreadyHeld)
-            return { binding: this.layout(existing), created: false };
-          record = await this.holdStaleBinding(record, leaseId, existing);
-        }
-        if (slot !== undefined && Object.values(record.bindings).includes(slot))
-          throw new Error("workspace slot is already bound to another lease");
-        if (slot !== undefined && record.holds[slot] !== undefined)
-          throw new Error("workspace slot is held by a quarantined tree");
-        const chosen: string | undefined = slot ?? (await this.free(record));
-        if (chosen === undefined) throw new Error("workspace slot pool is exhausted");
-        if (!(await this.provisioned(chosen))) throw new Error("workspace slot is not provisioned");
-        const layout = this.layout(chosen);
-        // An explicitly requested slot is held to the same rule free() applies: a leftover
-        // workspace directory is residue from a lease that never finished, not a free slot.
-        if (await this.workspaceExists(layout.workspace))
-          throw new Error("workspace slot is not free");
-        // Staging content a crashed lease left behind would count against the reused slot's
-        // project quota, so every fresh binding starts from an empty staging directory.
-        await rm(layout.stage, { recursive: true, force: true });
-        await this.makeStage(layout.stage);
-        record.bindings[leaseId] = chosen;
-        await this.write(record);
-        return { binding: layout, created: true };
-      },
-    );
+    const claim: Claim = { leaseId, slot, failures: new Map() };
+    return await this.inTurns([leaseId], async () => {
+      const step = await this.claim(claim);
+      return "binding" in step ? { value: step } : { rest: () => this.finish(claim, step) };
+    });
+  }
+
+  /** Takes a bind that left the queue to its end. */
+  private async finish(claim: Claim, detour: Detour): Promise<Allocation> {
+    let step: Allocation | Detour = detour;
+    while (!("binding" in step)) step = await this.detour(claim, step);
+    return step;
+  }
+
+  /** One turn of a bind in the queue, from a fresh read of the record. */
+  private async claim(claim: Claim): Promise<Allocation | Detour> {
+    const { leaseId, slot } = claim;
+    for (const [name, reason] of this.unsettled) claim.failures.set(name, reason);
+    await this.sweepStaleRecords();
+    let record = await this.read();
+    const existing = record.bindings[leaseId];
+    if (existing !== undefined) {
+      // The binding converts into a hold only while the lease's tree is parked under
+      // quarantine and no hold is recorded for it yet — the window a failed hold write
+      // leaves behind, matching the narrowed forget and reclaim guards. A recorded hold
+      // already fences the quarantined slot on its own, so the live binding stands and
+      // the call returns it: converting it too would strand the tree it points at once
+      // the purge releases every hold. A stale hold for this lease can still mask a
+      // second failed hold write in a compound state; the node never quarantines one
+      // lease twice, so that state is not reachable today.
+      const alreadyHeld = Object.values(record.holds).includes(leaseId);
+      if (!(await this.parkedUnderQuarantine(leaseId)) || alreadyHeld)
+        return { binding: this.layout(existing), created: false };
+      record = await this.holdStaleBinding(record, leaseId, existing);
+    }
+    const layout = await (slot === undefined
+      ? this.claimFree(record, claim)
+      : this.claimRequested(record, claim, slot));
+    if (!("stage" in layout)) return layout;
+    record.bindings[leaseId] = layout.slot;
+    await this.write(record);
+    return { binding: layout, created: true };
+  }
+
+  /** Does outside the queue what the bind needs, then takes its next turn. */
+  private async detour(claim: Claim, step: Detour): Promise<Allocation | Detour> {
+    if ("wait" in step) {
+      const { slot, failure } = await Promise.race(step.wait);
+      if (failure !== undefined) claim.failures.set(slot, failure);
+      return await this.exclusive(() => this.claim(claim));
+    }
+    const { slot } = step.clear;
+    const failure = await this.clearLeftover(step.clear, claim.leaseId);
+    if (failure !== undefined) claim.failures.set(slot, failure);
+    try {
+      return await this.exclusive(() => {
+        // The reservation ends in the turn that binds the slot, so no other bind can come between.
+        this.clearing.delete(slot);
+        return this.claim(claim);
+      });
+    } finally {
+      step.reservation.resolve({ slot, failure });
+    }
   }
 
   /**
@@ -512,6 +693,47 @@ export class WorkspaceSlots {
     return await this.internals.quarantined(leaseId);
   }
 
+  /**
+   * Staging content a crashed lease left behind would count against the reused slot's project
+   * quota, so every fresh binding starts from an empty staging directory. A released lease leaves
+   * its stage empty, which needs no helper; a slot whose stage cannot be cleared is not bound, and
+   * one whose helper may still run is not used again by this process.
+   */
+  private async clearLeftover(
+    { slot, stage }: WorkspaceSlotBinding,
+    leaseId: string,
+  ): Promise<Error | undefined> {
+    try {
+      await (this.internals.clearStage?.(dirname(stage), leaseId) ??
+        rm(stage, { recursive: true, force: true }));
+      if (!(await this.removeEmptyStage(stage))) throw new Error("workspace slot stage remains");
+    } catch (error) {
+      const running = isMoveUnsettled(error);
+      const failure = new Error(
+        running
+          ? "workspace slot is out of use because its stage helper may still run"
+          : "workspace slot stage could not be cleared",
+        { cause: error },
+      );
+      if (running) this.unsettled.set(slot, failure);
+      else this.uncleared.add(slot);
+      console.error(`Workspace slot ${slot} skipped: ${failure.message}`);
+      return failure;
+    }
+    this.uncleared.delete(slot);
+    return undefined;
+  }
+
+  /** False when something is left at the stage's name. */
+  private async removeEmptyStage(stage: string): Promise<boolean> {
+    try {
+      await confinedIO<Promise<void>, []>(this.root, stage, rmdir);
+      return true;
+    } catch (error) {
+      return isMissing(error);
+    }
+  }
+
   /** Creates the slot's staging directory. Provisioning owns the slot directory itself. */
   private async makeStage(stage: string): Promise<void> {
     try {
@@ -526,7 +748,7 @@ export class WorkspaceSlots {
   /** The persisted binding for a lease, or undefined when the lease never used the slot pool. */
   async binding(leaseId: string): Promise<WorkspaceSlotBinding | undefined> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-    const slot = (await this.exclusive(async () => (await this.read()).bindings))[leaseId];
+    const slot = (await this.inOrder([leaseId], async () => (await this.read()).bindings))[leaseId];
     return slot === undefined ? undefined : this.layout(slot);
   }
 
@@ -539,7 +761,7 @@ export class WorkspaceSlots {
    */
   async hold(leaseId: string): Promise<void> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-    await this.exclusive(async (): Promise<void> => {
+    await this.inOrder([leaseId], async (): Promise<void> => {
       const record = await this.read();
       const slot = record.bindings[leaseId];
       if (slot === undefined) return;
@@ -557,7 +779,7 @@ export class WorkspaceSlots {
   /** The slot this lease holds under quarantine, or undefined when it holds none. */
   async heldSlot(leaseId: string): Promise<string | undefined> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-    return await this.exclusive(async (): Promise<string | undefined> => {
+    return await this.inOrder([leaseId], async (): Promise<string | undefined> => {
       const { holds } = await this.read();
       for (const [slot, holder] of Object.entries(holds)) if (holder === leaseId) return slot;
       return undefined;
@@ -570,7 +792,7 @@ export class WorkspaceSlots {
    */
   async releaseHold(leaseId: string): Promise<void> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-    await this.exclusive(async (): Promise<void> => {
+    await this.inOrder([leaseId], async (): Promise<void> => {
       const record = await this.read();
       const holds: Record<string, string> = {};
       let removed = false;
@@ -600,7 +822,7 @@ export class WorkspaceSlots {
   async transfer(donorId: string, adopterId: string): Promise<WorkspaceSlotBinding> {
     if (!isSafeId(donorId) || !isSafeId(adopterId)) throw new Error("invalid lease id");
     if (donorId === adopterId) throw new Error("a lease cannot adopt its own slot");
-    return await this.exclusive(async (): Promise<WorkspaceSlotBinding> => {
+    return await this.inOrder([donorId, adopterId], async (): Promise<WorkspaceSlotBinding> => {
       const record = await this.read();
       const slot = record.bindings[donorId];
       if (slot === undefined) throw new Error("donor lease has no workspace slot binding");
@@ -651,7 +873,7 @@ export class WorkspaceSlots {
    */
   async forget(leaseId: string): Promise<void> {
     if (!isSafeId(leaseId)) throw new Error("invalid lease id");
-    await this.exclusive(async (): Promise<void> => {
+    await this.inOrder([leaseId], async (): Promise<void> => {
       const record = await this.read();
       const bindings: Record<string, string> = {};
       for (const [id, slot] of Object.entries(record.bindings))

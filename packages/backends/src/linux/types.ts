@@ -43,10 +43,11 @@ export interface LinuxBackendOptions {
   /**
    * Opt in to dependency cache caps. `fillBytes` and `fillInodes` bound the tree one fill
    * publishes; `namespaceBytes` and `namespaceInodes` bound every tree published in one client
-   * namespace, the tree being published included and the entry it replaces excluded. Bytes are
-   * regular-file sizes and inodes are published entries, as the fill reports them. A breach fails
-   * the fill with `quota` and publishes nothing. Each cap is a positive safe integer. Default
-   * unset: no cap.
+   * namespace, the tree being published included and the entry it replaces excluded. Inodes are
+   * published entries, as the fill reports them; bytes are regular-file sizes, as the fill reports
+   * them, plus the size of the tree's manifest. A breach fails the fill with `quota` and publishes
+   * nothing. Each cap is a positive safe integer. Default unset: no cap beyond the fixed bounds
+   * every tree has.
    */
   readonly dependencyCaps?: DependencyCaps;
   readonly imageAllowlist: readonly string[];

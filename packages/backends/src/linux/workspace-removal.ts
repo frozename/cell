@@ -12,7 +12,7 @@ import { realPath, safeLeaseName, text } from "./validation.js";
 import { helperArguments, workspaceMarkerAction } from "./workspace-helper-process.js";
 import { commandMoveRunner, type MoveExit, type MoveRunner } from "./workspace-move-process.js";
 import { inspectionOutputMaxBytes } from "./workspace-protocol.js";
-import { absentTreeExit } from "./workspace-tree.js";
+import { absentTreeExit, STAGE_LEAF } from "./workspace-tree.js";
 
 /** Where a lease's tree lives: the parent directory and the walked directory name. */
 export interface WorkspaceTreePosition {
@@ -195,10 +195,36 @@ export class WorkspaceRemoval {
         stageTimeoutMs,
       );
     }
-    if (tree === undefined) return;
-    const result = await this.treeCommand("remove-tree", tree, leaseId, this.treeTimeoutMs);
+    if (tree !== undefined) await this.removeAt(tree, leaseId, this.treeTimeoutMs);
+  }
+
+  private async removeAt(
+    tree: WorkspaceTreePosition,
+    leaseId: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const result = await this.treeCommand("remove-tree", tree, leaseId, timeoutMs);
     if (result.code !== 0 || result.timedOut || result.outputLimitReached)
       throw podmanFailure("Podman workspace removal", result);
+  }
+
+  /**
+   * Removes the whole stage under a slot no lease is bound to, whichever lease left it. Staged
+   * entries can belong to a subordinate uid, so only the helper's user namespace can remove them.
+   * Past the deadline the helper's process group is stopped. When every process of it is seen to
+   * be gone, the helper cannot act on a stage created later; otherwise this rejects with
+   * WorkspaceMoveUnsettled, and the caller must keep the slot out of use.
+   */
+  async clearStage(parent: string, leaseId: string, timeoutMs: number): Promise<void> {
+    safeLeaseName(leaseId);
+    await this.move(
+      "Podman workspace stage removal",
+      "remove-tree",
+      await realPath(parent),
+      leaseId,
+      undefined,
+      { treeName: STAGE_LEAF, timeoutMs },
+    );
   }
 
   async measure(leaseId: string): Promise<WorkspaceTreeUsage | undefined> {
@@ -326,18 +352,23 @@ export class WorkspaceRemoval {
   }
 
   /**
-   * Run one move helper. Only a confirmed end (the helper exited, or it was
-   * stopped and its whole process group observed gone) is a settled failure
-   * the caller may measure after; otherwise the rename may still land and the
-   * outcome is unsettled.
+   * Run one helper whose end must be known: a move, or the removal of a slot's
+   * stage. Only a confirmed end (the helper exited, or it was stopped and its
+   * whole process group observed gone) is a settled failure the caller may
+   * measure after; otherwise the change may still land and the outcome is
+   * unsettled.
    */
   private async move(
     operation: string,
-    action: "adopt-tree" | "quarantine-tree",
+    action: "adopt-tree" | "quarantine-tree" | "remove-tree",
     parent: string,
     leaseId: string,
     targetId?: string,
-    placement: { readonly treeName?: string; readonly targetParent?: string } = {},
+    placement: {
+      readonly treeName?: string;
+      readonly targetParent?: string;
+      readonly timeoutMs?: number;
+    } = {},
   ): Promise<void> {
     const outcome = await this.runMove({
       ...this.command(
@@ -351,7 +382,7 @@ export class WorkspaceRemoval {
           placement.targetParent,
         ),
       ),
-      timeoutMs: this.treeTimeoutMs,
+      timeoutMs: placement.timeoutMs ?? this.treeTimeoutMs,
       outputMaxBytes: 4096,
     });
     if (outcome.kind === "unconfirmed")

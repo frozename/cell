@@ -5,6 +5,7 @@ import type { WorkspaceFilesystem } from "./workspace-fs.js";
 import { isSafeId } from "./validation.js";
 
 export const absentTreeExit = 3;
+export const STAGE_LEAF = ".stage";
 type OnLine = (line: string) => void;
 export type TreeCommand = (
   argv: string[],
@@ -151,6 +152,11 @@ async function remove(command: TreeCommand, leaseId: string): Promise<void> {
   if (code !== 0) throw new SyncUnavailable("could not remove workspace");
 }
 
+/** A slot's whole stage may be removed; it is the one reserved name a tree action accepts. */
+function removesStage(action: "measure-tree" | "remove-tree", name: string): boolean {
+  return action === "remove-tree" && name === STAGE_LEAF;
+}
+
 export async function workspaceTreeAction(
   fs: WorkspaceFilesystem,
   parentFd: number,
@@ -159,7 +165,8 @@ export async function workspaceTreeAction(
   leaseId: string | undefined,
   command: TreeCommand,
 ): Promise<number> {
-  if (leaseId === undefined || !isSafeId(leaseId)) throw new SyncReject();
+  if (leaseId === undefined || !(isSafeId(leaseId) || removesStage(action, leaseId)))
+    throw new SyncReject();
   const workspaceFd = fs.childDirectory(parentFd, leaseId);
   if (workspaceFd === undefined && action === "measure-tree") return absentTreeExit;
   if (workspaceFd !== undefined) {

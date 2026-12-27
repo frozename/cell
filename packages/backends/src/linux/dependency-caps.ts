@@ -9,6 +9,7 @@ export interface TreeLimits {
   readonly inodes?: number;
 }
 
+/** What a published tree counts toward the caps; `bytes` covers its files and its manifest. */
 export interface TreeUsage {
   readonly bytes: number;
   readonly inodes: number;
@@ -71,17 +72,11 @@ export function decodeTreeLimits(value: unknown): TreeLimits {
   };
 }
 
-/** Usage of a published tree, counted from its manifest the way the publish reported it. */
-export function manifestUsage(manifest: string): TreeUsage {
-  const entries: unknown = JSON.parse(manifest);
-  if (!Array.isArray(entries)) throw new Error("Invalid dependency manifest");
-  let bytes = 0;
-  for (const item of entries) {
-    if (!Array.isArray(item) || typeof item[1] !== "string" || !count(item[3]))
-      throw new Error("Invalid dependency manifest");
-    if (item[1] === "f") bytes += item[3];
-  }
-  return { bytes, inodes: entries.length };
+/** The recorded or counted usage of a published tree. */
+export function decodeTreeUsage(value: unknown): TreeUsage {
+  if (!record(value) || !count(value["bytes"]) || !count(value["inodes"]))
+    throw new Error("Invalid dependency tree usage");
+  return { bytes: value["bytes"], inodes: value["inodes"] };
 }
 
 /** Serializes publishes per namespace, so each sees every tree published before it. */
