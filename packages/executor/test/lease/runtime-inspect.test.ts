@@ -88,10 +88,15 @@ test("fresh snapshots need no inspector but restored snapshots do", async () => 
 // Kills: allowing exec or apply to overlap inspection, or reporting inspector failures instead of lease termination.
 test("inspection holds exclusive access and lease errors win", async () => {
   const pending = Promise.withResolvers<readonly InspectedEntry[]>();
-  const { runtime, state } = fixture(() => pending.promise);
+  const inspecting = Promise.withResolvers<undefined>();
+  const { runtime, state } = fixture(() => {
+    inspecting.resolve(undefined);
+    return pending.promise;
+  });
   await runtime.start();
   const plan = runtime.syncPlan([]);
   expect(runtime.isBusy()).toBe(true);
+  await inspecting.promise;
   expect(await runtime.syncApply({ planId: "x", bytes: 0, entries: [] })).toMatchObject({
     ok: false,
     error: { code: "unavailable" },

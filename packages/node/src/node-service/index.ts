@@ -67,6 +67,7 @@ const requestLimitKeys = [
   "maxRequestsPerLease",
   "headerBudgetPerClientBytes",
 ] as const;
+const inspectionLimitKeys = ["maxInspections", "maxInspectionsPerClient"] as const;
 const flowLimitKeys = [
   ...requestLimitKeys,
   "bodyBudgetBytes",
@@ -84,11 +85,15 @@ function dataPlaneFlowLimits(
   );
 }
 
-function checkRequestLimits(deps: NodeServiceDependencies): void {
-  for (const key of requestLimitKeys) {
+function checkLimits(
+  deps: NodeServiceDependencies,
+  keys: readonly ((typeof requestLimitKeys)[number] | (typeof inspectionLimitKeys)[number])[],
+  message: string,
+): void {
+  for (const key of keys) {
     const limit = deps[key];
     if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0))
-      throw invalidConfiguration("Invalid data-plane request limit");
+      throw invalidConfiguration(message);
   }
 }
 
@@ -146,7 +151,8 @@ function serviceLimits(deps: NodeServiceDependencies): {
   createSettleS: number;
   inventoryTimeoutMs: number;
 } {
-  checkRequestLimits(deps);
+  checkLimits(deps, requestLimitKeys, "Invalid data-plane request limit");
+  checkLimits(deps, inspectionLimitKeys, "Invalid workspace inspection limit");
   const createSettleS = deps.unconfirmedGraceS ?? 60;
   const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
   if (
@@ -311,9 +317,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
       deps,
       store,
       inventory.unconfirmed,
-      (id, reason) => {
-        activities.abort(id, reason);
-      },
+      activities.abort.bind(activities),
       workspaceReuse,
       (lease, stopped) => {
         observations.cleanup(lease.pool, lease.slot, stopped);
@@ -363,6 +367,7 @@ export async function createNodeService(deps: NodeServiceDependencies): Promise<
     async function close(): Promise<void> {
       const stopped = observations.start("shutdown");
       closing.abort();
+      registry.endInspectionWaits();
       try {
         await plane.close();
         const [units] = await Promise.all([registry.close(), activities.close()]);

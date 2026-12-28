@@ -48,6 +48,8 @@ const DEPENDENCY_SOURCES: Readonly<Record<keyof NodeServiceDependencies, string>
   workspaceReuse: SERVICE,
   workspaceReuseStorage: SERVICE,
   onWorkspaceAdopt: SERVICE,
+  maxInspections: SERVICE,
+  maxInspectionsPerClient: SERVICE,
   contentStore: SERVICE,
   contentCollectIntervalS: SERVICE,
   execTimings: SERVICE,

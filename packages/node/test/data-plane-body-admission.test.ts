@@ -1,9 +1,10 @@
 import { MAX_TRANSFER_BYTES } from "@cell/contract";
+import { maxArchiveMemoryBytes } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
-import { reserveSyncBody } from "../src/data-plane/body-budget.js";
+import { reserveEntries, reserveSyncBody } from "../src/data-plane/body-budget.js";
 import { encode, exchange, line } from "./data-plane-fixtures.js";
 
 const tar = new Uint8Array(1024);
@@ -84,32 +85,39 @@ test("a client's reservations never exceed an explicit cap, first included", () 
   }
 });
 
-// Kills: a default share that admits a second body from the same client, or one below a maximal single upload.
-// The 1 GiB budget (half equals MAX_TRANSFER_BYTES) pins the second-body refusal; the 600 MiB budget
-// discriminates the new default, since half of it is below MAX_TRANSFER_BYTES and only the min(budget, MAX) term admits the upload.
-test("the default share fits one maximal upload and stops a second concurrent body", () => {
-  const budget = 1024 * 1024 * 1024;
-  const first = reserveSyncBody("lease-1", "client", MAX_TRANSFER_BYTES, budget);
+const largestApply = MAX_TRANSFER_BYTES + maxArchiveMemoryBytes;
+
+// Kills: a default share or budget that admits a second body beside a client's largest apply, one
+// below the largest body with the most entries, or a budget too small for two clients' largest.
+test("the defaults fit the largest apply of two clients, and nothing of the same client beside it", () => {
+  const releases = ["client", "other"].map((client) => {
+    const release = reserveSyncBody(`lease-of-${client}`, client, MAX_TRANSFER_BYTES);
+    expect(release).toBeDefined();
+    expect(reserveEntries(`lease-of-${client}`, client, maxArchiveMemoryBytes)).toBe(true);
+    return release;
+  });
   try {
-    expect(first).toBeDefined();
-    expect(reserveSyncBody("lease-2", "client", 1, budget)).toBeUndefined();
-    const other = reserveSyncBody("lease-3", "other", 1, budget);
-    expect(other).toBeDefined();
-    other?.();
+    for (const client of ["client", "other", "third"])
+      expect(reserveSyncBody("lease-3", client, 1)).toBeUndefined();
+    releases.shift()?.();
+    expect(reserveSyncBody("lease-3", "other", 1)).toBeUndefined();
+    const freed = reserveSyncBody("lease-3", "client", 1);
+    expect(freed).toBeDefined();
+    freed?.();
   } finally {
-    first?.();
+    for (const release of releases) release?.();
   }
-  const small = 600 * 1024 * 1024;
-  const single = reserveSyncBody("lease-4", "client", MAX_TRANSFER_BYTES, small);
+  // Half of this budget is below the largest apply, which still fits it.
+  const single = reserveSyncBody("lease-4", "client", largestApply, largestApply + 1);
   expect(single).toBeDefined();
   single?.();
 });
 
 // Kills: a default share capped at one maximal upload, ignoring half of a budget larger than two of them.
 test("the default share is half of a budget that holds more than two maximal uploads", () => {
-  const budget = 4 * MAX_TRANSFER_BYTES;
-  const first = reserveSyncBody("lease-1", "client", MAX_TRANSFER_BYTES, budget);
-  const second = reserveSyncBody("lease-2", "client", MAX_TRANSFER_BYTES, budget);
+  const budget = 4 * largestApply;
+  const first = reserveSyncBody("lease-1", "client", largestApply, budget);
+  const second = reserveSyncBody("lease-2", "client", largestApply, budget);
   try {
     expect(first).toBeDefined();
     expect(second).toBeDefined();

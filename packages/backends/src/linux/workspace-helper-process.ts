@@ -6,6 +6,7 @@ import {
   SyncReject,
   SyncUnavailable,
   systemClock,
+  WorkPacer,
 } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { kill } from "node:process";
@@ -400,7 +401,11 @@ export async function runWorkspaceHelper(
   prepare: PrepareWorkspacePublication | undefined,
 ): Promise<Awaited<ReturnType<PrepareWorkspacePublication>> | undefined> {
   checkWorkspaceLease(signal);
-  const header = batchHeader(batch, managedViews);
+  const pacer = new WorkPacer(() => {
+    checkWorkspaceLease(signal);
+  });
+  const header = await batchHeader(batch, managedViews, pacer);
+  checkWorkspaceLease(signal);
   const eof = new AbortController();
   const terminate = new AbortController();
   const staging = new AbortController();

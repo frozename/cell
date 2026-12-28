@@ -43,6 +43,8 @@ export type ControlUnitLease = Lease & {
 
 export type ControlUnits = {
   start(lease: ControlUnitLease): Promise<{ ok: true } | { ok: false; retire?: string }>;
+  /** Called as soon as a lease ends, while `terminate` still waits for its `start` to settle. */
+  ending?(leaseId: string): void;
   /** Idempotent. Cleanup can be retried until the unit is confirmed gone. */
   terminate(
     leaseId: string,

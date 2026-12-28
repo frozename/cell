@@ -1,4 +1,9 @@
-import type { ActionToolchain, CheckCacheOptions, ShadowOutcome } from "@cell/executor";
+import type {
+  ActionToolchain,
+  CheckCacheOptions,
+  InspectionSlot,
+  ShadowOutcome,
+} from "@cell/executor";
 
 import { CheckResultCache } from "@cell/executor";
 import { z } from "zod";
@@ -61,9 +66,12 @@ export function leaseCheckCache(
   shared: NodeCheckCache | undefined,
   lease: ControlUnitLease,
   image: string | undefined,
+  inspectionSlot: InspectionSlot,
 ): { readonly checkCache?: CheckCacheOptions } {
   if (shared === undefined || lease.kind !== "check") return {};
   const toolchain = configuredToolchain(deps, lease, image);
   if (toolchain === undefined) return {};
-  return { checkCache: { ...shared, mode: "shadow", toolchain, scope: lease.client } };
+  return {
+    checkCache: { ...shared, mode: "shadow", toolchain, scope: lease.client, inspectionSlot },
+  };
 }

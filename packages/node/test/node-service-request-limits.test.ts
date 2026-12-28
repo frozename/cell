@@ -4,9 +4,15 @@ import { createNodeService, type NodeServiceDependencies, NodeServiceError } fro
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease } from "./node-service-fixture.js";
 
-const keys = ["maxRequestsPerClient", "maxRequestsPerLease", "headerBudgetPerClientBytes"] as const;
+const keys = [
+  "maxRequestsPerClient",
+  "maxRequestsPerLease",
+  "headerBudgetPerClientBytes",
+  "maxInspections",
+  "maxInspectionsPerClient",
+] as const;
 
-// Kills: starting a service with a request limit that would refuse, or never refuse, every request.
+// Kills: starting a service with a limit that would refuse, or never refuse, every request.
 test.each(keys)("an invalid %s is refused as configuration", async (key) => {
   for (const value of [0, -1, 1.5, Number.NaN, Infinity]) {
     using db = temporaryDatabase();

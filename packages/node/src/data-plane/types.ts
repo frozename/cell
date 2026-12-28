@@ -126,9 +126,9 @@ export type DataPlaneDependencies = {
   readonly observeRejection?: (
     counter: "syncRejects" | "gitInRejects" | "decodeGuardTrips",
   ) => void;
-  /** Node-wide limit on reserved sync-apply and git-in wire bytes, held through dispatch, and on the bytes an apply reads from the content store, held until its install has ended. Defaults to 1 GiB. */
+  /** Node-wide limit on reserved sync-apply and git-in wire bytes and on the memory counted for an archive's entries, held through dispatch, and on the bytes an apply reads from the content store, held until its install has ended. Defaults to twice the largest apply, about 1.8 GiB. */
   readonly bodyBudgetBytes?: number;
-  /** Reserved sync-body and content store bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
+  /** The same reservations one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest apply (a maximal body and the entries of the fullest archive), capped at the budget, so one maximal upload always fits. */
   readonly bodyBudgetPerClientBytes?: number;
   /** Requests one client may have open at once, from arrival; an exclusive operation stops counting once it holds the workspace. Defaults to 128. */
   readonly maxRequestsPerClient?: number;

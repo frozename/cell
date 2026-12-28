@@ -1,4 +1,9 @@
-import { SyncLeaseInvalid, TarArchiveReader } from "@cell/executor";
+import {
+  maxArchiveMemoryBytes,
+  SyncCapacity,
+  SyncLeaseInvalid,
+  TarArchiveReader,
+} from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import {
@@ -82,6 +87,29 @@ test("a check that finds the lease ended ends the parse with its own error", asy
   });
   expect(await parsed.catch((error: unknown) => error)).toBe(ended);
   expect(checks).toBe(1);
+});
+
+// Kills: counting no memory for an entry or an extended header, or not for the metadata it holds;
+// going on after a refusal, or reporting it as a malformed or too large archive.
+test("each header's memory is asked for before it is decoded, and a refusal ends the parse", async () => {
+  const record = paxRecord("mtime", "1.5");
+  const body = numbered(3, (index) => join(extended("x", record), header(String(index))));
+  const held: number[] = [];
+  const parse = (limit: number): Promise<unknown> =>
+    TarArchiveReader.takingOwnershipOf(body)
+      .inspectOwned(undefined, undefined, (bytes) => held.push(bytes) <= limit)
+      .catch((error: unknown) => error);
+  await parse(6);
+  expect(held).toEqual(Array.from({ length: 3 }, () => [1536 + 2 * record.length, 1536]).flat());
+  held.length = 0;
+  expect(await parse(4)).toBeInstanceOf(SyncCapacity);
+  expect(held).toHaveLength(5);
+});
+
+// Kills: a stated maximum below what the fullest archive asks for, so that no budget admits it.
+test("the most memory one archive counts covers the limits on its entries and metadata", () => {
+  const headers = 2 * 100_000 + 1000;
+  expect(maxArchiveMemoryBytes).toBe(headers * 1536 + 2 * 64 * MIB);
 });
 
 async function* inChunks(body: Uint8Array, size: number): AsyncGenerator<Uint8Array> {
