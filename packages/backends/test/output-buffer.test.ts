@@ -141,7 +141,9 @@ test("the runtime counts the full size of a collected output", async () => {
   const before = heapStats().extraMemorySize;
   const collected = await collectStream(readyStream(64, MIB), 528 * MIB);
   const counted = heapStats().extraMemorySize - before;
-  expect(counted).toBeGreaterThanOrEqual(collected.byteLength);
+  // Something left over from before can be let go meanwhile. A buffer that is not counted misses
+  // most of its 64 MiB.
+  expect(counted).toBeGreaterThan(collected.byteLength - MIB);
 });
 
 // Kills: returning a buffer that something the output is handed to refuses, reads wrongly or reads

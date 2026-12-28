@@ -231,8 +231,7 @@ test("the event loop turns between two leases, and an abort ends the pass there"
 
 // Kills: a proof pass that asks for every lease however many there are, that starts at the same
 // lease each time and so never reaches those behind leases that stay unproven, that takes its
-// place from another client's leases or from the pass over unused ones, or that asks a lease of a
-// backend which cannot prove anything.
+// place from another client's leases or from the pass over unused ones.
 test("passes prove a bounded number of leases each and reach every one in turn", async () => {
   using f = fixture();
   const ids = addUnused(f, LEASES_PER_PASS + 10);
@@ -251,6 +250,31 @@ test("passes prove a bounded number of leases each and reach every one in turn",
   expect(asked.splice(0)).toEqual(ids.slice(LEASES_PER_PASS));
   await collectWorkspaces(options);
   expect(asked.splice(0)).toEqual(ids.slice(0, LEASES_PER_PASS));
+});
+
+// Kills: recording a proof for a lease whose backend has no way to give one, which would let
+// retention drop it, or reporting that lease as a failure.
+test("leases of a backend that proves no reclaim are passed over without a proof", async () => {
+  using f = fixture();
+  const ids = addUnused(f, 3);
+  const diagnostics: WorkspaceGcDiagnostic[] = [];
+  const options = {
+    ...f.options,
+    reclaimProofs: true,
+    onDiagnostic: (diagnostic: WorkspaceGcDiagnostic): void => {
+      diagnostics.push(diagnostic);
+    },
+  };
+  using db = new Database(f.path);
+  const proven = (): unknown[] =>
+    db.query("SELECT leaseId FROM workspace_reclaim_proof ORDER BY leaseId").values().flat();
+  delete f.backend.proveWorkspaceReclaim;
+  expect(await collectWorkspaces(options)).toEqual(zero);
+  expect(proven()).toEqual([]);
+  expect(diagnostics).toEqual([]);
+  f.backend.proveWorkspaceReclaim = (): Promise<void> => Promise.resolve();
+  await collectWorkspaces(options);
+  expect(proven()).toEqual(ids);
 });
 
 // Kills: proofs that take no I/O keeping timers and requests from running until the pass ends, or

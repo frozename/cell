@@ -1,5 +1,5 @@
 // Runtime preload owned by scripts/parser-branch-coverage.ts. Bun 1.4.3 coverage
-// emits line and function records only, so the five files that hold the
+// emits line and function records only, so the seven files that hold the
 // hostile-input parsers are instrumented whole with Istanbul as Bun loads them.
 // TypeScript is erased before instrumentation, so branch coordinates describe
 // the JavaScript Bun executes; any future floor must consume this same

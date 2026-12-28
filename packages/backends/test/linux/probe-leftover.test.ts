@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, type Mock, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pid, ppid } from "node:process";
 
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
+import { ProbeUnits } from "#linux-probe-unit";
 
 import { PROBE_WORKSPACE } from "./fake-inspection.js";
 import { cleanup, harness } from "./harness.js";
@@ -284,7 +285,7 @@ test(
 );
 
 // Kills: a limit that sees a unit only once its removal has failed, so that probes which overlap
-// create more units than it allows.
+// create more units than it allows, or a refusal that calls units in use not proven removed.
 test(
   "the units of probes that still run count towards the limit",
   async () => {
@@ -299,7 +300,7 @@ test(
       );
       expect(await state.backend.probe()).toEqual({
         available: false,
-        detail: "Podman probe units of earlier probes are not proven removed",
+        detail: "Podman probe units of other probes are still in use",
       });
       expect(await workspaces()).toHaveLength(3);
     } finally {
@@ -311,3 +312,33 @@ test(
   },
   TEST_TIMEOUT_MS,
 );
+
+// Kills: a limit that sees a unit only once its workspace is made, so that opens started together
+// all pass it, or one that never gives back the place of an open that failed.
+test("units that are still being opened count towards the limit", async () => {
+  const gone = { removed: true } as const;
+  const workspaceRoot = join(state.root, "workspaces");
+  const opener = new ProbeUnits({
+    run: (): Promise<never> => Promise.reject(new Error("no command is expected to matter")),
+    base: (argv): CommandRequest => ({ argv, env: {} }),
+    workspaceRoot,
+    remove: (): Promise<typeof gone> => Promise.resolve(gone),
+    removeProbeWorkspace: async (path): Promise<typeof gone> => {
+      await rm(path, { recursive: true });
+      return gone;
+    },
+  });
+  const open = async (...ids: string[]): Promise<string[]> => {
+    const results = await Promise.allSettled(ids.map((id) => opener.open(id)));
+    for (const result of results)
+      if (result.status === "fulfilled") await opener.discard(result.value);
+    return results.map((result) =>
+      result.status === "fulfilled" ? "open" : String(result.reason),
+    );
+  };
+  const refused = "Error: Podman probe units of other probes are still in use";
+  expect(await open("a", "b", "c", "d")).toEqual(["open", "open", "open", refused]);
+  await flag(join("workspaces", `probe-p${String(pid)}-taken`));
+  expect(await open("taken")).toEqual(["Error: workspace directory could not be created"]);
+  expect(await open("e", "f", "g", "h")).toEqual(["open", "open", "open", refused]);
+});

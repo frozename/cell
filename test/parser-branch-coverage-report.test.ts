@@ -22,6 +22,8 @@ const TAR_FIELDS = "packages/executor/src/workspace/tar-fields.ts";
 const SYNC = "packages/executor/src/workspace/sync.ts";
 const EXIT = "packages/sdk/src/exit.ts";
 const RC_TRAILER = "packages/contract/src/rc-trailer.ts";
+const JSON_READER = "packages/contract/src/untrusted/json-reader.ts";
+const JSON_STRING = "packages/contract/src/untrusted/json-string.ts";
 
 const RANGE: Range = {
   start: { line: 1, column: 0 },
@@ -54,8 +56,16 @@ function fragment(file: string, branches: Record<string, number[]>): Record<stri
 }
 
 // Kills: dropping a file that holds a hostile-input parser from the measurement, such as the trailer codec whose parser the SDK exit parser calls, or measuring a neighboring implementation module.
-test("targets exactly the five files that hold the hostile-input parsers", () => {
-  expect([...PARSER_BRANCH_FILES]).toEqual([TAR_READER, TAR_FIELDS, SYNC, EXIT, RC_TRAILER]);
+test("targets exactly the seven files that hold the hostile-input parsers", () => {
+  expect([...PARSER_BRANCH_FILES]).toEqual([
+    TAR_READER,
+    TAR_FIELDS,
+    SYNC,
+    EXIT,
+    RC_TRAILER,
+    JSON_READER,
+    JSON_STRING,
+  ]);
   for (const file of PARSER_BRANCH_FILES) {
     expect(PARSER_BRANCH_FILTER.test(`${ROOT}/${file}`)).toBe(true);
   }
@@ -65,6 +75,9 @@ test("targets exactly the five files that hold the hostile-input parsers", () =>
   );
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/sdk/src/wire.ts`)).toBe(false);
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/markers.ts`)).toBe(false);
+  expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/untrusted/keyed-map.ts`)).toBe(
+    false,
+  );
 });
 
 // Kills: measuring only executor and SDK tests while conformance, contract and root tests exercise parser branches.
@@ -153,6 +166,8 @@ test("renders machine-readable per-file branch counts", () => {
       { file: SYNC, measured: false, covered: 0, total: 0, percent: null },
       { file: EXIT, measured: false, covered: 0, total: 0, percent: null },
       { file: RC_TRAILER, measured: false, covered: 0, total: 0, percent: null },
+      { file: JSON_READER, measured: false, covered: 0, total: 0, percent: null },
+      { file: JSON_STRING, measured: false, covered: 0, total: 0, percent: null },
     ],
   });
 });

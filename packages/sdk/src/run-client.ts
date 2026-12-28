@@ -17,6 +17,7 @@ import {
   SyncPlanRequestSchema,
   SyncPlanResponseSchema,
 } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 
 import { prepareArchive } from "./archive-writer.js";
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
@@ -225,7 +226,7 @@ async function syncWorkspace(
   });
   const reply = await data.syncPlan(request);
   const plan = parseReply(() => SyncPlanResponseSchema.parse(reply));
-  const entries = new Map(snapshot.entries.map((entry) => [entry.path, entry]));
+  const entries = new KeyedMap(snapshot.entries.map((entry) => [entry.path, entry] as const));
   const archive = prepareArchive(
     plan.need.map((path) => {
       const entry = entries.get(path);

@@ -176,6 +176,9 @@ startup readiness. With retention off the node creates none of these objects. Re
 workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
 window has elapsed, and GC has proved that its workspace, staging residue, publish marker and
 applicable slot binding or hold are gone. A receipt that only records a missing tree is not proof.
+One `gc` call tries to prove at most 256 ended leases of its client, and the next call goes on where
+the last one ended. A client with a larger backlog therefore needs several calls before the history of
+all of it can be pruned. A restart of the node begins again at the first lease not yet proven.
 
 Retention deletes only a prefix of the node's event log. The first event at or after the cutoff,
 or the first event belonging to a lease that is not eligible, whichever comes first, sets the
@@ -342,7 +345,7 @@ With `workspaceSlots` configured, a node that stops after it bound a slot and be
 
 ### Probe units of an earlier process
 
-The capability probe creates a unit of its own, `cell.probe-p<pid>-<id>`, with two volumes and the workspace directory `probe-p<pid>-<id>`, where `<pid>` is the node process. It removes them when it ends. When a create does not end by its deadline, or Podman cannot show that the unit is gone, that probe fails, the log says `probe unit not proven removed` with the unit's name, and each later probe tries the removal again. While three units of one backend are in use or left, it creates no further probe unit and reports `Podman probe units of earlier probes are not proven removed`.
+The capability probe creates a unit of its own, `cell.probe-p<pid>-<id>`, with two volumes and the workspace directory `probe-p<pid>-<id>`, where `<pid>` is the node process. It removes them when it ends. When a create does not end by its deadline, or Podman cannot show that the unit is gone, that probe fails, the log says `probe unit not proven removed` with the unit's name, and each later probe tries the removal again. While three units of one backend are in use or left, it creates no further probe unit and reports `Podman probe units of earlier probes are not proven removed`, or `Podman probe units of other probes are still in use` when no removal has failed.
 
 No lease or workspace slot can have a name of the form `probe-p<number>-<id>`: the backend refuses such a lease ID as invalid, and a slot of that name as an invalid option. The node names its leases itself and never uses this form.
 

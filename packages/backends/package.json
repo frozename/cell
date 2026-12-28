@@ -16,6 +16,7 @@
     "#linux-invocation-state": "./src/linux/invocation-state.ts",
     "#linux-kill-policy": "./src/linux/kill-policy.ts",
     "#linux-leaf-timings": "./src/linux/leaf-timings.ts",
+    "#linux-probe-unit": "./src/linux/probe-unit.ts",
     "#linux-proc-text": "./src/linux/proc-text.ts",
     "#linux-reap-timings": "./src/linux/reap-timings.ts",
     "#linux-storage-limit": "./src/linux/storage-limit.ts",

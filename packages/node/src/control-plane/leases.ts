@@ -52,11 +52,8 @@ async function terminate(
   reason: Termination,
   starting: Promise<Started> | undefined,
 ): Promise<void> {
-  try {
-    units.ending?.(lease.id);
-  } catch {
-    // It only announces the end: whatever it does, the unit is stopped below.
-  }
+  // It only announces the end: whatever it does, and also if it is async, the unit is stopped below.
+  Promise.try(() => units.ending?.(lease.id)).catch(() => undefined);
   const started = await starting;
   const retired = started?.ok === false ? started.retire : undefined;
   // Keep cleanup-pending on an unconfirmed stop, including a rejected embedder call.
