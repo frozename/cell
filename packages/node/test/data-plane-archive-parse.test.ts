@@ -48,7 +48,8 @@ test("another request is answered while an archive is parsed", async () => {
   expect(order).toEqual(["hello", "sync-apply"]);
 });
 
-// Kills: parsing on for a lease that has ended, blaming the archive for it, or applying the rest.
+// Kills: parsing on for a lease that has ended, answering with anything but how it ended, or applying
+// the rest.
 test.each([
   ["released", "lease_invalid"],
   ["preempted", "preempted"],

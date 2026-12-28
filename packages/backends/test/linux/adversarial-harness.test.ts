@@ -57,6 +57,30 @@ test("the harness creates its units in the evidence slice", async () => {
   expect(argv[argv.indexOf("--cgroup-parent") + 1]).toBe("cell_memory_test.slice");
 });
 
+// Kills: stopping the slice only after a start that was seen to succeed, which leaves one behind when
+// the start took effect and its command failed or gave no answer in time.
+test("a slice is stopped even when its start failed", async () => {
+  const stateRoot = join(scratch, "refused-start");
+  const systemctl = join(scratch, "systemctl-refuses-start");
+  const log = join(scratch, "systemctl.log");
+  await writeFile(systemctl, `#!/bin/sh\necho "$*" >> '${log}'\n[ "$2" != start ]\n`);
+  await chmod(systemctl, 0o755);
+  const evidenceSlice = "cell_memory_test.slice";
+  const harness = createHarness({ stateRoot, evidenceSlice, systemctl });
+  await harness.cleanup();
+  let refusal: unknown;
+  try {
+    await harness.prepare();
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toEqual(new Error("evidence slice start failed"));
+  await harness.cleanup();
+  expect(await readFile(log, "utf8")).toBe(
+    `--user start ${evidenceSlice}\n--user stop ${evidenceSlice}\n`,
+  );
+});
+
 // Kills: placing the units of the other cases below a slice nobody asked for.
 test("a harness without an evidence slice names no cgroup parent", async () => {
   expect(await createArguments("without-slice")).not.toContain("--cgroup-parent");

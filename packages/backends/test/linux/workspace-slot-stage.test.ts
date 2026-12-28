@@ -393,6 +393,42 @@ test("operations on a lease being bound keep their order", async () => {
   });
 });
 
+// Kills: a transfer that waits for its donor and keeps its place for the donor alone, so that a later
+// operation of the adopter runs before it.
+test("operations on an adopter stay behind a transfer that waits for its donor", async () => {
+  await withPool(slots, ["slot-0"], async ({ root }) => {
+    const cleared = Promise.withResolvers<undefined>();
+    let writes = 0;
+    const pool = new WorkspaceSlots(root, slots, {
+      clearStage: async (directory): Promise<void> => {
+        await cleared.promise;
+        await rm(join(directory, ".stage"), { recursive: true });
+      },
+      // The third record is that of the donor's bind, after those of the two others. Its lease then has a workspace to give.
+      beforeCommitRename: (): void => {
+        writes += 1;
+        if (writes === 3) mkdirSync(join(root, "slot-0", "workspace"));
+      },
+    });
+    expect(await boundSlot(pool.allocate("adopter", "slot-1"))).toBe("slot-1");
+    const donor = pool.allocate("donor", "slot-0");
+    const moved = pool.transfer("donor", "adopter");
+    const lookup = pool.binding("adopter");
+    const repeated = pool.allocate("adopter");
+    const forgotten = pool.forget("adopter");
+    expect(await waits(Promise.race([donor, moved, lookup, repeated, forgotten]))).toBe(true);
+    // Another lease does not wait for them.
+    expect(await prompt(boundSlot(pool.allocate("lease-b", "slot-2")))).toBe("slot-2");
+    cleared.resolve(undefined);
+    expect((await prompt(moved)).slot).toBe("slot-0");
+    expect((await prompt(lookup))?.slot).toBe("slot-0");
+    expect(await prompt(repeated)).toMatchObject({ binding: { slot: "slot-0" }, created: false });
+    await prompt(forgotten);
+    expect(await pool.binding("adopter")).toBeUndefined();
+    expect(await pool.binding("donor")).toBeUndefined();
+  });
+});
+
 // Kills: recording a binding before its stage is cleared, which a restart would then trust.
 test("a restart during a clear finds the slot unbound and clears it again", async () => {
   await withPool(["slot-0"], ["slot-0"], async (pool) => {

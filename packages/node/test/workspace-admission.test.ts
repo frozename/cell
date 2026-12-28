@@ -140,6 +140,25 @@ test("admission fails closed without a valid ready flag", async () => {
   expect(recordedIds(database.path)).toEqual([]);
 });
 
+// Kills: reading the ready flag of an ended lease, whose row stays only as a hint for reuse.
+test.each(["released", "preempted"])("a %s lease's retained row is not ready", async (ended) => {
+  using database = temporaryDatabase();
+  const store = await readyStore(database.path);
+  try {
+    using db = new Database(database.path);
+    // The row of an ended lease stays only while its workspace tree does.
+    db.run("UPDATE leases SET workspaceOwned = 1");
+    expect(store.isWorkspaceReady(grant.id)).toBe(true);
+    const end =
+      ended === "released" ? store.release(grant.id, grant.client) : store.preempt(grant.id);
+    expect(end.changed).toBe(true);
+    expect(db.query("SELECT ready FROM workspaces").values()).toEqual([[1]]);
+    expect(store.isWorkspaceReady(grant.id)).toBe(false);
+  } finally {
+    store.close();
+  }
+});
+
 // Kills: parsing the manifest to admit, or restoring entries from a manifest that is not valid JSON.
 test("an unreadable manifest does not affect admission and ends the lease at recovery", async () => {
   using database = temporaryDatabase();

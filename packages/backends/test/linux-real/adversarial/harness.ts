@@ -31,6 +31,8 @@ export interface AdversarialHarnessOptions {
   readonly workspaceSlots?: readonly WorkspaceSlotConfig[];
   /** A systemd slice to create the units in. The harness starts it first and stops it last. */
   readonly evidenceSlice?: string;
+  /** Drives the evidence slice instead of the host's own command. */
+  readonly systemctl?: string;
   /** Fixed, path-free name of the harness, the only identifier its failures may carry. */
   readonly label?: string;
 }
@@ -86,7 +88,8 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
   const label = options.label ?? "default";
   const leases = new Set<string>();
   const { evidenceSlice } = options;
-  let sliceStarted = false;
+  const command = options.systemctl === undefined ? {} : { systemctl: options.systemctl };
+  let stopSlice = false;
   let invocations = 0;
   return {
     async prepare(): Promise<void> {
@@ -103,8 +106,9 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
         throw new Error(`workspace prepare failed (${label})`);
       }
       if (evidenceSlice !== undefined) {
-        await userSystemctl("start", evidenceSlice, serviceIdentity().uid);
-        sliceStarted = true;
+        // Marked first: a start that fails or gives no answer in time may still have taken effect.
+        stopSlice = true;
+        await userSystemctl("start", evidenceSlice, serviceIdentity().uid, command);
       }
     },
     async start(leaseId, kind, limits): Promise<void> {
@@ -145,9 +149,9 @@ export function createHarness(options: AdversarialHarnessOptions = {}): Adversar
           failures.push(new Error(`workspace removal ${leaseId} failed`));
         }
       }
-      if (evidenceSlice !== undefined && sliceStarted) {
+      if (evidenceSlice !== undefined && stopSlice) {
         try {
-          await userSystemctl("stop", evidenceSlice, serviceIdentity().uid);
+          await userSystemctl("stop", evidenceSlice, serviceIdentity().uid, command);
         } catch {
           failures.push(new Error("evidence slice stop failed"));
         }
