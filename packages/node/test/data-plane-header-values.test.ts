@@ -131,6 +131,18 @@ test("a short verb's header may fill its limit and no more", async () => {
   expect(unended.pulls).toBe(2);
 });
 
+// Kills: reading a number of any length, or refusing the exact form of any number.
+test("a header with a number that is too long is malformed", async () => {
+  const send = async (number: string): Promise<string> => {
+    const text = line("exec", { ...execArgs, timeoutS: "@" }).replace('"@"', number);
+    return (await exchange({ command: "exec", chunks: [encode(text)] })).stderr;
+  };
+  // The smallest number above zero has 1074 decimals.
+  const longest = `-0.${"0".repeat(323)}${"4".repeat(751)}`;
+  expect(await send(longest)).toContain("Invalid request arguments");
+  expect(await send("1".repeat(1101))).toBe("@@SANDBOX-ERR reject Invalid request header@@\n");
+});
+
 // Kills: a value limit below what a manifest of the largest size needs.
 test("a manifest of the largest size is planned", async () => {
   const manifest = Array.from({ length: MAX_MANIFEST_ENTRIES }, (_, index) => ({

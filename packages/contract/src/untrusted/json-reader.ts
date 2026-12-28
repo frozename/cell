@@ -38,6 +38,8 @@ export interface JsonReaderOptions {
    * absent. A longer one is refused in the step that passes the limit.
    */
   readonly textBytes?: number;
+  /** The most bytes a number may take, unlimited if absent. It is refused as such a text is. */
+  readonly numberBytes?: number;
   readonly toText: BytesToText;
 }
 
@@ -61,6 +63,10 @@ export class JsonEntries implements Iterable<[string, unknown]> {
 
 interface KnownName {
   readonly name: string;
+  /** Its place in the lists, counted from 1. */
+  readonly index: number;
+  /** Whether each unit of the name is also the one byte a text spells it with. */
+  readonly plain: boolean;
   readonly hash: number;
   readonly map: boolean;
   readonly text: boolean;
@@ -78,6 +84,7 @@ interface Frame {
   readonly target: unknown[] | Record<string, unknown> | KeyedMap<string, unknown> | undefined;
   /** The name of the member being read. */
   name: string;
+  /** What the reader was told of it. Unknown for every name of a map. */
   known: KnownName | undefined;
   /** The hash of the name, if the members go into a map. */
   hash: number;
@@ -174,6 +181,9 @@ const numberSteps: Record<NumberState, Partial<Record<NumberByte, NumberState>>>
 
 const numberEnds: ReadonlySet<NumberState> = new Set(["zero", "whole", "fraction", "power"]);
 
+/** Whole numbers of this many digits are exact at each step of adding one digit. */
+const exactDigits = 15;
+
 function isDigit(byte: number): boolean {
   return byte >= 48 && byte <= 57;
 }
@@ -191,6 +201,9 @@ const literals = [
   { text: "false", value: false },
   { text: "null", value: null },
 ] as const;
+
+/** ASCII without what JSON must escape. */
+const plainName = /^[ !#-[\]-~]*$/;
 
 type Token = "none" | "name" | "string" | "number" | "literal" | "comparison";
 type Expected =
@@ -211,6 +224,12 @@ export class JsonReader {
   readonly #readHash = new ReadHash();
   readonly #frames: Frame[] = [];
   #frame: Frame | undefined;
+  /**
+   * The known name that last came after each other one, and at 0 after none. The objects of a list
+   * mostly have the same names in the same order, and a name that is guessed needs no decoding or
+   * hashing.
+   */
+  readonly #followers: (KnownName | undefined)[] = [];
   /** The text of the earlier name in a comparison, once it is decoded. */
   #earlier: string | undefined;
   #root: unknown;
@@ -273,7 +292,7 @@ export class JsonReader {
   private advance(limit: number): boolean {
     switch (this.token) {
       case "none":
-        return this.between(this.#json[this.at] ?? 0);
+        return this.between(this.#json[this.at] ?? 0, limit);
       case "name":
       case "string":
         return this.readString(limit);
@@ -286,7 +305,7 @@ export class JsonReader {
     }
   }
 
-  private between(byte: number): boolean {
+  private between(byte: number, limit: number): boolean {
     switch (byte) {
       case 9:
       case 10:
@@ -295,7 +314,7 @@ export class JsonReader {
         this.at++;
         return true;
       case 34:
-        return this.beginString();
+        return this.beginString(limit);
       case 91:
         return this.open(false);
       case 123:
@@ -386,10 +405,11 @@ export class JsonReader {
     else if (target !== undefined) target[name] = value;
   }
 
-  private beginString(): boolean {
+  private beginString(limit: number): boolean {
     const isName = this.expected === "name" || this.expected === "nameOrClose";
     if (!isName && !this.takesValue) return false;
     this.start = this.at++;
+    if (isName && this.readFollower(limit)) return true;
     this.token = isName ? "name" : "string";
     if (isName)
       this.#string.begin(this.at, this.#frame?.target instanceof KeyedMap ? "hashAndText" : "hash");
@@ -397,9 +417,23 @@ export class JsonReader {
     return true;
   }
 
+  /** Reads the name that is expected next, if it ends before the limit. Else reads nothing. */
+  private readFollower(limit: number): boolean {
+    const known = this.#followers[this.#frame?.known?.index ?? 0];
+    if (known === undefined || this.#frame?.target instanceof KeyedMap) return false;
+    const { name } = known;
+    const end = this.at + name.length;
+    if (end >= limit || this.#json[end] !== 34) return false;
+    for (let index = 0; index < name.length; index++)
+      if (this.#json[this.at + index] !== name.charCodeAt(index)) return false;
+    this.at = end + 1;
+    return this.endName(known, known.hash);
+  }
+
   private get wantsText(): boolean {
-    // In check mode only the outermost object looks its names up.
-    return this.options.mode === "build" || this.#frame?.known?.text === true;
+    // In check mode only the outermost object gives texts.
+    if (this.options.mode === "build") return true;
+    return this.#frames.length === 1 && this.#frame?.known?.text === true;
   }
 
   private readString(limit: number): boolean {
@@ -407,7 +441,7 @@ export class JsonReader {
     this.at = this.#string.at;
     if (ended === false || this.isTooLong(ended === true)) return false;
     if (ended === undefined) return true;
-    if (this.token === "name") return this.endName();
+    if (this.token === "name") return this.endName(this.knownName(), this.#string.hash);
     this.accept(this.wantsText ? this.#string.text(this.#json) : null);
     return true;
   }
@@ -418,24 +452,30 @@ export class JsonReader {
     return this.at - this.start - (ended ? 2 : 1) > textBytes;
   }
 
-  private endName(): boolean {
+  /** Looks up the name read last, and notes that it came after the one before it. */
+  private knownName(): KnownName | undefined {
+    const string = this.#string;
+    if (this.#frame?.target instanceof KeyedMap) return undefined;
+    const known = this.#known[string.hash & (knownGroups - 1)]?.find(
+      ({ hash, name }) => hash === string.hash && string.is(name),
+    );
+    if (known?.plain === true) this.#followers[this.#frame?.known?.index ?? 0] = known;
+    return known;
+  }
+
+  private endName(known: KnownName | undefined, hash: number): boolean {
     this.token = "none";
     this.expected = "colon";
     const frame = this.#frame;
-    const string = this.#string;
     if (frame === undefined) return false;
+    frame.known = known;
     if (frame.target instanceof KeyedMap) {
-      frame.name = string.text(this.#json);
-      frame.hash = string.hash;
-    } else if (frame.target !== undefined) {
-      frame.known = this.#known[string.hash & (knownGroups - 1)]?.find(
-        ({ hash, name }) => hash === string.hash && string.is(name),
-      );
-      frame.name = frame.known?.name ?? unknownName;
-    }
+      frame.name = this.#string.text(this.#json);
+      frame.hash = hash;
+    } else frame.name = known?.name ?? unknownName;
     // One repeated name decides for all nested objects, so no further one of theirs is compared.
     if (this.#frames.length > 1 && this.repeated) return true;
-    this.#names.find(string.hash, frame.firstName);
+    this.#names.find(hash, frame.firstName);
     this.addName();
     return true;
   }
@@ -495,14 +535,18 @@ export class JsonReader {
   private readNumber(limit: number): boolean {
     while (this.at < limit) {
       if (numberSteps[this.numberState].digit === this.numberState) this.skipDigits(limit);
-      if (this.at === limit) return true;
+      if (this.at === limit) break;
       const byte = numberByte(this.#json[this.at] ?? 0);
       const next = byte === undefined ? undefined : numberSteps[this.numberState][byte];
       if (next === undefined) return this.endNumber();
       this.numberState = next;
       this.at++;
     }
-    return true;
+    return !this.isLongNumber;
+  }
+
+  private get isLongNumber(): boolean {
+    return this.at - this.start > (this.options.numberBytes ?? Infinity);
   }
 
   private skipDigits(limit: number): void {
@@ -512,10 +556,19 @@ export class JsonReader {
   }
 
   private endNumber(): boolean {
-    if (!numberEnds.has(this.numberState)) return false;
-    const { mode, toText } = this.options;
-    this.accept(mode === "build" ? Number(toText(this.#json, this.start, this.at)) : null);
+    if (!numberEnds.has(this.numberState) || this.isLongNumber) return false;
+    this.accept(this.options.mode === "build" ? this.number() : null);
     return true;
+  }
+
+  private number(): number {
+    const json = this.#json;
+    const { start, at } = this;
+    if (this.numberState !== "whole" || json[start] === 45 || at - start > exactDigits)
+      return Number(this.options.toText(json, start, at));
+    let value = 0;
+    for (let index = start; index < at; index++) value = value * 10 + (json[index] ?? 0) - 48;
+    return value;
   }
 
   private readLiteral(limit: number): boolean {
@@ -553,12 +606,19 @@ function preparedNames(options: JsonReaderOptions): KnownNames {
 function knownNames(options: JsonReaderOptions, hasher: TextHash): KnownNames {
   const { names, maps = [], texts = [] } = options;
   const groups = Array.from({ length: knownGroups }, (): KnownName[] => []);
-  for (const name of new Set([...names, ...maps, ...texts])) {
+  const every = [...new Set([...names, ...maps, ...texts])];
+  for (const [index, name] of every.entries()) {
     if (name === "__proto__" || name === unknownName || name.length > chunkUnits)
       throw new TypeError("The property name cannot be read");
-    const hash = hasher.of(name);
-    const known = { name, hash, map: maps.includes(name), text: texts.includes(name) };
-    groups[hash & (knownGroups - 1)]?.push(known);
+    const known = {
+      name,
+      index: index + 1,
+      plain: plainName.test(name),
+      hash: hasher.of(name),
+      map: maps.includes(name),
+      text: texts.includes(name),
+    };
+    groups[known.hash & (knownGroups - 1)]?.push(known);
   }
   return groups;
 }

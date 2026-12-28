@@ -87,11 +87,8 @@ function elapsed(work: () => void): number {
   return performance.now() - start;
 }
 
-// Kills: a new iteration that passes the entries removed before the first one.
-test("taking the first entry until none is left does not pass the removed ones again", () => {
-  const count = 100_000;
-  // The same calls on a table of one entry. They take about twice as long as those below, which
-  // take some fifty times this long if they pass the removed ones. A slow machine slows both.
+/** The time to empty a table of many entries, in that of the same calls on a table of one. */
+function emptyingRatio(count: number): number {
   const small = new KeyedMap<string, number>();
   const alone = elapsed(() => {
     for (let index = 0; index < count; index++) takeFirst(small.set(`k${String(index)}`, index));
@@ -102,8 +99,19 @@ test("taking the first entry until none is left does not pass the removed ones a
       if (takeFirst(map) !== `k${String(index)}`) expect(index).toBe(-1);
   });
   expect(map.size).toBe(0);
-  expect(together).toBeLessThan(10 * alone);
-}, 30_000);
+  return together / alone;
+}
+
+// Kills: a new iteration that passes the entries removed before the first one.
+test("taking the first entry until none is left does not pass the removed ones again", () => {
+  // Passing a removed entry reads only the engine's own array, which nothing outside can count, so
+  // this compares times. The ratio is about a half, and some fifty in each round if the removed
+  // ones are passed. Other work on the machine can lengthen one round, but not every one of them.
+  let least = Infinity;
+  for (let round = 0; round < 5 && least >= 10; round++)
+    least = Math.min(least, emptyingRatio(100_000));
+  expect(least).toBeLessThan(10);
+}, 60_000);
 
 // Kills: a table that keeps the places of removed entries until another entry is added.
 test("a table that has lost most of its entries has places for what is left", () => {

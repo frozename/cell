@@ -1,4 +1,5 @@
 import {
+  type BytesToText,
   decodeJsonString,
   JsonEntries,
   type JsonFinding,
@@ -169,6 +170,27 @@ test("every short text of number characters is taken or refused as JSON.parse do
     }
   }
   expect(accepted).toBeGreaterThan(500);
+});
+
+// Kills: making a text of each short whole number, or adding up more digits than stay exact.
+test("whole numbers are given as JSON.parse gives them, short ones without a text", () => {
+  const random = sequence(17);
+  const digits = (length: number): string =>
+    Array.from({ length }, (_, index) => String(index === 0 ? 1 + random(9) : random(10))).join("");
+  let made = 0;
+  const counting: BytesToText = (json, start, end) => {
+    made++;
+    return toText(json, start, end);
+  };
+  for (let round = 0; round < 20_000; round++) {
+    const length = 1 + (round % 25);
+    const text = digits(length);
+    expect(readText(`[${text},-${text}]`, { toText: counting }).value).toEqual(
+      JSON.parse(`[${text},-${text}]`),
+    );
+    expect(made).toBeLessThanOrEqual(length <= 15 ? 1 : 2);
+    made = 0;
+  }
 });
 
 // Kills: decoding any escape, surrogate or byte sequence unlike JSON.parse, or taking more or less than one whole string.
@@ -373,6 +395,28 @@ test("an asked text past its limit is refused in the step that passes it", () =>
   }
 });
 
+// Kills: holding a number that is too long until its end, moving its limit by one, or missing one that ends the text.
+test.each([build, check])(
+  "a number past its limit is refused in the step that passes it",
+  (mode) => {
+    const limited: JsonReaderOptions = { ...mode, numberBytes: 12, depth: 8 };
+    for (const number of ["1".repeat(12), `-1.5e${"0".repeat(7)}`, `0.${"0".repeat(10)}`])
+      for (const [open, close] of [
+        ["", ""],
+        ["[", "]"],
+        ["[", " ]"],
+        ['{"a":', "}"],
+      ] as const)
+        for (const step of [1, 7, 100]) {
+          expect(read(encode(`${open}${number}${close}`), limited, step).finding).toBe("unique");
+          expect(read(encode(`${open}${number}0${close}`), limited, step).finding).toBe("refused");
+        }
+    const reader = new JsonReader(encode(`[${"1".repeat(100)}]`), limited);
+    expect(reader.step(1 + 12)).toBeUndefined();
+    expect(reader.step(1)).toBe("refused");
+  },
+);
+
 // Kills: a step that reads on past its bytes, or work that is done again for bytes read before.
 test.each([
   ["plain text", `"${"a".repeat(size)}"`],
@@ -485,6 +529,48 @@ test("readers with the same lists of names prepare them once", () => {
   expect(shown(read(encode(text), others, 100, new TextHash(1, 2)).value)).toEqual(
     shown(first.value),
   );
+});
+
+// Kills: hashing the names of every object of a list although they come in the same order.
+test.each([build, check])(
+  "names that come in the same order again are not hashed again",
+  (mode) => {
+    const text = `[${'{"a":0,"b":1,"9":[{"a":2}]},'.repeat(1000)}0]`;
+    const hashed = spyOn(TextHash.prototype, "begin");
+    try {
+      const options = { ...mode, values: 10_000, depth: 8 };
+      expect(read(encode(text), options, 1 << 16).finding).toBe("unique");
+      expect(hashed.mock.calls.length).toBeLessThan(50);
+    } finally {
+      hashed.mockRestore();
+    }
+  },
+);
+
+// Kills: taking a longer name, a name of a map or bytes that are not UTF-8 for the name expected
+// next, reading past the step for it, not finding that it is repeated, or giving its text a meaning that only the
+// outermost object has.
+test("a name is taken for the one expected next only if a text spells just that name", () => {
+  const value = (json: string, options: Partial<JsonReaderOptions> = {}): unknown =>
+    shown(readText(json, options).value);
+  expect(value('[{"a":1},{"ab":2},{"a":3},{"\\u0061":4},{"b":5,"a":6},{"a":7,"b":8}]')).toEqual([
+    ...[{ a: 1 }, { ab: 2 }, { a: 3 }, { a: 4 }, { b: 5, a: 6 }, { a: 7, b: 8 }],
+  ]);
+  expect(value('[{"a":1},{"b":{"a":2,"a":3,"c":4}}]')).toEqual([
+    ...[{ a: 1 }, { b: { entries: [...[["a", 3]], ["c", 4]] } }],
+  ]);
+  expect(readText('[{"a":1},{"a":1,"a":2}]').finding).toBe("repeatedName");
+  expect(readText('{"a":1,"a":2}').finding).toBe("refused");
+  for (const name of ["é", "\n"]) {
+    const bytes = encode(`[{${JSON.stringify(name)}:1},{"?":2}]`);
+    bytes[bytes.indexOf(63)] = name.charCodeAt(0);
+    expect(read(bytes, build, 100).finding).toBe("refused");
+  }
+  const single = new JsonReader(encode('[{"":1},{"":1}]'), build);
+  for (let byte = 0; byte < 14; byte++) expect(single.step(1)).toBeUndefined();
+  expect(single.step(1)).toBe("unique");
+  const asked = { ...check, textBytes: 1 };
+  expect(value('{"a":"x","b":[{"a":"long"}]}', asked)).toEqual({ a: "x", b: null });
 });
 
 // Kills: storing the names of a map without the hashes they were read with, so that they share a chain.

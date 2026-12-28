@@ -203,9 +203,17 @@ const argumentNames = [
   ...["manifest", ...entryNames, "planId", "bytes", "head"],
   ...["lockfileDigest", "bun", "gitContext", "dirty"],
 ];
-const headerNames = ["verb", "execToken", "args"];
+/** Given to every reader of a header, which prepares the names once for the same lists. */
+const headerNames = {
+  names: ["verb", "execToken", "args", ...argumentNames],
+  maps: ["env"],
+  texts: ["verb", "execToken"],
+};
 // One UTF-16 unit takes at most the six bytes of an escape, so every longer token is too long.
 const maxTextBytes = 6 * maxExecTokenLength;
+
+// Turning a number into its value is one step. The exact decimal form of any number fits.
+const maxNumberBytes = 1100;
 
 /** An outer header that has been checked. Its arguments stay unparsed bytes until they are taken. */
 export class RequestLine {
@@ -232,10 +240,9 @@ export class RequestLine {
     this.bytes = undefined;
     const reader = jsonReader(bytes, {
       mode: "build",
-      // The check has counted them.
+      // The check has counted them, and has refused long numbers.
       values: Infinity,
-      names: [...headerNames, ...argumentNames],
-      maps: ["env"],
+      ...headerNames,
     });
     const finding = await readHeaderLine(bytes.length, (most) => reader.step(most), ended);
     return finding === undefined ? undefined : RequestHeaderSchema.parse(reader.value);
@@ -252,9 +259,9 @@ async function checkLine(
   const reader = jsonReader(bytes, {
     mode: "check",
     values,
-    names: headerNames,
-    texts: ["verb", "execToken"],
+    ...headerNames,
     textBytes: maxTextBytes,
+    numberBytes: maxNumberBytes,
   });
   const finding = await readHeaderLine(bytes.length, (most) => reader.step(most), ended);
   if (finding === undefined || finding === "refused") return undefined;

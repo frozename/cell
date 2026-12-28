@@ -118,22 +118,30 @@ refuse another's. Arguments of a request without a body are built only after the
 A header line holds at most 16 MiB for `sync-plan`, `exec`, `run`, `attach` and `fs`, whose arguments
 can be long, and at most 64 KiB for every other verb. A longer one is refused as a malformed header.
 
-The node reads a header line in two steps, neither of which yields the event loop. The first checks
-the bounds and the names of the whole line in one pass, decodes it and parses its JSON, before the
-token is verified. The second, after the token is verified and the input has ended, decodes and
-parses it again and checks the form of the arguments. The time of each step grows with the length of
-the line, its number of values and its number of distinct names. In local measurements a step took
-about a tenth of a second for a line of 16 MiB of a few distinct names, and up to about a quarter of
-a second for one of 660,000 distinct names. For a `sync-plan` both steps cover the whole manifest as
-JSON.
+The node reads a header line twice. The first reading, before the token is verified, only checks the
+line: its JSON, its nesting, its number of values and its repeated names. Of what the line holds only
+the verb and the token become text. The second, after the token is verified and the input has ended,
+builds the arguments, and then checks their form. The names of the environment stay data, and any
+other name that no request has makes the arguments invalid without becoming a property.
 
-The steps of lines over 64 KiB take turns: one runs in each turn of the event loop, so other work
-runs between them. The turns are shared by all clients in order of arrival, not dealt out per client,
-so a long line waits for the step of each one that was ready before it, whichever client sent that.
-What one client can have waiting is bounded by its `headerBudgetPerClientBytes`. A shorter line waits
+A line over 64 KiB is read in steps of at most 256 KiB, one in each turn of the event loop, so other
+work runs between them. The lease is authorized again before each step of the second reading. In
+local measurements a step took about a millisecond, and about five for a line of 660,000 distinct
+names. The two readings of a full manifest of 100,000 entries took about a tenth of a second together.
+
+Long lines are read one after the other, for all clients in order of arrival and not dealt out per
+client, so a long line waits until each one that was ready before it has been read to its end,
+whichever client sent that. What one client can have waiting is bounded by its
+`headerBudgetPerClientBytes`. A shorter line is read at once and waits
 for none of them. Validating a manifest and planning, and checking the arguments, environment and stdin
 of a command for credential content, come after these steps and yield as they go. They stop at the
 next yield once the lease has ended.
+
+An embedder that passes its own `exec` handler to `handleDataPlane` gets the environment of a command
+in `request.args.env` as a list of `[name, value]` pairs, in the order the client sent them. The node
+has not applied an allowlist at that point. Refuse every name that is not allowed before making an
+object of the list. `ExecOptions.args.env` of `@cell/executor` takes the same list, and its
+`runStructuredExec` applies `allowedEnv` first.
 
 Inspections of workspaces are bounded as well, because each holds up to 32 MiB of rows and what is
 parsed from them: `maxInspections` (default 8) for the node and `maxInspectionsPerClient` (default 4)

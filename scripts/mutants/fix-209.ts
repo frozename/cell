@@ -184,8 +184,8 @@ export const fix209: MutantSet = {
     {
       id: "209-21",
       file: READER,
-      find: "this.#names.find(string.hash, frame.firstName);",
-      replace: "this.#names.find(string.hash, 0);",
+      find: "this.#names.find(hash, frame.firstName);",
+      replace: "this.#names.find(hash, 0);",
       change: "record every name in the outermost scope",
       tests: NODE_TESTS,
     },

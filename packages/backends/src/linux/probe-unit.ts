@@ -146,10 +146,14 @@ export class ProbeUnits {
     this.options = options;
   }
 
-  /** Claims a new unit. Refuses while several are not proven removed, those in use included. */
+  /** Claims a new unit. Refuses while as many as the limit are in use or not proven removed. */
   async open(probeId: string): Promise<ProbeUnit> {
     if (this.opening + this.held.size >= UNIT_LIMIT)
-      throw new Error("Podman probe units of earlier probes are not proven removed");
+      throw new Error(
+        this.unproven.size === 0
+          ? "Podman probe units of other probes are still in use"
+          : "Podman probe units of earlier probes are not proven removed",
+      );
     this.opening += 1;
     try {
       const unit = await ProbeUnit.open(this.options, probeId);

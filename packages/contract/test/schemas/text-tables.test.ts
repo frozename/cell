@@ -25,7 +25,7 @@ const reasons: Readonly<Record<string, string>> = {
     "event cursors that the node service made",
   'untrusted/json-reader.ts: const numberEnds: ReadonlySet<NumberState> = new Set(["zero", "whole", "fraction", "power"]);':
     "a fixed list",
-  "untrusted/json-reader.ts: for (const name of new Set([...names, ...maps, ...texts])) {":
+  "untrusted/json-reader.ts: const every = [...new Set([...names, ...maps, ...texts])];":
     "names that the caller fixes in its code",
 };
 

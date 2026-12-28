@@ -27,10 +27,7 @@ const reasons: Reasons = {
     ["JSON.parse", "Reads the user's own files, which keep every name they have."],
     ["new Set", fixed],
   ],
-  "run-client.ts": [
-    ["new Map", own],
-    ["new Set", "Holds promises."],
-  ],
+  "run-client.ts": [["new Set", "Holds promises."]],
   "run-with-candidates.ts": [
     ["new Map", "The keys are the nodes the caller configured."],
     ["new Set", fixed],
