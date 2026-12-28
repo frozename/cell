@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { PROBE_UNIT, PROBE_WORKSPACE } from "./fake-inspection.js";
 import { cleanup, harness, image } from "./harness.js";
 
 // The values below were captured from the probe while it still started its unit with an inline
@@ -9,7 +10,7 @@ import { cleanup, harness, image } from "./harness.js";
 // argv and each of those failure messages, so routing them through the runtime dialect, and
 // adding engine options that default to unset, changes none of it.
 
-const unit = "cell.probe-fake-probe";
+const unit = PROBE_UNIT;
 
 /** The fake podman calls of a log, each as its argv after the storage options. */
 function calls(log: string): string[][] {
@@ -58,7 +59,7 @@ test("the probe unit create and start argv are byte-identical to the podman-wire
         "--cgroup-parent",
         "cell.slice",
         "--volume",
-        `${join(state.root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
+        `${join(state.root, "workspaces", PROBE_WORKSPACE)}:/workspace:U,nosuid,nodev`,
         "--volume",
         `${join(state.root, "dependencies")}:/workspace/node_modules:ro,nosuid,nodev`,
         "--workdir",

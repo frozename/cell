@@ -53,10 +53,10 @@ test.each(["an empty workspace", "no workspace directory"])(
     const { state, backend, workspace, bound } = await crashed();
     try {
       if (left === "no workspace directory") await rmdir(workspace);
-      expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe(true);
+      expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe("freed");
       expect(await bound()).toMatchObject({ bindings: {} });
       expect(existsSync(workspace)).toBe(false);
-      expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe(true);
+      expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe("nothing-reserved");
       expect(await backend.createWorkspace("lease-b", "slot-0")).toBe(workspace);
     } finally {
       await cleanup(state.root);
@@ -93,7 +93,7 @@ test.each([
     expect(existsSync(workspace)).toBe(true);
     expect(await bound()).toMatchObject(kept);
     await listing(`echo '[{"Names":["cell-lease-b"]}]'; exit 0`);
-    expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe(true);
+    expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe("freed");
   } finally {
     await cleanup(state.root);
   }
@@ -129,20 +129,38 @@ test("a slot is kept while a tree of its lease is under quarantine", async () =>
     );
     expect(await bound()).toMatchObject(kept);
     await rm(parked, { recursive: true });
-    expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe(true);
+    expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe("freed");
   } finally {
     await cleanup(state.root);
   }
 });
 
-// Kills: listing units for a lease that has no slot, or claiming to know about a plain layout.
-test("a lease without a slot launches nothing, and a plain layout gives no answer", async () => {
+// Kills: listing units for a lease that has no slot, or leaving open whether one was reserved when
+// there is no slot pool.
+test("a lease without a slot has nothing reserved, and answering launches nothing", async () => {
   const { state, backend } = await crashed();
+  const plain = await harness();
   try {
-    expect(await backend.reclaimUnusedWorkspace("never-bound")).toBe(true);
+    expect(await backend.reclaimUnusedWorkspace("never-bound")).toBe("nothing-reserved");
     expect(existsSync(state.argvLog)).toBe(false);
+    expect(await plain.backend.reclaimUnusedWorkspace("lease-a")).toBe("nothing-reserved");
+    expect(existsSync(plain.argvLog)).toBe(false);
+  } finally {
+    await cleanup(state.root);
+    await cleanup(plain.root);
+  }
+});
+
+// Kills: saying that nothing was reserved for a lease whose slot is still recorded, because the
+// backend now runs without the pool, or doubting every other lease because of that record.
+test("without its pool a recorded slot is unproven, and its record stays", async () => {
+  const { state, backend, bound } = await crashed();
+  try {
     const plain = new LinuxContainerBackend(fixtureOptions(state.root));
-    expect(await plain.reclaimUnusedWorkspace("lease-a")).toBe(false);
+    expect(await plain.reclaimUnusedWorkspace("lease-a")).toBe("unproven");
+    expect(await plain.reclaimUnusedWorkspace("lease-b")).toBe("nothing-reserved");
+    expect(await bound()).toMatchObject(kept);
+    expect(await backend.reclaimUnusedWorkspace("lease-a")).toBe("freed");
   } finally {
     await cleanup(state.root);
   }

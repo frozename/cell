@@ -96,7 +96,7 @@ test("every vendored-pin fixture migrates to head preserving leases and events",
 // the leases table instead of adding columns, or losing the ownership trigger and
 // the reuse index on the way; the v11 purge backoff table is additive too.
 test("the reuse columns and purge backoff table arrive additively", () => {
-  expect(LEASE_SCHEMA_VERSION).toBe(12);
+  expect(LEASE_SCHEMA_VERSION).toBe(13);
   const entries: readonly FixtureEntry[] = manifest;
   expect(entries.map((entry) => entry.userVersion)).toEqual([9]);
   for (const entry of entries) {
@@ -108,7 +108,7 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     const store = new LeaseStore(fresh.path, clock);
     store.close();
     using check = new Database(fresh.path);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
     const columns = columnNames(check, "leases");
     for (const column of [
       "movedTo",
@@ -147,6 +147,28 @@ test("the reuse columns and purge backoff table arrive additively", () => {
     ).toThrow("lease workspace ownership is required");
   }
 });
+
+// Kills: leaving the donor lookup of every collection pass to scan the lease table in a new store, in
+// one from before the index, or in one where lease history retention had already built it.
+test.each(["a new store", "a store without the index", "a store that has the index"])(
+  "%s looks up the donors of a lease by index",
+  (kind) => {
+    using fresh = temporaryDatabase();
+    new LeaseStore(fresh.path, clock).close();
+    using db = new Database(fresh.path);
+    if (kind !== "a new store") db.run("PRAGMA user_version = 12");
+    if (kind === "a store without the index") db.run("DROP INDEX leases_by_adopter");
+    new LeaseStore(fresh.path, clock).close();
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+    expect(hasLeaseSchema(db)).toBe(true);
+    const plan = db
+      .query<{ detail: string }, []>(
+        "EXPLAIN QUERY PLAN SELECT 1 FROM leases AS adoption WHERE adoption.movedTo = 'a'",
+      )
+      .all();
+    expect(plan.map(({ detail }) => detail).join()).toContain("leases_by_adopter");
+  },
+);
 
 // Kills: accepting a database written by a newer build, or refusing it with an
 // untyped error that hides the found and supported versions.

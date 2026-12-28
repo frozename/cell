@@ -68,12 +68,12 @@ test("lease retention days are opt-in and require a positive integer", () => {
   }
 });
 
-// Kills: bumping the v12 schema, adding indexes, or pruning with retention off.
+// Kills: changing the schema version, adding indexes, or pruning with retention off.
 test("lifecycle retention defaults off", async () => {
   using file = temporaryDatabase();
   seed(file.path, false);
   using db = new Database(file.path);
-  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+  expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
   const schemaCookie = db.query("PRAGMA schema_version").get();
   const schema = (): string =>
     JSON.stringify(db.query("SELECT * FROM sqlite_schema ORDER BY name").all());
@@ -83,7 +83,7 @@ test("lifecycle retention defaults off", async () => {
   try {
     await service.control.sweep();
     expect(rows(db)).toEqual(before);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 13 });
     expect(schema()).toBe(beforeSchema);
     expect(db.query("PRAGMA schema_version").get()).toEqual(schemaCookie);
     using reopened = openLeaseDatabase(file.path);
@@ -551,12 +551,12 @@ test("a tail subscription keeps floor validation after advancing past an interna
   }
 });
 
-// Kills: wrapping the independent one-time retention index builds in a single write transaction.
-test("retention index builds commit independently", async () => {
+// Kills: wrapping the independent one-time retention object builds in a single write transaction.
+test("retention object builds commit independently", async () => {
   using file = temporaryDatabase();
   seed(file.path);
   using db = new Database(file.path);
-  db.run("CREATE TABLE leases_by_adopter (conflict TEXT)");
+  db.run("CREATE TABLE events_by_lease (conflict TEXT)");
   const service = await open(file.path, expiredWindow, 1);
   let error: unknown;
   try {
@@ -568,7 +568,9 @@ test("retention index builds commit independently", async () => {
   }
   expect(error).toBeInstanceOf(Error);
   expect(
-    db.query("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'events_by_lease'").get(),
+    db
+      .query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'event_cursor_floor'")
+      .get(),
   ).not.toBeNull();
 });
 

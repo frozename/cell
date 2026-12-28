@@ -48,14 +48,9 @@ const RETENTION_OBJECTS: readonly { type: string; name: string; sql: string }[] 
     name: "events_by_lease",
     sql: "CREATE INDEX IF NOT EXISTS events_by_lease ON events (leaseId, id)",
   },
-  {
-    type: "index",
-    name: "leases_by_adopter",
-    sql: "CREATE INDEX IF NOT EXISTS leases_by_adopter ON leases (movedTo)",
-  },
 ];
 const OBJECTS_PRESENT = `SELECT type, name FROM sqlite_schema
-  WHERE (type = 'index' AND name IN ('events_by_lease', 'leases_by_adopter'))
+  WHERE (type = 'index' AND name = 'events_by_lease')
     OR (type = 'table' AND name IN ('event_cursor_floor', 'workspace_reclaim_proof'))`;
 const RECORD_CURSOR_FLOOR = `INSERT INTO event_cursor_floor (client, id) VALUES (?, ?)
   ON CONFLICT (client) DO UPDATE SET id = MAX(id, excluded.id)`;
@@ -177,7 +172,7 @@ export class LifecycleRetentionStore {
         (object) => !present.has(`${object.type}/${object.name}`),
       );
       // The one-time index build can touch the whole store. Leave it to scheduled
-      // maintenance, never to the readiness path. v12 accepts additional objects.
+      // maintenance, never to the readiness path. The lease schema accepts additional objects.
       if (missing.length > 0 && startup) return;
       for (const object of missing) db.run(object.sql);
       await prunePages(db, pass, signal);

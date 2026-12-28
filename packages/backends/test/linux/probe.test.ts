@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { type CommandRequest, type CommandResult, runPodmanProcess } from "#linux-backend";
 
+import { PROBE_UNIT, PROBE_WORKSPACE } from "./fake-inspection.js";
 import { cleanup, harness, image, limits } from "./harness.js";
 import {
   LEAF_MEMORY_PEAK,
@@ -42,7 +43,7 @@ test("probe accepts Podman 4.9 mount tuples and validates the auto-userns unit",
     expect(argv).toContain("/proc/self/gid_map");
     expect(argv).toContain("/proc/self/status");
     expect(argv).toContain("/proc/1/comm");
-    expect(argv).toContain("cell.probe-fake-probe");
+    expect(argv).toContain(PROBE_UNIT);
   } finally {
     await cleanup(state.root);
   }
@@ -398,7 +399,7 @@ test("a later probe whose exec after the delegation completes delegates units ag
     expect((await state.backend.probe()).detail).toContain("invocation memory peak unavailable");
     delete failing.exec;
     // The fake's `podman unshare` removes nothing, and the harness names every probe alike.
-    await rm(join(state.root, "workspaces", "probe-fake-probe"), { recursive: true });
+    await rm(join(state.root, "workspaces", PROBE_WORKSPACE), { recursive: true });
     expect((await state.backend.probe()).detail).toBe("rootless Podman with cgroup v2");
     expect(await leaseExec(state)).toBe(0);
     // Each probe delegates its own unit and places a second exec there; then the lease's.

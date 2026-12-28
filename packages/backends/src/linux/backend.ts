@@ -4,6 +4,7 @@ import type {
   IsolationBackend,
   IsolationLeaseOptions,
   IsolationUnit,
+  UnusedWorkspace,
   WorkspaceAdoptionAttempt,
   WorkspaceRevalidation,
   WorkspaceRevalidationRequest,
@@ -75,7 +76,6 @@ import { LeaseTeardown } from "./teardown.js";
 import { UncreatedLeases } from "./uncreated-leases.js";
 import {
   assertValidExecId,
-  confinedWorkspace,
   isDigestImage,
   makeWorkspaceDirectory,
   safeLeaseName,
@@ -97,6 +97,7 @@ import {
 import {
   bindLeaseSlot,
   configuredSlots,
+  confineLeaseWorkspace,
   leaseSlotQuota,
   settleDiscardedSlot,
   slotWorkspacePath,
@@ -151,6 +152,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   private readonly execEnvDir: string;
   private readonly envSweep: ExecEnvSweep;
   private readonly uncreatedLeases: UncreatedLeases;
+  private prober: LinuxProbe | undefined;
 
   constructor(options: LinuxBackendOptions, internals: LinuxBackendInternals = {}) {
     const settings = resolveBackendSettings(options, internals.helperRuntime);
@@ -325,7 +327,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     // Every start-up probes the backend, including one with no leases to reclaim.
     this.envSweep.start();
     if (this.gitImport) await this.gitImportGate.sweep(this.gitImportPodman());
-    return await new LinuxProbe({
+    this.prober ??= this.createProbe();
+    return await this.prober.probe();
+  }
+
+  private createProbe(): LinuxProbe {
+    return new LinuxProbe({
       images: this.images,
       run: this.run,
       base: this.base.bind(this),
@@ -353,7 +360,7 @@ export class LinuxContainerBackend implements IsolationBackend {
         this.lifecycle.invocationGateSupported = outcome.unavailable === undefined;
         return outcome;
       },
-    }).probe();
+    });
   }
 
   /**
@@ -376,7 +383,12 @@ export class LinuxContainerBackend implements IsolationBackend {
     const args = { ...options, image };
     this.validateUnit(args);
     this.lifecycle.assertCanCreate(leaseId);
-    const workspace = await this.confineLeaseWorkspace(workspaceRoot, leaseId);
+    const workspace = await confineLeaseWorkspace(
+      this.slots,
+      this.workspaceRoot,
+      workspaceRoot,
+      leaseId,
+    );
     const diskBudget = leaseDiskBudget(limits);
     await this.assertSlotQuotaCoversBudget(leaseId, diskBudget);
     const generation = this.lazyLeaseContainer
@@ -456,23 +468,6 @@ export class LinuxContainerBackend implements IsolationBackend {
           : withDiskBudgetRefresh(applier, budgetStorage.refresh);
       },
     });
-  }
-
-  /**
-   * Accepts only the workspace directory the lease was bound to. A slot layout puts it one
-   * directory deeper than the legacy `<workspaceRoot>/<leaseId>` shape.
-   */
-  private async confineLeaseWorkspace(configured: string, leaseId: string): Promise<string> {
-    const workspace = await confinedWorkspace(
-      configured,
-      this.workspaceRoot,
-      leaseId,
-      this.slots !== undefined,
-    );
-    if (this.slots === undefined) return workspace;
-    if (!(await this.slots.matches(leaseId, workspace)))
-      throw new Error("lease workspace root does not match the lease slot binding");
-    return workspace;
   }
 
   private assertWorkspaceAvailable(leaseId: string): void {
@@ -802,9 +797,10 @@ export class LinuxContainerBackend implements IsolationBackend {
       leaseId,
     );
   }
-  reclaimUnusedWorkspace(leaseId: string): Promise<boolean> {
+  reclaimUnusedWorkspace(leaseId: string): Promise<UnusedWorkspace> {
     return reclaimUnusedSlot(
       this.slots,
+      this.workspaceRoot,
       leaseId,
       async () =>
         this.lifecycle.currentGeneration(leaseId) !== undefined ||

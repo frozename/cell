@@ -140,9 +140,22 @@ async function verbLaunches(state: State): Promise<Record<string, Record<string,
   return counted;
 }
 
-/** What each verb launches without the option; the counts of the branch point, pinned. */
+/**
+ * What each verb launches without the option, pinned. The probe's one `ps` lists the probe units
+ * that earlier processes left.
+ */
 const DEFAULT_LAUNCHES = {
-  probe: { create: 1, exec: 10, info: 1, inspect: 2, rm: 1, start: 1, unshare: 4, volume: 4 },
+  probe: {
+    create: 1,
+    exec: 10,
+    info: 1,
+    inspect: 2,
+    ps: 1,
+    rm: 1,
+    start: 1,
+    unshare: 4,
+    volume: 4,
+  },
   acquire: { create: 1, exec: 1, start: 1, volume: 2 },
   firstExec: { exec: 1, inspect: 1, unshare: 2 },
   warmExec: { exec: 1, unshare: 2 },

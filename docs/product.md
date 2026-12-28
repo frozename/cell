@@ -28,7 +28,7 @@ cell has two kinds of user, with different dependency rules.
 3. **Did not run is distinct from ran and failed.** The contract reports "refused or could not start" separately from the command's own exit code, so a client can fall back without misreading a real failure.
 4. **No credential enters a sandbox.** The environment is an allowlist, re-checked on the node. Workspace sync refuses credential files and scans content for token shapes.
 5. **Network is per kind, deny by default.** Kinds that need network get it explicitly and narrowly; none get the host network.
-6. **Every lease is bounded.** A lease has a TTL, resource limits and an output cap. Expiry kills its processes; garbage collection never deletes a workspace held by a live lease.
+6. **Every lease is bounded.** A lease has a TTL, resource limits and an output cap. Expiry kills its processes, at the next sweep the embedder schedules or the next lease-store call that expires the lease (see [When expiry takes effect](embedding.md#when-expiry-takes-effect)); garbage collection never deletes a workspace held by a live lease.
 7. **Isolation is honest.** Each flavour documents exactly what it isolates and what it does not, with links to the source and tests (see [SECURITY.md](../SECURITY.md)).
 8. **Observable by default.** Every lease and every refusal produces a structured event with its reason.
 

@@ -35,6 +35,12 @@ export interface WorkspaceTreeUsage {
   readonly inodes: number;
 }
 
+/**
+ * What a backend knows of the place an unused lease had: it freed one, none was reserved, or it
+ * cannot prove either.
+ */
+export type UnusedWorkspace = "freed" | "nothing-reserved" | "unproven";
+
 /** One isolation mechanism. Implementations live in @cell/backends, one directory per host OS. */
 export interface IsolationBackend {
   readonly flavour: Flavour;
@@ -173,10 +179,10 @@ export interface IsolationBackend {
    * as owned, because the node stopped in between. Implemented by a backend that reserves a place
    * apart from the directory, such as a workspace slot. It frees the place only when the workspace
    * is proven empty and no unit uses it, removes nothing but that empty directory, and rejects
-   * otherwise. Resolves true when the lease holds no place any more, and false when this backend
-   * cannot tell.
+   * otherwise. The node asks again later after "unproven" or a rejection, and never again after
+   * "freed" or "nothing-reserved".
    */
-  reclaimUnusedWorkspace?(leaseId: string): Promise<boolean>;
+  reclaimUnusedWorkspace?(leaseId: string): Promise<UnusedWorkspace>;
 }
 
 /**

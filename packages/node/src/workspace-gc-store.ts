@@ -120,6 +120,8 @@ const MARK_RECLAIM_PROVEN = `INSERT INTO workspace_reclaim_proof (leaseId, atS) 
 export const PURGE_ATTEMPT_CAP = 5;
 /** A parked row is retried at most once per this many seconds. */
 export const STUCK_RETRY_S = 86_400;
+/** The leases one pass asks a backend about; the next pass goes on behind them. */
+export const UNUSED_PER_PASS = 256;
 const PURGE_BACKOFF_S = 60;
 const PURGE_BACKOFF_MAX_S = 3600;
 
@@ -159,6 +161,8 @@ function endedAt(row: Record<string, unknown>): number {
 export class WorkspaceGcStore {
   private readonly db: Database;
   private readonly clock: () => number;
+  /** Where the next pass over unused leases goes on, for each client scope it is not at the start of. */
+  private readonly unusedAfter = new Map<string | null, Position>();
 
   constructor(db: Database, clock: () => number) {
     this.db = db;
@@ -176,12 +180,25 @@ export class WorkspaceGcStore {
 
   /** The next lease whose terminal tree outcome still lacks a durable all-slot artifact proof. */
   nextReclaimProof(scope: GcScope, after: Position | undefined): ReclaimCandidate | undefined {
-    return this.nextCandidate(RECLAIM_PROOF, scope, after);
+    return this.candidates(RECLAIM_PROOF, scope, after, 1)[0];
   }
 
-  /** The next ended lease that never came to own a workspace; a read, never a receipt. */
-  nextUnused(scope: GcScope, after: Position | undefined): ReclaimCandidate | undefined {
-    return this.nextCandidate(UNUSED, scope, after);
+  /**
+   * The ended leases that never came to own a workspace, for one pass; a read, never a receipt. A
+   * pass starts behind the last lease `unusedAsked` recorded and at the first one once none is left
+   * there, so leases that stay in this set keep no other from its turn.
+   */
+  unusedPage(scope: GcScope): ReclaimCandidate[] {
+    const after = this.unusedAfter.get(scope.client);
+    const page = this.candidates(UNUSED, scope, after, UNUSED_PER_PASS);
+    if (page.length > 0 || after === undefined) return page;
+    return this.candidates(UNUSED, scope, undefined, UNUSED_PER_PASS);
+  }
+
+  /** Has the next pass go on behind this lease, or start again at the first one. */
+  unusedAsked(scope: GcScope, last: Position | undefined): void {
+    if (last === undefined) this.unusedAfter.delete(scope.client);
+    else this.unusedAfter.set(scope.client, { endedAtS: last.endedAtS, id: last.id });
   }
 
   /** Nothing is left for the lease, so later passes need not ask the backend again. */
@@ -197,25 +214,23 @@ export class WorkspaceGcStore {
     });
   }
 
-  private nextCandidate(
+  private candidates(
     eligible: string,
     scope: GcScope,
     after: Position | undefined,
-  ): ReclaimCandidate | undefined {
-    const row = this.db
+    limit: number,
+  ): ReclaimCandidate[] {
+    return this.db
       .query<Record<string, unknown>, Params>(
         `SELECT l.* FROM leases AS l WHERE ${eligible}
           AND (l.endedAtS, l.id) > ($end, $after)
-        ORDER BY l.endedAtS, l.id LIMIT 1`,
+        ORDER BY l.endedAtS, l.id LIMIT $limit`,
       )
-      .get({ ...scope, now: this.clock(), ...cursor(after) });
-    if (row === null) return undefined;
-    const lease = parseLease(row);
-    return {
-      id: lease.id,
-      endedAtS: endedAt(row),
-      lease,
-    };
+      .all({ ...scope, now: this.clock(), ...cursor(after), limit })
+      .map((row) => {
+        const lease = parseLease(row);
+        return { id: lease.id, endedAtS: endedAt(row), lease };
+      });
   }
 
   /** Persist a successful artifact sweep after rechecking that the lease still needs it. */
