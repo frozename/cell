@@ -370,11 +370,54 @@ async function prepareManifest(
   };
 }
 
-function moveToTrash(fs: WorkspaceFilesystem, parent: number, name: string, trash: number): void {
+/** The name the entry got in trash, or undefined when there was none to move. */
+function moveToTrash(
+  fs: WorkspaceFilesystem,
+  parent: number,
+  name: string,
+  trash: number,
+): string | undefined {
+  const trashed = randomBytes(16).toString("hex");
   try {
-    fs.moveEntry(parent, name, trash, randomBytes(16).toString("hex"));
+    fs.moveEntry(parent, name, trash, trashed);
+    return trashed;
   } catch (error) {
     if (!missing(error)) throw error;
+    return undefined;
+  }
+}
+
+/** Fails unless the staging name still refers to the directory this publish prepared. */
+async function assertStaged(
+  fs: WorkspaceFilesystem,
+  parent: number,
+  name: string,
+  prepared: number,
+): Promise<void> {
+  const found = fs.childDirectory(parent, name);
+  if (found === undefined) throw new Error("Dependency staging is gone");
+  try {
+    const [at, expected] = [await fs.entryStat(found), await fs.entryStat(prepared)];
+    if (at.dev !== expected.dev || at.ino !== expected.ino)
+      throw new Error("Dependency staging was replaced");
+  } finally {
+    fs.closeFd(found);
+  }
+}
+
+/** Puts the staged tree in the entry's place, or leaves the entry it was to replace there. */
+function replaceEntry(
+  fs: WorkspaceFilesystem,
+  staged: { readonly parent: number; readonly name: string },
+  entry: { readonly parent: number; readonly name: string },
+  trash: number,
+): void {
+  const trashed = moveToTrash(fs, entry.parent, entry.name, trash);
+  try {
+    fs.moveEntry(staged.parent, staged.name, entry.parent, entry.name);
+  } catch (error) {
+    if (trashed !== undefined) fs.moveEntry(trash, trashed, entry.parent, entry.name);
+    throw error;
   }
 }
 
@@ -409,8 +452,14 @@ export async function publishDependencyTree(
     try {
       const trashFd = fs.openParent(trash);
       try {
-        moveToTrash(fs, namespaceFd, cacheKey, trashFd);
-        fs.moveEntry(parentFd, basename(staging), namespaceFd, cacheKey);
+        const name = basename(staging);
+        await assertStaged(fs, parentFd, name, workspaceFd);
+        replaceEntry(
+          fs,
+          { parent: parentFd, name },
+          { parent: namespaceFd, name: cacheKey },
+          trashFd,
+        );
         await fs.syncDirectory(namespaceFd);
         // The namespace itself may have been created by this publish.
         const entriesFd = fs.openParent(dirname(namespace));

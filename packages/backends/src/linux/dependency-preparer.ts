@@ -34,6 +34,7 @@ import {
   sweepDependencyFetchContainers,
   unitsListed,
 } from "./fetch-unit.js";
+import { mountedSources } from "./unit-mounts.js";
 import { text } from "./validation.js";
 
 export interface DependencyFetchRequest {
@@ -138,8 +139,12 @@ export class LinuxDependencies {
     this.retention =
       this.owner === undefined
         ? undefined
-        : new LinuxRetention(this.cache, this.owner, options.serviceUid, () =>
-            unitsListed(commands),
+        : new LinuxRetention(
+            this.cache,
+            this.owner,
+            options.serviceUid,
+            () => unitsListed(commands),
+            () => mountedSources(commands),
           );
     this.registry = configuredRegistry(options.registry);
     this.fetcher = options.dependencyFetcher;
@@ -288,6 +293,8 @@ export class LinuxDependencies {
       assertFill();
       await this.fetchUnit?.ready(lifecycle);
       assertFill();
+      await this.cache.assertUsable(tuple);
+      assertFill();
       staging = await this.cache.stage(assertFill);
       assertFill();
       const paths = await stageInputs(staging, inputs, assertFill);
@@ -305,8 +312,11 @@ export class LinuxDependencies {
         assertFill,
       );
       cleanupStage = !result.ok;
+      // The entry is in place, so it is reported even if the lease ended while it was published:
+      // the caller records it before it looks at the lease.
+      if (result.ok) return await this.published(tuple, result);
       assertFill();
-      return result.ok ? await this.published(tuple, result) : result;
+      return result;
     } catch (error) {
       if (error instanceof FetchRemovalUnproven) cleanupStage = false;
       return fillFailure(error, signal, !lease.isCurrent());

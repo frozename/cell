@@ -3,6 +3,8 @@ import type { MutantSet } from "./types.js";
 const BACKEND = "packages/backends/src/linux/backend.ts";
 // #257 moved the eager create and start of #244 here from backend.ts.
 const FIRST_USE = "packages/backends/src/linux/first-use.ts";
+// The settling of a discarded workspace's binding was moved here from backend.ts.
+const SLOT_BINDINGS = "packages/backends/src/linux/workspace-slot-bindings.ts";
 const PROCESS = "packages/backends/src/linux/process.ts";
 const PROBE = "packages/backends/src/linux/probe.ts";
 const EXECUTION = "packages/backends/src/linux/execution.ts";
@@ -140,17 +142,18 @@ export const fix244Backend: MutantSet = {
     },
     {
       id: "244-412",
-      file: BACKEND,
-      find: "      if (removed.removed) await slots.forget(args.leaseId).catch(() => undefined);",
-      replace: "      await slots.forget(args.leaseId).catch(() => undefined);",
+      file: SLOT_BINDINGS,
+      find: "  if (discarded.removed) await slots.forget(leaseId).catch(() => undefined);\n  else if (isMoveUnsettled(discarded.error))",
+      replace:
+        "  await slots.forget(leaseId).catch(() => undefined);\n  if (!discarded.removed && isMoveUnsettled(discarded.error))",
       change: "release the binding of a workspace that could not be removed",
       tests: BACKEND_TESTS,
     },
     {
       id: "244-413",
-      file: BACKEND,
-      find: "      if (removed.removed) await slots.forget(args.leaseId).catch(() => undefined);\n",
-      replace: "",
+      file: SLOT_BINDINGS,
+      find: "  if (discarded.removed) await slots.forget(leaseId).catch(() => undefined);\n  else if (isMoveUnsettled(discarded.error))",
+      replace: "  if (!discarded.removed && isMoveUnsettled(discarded.error))",
       change: "keep the binding of a removed workspace",
       tests: BACKEND_TESTS,
     },

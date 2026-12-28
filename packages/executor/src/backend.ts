@@ -168,6 +168,15 @@ export interface IsolationBackend {
    * rejection means only that retention cannot prune the lease yet.
    */
   proveWorkspaceReclaim?(leaseId: string): Promise<void>;
+  /**
+   * Frees what createWorkspace reserved for an ended lease whose workspace the node never recorded
+   * as owned, because the node stopped in between. Implemented by a backend that reserves a place
+   * apart from the directory, such as a workspace slot. It frees the place only when the workspace
+   * is proven empty and no unit uses it, removes nothing but that empty directory, and rejects
+   * otherwise. Resolves true when the lease holds no place any more, and false when this backend
+   * cannot tell.
+   */
+  reclaimUnusedWorkspace?(leaseId: string): Promise<boolean>;
 }
 
 /**

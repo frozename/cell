@@ -1,4 +1,5 @@
 import type { CacheTuple, DependencyCachePublication } from "@cell/executor";
+import type { Dirent } from "node:fs";
 
 import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -6,12 +7,23 @@ import { dirname, join } from "node:path";
 import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO, type DependencyCache } from "./dependency-cache.js";
 import { missing } from "./dependency-inputs.js";
+import { confinedPath } from "./validation.js";
 
 /** Structurally the node service's collection claim. */
 export type DependencyRemovalClaim = CacheTuple &
   DependencyCachePublication & {
     readonly claimId: string;
     readonly manifestSha256: string;
+  };
+
+type EntryAddress = Pick<CacheTuple, "namespace" | "cacheKey">;
+
+/** Structurally the node service's unrecorded entry. Its size is the one the caps count. */
+export type UnrecordedDependencyEntry = EntryAddress &
+  Pick<DependencyRemovalClaim, "generation" | "manifestSha256"> & {
+    readonly bytes: number;
+    readonly inodes: number;
+    readonly publishedAtS: number;
   };
 
 /** Cache-relative names, such as `trash/<name>` or `staging/<name>`. */
@@ -34,6 +46,14 @@ export interface DependencyResidueSweep {
 export interface LinuxDependencyRetention {
   readonly id: string;
   remove(claim: DependencyRemovalClaim): Promise<"removed" | "unknown">;
+  /**
+   * The entries on disk that `accounted` does not know, for the caller to record. It leaves out an
+   * entry that is being published, is out of use, is mounted in any container or cannot be read,
+   * and finds none when the mounts cannot be listed. It changes nothing.
+   */
+  unrecorded(
+    accounted: (address: EntryAddress) => boolean,
+  ): Promise<readonly UnrecordedDependencyEntry[]>;
   sweep(options: DependencyResidueSweep): Promise<DependencyResidueReport>;
 }
 
@@ -50,6 +70,11 @@ interface UnitsListed {
 type Ownership = "absent" | "ours" | "other" | "uncertain";
 
 const residueName = /^[0-9a-f]{32}$/u;
+const addressPart = /^[0-9a-f]{64}$/u;
+
+function generationOf({ dev, ino }: Generation): string {
+  return `linux-v1:${String(dev)}:${String(ino)}`;
+}
 
 function parseGeneration(value: string): Generation | undefined {
   const match = /^linux-v1:(\d{1,20}):(\d{1,20})$/u.exec(value);
@@ -84,18 +109,24 @@ export class LinuxRetention implements LinuxDependencyRetention {
   private readonly serviceUid: bigint;
 
   private readonly unitsListed: () => Promise<UnitsListed>;
+  private readonly mountedSources: () => Promise<readonly string[]>;
 
-  /** `unitsListed` reports whether any fetch unit or lease unit is listed, in any state. */
+  /**
+   * `unitsListed` reports whether any fetch unit or lease unit is listed, in any state, and
+   * `mountedSources` the host paths mounted in any of them.
+   */
   constructor(
     cache: DependencyCache,
     id: string,
     serviceUid: number,
     unitsListed: () => Promise<UnitsListed>,
+    mountedSources: () => Promise<readonly string[]>,
   ) {
     this.cache = cache;
     this.id = id;
     this.serviceUid = BigInt(serviceUid);
     this.unitsListed = unitsListed;
+    this.mountedSources = mountedSources;
   }
 
   async remove(claim: DependencyRemovalClaim): Promise<"removed" | "unknown"> {
@@ -103,6 +134,7 @@ export class LinuxRetention implements LinuxDependencyRetention {
     if (claim.owner !== this.id || generation === undefined) return "unknown";
     const { manifestSha256 } = claim;
     const entry = await this.cache.entryPath(claim);
+    if (!this.cache.isSettled(entry)) return "unknown";
     const placed = await this.ownership(entry, generation, manifestSha256, false);
     if (placed === "uncertain") return "unknown";
     if (placed === "ours") {
@@ -122,6 +154,71 @@ export class LinuxRetention implements LinuxDependencyRetention {
     await absentAsUndefined(this.cache.syncDirectory(dirname(entry)));
     await this.cache.syncDirectory(trash);
     return "removed";
+  }
+
+  async unrecorded(
+    accounted: (address: EntryAddress) => boolean,
+  ): Promise<readonly UnrecordedDependencyEntry[]> {
+    const unknown = (await this.addresses()).filter((address) => !accounted(address));
+    if (unknown.length === 0) return [];
+    let mounted: readonly string[];
+    try {
+      mounted = await this.mountedSources();
+    } catch {
+      console.error("Dependency entries without a record were left: mounts could not be listed");
+      return [];
+    }
+    const found: UnrecordedDependencyEntry[] = [];
+    for (const address of unknown) {
+      const entry = await this.describe(address, mounted);
+      if (entry !== undefined) found.push(entry);
+    }
+    return found;
+  }
+
+  /** Every address the cache has a directory for. */
+  private async addresses(): Promise<EntryAddress[]> {
+    const { root, entries } = await this.cache.locations();
+    const list = async (path: string): Promise<string[]> =>
+      (
+        await confinedIO<Promise<Dirent[]>, [{ withFileTypes: true }]>(root, path, readdir, {
+          withFileTypes: true,
+        })
+      )
+        .filter((child) => child.isDirectory() && addressPart.test(child.name))
+        .map(({ name }) => name)
+        .sort();
+    const addresses: EntryAddress[] = [];
+    for (const namespace of await list(entries))
+      for (const cacheKey of await list(join(entries, namespace)))
+        addresses.push({ namespace, cacheKey });
+    return addresses;
+  }
+
+  private async describe(
+    address: EntryAddress,
+    mounted: readonly string[],
+  ): Promise<UnrecordedDependencyEntry | undefined> {
+    const path = await this.cache.entryPath(address);
+    if (
+      !this.cache.isSettled(path) ||
+      mounted.some((source) => source === path || confinedPath(source, path))
+    )
+      return undefined;
+    try {
+      const info = await this.cache.identity(path);
+      const manifestSha256 = await this.cache.manifestDigest(path);
+      if (!info.isDirectory() || info.uid !== this.serviceUid || manifestSha256 === undefined)
+        throw new Error("not a published entry");
+      const usage = await this.cache.treeUsage(path);
+      // A rename changes the entry's own times last, so this is when it was published.
+      const publishedAtS = Math.ceil(Number(info.ctimeMs) / 1000);
+      return { ...address, ...usage, manifestSha256, publishedAtS, generation: generationOf(info) };
+    } catch (error) {
+      if (!missing(error))
+        console.error("A dependency entry without a record was left: it could not be read");
+      return undefined;
+    }
   }
 
   async sweep({

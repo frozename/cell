@@ -9,8 +9,8 @@ import type {
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { type BigIntStats, constants, type Dirent, type Stats } from "node:fs";
-import { lstat, mkdir, open, readdir, writeFile } from "node:fs/promises";
-import { dirname, join, parse, relative, resolve } from "node:path";
+import { lstat, mkdir, open, readdir, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, join, parse, relative, resolve } from "node:path";
 
 import type { DependencyCaps, LinuxBackendOptions } from "./types.js";
 
@@ -23,7 +23,11 @@ import {
   treeLimits,
   type TreeUsage,
 } from "./dependency-caps.js";
-import { type DependencyHelperCommands, runDependencyHelper } from "./dependency-helper-process.js";
+import {
+  type DependencyHelperCommands,
+  type DependencyHelperResult,
+  runDependencyHelper,
+} from "./dependency-helper-process.js";
 import { dependencyExit } from "./dependency-helper.js";
 import { missing, patchPath, readChunks, record } from "./dependency-inputs.js";
 import { ManifestUsageReader, usageFile } from "./dependency-manifest.js";
@@ -124,6 +128,15 @@ export class DependencyCache {
   private readonly verified = new Set<string>();
   /** Staging directories of fills this process has not finished with. */
   private readonly live = new Set<string>();
+  /** The staging directories a helper whose end was not proven may still use. */
+  private readonly kept = new Set<string>();
+  /** The entry each running publish is for, by its staging directory. */
+  private readonly publishing = new Map<string, string>();
+  /**
+   * Entries whose state is not known: a helper that changes them may still run, or left a tree
+   * that could not be withdrawn. Only a restart of the process puts them back in use.
+   */
+  private readonly outOfUse = new Set<string>();
   private ready?: Promise<Layout>;
   private readonly namespaces = new NamespaceLocks();
 
@@ -196,6 +209,28 @@ export class DependencyCache {
     return this.live.has(staging);
   }
 
+  /** False while a publish of the entry runs, or once the entry is out of use. */
+  isSettled(entry: string): boolean {
+    return !this.outOfUse.has(entry) && !new Set(this.publishing.values()).has(entry);
+  }
+
+  /** Refuses an entry whose helper may still run. Every other entry stays available. */
+  async assertUsable(t: CacheAddress): Promise<void> {
+    this.refuseOutOfUse(await this.entry(t));
+  }
+
+  private refuseOutOfUse(entry: string): void {
+    if (this.outOfUse.has(entry)) throw new Error("Dependency cache entry is out of use");
+  }
+
+  private takeOutOfUse(entry: string, error: unknown): void {
+    this.outOfUse.add(entry);
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(
+      `Dependency cache entry ${basename(entry)} is out of use until a restart: ${reason}`,
+    );
+  }
+
   async identity(path: string): Promise<BigIntStats> {
     const { root } = await this.layout();
     return await confinedIO<Promise<BigIntStats>, [{ bigint: true }]>(root, path, lstat, {
@@ -257,8 +292,9 @@ export class DependencyCache {
       { withFileTypes: true },
     );
     for (const child of children) {
-      if (child.isDirectory() && /^[0-9a-f]{32}$/u.test(child.name))
-        await this.removeStage(join(staging, child.name));
+      const path = join(staging, child.name);
+      if (child.isDirectory() && /^[0-9a-f]{32}$/u.test(child.name) && !this.isLive(path))
+        await this.removeStage(path);
     }
   }
 
@@ -275,6 +311,7 @@ export class DependencyCache {
       if (error instanceof UnsafeCacheDirectory) return "corrupt";
       throw error;
     }
+    this.refuseOutOfUse(entry);
     const { root } = await this.layout();
     const fast = await this.fastCheck(root, entry, manifestSha256);
     assertOpen();
@@ -376,11 +413,15 @@ export class DependencyCache {
       const sibling = join(namespace, child.name);
       if (sibling === entry) continue;
       if (!child.isDirectory()) throw new Error("Dependency namespace usage unavailable");
-      const usage = (await this.recordedUsage(sibling)) ?? (await this.manifestUsage(sibling));
+      const usage = await this.treeUsage(sibling);
       bytes += usage.bytes;
       inodes += usage.inodes;
     }
     return { bytes, inodes };
+  }
+
+  async treeUsage(entry: string): Promise<TreeUsage> {
+    return (await this.recordedUsage(entry)) ?? (await this.manifestUsage(entry));
   }
 
   /** Undefined for a tree published before usage was recorded. */
@@ -426,12 +467,20 @@ export class DependencyCache {
     const entry = await this.entry(t);
     const { trash } = await this.layout();
     assertOpen();
+    this.refuseOutOfUse(entry);
+    await this.moveToTrash(entry, trash);
+  }
+
+  /** Returns or rejects only once no helper can still move the entry, or with it out of use. */
+  private async moveToTrash(entry: string, trash: string): Promise<void> {
     this.verified.delete(entry);
-    const { code } = await runDependencyHelper(this.commands, "discard", [entry, trash]);
+    const { code, ended } = await runDependencyHelper(this.commands, "discard", [entry, trash]);
+    if (!ended) this.takeOutOfUse(entry, new Error("its discard helper may still run"));
     if (code !== dependencyExit.ok) throw new Error("Dependency cache discard unavailable");
   }
 
   async cleanupStage(staging: string): Promise<void> {
+    if (this.kept.has(staging)) return;
     try {
       await this.removeStage(staging);
     } catch {
@@ -465,6 +514,11 @@ export class DependencyCache {
       throw new Error(`Dependency ${kind} removal failed`);
   }
 
+  /**
+   * Publishes the staged tree. The namespace is held until every process of the helper has ended,
+   * and a failure leaves no entry of this fill behind. When either cannot be proven, the entry is
+   * out of use and the staging directory is kept.
+   */
   async publish(
     t: CacheTuple,
     staging: string,
@@ -476,27 +530,57 @@ export class DependencyCache {
     const entry = await this.entry(t);
     const { trash } = await this.layout();
     assertOpen();
-    this.verified.delete(entry);
-    const result = await this.capped(entry, (limits) =>
-      runDependencyHelper(this.commands, "publish", [staging, dirname(entry), t.cacheKey, trash], {
-        signal,
-        body: { inputs: paths, members, limits },
-      }),
-    );
-    if (signal.aborted)
-      return { ok: false, reason: "aborted", detail: "Dependency fill was aborted" };
-    if (result.code === dependencyExit.quota)
-      return {
-        ok: false,
-        reason: "quota",
-        detail: "Dependency tree exceeds the dependency cache cap",
-      };
-    if (result.code === dependencyExit.invalidTree)
-      return { ok: false, reason: "build_failed", detail: "Invalid prepared dependency tree" };
-    if (result.code !== dependencyExit.ok)
-      return { ok: false, reason: "unavailable", detail: "Dependency publish unavailable" };
-    this.live.delete(staging);
-    return publishResult(result.stdout);
+    this.publishing.set(staging, entry);
+    try {
+      return await this.capped(entry, async (limits) => {
+        this.refuseOutOfUse(entry);
+        this.verified.delete(entry);
+        const staged = await this.identity(staging);
+        const args = [staging, dirname(entry), t.cacheKey, trash];
+        const result = await runDependencyHelper(this.commands, "publish", args, {
+          signal,
+          body: { inputs: paths, members, limits },
+        });
+        const outcome = publishOutcome(result, signal);
+        if (outcome.ok) this.live.delete(staging);
+        else if (result.ended) await this.withdraw(entry, staged, trash);
+        else await this.keepStage(entry, staging);
+        return outcome;
+      });
+    } finally {
+      this.publishing.delete(staging);
+    }
+  }
+
+  /** Moves the tree of a failed publish to trash if it had already reached the entry's place. */
+  private async withdraw(entry: string, staged: BigIntStats, trash: string): Promise<void> {
+    try {
+      const placed = await this.identity(entry).catch((error: unknown) => {
+        if (missing(error)) return undefined;
+        throw error;
+      });
+      if (placed?.ino === staged.ino && placed.dev === staged.dev)
+        await this.moveToTrash(entry, trash);
+    } catch (error) {
+      this.takeOutOfUse(entry, error);
+    }
+  }
+
+  /**
+   * Gives the staging directory another name, so that a helper that still runs finds nothing to
+   * publish. It is kept, whatever its name, because the helper may still use it.
+   */
+  private async keepStage(entry: string, staging: string): Promise<void> {
+    this.takeOutOfUse(entry, new Error("its publish helper may still run"));
+    this.kept.add(staging);
+    const renamed = join(dirname(staging), randomBytes(16).toString("hex"));
+    this.live.add(renamed);
+    try {
+      await confinedIO(dirname(staging), staging, rename, renamed);
+    } catch {
+      // Either the tree is already in the entry's place, or its helper can still put it there.
+      this.live.delete(renamed);
+    }
   }
 
   async viewSources(views: DependencyViews): Promise<
@@ -547,9 +631,34 @@ function unsigned(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function publishResult(stdout: Uint8Array): FillOutcome {
-  const value: unknown = JSON.parse(text(stdout));
-  if (!record(value)) throw new Error("Invalid dependency publish response");
+/** A helper that reported success has published, whether or not its lease ended meanwhile. */
+function publishOutcome(
+  { code, stdout }: DependencyHelperResult,
+  signal: AbortSignal,
+): FillOutcome {
+  const published = code === dependencyExit.ok ? publishResult(stdout) : undefined;
+  if (published !== undefined) return published;
+  if (signal.aborted)
+    return { ok: false, reason: "aborted", detail: "Dependency fill was aborted" };
+  if (code === dependencyExit.quota)
+    return {
+      ok: false,
+      reason: "quota",
+      detail: "Dependency tree exceeds the dependency cache cap",
+    };
+  if (code === dependencyExit.invalidTree)
+    return { ok: false, reason: "build_failed", detail: "Invalid prepared dependency tree" };
+  return { ok: false, reason: "unavailable", detail: "Dependency publish unavailable" };
+}
+
+function publishResult(stdout: Uint8Array): FillOutcome | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text(stdout));
+  } catch {
+    return undefined;
+  }
+  if (!record(value)) return undefined;
   const { manifestSha256, bytes, inodes } = value;
   if (
     typeof manifestSha256 !== "string" ||
@@ -557,7 +666,7 @@ function publishResult(stdout: Uint8Array): FillOutcome {
     !unsigned(bytes) ||
     !unsigned(inodes)
   )
-    throw new Error("Invalid dependency publish response");
+    return undefined;
   return { ok: true, manifestSha256, bytes, inodes };
 }
 

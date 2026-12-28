@@ -250,7 +250,8 @@ async function attemptOrphanRemoval(
   });
 }
 
-async function unitNames(commands: DependencyCommands): Promise<Set<string>> {
+/** The names of every container in the store, in any state. Rejects when the listing fails. */
+export async function unitNames(commands: DependencyCommands): Promise<Set<string>> {
   const listed = await commands.run(
     commands.base(["ps", "--all", "--format", "{{.Names}}"], {
       outputMaxBytes: 1024 * 1024,

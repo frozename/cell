@@ -166,6 +166,7 @@ test.each([
         await writeFile(join(root, "unexpected-rm"), argv.join("\n"));
         throw new Error("must not dispatch rm");
       },
+      runMove: (): Promise<never> => Promise.reject(new Error("must not dispatch")),
       launcher: {
         argv: (): never => {
           throw new Error("unexpected helper");
@@ -213,6 +214,7 @@ test.each([
         dispatched.push(...argv);
         return Promise.reject(new Error("must not dispatch"));
       },
+      runMove: (): Promise<never> => Promise.reject(new Error("must not dispatch")),
       launcher: {
         argv: (kind, action, args): string[] => {
           dispatched.push(kind, action, ...args);
@@ -244,6 +246,7 @@ test("an entry that vanished has no generation", async () => {
     const cache = new DependencyCache(root, join(root, "dependency-cache"), options.serviceUid, {
       base: (argv): CommandRequest => ({ argv, env: {} }),
       run: (): Promise<never> => Promise.reject(new Error("must not dispatch")),
+      runMove: (): Promise<never> => Promise.reject(new Error("must not dispatch")),
       launcher: {
         argv: (): never => {
           throw new Error("unexpected helper");

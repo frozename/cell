@@ -1,9 +1,59 @@
+import { isMoveUnsettled } from "@cell/executor";
 import { basename, dirname, join } from "node:path";
 
-import type { WorkspaceRemovalLayout, WorkspaceTreePosition } from "./workspace-removal.js";
-import type { WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
+import type { SlotProjectQuota, StorageProber } from "./storage-limit.js";
+import type { LinuxBackendOptions } from "./types.js";
+import type { RemovalResult } from "./workspace-discard.js";
+import type {
+  WorkspaceRemoval,
+  WorkspaceRemovalLayout,
+  WorkspaceTreePosition,
+} from "./workspace-removal.js";
 
 import { makeWorkspaceDirectory, realPath } from "./validation.js";
+import { type WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
+
+/** The configured slot pool, or undefined for the plain layout. */
+export function configuredSlots(
+  workspaceRoot: string,
+  config: LinuxBackendOptions["workspaceSlots"],
+  removal: WorkspaceRemoval,
+  stageTimeoutMs: number,
+): WorkspaceSlots | undefined {
+  if (config === undefined) return undefined;
+  return new WorkspaceSlots(workspaceRoot, config, {
+    quarantined: (leaseId): Promise<boolean> => removal.hasQuarantinedTree(leaseId),
+    clearStage: (slot, leaseId): Promise<void> => removal.clearStage(slot, leaseId, stageTimeoutMs),
+  });
+}
+
+/**
+ * Settles the binding a failed direct creation made, once its workspace was discarded. A removal
+ * that failed leaves the tree there and the binding stays with it: a direct createUnit lease has no
+ * GC row that would ever retry the removal, so the binding holds the slot — free() and
+ * workspaceExists refuse it — until an operator clears it by hand.
+ */
+export async function settleDiscardedSlot(
+  slots: WorkspaceSlots,
+  leaseId: string,
+  slot: string,
+  discarded: RemovalResult,
+): Promise<void> {
+  if (discarded.removed) await slots.forget(leaseId).catch(() => undefined);
+  else if (isMoveUnsettled(discarded.error)) slots.takeOutOfUse(slot, discarded.error);
+}
+
+/** The project quota provisioning assigned to the lease's slot; undefined when nothing names it. */
+export async function leaseSlotQuota(
+  slots: WorkspaceSlots | undefined,
+  prober: StorageProber,
+  leaseId: string,
+): Promise<SlotProjectQuota | undefined> {
+  const binding = await slots?.binding(leaseId);
+  const entry = slots?.entries().find((slot) => slot.name === binding?.slot);
+  if (entry?.project === undefined) return undefined;
+  return await prober.slotQuota(entry.directory, entry.project);
+}
 
 interface SlotBindingResult {
   readonly binding: WorkspaceSlotBinding;
@@ -90,6 +140,9 @@ export function workspaceRemovalLayout(
       if (pool === undefined) return undefined;
       return pool.entries().map((entry) => entry.directory);
     },
+    unsettled: (slot, error): void => {
+      slots()?.takeOutOfUse(slot, error);
+    },
   };
 }
 
@@ -110,5 +163,6 @@ export async function slotTreePosition(
   return {
     parent: await realPath(dirname(binding.workspace)),
     tree: basename(binding.workspace),
+    slot: binding.slot,
   };
 }

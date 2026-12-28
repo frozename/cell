@@ -6,7 +6,7 @@ import { SQLiteError } from "bun:sqlite";
 import type { DataPlaneVerbHandlers } from "./data-plane/types.js";
 import type { StoredLease } from "./lease-schema.js";
 import type { LeaseStore } from "./lease-store.js";
-import type { GcCandidate, PurgeCandidate, ReclaimProofCandidate } from "./workspace-gc-store.js";
+import type { GcCandidate, PurgeCandidate, ReclaimCandidate } from "./workspace-gc-store.js";
 
 import { type AdmissionThresholds, isCount, isNonnegative } from "./admission-gates.js";
 import { errors } from "./data-plane/result.js";
@@ -22,6 +22,7 @@ import {
   measureForRemoval,
   type Observers,
 } from "./workspace-gc-shared.js";
+import { collectUnused } from "./workspace-gc-unused.js";
 
 export type { WorkspaceGcDiagnostic } from "./workspace-gc-shared.js";
 
@@ -124,7 +125,7 @@ async function collectRetained(
   return sum;
 }
 
-async function proveReclaim(input: Collection, candidate: ReclaimProofCandidate): Promise<boolean> {
+async function proveReclaim(input: Collection, candidate: ReclaimCandidate): Promise<boolean> {
   const backend = input.resolveBackend(candidate.lease);
   if (backend?.proveWorkspaceReclaim === undefined) return false;
   try {
@@ -138,7 +139,7 @@ async function proveReclaim(input: Collection, candidate: ReclaimProofCandidate)
 
 async function collectReclaimProofs(input: Collection, total: GcResponse): Promise<GcResponse> {
   if (!input.reclaimProofs) return total;
-  let after: ReclaimProofCandidate | undefined;
+  let after: ReclaimCandidate | undefined;
   while (!input.signal.aborted) {
     const candidate = input.store.nextReclaimProof(input.scope, after);
     if (candidate === undefined) break;
@@ -175,6 +176,8 @@ async function collect(
   const quarantined = await collectQuarantined(input, retained);
   const orphans = await collectOrphans(input, quarantined);
   const stale = await collectStaleClaims(input, orphans);
+  // Before the proofs, which a slot binding that stays would fail.
+  await collectUnused(input);
   return await collectReclaimProofs(input, stale);
 }
 

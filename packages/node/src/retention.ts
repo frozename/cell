@@ -6,7 +6,7 @@ import { isPositiveInteger } from "./lease-schema.js";
 import { eventTail } from "./lease-store-reader.js";
 import { immediate } from "./lease-transactions.js";
 import { invalidConfiguration } from "./node-service-error.js";
-import { noInflightMove } from "./workspace-gc-store.js";
+import { noInflightMove } from "./workspace-gc-sql.js";
 import { CREATE_RECLAIM_PROOF_TABLE, workspaceRetentionProof } from "./workspace-reclaim-proof.js";
 
 const DAY_S = 86_400;

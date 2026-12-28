@@ -186,3 +186,13 @@ export function probeStaticInspectionReason(
   if (mountProblem !== undefined) return mountProblem;
   return probeResourceReason(values[0]?.HostConfig, limits);
 }
+
+/** The image of a lease that names none. */
+export function soleImage(images: ReadonlySet<string>): string {
+  const [image] = images;
+  if (images.size !== 1 || image === undefined)
+    throw new Error(
+      "createLease requires an explicit image unless exactly one image is allowlisted",
+    );
+  return image;
+}

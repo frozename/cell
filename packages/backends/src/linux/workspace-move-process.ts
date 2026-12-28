@@ -20,6 +20,7 @@ export type MoveExit =
   | { readonly kind: "stopped" }
   | { readonly kind: "unconfirmed" };
 
+/** `signal` stops the helper as its deadline does, and the end is proven the same way. */
 export type MoveRequest = CommandRequest & { readonly timeoutMs: number };
 export type MoveRunner = (request: MoveRequest) => Promise<MoveExit>;
 
@@ -184,6 +185,7 @@ export async function runMoveProcess(
   host: MoveHost = systemHost,
   bounds: MoveBounds = DEFAULT_BOUNDS,
 ): Promise<MoveExit> {
+  if (request.signal?.aborted === true) return { kind: "stopped" };
   let child: MoveProcess;
   try {
     child = host.spawn(request);
@@ -203,7 +205,11 @@ export async function runMoveProcess(
     () => undefined,
   );
   const deadline = new AbortController();
-  await Promise.race([exited, host.sleep(request.timeoutMs, deadline.signal)]);
+  const wake =
+    request.signal === undefined
+      ? deadline.signal
+      : AbortSignal.any([deadline.signal, request.signal]);
+  await Promise.race([exited, host.sleep(request.timeoutMs, wake)]);
   deadline.abort();
   if (!exit.observed || !groupGone(host, child.pid)) {
     return (await stopGroup(host, child.pid, exit, bounds))
@@ -226,10 +232,19 @@ export async function runMoveProcess(
   };
 }
 
+/** The injected move runner, the one that goes with an injected command runner, or the real one. */
+export function configuredMoveRunner(internals: {
+  readonly run?: (request: CommandRequest) => Promise<CommandResult>;
+  readonly runMove?: MoveRunner;
+}): MoveRunner {
+  if (internals.runMove !== undefined) return internals.runMove;
+  return internals.run === undefined ? runMoveProcess : commandMoveRunner(internals.run);
+}
+
 /**
  * Adapt a plain command runner, which resolves a timeout as soon as it kills
- * the wrapper: it never proves the group is gone, so a timeout or a runner
- * failure is unconfirmed.
+ * the wrapper: it never proves the group is gone, so a timeout, an abort that
+ * ended the wrapper or a runner failure is unconfirmed.
  */
 export function commandMoveRunner(
   run: (request: CommandRequest) => Promise<CommandResult>,
@@ -241,7 +256,8 @@ export function commandMoveRunner(
     } catch {
       return { kind: "unconfirmed" };
     }
-    if (result.timedOut) return { kind: "unconfirmed" };
+    if (result.timedOut || (request.signal?.aborted === true && result.code !== 0))
+      return { kind: "unconfirmed" };
     return {
       kind: "exited",
       code: result.code,

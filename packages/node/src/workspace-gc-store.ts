@@ -12,6 +12,7 @@ import {
   type StoredLease,
 } from "./lease-schema.js";
 import { immediate } from "./lease-transactions.js";
+import { LEGACY_BLOCKER, noInflightMove, UNUSED } from "./workspace-gc-sql.js";
 import { CREATE_RECLAIM_PROOF_TABLE, neverProvisionedLease } from "./workspace-reclaim-proof.js";
 
 export type GcScope = { readonly client: string | null; readonly retainS: number };
@@ -20,29 +21,14 @@ type Receipt =
   | { readonly state: "claimed" }
   | { readonly state: "removing"; readonly usage: WorkspaceTreeUsage };
 export type GcCandidate = Position & { readonly lease: StoredLease; readonly receipt: Receipt };
-export type ReclaimProofCandidate = Position & {
+/** An ended lease the backend may hold artifacts of, although no receipt covers them. */
+export type ReclaimCandidate = Position & {
   readonly lease: StoredLease;
 };
 /** A claimed row and whether its failures have parked it on the slow retry schedule. */
 export type PurgeCandidate = GcCandidate & { readonly stuck: boolean };
 type Claim = PurgeCandidate | "legacy-units-unproven" | undefined;
 
-// A live or incompletely cleaned legacy unit could still mount any direct child. Until
-// those units are gone, no post-migration lease ID proves exclusive ownership either.
-// Rows with a grant snapshot are modern: they start unowned before provisioning and
-// never run a unit in that state, so their provisioning window must not stall GC.
-export const LEGACY_BLOCKER = `EXISTS (
-  SELECT 1 FROM leases AS legacy WHERE legacy.workspaceOwned = 0
-    AND legacy.limits IS NULL
-    AND (legacy.state = 'active' OR legacy.cleanupPending = 1)
-    AND NOT EXISTS (SELECT 1 FROM leases AS adoption WHERE adoption.movedTo = legacy.id)
-)`;
-// A tree whose move helper was never confirmed dead may still be renamed to or
-// from these names. No pass measures, claims or settles them until the move
-// pass clears the marker after its grace period.
-export function noInflightMove(ids: string): string {
-  return `NOT EXISTS (SELECT 1 FROM workspace_move AS m WHERE m.leaseId IN (${ids}))`;
-}
 const ELIGIBLE = `
   l.workspaceOwned = 1 AND l.state IN ('released', 'expired', 'preempted')
   AND l.cleanupPending = 0 AND l.endedAtS <= $now - $retainS
@@ -189,10 +175,36 @@ export class WorkspaceGcStore {
   }
 
   /** The next lease whose terminal tree outcome still lacks a durable all-slot artifact proof. */
-  nextReclaimProof(scope: GcScope, after: Position | undefined): ReclaimProofCandidate | undefined {
+  nextReclaimProof(scope: GcScope, after: Position | undefined): ReclaimCandidate | undefined {
+    return this.nextCandidate(RECLAIM_PROOF, scope, after);
+  }
+
+  /** The next ended lease that never came to own a workspace; a read, never a receipt. */
+  nextUnused(scope: GcScope, after: Position | undefined): ReclaimCandidate | undefined {
+    return this.nextCandidate(UNUSED, scope, after);
+  }
+
+  /** Nothing is left for the lease, so later passes need not ask the backend again. */
+  markUnusedAbsent(id: string, scope: GcScope): void {
+    immediate(this.db, () => {
+      const now = this.clock();
+      const current = this.db
+        .query<Record<string, unknown>, Params>(
+          `SELECT 1 FROM leases AS l WHERE l.id = $id AND ${UNUSED}`,
+        )
+        .get({ ...scope, now, id });
+      if (current !== null) this.db.query<never, Params>(MARK_ABSENT).run({ id, now });
+    });
+  }
+
+  private nextCandidate(
+    eligible: string,
+    scope: GcScope,
+    after: Position | undefined,
+  ): ReclaimCandidate | undefined {
     const row = this.db
       .query<Record<string, unknown>, Params>(
-        `SELECT l.* FROM leases AS l WHERE ${RECLAIM_PROOF}
+        `SELECT l.* FROM leases AS l WHERE ${eligible}
           AND (l.endedAtS, l.id) > ($end, $after)
         ORDER BY l.endedAtS, l.id LIMIT 1`,
       )

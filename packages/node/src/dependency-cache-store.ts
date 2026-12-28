@@ -76,6 +76,7 @@ export class SqliteDependencyCacheStore implements DependencyCacheStore {
   ): void {
     immediate(this.db, () => {
       this.retention.assertWritable(tuple);
+      this.retention.forgetAdopted(tuple);
       this.db.run(
         `INSERT INTO dependency_entries
            (client, namespace, cacheKey, manifestSha256, bytes, inodes, createdAtS, lastUsedAtS)

@@ -24,6 +24,11 @@
 
   Those mutants and 244-104 were run on the rebased change, 244-361 to 244-365 for the first time. The rest of their lists was not: see _Not run again_ below.
 
+- **Fix code moved when storage helpers got a proven end.** Five mutants follow their fix lines, and each was run by itself and killed with confirmation. The rest of their lists was not run again.
+  - 244-412 and 244-413: the settling of a discarded workspace's binding moved from `backend.ts` to `workspace-slot-bindings.ts`. The mutants make the same change there.
+  - 244-514 and 244-515: other lines now follow the lease check before a discard and a publish. The mutants delete the same checks.
+  - 244-510: a publish that completes now reports its entry even when the lease closed meanwhile, so that the entry is recorded. The mutant, which used to delete the lease check after a publish, now puts that check back before the report.
+
 - **Fix code moved before #312.** The round before this one ran against the fix code at `cd69f1af4410ffd801ec637c250b9ac94e2b0a38`. Changes merged since then moved or rewrote fix lines, and 30 mutants no longer matched their file exactly once: `--list` reported them as stale and exited 1. Each now follows its fix line to where it stands and makes the same change to the same guarantee.
   - #272 gave discovery its own budget, so the deadline of the placement write is now set between the last check before the write and the write. 244-104 deletes that check.
   - #280 added the signal verb. Its `signalGroup` repeats the root identity check of `place()`, so the text of 244-022 matched twice, and the mutant now names the check in `place()`. The placement also records its root between the fix lines that 244-106 reorders.
@@ -263,7 +268,7 @@ Each row names a test that the last run of the mutant confirmed as failing for i
 | 244-506                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a discard that outlived its lease is refused                                            |
 | 244-507                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a fill of a released lease does not publish into its successor's prepare                |
 | 244-508                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a fetch that outlived its lease stops and leaves its successor's fetch unit alone       |
-| 244-510                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a fill whose lease closed during its publish is not reported as filled                  |
+| 244-510                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a fill whose lease closed during its publish still names the entry it published         |
 | 244-511                                                | `packages/backends/test/linux/dependency-cache-close.test.ts`   | a stage for a closed lease creates no staging directory                                 |
 | 244-512                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a cache check for a lease closed during its fast check never verifies                   |
 | 244-513                                                | `packages/backends/test/linux/dependency-lease-close.test.ts`   | a verification that outlived its lease is not remembered                                |

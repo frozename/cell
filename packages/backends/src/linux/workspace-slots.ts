@@ -205,8 +205,9 @@ export class WorkspaceSlots {
   /** Slots whose stage last failed to clear, tried after the others that need clearing. */
   private readonly uncleared = new Set<string>();
   /**
-   * Slots whose stage helper was not seen to end, each with why no bind may use it. The helper
-   * could still remove what a new binding stages, so only a restart of the process ends this.
+   * Slots whose stage or workspace helper was not seen to end, each with why no bind may use it.
+   * The helper could still remove what a new binding stages or its workspace, so only a restart of
+   * the process ends this.
    */
   private readonly unsettled = new Map<string, Error>();
 
@@ -625,7 +626,7 @@ export class WorkspaceSlots {
       // lease twice, so that state is not reachable today.
       const alreadyHeld = Object.values(record.holds).includes(leaseId);
       if (!(await this.parkedUnderQuarantine(leaseId)) || alreadyHeld)
-        return { binding: this.layout(existing), created: false };
+        return this.existing(existing);
       record = await this.holdStaleBinding(record, leaseId, existing);
     }
     const layout = await (slot === undefined
@@ -635,6 +636,12 @@ export class WorkspaceSlots {
     record.bindings[leaseId] = layout.slot;
     await this.write(record);
     return { binding: layout, created: true };
+  }
+
+  /** The binding a lease already has, unless a helper may still change that slot's workspace. */
+  private existing(slot: string): Allocation {
+    this.assertInUse(slot);
+    return { binding: this.layout(slot), created: false };
   }
 
   /** Does outside the queue what the bind needs, then takes its next turn. */
@@ -722,6 +729,25 @@ export class WorkspaceSlots {
     }
     this.uncleared.delete(slot);
     return undefined;
+  }
+
+  /**
+   * Keeps a slot from every later binding, because a helper that removes or moves its workspace may
+   * still run. A later removal that succeeds does not show that this helper has ended, so only a
+   * restart of the process puts the slot back in use.
+   */
+  takeOutOfUse(slot: string, cause: Error): void {
+    const failure = new Error(
+      "workspace slot is out of use because its workspace helper may still run",
+      { cause },
+    );
+    if (!this.unsettled.has(slot)) this.unsettled.set(slot, failure);
+    console.error(`Workspace slot ${slot} skipped: ${failure.message}`);
+  }
+
+  private assertInUse(slot: string): void {
+    const failure = this.unsettled.get(slot);
+    if (failure !== undefined) throw failure;
   }
 
   /** False when something is left at the stage's name. */
@@ -830,6 +856,7 @@ export class WorkspaceSlots {
         throw new Error("donor workspace slot is held by a quarantined tree");
       if (Object.values(record.holds).includes(donorId))
         throw new Error("donor lease has a quarantined tree");
+      this.assertInUse(slot);
       const layout = this.layout(slot);
       if (!(await this.workspaceExists(layout.workspace)))
         throw new Error("donor workspace directory is missing");
@@ -879,6 +906,32 @@ export class WorkspaceSlots {
       for (const [id, slot] of Object.entries(record.bindings))
         if (id !== leaseId) bindings[id] = slot;
       await this.write({ bindings, holds: record.holds, holdsPresent: record.holdsPresent });
+    });
+  }
+
+  /**
+   * Drops the binding of a lease that never used its workspace, together with the empty directory.
+   * Removing the directory is itself the proof that it was empty, so anything written there keeps
+   * both, as a tree of this lease under quarantine does. An interrupted call can be repeated.
+   */
+  async releaseUnused(leaseId: string): Promise<void> {
+    if (!isSafeId(leaseId)) throw new Error("invalid lease id");
+    await this.inOrder([leaseId], async (): Promise<void> => {
+      const record = await this.read();
+      if (
+        Object.values(record.holds).includes(leaseId) ||
+        (await this.parkedUnderQuarantine(leaseId))
+      )
+        throw new Error("lease has a quarantined tree");
+      const { [leaseId]: slot, ...bindings } = record.bindings;
+      if (slot === undefined) return;
+      try {
+        await confinedIO<Promise<void>, []>(this.root, this.layout(slot).workspace, rmdir);
+      } catch (error) {
+        if (!isMissing(error))
+          throw new Error("workspace of an unused slot is not empty", { cause: error });
+      }
+      await this.write({ ...record, bindings });
     });
   }
 
