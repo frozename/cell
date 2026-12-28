@@ -6,11 +6,11 @@ The versioned sandbox contract: the zod schemas, constants and pure helpers that
 
 ## Stability
 
-Pre-alpha. The package is private and versioned `0.0.0`. The sandbox v1 contract is a draft until its schemas and conformance suites are published; before publication it may be revised without a `CONTRACT_VERSION` bump. After publication, any change to a verb, field, exit code, refusal reason or event shape is a new contract version (see `docs/contracts/README.md`). Everything reachable from the entry point below is public; everything else under `src/` is internal.
+Pre-alpha. The package is private and versioned `0.0.0`. The sandbox v1 contract is a draft until its schemas and conformance suites are published; before publication it may be revised without a `CONTRACT_VERSION` bump. After publication, any change to a verb, field, exit code, refusal reason or event shape is a new contract version (see `docs/contracts/README.md`). Everything reachable from the entry points below is public; everything else under `src/` is internal.
 
 ## Entry points
 
-The only entry point is `@cell/contract` (`src/index.ts`). It exports runtime values in these groups:
+The main entry point is `@cell/contract` (`src/index.ts`). It exports runtime values in these groups:
 
 - **Version and flavours.** `CONTRACT_VERSION`, `isContractVersion`, `FLAVOURS`, `isFlavour`, `MAX_TRANSFER_BYTES`.
 - **Data-plane protocol.** `DATA_PLANE_PROTOCOL`, the protocol number a node reports in its `hello` response.
@@ -18,11 +18,16 @@ The only entry point is `@cell/contract` (`src/index.ts`). It exports runtime va
 - **Markers and trailer.** `formatTimeoutMarker`, `formatDeferMarker`, `neutralizeChildLine`, `neutralizeChildText`, `parseMarkers`, `outputLines`, `finalLineStart`, `protocolStart`, `encodeRcTrailer`, `parseRcTrailer`.
 - **Schemas.** Control-plane, data-plane, error, export, node-service, claim, kind, class and verb schemas, named `*Schema`, with the helpers that go with them (`encodeDataPlaneError`, `decodeDataPlaneError`, `decodeExecToken`, `replaySandboxEvents`, `hasNoCredentialContent`, `hasNoCredentialContentPaced`, `isDeniedFileBasename`, and similar).
 
+A second entry point, `@cell/contract/untrusted` (`src/untrusted/index.ts`), gives bounded work for untrusted text:
+
+- **Tables.** `KeyedMap` and `KeyedSet` stand in for `Map` and `Set` where the keys come from outside. They keep the order of insertion. A table is packed when it fills up or when most of its entries have been removed. Compare two of them by their entries (`[...map]`): an equality helper sees no own properties on either.
+- **JSON.** `JsonReader` reads JSON in steps of a given size, within limits on values and nesting, and reports repeated names. Names that are compared count again towards the size of a step, so reading can take more steps than the text alone needs. Property names come from a list the caller gives; any other becomes `unknownName`, and the objects of names listed as `maps` come as `JsonEntries`. `decodeJsonString` decodes one string token.
+
 Types are exported alongside the values and are erased at runtime.
 
 ## Export lock
 
-`test/entry-exports.test.ts` imports the entry point as a namespace and compares its runtime keys with a literal list. Adding, renaming or removing an export fails that test until the list is updated in the same change.
+`test/entry-exports.test.ts` imports the entry point as a namespace and compares its runtime keys with a literal list. Adding, renaming or removing an export fails that test until the list is updated in the same change. `test/untrusted-exports.test.ts` does the same for `@cell/contract/untrusted`.
 
 ## Exit-table pin
 
