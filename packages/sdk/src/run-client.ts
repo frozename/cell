@@ -7,7 +7,7 @@ import {
   formatTimeoutMarker,
   HelloRequestSchema,
   type LeaseOutcome,
-  neutralizeChildLine,
+  neutralizeChildText,
   PrepareRequestSchema,
   type PrepareResponse,
   PrepareResponseSchema,
@@ -54,25 +54,26 @@ type OutputCapture = {
   readonly outcome: (rc: number, deferReason: DeferReason | undefined) => RunClientOutcome;
 };
 
-function utf8Unit(text: string, index: number): { readonly bytes: number; readonly units: number } {
+/** The UTF-8 length of the character at `index`; 4 also means that it takes two UTF-16 units. */
+function utf8Length(text: string, index: number): 1 | 2 | 3 | 4 {
   const code = text.charCodeAt(index);
-  if (code <= 0x7f) return { bytes: 1, units: 1 };
-  if (code <= 0x7ff) return { bytes: 2, units: 1 };
+  if (code <= 0x7f) return 1;
+  if (code <= 0x7ff) return 2;
   if (code >= 0xd800 && code <= 0xdbff) {
     const next = text.charCodeAt(index + 1);
-    if (next >= 0xdc00 && next <= 0xdfff) return { bytes: 4, units: 2 };
+    if (next >= 0xdc00 && next <= 0xdfff) return 4;
   }
-  return { bytes: 3, units: 1 };
+  return 3;
 }
 
 function utf8Prefix(text: string, limit: number): Utf8Prefix {
   let bytes = 0;
   let index = 0;
   while (index < text.length) {
-    const unit = utf8Unit(text, index);
-    if (bytes + unit.bytes > limit) break;
-    bytes += unit.bytes;
-    index += unit.units;
+    const length = utf8Length(text, index);
+    if (bytes + length > limit) break;
+    bytes += length;
+    index += length === 4 ? 2 : 1;
   }
   return { text: text.slice(0, index), bytes };
 }
@@ -121,8 +122,7 @@ function captureOutputWrites(deps: RunClientDependencies): OutputCapture {
 
 /** Sanitize first: stripping a sequence can expose a marker prefix at the start of a line. */
 function neutralizeOutput(text: string): string {
-  const clean = createTerminalSanitizer().write(text);
-  return clean.split("\n").map(neutralizeChildLine).join("\n");
+  return neutralizeChildText(createTerminalSanitizer().write(text));
 }
 
 function markerSuffix(emittedStderr: string, marker: string): string {

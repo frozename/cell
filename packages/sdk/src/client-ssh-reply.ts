@@ -1,6 +1,7 @@
 import {
   decodeDataPlaneError,
   type ExecRequest,
+  finalLineStart,
   formatTimeoutMarker,
   parseRcTrailer,
 } from "@cell/contract";
@@ -12,6 +13,9 @@ import { isNodeTimeout } from "./exit.js";
 import { decodeWireJson } from "./json.js";
 
 const outputLimit = "@@SANDBOX-OUTPUT-LIMIT@@";
+// Column 0 is a position not preceded by a character other than LF; the `m` flag would add other
+// line ends. The backslash is the one the node put before a child line that starts like a protocol line or with a backslash.
+const childEscape = /(?<![^\n])\\(?=\\|@@SANDBOX-|sandbox-exec: )/g;
 const childText = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export type SshReply = {
@@ -21,20 +25,11 @@ export type SshReply = {
   readonly sent: boolean;
 };
 
-function unescapeChild(line: string): string {
-  if (
-    line.startsWith("\\\\") ||
-    line.startsWith("\\@@SANDBOX-") ||
-    line.startsWith("\\sandbox-exec: ")
-  ) {
-    return line.slice(1);
-  }
-  return line;
-}
-
-function childStderr(lines: string[]): string {
-  if (lines.at(-1) === outputLimit) lines.pop();
-  return lines.length === 0 ? "" : lines.map(unescapeChild).join("\n") + "\n";
+/** Decode the lines before the final protocol lines; the text is empty or ends with LF. */
+function childStderr(lines: string): string {
+  const start = finalLineStart(lines);
+  const child = lines.slice(start) === `${outputLimit}\n` ? lines.slice(0, start) : lines;
+  return child.replaceAll(childEscape, "");
 }
 
 function readError(reply: SshReply, stderr: string, executing: boolean): void {
@@ -43,7 +38,7 @@ function readError(reply: SshReply, stderr: string, executing: boolean): void {
   }
   const error = decodeDataPlaneError(stderr, reply.rc);
   if (error === undefined) return;
-  const lines = stderr.split("\n").slice(0, -2);
+  const lines = stderr.slice(0, finalLineStart(stderr));
   if (!executing && (reply.stdout.length !== 0 || lines.length !== 0)) {
     throw new DeferError("transport");
   }
@@ -117,8 +112,8 @@ export type ExecReply = Awaited<
 export function execReply(reply: SshReply, request: ExecRequest): ExecReply {
   const stderr = childText.decode(reply.stderr);
   readError(reply, stderr, true);
-  const lines = stderr.split("\n");
-  const status = parseRcTrailer(lines.slice(-2).join("\n"));
+  const trailer = finalLineStart(stderr);
+  const status = parseRcTrailer(stderr.slice(trailer));
   const timing = isNodeTimeout(reply.rc, stderr, request.args.argv, request.args.timeoutS);
   if (
     !reply.sent ||
@@ -131,7 +126,8 @@ export function execReply(reply: SshReply, request: ExecRequest): ExecReply {
   }
   const timedOut = timing.kind === "timeout";
   if (timedOut && !exactTimeout(reply.stderr, request)) throw new DeferError("transport");
-  const child = lines.slice(0, timedOut ? -3 : -2);
+  const beforeTrailer = stderr.slice(0, trailer);
+  const child = timedOut ? beforeTrailer.slice(0, finalLineStart(beforeTrailer)) : beforeTrailer;
   return {
     rc: reply.rc,
     timedOut,

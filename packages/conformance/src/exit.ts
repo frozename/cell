@@ -123,7 +123,57 @@ function checkTimeoutFrames(candidate: CandidateAdapter): ConformanceViolation[]
   return violations;
 }
 
-/** Replay the contract exit table and data-plane completion frames against an adapter. */
+// Section 4.4: a line starts at the beginning of the text or after LF.
+const lineStarts = [
+  ["start", ""],
+  ["lf", "output\n"],
+] as const;
+// Line terminators to other tools, JavaScript's multiline patterns among them, but not to the contract.
+const midLine = [
+  ["cr", "output\r"],
+  ["line-separator", "output\u2028"],
+  ["paragraph-separator", "output\u2029"],
+] as const;
+
+/** A marker counts at the start of a line and nowhere else, whichever character precedes it. */
+function checkLineStarts(candidate: CandidateAdapter): ConformanceViolation[] {
+  const markers = [
+    ["timeout", 124, "sandbox-exec: bun timed out after 5s\n", { ran: true, timedOut: true }],
+    [
+      "legacy-timeout",
+      124,
+      "testhost-exec: bun timed out after 5s\n",
+      { ran: true, timedOut: true },
+    ],
+    ["defer", 75, "llamactl sandbox: DEFER ssh\n", { ran: false, reason: "defer:ssh" }],
+    ["legacy-defer", 75, "testhost-run: DEFER ssh\n", { ran: false, reason: "defer:ssh" }],
+    [
+      "legacy-lock",
+      75,
+      "testhost-run: heavy-job lock /x not acquired within 1s\n",
+      { ran: false, reason: "lock_not_acquired" },
+    ],
+  ] as const;
+  const violations: ConformanceViolation[] = [];
+  const expectVerdict = (check: string, rc: number, text: string, expected: Verdict): void => {
+    const actual = candidate.interpret(rc, text, "test");
+    if (!equalVerdict(actual, expected))
+      violations.push({
+        check,
+        detail: `expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`,
+      });
+  };
+  for (const [name, rc, marker, counted] of markers) {
+    const ignored: Verdict = { ran: false, reason: rc === 75 ? "not_run" : "unexpected_exit:124" };
+    for (const [place, before] of lineStarts)
+      expectVerdict(`line-start.${place}.${name}`, rc, before + marker, counted);
+    for (const [place, before] of midLine)
+      expectVerdict(`line-start.${place}.${name}`, rc, before + marker, ignored);
+  }
+  return violations;
+}
+
+/** Replay the contract exit table, the line-start rule and data-plane completion frames against an adapter. */
 export function checkExitTable(candidate: CandidateAdapter): readonly ConformanceViolation[] {
   const violations: ConformanceViolation[] = [];
   for (const row of EXIT_TABLE as readonly ExitRow[]) {
@@ -141,5 +191,5 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
         detail: `expected ${JSON.stringify(row.penumbra_verdict)}, received ${JSON.stringify(actual)}`,
       });
   }
-  return [...violations, ...checkTimeoutFrames(candidate)];
+  return [...violations, ...checkLineStarts(candidate), ...checkTimeoutFrames(candidate)];
 }

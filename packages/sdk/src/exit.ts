@@ -1,4 +1,11 @@
-import { formatTimeoutMarker, parseMarkers, parseRcTrailer } from "@cell/contract";
+import {
+  finalLineStart,
+  formatTimeoutMarker,
+  outputLines,
+  parseMarkers,
+  parseRcTrailer,
+  protocolStart,
+} from "@cell/contract";
 
 export type CheckClass = "test" | "typecheck" | "lint" | "build";
 export type Verdict =
@@ -27,6 +34,24 @@ export type NodeTimeoutResult =
   | { readonly kind: "not-timeout" }
   | { readonly kind: "transport-error"; readonly reason: string };
 
+type ProtocolScan = { readonly candidates: number; readonly last: string };
+
+/** Undefined when a protocol line other than one output-limit line, in its place, precedes the trailer. */
+function scanProtocol(text: string): ProtocolScan | undefined {
+  let candidates = 0;
+  let last = "";
+  let afterLimit: number | undefined;
+  for (const line of outputLines(text)) {
+    last = line;
+    if (afterLimit !== undefined) afterLimit += 1;
+    if (line.startsWith("sandbox-exec: ")) candidates += 1;
+    if (!line.startsWith("@@SANDBOX-")) continue;
+    if (afterLimit !== undefined || line !== "@@SANDBOX-OUTPUT-LIMIT@@") return undefined;
+    afterLimit = 0;
+  }
+  return afterLimit === undefined || afterLimit === candidates ? { candidates, last } : undefined;
+}
+
 /** Validate protocol framing and the node's timeout line. */
 export function isNodeTimeout(
   rc: number,
@@ -34,24 +59,20 @@ export function isNodeTimeout(
   argv: readonly [string, ...string[]],
   seconds: number,
 ): NodeTimeoutResult {
-  const lines = stderr.split("\n");
-  const trailer = parseRcTrailer(lines.slice(-2).join("\n"));
+  const end = finalLineStart(stderr);
+  const trailer = parseRcTrailer(stderr.slice(end));
   if (trailer?.rc !== rc) {
     return { kind: "transport-error", reason: "invalid RC trailer" };
   }
-  const body = lines.slice(0, -2);
-  const candidates = body.filter((line) => line.startsWith("sandbox-exec: "));
-  const protocol = body.filter((line) => line.startsWith("@@SANDBOX-"));
-  if (
-    protocol.some((line) => line !== "@@SANDBOX-OUTPUT-LIMIT@@") ||
-    protocol.length > 1 ||
-    (protocol.length === 1 &&
-      body.indexOf(protocol[0] ?? "") !== body.length - candidates.length - 1)
-  ) {
+  const before = stderr.slice(0, end);
+  const protocol = before.slice(protocolStart(before));
+  if (protocol === "") return { kind: "not-timeout" };
+  const body = scanProtocol(protocol.slice(0, -1));
+  if (body === undefined) {
     return { kind: "transport-error", reason: "invalid protocol line ordering" };
   }
-  if (candidates.length === 0) return { kind: "not-timeout" };
-  if (candidates.length !== 1 || body.at(-1) !== formatTimeoutMarker(argv, seconds) || rc !== 124) {
+  if (body.candidates === 0) return { kind: "not-timeout" };
+  if (body.candidates !== 1 || body.last !== formatTimeoutMarker(argv, seconds) || rc !== 124) {
     return { kind: "transport-error", reason: "invalid timeout marker" };
   }
   return { kind: "timeout" };
@@ -90,14 +111,22 @@ function legacyFailure(stderr: string): string | undefined {
   return undefined;
 }
 
+function firstLineMatch(text: string, pattern: RegExp): RegExpExecArray | undefined {
+  for (const line of outputLines(text)) {
+    const match = pattern.exec(line);
+    if (match !== null) return match;
+  }
+  return undefined;
+}
+
 /** Interpret CLI stderr and exit code; an omitted class uses the union of documented codes. */
 function interpretDefer(stderr: string): Verdict {
   const rc = 75;
   const { marker } = parseMarkers(stderr, rc);
   if (marker?.kind === "defer") return { ran: false, reason: `defer:${marker.reason}` };
-  const legacy = /^testhost-run: DEFER (.+)$/m.exec(stderr);
+  const legacy = firstLineMatch(stderr, /^testhost-run: DEFER (.+)\r?$/);
   if (legacy?.[1] !== undefined) return { ran: false, reason: `defer:${legacy[1].trim()}` };
-  if (/^testhost-run: heavy-job lock .* not acquired within /m.test(stderr))
+  if (firstLineMatch(stderr, /^testhost-run: heavy-job lock .* not acquired within /) !== undefined)
     return { ran: false, reason: "lock_not_acquired" };
   return { ran: false, reason: "not_run" };
 }
@@ -108,7 +137,7 @@ export function interpretExit(rc: number, stderr: string, checkClass?: CheckClas
   if (
     rc === 124 &&
     (parseMarkers(stderr, rc).marker?.kind === "timeout" ||
-      /^testhost-exec: .+ timed out after [1-9][0-9]*s$/m.test(stderr))
+      firstLineMatch(stderr, /^testhost-exec: .+ timed out after [1-9][0-9]*s\r?$/) !== undefined)
   )
     return { ran: true, timedOut: true };
   if (rc === 127 && stderr === "") return { ran: false, reason: "spawn_failed" };

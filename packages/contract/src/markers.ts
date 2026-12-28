@@ -1,5 +1,6 @@
+import { outputLines } from "./output-lines.js";
 import { type DeferReason, DeferReasonSchema } from "./schemas/index.js";
-import { hasCliPrefix } from "./schemas/text.js";
+import { cliPrefixes, hasCliPrefix } from "./schemas/text.js";
 
 const BUN_COMMANDS = new Set(
   "a add audit auth build bun c check ci cloud completions config create dedupe deploy discord exec fuzzilli getcompletes help i info init install link list login logout outdated patch patch-commit pm prune publish r remove repl rm run test uninstall unlink up update upgrade use whoami why x".split(
@@ -50,6 +51,14 @@ export function neutralizeChildLine(line: string): string {
   return hasCliPrefix(line) ? ` ${line}` : line;
 }
 
+/** The text with `neutralizeChildLine` applied to each line, without a list of the lines. */
+export function neutralizeChildText(text: string): string {
+  return cliPrefixes.reduce(
+    (result, prefix) => result.replaceAll(`\n${prefix}`, `\n ${prefix}`),
+    neutralizeChildLine(text),
+  );
+}
+
 export function formatDeferMarker(reason: DeferReason): string {
   return `llamactl sandbox: DEFER ${DeferReasonSchema.parse(reason)}`;
 }
@@ -62,7 +71,7 @@ export function parseMarkers(
 ): { marker: Marker | null; cacheHit: boolean | undefined } {
   let marker: Marker | null = null;
   let cacheHit: boolean | undefined;
-  for (const line of stderr.split("\n")) {
+  for (const line of outputLines(stderr)) {
     marker ??= parseResultMarker(line, rc);
     if (cacheHit === undefined) {
       const value = /^llamactl sandbox: CACHE_HIT ([01])\r?$/.exec(line)?.[1];

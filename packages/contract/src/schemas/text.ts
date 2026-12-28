@@ -1,9 +1,14 @@
 import { z } from "zod";
 
+export const cliPrefixes = [
+  "llamactl sandbox: ",
+  "sandbox-exec: ",
+  "testhost-run: ",
+  "testhost-exec: ",
+] as const;
+
 export function hasCliPrefix(value: string): boolean {
-  return ["llamactl sandbox: ", "sandbox-exec: ", "testhost-run: ", "testhost-exec: "].some(
-    (prefix) => value.startsWith(prefix),
-  );
+  return cliPrefixes.some((prefix) => value.startsWith(prefix));
 }
 
 function isMarkerSafeAscii(value: string): boolean {
