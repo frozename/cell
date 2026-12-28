@@ -126,6 +126,37 @@ test("replays every exit-table row against the reference", () => {
   expect(checkExitTable(reference)).toEqual([]);
 });
 
+const midLineChecks = ["timeout", "legacy-timeout", "defer", "legacy-defer", "legacy-lock"].flatMap(
+  (marker) =>
+    ["cr", "line-separator", "paragraph-separator"].map((place) => `line-start.${place}.${marker}`),
+);
+
+// Kills: dropping a line-start case for a character that ends a line elsewhere but not in the contract.
+test("reports an adapter that starts a line after CR, U+2028 or U+2029", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    interpret: (rc, stderr, checkClass) =>
+      interpretExit(rc, stderr.replaceAll(/[\r\u2028\u2029]/g, "\n"), checkClass),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual(midLineChecks);
+});
+
+// Kills: dropping the LF cases, which would let an adapter read a marker on the first line only.
+test("reports an adapter that finds a marker only at the start of the text", () => {
+  const candidate: CandidateAdapter = {
+    ...reference,
+    interpret: (rc, stderr, checkClass) =>
+      interpretExit(rc, stderr.replace(/^output\n/, "output "), checkClass),
+  };
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "line-start.lf.timeout",
+    "line-start.lf.legacy-timeout",
+    "line-start.lf.defer",
+    "line-start.lf.legacy-defer",
+    "line-start.lf.legacy-lock",
+  ]);
+});
+
 // Kills: changing the trailer bytes, dropping a resource field, or failing to decode a corpus exit code.
 test("round-trips an RC trailer for every exit-table row", () => {
   for (const row of EXIT_TABLE) {

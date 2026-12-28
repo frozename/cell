@@ -15,6 +15,8 @@ export type RcTrailer = {
   readonly phases?: ExecPhaseTimings;
 };
 
+// Each split stops one field after the longest valid list, so many separators make no long list.
+const maxFields = 6;
 const prefix = "@@SANDBOX-RC";
 const suffix = "@@\n";
 const seconds = new Intl.NumberFormat("en-US", { useGrouping: false, maximumFractionDigits: 3 });
@@ -40,7 +42,7 @@ export function encodeRcTrailer({ rc, secs, cpuS, peakRssKiB, phases }: RcTraile
 }
 
 function validSeconds(value: string): boolean {
-  const parts = value.split(".");
+  const parts = value.split(".", 3);
   return (
     parts.length <= 2 &&
     uint.test(parts[0] ?? "") &&
@@ -52,8 +54,8 @@ function validSeconds(value: string): boolean {
 function parsePhases(field: string): ExecPhaseTimings | undefined {
   const phases: Partial<Record<ExecPhase, number>> = {};
   let next = 0;
-  for (const item of field.split(",")) {
-    const [name, value = "", ...rest] = item.split("=");
+  for (const item of field.split(",", EXEC_PHASES.length + 1)) {
+    const [name, value = "", ...rest] = item.split("=", 3);
     const index = EXEC_PHASES.findIndex((phase, at) => at >= next && phase === name);
     const phase = EXEC_PHASES[index];
     if (phase === undefined || rest.length > 0 || !validSeconds(value)) return undefined;
@@ -65,7 +67,9 @@ function parsePhases(field: string): ExecPhaseTimings | undefined {
 
 /** Parse one complete trailer; surrounding stderr and the transport exit are checked by callers. */
 export function parseRcTrailer(line: string): RcTrailer | undefined {
-  const parts = line.endsWith(suffix) ? line.slice(0, -suffix.length).split(" ") : [];
+  const parts = line.endsWith(suffix)
+    ? line.slice(0, -suffix.length).split(" ", maxFields + 1)
+    : [];
   const [marker, code = "", elapsed = "", cpu = "", peak = "", timings] = parts;
   const phases = timings === undefined ? undefined : parsePhases(timings);
   if (

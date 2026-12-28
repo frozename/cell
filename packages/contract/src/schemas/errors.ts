@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { finalLineStart, protocolStart } from "../output-lines.js";
 import { hasNoCredentialContent } from "./credential-policy.js";
 import { DisplayText, hasCliPrefix } from "./text.js";
 
@@ -64,19 +65,18 @@ export function encodeDataPlaneError(error: DataPlaneError): { line: string; ssh
   return { line: `@@SANDBOX-ERR ${code} ${message}@@\n`, sshExit };
 }
 
-function validErrorPrefix(lines: readonly string[]): boolean {
-  return lines.every((line, index) => {
-    if (line === "@@SANDBOX-OUTPUT-LIMIT@@") return index === lines.length - 1;
-    return !line.startsWith("@@SANDBOX-") && !line.startsWith("sandbox-exec: ");
-  });
+/** The only protocol line allowed before the error is one output-limit line directly before it. */
+function validErrorPrefix(text: string): boolean {
+  const protocol = text.slice(protocolStart(text));
+  return protocol === "" || protocol === "@@SANDBOX-OUTPUT-LIMIT@@\n";
 }
 
 /** Decode an authoritative SSH ERR, leaving invalid or contradictory replies to transport handling. */
 export function decodeDataPlaneError(stderr: string, sshExit: number): DataPlaneError | undefined {
   if (!stderr.endsWith("\n")) return undefined;
-  const lines = stderr.slice(0, -1).split("\n");
-  const final = /^@@SANDBOX-ERR ([a-z_]+) ([ -~]{1,256})@@$/.exec(lines.pop() ?? "");
-  if (final === null || !validErrorPrefix(lines)) return undefined;
+  const start = finalLineStart(stderr);
+  const final = /^@@SANDBOX-ERR ([a-z_]+) ([ -~]{1,256})@@$/.exec(stderr.slice(start, -1));
+  if (final === null || !validErrorPrefix(stderr.slice(0, start))) return undefined;
   const decoded = DataPlaneErrorSchema.safeParse({ code: final[1], sshExit, message: final[2] });
   return decoded.success ? decoded.data : undefined;
 }

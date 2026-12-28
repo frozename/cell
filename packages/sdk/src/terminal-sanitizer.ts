@@ -1,3 +1,5 @@
+import { TextCollector } from "./text-collector.js";
+
 /**
  * Streaming filter for text that sandboxed code wrote and the embedder will print to a terminal.
  *
@@ -38,35 +40,34 @@ function isPlain(code: number): boolean {
 
 class SequenceFilter implements TerminalSanitizer {
   private state: State = "ground";
-  private parameters = "";
+  private readonly parameters = new Uint8Array(MAX_SGR_PARAMETERS);
+  private parameterCount = 0;
+  private readonly output = new TextCollector();
 
   write(chunk: string): string {
-    let out = "";
     let index = 0;
     while (index < chunk.length) {
       if (this.state === "ground") {
         const start = index;
         while (index < chunk.length && isPlain(chunk.charCodeAt(index))) index += 1;
-        out += chunk.slice(start, index);
+        this.output.run(chunk, start, index);
         if (index === chunk.length) break;
       }
-      out += this.feed(chunk.charCodeAt(index));
+      const code = chunk.charCodeAt(index);
+      while (!this.step(code)) {
+        // The character ended a sequence and is read again from the new state.
+      }
       index += 1;
     }
-    return out;
+    return this.output.take();
   }
 
-  private feed(code: number): string {
-    let result = this.step(code);
-    while (result === null) result = this.step(code);
-    return result;
-  }
-
-  /** Null means the character ended the sequence and must be read again from the new state. */
-  private step(code: number): string | null {
+  /** False means the character ended the sequence and must be read again from the new state. */
+  private step(code: number): boolean {
     switch (this.state) {
       case "ground":
-        return this.ground(code);
+        this.ground(code);
+        return true;
       case "esc":
         return this.escape(code);
       case "esc-intermediate":
@@ -76,80 +77,87 @@ class SequenceFilter implements TerminalSanitizer {
       case "csi-discard":
         return this.csiDiscard(code);
       case "string":
-        return this.string(code);
+        this.string(code);
+        return true;
       case "string-esc":
         return this.stringEscape(code);
     }
   }
 
-  private ground(code: number): string {
+  private ground(code: number): void {
     if (code === ESC) this.state = "esc";
     else if (code === 0x9b) this.enterCsi();
     else if (C1_STRING_INTRODUCERS.has(code)) this.state = "string";
-    else if (!between(code, 0x80, 0x9f)) return String.fromCharCode(code);
-    return "";
+    else if (!between(code, 0x80, 0x9f)) this.output.unit(code);
   }
 
   private enterCsi(): void {
     this.state = "csi";
-    this.parameters = "";
+    this.parameterCount = 0;
   }
 
-  private escape(code: number): string | null {
+  private escape(code: number): boolean {
     if (code === 0x5b) this.enterCsi();
     else if (STRING_INTRODUCERS.has(code)) this.state = "string";
-    else if (code === ESC) return "";
     else if (between(code, 0x20, 0x2f)) this.state = "esc-intermediate";
-    else {
+    else if (code !== ESC) {
       this.state = "ground";
-      return between(code, 0x30, 0x7e) ? "" : null;
+      return between(code, 0x30, 0x7e);
     }
-    return "";
+    return true;
   }
 
-  private escapeIntermediate(code: number): string | null {
-    if (between(code, 0x20, 0x2f)) return "";
+  private escapeIntermediate(code: number): boolean {
+    if (between(code, 0x20, 0x2f)) return true;
     this.state = "ground";
-    return between(code, 0x30, 0x7e) ? "" : null;
+    return between(code, 0x30, 0x7e);
   }
 
-  private csi(code: number): string | null {
-    if (between(code, 0x30, 0x3b)) {
-      this.parameters += String.fromCharCode(code);
-      if (this.parameters.length > MAX_SGR_PARAMETERS) this.state = "csi-discard";
-      return "";
+  private csi(code: number): boolean {
+    if (between(code, 0x30, 0x3b) && this.parameterCount < MAX_SGR_PARAMETERS) {
+      this.parameters[this.parameterCount] = code;
+      this.parameterCount += 1;
+      return true;
     }
-    if (between(code, 0x20, 0x2f) || between(code, 0x3c, 0x3f)) {
+    if (between(code, 0x20, 0x3f)) {
       this.state = "csi-discard";
-      return "";
+      return true;
     }
     this.state = "ground";
-    if (!between(code, 0x40, 0x7e)) return null;
-    return code === 0x6d ? `\u001b[${this.parameters}m` : "";
+    if (!between(code, 0x40, 0x7e)) return false;
+    if (code === 0x6d) this.emitSgr();
+    return true;
   }
 
-  private csiDiscard(code: number): string | null {
-    if (between(code, 0x20, 0x3f)) return "";
+  private emitSgr(): void {
+    this.output.unit(ESC);
+    this.output.unit(0x5b);
+    for (let index = 0; index < this.parameterCount; index += 1)
+      this.output.unit(this.parameters[index] ?? 0);
+    this.output.unit(0x6d);
+  }
+
+  private csiDiscard(code: number): boolean {
+    if (between(code, 0x20, 0x3f)) return true;
     this.state = "ground";
-    return between(code, 0x40, 0x7e) ? "" : null;
+    return between(code, 0x40, 0x7e);
   }
 
-  private string(code: number): string {
+  private string(code: number): void {
     if (code === ESC) {
       this.state = "string-esc";
     } else if (code === 0x07 || code === 0x9c || code === 0x18 || code === 0x1a) {
       this.state = "ground";
     }
-    return "";
   }
 
-  private stringEscape(code: number): string | null {
+  private stringEscape(code: number): boolean {
     if (code === 0x5c) {
       this.state = "ground";
-      return "";
+      return true;
     }
     this.state = "esc";
-    return null;
+    return false;
   }
 }
 
