@@ -9,6 +9,7 @@ import type {
 } from "@cell/executor";
 
 import {
+  InputSlots,
   runPrepare,
   SyncLeaseInvalid,
   SyncQuota,
@@ -424,6 +425,7 @@ test("real Podman refuses a requested removal covering a managed dependency view
         leaseId,
         store: store(),
         locks: new TupleLocks(),
+        slots: new InputSlots(),
         bun: "1.4.3",
         lockfileDigest: digest(lockfile),
         client: "integration-client",

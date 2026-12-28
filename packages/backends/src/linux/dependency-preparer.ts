@@ -224,7 +224,10 @@ export class LinuxDependencies {
         const result = await runDependencyHelper(this.commands, "inputs", [workspace], { signal });
         assertOpen();
         if (result.code !== dependencyExit.ok) throw new Error("Dependency inputs unavailable");
-        return decodeDependencyInputs(result.stdout);
+        return await decodeDependencyInputs(result.stdout, () => {
+          signal.throwIfAborted();
+          assertOpen();
+        });
       },
       checkEntry: async (t, hash, depth): Promise<EntryCheck> => {
         assertOpen();

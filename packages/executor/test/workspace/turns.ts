@@ -17,31 +17,44 @@ export async function turnsDuring(
   return { outcome, turns };
 }
 
+/** A method whose calls count as work, and how much one call counts for: 1 unless `cost` says. */
+type Counted = readonly [
+  target: object,
+  name: string,
+  cost?: (self: unknown, args: unknown[], result: unknown) => number,
+];
+
+const lookups: readonly Counted[] = [
+  [Map.prototype, "get"],
+  [Map.prototype, "set"],
+  [Set.prototype, "has"],
+  [Set.prototype, "add"],
+  [Buffer, "compare"],
+  [Buffer, "from"],
+  [TextEncoder.prototype, "encode"],
+];
+
 /**
- * Runs `work` and returns the most path lookups, comparisons and encodings done between two turns
- * of the event loop, so that the interval is measured without a clock.
+ * Runs `work` and returns the most work done between two turns of the event loop, so that the
+ * interval is measured without a clock. Work is path lookups, comparisons and encodings unless
+ * the caller names other methods.
  */
-export async function largestStep(work: () => Promise<unknown>): Promise<number> {
+export async function largestStep(
+  work: () => Promise<unknown>,
+  targets: readonly Counted[] = lookups,
+): Promise<number> {
   let step = 0;
   let most = 0;
-  const targets: readonly (readonly [object, string])[] = [
-    [Map.prototype, "get"],
-    [Map.prototype, "set"],
-    [Set.prototype, "has"],
-    [Set.prototype, "add"],
-    [Buffer, "compare"],
-    [Buffer, "from"],
-    [TextEncoder.prototype, "encode"],
-  ];
-  const originals = targets.map(([target, name]) => {
+  const originals = targets.map(([target, name, cost = (): number => 1]) => {
     const descriptor = Object.getOwnPropertyDescriptor(target, name);
     if (descriptor === undefined) throw new Error(`missing ${name}`);
     const original = descriptor.value as (...args: unknown[]) => unknown;
     Object.defineProperty(target, name, {
       ...descriptor,
       value(this: unknown, ...args: unknown[]): unknown {
-        step += 1;
-        return Reflect.apply(original, this, args);
+        const result: unknown = Reflect.apply(original, this, args);
+        step += cost(this, args, result);
+        return result;
       },
     });
     return { target, name, descriptor };

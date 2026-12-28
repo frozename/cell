@@ -18,14 +18,17 @@ function yieldEventLoop(): Promise<void> {
 export class WorkPacer {
   private spent = 0;
   private readonly check: () => void;
+  private readonly itemCost: number;
 
-  constructor(check: () => void) {
+  /** `itemCost` is what each call of `spend` counts for at least; 0 for a caller that knows it. */
+  constructor(check: () => void, itemCost = ITEM_COST_BYTES) {
     this.check = check;
+    this.itemCost = itemCost;
   }
 
   /** Counts work already done; a returned promise must settle before the caller does more. */
   readonly spend = (bytes: number): Promise<void> | undefined => {
-    this.spent += Math.max(bytes, ITEM_COST_BYTES);
+    this.spent += Math.max(bytes, this.itemCost);
     if (this.spent < PACE_BYTES) return undefined;
     this.spent = 0;
     return this.pause();

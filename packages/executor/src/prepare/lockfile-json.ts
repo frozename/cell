@@ -1,19 +1,50 @@
-import { PrepareInputError } from "./types.js";
+import { Buffer, isUtf8 } from "node:buffer";
+
+import type { WorkPacer } from "../workspace/work-pacer.js";
+
+import { type JsonObject, PrepareInputError } from "./types.js";
 
 const maxDepth = 64;
+/**
+ * The most bytes a lockfile may hold in one string, number or run of whitespace, each of which is
+ * read in one step. The longest in 14 public bun.lock files of up to 4.3 MB is a string of 225
+ * bytes with its quotes. A manifest needs no such limit, because its own size limit is close to it.
+ */
+const lockfileRunBytes = 64 * 1024;
+/** What reading and storing one value costs beside its text, in bytes of hashing. */
+const valueCost = 256;
 const forbiddenKeys = new Set(["__proto__", "constructor", "prototype"]);
-const whitespace = /^[ \t\r\n]$/u;
-const controlEscape = /^u00[01][\da-f]$/iu;
 // Unicode mode treats a valid surrogate pair as one code point outside this range.
 const loneSurrogate = /[\uD800-\uDFFF]/u;
+
+const code = (char: string): number => char.charCodeAt(0);
+const quote = code('"');
+const backslash = code("\\");
+const openObject = code("{");
+const closeObject = code("}");
+const openArray = code("[");
+const closeArray = code("]");
+const comma = code(",");
+const colon = code(":");
+const minus = code("-");
+const plus = code("+");
+const point = code(".");
+const zero = code("0");
+const one = code("1");
+const nine = code("9");
+const exponents = new Set<number | undefined>([code("e"), code("E")]);
+const unicodeEscape = code("u");
+const literals = [
+  { text: Buffer.from("true"), value: true },
+  { text: Buffer.from("false"), value: false },
+  { text: Buffer.from("null"), value: null },
+] as const;
 
 interface ParsedLockfileJson {
   readonly value: unknown;
   readonly versionToken: string | undefined;
   readonly configToken: string | undefined;
 }
-
-export type ObjectKeyOrder = (object: Readonly<Record<string, unknown>>) => readonly string[];
 
 /** Counts every parsed JSON value, primitives included, across all inputs that share it. */
 export class JsonValueBudget {
@@ -29,32 +60,46 @@ export class JsonValueBudget {
   }
 }
 
+function isWhitespace(byte: number | undefined): boolean {
+  return byte === 0x20 || byte === 0x0a || byte === 0x0d || byte === 0x09;
+}
+
+function isDigit(byte: number | undefined): boolean {
+  return byte !== undefined && byte >= zero && byte <= nine;
+}
+
+/** Reads the UTF-8 bytes themselves, so that no step depends on the size of the whole text. */
 class DependencyJsonParser {
   private at = 0;
+  private charged = 0;
   private versionToken: string | undefined;
   private configToken: string | undefined;
-  private readonly digits = /\d+/uy;
-  private readonly source: string;
+  private readonly source: Buffer;
   private readonly lockfile: boolean;
+  private readonly runBytes: number;
   private readonly budget: JsonValueBudget;
-  private readonly keyOrder: WeakMap<object, readonly string[]> | undefined;
+  private readonly pacer: WorkPacer;
 
   constructor(
-    source: string,
+    source: Uint8Array,
     dialect: "lockfile" | "manifest",
     budget: JsonValueBudget,
-    keyOrder?: WeakMap<object, readonly string[]>,
+    pacer: WorkPacer,
   ) {
-    this.source = source;
+    this.source = Buffer.from(source.buffer, source.byteOffset, source.byteLength);
     this.lockfile = dialect === "lockfile";
+    this.runBytes = this.lockfile ? lockfileRunBytes : Infinity;
     this.budget = budget;
-    this.keyOrder = keyOrder;
+    this.pacer = pacer;
   }
 
-  parse(): ParsedLockfileJson {
-    const value = this.value(0);
+  async parse(): Promise<ParsedLockfileJson> {
+    if (!isUtf8(this.source)) throw this.invalid();
+    const value = await this.value(0);
     this.skipWhitespace();
     if (this.at !== this.source.length) throw this.invalid();
+    // Text outside every property and element, which may be nearly all of a manifest.
+    await this.spend();
     return { value, versionToken: this.versionToken, configToken: this.configToken };
   }
 
@@ -62,75 +107,97 @@ class DependencyJsonParser {
     return new SyntaxError("Invalid dependency input JSON");
   }
 
-  private skipWhitespace(): void {
-    while (whitespace.test(this.source.charAt(this.at))) this.at += 1;
+  private checkRun(start: number): void {
+    if (this.at - start > this.runBytes)
+      throw new PrepareInputError("Dependency input text exceeds length limit");
   }
 
-  private take(token: string): boolean {
+  private spend(): Promise<void> | undefined {
+    const bytes = this.at - this.charged;
+    this.charged = this.at;
+    return this.pacer.spend(valueCost + bytes);
+  }
+
+  private skipWhitespace(): void {
+    const start = this.at;
+    while (isWhitespace(this.source[this.at])) {
+      this.at += 1;
+      this.checkRun(start);
+    }
+  }
+
+  private take(byte: number): boolean {
     this.skipWhitespace();
-    if (!this.source.startsWith(token, this.at)) return false;
-    this.at += token.length;
+    if (this.source[this.at] !== byte) return false;
+    this.at += 1;
     return true;
   }
 
-  private expect(token: string): void {
-    if (!this.take(token)) throw this.invalid();
+  private expect(byte: number): void {
+    if (!this.take(byte)) throw this.invalid();
   }
 
+  private text(start: number): string {
+    return this.source.toString("utf8", start, this.at);
+  }
+
+  /** Not a promise for a value that holds no others, so that most values need no turn of a queue. */
   private value(depth: number): unknown {
     this.budget.take();
     this.skipWhitespace();
     const start = this.source[this.at];
-    if (start === "{" || start === "[") {
+    if (start === openObject || start === openArray) {
       if (depth >= maxDepth) throw this.invalid();
       this.at += 1;
-      return start === "{" ? this.object(depth + 1) : this.array(depth + 1);
+      return start === openObject ? this.object(depth + 1) : this.array(depth + 1);
     }
-    if (start === '"') return this.string();
-    if (this.take("true")) return true;
-    if (this.take("false")) return false;
-    if (this.take("null")) return null;
+    if (start === quote) return this.string();
+    for (const { text, value } of literals) {
+      if (text.some((byte, index) => this.source[this.at + index] !== byte)) continue;
+      this.at += text.length;
+      return value;
+    }
     return this.number();
   }
 
-  private readDigits(): void {
-    this.digits.lastIndex = this.at;
-    if (!this.digits.test(this.source)) throw this.invalid();
-    this.at = this.digits.lastIndex;
+  private readDigits(start: number): void {
+    if (!isDigit(this.source[this.at])) throw this.invalid();
+    while (isDigit(this.source[this.at])) {
+      this.at += 1;
+      this.checkRun(start);
+    }
   }
 
   private number(): number {
     const start = this.at;
-    if (this.source[this.at] === "-") this.at += 1;
-    if (this.source[this.at] === "0") this.at += 1;
-    else this.readDigits();
-    if (this.source[this.at] === ".") {
+    if (this.source[this.at] === minus) this.at += 1;
+    if (this.source[this.at] === zero) this.at += 1;
+    else this.readDigits(start);
+    if (this.source[this.at] === point) {
       this.at += 1;
-      this.readDigits();
+      this.readDigits(start);
     }
-    const exponent = this.source[this.at];
-    if (exponent === "e" || exponent === "E") {
+    if (exponents.has(this.source[this.at])) {
       this.at += 1;
       const sign = this.source[this.at];
-      if (sign === "+" || sign === "-") this.at += 1;
-      this.readDigits();
+      if (sign === plus || sign === minus) this.at += 1;
+      this.readDigits(start);
     }
-    return Number(this.source.slice(start, this.at));
+    return Number(this.text(start));
   }
 
-  private object(depth: number): Record<string, unknown> {
-    if (this.take("}")) return {};
-    const entries = new Map<string, unknown>();
+  private async object(depth: number): Promise<JsonObject> {
+    const object = new Map<string, unknown>();
+    if (this.take(closeObject)) return object;
     do {
       const key = this.string();
-      if ((this.lockfile && forbiddenKeys.has(key)) || entries.has(key)) throw this.invalid();
-      this.expect(":");
-      entries.set(key, this.propertyValue(depth, key));
-      if (this.take("}")) break;
-      this.expect(",");
-    } while (!this.lockfile || !this.take("}"));
-    const object = Object.fromEntries(entries);
-    this.keyOrder?.set(object, [...entries.keys()]);
+      if ((this.lockfile && forbiddenKeys.has(key)) || object.has(key)) throw this.invalid();
+      this.expect(colon);
+      object.set(key, await this.propertyValue(depth, key));
+      await this.spend();
+      if (this.take(closeObject)) break;
+      this.expect(comma);
+    } while (!this.lockfile || !this.take(closeObject));
     return object;
   }
 
@@ -138,44 +205,57 @@ class DependencyJsonParser {
     this.skipWhitespace();
     const start = this.at;
     const value = this.value(depth);
-    if (this.lockfile && depth === 1) {
-      if (key === "lockfileVersion") this.versionToken = this.source.slice(start, this.at);
-      if (key === "configVersion") this.configToken = this.source.slice(start, this.at);
+    // Only a number can be a version, and one has been read to its end here.
+    if (this.lockfile && depth === 1 && typeof value === "number") {
+      if (key === "lockfileVersion") this.versionToken = this.text(start);
+      if (key === "configVersion") this.configToken = this.text(start);
     }
     return value;
   }
 
-  private array(depth: number): unknown[] {
+  private async array(depth: number): Promise<unknown[]> {
     const array: unknown[] = [];
-    if (this.take("]")) return array;
+    if (this.take(closeArray)) return array;
     do {
-      array.push(this.value(depth));
-      if (this.take("]")) break;
-      this.expect(",");
-    } while (!this.lockfile || !this.take("]"));
+      array.push(await this.value(depth));
+      await this.spend();
+      if (this.take(closeArray)) break;
+      this.expect(comma);
+    } while (!this.lockfile || !this.take(closeArray));
     return array;
   }
 
   private decodeString(start: number): string {
     // Decode only this token so duplicate detection sees the same key after JSON escapes.
-    const token: unknown = JSON.parse(this.source.slice(start, this.at));
+    const token: unknown = JSON.parse(this.text(start));
     if (typeof token !== "string" || (this.lockfile && loneSurrogate.test(token))) {
       throw this.invalid();
     }
     return token;
   }
 
+  /** Whether the escape whose letter is next names a C0 control character by its number. */
+  private atControlEscape(): boolean {
+    const { source, at } = this;
+    const digit = source[at + 3];
+    return (
+      source[at] === unicodeEscape &&
+      source[at + 1] === zero &&
+      source[at + 2] === zero &&
+      (digit === zero || digit === one)
+    );
+  }
+
   private string(): string {
-    this.expect('"');
+    this.expect(quote);
     const start = this.at - 1;
     while (this.at < this.source.length) {
-      const char = this.source[this.at];
+      const byte = this.source[this.at];
       this.at += 1;
-      if (char === '"') return this.decodeString(start);
-      if (char === "\\") {
-        if (this.lockfile && controlEscape.test(this.source.slice(this.at, this.at + 5))) {
-          throw this.invalid();
-        }
+      this.checkRun(start);
+      if (byte === quote) return this.decodeString(start);
+      if (byte === backslash) {
+        if (this.lockfile && this.atControlEscape()) throw this.invalid();
         this.at += 1;
       }
     }
@@ -183,16 +263,19 @@ class DependencyJsonParser {
   }
 }
 
-export function parseLockfileJson(source: string, budget: JsonValueBudget): ParsedLockfileJson {
-  return new DependencyJsonParser(source, "lockfile", budget).parse();
+export function parseLockfileJson(
+  source: Uint8Array,
+  budget: JsonValueBudget,
+  pacer: WorkPacer,
+): Promise<ParsedLockfileJson> {
+  return new DependencyJsonParser(source, "lockfile", budget, pacer).parse();
 }
 
-export function parseManifestJson(
-  source: string,
+export async function parseManifestJson(
+  source: Uint8Array,
   budget: JsonValueBudget,
-): { value: unknown; keysOf: ObjectKeyOrder } {
-  const keyOrder = new WeakMap<object, readonly string[]>();
-  const { value } = new DependencyJsonParser(source, "manifest", budget, keyOrder).parse();
-  // Bun resolves selector collisions in source order, even for integer-like package names.
-  return { value, keysOf: (object) => keyOrder.get(object) ?? [] };
+  pacer: WorkPacer,
+): Promise<unknown> {
+  const { value } = await new DependencyJsonParser(source, "manifest", budget, pacer).parse();
+  return value;
 }

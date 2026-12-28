@@ -7,6 +7,7 @@ import {
   PrepareInputError,
   SyncReject,
   SyncUnavailable,
+  WorkPacer,
 } from "@cell/executor";
 import { Buffer } from "node:buffer";
 import { read } from "node:fs";
@@ -330,6 +331,9 @@ export async function collectDependencyInputs(
   }
 }
 
+/** What checking one character of a frame's path costs, in bytes of hashing. */
+const framePathCost = 16;
+
 function malformed(): never {
   throw new Error("Malformed dependency input frame");
 }
@@ -354,7 +358,12 @@ function* decodeFrames(output: Uint8Array): Generator<InputFrame> {
   }
 }
 
-export function decodeDependencyInputs(output: Uint8Array): DependencyInputs {
+/** Yields while there are many frames; what `check` throws after a yield ends the work. */
+export async function decodeDependencyInputs(
+  output: Uint8Array,
+  check: () => void,
+): Promise<DependencyInputs> {
+  const pacer = new WorkPacer(check);
   let lockfile: DependencyInputs["lockfile"] = null;
   let rootManifest: Uint8Array | null = null;
   const members = new Map<string, Uint8Array>();
@@ -381,6 +390,7 @@ export function decodeDependencyInputs(output: Uint8Array): DependencyInputs {
       default:
         malformed();
     }
+    await pacer.spend(path.length * framePathCost);
   }
   return {
     lockfile,

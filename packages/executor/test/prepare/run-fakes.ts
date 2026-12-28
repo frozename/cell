@@ -11,11 +11,10 @@ import type {
   ValidatedInputs,
 } from "@cell/executor";
 
-import { TupleLocks } from "@cell/executor";
-
-import { computePatchSetDigest, deriveCacheKey } from "#prepare-cache-key";
+import { InputSlots, TupleLocks } from "@cell/executor";
 
 import { digest, inputs, lockfile, memberPaths, origin } from "./fixture.js";
+import { computePatchSetDigest, deriveCacheKey } from "./paced.js";
 
 export const stored = { manifestSha256: "a".repeat(64), bytes: 4096, inodes: 5 };
 export const built = { ok: true, ...stored } satisfies FillOutcome;
@@ -144,6 +143,16 @@ interface Scenario {
   readonly views: DependencyViews;
 }
 
+const fixture = new FakePreparer([]);
+const fixtureKey = await deriveCacheKey({
+  ...fixture.platform,
+  lockfileBytes: lockfile.bytes,
+  bun: "1.4.3",
+  kind: "check",
+  registryIdentity: fixture.registryIdentity,
+  patchSetDigest: await computePatchSetDigest([]),
+});
+
 export function scenario(): Scenario {
   const calls: string[] = [];
   const retired: string[] = [];
@@ -156,6 +165,7 @@ export function scenario(): Scenario {
     preparer,
     store,
     locks: new TupleLocks(),
+    slots: new InputSlots(),
     leaseId: "lease-a",
     client: "client-a",
     namespace: "c".repeat(64),
@@ -173,14 +183,7 @@ export function scenario(): Scenario {
   const tuple = {
     client: ctx.client,
     namespace: ctx.namespace,
-    cacheKey: deriveCacheKey({
-      ...preparer.platform,
-      lockfileBytes: lockfile.bytes,
-      bun: ctx.bun,
-      kind: ctx.kind,
-      registryIdentity: preparer.registryIdentity,
-      patchSetDigest: computePatchSetDigest([]),
-    }),
+    cacheKey: fixtureKey,
   };
   const views = {
     namespace: tuple.namespace,

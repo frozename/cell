@@ -1,6 +1,13 @@
-import type { ObjectKeyOrder } from "./lockfile-json.js";
+import type { WorkPacer } from "../workspace/work-pacer.js";
 
-import { isRecord, PrepareInputError } from "./types.js";
+import {
+  equalEntries,
+  isSpecMap,
+  requireShort,
+  type SpecMap,
+  spendEntry,
+} from "./dependency-map.js";
+import { isJsonObject, type JsonObject, PrepareInputError } from "./types.js";
 
 const dependencyMaps = [
   "dependencies",
@@ -99,23 +106,6 @@ function isDependencySpec(spec: string): boolean {
   return isSemVerRange(spec);
 }
 
-export function hasCaseCollision(keys: readonly string[]): boolean {
-  return new Set(keys.map((key) => key.toLowerCase())).size !== keys.length;
-}
-
-type SpecMap = Readonly<Record<string, string>>;
-
-function isSpecMap(
-  value: unknown,
-  isAllowed: (spec: string, name: string) => boolean,
-): value is SpecMap {
-  return (
-    isRecord(value) &&
-    !hasCaseCollision(Object.keys(value)) &&
-    Object.entries(value).every(([name, spec]) => typeof spec === "string" && isAllowed(spec, name))
-  );
-}
-
 function isRegistryPeerAlias(spec: string): boolean {
   if (!spec.startsWith("npm:")) return false;
   const target = spec.slice("npm:".length);
@@ -127,127 +117,165 @@ function isRegistryPeerAlias(spec: string): boolean {
   );
 }
 
-function readOptionalPeers(value: unknown): ReadonlySet<string> | undefined {
+async function readOptionalPeers(
+  value: unknown,
+  pacer: WorkPacer,
+): Promise<ReadonlySet<string> | undefined> {
   if (value === undefined) return new Set();
   if (!Array.isArray(value)) return undefined;
   const entries: readonly unknown[] = value;
   const names = new Set<string>();
   for (const name of entries) {
-    if (typeof name !== "string" || !isPackageName(name)) return undefined;
+    if (typeof name !== "string") return undefined;
+    requireShort(name);
+    if (!isPackageName(name)) return undefined;
     names.add(name);
+    await spendEntry(pacer, name.length);
   }
   return names;
 }
 
-function hasAllowedDependencyMaps(
-  fields: Record<string, unknown>,
+async function hasAllowedDependencyMaps(
+  fields: JsonObject,
+  pacer: WorkPacer,
   metadataOptionalPeers?: ReadonlySet<string>,
-): boolean {
-  return dependencyMaps.every((key) => {
-    const value = fields[key];
-    return (
-      value === undefined ||
-      isSpecMap(
-        value,
-        (spec, name) =>
-          isDependencySpec(spec) ||
-          (key === "peerDependencies" &&
-            metadataOptionalPeers?.has(name) === true &&
-            isRegistryPeerAlias(spec)),
-      )
+): Promise<boolean> {
+  for (const key of dependencyMaps) {
+    const value = fields.get(key);
+    if (value === undefined) continue;
+    const allowed = await isSpecMap(
+      value,
+      pacer,
+      (spec, name) =>
+        isDependencySpec(spec) ||
+        (key === "peerDependencies" &&
+          metadataOptionalPeers?.has(name) === true &&
+          isRegistryPeerAlias(spec)),
     );
-  });
+    if (!allowed) return false;
+  }
+  return true;
 }
 
-export function hasAllowedTupleMetadata(fields: Record<string, unknown>): boolean {
+export async function hasAllowedTupleMetadata(
+  fields: JsonObject,
+  pacer: WorkPacer,
+): Promise<boolean> {
   // A tuple's optional peer alias is metadata, never a fetch source.
-  const optionalPeers = readOptionalPeers(fields["optionalPeers"]);
-  return optionalPeers !== undefined && hasAllowedDependencyMaps(fields, optionalPeers);
+  const optionalPeers = await readOptionalPeers(fields.get("optionalPeers"), pacer);
+  return (
+    optionalPeers !== undefined && (await hasAllowedDependencyMaps(fields, pacer, optionalPeers))
+  );
 }
 
-function validateWorkspaceDependencies(fields: unknown): asserts fields is Record<string, unknown> {
-  if (!isRecord(fields) || !hasAllowedDependencyMaps(fields)) {
+async function validateWorkspaceDependencies(
+  fields: unknown,
+  pacer: WorkPacer,
+): Promise<JsonObject> {
+  if (!isJsonObject(fields) || !(await hasAllowedDependencyMaps(fields, pacer))) {
     throw new PrepareInputError("Disallowed workspace dependencies");
   }
+  return fields;
 }
 
-export function validateLockedWorkspace(fields: unknown): void {
-  validateWorkspaceDependencies(fields);
-  if (Object.keys(fields).some((key) => !lockedWorkspaceKeys.has(key))) {
-    throw new PrepareInputError("Disallowed lockfile workspace key");
+export async function validateLockedWorkspace(value: unknown, pacer: WorkPacer): Promise<void> {
+  const fields = await validateWorkspaceDependencies(value, pacer);
+  for (const key of fields.keys()) {
+    if (!lockedWorkspaceKeys.has(key))
+      throw new PrepareInputError("Disallowed lockfile workspace key");
   }
-  readLockedOptionalPeers(fields);
+  await readLockedOptionalPeers(fields, pacer);
 }
 
-function readLockedOptionalPeers(workspace: Record<string, unknown>): ReadonlySet<string> {
-  const peers = readOptionalPeers(workspace["optionalPeers"]);
+async function readLockedOptionalPeers(
+  workspace: JsonObject,
+  pacer: WorkPacer,
+): Promise<ReadonlySet<string>> {
+  const peers = await readOptionalPeers(workspace.get("optionalPeers"), pacer);
   if (peers === undefined) throw new PrepareInputError("Disallowed workspace optional peers");
   return peers;
 }
 
-function readManifestOptionalPeers(value: unknown): ReadonlySet<string> {
+async function readManifestOptionalPeers(
+  value: unknown,
+  pacer: WorkPacer,
+): Promise<ReadonlySet<string>> {
   const names = new Set<string>();
   if (value === undefined) return names;
-  if (!isRecord(value)) throw new PrepareInputError("Disallowed workspace optional peers");
-  for (const [name, entry] of Object.entries(value)) {
-    if (!isRecord(entry)) throw new PrepareInputError("Disallowed workspace optional peers");
-    const optional = entry["optional"];
+  if (!isJsonObject(value)) throw new PrepareInputError("Disallowed workspace optional peers");
+  for (const [name, entry] of value) {
+    await spendEntry(pacer);
+    if (!isJsonObject(entry)) throw new PrepareInputError("Disallowed workspace optional peers");
+    const optional = entry.get("optional");
     if (optional !== undefined && typeof optional !== "boolean") {
       throw new PrepareInputError("Disallowed workspace optional peers");
     }
     if (optional !== true) continue;
+    requireShort(name);
     if (!isPackageName(name)) throw new PrepareInputError("Disallowed workspace optional peers");
     names.add(name);
+    await spendEntry(pacer, name.length);
   }
   return names;
 }
 
-function manifestPeerDependencies(
+async function manifestPeerDependencies(
   value: unknown,
   optionalPeers: ReadonlySet<string>,
-): Record<string, unknown> {
+  pacer: WorkPacer,
+): Promise<JsonObject> {
+  if (isJsonObject(value) && optionalPeers.size === 0) return value;
   // Bun supplies a wildcard for an optional peer declared only in peerDependenciesMeta.
-  const peers = new Map(isRecord(value) ? Object.entries(value) : []);
+  const peers = new Map<string, unknown>();
+  if (isJsonObject(value)) {
+    for (const [name, spec] of value) {
+      peers.set(name, spec);
+      await spendEntry(pacer);
+    }
+  }
   for (const name of optionalPeers) {
     if (!peers.has(name)) peers.set(name, "*");
+    await spendEntry(pacer);
   }
-  return Object.fromEntries(peers);
+  return peers;
 }
 
-function equalEntries(left: unknown, right: unknown): boolean {
-  const entries = isRecord(left) ? Object.entries(left) : [];
-  const other = isRecord(right) ? right : {};
-  return (
-    entries.length === Object.keys(other).length &&
-    entries.every(([key, spec]) => Object.hasOwn(other, key) && other[key] === spec)
-  );
-}
-
-export function validateWorkspaceManifest(
-  manifest: Record<string, unknown>,
+export async function validateWorkspaceManifest(
+  value: unknown,
   workspace: unknown,
-): void {
-  validateWorkspaceDependencies(manifest);
-  const name = manifest["name"];
-  const optionalPeers = readManifestOptionalPeers(manifest["peerDependenciesMeta"]);
-  const effectivePeers = manifestPeerDependencies(manifest["peerDependencies"], optionalPeers);
+  pacer: WorkPacer,
+): Promise<void> {
+  const manifest = await validateWorkspaceDependencies(value, pacer);
+  const name = manifest.get("name");
+  const optionalPeers = await readManifestOptionalPeers(
+    manifest.get("peerDependenciesMeta"),
+    pacer,
+  );
+  const effectivePeers = await manifestPeerDependencies(
+    manifest.get("peerDependencies"),
+    optionalPeers,
+    pacer,
+  );
   if (
-    !isRecord(workspace) ||
+    !isJsonObject(workspace) ||
     (name !== undefined && typeof name !== "string") ||
-    name !== workspace["name"] ||
-    !dependencyMaps.every((key) =>
-      equalEntries(key === "peerDependencies" ? effectivePeers : manifest[key], workspace[key]),
-    )
-  ) {
-    throw new PrepareInputError("Manifest and lockfile workspace do not match");
+    name !== workspace.get("name")
+  )
+    throw workspaceMismatch();
+  for (const key of dependencyMaps) {
+    const own = key === "peerDependencies" ? effectivePeers : manifest.get(key);
+    if (!(await equalEntries(own, workspace.get(key), pacer))) throw workspaceMismatch();
   }
-  const lockedPeers = readLockedOptionalPeers(workspace);
-  if (
-    optionalPeers.size !== lockedPeers.size ||
-    [...optionalPeers].some((peer) => !lockedPeers.has(peer))
-  ) {
-    throw new PrepareInputError("Manifest and lockfile workspace do not match");
+  const lockedPeers = await readLockedOptionalPeers(workspace, pacer);
+  if (optionalPeers.size !== lockedPeers.size) throw workspaceMismatch();
+  for (const peer of optionalPeers) {
+    if (!lockedPeers.has(peer)) throw workspaceMismatch();
+    await spendEntry(pacer);
   }
+}
+
+function workspaceMismatch(): PrepareInputError {
+  return new PrepareInputError("Manifest and lockfile workspace do not match");
 }
 
 interface Catalogs {
@@ -255,87 +283,106 @@ interface Catalogs {
   readonly named: ReadonlyMap<string, SpecMap>;
 }
 
-function readPolicyMap(value: unknown): SpecMap {
-  if (value === undefined) return {};
-  if (!isSpecMap(value, isSemVerRange)) throw new PrepareInputError("Disallowed dependency policy");
-  return value;
+function disallowedPolicy(): PrepareInputError {
+  return new PrepareInputError("Disallowed dependency policy");
 }
 
-function readNamedCatalogs(value: unknown): ReadonlyMap<string, SpecMap> {
+async function readPolicyMap(value: unknown, pacer: WorkPacer): Promise<SpecMap> {
   if (value === undefined) return new Map();
-  if (!isRecord(value)) throw new PrepareInputError("Disallowed dependency policy");
-  return new Map(Object.entries(value).map(([name, entries]) => [name, readPolicyMap(entries)]));
+  if (!(await isSpecMap(value, pacer, isSemVerRange))) throw disallowedPolicy();
+  return value as SpecMap;
 }
 
-export function readCatalogs(fields: Record<string, unknown>): Catalogs {
+async function readNamedCatalogs(
+  value: unknown,
+  pacer: WorkPacer,
+): Promise<ReadonlyMap<string, SpecMap>> {
+  const catalogs = new Map<string, SpecMap>();
+  if (value === undefined) return catalogs;
+  if (!isJsonObject(value)) throw disallowedPolicy();
+  for (const [name, entries] of value) {
+    catalogs.set(name, await readPolicyMap(entries, pacer));
+    await spendEntry(pacer);
+  }
+  return catalogs;
+}
+
+export async function readCatalogs(fields: JsonObject, pacer: WorkPacer): Promise<Catalogs> {
   return {
-    catalog: readPolicyMap(fields["catalog"]),
-    named: readNamedCatalogs(fields["catalogs"]),
+    catalog: await readPolicyMap(fields.get("catalog"), pacer),
+    named: await readNamedCatalogs(fields.get("catalogs"), pacer),
   };
 }
 
-function manifestCatalogs(root: Record<string, unknown>): Catalogs {
-  const top = readCatalogs(root);
-  const workspace = root["workspaces"];
-  if (!isRecord(workspace)) return top;
-  const nested = readCatalogs(workspace);
+async function manifestCatalogs(root: JsonObject, pacer: WorkPacer): Promise<Catalogs> {
+  const top = await readCatalogs(root, pacer);
+  const workspace = root.get("workspaces");
+  if (!isJsonObject(workspace)) return top;
+  const nested = await readCatalogs(workspace, pacer);
   // Bun uses the workspace catalog settings as a group, without merging top-level entries.
-  return Object.hasOwn(workspace, "catalog") || Object.hasOwn(workspace, "catalogs") ? nested : top;
+  return workspace.has("catalog") || workspace.has("catalogs") ? nested : top;
 }
 
-function canonicalManifestOverrides(entries: SpecMap, keysOf: ObjectKeyOrder): SpecMap {
+async function canonicalManifestOverrides(entries: SpecMap, pacer: WorkPacer): Promise<SpecMap> {
   const overrides = new Map<string, string>();
-  for (const selector of keysOf(entries)) {
+  // Bun resolves selector collisions in source order, even for integer-like package names.
+  for (const [selector, spec] of entries) {
     const name = selector.replace(/^(?:\*\*\/)+/u, "");
-    const spec = entries[selector];
-    if (!isPackageName(name) || spec === undefined) {
-      throw new PrepareInputError("Disallowed dependency policy");
-    }
+    if (!isPackageName(name)) throw disallowedPolicy();
     overrides.set(name, spec);
-  }
-  return Object.fromEntries(overrides);
-}
-
-export function readLockedOverrides(
-  lock: Record<string, unknown>,
-  packageNames: ReadonlySet<string>,
-): SpecMap {
-  if (Object.hasOwn(lock, "resolutions"))
-    throw new PrepareInputError("Disallowed dependency policy");
-  const overrides = readPolicyMap(lock["overrides"]);
-  if (Object.keys(overrides).some((name) => !packageNames.has(name))) {
-    throw new PrepareInputError("Disallowed dependency policy");
+    await spendEntry(pacer, selector.length);
   }
   return overrides;
 }
 
-export function validateManifestOverrides(
-  root: Record<string, unknown>,
-  keysOf: ObjectKeyOrder,
+export async function readLockedOverrides(
+  lock: JsonObject,
+  packageNames: ReadonlySet<string>,
+  pacer: WorkPacer,
+): Promise<SpecMap> {
+  if (lock.has("resolutions")) throw disallowedPolicy();
+  const overrides = await readPolicyMap(lock.get("overrides"), pacer);
+  for (const name of overrides.keys()) {
+    if (!packageNames.has(name)) throw disallowedPolicy();
+    await spendEntry(pacer);
+  }
+  return overrides;
+}
+
+export async function validateManifestOverrides(
+  root: JsonObject,
   locked: SpecMap,
-): void {
-  const overrides = readPolicyMap(root["overrides"]);
-  const resolutions = readPolicyMap(root["resolutions"]);
-  const workspace = root["workspaces"];
-  if (isRecord(workspace)) {
-    readPolicyMap(workspace["overrides"]);
-    readPolicyMap(workspace["resolutions"]);
+  pacer: WorkPacer,
+): Promise<void> {
+  const overrides = await readPolicyMap(root.get("overrides"), pacer);
+  const resolutions = await readPolicyMap(root.get("resolutions"), pacer);
+  const workspace = root.get("workspaces");
+  if (isJsonObject(workspace)) {
+    await readPolicyMap(workspace.get("overrides"), pacer);
+    await readPolicyMap(workspace.get("resolutions"), pacer);
   }
   // Bun uses top-level overrides (even an empty map) in preference to resolutions.
-  const selected = Object.hasOwn(root, "overrides") ? overrides : resolutions;
-  if (!equalEntries(canonicalManifestOverrides(selected, keysOf), locked)) {
+  const selected = root.has("overrides") ? overrides : resolutions;
+  const canonical = await canonicalManifestOverrides(selected, pacer);
+  if (!(await equalEntries(canonical, locked, pacer))) {
     throw new PrepareInputError("Manifest and lockfile overrides do not match");
   }
 }
 
-export function validateManifestCatalogs(root: Record<string, unknown>, lock: Catalogs): void {
-  const { catalog, named } = manifestCatalogs(root);
-  if (!equalEntries(catalog, lock.catalog) || named.size !== lock.named.size) {
-    throw new PrepareInputError("Manifest and lockfile catalogs do not match");
+export async function validateManifestCatalogs(
+  root: JsonObject,
+  lock: Catalogs,
+  pacer: WorkPacer,
+): Promise<void> {
+  const { catalog, named } = await manifestCatalogs(root, pacer);
+  const mismatch = "Manifest and lockfile catalogs do not match";
+  if (!(await equalEntries(catalog, lock.catalog, pacer)) || named.size !== lock.named.size) {
+    throw new PrepareInputError(mismatch);
   }
   for (const [name, entries] of named) {
-    if (!lock.named.has(name) || !equalEntries(entries, lock.named.get(name))) {
-      throw new PrepareInputError("Manifest and lockfile catalogs do not match");
+    if (!lock.named.has(name) || !(await equalEntries(entries, lock.named.get(name), pacer))) {
+      throw new PrepareInputError(mismatch);
     }
+    await spendEntry(pacer);
   }
 }

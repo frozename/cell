@@ -8,6 +8,7 @@ test("the @cell/executor entry point exports exactly this runtime surface", () =
     "CheckResultCache",
     "DEFAULT_DEPENDENCY_INPUT_LIMITS",
     "ENV",
+    "InputSlots",
     "LeaseRuntime",
     "PrepareInputError",
     "SyncLeaseInvalid",

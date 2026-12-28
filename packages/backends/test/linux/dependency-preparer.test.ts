@@ -1,4 +1,4 @@
-import { runPrepare, TupleLocks } from "@cell/executor";
+import { InputSlots, runPrepare, TupleLocks } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -63,6 +63,7 @@ test("registry opts in to prepare with the podman fetch unit as default", async 
           throw new Error("unexpected retirement");
         },
         locks: new TupleLocks(),
+        slots: new InputSlots(),
         store: store(),
       }),
     ).toMatchObject({ ok: false, error: { code: "unavailable" } });
@@ -120,6 +121,7 @@ test("prepare returns a fixed unavailable error for a failed fill", async () => 
           throw new Error("unexpected retirement");
         },
         locks: new TupleLocks(),
+        slots: new InputSlots(),
         store: store(),
       }),
     ).toEqual({

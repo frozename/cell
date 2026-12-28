@@ -1,10 +1,12 @@
 import type { DataPlaneError, PrepareRequest, PrepareResponse, SandboxKind } from "@cell/contract";
 
 import type { LeaseRuntimeResult } from "../lease/runtime.js";
+import type { InputSlots } from "./input-slots.js";
 import type { TupleLocks } from "./locks.js";
 
 import { needsRetirement } from "../backend.js";
 import { execErrors } from "../exec/core.js";
+import { WorkPacer } from "../workspace/work-pacer.js";
 import { computePatchSetDigest, deriveCacheKey } from "./cache-key.js";
 import { type DependencyInputLimits, validateDependencyInputs } from "./lockfile.js";
 import {
@@ -24,6 +26,8 @@ export interface RunPrepareContext extends Pick<PrepareRequest["args"], "lockfil
   readonly preparer: DependencyPreparer | undefined;
   readonly store: DependencyCacheStore;
   readonly locks: TupleLocks;
+  /** Shared by every lease of the node. */
+  readonly slots: InputSlots;
   readonly leaseId: string;
   readonly client: string;
   readonly namespace: string;
@@ -211,24 +215,58 @@ async function exclusivePrepare(ctx: PreparedRun): Promise<PrepareResult> {
   }
 }
 
-async function prepare(ctx: WithPreparer): Promise<PrepareResult> {
-  const { preparer, signal, client, namespace, bun, kind, lockfileDigest, limits } = ctx;
+interface CheckedInputs {
+  readonly inputs: ValidatedInputs;
+  readonly cacheKey: CacheTuple["cacheKey"];
+}
+
+async function checkInputs(ctx: WithPreparer): Promise<CheckedInputs> {
+  const { preparer, signal, bun, kind, lockfileDigest, limits } = ctx;
   const rawInputs = await preparer.readInputs(signal);
   requireLive(ctx);
-  const inputs = validateDependencyInputs(
+  const pacer = new WorkPacer(() => {
+    requireLive(ctx);
+  }, 0);
+  const inputs = await validateDependencyInputs(
     rawInputs,
     lockfileDigest,
     preparer.registryOrigins,
+    pacer,
     limits,
   );
-  const cacheKey = deriveCacheKey({
-    ...preparer.platform,
-    lockfileBytes: inputs.lockfile.bytes,
-    bun,
-    kind,
-    registryIdentity: preparer.registryIdentity,
-    patchSetDigest: computePatchSetDigest(inputs.patches),
-  });
+  const patchSetDigest = await computePatchSetDigest(inputs.patches, pacer);
+  const cacheKey = await deriveCacheKey(
+    {
+      ...preparer.platform,
+      lockfileBytes: inputs.lockfile.bytes,
+      bun,
+      kind,
+      registryIdentity: preparer.registryIdentity,
+      patchSetDigest,
+    },
+    pacer,
+  );
+  return { inputs, cacheKey };
+}
+
+/**
+ * The slot covers reading too, so it limits how many inputs are being read and checked at once.
+ * Checked inputs stay in memory after it, while their prepare waits for the cache lock and fills.
+ */
+async function checkInputsInSlot(ctx: WithPreparer): Promise<CheckedInputs> {
+  const release = await ctx.slots.acquire(ctx.client, ctx.signal);
+  try {
+    requireLive(ctx);
+    return await checkInputs(ctx);
+  } finally {
+    release();
+  }
+}
+
+async function prepare(ctx: WithPreparer): Promise<PrepareResult> {
+  const { client, namespace } = ctx;
+  const { inputs, cacheKey } = await checkInputsInSlot(ctx);
+  requireLive(ctx);
   const tuple = { client, namespace, cacheKey };
   const views = { namespace, cacheKey, members: inputs.members.map(({ path }) => path) };
   const pin = ctx.store.pin?.(tuple, ctx.leaseId);

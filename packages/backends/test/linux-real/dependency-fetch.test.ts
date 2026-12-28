@@ -1,6 +1,6 @@
 import type { DependencyCacheStore, RunPrepareContext } from "@cell/executor";
 
-import { runPrepare, TupleLocks } from "@cell/executor";
+import { InputSlots, runPrepare, TupleLocks } from "@cell/executor";
 import { afterAll, beforeAll, expect, spyOn } from "bun:test";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -192,6 +192,7 @@ async function start(
       namespace: digit.repeat(64),
       leaseId: id,
       locks: new TupleLocks(),
+      slots: new InputSlots(),
       bun: "1.4.3",
       lockfileDigest: digest(lockfile),
       client: "integration-client",

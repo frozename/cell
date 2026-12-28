@@ -10,6 +10,7 @@
   },
   "imports": {
     "#prepare-cache-key": "./src/prepare/cache-key.ts",
+    "#prepare-input-slots": "./src/prepare/input-slots.ts",
     "#prepare-lockfile": "./src/prepare/lockfile.ts",
     "#workspace-inspection": "./src/workspace/inspection.ts",
     "#workspace-path-order": "./src/workspace/path-order.ts"

@@ -1,7 +1,7 @@
 import type { DependencyFetchRequest } from "@cell/backends";
 import type { DependencyPreparer, RunPrepareContext, WorkspaceApplier } from "@cell/executor";
 
-import { runPrepare, TupleLocks } from "@cell/executor";
+import { InputSlots, runPrepare, TupleLocks } from "@cell/executor";
 import { afterAll, beforeAll, expect } from "bun:test";
 import { lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -158,6 +158,7 @@ async function start(leaseId: string, namespaceDigit: string): Promise<PrepareLe
     leaseId,
     store: store(),
     locks: new TupleLocks(),
+    slots: new InputSlots(),
     bun: "1.4.3",
     lockfileDigest: digest(lockfile),
     client: "integration-client",
