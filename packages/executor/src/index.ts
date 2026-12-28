@@ -8,6 +8,7 @@ export {
   selectBackend,
   type SuspectRevalidation,
   UnitRemovalUnproven,
+  type UnusedWorkspace,
   type WorkspaceAdoptionAttempt,
   WorkspaceAdoptionPreChange,
   WorkspaceMoveUnsettled,

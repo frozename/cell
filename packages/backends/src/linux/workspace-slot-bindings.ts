@@ -10,7 +10,7 @@ import type {
   WorkspaceTreePosition,
 } from "./workspace-removal.js";
 
-import { makeWorkspaceDirectory, realPath } from "./validation.js";
+import { confinedWorkspace, makeWorkspaceDirectory, realPath } from "./validation.js";
 import { type WorkspaceSlotBinding, WorkspaceSlots } from "./workspace-slots.js";
 
 /** The configured slot pool, or undefined for the plain layout. */
@@ -165,4 +165,25 @@ export async function slotTreePosition(
     tree: basename(binding.workspace),
     slot: binding.slot,
   };
+}
+
+/**
+ * Accepts only the workspace directory the lease was bound to. A slot layout puts it one
+ * directory deeper than the legacy `<workspaceRoot>/<leaseId>` shape.
+ */
+export async function confineLeaseWorkspace(
+  slots: WorkspaceSlots | undefined,
+  workspaceRoot: string,
+  configured: string,
+  leaseId: string,
+): Promise<string> {
+  const workspace = await confinedWorkspace(
+    configured,
+    workspaceRoot,
+    leaseId,
+    slots !== undefined,
+  );
+  if (slots !== undefined && !(await slots.matches(leaseId, workspace)))
+    throw new Error("lease workspace root does not match the lease slot binding");
+  return workspace;
 }

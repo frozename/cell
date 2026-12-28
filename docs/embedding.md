@@ -204,9 +204,29 @@ replacement, so a restart does not free the slot while an orphaned replacement c
 publish. After the window, only a complete inventory that shows neither the lease
 container nor its fetch container clears `cleanupPending`. Call `service.control.wake()`
 whenever enabled, draining or gate inputs change. Schedule `service.control.sweep()` to expire
-leases, retry unconfirmed cleanup and apply [opt-in lease history retention](operator-guide.md#retention).
+leases, retry unconfirmed cleanup and apply [opt-in lease history retention](operator-guide.md#retention);
+see [When expiry takes effect](#when-expiry-takes-effect) for how often.
 Supply measured gate inputs, not an admission verdict. The node applies its thresholds and owns
 the acquire wait queue. See [§3.4](contracts/sandbox-v1.md#34-refusal-reasons).
+
+### When expiry takes effect
+
+The node has no timer of its own for expiry. A lease that reaches its TTL or its idle limit ends, and
+its processes are killed, at the next `service.control.sweep()` or at the next lease-store call that
+expires leases, whichever comes first. A sweep and an `acquire` expire every lease that is due. A
+call for one client, such as `list` or `renew`, expires only that client's leases, and a lookup that
+only reads expires none. Until one of these runs, the processes of a lease that is due keep running
+within the unit's resource limits, and a command still ends at its own `timeoutS`. A new verb on a
+lease past its expiry is refused either way.
+
+Call `sweep()` every second, and start the next call only once the last one has settled, as
+[`examples/embedder`](../examples/embedder/main.ts) does. The interval is the longest that expiry can
+lag on an otherwise idle node, plus the time a sweep takes. Keep the loop going after a sweep that
+rejects: a rejected sweep says that part of its work is still to do, and the next one tries again.
+Monitor the loop as well, because a node whose loop has stopped still serves and still reports
+ready: watch that the `sweep` count under `phases` in `service.snapshot()` keeps rising.
+
+### Binding the control plane
 
 Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain` and
 `events`. Each takes `{ bearer, input }`; `events` also takes an abort signal. Enforce the

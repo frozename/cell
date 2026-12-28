@@ -21,6 +21,7 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 import { FetchLifecycle } from "./fetch-lifecycle.js";
 import { cancelPending, completedInvocations, type InvocationState } from "./invocation-state.js";
 import { podmanDialect } from "./podman-dialect.js";
+import { probeUnitInUse } from "./probe-unit.js";
 import { timedProof } from "./reap-timings.js";
 import { ScratchChecks } from "./scratch-proof.js";
 import {
@@ -430,13 +431,17 @@ export class ContainerLifecycle implements FetchLease {
 
   /**
    * Removes the sandbox tmpfs volumes no container uses, skipping those of units this process is
-   * creating or holds and those of a dependency fetch in flight.
+   * creating or holds, those of a probe a live process runs and those of a dependency fetch in
+   * flight.
    */
   async sweepOrphanVolumes(): Promise<VolumeSweepResult> {
     await this.fetchLifecycle.sweepFetchResidue();
     return await sweepOrphanSandboxVolumes(
       this.dependencies,
-      (unit) => this.ownedUnits.has(unit) || this.fetchLifecycle.fetchUnitInFlight(unit),
+      (unit) =>
+        this.ownedUnits.has(unit) ||
+        probeUnitInUse(unit) ||
+        this.fetchLifecycle.fetchUnitInFlight(unit),
       (name, unit, remove) => this.fetchLifecycle.removeSweepVolume(name, unit, remove),
     );
   }
@@ -446,25 +451,14 @@ export class ContainerLifecycle implements FetchLease {
     readonly dialect: RuntimeDialect;
     readonly remove: (container: string) => Promise<RemovalResult>;
     readonly removeProbeWorkspace: (path: string) => Promise<RemovalResult>;
-    readonly claimUnit: (container: string) => () => void;
     readonly sweepOrphanVolumes: () => Promise<VolumeSweepResult>;
   } {
     return {
       dialect: this.dialect,
       remove: (container) => this.remove(container),
       removeProbeWorkspace: (path) => this.removeProbeWorkspace(path),
-      claimUnit: (container) => this.claimUnit(container),
       sweepOrphanVolumes: () => this.sweepOrphanVolumes(),
     };
-  }
-
-  /**
-   * Marks a unit whose volumes the probe is about to create, so the sweep leaves them alone; the
-   * returned release drops the mark when the unit was never created. A proven removal drops it too.
-   */
-  claimUnit(container: string): () => void {
-    this.ownedUnits.add(container);
-    return () => this.ownedUnits.delete(container);
   }
 
   /** Removes the workspace of a failed direct creation, unless its unit may still have it bound. */

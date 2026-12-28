@@ -2,7 +2,6 @@ import type { Resources } from "@cell/contract";
 import type { Stats } from "node:fs";
 
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
 
 import type { InvocationProbe } from "./invocation-probe.js";
 import type { RuntimeDialect, UnitCreateSpec } from "./runtime-dialect.js";
@@ -26,7 +25,8 @@ import {
 } from "./probe-checks.js";
 import { requireProbeCommand } from "./probe-command.js";
 import { parseJson, parseProcMap } from "./probe-data.js";
-import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
+import { type ProbeUnit, type ProbeUnitOptions, ProbeUnits } from "./probe-unit.js";
+import { podmanFailure } from "./process.js";
 import {
   SLOT_QUOTA_REQUIRED_DETAIL,
   slotReferenceOnAnotherFilesystem,
@@ -34,14 +34,12 @@ import {
   storageLimitStatus,
   type StorageProber,
 } from "./storage-limit.js";
-import { createSandboxTmpfsVolumes, removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
+import { createSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
 import {
   isDigestImage,
   isSafeId,
-  makeWorkspaceDirectory,
   type PodmanInfo,
   probeStaticInspectionReason,
-  probeUnitName,
   realPath,
   runtimeUnavailableReason,
   text,
@@ -59,17 +57,14 @@ function invocationNote({ unavailable, undelegated }: InvocationProbe): string {
   return "";
 }
 
-interface ProbeOptions {
+interface ProbeOptions extends ProbeUnitOptions {
   readonly probeInvocation: (unit: string) => Promise<InvocationProbe>;
   readonly images: ReadonlySet<string>;
-  readonly run: (request: CommandRequest) => Promise<CommandResult>;
-  readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
   /** The probe unit is created as the lease units are, so it proves what they will run. */
   readonly dialect: RuntimeDialect;
   readonly storageRoot: string;
   readonly runRoot: string;
   readonly idSource: () => string;
-  readonly workspaceRoot: string;
   readonly dependencyRoot: string;
   readonly dependencyCacheRoot: string;
   readonly storageIsolation: StorageIsolation;
@@ -80,18 +75,16 @@ interface ProbeOptions {
   readonly serviceUid: number;
   readonly serviceGid: number;
   readonly probeInfoTimeoutMs: number;
-  readonly removeProbeWorkspace: (
-    path: string,
-  ) => Promise<{ readonly removed: boolean; readonly error?: Error }>;
-  readonly remove: (unit: string) => Promise<{ readonly removed: boolean; readonly error?: Error }>;
-  /** Marks the probe unit as this process's own, so the orphan volume sweep skips its volumes. */
-  readonly claimUnit: (unit: string) => () => void;
   readonly sweepOrphanVolumes: () => Promise<{ readonly failed: readonly string[] }>;
 }
+
+/** Probes one backend. One instance serves all its probes: it keeps what they still have to remove. */
 export class LinuxProbe {
   private readonly options: ProbeOptions;
+  private readonly units: ProbeUnits;
   constructor(options: ProbeOptions) {
     this.options = options;
+    this.units = new ProbeUnits(options);
   }
   /**
    * The dialect hears when every probe started and how it ended: it may hold units back until
@@ -125,6 +118,7 @@ export class LinuxProbe {
         this.options.runRoot,
       );
       if (runtimeProblem !== undefined) return { available: false, detail: runtimeProblem };
+      await this.units.reclaim();
       await this.sweepOrphanVolumes();
       const storageLimit = await storageLimitStatus(this.options.storageProber, {
         workspaceRoot: this.options.workspaceRoot,
@@ -239,9 +233,6 @@ export class LinuxProbe {
   }
 
   private async probeUnit(image: string, probeId: string): Promise<LinuxBackendProbe> {
-    const leaseId = `probe-${probeId}`;
-    const unit = probeUnitName(probeId);
-    const workspace = join(this.options.workspaceRoot, leaseId);
     const limits: Resources = {
       memGiB: 1,
       cpuPct: 100,
@@ -253,61 +244,41 @@ export class LinuxProbe {
       diskGiB: 0.001,
       inodes: 4096,
     };
-    const { dialect } = this.options;
+    await this.options.dialect.prepare("probe");
+    const unit = await this.units.open(probeId);
     const spec: UnitCreateSpec = {
-      container: unit,
+      container: unit.name,
       image,
-      workspace,
+      workspace: unit.workspace,
       limits,
       dependencies: this.options.dependencyRoot,
       cgroupParent: this.options.cgroupParentSlice,
     };
-    await dialect.prepare("probe");
-    await makeWorkspaceDirectory(workspace);
-    const releaseClaim = this.options.claimUnit(unit);
-    const volumes = await createSandboxTmpfsVolumes(this.options, unit, limits);
-    if (volumes !== undefined) {
-      await this.removeProbeVolumes(unit);
-      releaseClaim();
-      await this.options.removeProbeWorkspace(workspace);
-      return {
-        available: false,
-        detail: dialect.failure("probe-create-volumes", volumes).message,
-      };
-    }
-    const created = await this.options.run(this.options.base(dialect.createArgv(spec)));
-    if (created.code !== 0) {
-      await this.removeProbeVolumes(unit);
-      releaseClaim();
-      await this.options.removeProbeWorkspace(workspace);
-      return {
-        available: false,
-        detail: dialect.failure("probe-create", created).message,
-      };
-    }
-    let inspectionProblem: string | undefined;
+    let problem: string | undefined;
     let invocation: InvocationProbe = {};
-    let cleanupFailure: Error | undefined;
+    let left: Error | undefined;
     try {
-      inspectionProblem = await this.inspectProbeUnit(spec);
-      if (inspectionProblem === undefined) invocation = await this.options.probeInvocation(unit);
+      problem = (await this.createProbeUnit(unit, spec)) ?? (await this.inspectProbeUnit(spec));
+      if (problem === undefined) invocation = await this.options.probeInvocation(unit.name);
     } finally {
-      const removedUnit = await this.options.remove(unit);
-      const removedWorkspace = await this.options.removeProbeWorkspace(workspace);
-      cleanupFailure = removedUnit.error ?? removedWorkspace.error;
-      if (!removedUnit.removed || !removedWorkspace.removed)
-        inspectionProblem ??= cleanupFailure?.message ?? "Podman probe cleanup failed";
+      left = await this.units.discard(unit);
     }
-    return inspectionProblem === undefined
+    problem ??= left?.message;
+    return problem === undefined
       ? { available: true, detail: `rootless Podman with cgroup v2${invocationNote(invocation)}` }
-      : { available: false, detail: inspectionProblem.slice(0, 4096) };
+      : { available: false, detail: problem.slice(0, 4096) };
   }
 
-  /** Removes the probe unit's volumes when the unit was never created, logging an unproven removal. */
-  private async removeProbeVolumes(unit: string): Promise<void> {
-    const left = await removeSandboxTmpfsVolumes(this.options, unit);
-    if (left !== undefined)
-      console.error(this.options.dialect.failure("probe-volume-removal", left).message);
+  /** Creates the volumes and the unit; returns why that failed. */
+  private async createProbeUnit(
+    unit: ProbeUnit,
+    spec: UnitCreateSpec,
+  ): Promise<string | undefined> {
+    const { dialect } = this.options;
+    const volumes = await createSandboxTmpfsVolumes(this.options, unit.name, spec.limits);
+    if (volumes !== undefined) return dialect.failure("probe-create-volumes", volumes).message;
+    const created = await unit.create(this.options.base(dialect.createArgv(spec)));
+    return created.code === 0 ? undefined : dialect.failure("probe-create", created).message;
   }
 
   private async inspectProbeUnit(spec: UnitCreateSpec): Promise<string | undefined> {

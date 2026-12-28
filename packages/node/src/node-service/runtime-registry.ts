@@ -230,6 +230,8 @@ export class RuntimeRegistry {
 
   private async terminate(id: string, reason: Termination): ReturnType<ControlUnits["terminate"]> {
     const entry = this.entries.get(id);
+    // Before the runtime, whose termination waits for the operation that records content.
+    entry?.content?.stop();
     const stopping = entry?.runtime.terminate(reason);
     this.abort(id, reason === "preempted" ? "preempted" : "lease_invalid");
     await stopping;

@@ -175,6 +175,9 @@ const MIGRATIONS = [
   // durable evidence that startup must fence an absent unit through the create window.
   `ALTER TABLE leases ADD COLUMN unitReplacementAtS INTEGER
     CHECK (unitReplacementAtS IS NULL OR unitReplacementAtS >= 0);`,
+  // Every collection pass looks up a lease's donors. IF NOT EXISTS: lease history retention built
+  // this index by itself before every store had it.
+  "CREATE INDEX IF NOT EXISTS leases_by_adopter ON leases (movedTo);",
 ];
 
 export const LEASE_SCHEMA_VERSION = MIGRATIONS.length;

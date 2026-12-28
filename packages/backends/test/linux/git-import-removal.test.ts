@@ -394,7 +394,7 @@ test("the backend's start-up probe sweeps leftover import containers when git im
       const name = `cell-git-import-${String(await exitedPid())}-${suffix}`;
       await writeFile(
         join(state.root, "podman-hook"),
-        `if [ "$5" = ps ]; then echo listed >> '${state.root}/listed'; echo '${name}'; exit 0; fi\n`,
+        `if [ "$5 $7" = 'ps --format' ]; then echo listed >> '${state.root}/listed'; echo '${name}'; exit 0; fi\n`,
       );
       expect(await state.backend.probe()).toMatchObject({ available: true });
       const removed = async (): Promise<boolean> =>

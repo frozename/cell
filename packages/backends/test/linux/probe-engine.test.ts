@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { type LinuxBackendInternals, podmanCreateArgv } from "#linux-backend";
 
 import { fakeCalls, verb } from "./fake-calls.js";
+import { PROBE_UNIT } from "./fake-inspection.js";
 import { cleanup, harness, image, limits } from "./harness.js";
 import { installedProfile, shippedProfile } from "./seccomp-model.js";
 
@@ -12,7 +13,7 @@ type Settings = NonNullable<Parameters<typeof harness>[0]>;
 type Dialect = NonNullable<LinuxBackendInternals["dialect"]>;
 
 const AVAILABLE = "rootless Podman with cgroup v2";
-const unit = "cell.probe-fake-probe";
+const unit = PROBE_UNIT;
 const engine = { seccompProfiles: true, ociRuntime: "crun" } as const;
 
 async function checkBuild(root: string): Promise<{ readonly path: string; content: string }> {

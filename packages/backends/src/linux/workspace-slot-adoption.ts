@@ -1,14 +1,14 @@
 import type { Resources } from "@cell/contract";
 
-import { isMoveUnsettled, WorkspaceAdoptionPreChange } from "@cell/executor";
+import { isMoveUnsettled, type UnusedWorkspace, WorkspaceAdoptionPreChange } from "@cell/executor";
 import { dirname } from "node:path";
 
 import type { StorageProber } from "./storage-limit.js";
 import type { WorkspaceRemoval } from "./workspace-removal.js";
-import type { WorkspaceSlots } from "./workspace-slots.js";
 
 import { leaseDiskBudget, slotQuotaMatchesBudget } from "./disk-quota.js";
 import { safeLeaseName } from "./validation.js";
+import { inSlotRecord, type WorkspaceSlots } from "./workspace-slots.js";
 
 /**
  * Adopts the donor's tree for the new lease: in place under a slot layout, by transferring
@@ -127,19 +127,22 @@ export async function reclaimStaleSlotBinding(
 /**
  * Frees the slot of an ended lease that never came to own its workspace. `inUse` tells whether a
  * unit of the lease exists; when it rejects, the slot is kept. It is asked only for a lease that
- * has a binding, so at most once for each slot.
+ * has a binding, so at most once for each slot. Without a slot pool nothing is reserved apart from the
+ * workspace directory; a slot that a pool configured earlier still records for the lease is left alone.
  */
 export async function reclaimUnusedSlot(
   slots: WorkspaceSlots | undefined,
+  workspaceRoot: string,
   leaseId: string,
   inUse: () => Promise<boolean>,
-): Promise<boolean> {
+): Promise<UnusedWorkspace> {
   safeLeaseName(leaseId);
-  if (slots === undefined) return false;
-  if ((await slots.binding(leaseId)) !== undefined && (await inUse()))
-    throw new Error("a unit may still use the workspace slot");
+  if (slots === undefined)
+    return (await inSlotRecord(workspaceRoot, leaseId)) ? "unproven" : "nothing-reserved";
+  const bound = (await slots.binding(leaseId)) !== undefined;
+  if (bound && (await inUse())) throw new Error("a unit may still use the workspace slot");
   await slots.releaseUnused(leaseId);
-  return true;
+  return bound ? "freed" : "nothing-reserved";
 }
 
 /**

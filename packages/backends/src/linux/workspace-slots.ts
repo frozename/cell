@@ -155,6 +155,26 @@ function decodeRecord(contents: string): DecodedRecord {
   return { bindings, holds, holdsPresent };
 }
 
+/** The slot record under a workspaces root; an empty one when no pool ever wrote it. */
+async function readRecord(root: string): Promise<DecodedRecord> {
+  try {
+    const path = `${root}/${BINDINGS_ROOT}/${BINDINGS_FILE}`;
+    const contents = await confinedIO<Promise<Uint8Array>, []>(root, path, readFile);
+    if (contents.byteLength > BINDINGS_MAX_BYTES)
+      throw new Error("Workspace slot binding record is too large");
+    return decodeRecord(new TextDecoder().decode(contents));
+  } catch (error) {
+    if (isMissing(error)) return { bindings: {}, holds: {}, holdsPresent: true };
+    throw error;
+  }
+}
+
+/** Whether the record a slot pool left under the root, configured now or not, names the lease. */
+export async function inSlotRecord(root: string, leaseId: string): Promise<boolean> {
+  const { bindings, holds } = await readRecord(root);
+  return Object.hasOwn(bindings, leaseId) || Object.values(holds).includes(leaseId);
+}
+
 interface Allocation {
   readonly binding: WorkspaceSlotBinding;
   readonly created: boolean;
@@ -275,18 +295,6 @@ export class WorkspaceSlots {
     return "value" in turn ? turn.value : await turn.rest();
   }
 
-  private async readRaw(): Promise<SlotRecord & { readonly holdsPresent: boolean }> {
-    try {
-      const contents = await confinedIO<Promise<Uint8Array>, []>(this.root, this.path, readFile);
-      if (contents.byteLength > BINDINGS_MAX_BYTES)
-        throw new Error("Workspace slot binding record is too large");
-      return decodeRecord(new TextDecoder().decode(contents));
-    } catch (error) {
-      if (isMissing(error)) return { bindings: {}, holds: {}, holdsPresent: true };
-      throw error;
-    }
-  }
-
   /**
    * The record, with a legacy one — written before holds existed — migrated on read: any
    * binding whose lease has a tree parked under quarantine becomes a hold on that lease's
@@ -297,7 +305,7 @@ export class WorkspaceSlots {
    * the holds field.
    */
   private async read(): Promise<DecodedRecord> {
-    const record = await this.readRaw();
+    const record = await readRecord(this.root);
     if (record.holdsPresent || this.internals.quarantined === undefined) return record;
     const moved: [string, string][] = [];
     for (const [leaseId, slot] of Object.entries(record.bindings)) {

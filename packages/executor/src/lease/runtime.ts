@@ -656,7 +656,9 @@ export class LeaseRuntime {
   }
 
   /**
-   * Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. Callers
+   * Waits for in-flight createLease and kill before cleanup, bounded by backend timeouts. It also
+   * waits for the content store to record what a published snapshot uploaded, so the caller first
+   * tells a store it passed as `content` to stop. Callers
    * share a running attempt and a proven one stays final; after an attempt that left the unit
    * unproven, `isCleanupUnproven` is true and the next call tries the removal again. That covers
    * the unit of a failed creation whose backend rejected with UnitRemovalUnproven; any other

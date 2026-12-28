@@ -1,19 +1,21 @@
+import type { UnusedWorkspace } from "@cell/executor";
+
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import type { WorkspaceGcDiagnostic } from "../src/workspace-gc.js";
 
+import { UNUSED_PER_PASS } from "../src/workspace-gc-store.js";
 import { collectUnderPressure, collectWorkspaces } from "../src/workspace-gc.js";
 import { client, fixture, type GcFixture, receipt, usage, zero } from "./workspace-gc-fixture.js";
 
 /** A backend that holds a place for each id in `reserved`, and refuses to free those in `used`. */
 function reserving(f: GcFixture, reserved: Set<string>, used = new Set<string>()): string[] {
   const asked: string[] = [];
-  f.backend.reclaimUnusedWorkspace = (id): Promise<boolean> => {
+  f.backend.reclaimUnusedWorkspace = (id): Promise<UnusedWorkspace> => {
     asked.push(id);
     if (used.has(id)) return Promise.reject(new Error("in use"));
-    reserved.delete(id);
-    return Promise.resolve(true);
+    return Promise.resolve(reserved.delete(id) ? "freed" : "nothing-reserved");
   };
   return asked;
 }
@@ -95,7 +97,7 @@ test("a place that could not be freed is asked for again and holds up no other",
 
   f.acquireUnprovisioned("third");
   f.release("third");
-  f.backend.reclaimUnusedWorkspace = (): Promise<boolean> => Promise.resolve(false);
+  f.backend.reclaimUnusedWorkspace = (): Promise<UnusedWorkspace> => Promise.resolve("unproven");
   await collectWorkspaces(options);
   expect(receipt(db, "third")).toBeNull();
 });
@@ -114,4 +116,115 @@ test("the place is freed before the reclaim proof is attempted", async () => {
   f.release("crashed");
   await collectWorkspaces({ ...f.options, reclaimProofs: true });
   expect(proven).toEqual([true]);
+});
+
+/** Adds ended leases that never owned a workspace, named and ordered `lease-0000` onwards. */
+function addUnused(f: GcFixture, count: number, owner = client): string[] {
+  const seed = `seed-${owner}`;
+  f.acquireUnprovisioned(seed, owner);
+  f.release(seed, owner);
+  using db = new Database(f.path);
+  const columns = db
+    .query<{ name: string }, []>("SELECT name FROM pragma_table_info('leases')")
+    .all()
+    .map(({ name }) => name);
+  const ids = Array.from({ length: count }, (_, at) => `${owner}-${String(at).padStart(4, "0")}`);
+  // The trigger only keeps node code from inserting an unowned lease in one step.
+  const trigger = db
+    .query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_schema WHERE name = 'require_workspace_owner'",
+    )
+    .get();
+  db.run("DROP TRIGGER require_workspace_owner");
+  const values = columns.map((name) => (name === "id" || name === "slot" ? "$id" : name));
+  const insert = db.query<never, { $id: string }>(
+    `INSERT INTO leases (${columns.join(", ")}) SELECT ${values.join(", ")} FROM leases WHERE id = '${seed}'`,
+  );
+  db.transaction(() => {
+    for (const id of ids) insert.run({ $id: id });
+  })();
+  db.run(`DELETE FROM events WHERE leaseId = '${seed}'`);
+  db.run(`DELETE FROM leases WHERE id = '${seed}'`);
+  db.run(trigger?.sql ?? "");
+  return ids;
+}
+
+// Kills: asking for a lease again after the backend said that nothing was reserved for it.
+test("a lease nothing was reserved for is asked for once", async () => {
+  using f = fixture();
+  const ids = addUnused(f, 20);
+  const asked = reserving(f, new Set());
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  expect(asked).toEqual(ids);
+  await collectWorkspaces(f.options);
+  expect(asked).toEqual(ids);
+});
+
+// Kills: recording a lease as proven empty although its backend has no way to say so.
+test("leases of a backend that reserves no place are passed over without a receipt", async () => {
+  using f = fixture();
+  const [first = ""] = addUnused(f, 3);
+  expect(await collectWorkspaces(f.options)).toEqual(zero);
+  using db = new Database(f.path);
+  expect(receipt(db, first)).toBeNull();
+  const asked = reserving(f, new Set());
+  await collectWorkspaces(f.options);
+  expect(asked).toHaveLength(3);
+});
+
+// Kills: a pass that asks for every such lease however many there are, one that starts at the same
+// lease each time and so never reaches those behind leases that stay unproven, or one whose place
+// in one client's leases decides where another client's pass starts.
+test("passes ask for a bounded number of leases each and reach every one in turn", async () => {
+  using f = fixture();
+  const ids = addUnused(f, UNUSED_PER_PASS + 10);
+  const others = addUnused(f, 5, "other-client");
+  const asked = reserving(f, new Set(), new Set([...ids, ...others]));
+  await collectWorkspaces(f.options);
+  expect(asked.splice(0)).toEqual(ids.slice(0, UNUSED_PER_PASS));
+  await collectWorkspaces({ ...f.options, client: "other-client" });
+  expect(asked.splice(0)).toEqual(others);
+  await collectWorkspaces(f.options);
+  expect(asked.splice(0)).toEqual(ids.slice(UNUSED_PER_PASS));
+  await collectWorkspaces(f.options);
+  expect(asked.splice(0)).toEqual(ids.slice(0, UNUSED_PER_PASS));
+});
+
+// Kills: ending one pass with nothing asked when the last one stopped exactly behind the last lease.
+test("a pass that starts behind the last lease goes on at the first one", async () => {
+  using f = fixture();
+  const ids = addUnused(f, UNUSED_PER_PASS);
+  const asked = reserving(f, new Set(), new Set(ids));
+  await collectWorkspaces(f.options);
+  await collectWorkspaces(f.options);
+  expect(asked).toEqual([...ids, ...ids]);
+});
+
+// Kills: a pass over leases whose answers take no I/O that keeps timers and requests from running
+// until it ends, or that does not look at its signal between two leases.
+test("the event loop turns between two leases, and an abort ends the pass there", async () => {
+  using f = fixture();
+  addUnused(f, 100);
+  const stop = new AbortController();
+  let turns = 0;
+  let turning = true;
+  const turn = (): void => {
+    turns += 1;
+    if (turning) setImmediate(turn);
+  };
+  const asked: { id: string; turns: number }[] = [];
+  f.backend.reclaimUnusedWorkspace = (id): Promise<UnusedWorkspace> => {
+    asked.push({ id, turns });
+    if (asked.length === 50)
+      setImmediate(() => {
+        stop.abort();
+      });
+    return Promise.resolve("unproven");
+  };
+  setImmediate(turn);
+  await collectWorkspaces({ ...f.options, signal: stop.signal });
+  turning = false;
+  expect(new Set(asked.map((ask) => ask.turns)).size).toBe(asked.length);
+  expect(asked.length).toBeGreaterThanOrEqual(50);
+  expect(asked.length).toBeLessThan(55);
 });

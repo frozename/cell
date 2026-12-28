@@ -20,7 +20,12 @@ import {
   SCRATCH_CHECK_NAME,
 } from "#linux-backend";
 
-import { type BadInspection, inspectionCommand, recordCreate } from "./fake-inspection.js";
+import {
+  type BadInspection,
+  inspectionCommand,
+  PROBE_ID,
+  recordCreate,
+} from "./fake-inspection.js";
 import {
   invocationGate,
   invocationInspection,
@@ -571,7 +576,7 @@ esac
         uid: 2000,
         gid: 2000,
       }),
-      idSource: (): string => "fake-probe",
+      idSource: (): string => PROBE_ID,
       envAllowlist: settings.envAllowlist ?? ["CI"],
       ...timeoutOptions(settings),
       ...(settings.workspaceSlots === undefined ? {} : { workspaceSlots: settings.workspaceSlots }),

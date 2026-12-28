@@ -1,4 +1,11 @@
 import { join } from "node:path";
+import { pid } from "node:process";
+
+/** The id source of the harness gives this id; a probe unit is named after it and its process. */
+export const PROBE_ID = "fake-probe";
+const UNIT_ID = `p${String(pid)}-${PROBE_ID}`;
+export const PROBE_UNIT = `cell.probe-${UNIT_ID}`;
+export const PROBE_WORKSPACE = `probe-${UNIT_ID}`;
 
 export type BadInspection =
   | "caps"
@@ -40,7 +47,7 @@ function fakeInspection(
       Mounts: [
         {
           Type: "bind",
-          Source: join(canonicalRoot, "workspaces", "probe-fake-probe"),
+          Source: join(canonicalRoot, "workspaces", PROBE_WORKSPACE),
           Destination: "/workspace",
           RW: true,
           Options: ["nosuid", "nodev", "rbind"],
@@ -60,13 +67,13 @@ function fakeInspection(
           ["/home/sandbox", "home"],
         ].map(([destination, suffix]) => ({
           Type: "volume",
-          Name: `cell.probe-fake-probe-${String(suffix)}`,
+          Name: `${PROBE_UNIT}-${String(suffix)}`,
           Source: join(
             root,
             "podman",
             "root",
             "volumes",
-            `cell.probe-fake-probe-${String(suffix)}`,
+            `${PROBE_UNIT}-${String(suffix)}`,
             "_data",
           ),
           Destination: destination,
@@ -86,11 +93,11 @@ function fakeInspection(
       ],
       HostConfig: {
         Binds: [
-          `${join(root, "workspaces", "probe-fake-probe")}:/workspace:U,nosuid,nodev`,
+          `${join(root, "workspaces", PROBE_WORKSPACE)}:/workspace:U,nosuid,nodev`,
           `${join(root, "dependencies")}:` +
             `/workspace/node_modules:${bad === "dependency-rw" ? "rw" : "ro"},nosuid,nodev`,
-          "cell.probe-fake-probe-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind",
-          "cell.probe-fake-probe-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind",
+          `${PROBE_UNIT}-tmp:/tmp:rw,noexec,nosuid,nodev,U,rprivate,rbind`,
+          `${PROBE_UNIT}-home:/home/sandbox:rw,noexec,nosuid,nodev,U,rprivate,rbind`,
         ],
         Tmpfs: {},
         CapDrop: [

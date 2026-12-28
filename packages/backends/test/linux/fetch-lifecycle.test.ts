@@ -171,7 +171,9 @@ test.each(["release", "sweep"] as const)("%s reclaims only the failed fill", asy
       expect(
         Uint8Array.from(await readFile(join(staging, activeStage, "tree", "package.json"))),
       ).toEqual(Uint8Array.from(inputs.rootManifest));
-      expect((await readFile(f.argvLog, "utf8")).match(/^ps$/gmu)).toHaveLength(1);
+      const log = await readFile(f.argvLog, "utf8");
+      // The first probe also lists the probe units of earlier processes.
+      expect(log.match(/^ps\n--all\n(?!--filter\nname=\^cell\.probe-$)/gmu)).toHaveLength(1);
     } finally {
       await flag("fetch-create-release");
       await filling;

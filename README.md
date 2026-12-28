@@ -18,7 +18,7 @@ A client and a node need a small, versioned boundary rather than shared runtime 
 - **Distinguish refusal from failure.** "Did not run" is separate from "ran and failed." A client can fall back without mistaking a refusal for a command result.
 - **Keep credentials out.** The environment is an allowlist re-checked on the node. Workspace sync rejects credential files and scans content for token shapes.
 - **Make isolation explicit.** Network is per kind and denied by default. No kind gets the host network. Each flavour documents what it does and does not isolate.
-- **Bound every lease.** Leases have a TTL, resource limits, and an output cap. Expiry kills lease processes; garbage collection does not delete a workspace held by a live lease.
+- **Bound every lease.** Leases have a TTL, resource limits, and an output cap. Expiry kills lease processes at the next sweep or lease-store call that expires the lease (see [When expiry takes effect](./docs/embedding.md#when-expiry-takes-effect)); garbage collection does not delete a workspace held by a live lease.
 - **Make outcomes observable.** Every lease and refusal produces a structured event with its reason.
 
 Cell does not provide fleet admission or placement; `llamactl` owns those. It is not a model inference runtime, a credential broker beyond the contract, a source-control workflow, a central broker, or a multi-tenant hosting service for strangers. A client owns write-back; Cell has no worktree of record, `git push`, pull request, or land operation.
@@ -185,7 +185,7 @@ The Linux probe reports `storageLimit` as `enforced`, `separated`, or `unenforce
 
 An embedder chooses backends with `backendsForPlatform(platform, linuxOptions)` or `hostBackends(linuxOptions)` from `@cell/backends`. Linux requires a digest-pinned `imageAllowlist` and an `envAllowlist`.
 
-Create the node service with `await createNodeService(deps)` from `@cell/node`. It resolves to `{ control: ControlPlane; handle(input): Promise<number>; close(): Promise<void> }`. Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain`, and `events`. Call `service.control.sweep()` on a schedule. `service.control.preempt(leaseId)` is a trusted in-process call and must not be exposed to clients.
+Create the node service with `await createNodeService(deps)` from `@cell/node`. It resolves to `{ control: ControlPlane; handle(input): Promise<number>; close(): Promise<void> }`. Bind tRPC procedures to `control.offer`, `acquire`, `renew`, `release`, `list`, `drain`, and `events`. Call `service.control.sweep()` every second and monitor that loop: expiry takes effect there. `service.control.preempt(leaseId)` is a trusted in-process call and must not be exposed to clients.
 
 A client constructs dependencies with `createClientDependencies({...})` and invokes `runClient(argv, deps)` for the CLI-compatible exit code or `runClientOutcome(argv, deps)` for the same run as a structured result. See [`docs/embedding.md`](./docs/embedding.md) for the full wiring.
 

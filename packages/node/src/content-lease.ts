@@ -18,8 +18,14 @@ function skipFull(error: unknown): undefined {
   throw error;
 }
 
-/** One lease's view of the content store; close() drops every hold the lease took. */
+/** One lease's view of the content store. */
 export interface LeaseContentStore extends WorkspaceContentStore {
+  /**
+   * Records nothing more for the lease: an ingest that runs ends with the file it is storing. The
+   * lease keeps its holds, which its runtime may still read from until it has stopped.
+   */
+  stop(): void;
+  /** Stops, and drops every hold the lease took. Call it once the lease's runtime has stopped. */
   close(): Promise<void>;
 }
 
@@ -119,14 +125,14 @@ export function leaseContentStore(
       let refused = 0;
       try {
         for (const { sha256, size, data } of blobs) {
+          // Recording runs outside the busy window, so the lease may end during any upload. The
+          // upload in hand finishes, and the hold it took goes with the others below.
+          if (lifetime.closed) break;
           // A blob the cap refuses holds nothing, and a smaller later blob may still fit.
           const outcome = await store
             .upload(client, kind, { sha256, size }, data, holder)
             .catch(skipFull);
           if (outcome === undefined) refused += 1;
-          // Recording runs outside the busy window, so the lease may close mid-upload; nothing
-          // more is recorded for it and the hold that upload took must not outlive it.
-          if (lifetime.closed) break;
           await pacer.spend(size);
         }
       } catch (error) {
@@ -158,6 +164,9 @@ export function leaseContentStore(
           `Content store copied ${String(placements.copy)} of ${String(offered)} supplied files it offered for a clone`,
         );
       }
+    },
+    stop(): void {
+      lifetime.closed = true;
     },
     async close(): Promise<void> {
       lifetime.closed = true;

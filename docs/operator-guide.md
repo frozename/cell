@@ -10,7 +10,7 @@ cell has no standalone daemon and no configuration file. A node is a library, `@
 2. Check out the release you intend to run and run `bun install`. Every dependency is pinned exactly, and the packages export raw TypeScript, so there is no build step and no `dist/` directory to deploy.
 3. On Linux, provide rootless Podman and build or pull the pinned sandbox image from [`images/Containerfile`](../images/Containerfile). Reference the image by digest in the backend's image allowlist. The macOS backends report themselves unavailable, so a macOS host cannot run work yet.
 4. Provision, outside cell and before the first start: an absolute state directory for the lease database (the node writes the database, its SQLite sidecars and a `.provisioned` marker there; see [Rollback](#rollback)), the control credential verification keys, the per-node exec key (at least 32 bytes) and the list of environment names a sandbox may receive.
-5. In the embedder, await `createNodeService(deps)` once per node database. It resolves after startup recovery. If it rejects, publish neither transport. Schedule `service.control.sweep()` and call `service.control.wake()` as described in [embedding.md](embedding.md).
+5. In the embedder, await `createNodeService(deps)` once per node database. It resolves after startup recovery. If it rejects, publish neither transport. Schedule `service.control.sweep()` every second and call `service.control.wake()` as described in [embedding.md](embedding.md). The node has no timer of its own: a lease past its TTL or idle limit ends, and its processes are killed, only at the next sweep or lease-store call that expires it. Monitor that the loop keeps running; see [When expiry takes effect](embedding.md#when-expiry-takes-effect) and the `sweep` count in [Reading the snapshot](#reading-the-snapshot).
 
 Run no heavy job to verify an install. Reading the `health()` result and the snapshot (see [Reading health](#reading-health) and [Reading the snapshot](#reading-the-snapshot)) is enough to confirm the node came up.
 
@@ -169,8 +169,8 @@ pruning by default; an explicitly empty value is invalid. Embedders can override
 service option.
 
 Each `service.control.sweep()` prunes a bounded number of pages. Startup can also prune a bounded
-number once the optional indexes exist; the first sweep builds them. That one-time build scans the
-existing lease and event history, so its cost grows with the retained backlog. The indexes are built
+number once its optional objects exist; the first sweep builds them. That one-time build scans the
+existing event history, so its cost grows with the retained backlog. The objects are built
 as independent steps before page deletion, outside the pruning write transactions, and never block
 startup readiness. With retention off the node creates none of these objects. Retention does not schedule
 workspace GC. A lease is eligible only after it has ended, its cleanup has finished, the retention
@@ -340,6 +340,12 @@ A node that crashed, or was stopped with leases running, can leave units behind.
 
 With `workspaceSlots` configured, a node that stops after it bound a slot and before it recorded the workspace as its own leaves a binding that no lease uses. Once that lease has ended and its cleanup is done, the next workspace collection frees the slot. It does so only when no container of the lease is listed in any state, the listing succeeded, nothing of the lease is under quarantine, and the workspace directory is empty: the directory is removed with a call that fails when it holds anything. Otherwise the slot stays bound, the collection reports `removal-failed` for that lease, and the next one tries again. A directory that is not empty is never removed this way, so look at what it holds before you clear it by hand.
 
+### Probe units of an earlier process
+
+The capability probe creates a unit of its own, `cell.probe-p<pid>-<id>`, with two volumes and the workspace directory `probe-p<pid>-<id>`, where `<pid>` is the node process. It removes them when it ends. When a create does not end by its deadline, or Podman cannot show that the unit is gone, that probe fails, the log says `probe unit not proven removed` with the unit's name, and each later probe tries the removal again. While three such units are left, the backend creates no further probe unit and reports `Podman probe units of earlier probes are not proven removed`.
+
+Before it creates its first unit, the backend removes the probe units and workspaces of processes that have ended, and it repeats that at each probe until none is left. It leaves those of a live process alone, so nodes that share a backend root do not disturb each other. A listing or a removal that fails is logged and does not make the backend unavailable. Three kinds of leftover stay and can be removed by hand once no node uses them: one whose process id an unrelated process has since taken, one of a node in another process id namespace whose number is in use here, and one from an older version whose name holds no process id. Do not share a backend root between nodes in different process id namespaces: neither can tell whether the other's process is alive.
+
 ### Storage helpers that outlive their client
 
 On Linux the backend changes storage and cgroups through short-lived `podman unshare` helpers. A helper can outlive the Podman client that started it, for example when the client is stopped at a deadline. Each kind handles that in one of three ways:
@@ -456,7 +462,7 @@ The snapshot always has two parts, `counters` and `phases`. The `exec`, `checkCa
   - `syncRejects`: decoded sync requests refused for a reject or quota outcome.
   - `gitInRejects`: decoded `git-in` requests refused for a reject or quota outcome, refused bundles included. A rise with no matching client change suggests a client sending malformed or hostile bundles.
   - `decodeGuardTrips`: requests refused by the header, duplicate-key, body framing or archive decode guards. A sudden rise suggests a misbehaving or hostile client.
-- **`phases`**: for each of `stateOpen`, `workspaceRecovery`, `request`, `sweep` and `shutdown`, a `count`, a `totalMs` and a `maxMs`. Divide `totalMs` by `count` for a mean. A large `maxMs` for `stateOpen` or `workspaceRecovery` explains a slow start; a growing `sweep` mean means cleanup retries are piling up.
+- **`phases`**: for each of `stateOpen`, `workspaceRecovery`, `request`, `sweep` and `shutdown`, a `count`, a `totalMs` and a `maxMs`. Divide `totalMs` by `count` for a mean. A large `maxMs` for `stateOpen` or `workspaceRecovery` explains a slow start; a growing `sweep` mean means cleanup retries are piling up. Alert when the `sweep` count stops rising for several intervals of your sweep loop: leases then expire late or not at all, while `health()` can still report `ready: true`.
 - **`exec`**: present only when `execTimings` is `local` or `trailer`. It aggregates every exec that reached a lease; a request refused before its exec token named a lease is not counted, and the counters above cover it.
   - `outcomes`: execs that ended with an RC trailer (`exit`), with a node timeout (`timeout`) or with an ERR line (`error`).
   - `wall`: a histogram of each exec's wall time on the node, from receiving the request to composing its final line.

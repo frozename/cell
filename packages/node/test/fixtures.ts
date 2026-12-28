@@ -37,7 +37,7 @@ export const clock = (): number => 100;
 
 /** Columns and their index that did not exist in the v9 shape these tests synthesize. */
 export function stripReuseColumns(db: Database): void {
-  db.run("DROP INDEX leases_reuse");
+  db.run("DROP INDEX leases_by_adopter; DROP INDEX leases_reuse");
   for (const column of [
     "movedTo",
     "adoptedAtS",

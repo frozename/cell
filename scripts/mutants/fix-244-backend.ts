@@ -192,15 +192,15 @@ export const fix244Backend: MutantSet = {
     {
       id: "244-431",
       file: PROBE,
-      find: "      if (inspectionProblem === undefined) invocation = await this.options.probeInvocation(unit);",
-      replace: "      invocation = await this.options.probeInvocation(unit);",
+      find: "      if (problem === undefined) invocation = await this.options.probeInvocation(unit.name);",
+      replace: "      invocation = await this.options.probeInvocation(unit.name);",
       change: "probe the invocation boundary of a unit that failed inspection",
       tests: PROBE_TESTS,
     },
     {
       id: "244-432",
       file: PROBE,
-      find: " invocation = await this.options.probeInvocation(unit);",
+      find: " invocation = await this.options.probeInvocation(unit.name);",
       replace: " invocation = {};",
       change: "never probe the invocation boundary",
       tests: PROBE_TESTS,
