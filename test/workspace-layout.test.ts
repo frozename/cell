@@ -79,6 +79,12 @@ test("internal dependencies are read from every dependency field", async () => {
   }
 });
 
+// The entry points a package has besides its main one.
+const SUBPATHS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  backends: { "./helper-entry": "./src/linux/helper-entry.ts" },
+  contract: { "./untrusted": "./src/untrusted/index.ts" },
+};
+
 // Kills: a package manifest that exports built output, drops ESM, or becomes publishable by accident.
 test("every package manifest follows the workspace convention", async () => {
   for (const dir of packageDirs()) {
@@ -87,11 +93,7 @@ test("every package manifest follows the workspace convention", async () => {
     expect(manifest["private"]).toBe(true);
     expect(manifest["type"]).toBe("module");
     expect(manifest["main"]).toBe("./src/index.ts");
-    expect(manifest["exports"]).toEqual(
-      dir === "backends"
-        ? { ".": "./src/index.ts", "./helper-entry": "./src/linux/helper-entry.ts" }
-        : { ".": "./src/index.ts" },
-    );
+    expect(manifest["exports"]).toEqual({ ".": "./src/index.ts", ...SUBPATHS[dir] });
   }
 });
 
