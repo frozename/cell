@@ -3,7 +3,7 @@ import type { DependencyPreparer, FillOutcome } from "@cell/executor";
 
 import { expect, spyOn, test } from "bun:test";
 import { mkdirSync, renameSync } from "node:fs";
-import { chmod, lstat, readdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getgid, getuid, kill } from "node:process";
 
@@ -242,6 +242,47 @@ test("a staging directory that cannot be renamed is kept as it is", async () => 
     expect(await readdir(parent, { recursive: true })).toEqual([...staged]);
   } finally {
     await chmod(parent, 0o700);
+    await clean(state);
+  }
+});
+
+// Kills: mounting the tree of an entry whose helper may still move or replace it, or retiring a
+// lease whose earlier view was of that entry.
+test("a view of a key that is out of use is not mounted again", async () => {
+  const { state, dependencies, next, fill } = await ending();
+  const view = { ...tuple, members: [] };
+  const mounts = async (): Promise<string[]> =>
+    (await readFile(state.argvLog, "utf8"))
+      .split("\n")
+      .filter((arg) => arg.includes(":/workspace/node_modules"));
+  try {
+    expect(await fill()).toMatchObject({ ok: true });
+    await writeFile(state.argvLog, "");
+    await dependencies.expose(view);
+    const mounted = await mounts();
+    expect(mounted).toHaveLength(1);
+    expect(mounted[0]).toStartWith(await realpath(entry(state.root)));
+    const previous = dependencies.currentViews();
+    expect(previous).toEqual(view);
+
+    await dependencies.suspend();
+    next.publish.push(unconfirmed);
+    await logged(async () => {
+      expect(await fill()).toMatchObject({ ok: false, reason: "unavailable" });
+    });
+    expect(await present(entry(state.root))).toBe(true);
+    await writeFile(state.argvLog, "");
+    await dependencies.expose(previous);
+    expect((await mounts()).filter((arg) => arg.includes(tuple.cacheKey))).toEqual([]);
+    expect(dependencies.currentViews()).toBeNull();
+
+    await dependencies.suspend();
+    expect(await fill(otherKey)).toMatchObject({ ok: true });
+    await dependencies.expose({ ...otherKey, members: [] });
+    expect(dependencies.currentViews()).toEqual({ ...otherKey, members: [] });
+    expect(await rejectionReason(dependencies.expose(view))).toContain("source is absent");
+    expect(dependencies.currentViews()).toEqual({ ...otherKey, members: [] });
+  } finally {
     await clean(state);
   }
 });

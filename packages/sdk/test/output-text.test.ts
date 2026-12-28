@@ -178,17 +178,21 @@ const shapes = [
   ["dropped sequences", "\u001b[2J"],
   ["escaped lines", "\\\\\n"],
   ["marker lines", "testhost-run: \n"],
+  ["escaped marker lines", "\\sandbox-exec: \n"],
 ] as const;
 
+const mostGrowth = 9;
+
 // The four steps hold the reply, its text, the sanitized text, the neutralized text and the copies
-// made while building each. Measured growth is 1 to 7 times the output; a list of the lines or of
-// the sequences takes from 16 to more than 100 times.
+// made while building each. For 16 MiB of these shapes that measured 1.3 to 6.9 times the output,
+// most of it for the escaped marker lines. The ratio is higher for a small output, where what the
+// runtime itself allocates weighs more (up to 17 for 1 MiB), so the limit holds for this size only.
 // Kills: a list of lines or sequences, or an object for each character, in any step from the reply to the sinks.
 test.each(shapes)("the client holds a small multiple of an output of %s", async (_, unit) => {
   const completed = await peakRatio(unit, `\n${trailer}`);
   expect(completed.rc).toBe(0);
-  expect(completed.ratio).toBeLessThan(12);
+  expect(completed.ratio).toBeLessThan(mostGrowth);
   const refused = await peakRatio(unit, "\n@@SANDBOX-ERR reject Rejected@@\n");
   expect(refused.rc).toBe(75);
-  expect(refused.ratio).toBeLessThan(12);
+  expect(refused.ratio).toBeLessThan(mostGrowth);
 });

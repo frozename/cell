@@ -111,6 +111,7 @@ function legacyFailure(stderr: string): string | undefined {
   return undefined;
 }
 
+/** The patterns use `[^\n]`, because `.` does not match CR, U+2028 or U+2029, which end no line. */
 function firstLineMatch(text: string, pattern: RegExp): RegExpExecArray | undefined {
   for (const line of outputLines(text)) {
     const match = pattern.exec(line);
@@ -124,9 +125,12 @@ function interpretDefer(stderr: string): Verdict {
   const rc = 75;
   const { marker } = parseMarkers(stderr, rc);
   if (marker?.kind === "defer") return { ran: false, reason: `defer:${marker.reason}` };
-  const legacy = firstLineMatch(stderr, /^testhost-run: DEFER (.+)\r?$/);
+  const legacy = firstLineMatch(stderr, /^testhost-run: DEFER ([^\n]*[^\r\n])\r?$/);
   if (legacy?.[1] !== undefined) return { ran: false, reason: `defer:${legacy[1].trim()}` };
-  if (firstLineMatch(stderr, /^testhost-run: heavy-job lock .* not acquired within /) !== undefined)
+  if (
+    firstLineMatch(stderr, /^testhost-run: heavy-job lock [^\n]* not acquired within /) !==
+    undefined
+  )
     return { ran: false, reason: "lock_not_acquired" };
   return { ran: false, reason: "not_run" };
 }
@@ -137,7 +141,8 @@ export function interpretExit(rc: number, stderr: string, checkClass?: CheckClas
   if (
     rc === 124 &&
     (parseMarkers(stderr, rc).marker?.kind === "timeout" ||
-      firstLineMatch(stderr, /^testhost-exec: .+ timed out after [1-9][0-9]*s\r?$/) !== undefined)
+      firstLineMatch(stderr, /^testhost-exec: [^\n]+ timed out after [1-9][0-9]*s\r?$/) !==
+        undefined)
   )
     return { ran: true, timedOut: true };
   if (rc === 127 && stderr === "") return { ran: false, reason: "spawn_failed" };

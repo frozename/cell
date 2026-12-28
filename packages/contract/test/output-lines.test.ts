@@ -34,6 +34,22 @@ test("neutralizing a text neutralizes each of its lines", () => {
   }
 });
 
+// Kills: missing a line, or losing a character, where a long text is divided into blocks.
+test("neutralizing a long text neutralizes each of its lines", () => {
+  const line = "testhost-run: a\n";
+  const long = "x".repeat(70_000);
+  for (const offset of [0, 1, 7, 8, 14, 15])
+    for (const text of [
+      `${"x".repeat(offset)}\n${line.repeat(20_000)}`,
+      `${"x".repeat(offset)}${line.repeat(20_000)}${long}`,
+      `${long}\n${line}${long}${line}${long}\n${line}`,
+      `${long}${"y\n".repeat(offset)}`,
+    ]) {
+      const expected = [...outputLines(text)].map(neutralizeChildLine).join("\n");
+      expect(neutralizeChildText(text) === expected, `offset ${String(offset)}`).toBe(true);
+    }
+});
+
 // Kills: returning the end of the text for a final empty line, or the start of an earlier line.
 test.each([
   ["", 0],

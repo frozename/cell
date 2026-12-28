@@ -583,6 +583,10 @@ export class DependencyCache {
     }
   }
 
+  /**
+   * Undefined for an entry that is absent or out of use: a helper may still move an entry that is
+   * out of use, so no container is given its tree, not even to restore a view it had before.
+   */
   async viewSources(views: DependencyViews): Promise<
     | {
         root: string;
@@ -591,6 +595,7 @@ export class DependencyCache {
     | undefined
   > {
     const entry = await this.entry(views);
+    if (this.outOfUse.has(entry)) return undefined;
     const layout = await this.layout();
     const tree = join(entry, "tree");
     const root = join(tree, "node_modules");
