@@ -19,7 +19,7 @@ import {
   readClientState,
   wireText,
 } from "./client-state.js";
-import { decodeWireJson } from "./json.js";
+import { decodeLocalJson } from "./json.js";
 import { deriveRepoKey, gitRepoKeyExec } from "./repo-key.js";
 
 type Local = Awaited<ReturnType<RunClientDependencies["readLocal"]>>;
@@ -171,7 +171,7 @@ async function rootText(source: Source, name: string): Promise<string | undefine
 
 function bunPin(pkg: string | undefined): string | undefined {
   if (pkg === undefined) return undefined;
-  const value = decodeWireJson(pkg);
+  const value = decodeLocalJson(pkg);
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new TypeError("Invalid root package manifest");
   }

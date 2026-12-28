@@ -7,7 +7,7 @@ import { FakeBackend, FakeClock } from "./fakes.js";
 
 type Entered = [ExecPhase, number][];
 
-function fixture(env: Readonly<Record<string, string>> = {}): {
+function fixture(env: ExecOptions["args"]["env"] = []): {
   options: ExecOptions;
   unit: FakeBackend["unit"];
   clock: FakeClock;
@@ -102,7 +102,7 @@ test("a failed launch enters spawn and collect but never run", async () => {
 
 // Kills: entering spawn before the environment and limit checks refuse the exec.
 test("a refused exec enters no executor phase", async () => {
-  const { options, unit, entered } = fixture({ SECRET: "value" });
+  const { options, unit, entered } = fixture([["SECRET", "value"]]);
   expect(await runStructuredExec(options)).toMatchObject({
     ok: false,
     error: { code: "reject" },

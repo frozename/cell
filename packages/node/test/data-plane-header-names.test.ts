@@ -1,7 +1,8 @@
+import type { JsonFinding } from "@cell/contract/untrusted";
+
 import { expect, test } from "bun:test";
 
-import { type JsonFinding, scanJson } from "../src/data-plane/json-scan.js";
-import { encode } from "./data-plane-fixtures.js";
+import { encode, jsonFinding } from "./data-plane-fixtures.js";
 
 const bounds = { values: 24, depth: 3 };
 
@@ -100,7 +101,7 @@ test("random JSON gets the finding its decoded names and values give", () => {
   for (let round = 0; round < 60_000; round++) {
     const few = Array.from({ length: 6 }, () => texts[random(texts.length)] ?? "");
     const json = randomJson(random, few, 4);
-    const finding = scanJson(encode(json), bounds);
+    const finding = jsonFinding(encode(json), bounds);
     if (finding !== expected(json)) expect([json, finding]).toEqual([json, expected(json)]);
     findings[finding]++;
   }
@@ -116,7 +117,7 @@ test("two names are the same exactly when JSON.parse gives the same string", () 
         const names = `{"${spelled(left, random)}":0,"${spelled(right, random)}":0}`;
         const parsed: unknown = JSON.parse(names);
         const repeated = Object.keys(parsed as object).length === 1;
-        if ((scanJson(encode(`[${names}]`), bounds) === "repeatedName") !== repeated)
+        if ((jsonFinding(encode(`[${names}]`), bounds) === "repeatedName") !== repeated)
           expect(names).toBe("");
         expect(repeated).toBe(left === right);
       }
@@ -130,26 +131,19 @@ test("many names in one object and in the objects inside it are all held", () =>
   const names = (count: number, inside: string): string =>
     Array.from({ length: count }, (_, index) => `"n${String(index)}":${inside}`).join(",");
   const inner = `{${names(40, "0")}}`;
-  const scan = (json: string): JsonFinding => scanJson(encode(json), large);
+  const scan = (json: string): JsonFinding => jsonFinding(encode(json), large);
   expect(scan(`{${names(3000, inner)}}`)).toBe("unique");
   for (const index of [0, 31, 32, 1499, 2999])
     expect(scan(`{${names(3000, inner)},"n${String(index)}":0}`)).toBe("refused");
   expect(scan(`[{${names(3000, "0")},"n2999":0}]`)).toBe("repeatedName");
 });
 
-// Kills: hanging or throwing past the end on a text cut anywhere, which JSON.parse then refuses.
-test("a text cut at any place is scanned to its end", () => {
+// Kills: hanging or throwing past the end on a text cut anywhere, or accepting one.
+test("a text cut at any place is refused", () => {
   const json = encode('{"a\\u00e9\\ud83d\\ude00":[{"b":"\\\\"},{"b":1}],"é":{"c":0,"\\u0063":1}}');
-  for (let length = 0; length < json.length; length++) {
-    let failed = false;
-    try {
-      scanJson(json.subarray(0, length), bounds);
-    } catch (error) {
-      failed = !(error instanceof SyntaxError || error instanceof TypeError);
-    }
-    expect(failed).toBe(false);
-  }
-  expect(scanJson(json, bounds)).toBe("repeatedName");
+  for (let length = 0; length < json.length; length++)
+    expect(jsonFinding(json.subarray(0, length), bounds)).toBe("refused");
+  expect(jsonFinding(json, bounds)).toBe("repeatedName");
 });
 
 /** The bytes, counting every read of one. */
@@ -178,9 +172,9 @@ test.each([
   ["many repeated names", `[{${'"a":0,'.repeat(size / 6)}"a":0}]`],
   ["space after a name", `{"a"${" ".repeat(size)}:0}`],
   ["space after many strings", `[${`"a"${" ".repeat(20)},`.repeat(size / 24)}0]`],
-  ["brackets", "[]".repeat(size / 2)],
+  ["brackets", `[${"[],".repeat(size / 3)}0]`],
 ])("reading %s takes a few reads of each byte", (_name, text) => {
   const { json, reads } = counted(encode(text));
-  expect(scanJson(json, { values: size, depth: 8 })).not.toBe("refused");
+  expect(jsonFinding(json, { values: size, depth: 8 })).not.toBe("refused");
   expect(reads()).toBeLessThan(4 * text.length);
 });

@@ -137,7 +137,7 @@ test("LeaseRuntime automatically inspects the real workspace after exec", async 
               "printf data > kept && chmod 640 kept && touch -m -d @10.123 kept && printf stale > .env && mkdir generated && touch generated/stale && ln -s /outside redirect",
             ],
             cwd: ".",
-            env: {},
+            env: [],
             stdin: null,
             timeoutS: limits.timeoutS,
             outputMaxBytes: limits.outputMaxBytes,

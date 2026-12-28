@@ -1,5 +1,7 @@
 import type { DataPlaneVerb, SandboxExecClaimsV1 } from "@cell/contract";
 
+import { type JsonFinding, JsonReader, type JsonReaderOptions } from "@cell/contract/untrusted";
+
 import { mintExecToken } from "../src/credentials.js";
 import {
   type DataPlaneDependencies,
@@ -64,6 +66,20 @@ export const execArgs = {
 };
 export const prepareArgs = { lockfileDigest: "a".repeat(64), bun: "1.4.3", gitContext: null };
 export const encode = (value: string): Uint8Array => new TextEncoder().encode(value);
+
+/** What a reader finds in a whole text without building any of it. */
+export function jsonFinding(
+  json: Uint8Array,
+  limits: Pick<JsonReaderOptions, "values" | "depth">,
+): JsonFinding {
+  const reader = new JsonReader(json, {
+    ...limits,
+    mode: "check",
+    names: [],
+    toText: (bytes, start, end): string => Buffer.from(bytes.subarray(start, end)).toString(),
+  });
+  return reader.step(Infinity) ?? "refused";
+}
 
 export function token(overrides: Partial<SandboxExecClaimsV1> = {}): string {
   const value = { ...claims, ...overrides };

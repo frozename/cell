@@ -1,3 +1,4 @@
+import { type BytesToText, decodeJsonString, KeyedMap } from "@cell/contract/untrusted";
 import { Buffer, isUtf8 } from "node:buffer";
 
 import type { WorkPacer } from "../workspace/work-pacer.js";
@@ -79,6 +80,8 @@ class DependencyJsonParser {
   private readonly runBytes: number;
   private readonly budget: JsonValueBudget;
   private readonly pacer: WorkPacer;
+  private readonly toText: BytesToText = (_json, start, end) =>
+    this.source.toString("utf8", start, end);
 
   constructor(
     source: Uint8Array,
@@ -187,7 +190,7 @@ class DependencyJsonParser {
   }
 
   private async object(depth: number): Promise<JsonObject> {
-    const object = new Map<string, unknown>();
+    const object = new KeyedMap<string, unknown>();
     if (this.take(closeObject)) return object;
     do {
       const key = this.string();
@@ -227,8 +230,8 @@ class DependencyJsonParser {
 
   private decodeString(start: number): string {
     // Decode only this token so duplicate detection sees the same key after JSON escapes.
-    const token: unknown = JSON.parse(this.text(start));
-    if (typeof token !== "string" || (this.lockfile && loneSurrogate.test(token))) {
+    const token = decodeJsonString(this.source, start, this.at, this.toText);
+    if (token === undefined || (this.lockfile && loneSurrogate.test(token))) {
       throw this.invalid();
     }
     return token;

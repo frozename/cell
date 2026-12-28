@@ -1,5 +1,7 @@
 import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "./work-pacer.js";
 
 import { inByteOrder } from "./path-order.js";
@@ -23,7 +25,7 @@ export async function entriesByPath(
   entries: readonly ManifestEntry[],
   pacer: WorkPacer,
 ): Promise<ReadonlyMap<string, ManifestEntry>> {
-  const byPath = new Map<string, ManifestEntry>();
+  const byPath = new KeyedMap<string, ManifestEntry>();
   for (const entry of entries) {
     byPath.set(entry.path, entry);
     await pacer.spend(0);
@@ -55,7 +57,7 @@ export async function calculatePlan(
     if (previous === undefined || !sameEntry(previous, entry)) need.push(entry.path);
     await pacer.spend(0);
   }
-  const remove = new Set<string>();
+  const remove = new KeyedSet<string>();
   for (const { path, type } of current) {
     if (next.get(path)?.type !== type) remove.add(path);
     await pacer.spend(0);

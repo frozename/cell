@@ -92,7 +92,7 @@ async function shadowRun(
       execId: "invocation",
       argv: ["tool"],
       cwd: ".",
-      env: {},
+      env: [],
       timeoutS: 5,
       outputMaxBytes,
       stdin: null,

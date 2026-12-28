@@ -56,7 +56,7 @@ function execute(
       execId: `exec-${tool}`,
       argv: [tool],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS,
       outputMaxBytes: limits.outputMaxBytes,

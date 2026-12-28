@@ -2,6 +2,7 @@ import type { RevalidationRow } from "@cell/executor";
 import type { BigIntStats } from "node:fs";
 
 import { workspacePath } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 import { SyncQuota, SyncReject } from "@cell/executor";
 import { createHash } from "node:crypto";
 import { read } from "node:fs";
@@ -52,7 +53,7 @@ class WorkspaceInspection {
   private readonly wanted: ReadonlyMap<string, number> | undefined;
   private readonly write: InspectionWrite;
   private readonly mode: InspectionMode;
-  private readonly hashes = new Map<string, string>();
+  private readonly hashes = new KeyedMap<string, string>();
   private readonly buffer = Buffer.alloc(chunkBytes);
   private readonly lines: string[] = [];
   private pendingBytes = 0;

@@ -6,6 +6,7 @@ import {
   isDeniedFileBasename,
   workspacePath,
 } from "@cell/contract";
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
 
 import {
   type GitImportLimits,
@@ -136,8 +137,8 @@ export async function parseObjectBatch(
   bytes: Uint8Array,
   format: GitObjectFormat,
   pacer: WorkPacer,
-): Promise<Map<string, GitObject>> {
-  const objects = new Map<string, GitObject>();
+): Promise<ReadonlyMap<string, GitObject>> {
+  const objects = new KeyedMap<string, GitObject>();
   const header = /^([0-9a-f]{40}|[0-9a-f]{64}) (commit|tree|blob) (\d+)$/;
   let start = 0;
   while (start < bytes.byteLength) {
@@ -217,7 +218,7 @@ interface Walk {
   readonly format: GitObjectFormat;
   readonly limits: GitImportLimits;
   readonly rows: GitTreeRow[];
-  readonly paths: Set<string>;
+  readonly paths: KeyedSet<string>;
   expanded: number;
   pathBytes: number;
 }
@@ -286,7 +287,7 @@ export async function treeRows(
     format,
     limits,
     rows,
-    paths: new Set(),
+    paths: new KeyedSet(),
     expanded: 0,
     pathBytes: 0,
   };
@@ -307,7 +308,7 @@ export async function treeRows(
 
 /** A trie node for each link and each directory above one; nodes elsewhere are never needed. */
 interface LinkNode {
-  readonly children: Map<string, LinkNode>;
+  readonly children: KeyedMap<string, LinkNode>;
   link?: string;
 }
 
@@ -364,12 +365,12 @@ function resolveLink(stack: LinkStack, link: string, walk: LinkWalk): boolean {
   return true;
 }
 
-function linkNode(nodes: Map<string, LinkNode>, path: string): LinkNode {
+function linkNode(nodes: KeyedMap<string, LinkNode>, path: string): LinkNode {
   const found = nodes.get(path);
   if (found !== undefined) return found;
   const slash = path.lastIndexOf("/");
   const parent = linkNode(nodes, slash === -1 ? "" : path.slice(0, slash));
-  const node: LinkNode = { children: new Map() };
+  const node: LinkNode = { children: new KeyedMap() };
   parent.children.set(path.slice(slash + 1), node);
   nodes.set(path, node);
   return node;
@@ -385,8 +386,8 @@ function linkDirectory(path: string, walk: LinkWalk): LinkStack {
 
 /** Refuses the tree when any link escapes the root or reaches a protected component. */
 async function checkLinks(links: ReadonlyMap<string, string>, pacer: WorkPacer): Promise<void> {
-  const root: LinkNode = { children: new Map() };
-  const nodes = new Map<string, LinkNode>([["", root]]);
+  const root: LinkNode = { children: new KeyedMap() };
+  const nodes = new KeyedMap<string, LinkNode>([["", root]]);
   for (const [path, link] of links) {
     linkNode(nodes, path).link = link;
     await pacer.spend(path.length);
@@ -425,8 +426,8 @@ export async function importedEntries(
   pacer: WorkPacer,
 ): Promise<ImportedEntry[]> {
   const entries: ImportedEntry[] = [];
-  const clean = new Set<string>();
-  const links = new Map<string, string>();
+  const clean = new KeyedSet<string>();
+  const links = new KeyedMap<string, string>();
   for (const row of rows) {
     await pacer.spend(0);
     if (row.kind === "directory") {

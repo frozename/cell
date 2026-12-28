@@ -79,6 +79,9 @@ test.each([
   ["without a last line end", encode(other)],
   ["with an empty line", encode(`${other}\n\n`)],
   ["with a byte order mark", encode(`\uFEFF${other}\n`)],
+  ["with two rows in a line", encode('{"path":"y","type":"other"},{"path":"z","type":"other"}\n')],
+  ["with a row that ends its list", encode(`${other}],[${other}\n`)],
+  ["with a member no row has", encode('{"path":"z","type":"other","sample":1}\n')],
   ["with a repeated path", encode(`${other}\n${other}\n`)],
   [
     "with a byte outside UTF-8",
@@ -90,6 +93,31 @@ test.each([
   ],
 ])("an inspection %s is refused", async (_label, bytes) => {
   expect(await failure(parseInspectionRows(bytes, entry, pacer()))).toBeInstanceOf(SyncReject);
+});
+
+// Kills: reading a row in another way than JSON.parse: refusing spaces, escapes or a member that is
+// written twice, or keeping the first value of one.
+test("an inspection row is read as JSON.parse reads it", async () => {
+  const row = ' {"path":"a","type" : "other", "p\\u0061th":"\\u00e9\\ud83d\\ude00\\n"}\r\n';
+  const { path, type } = JSON.parse(row) as { path: string; type: "other" };
+  expect(path).toBe("é\u{1F600}\n");
+  const kept = (value: unknown): { path: string; value: unknown } => ({ path: "", value });
+  const [read] = await parseInspectionRows(encode(row), kept, pacer());
+  expect(read?.value).toEqual({ path, type });
+});
+
+// Kills: reading a row of any length in one step, or going on with it after the lease ended.
+test("a long inspection row is read in turns", async () => {
+  const link = "a".repeat(8 * 1024 * 1024);
+  const bytes = encode(`${JSON.stringify({ path: "a", type: "symlink", mtimeNs: "1", link })}\n`);
+  const { result, turns } = await turnsDuring(parseInspectionRows(bytes, entry, pacer()));
+  expect(result).toEqual([{ path: "a", type: "symlink", mtimeNs: 1n, link }]);
+  expect(turns).toBeGreaterThanOrEqual(32);
+  const ended = new Error("ended");
+  const check = (): never => {
+    throw ended;
+  };
+  expect(await failure(parseInspectionRows(bytes, entry, pacer(check)))).toBe(ended);
 });
 
 // Kills: going on with an inspection's rows after its lease ended, or refusing them as malformed.

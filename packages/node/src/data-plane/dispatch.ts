@@ -11,7 +11,6 @@ import {
   validateEnd,
 } from "./arguments.js";
 import { reserveEntries, reserveSyncBody } from "./body-budget.js";
-import { headerTurn } from "./header-turns.js";
 import { applyPolicy, idleNeutralVerbs, isImplemented, workspacePolicy } from "./policy.js";
 import { RequestPlace } from "./request-places.js";
 import { errors, failure, type Outcome, ReplyPipe } from "./result.js";
@@ -188,8 +187,13 @@ async function receiveArguments(
   const hasBody = line.verb === "sync-apply" || line.verb === "git-in";
   const end = hasBody ? undefined : await validateEnd(pipe);
   if (end !== undefined) return bodyFailure(input, end);
-  await headerTurn(line.length);
-  const args = validateArguments(line, lease);
+  const refused: { code?: Exclude<ReturnType<typeof authorize>, Authorized> } = {};
+  const args = await validateArguments(line, lease, () => {
+    const auth = authorize(input, line);
+    if (typeof auth === "string") refused.code = auth;
+    return refused.code === undefined;
+  });
+  if (args === "stopped") return failure(errors[refused.code ?? "lease_invalid"]);
   if (args === "duplicateKeys") {
     observe(input, "decodeGuardTrips");
     return failure(errors.reject);

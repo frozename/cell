@@ -22,7 +22,7 @@ function outputFor(sink: Sink, outputMaxBytes = 1 << 24): ExecOutput {
       execId: "exec",
       argv: ["tool"],
       cwd: "/workspace",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: 5,
       outputMaxBytes,

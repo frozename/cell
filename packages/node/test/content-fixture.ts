@@ -22,6 +22,37 @@ export function blob(text: string): ContentBlob & { data: Uint8Array } {
   return { sha256: createHash("sha256").update(data).digest("hex"), size: data.length, data };
 }
 
+export type ArchivedEntry = {
+  readonly path: string;
+  readonly mode?: number;
+  readonly mtime?: number;
+} & ({ readonly text: string } | { readonly link: string } | { readonly type: "directory" });
+
+/** An archive of files of at most one block each, links and directories. */
+export function archiveOf(...entries: readonly ArchivedEntry[]): Uint8Array {
+  const octal = (value: number, width: number): Uint8Array =>
+    bytes(`${value.toString(8).padStart(width, "0")}\0`);
+  const blocks = entries.flatMap((entry) => {
+    const header = new Uint8Array(512);
+    const data = bytes("text" in entry ? entry.text : "");
+    header.set(bytes(entry.path), 0);
+    header.set(octal(entry.mode ?? 0o644, 7), 100);
+    header.set(octal(data.length, 11), 124);
+    header.set(octal(entry.mtime ?? 0, 11), 136);
+    header.fill(32, 148, 156);
+    header.set(bytes("text" in entry ? "0" : "link" in entry ? "2" : "5"), 156);
+    if ("link" in entry) header.set(bytes(entry.link), 157);
+    header.set(bytes("ustar\0" + "00"), 257);
+    const checksum = header.reduce((sum, byte) => sum + byte, 0);
+    header.set(bytes(checksum.toString(8).padStart(6, "0") + "\0 "), 148);
+    if (data.length === 0) return [header];
+    const block = new Uint8Array(512);
+    block.set(data);
+    return [header, block];
+  });
+  return Uint8Array.from(Buffer.concat([...blocks, new Uint8Array(1024)]));
+}
+
 export interface ContentFixtureOptions {
   readonly maxBytes?: number;
   readonly reflink?: boolean;

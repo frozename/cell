@@ -14,7 +14,7 @@ import {
   SandboxOfferSchema,
 } from "@cell/contract";
 
-import { decodeDiscoveryJson, decodeWireJson } from "./json.js";
+import { decodeDiscoveryJson, decodeReplyJson } from "./json.js";
 import { assertContractMatch, ContractMismatchError } from "./version.js";
 
 const offerVersionKeys = new Set(["contract"]);
@@ -58,7 +58,7 @@ export function buildDataRequest(request: DataPlaneRequest): DataPlaneRequest {
 }
 export function parseOffer(text: string): SandboxOffer {
   checkVersion(text, false);
-  return SandboxOfferSchema.parse(decodeWireJson(text));
+  return SandboxOfferSchema.parse(decodeReplyJson(text));
 }
 export function parseHello(text: string): HelloResponse {
   if (!text.endsWith("\n")) throw new TypeError("Invalid hello framing");
@@ -71,10 +71,10 @@ export function parseHello(text: string): HelloResponse {
   )
     throw new TypeError("Invalid hello framing");
   checkVersion(line, true);
-  return HelloResponseSchema.parse(decodeWireJson(line));
+  return HelloResponseSchema.parse(decodeReplyJson(line));
 }
 export function parseAcquire(text: string): AcquireResponse {
-  return AcquireResponseSchema.parse(decodeWireJson(text));
+  return AcquireResponseSchema.parse(decodeReplyJson(text));
 }
 
 export interface Transport {

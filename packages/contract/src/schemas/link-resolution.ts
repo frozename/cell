@@ -1,5 +1,6 @@
 import type { Steps } from "./steps.js";
 
+import { KeyedMap } from "../untrusted/index.js";
 import { textCost } from "./bounded-elements.js";
 import { isComponent, isPosixText, isSourceComponent } from "./path-text.js";
 
@@ -9,7 +10,7 @@ const linkCost = 128;
 /** One name on the way to a symlink, in a tree that holds only those names. */
 interface PathNode {
   readonly parent: PathNode | undefined;
-  readonly children: Map<string, PathNode>;
+  readonly children: KeyedMap<string, PathNode>;
   /** The target of the symlink at this path, if there is one. */
   target: string | undefined;
   /** Where the symlink leads, once its target has been walked. */
@@ -34,7 +35,13 @@ interface Frame {
 }
 
 function pathNode(parent: PathNode | undefined): PathNode {
-  return { parent, children: new Map(), target: undefined, resolved: undefined, entered: false };
+  return {
+    parent,
+    children: new KeyedMap(),
+    target: undefined,
+    resolved: undefined,
+    entered: false,
+  };
 }
 
 function insert(root: PathNode, path: string): PathNode {

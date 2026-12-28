@@ -1,5 +1,7 @@
 import type { DataPlaneError, PrepareRequest, PrepareResponse, SandboxKind } from "@cell/contract";
 
+import { KeyedSet } from "@cell/contract/untrusted";
+
 import type { LeaseRuntimeResult } from "../lease/runtime.js";
 import type { InputSlots } from "./input-slots.js";
 import type { TupleLocks } from "./locks.js";
@@ -100,7 +102,7 @@ async function checkEntry({ store, preparer, tuple }: PreparedRun): Promise<Entr
 
 function sameViews(current: DependencyViews | null, next: DependencyViews): boolean {
   if (current?.namespace !== next.namespace || current.cacheKey !== next.cacheKey) return false;
-  const installed = new Set(current.members);
+  const installed = new KeyedSet(current.members);
   return (
     installed.size === next.members.length && next.members.every((path) => installed.has(path))
   );

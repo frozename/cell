@@ -1,3 +1,4 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
 import { SyncReject } from "@cell/executor";
 import { Buffer } from "node:buffer";
 import { createHash, type Hash, randomBytes } from "node:crypto";
@@ -262,8 +263,8 @@ async function walkDirectory(
   await applyMode(ctx, fd, 0o555);
 }
 
-function allowedPaths(members: readonly string[]): Map<string, boolean> {
-  const allowed = new Map<string, boolean>([["node_modules", true]]);
+function allowedPaths(members: readonly string[]): KeyedMap<string, boolean> {
+  const allowed = new KeyedMap<string, boolean>([["node_modules", true]]);
   for (const member of members) {
     let ancestor = member;
     while (ancestor !== ".") {
@@ -301,7 +302,7 @@ function removeInputs(
   plan: PublishPlan,
   allowed: ReadonlyMap<string, boolean>,
 ): void {
-  const parents = new Set<string>();
+  const parents = new KeyedSet<string>();
   for (const input of plan.inputs) {
     const parent = dirname(input);
     const fd = fs.pathParent(treeFd, parent === "." ? [] : parent.split("/"));

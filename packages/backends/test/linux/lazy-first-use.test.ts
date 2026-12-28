@@ -319,7 +319,7 @@ test("an exec whose first use retires a lazy lease asks the owner to retire the 
         execId: "one",
         argv: ["tool"],
         cwd: ".",
-        env: {},
+        env: [],
         stdin: null,
         timeoutS: 1,
         outputMaxBytes: 16,

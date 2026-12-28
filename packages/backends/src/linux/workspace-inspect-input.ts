@@ -1,8 +1,10 @@
 import type { ManifestEntry } from "@cell/contract";
 
 import { SyncPlanResponseSchema } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 import { SyncQuota, SyncReject, type WorkPacer } from "@cell/executor";
 
+import { parseJson } from "./untrusted-json.js";
 import { maxBatchEntries, maxHeaderBytes } from "./workspace-protocol.js";
 
 type WantedFile = Pick<ManifestEntry, "path" | "size">;
@@ -40,9 +42,10 @@ async function readHeader(
   return bytes === 0 ? undefined : Buffer.concat(chunks, bytes);
 }
 
-function decodeHeader(header: Buffer): unknown {
+/** Both inputs hold their texts at most two deep. */
+function decodeHeader(header: Buffer, names: readonly string[]): unknown {
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(header));
+    return parseJson(header, { names, depth: 2 });
   } catch {
     throw new SyncReject();
   }
@@ -64,7 +67,7 @@ export async function readManagedViews(
 ): Promise<readonly string[]> {
   const header = await readHeader(stream);
   if (header === undefined) throw new SyncReject();
-  const value = decodeHeader(header);
+  const value = decodeHeader(header, ["managedViews"]);
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new SyncReject();
   const { managedViews } = value as Record<string, unknown>;
   if (
@@ -96,10 +99,10 @@ function wantedFile(value: unknown): WantedFile {
 export async function readWantedFiles(): Promise<ReadonlyMap<string, number> | undefined> {
   const header = await readHeader();
   if (header === undefined) return undefined;
-  const value = decodeHeader(header);
+  const value = decodeHeader(header, ["path", "size"]);
   if (!Array.isArray(value)) throw new SyncReject();
   if (value.length > maxBatchEntries) throw new SyncQuota();
-  const files = new Map<string, number>();
+  const files = new KeyedMap<string, number>();
   for (const row of value as unknown[]) {
     const { path, size } = wantedFile(row);
     if (files.has(path)) throw new SyncReject();

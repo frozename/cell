@@ -10,7 +10,7 @@ import { DeferError, type RunClientDependencies } from "./client-api.js";
 import { wireText } from "./client-state.js";
 import { maxLineBytes } from "./client-stream.js";
 import { isNodeTimeout } from "./exit.js";
-import { decodeWireJson } from "./json.js";
+import { decodeReplyJson } from "./json.js";
 import { TextCollector } from "./text-collector.js";
 
 const outputLimit = "@@SANDBOX-OUTPUT-LIMIT@@";
@@ -121,7 +121,7 @@ export function structuredLine(reply: SshReply): string {
 export function structured<T>(reply: SshReply, schema: { parse(value: unknown): T }): T {
   const line = structuredLine(reply);
   try {
-    return schema.parse(decodeWireJson(line));
+    return schema.parse(decodeReplyJson(line));
   } catch {
     throw new DeferError("transport");
   }

@@ -1,5 +1,7 @@
 import type { ManifestEntry } from "@cell/contract";
 
+import { KeyedMap } from "@cell/contract/untrusted";
+
 import type {
   ContentBlob,
   ContentPin,
@@ -93,7 +95,7 @@ export interface SuppliedFiles {
   readonly offer: ContentOffer;
 }
 
-export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], offer: offerSources(new Map()) };
+export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], offer: offerSources(new KeyedMap()) };
 
 // The lookup is only a saving: the verified bytes are already in hand, so a store that cannot name
 // its file costs that entry its clone and nothing else.
@@ -119,8 +121,11 @@ export async function suppliedFiles(
 ): Promise<SuppliedFiles> {
   if (pin === undefined) return NOTHING_SUPPLIED;
   const entries: ArchiveEntry[] = [];
-  const sources = new Map<string, ContentSource>();
-  const blobs = new Map<string, { readonly data: Uint8Array; readonly file: string | undefined }>();
+  const sources = new KeyedMap<string, ContentSource>();
+  const blobs = new KeyedMap<
+    string,
+    { readonly data: Uint8Array; readonly file: string | undefined }
+  >();
   const pacer = new WorkPacer(() => {
     if (signal.aborted) throw new SyncLeaseInvalid();
   });
@@ -197,7 +202,7 @@ export async function recordUploads(
   if (store === undefined || entries.length === 0) return;
   try {
     const planned = await entriesByPath(manifest, pacer);
-    const uploaded = new Map<string, ContentBlob & { readonly data: Uint8Array }>();
+    const uploaded = new KeyedMap<string, ContentBlob & { readonly data: Uint8Array }>();
     for (const { path, size, data } of entries) {
       const entry = planned.get(path);
       if (entry?.type === "file" && size > 0)

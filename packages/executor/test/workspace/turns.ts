@@ -1,3 +1,5 @@
+import { KeyedMap } from "@cell/contract/untrusted";
+
 /** Runs `work` while counting the event loop turns other work gets; `turn` sees each count. */
 export async function turnsDuring(
   work: () => Promise<unknown>,
@@ -25,6 +27,9 @@ type Counted = readonly [
 ];
 
 const lookups: readonly Counted[] = [
+  [KeyedMap.prototype, "get"],
+  [KeyedMap.prototype, "has"],
+  [KeyedMap.prototype, "set"],
   [Map.prototype, "get"],
   [Map.prototype, "set"],
   [Set.prototype, "has"],

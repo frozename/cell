@@ -1,3 +1,5 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { ArchiveEntry, ArchiveReader } from "./sync-types.js";
 
 import { SyncCapacity, SyncLeaseInvalid, SyncQuota, SyncReject } from "./sync-errors.js";
@@ -57,7 +59,7 @@ function entryType(block: Uint8Array): "file" | "directory" | "symlink" {
 
 function entry(
   block: Uint8Array,
-  attributes: Map<string, string>,
+  attributes: ReadonlyMap<string, string>,
   type: "file" | "directory" | "symlink",
   data: Uint8Array,
 ): ArchiveEntry {
@@ -80,9 +82,9 @@ type HoldMemory = (bytes: number) => boolean;
 
 class Parser {
   private readonly entries: ArchiveEntry[] = [];
-  private readonly seen = new Set<string>();
-  private localPaxAttributes: Map<string, string> | undefined;
-  private readonly globalPaxAttributes = new Map<string, string>();
+  private readonly seen = new KeyedSet<string>();
+  private localPaxAttributes: ReadonlyMap<string, string> | undefined;
+  private readonly globalPaxAttributes = new KeyedMap<string, string>();
   private expanded = 0;
   private paxBytes = 0;
   private globalPaxHeaders = 0;
@@ -152,7 +154,7 @@ class Parser {
     const type = entryType(block);
     if (this.entries.length >= maxArchiveEntries) throw new SyncQuota();
     this.hold(archiveHeaderMemoryBytes);
-    const effective = new Map(this.globalPaxAttributes);
+    const effective = new KeyedMap(this.globalPaxAttributes);
     for (const [key, value] of this.localPaxAttributes ?? []) {
       if (value === "") effective.delete(key);
       else effective.set(key, value);

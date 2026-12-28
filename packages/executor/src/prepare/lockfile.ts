@@ -1,3 +1,5 @@
+import { KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "../workspace/work-pacer.js";
 
 import { digestBytes } from "./cache-key.js";
@@ -271,7 +273,7 @@ async function validateLockedWorkspaces(
   members: readonly string[],
   pacer: WorkPacer,
 ): Promise<void> {
-  const memberSet = new Set(members);
+  const memberSet = new KeyedSet(members);
   const mismatch = "Lockfile workspace members do not match";
   if (lock.workspaces.size - (lock.workspaces.has("") ? 1 : 0) !== memberSet.size)
     throw new PrepareInputError(mismatch);
@@ -297,8 +299,8 @@ async function validateLockedPackages(
     throw new PrepareInputError("Disallowed lockfile package");
   }
   const origins = new Set(registryOrigins);
-  const packageNames = new Set<string>();
-  const registryKeys = new Set<string>();
+  const packageNames = new KeyedSet<string>();
+  const registryKeys = new KeyedSet<string>();
   for (const [key, value] of lock.packages) {
     const pkg = await readPackageTuple(key, value, lock.workspaces, origins, pacer);
     if (pkg === undefined) throw new PrepareInputError("Disallowed lockfile package");
@@ -342,8 +344,8 @@ async function validateMembers(
 ): Promise<DependencyInputs["members"]> {
   if (members.length > limits.memberCount)
     throw new PrepareInputError("Too many workspace members");
-  const declared = new Set(patterns);
-  const seen = new Set<string>();
+  const declared = new KeyedSet(patterns);
+  const seen = new KeyedSet<string>();
   for (const { path, manifest } of members) {
     if (!isDeclaredMember(path, declared))
       throw new PrepareInputError("Undeclared workspace member");

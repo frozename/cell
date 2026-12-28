@@ -1,3 +1,4 @@
+import { KeyedMap } from "@cell/contract/untrusted";
 import { type ContentBlob, WorkPacer } from "@cell/executor";
 import { createHash } from "node:crypto";
 
@@ -63,7 +64,7 @@ export function checkBlob(blob: ContentBlob): void {
 }
 
 export function uniqueBlobs(blobs: readonly ContentBlob[]): ContentBlob[] {
-  const unique = new Map<string, ContentBlob>();
+  const unique = new KeyedMap<string, ContentBlob>();
   for (const blob of blobs) {
     checkBlob(blob);
     unique.set(`${blob.sha256}:${String(blob.size)}`, { sha256: blob.sha256, size: blob.size });

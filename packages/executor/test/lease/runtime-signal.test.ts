@@ -20,7 +20,7 @@ function execInput(execId: string): Parameters<LeaseRuntime["exec"]>[0] {
       execId,
       argv: ["tool"],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: 5,
       outputMaxBytes: 100,

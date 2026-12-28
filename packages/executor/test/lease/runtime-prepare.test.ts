@@ -12,7 +12,7 @@ const execInput = {
     execId: "check",
     argv: ["tool"] as [string],
     cwd: ".",
-    env: {},
+    env: [],
     stdin: null,
     timeoutS: 5,
     outputMaxBytes: 100,

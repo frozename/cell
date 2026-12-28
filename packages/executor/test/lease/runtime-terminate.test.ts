@@ -17,7 +17,7 @@ const input = {
     execId: "sample",
     argv: ["tool"] as [string],
     cwd: ".",
-    env: {},
+    env: [],
     stdin: null,
     timeoutS: 5,
     outputMaxBytes: 100,

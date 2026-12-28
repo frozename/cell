@@ -1,4 +1,5 @@
 import { type ManifestEntry, SyncPlanRequestSchema } from "@cell/contract";
+import { JsonReader } from "@cell/contract/untrusted";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 
@@ -20,7 +21,8 @@ type Work = {
 /** Counts the workspace statements, manifest parses and manifest validations from here on. */
 function countWork(): Work {
   const query = spyOn(Database.prototype, "query");
-  const parse = spyOn(JSON, "parse");
+  // A stored text is read in one step without a limit, unlike a request header.
+  const step = spyOn(JsonReader.prototype, "step");
   const { args } = SyncPlanRequestSchema.shape;
   // The schema materialises its methods on first use, and only a plain property can be spied on.
   args.safeParse({ manifest: [] });
@@ -29,11 +31,11 @@ function countWork(): Work {
     get statements(): string[] {
       return query.mock.calls.map(([sql]) => sql).filter((sql) => /\bworkspaces\b/.test(sql));
     },
-    parses: () => parse.mock.calls.filter(([text]) => text.startsWith("[{")).length,
+    parses: () => step.mock.calls.filter(([maxBytes]) => maxBytes === Infinity).length,
     validations: () => validate.mock.calls.length,
     [Symbol.dispose]: (): void => {
       query.mockRestore();
-      parse.mockRestore();
+      step.mockRestore();
       validate.mockRestore();
     },
   };

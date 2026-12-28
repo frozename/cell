@@ -1,3 +1,5 @@
+import { KeyedMap } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "./work-pacer.js";
 
 // Bounded like the kernel's own symlink limit: a chain this long, or a loop, is refused.
@@ -6,7 +8,7 @@ const MAX_LINK_HOPS = 40;
 /** One name on the way to a symlink, in a tree that holds only those names. */
 interface PathNode {
   readonly parent: PathNode | undefined;
-  readonly children: Map<string, PathNode>;
+  readonly children: KeyedMap<string, PathNode>;
   /** The target of the symlink at this path, if there is one. */
   link: string | undefined;
   /** Where the symlink leads and how many links that crosses, once it has been resolved. */
@@ -31,7 +33,7 @@ interface Reached {
 type IsProtected = (component: string) => boolean;
 
 function pathNode(parent: PathNode | undefined): PathNode {
-  return { parent, children: new Map(), link: undefined, resolved: undefined };
+  return { parent, children: new KeyedMap(), link: undefined, resolved: undefined };
 }
 
 function insert(root: PathNode, path: string): PathNode {

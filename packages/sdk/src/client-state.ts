@@ -3,7 +3,7 @@ import { posix } from "node:path";
 
 import type { ClientFileSystem } from "./client-filesystem.js";
 
-import { decodeWireJson } from "./json.js";
+import { decodeLocalJson } from "./json.js";
 
 type Repository = {
   readonly worktree: string;
@@ -76,7 +76,7 @@ export async function readClientState(
   fs: ClientFileSystem,
   stateDir: string,
 ): Promise<ClientState> {
-  const value = decodeWireJson(wireText.decode(await fs.readFile(stateDir, "client.json")));
+  const value = decodeLocalJson(wireText.decode(await fs.readFile(stateDir, "client.json")));
   if (
     typeof value !== "object" ||
     value === null ||

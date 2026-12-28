@@ -4,6 +4,7 @@ import {
   MAX_TRANSFER_BYTES,
   workspacePath,
 } from "@cell/contract";
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
 
 import type { WriteBackBudget } from "./write-back-budget.js";
 
@@ -113,7 +114,7 @@ function treeEntry(mode: string, name: string, oid: string): TreeEntry {
 
 /** Parses one raw tree object and applies the policy that depends only on an entry's own name. */
 export function parseTree(data: Uint8Array, hashBytes: number, budget: WriteBackBudget): Tree {
-  const tree = new Map<string, TreeEntry>();
+  const tree = new KeyedMap<string, TreeEntry>();
   let start = 0;
   while (start < data.byteLength) {
     budget.spend("treeEntries", 1);
@@ -172,7 +173,7 @@ type Directories = (Tree | undefined)[];
  * a case-insensitive checkout, so a link's path is only known if neither is a directory or a link.
  */
 function exactNames(tree: Tree): ReadonlyMap<string, string> {
-  const names = new Map<string, string>();
+  const names = new KeyedMap<string, string>();
   for (const [name, { kind }] of tree) {
     const folded = foldName(name);
     const twin = names.get(folded);
@@ -188,10 +189,10 @@ function exactNames(tree: Tree): ReadonlyMap<string, string> {
 export class TreePolicy {
   private readonly objects: WriteBackObjects;
   private readonly budget: WriteBackBudget;
-  private readonly checked = new Set<string>();
-  private readonly extents = new Map<string, Extent>();
+  private readonly checked = new KeyedSet<string>();
+  private readonly extents = new KeyedMap<string, Extent>();
   private readonly names = new Map<Tree, ReadonlyMap<string, string>>();
-  private readonly parts = new Map<string, string>();
+  private readonly parts = new KeyedMap<string, string>();
   private hops = 0;
 
   constructor(objects: WriteBackObjects, budget: WriteBackBudget) {

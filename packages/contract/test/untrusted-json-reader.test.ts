@@ -355,6 +355,24 @@ function counted(bytes: Uint8Array): { json: Uint8Array; reads: () => number } {
 const size = 20_000;
 const manyNames = Array.from({ length: size / 10 }, (_, index) => `"${String(index)}":0`).join(",");
 
+// Kills: holding a text that is too long until its end, moving its limit by one, or applying it to anything but the asked texts.
+test("an asked text past its limit is refused in the step that passes it", () => {
+  const limited: JsonReaderOptions = { ...check, textBytes: 12, depth: 8 };
+  for (const text of ["a".repeat(12), "\\u0061\\u0061", "é".repeat(6)]) {
+    expect(read(encode(`{"a":"${text}"}`), limited, 1).finding).toBe("unique");
+    expect(read(encode(`{"a":"${text}."}`), limited, 1).finding).toBe("refused");
+  }
+  const long = "a".repeat(100);
+  for (const json of [`"${long}"`, `{"${long}":0}`, `{"c":"${long}"}`, `{"a":["${long}"]}`])
+    expect(read(encode(json), limited, 7).finding).toBe("unique");
+  expect(read(encode(`{"a":"${long}"}`), { ...limited, mode: "build" }, 7).finding).toBe("unique");
+  for (const text of [long, `\\n${long}`]) {
+    const reader = new JsonReader(encode(`{"a":"${text}"}`), limited);
+    expect(reader.step(6 + 12)).toBeUndefined();
+    expect(reader.step(1)).toBe("refused");
+  }
+});
+
 // Kills: a step that reads on past its bytes, or work that is done again for bytes read before.
 test.each([
   ["plain text", `"${"a".repeat(size)}"`],
@@ -439,6 +457,34 @@ test("the names of a map are hashed only while they are read", () => {
       ],
     },
   });
+});
+
+// Kills: preparing lists of names again for each text, or taking those of other lists or another hash.
+test("readers with the same lists of names prepare them once", () => {
+  const lists = { names: ["a", "9"], maps: ["b"] };
+  const text = '{"a":1,"9":{"b":2},"b":{"x":3},"c":4}';
+  const whole = spyOn(TextHash.prototype, "of");
+  let first: Outcome;
+  let second: Outcome;
+  try {
+    first = readText(text, lists);
+    expect(whole).toHaveBeenCalledTimes(3);
+    second = readText(text, lists);
+    expect(whole).toHaveBeenCalledTimes(3);
+  } finally {
+    whole.mockRestore();
+  }
+  expect(shown(second.value)).toEqual(shown(first.value));
+  const { names } = lists;
+  expect(readText(text, { names, maps: [] }).value).toEqual({
+    ...{ a: 1, 9: { [unknownName]: 2 }, [unknownName]: 4 },
+  });
+  const asked = readText('{"a":"x","9":"y"}', { mode: "check", ...lists, texts: ["9"] });
+  expect(asked.value).toEqual({ a: null, 9: "y" });
+  const others = { ...build, ...lists, values: 100, depth: 8 };
+  expect(shown(read(encode(text), others, 100, new TextHash(1, 2)).value)).toEqual(
+    shown(first.value),
+  );
 });
 
 // Kills: storing the names of a map without the hashes they were read with, so that they share a chain.

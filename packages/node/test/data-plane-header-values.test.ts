@@ -14,8 +14,7 @@ import { execPath } from "node:process";
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
 import { headerLimits } from "../src/data-plane/header-limits.js";
-import { scanJson } from "../src/data-plane/json-scan.js";
-import { encode, exchange, execArgs, line, token } from "./data-plane-fixtures.js";
+import { encode, exchange, execArgs, jsonFinding, line, token } from "./data-plane-fixtures.js";
 
 const sha256 = "a".repeat(64);
 const planned: Partial<DataPlaneVerbHandlers> = {
@@ -23,7 +22,7 @@ const planned: Partial<DataPlaneVerbHandlers> = {
 };
 
 function bounded(json: string, values: number, depth = 8): boolean {
-  return scanJson(encode(json), { values, depth }) !== "refused";
+  return jsonFinding(encode(json), { values, depth }) !== "refused";
 }
 
 function zeros(count: number): string {

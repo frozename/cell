@@ -1,12 +1,11 @@
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 
-import { type RequestHeader, RequestHeaderSchema } from "@cell/contract";
+import { maxExecTokenLength, type RequestHeader, RequestHeaderSchema } from "@cell/contract";
 
+import { entryNames, jsonReader } from "../untrusted-json.js";
 import { type HeaderLimits, headerLimits } from "./header-limits.js";
-import { headerTurn } from "./header-turns.js";
-import { scanJson } from "./json-scan.js";
+import { readHeaderLine } from "./header-turns.js";
 
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lf = 10;
 const defaultReadDeadlineMs = 60_000;
 const defaultBodyMinBytesPerSecond = 1024 * 1024;
@@ -55,6 +54,7 @@ export class RequestPipe {
   private readonly bodyMinBytesPerSecond: number;
   private readonly bodyRateGraceMs: number;
   private pending: Uint8Array | undefined;
+  private broken = false;
 
   constructor(
     stdin: ReadableStream<Uint8Array>,
@@ -66,6 +66,14 @@ export class RequestPipe {
     this.readDeadlineMs = readDeadlineMs;
     this.bodyMinBytesPerSecond = bodyMinBytesPerSecond;
     this.bodyRateGraceMs = bodyRateGraceMs;
+    this.reader.closed.catch(() => {
+      this.broken = true;
+    });
+  }
+
+  /** Whether the input has failed, which is known without reading it. */
+  get failed(): boolean {
+    return this.broken;
   }
 
   /** Reads a line of at most `maxBytes`, or gives undefined for a longer or unfinished one. */
@@ -189,44 +197,68 @@ export class RequestPipe {
   }
 }
 
-// Legitimate headers nest at most four levels deep; the margin is for additive schema growth.
-export const maxJsonDepth = 8;
+/** Every property name in the arguments of a verb the node implements. */
+const argumentNames = [
+  ...["execId", "argv", "cwd", "timeoutS", "outputMaxBytes", "stdin", "sig"],
+  ...["manifest", ...entryNames, "planId", "bytes", "head"],
+  ...["lockfileDigest", "bun", "gitContext", "dirty"],
+];
+const headerNames = ["verb", "execToken", "args"];
+// One UTF-16 unit takes at most the six bytes of an escape, so every longer token is too long.
+const maxTextBytes = 6 * maxExecTokenLength;
 
 /** An outer header that has been checked. Its arguments stay unparsed bytes until they are taken. */
 export class RequestLine {
   readonly verb: RequestHeader["verb"];
   readonly execToken: string;
-  readonly length: number;
   /** Whether an object inside the arguments repeats a name. */
   readonly repeatedName: boolean;
   private bytes: Uint8Array | undefined;
 
   constructor(bytes: Uint8Array, { verb, execToken }: RequestHeader, repeatedName: boolean) {
     this.bytes = bytes;
-    this.length = bytes.length;
     this.repeatedName = repeatedName;
     this.verb = verb;
     this.execToken = execToken;
   }
 
-  /** Parses the arguments once, letting go of the bytes. */
-  take(): RequestHeader {
-    if (this.bytes === undefined) throw new TypeError("The request line is already taken");
-    const json = utf8.decode(this.bytes);
+  /**
+   * Builds the arguments once, letting go of the bytes. The environment is given as JsonEntries.
+   * Gives undefined if `ended` answers true before a long line is read to its end.
+   */
+  async take(ended: () => boolean): Promise<RequestHeader | undefined> {
+    const { bytes } = this;
+    if (bytes === undefined) throw new TypeError("The request line is already taken");
     this.bytes = undefined;
-    return RequestHeaderSchema.parse(JSON.parse(json));
+    const reader = jsonReader(bytes, {
+      mode: "build",
+      // The check has counted them.
+      values: Infinity,
+      names: [...headerNames, ...argumentNames],
+      maps: ["env"],
+    });
+    const finding = await readHeaderLine(bytes.length, (most) => reader.step(most), ended);
+    return finding === undefined ? undefined : RequestHeaderSchema.parse(reader.value);
   }
 }
 
-// Synchronous, so nothing parsed here outlives the call.
-function checkLine(
+/** Only the verb and the token become text: the token has not been verified yet. */
+async function checkLine(
   bytes: Uint8Array,
   command: string,
   { values }: HeaderLimits,
-): RequestLine | undefined {
-  const finding = scanJson(bytes, { values, depth: maxJsonDepth });
-  if (finding === "refused") return undefined;
-  const parsed = RequestHeaderSchema.safeParse(JSON.parse(utf8.decode(bytes)));
+  ended: () => boolean,
+): Promise<RequestLine | undefined> {
+  const reader = jsonReader(bytes, {
+    mode: "check",
+    values,
+    names: headerNames,
+    texts: ["verb", "execToken"],
+    textBytes: maxTextBytes,
+  });
+  const finding = await readHeaderLine(bytes.length, (most) => reader.step(most), ended);
+  if (finding === undefined || finding === "refused") return undefined;
+  const parsed = RequestHeaderSchema.safeParse(reader.value);
   if (!parsed.success || parsed.data.verb !== command) return undefined;
   return new RequestLine(bytes, parsed.data, finding === "repeatedName");
 }
@@ -240,8 +272,7 @@ export async function readRequestLine(
     const limits = headerLimits(command);
     const bytes = await pipe.header(limits.bytes, hold);
     if (bytes === undefined) return "malformed";
-    await headerTurn(bytes.length);
-    return checkLine(bytes, command, limits) ?? "malformed";
+    return (await checkLine(bytes, command, limits, () => pipe.failed)) ?? "malformed";
   } catch (error) {
     return error instanceof HeaderBudgetExceeded ? "capacity" : "malformed";
   }

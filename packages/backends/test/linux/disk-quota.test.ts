@@ -267,7 +267,7 @@ async function execLease(
       execId: "disk-invocation",
       argv: ["tool"],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: 1,
       outputMaxBytes: 16,

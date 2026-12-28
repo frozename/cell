@@ -1,3 +1,5 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "../workspace/work-pacer.js";
 
 import { isJsonObject, type JsonObject, PrepareInputError } from "./types.js";
@@ -17,7 +19,7 @@ const equalCost = entryCost + maxDependencyText / 4;
 
 export type SpecMap = ReadonlyMap<string, string>;
 
-const noEntries: JsonObject = new Map();
+const noEntries: JsonObject = new KeyedMap();
 
 export function requireShort(text: string): void {
   if (text.length > maxDependencyText)
@@ -31,7 +33,7 @@ export function spendEntry(pacer: WorkPacer, characters = 0): Promise<void> | un
 
 /** Refuses a key over the length limit, before it is compared or split. */
 export async function hasCaseCollision(object: JsonObject, pacer: WorkPacer): Promise<boolean> {
-  const folded = new Set<string>();
+  const folded = new KeyedSet<string>();
   for (const key of object.keys()) {
     requireShort(key);
     folded.add(key.toLowerCase());

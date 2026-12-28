@@ -1,6 +1,7 @@
 import type { InspectedEntry } from "@cell/executor";
 
 import { SyncPlanResponseSchema } from "@cell/contract";
+import { KeyedSet } from "@cell/contract/untrusted";
 import {
   checkedInspection,
   SyncLeaseInvalid,
@@ -12,6 +13,7 @@ import {
 
 import type { CommandRequest, CommandResult } from "./process.js";
 
+import { jsonReader, jsonValue } from "./untrusted-json.js";
 import { checkWorkspaceLease } from "./workspace-helper-process.js";
 import { batchExit, inspectionOutputMaxBytes, maxBatchEntries } from "./workspace-protocol.js";
 
@@ -63,10 +65,21 @@ export function entry(value: unknown): InspectedEntry {
 const lineFeed = 10;
 /** What parsing a row costs for each of its bytes. */
 const rowCostPerByte = 4;
+const rowStepBytes = 256 * 1024;
+const rowShape = {
+  names: ["path", "type", "mode", "mtimeNs", "size", "sha256", "link", "node", "empty"],
+  depth: 1,
+};
 
-function parsedRow<T>(bytes: Uint8Array, decoder: TextDecoder, parse: (value: unknown) => T): T {
+async function parsedRow<T>(
+  bytes: Uint8Array,
+  parse: (value: unknown) => T,
+  pacer: WorkPacer,
+): Promise<T> {
+  const reader = jsonReader(bytes, rowShape);
+  while (reader.step(rowStepBytes) === undefined) await pacer.spend(rowCostPerByte * rowStepBytes);
   try {
-    return parse(JSON.parse(decoder.decode(bytes)));
+    return parse(jsonValue(reader));
   } catch {
     throw new SyncReject();
   }
@@ -74,7 +87,7 @@ function parsedRow<T>(bytes: Uint8Array, decoder: TextDecoder, parse: (value: un
 
 /**
  * The rows of an inspection, one JSON text a line, each checked with `parse`. The event loop is
- * yielded between rows, and `pacer` ends the work early by throwing at a yield.
+ * yielded between rows and within a long one, and `pacer` ends the work early by throwing at a yield.
  */
 export async function parseInspectionRows<T extends { readonly path: string }>(
   bytes: Uint8Array,
@@ -82,12 +95,11 @@ export async function parseInspectionRows<T extends { readonly path: string }>(
   pacer: WorkPacer,
 ): Promise<T[]> {
   const entries: T[] = [];
-  const paths = new Set<string>();
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const paths = new KeyedSet<string>();
   for (let start = 0; start < bytes.length;) {
     const end = bytes.indexOf(lineFeed, start);
     if (end === -1 || entries.length === maxBatchEntries) throw new SyncReject();
-    const row = parsedRow(bytes.subarray(start, end), decoder, parse);
+    const row = await parsedRow(bytes.subarray(start, end), parse, pacer);
     if (paths.has(row.path)) throw new SyncReject();
     paths.add(row.path);
     entries.push(row);

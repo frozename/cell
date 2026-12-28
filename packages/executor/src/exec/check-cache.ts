@@ -1,5 +1,6 @@
 import type { StreamResult } from "@cell/contract";
 
+import { KeyedSet } from "@cell/contract/untrusted";
 import { Buffer } from "node:buffer";
 
 import type { InspectedEntry } from "../workspace/inspection.js";
@@ -16,7 +17,7 @@ import {
   deriveActionKey,
   deriveInputTreeDigest,
 } from "./action-key.js";
-import { execErrors, rejected, runStructuredExec } from "./core.js";
+import { childEnv, execErrors, rejected, runStructuredExec } from "./core.js";
 
 export interface CheckCacheLimits {
   /** Most entries kept; the least recently used is evicted first. */
@@ -239,7 +240,7 @@ function mountpoints(
   rows: readonly RevalidationRow[],
   dependencies: ActionDependencyView | null,
 ): string[] | undefined {
-  const allowed = new Set(["node_modules"]);
+  const allowed = new KeyedSet<string>(["node_modules"]);
   for (const member of dependencies?.members ?? []) {
     if (member !== ".") allowed.add(`${member}/node_modules`);
   }
@@ -296,7 +297,7 @@ async function actionKey(
   cache: CheckCacheOptions,
   disconnect: AbortSignal | undefined,
 ): Promise<string | undefined> {
-  const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
+  const { argv, cwd, stdin, timeoutS, outputMaxBytes } = options.args;
   const dependencies = dependencyView(options);
   if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
   const tree = await inputTreeDigest(options, dependencies, cache.inspectionSlot, disconnect);
@@ -305,7 +306,7 @@ async function actionKey(
     kind: options.kind,
     argv,
     cwd,
-    env,
+    env: childEnv(options),
     stdin,
     limits: { ...options.limits, timeoutS, outputMaxBytes },
     toolchain: cache.toolchain,

@@ -413,7 +413,7 @@ test("the handler sees every validated environment map entry", async () => {
     chunks: [encode(line("exec", { ...execArgs, env }))],
     handlers: {
       exec(request) {
-        expect(Object.entries(request.args.env)).toEqual([["__proto__", "ordinary text"]]);
+        expect(request.args.env).toEqual([["__proto__", "ordinary text"]]);
         return Promise.resolve({
           ok: true,
           reply: { rc: 3, secs: 0.25, cpuS: 0.1, peakRssKiB: 128, timedOut: false },

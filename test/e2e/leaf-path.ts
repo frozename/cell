@@ -142,7 +142,7 @@ export async function leafSample(
           execId,
           argv: [...command],
           cwd: ".",
-          env: {},
+          env: [],
           stdin: null,
           timeoutS: limits.timeoutS,
           outputMaxBytes: limits.outputMaxBytes,

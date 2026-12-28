@@ -1,5 +1,6 @@
 import type { DependencyInputs } from "@cell/executor";
 
+import { KeyedMap } from "@cell/contract/untrusted";
 import { PrepareInputError, runPrepare, validateDependencyInputs, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { Hash } from "node:crypto";
@@ -194,6 +195,7 @@ const selfSize = (self: unknown): number => size(String(self));
 /** An entry of a key listing counts as the text it takes as long to read as to sort one key. */
 const listSize = (_self: unknown, _args: unknown[], result: unknown): number =>
   Array.isArray(result) ? result.length * 256 : 0;
+const resultSize = (_self: unknown, _args: unknown[], result: unknown): number => size(result);
 const firstSize = (_self: unknown, [value]: unknown[]): number => size(value);
 
 /**
@@ -206,12 +208,12 @@ const reading = [
   [String.prototype, "toLowerCase", selfSize],
   [String.prototype, "replaceAll", selfSize],
   [RegExp.prototype, "test", firstSize],
-  [JSON, "parse", firstSize],
+  [Buffer.prototype, "toString", resultSize],
   [Hash.prototype, "update", firstSize],
   [Object, "keys", listSize],
   [Object, "values", listSize],
   [Object, "entries", listSize],
-  [Map.prototype, "has"],
+  [KeyedMap.prototype, "has"],
   [String.prototype, "startsWith"],
 ] as const;
 
@@ -370,7 +372,7 @@ test("comparing equal maps of a manifest and the lockfile yields at a bounded in
   const inputs = listed(shared(`,"dependencies":{${names}}`));
   const lockDigest = digest(inputs.lockfile.bytes);
   // Only the comparison reads the value of each entry by its name.
-  const step = await largestStep(() => check(inputs, lockDigest), [[Map.prototype, "get"]]);
+  const step = await largestStep(() => check(inputs, lockDigest), [[KeyedMap.prototype, "get"]]);
   expect(step).toBeGreaterThan(0);
   expect(step).toBeLessThan(many / 5);
 });

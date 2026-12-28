@@ -1,4 +1,5 @@
 import { LeaseIdSchema, type SyncOutResponse, type WriteBackRefusal } from "@cell/contract";
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
 
 import type { ClientFileSystem } from "./client-filesystem.js";
 
@@ -189,7 +190,7 @@ async function linkTargets(
     checkLinkSize(size);
     budget.spend("linkBytes", size);
   }
-  const targets = new Map<string, string>();
+  const targets = new KeyedMap<string, string>();
   await readObjects(git, links, ({ oid }, data) => {
     targets.set(oid, linkTarget(data));
   });
@@ -199,7 +200,7 @@ async function linkTargets(
 /** Applies the write-back policy to the complete tree of every commit between base and head. */
 async function checkCommits(git: Git, reply: BundleReply, budget: WriteBackBudget): Promise<void> {
   const objects = await reachable(git, await newCommits(git, reply, budget), budget);
-  const roots = new Set<string>();
+  const roots = new KeyedSet<string>();
   await readObjects(git, objects.commit, (_, data) => {
     checkContent(data);
     roots.add(commitTree(data));
@@ -208,8 +209,8 @@ async function checkCommits(git: Git, reply: BundleReply, budget: WriteBackBudge
   await readObjects(git, objects.blob, (_, data) => {
     checkContent(data);
   });
-  const trees = new Map<string, Tree>();
-  const linkOids = new Set<string>();
+  const trees = new KeyedMap<string, Tree>();
+  const linkOids = new KeyedSet<string>();
   await readObjects(git, objects.tree, ({ oid }, data) => {
     const tree = parseTree(data, reply.head.length / 2, budget);
     trees.set(oid, tree);
@@ -217,7 +218,7 @@ async function checkCommits(git: Git, reply: BundleReply, budget: WriteBackBudge
   });
   const linkBlobs = objects.blob.filter(({ oid }) => linkOids.has(oid));
   const links = await linkTargets(git, linkBlobs, budget);
-  const blobSizes = new Map(objects.blob.map(({ oid, size }) => [oid, size]));
+  const blobSizes = new KeyedMap(objects.blob.map(({ oid, size }) => [oid, size] as const));
   const policy = new TreePolicy({ trees, blobSizes, links }, budget);
   for (const root of roots) policy.check(root);
 }

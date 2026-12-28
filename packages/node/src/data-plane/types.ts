@@ -96,7 +96,8 @@ type Result<T> =
 type Sink = (bytes: Uint8Array) => void;
 type Context = { readonly lease: DataPlaneLease; readonly signal: AbortSignal };
 export type DataPlaneExecRequest = Omit<Args<ExecRequest>, "args"> & {
-  readonly args: Omit<ExecRequest["args"], "stdin"> & { readonly stdin: Uint8Array | null };
+  /** `env` lists the names and values the client asks for, before any allowlist is applied. */
+  readonly args: Omit<ExecOptions["args"], "stdin"> & { readonly stdin: Uint8Array | null };
 };
 
 export interface DataPlaneVerbHandlers {

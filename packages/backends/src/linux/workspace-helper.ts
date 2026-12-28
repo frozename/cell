@@ -1,3 +1,4 @@
+import { KeyedSet } from "@cell/contract/untrusted";
 import { SyncLeaseInvalid, SyncQuota, SyncReject, SyncUnavailable } from "@cell/executor";
 import { exit } from "node:process";
 import { setImmediate } from "node:timers/promises";
@@ -91,7 +92,7 @@ class WorkspaceTransaction {
     workspaceFd: number,
     paths: readonly string[],
     managedViews: readonly string[],
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
   ): Promise<void> {
     if (paths.length === 0) return;
     // Under `podman unshare` the mount check cannot see the container's view
@@ -159,7 +160,7 @@ class WorkspaceTransaction {
     paths: readonly string[],
     managedViews: readonly string[],
   ): Promise<void> {
-    const dirty = new Set<string>();
+    const dirty = new KeyedSet<string>();
     try {
       await this.removePaths(workspaceFd, paths, managedViews, dirty);
     } catch (error) {
@@ -201,7 +202,7 @@ class WorkspaceTransaction {
     workspaceFd: number,
     entry: InstallEntry,
     key: string,
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
   ): void {
     const { parts, name } = target(entry.path);
     const parentFd = parts.length === 0 ? workspaceFd : this.fs.pathParent(workspaceFd, parts);
@@ -224,7 +225,7 @@ class WorkspaceTransaction {
   private async finishDirectory(
     workspaceFd: number,
     entry: InstallEntry,
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
   ): Promise<void> {
     const { parts, name } = target(entry.path);
     const parentFd = this.fs.pathParent(workspaceFd, parts);
@@ -256,7 +257,7 @@ class WorkspaceTransaction {
   private async syncAfter(
     dirFd: number,
     path: string,
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
     step: () => void,
   ): Promise<void> {
     try {
@@ -297,7 +298,7 @@ class WorkspaceTransaction {
     // through its open descriptor once its final mode is set.
     this.fs.syncStaged(batchFd);
     await permit();
-    const dirty = new Set<string>();
+    const dirty = new KeyedSet<string>();
     try {
       await this.removePaths(workspaceFd, batch.remove, batch.managedViews, dirty);
       await this.publishAll(
@@ -325,10 +326,10 @@ class WorkspaceTransaction {
    */
   private async syncUnfinished(
     workspaceFd: number,
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
     directories: readonly { readonly entry: InstallEntry }[],
   ): Promise<void> {
-    const finished = new Set(directories.map(({ entry }) => entry.path));
+    const finished = new KeyedSet(directories.map(({ entry }) => entry.path));
     const unfinished = [...dirty].filter((key) => !finished.has(key));
     await this.syncDirectories(workspaceFd, unfinished);
     for (const key of unfinished) dirty.delete(key);
@@ -338,7 +339,7 @@ class WorkspaceTransaction {
     batchFd: number,
     workspaceFd: number,
     entries: readonly { readonly entry: InstallEntry; readonly key: string }[],
-    dirty: Set<string>,
+    dirty: KeyedSet<string>,
   ): Promise<void> {
     for (const { entry, key } of entries) {
       await setImmediate();

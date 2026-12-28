@@ -1,5 +1,7 @@
 import type { CacheKey } from "@cell/contract";
 
+import { KeyedMap } from "@cell/contract/untrusted";
+
 export type PrepareNetwork = "none" | "registry";
 
 export interface CacheTuple {
@@ -109,7 +111,16 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 export type JsonObject = ReadonlyMap<string, unknown>;
 
 export function isJsonObject(value: unknown): value is JsonObject {
-  return value instanceof Map;
+  return value instanceof KeyedMap;
+}
+
+const largestArrayIndex = 2 ** 32 - 2;
+
+/** The number a name stands for if an ordinary object lists it before other names. */
+function arrayIndex(name: string): number | undefined {
+  if (!/^(?:0|[1-9]\d{0,9})$/u.test(name)) return undefined;
+  const index = Number(name);
+  return index <= largestArrayIndex ? index : undefined;
 }
 
 /**
@@ -117,5 +128,13 @@ export function isJsonObject(value: unknown): value is JsonObject {
  * and results that follow it. It is one step, so the caller limits the size first.
  */
 export function objectEntries(object: JsonObject): [string, unknown][] {
-  return Object.entries(Object.fromEntries(object));
+  const indexed: { readonly index: number; readonly entry: [string, unknown] }[] = [];
+  const named: [string, unknown][] = [];
+  for (const entry of object) {
+    const index = arrayIndex(entry[0]);
+    if (index === undefined) named.push(entry);
+    else indexed.push({ index, entry });
+  }
+  indexed.sort((left, right) => left.index - right.index);
+  return [...indexed.map(({ entry }) => entry), ...named];
 }

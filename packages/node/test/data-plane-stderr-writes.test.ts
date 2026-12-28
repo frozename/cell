@@ -148,10 +148,10 @@ async function run(script: string, { output, signal, cap }: Run): Promise<boolea
   const result = await runStructuredExec({
     ...output.stream,
     signal: signal ?? new AbortController().signal,
-    args: { ...execArgs, argv: ["tool"], stdin: null, outputMaxBytes: cap },
+    args: { ...execArgs, env: [], argv: ["tool"], stdin: null, outputMaxBytes: cap },
     kind: "check",
     limits: { memGiB: 1, cpuPct: 100, pids: 10, timeoutS: 30, outputMaxBytes: cap },
-    allowedEnv: new Set(Object.keys(execArgs.env)),
+    allowedEnv: new Set(),
     isCredentialValue: () => false,
     unit: {
       spawn: () => Promise.resolve({ stdout, stderr, exited }),

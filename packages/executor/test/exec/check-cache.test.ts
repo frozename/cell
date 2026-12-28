@@ -142,7 +142,7 @@ function options(unit: FakeBackend["unit"], request: Request, out: Uint8Array[][
       execId: "invocation",
       argv: ["bun", "test"],
       cwd: ".",
-      env: request.env ?? { MODE: "ci" },
+      env: Object.entries(request.env ?? { MODE: "ci" }),
       timeoutS: 5,
       outputMaxBytes,
       stdin: null,

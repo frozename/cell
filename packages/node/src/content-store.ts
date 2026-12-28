@@ -1,6 +1,7 @@
 import type { SandboxKind } from "@cell/contract";
 import type { ContentBlob, ContentPlacements } from "@cell/executor";
 
+import { KeyedSet } from "@cell/contract/untrusted";
 import { deriveContentNamespace } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
@@ -405,11 +406,11 @@ export class ClientContentStore {
     kind: SandboxKind,
     blobs: readonly ContentBlob[],
     holder: ContentHolder,
-  ): Set<string> {
+  ): ReadonlySet<string> {
     const namespace = this.namespace(client, kind);
     const wanted = uniqueBlobs(blobs);
     return immediate(this.db, () => {
-      const held = new Set<string>();
+      const held = new KeyedSet<string>();
       for (const blob of wanted) {
         if (this.blob(namespace, blob) === undefined) continue;
         this.hold(namespace, blob.sha256, holder);

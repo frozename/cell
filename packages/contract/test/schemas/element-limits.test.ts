@@ -1,4 +1,5 @@
 import * as contract from "@cell/contract";
+import { JsonEntries, KeyedMap } from "@cell/contract/untrusted";
 import { expect, test } from "bun:test";
 
 import { execToken } from "./exec-token-fixture.js";
@@ -40,6 +41,11 @@ function counted(count: number, element: unknown): { items: unknown[]; reads: ()
   return { items, reads: () => reads };
 }
 
+/** The members of an object as a reader gives them for an environment. */
+function entries(members: object): JsonEntries {
+  return new JsonEntries(new KeyedMap<string, unknown>(Object.entries(members)));
+}
+
 const parsers = {
   "sync-plan": (manifest: unknown) =>
     contract.SyncPlanRequestSchema.safeParse(request("sync-plan", { manifest })).success,
@@ -49,7 +55,7 @@ const parsers = {
     contract.ExecRequestSchema.safeParse(request("exec", { ...execArgs, argv, stdin: null }))
       .success,
   "exec wire": (argv: unknown) =>
-    contract.parseExecWireArgs({ ...execArgs, argv, stdin: null }) !== undefined,
+    contract.parseExecWireArgs({ ...execArgs, env: entries({}), argv, stdin: null }) !== undefined,
   attach: (argv: unknown) =>
     contract.AttachRequestSchema.safeParse(
       request("attach", { ...execArgs, argv, io: { mode: "stdio" } }),
@@ -82,12 +88,28 @@ test("a command takes exactly 65,536 environment entries", () => {
     Array.from({ length: 65_536 }, (_, index) => [`V${String(index)}`, ""]),
   );
   const over = { ...env, LAST: "" };
-  const wire = (value: unknown): boolean =>
-    contract.parseExecWireArgs({ ...execArgs, env: value, stdin: null }) !== undefined;
+  const wire = (value: object): boolean =>
+    contract.parseExecWireArgs({ ...execArgs, env: entries(value), stdin: null }) !== undefined;
   const strict = (value: unknown): boolean =>
     contract.ExecArgsSchema.safeParse({ ...execArgs, env: value }).success;
   expect([wire(env), strict(env)]).toEqual([true, true]);
   expect([wire(over), strict(over)]).toEqual([false, false]);
+});
+
+// Kills: taking an environment that JSON text can spell by itself, or making an object of its names.
+test("a wire environment is taken only as the entries a reader gives", () => {
+  const parse = (env: unknown): unknown =>
+    contract.parseExecWireArgs({ ...execArgs, env, stdin: null })?.env;
+  const pairs = [
+    ["__proto__", "a"],
+    ["constructor", ""],
+    ["MODE", "b"],
+  ];
+  expect(parse(new JsonEntries(new KeyedMap(pairs as [string, unknown][])))).toEqual(pairs);
+  for (const env of [pairs, [], {}, { MODE: "b" }, new Map([["MODE", "b"]]), null, undefined])
+    expect(parse(env)).toBeUndefined();
+  for (const env of [{ "A-B": "a" }, { "": "a" }, { "1A": "a" }, { MODE: 1 }, { MODE: null }])
+    expect(parse(entries(env))).toBeUndefined();
 });
 
 // Kills: examining elements of an over-long array before its length refuses it.

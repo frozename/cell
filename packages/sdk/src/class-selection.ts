@@ -1,4 +1,5 @@
 import { type AcquireRequest, FLAVOUR_OS, type RcTrailer, type SandboxClass } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 
 /** The parts of an acquire request that decide which flavour, OS and toolchain an exec gets. */
 export type ClassRequirements = Pick<AcquireRequest, "flavour" | "requirements">;
@@ -349,7 +350,7 @@ export function createClassSelector(options: ClassSelectorOptions = {}): ClassSe
       );
       if (requested === undefined) return { classId: request.class, reason: "requested" };
       const window = windows.get(windowKey(workload, request)) ?? [];
-      const offered = new Map(classes.map((item) => [item.id, item]));
+      const offered = new KeyedMap(classes.map((item) => [item.id, item] as const));
       const need = needOf(window, offered, headroom, minSamples);
       const floor = failedFloor(window, offered);
       if (floor === null) return { classId: request.class, reason: "insufficient-data" };

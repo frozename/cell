@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { DataPlaneVerb } from "./verbs.js";
 
+import { KeyedSet } from "../untrusted/index.js";
 import { boundedText, Identifier } from "./text.js";
 
 export const SandboxKindSchema = z.enum([
@@ -69,8 +70,8 @@ export const BunVersion = boundedText(maxVersionLength).refine(
   "Expected an exact SemVer version",
 );
 
-export function unique(values: readonly unknown[]): boolean {
-  return new Set(values).size === values.length;
+export function unique(values: readonly string[]): boolean {
+  return new KeyedSet(values).size === values.length;
 }
 
 export const ResourcesSchema = z.strictObject({

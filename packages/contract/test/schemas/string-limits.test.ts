@@ -1,4 +1,5 @@
 import * as contract from "@cell/contract";
+import { JsonEntries, KeyedMap } from "@cell/contract/untrusted";
 import { expect, test } from "bun:test";
 
 import { execToken } from "./exec-token-fixture.js";
@@ -155,8 +156,12 @@ test("a glob pattern is limited to 4095 bytes of UTF-8", () => {
 // Kills: leaving a wire argument unbounded, or refusing the longest one a line could carry.
 test("a wire argument is limited by the length of a line", () => {
   const accepts = (length: number): boolean =>
-    contract.parseExecWireArgs({ ...command, stdin: null, argv: ["a".repeat(length)] }) !==
-    undefined;
+    contract.parseExecWireArgs({
+      ...command,
+      env: new JsonEntries(new KeyedMap()),
+      stdin: null,
+      argv: ["a".repeat(length)],
+    }) !== undefined;
   expect(accepts(lineBytes)).toBe(true);
   expect(accepts(lineBytes + 1)).toBe(false);
 });

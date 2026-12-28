@@ -1,3 +1,5 @@
+import type { JsonFinding } from "@cell/contract/untrusted";
+
 import { decodeDataPlaneError, maxExecTokenLength } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
@@ -5,13 +7,13 @@ import { createHmac } from "node:crypto";
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
 import { verifyExecToken } from "../src/credentials.js";
-import { type JsonFinding, scanJson } from "../src/data-plane/json-scan.js";
-import { maxJsonDepth } from "../src/data-plane/wire.js";
+import { maxJsonDepth } from "../src/untrusted-json.js";
 import {
   claims,
   encode,
   exchange,
   execArgs,
+  jsonFinding,
   key,
   lease,
   line,
@@ -29,7 +31,7 @@ function nestedArrays(depth: number): string {
 }
 
 function scan(json: string): JsonFinding {
-  return scanJson(encode(json), { values: 1_000_000, depth: maxJsonDepth });
+  return jsonFinding(encode(json), { values: 1_000_000, depth: maxJsonDepth });
 }
 
 function expectHeaderRefusal(result: Result): void {

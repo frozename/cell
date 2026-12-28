@@ -1,3 +1,4 @@
+import { KeyedMap } from "@cell/contract/untrusted";
 import { revalidateWorkspaceTree, type RevalidationRow, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 
@@ -32,15 +33,15 @@ async function refused(rows: readonly RevalidationRow[]): Promise<string | undef
 /** Counts path text handled while `run` executes: map lookups by key length, joins by result length. */
 async function pathWork(run: () => Promise<void>): Promise<number> {
   let work = 0;
-  const get = Object.getOwnPropertyDescriptor(Map.prototype, "get");
+  const get = Object.getOwnPropertyDescriptor(KeyedMap.prototype, "get");
   const join = Object.getOwnPropertyDescriptor(Array.prototype, "join");
   if (get === undefined || join === undefined) throw new Error("missing intrinsics");
-  const lookup = get.value as (this: Map<unknown, unknown>, key: unknown) => unknown;
+  const lookup = get.value as (this: KeyedMap<string, unknown>, key: string) => unknown;
   const joined = join.value as (this: unknown[], separator?: string) => string;
-  Reflect.defineProperty(Map.prototype, "get", {
+  Reflect.defineProperty(KeyedMap.prototype, "get", {
     ...get,
-    value(this: Map<unknown, unknown>, key: unknown): unknown {
-      work += typeof key === "string" ? key.length + 1 : 1;
+    value(this: KeyedMap<string, unknown>, key: string): unknown {
+      work += key.length + 1;
       return lookup.call(this, key);
     },
   });
@@ -55,7 +56,7 @@ async function pathWork(run: () => Promise<void>): Promise<number> {
   try {
     await run();
   } finally {
-    Reflect.defineProperty(Map.prototype, "get", get);
+    Reflect.defineProperty(KeyedMap.prototype, "get", get);
     Reflect.defineProperty(Array.prototype, "join", join);
   }
   return work;
@@ -71,6 +72,7 @@ async function expectLinear(rows: readonly RevalidationRow[]): Promise<void> {
     link = await refused(rows);
   });
   expect(link).toBeUndefined();
+  expect(work).toBeGreaterThan(0);
   expect(work).toBeLessThanOrEqual(12 * text);
 }
 

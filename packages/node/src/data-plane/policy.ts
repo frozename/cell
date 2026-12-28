@@ -135,7 +135,7 @@ async function credentialFree(
   { argv, cwd, env, stdin }: DataPlaneExecRequest["args"],
   { spend }: WorkPacer,
 ): Promise<boolean> {
-  const values = Object.values(env);
+  const values = env.map(([, value]) => value);
   if (values.some((value) => value.includes("\0"))) return false;
   for (const text of [...argv, cwd, ...values]) {
     if (text.length > oneStepLength) {

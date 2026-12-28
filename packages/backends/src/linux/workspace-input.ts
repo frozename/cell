@@ -1,5 +1,6 @@
 import { SyncLeaseInvalid, SyncReject } from "@cell/executor";
 
+import { parseJson } from "./untrusted-json.js";
 import {
   type InstallEntry,
   maxHeaderBytes,
@@ -7,6 +8,15 @@ import {
   publicationPermitByte,
   type WorkspaceBatch,
 } from "./workspace-protocol.js";
+
+const batchShape = {
+  names: [
+    ...["remove", "install", "bytes", "managedViews"],
+    ...["path", "size", "mtime", "mode", "type", "link", "source"],
+    ...["file", "sha256"],
+  ],
+  depth: 4,
+};
 
 export class WorkspaceInput {
   private readonly reader;
@@ -40,7 +50,7 @@ export class WorkspaceInput {
     const header = await this.readExact(length);
     let value: unknown;
     try {
-      value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(header));
+      value = parseJson(header, batchShape);
     } catch {
       throw new SyncReject();
     }

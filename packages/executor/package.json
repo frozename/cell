@@ -9,10 +9,15 @@
     ".": "./src/index.ts"
   },
   "imports": {
+    "#lease-git-in": "./src/lease/git-in.ts",
+    "#lease-wanted-files": "./src/lease/wanted-files.ts",
     "#prepare-cache-key": "./src/prepare/cache-key.ts",
     "#prepare-input-slots": "./src/prepare/input-slots.ts",
     "#prepare-lockfile": "./src/prepare/lockfile.ts",
+    "#prepare-types": "./src/prepare/types.ts",
+    "#workspace-content": "./src/workspace/content.ts",
     "#workspace-inspection": "./src/workspace/inspection.ts",
+    "#workspace-parent-times": "./src/workspace/parent-times.ts",
     "#workspace-path-order": "./src/workspace/path-order.ts"
   },
   "scripts": {

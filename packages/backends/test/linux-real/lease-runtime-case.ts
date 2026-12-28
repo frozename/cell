@@ -64,7 +64,7 @@ export async function verifyLeaseRuntime(
         execId: "read",
         argv: ["/bin/cat", "result"],
         cwd: ".",
-        env: {},
+        env: [],
         stdin: null,
         timeoutS: limits.timeoutS,
         outputMaxBytes: limits.outputMaxBytes,

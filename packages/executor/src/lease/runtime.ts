@@ -50,7 +50,8 @@ import {
 } from "../workspace/sync.js";
 import { ownedEntriesReader } from "../workspace/tar-reader.js";
 import { WorkPacer } from "../workspace/work-pacer.js";
-import { gitRefusal, gitWorkspace, permitsGitIn } from "./git-in.js";
+import { gitRefusal, gitWorkspace, neededEntries, permitsGitIn } from "./git-in.js";
+import { sameFiles, sizesByPath } from "./wanted-files.js";
 
 type Termination = Exclude<LeaseState["state"], "active">;
 type WorkspaceOrigin =
@@ -512,11 +513,7 @@ export class LeaseRuntime {
     const wanted = desired.flatMap(({ type, path, size }) =>
       type === "file" ? [{ path, size }] : [],
     );
-    if (
-      !required &&
-      previous?.size === wanted.length &&
-      wanted.every(({ path, size }) => previous.get(path) === size)
-    )
+    if (!required && (await sameFiles(previous, wanted, pacer)))
       return await sync.plan(leaseId, this.leaseState, desired, undefined, undefined, supply);
     const { signal } = this.lifetime;
     const { inspectionSlot = unboundedInspection } = this.options;
@@ -524,7 +521,7 @@ export class LeaseRuntime {
       this.checkLease();
       const { entries, stale } = await classifyInspection(await inspect(signal, wanted), pacer);
       // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
-      this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
+      this.inspectedWanted = await sizesByPath(wanted, pacer);
       return await sync.plan(leaseId, this.leaseState, desired, entries, stale, supply);
     });
   }
@@ -631,10 +628,7 @@ export class LeaseRuntime {
     const desired = await validateDesiredManifest(manifest, new WorkPacer(this.checkLease));
     const publish = async (supply: boolean): Promise<void> => {
       const plan = await this.planWorkspace(sync, applier, desired, supply);
-      const entries = plan.need.flatMap((path) => {
-        const entry = archive.get(path);
-        return entry === undefined ? [] : [entry];
-      });
+      const entries = await neededEntries(plan.need, archive, new WorkPacer(this.checkLease));
       await this.detachDependencyViews();
       await sync.apply(
         this.options.leaseId,

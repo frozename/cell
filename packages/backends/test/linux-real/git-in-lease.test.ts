@@ -106,7 +106,7 @@ async function read(runtime: LeaseRuntime, script: string): Promise<string> {
       execId: "read-" + crypto.randomUUID(),
       argv: ["/bin/sh", "-c", script],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: leaseLimits.timeoutS,
       outputMaxBytes: leaseLimits.outputMaxBytes,

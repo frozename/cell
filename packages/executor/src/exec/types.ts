@@ -134,7 +134,10 @@ export interface ExecOptions {
   readonly kind: SandboxKind;
   readonly limits: Readonly<Resources>;
   /** Validated arguments from an authorized request with verified SSH stdin EOF. */
-  readonly args: Readonly<ExecRequest["args"]>;
+  readonly args: Readonly<Omit<ExecRequest["args"], "env">> & {
+    /** Names and values as requested. No object is made of them before every name is allowed. */
+    readonly env: readonly (readonly [name: string, value: string])[];
+  };
   readonly allowedEnv: ReadonlySet<string>;
   readonly isCredentialValue: (value: string) => boolean;
   /** Lease lifetime signal. Abort with "preempted" or "lease_invalid" on lease termination. */

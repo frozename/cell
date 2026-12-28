@@ -7,7 +7,7 @@ import type { ClientNode } from "./client-dependencies.js";
 
 import { DeferError } from "./client-api.js";
 import { maxLineBytes, readCapped } from "./client-stream.js";
-import { decodeWireJson } from "./json.js";
+import { decodeReplyJson } from "./json.js";
 
 /** Build the procedure URL, carrying a query input as percent-encoded JSON when given. */
 export function procedureUrl(endpoint: string, procedure: string, input?: unknown): URL {
@@ -44,7 +44,7 @@ export async function responseData(response: Response): Promise<unknown> {
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
     await readCapped(response.body, maxLineBytes),
   );
-  const envelope = record(decodeWireJson(text));
+  const envelope = record(decodeReplyJson(text));
   if (envelope === undefined) throw new DeferError("transport");
   if ("error" in envelope) {
     throw new DeferError("result" in envelope ? "transport" : errorReason(envelope["error"]));

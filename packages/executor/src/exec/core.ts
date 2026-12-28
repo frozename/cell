@@ -48,8 +48,8 @@ export function rejected(options: ExecOptions): ErrorCode | undefined {
     return "quota";
   }
   if (
-    Object.entries(args.env).some(
-      ([key, value]) => !options.allowedEnv.has(key) || options.isCredentialValue(value),
+    args.env.some(
+      ([name, value]) => !options.allowedEnv.has(name) || options.isCredentialValue(value),
     )
   ) {
     return "reject";
@@ -57,13 +57,18 @@ export function rejected(options: ExecOptions): ErrorCode | undefined {
   return undefined;
 }
 
+/** For options that `rejected` lets pass, so that every property name is in the allowlist. */
+export function childEnv({ args }: ExecOptions): Record<string, string> {
+  return Object.fromEntries(args.env);
+}
+
 function childOptions(options: ExecOptions, signal: AbortSignal): IsolationSpawnOptions {
-  const { execId, argv, cwd, env, stdin, outputMaxBytes, timeoutS } = options.args;
+  const { execId, argv, cwd, stdin, outputMaxBytes, timeoutS } = options.args;
   return {
     execId,
     argv,
     cwd,
-    env,
+    env: childEnv(options),
     stdin: new ReadableStream<Uint8Array>({
       start(controller): void {
         if (stdin !== null) {

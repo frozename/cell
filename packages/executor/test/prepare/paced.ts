@@ -1,3 +1,4 @@
+import { KeyedMap } from "@cell/contract/untrusted";
 import { validateDependencyInputs as validateInputs, WorkPacer } from "@cell/executor";
 
 import * as keys from "#prepare-cache-key";
@@ -22,11 +23,11 @@ function mapped(value: unknown): unknown {
 }
 
 const toMap = (fields: object): ReadonlyMap<string, unknown> =>
-  new Map(Object.entries(fields).map(([key, value]) => [key, mapped(value)]));
+  new KeyedMap(Object.entries(fields).map(([key, value]) => [key, mapped(value)]));
 
 function plain(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(plain);
-  return value instanceof Map ? toFields(value) : value;
+  return value instanceof KeyedMap ? toFields(value) : value;
 }
 
 const toFields = (map: ReadonlyMap<unknown, unknown>): Fields =>
