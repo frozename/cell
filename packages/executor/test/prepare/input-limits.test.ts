@@ -60,6 +60,10 @@ const named: readonly [string, (length: number) => Parts][] = [
       },
     }),
   ],
+  [
+    "a scoped optional peer that no other field names",
+    (n): Parts => ({ metadata: { optionalPeers: [padded(n, "@a/", "b")] } }),
+  ],
   ["a manifest's range", (n): Parts => ({ root: { dependencies: { a: padded(n, "1", " ") } } })],
   [
     "a manifest's dependency name",

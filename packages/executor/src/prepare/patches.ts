@@ -78,7 +78,7 @@ async function readPatchFiles(
     await pacer.spend(entryCost + bytes.byteLength);
   }
   for (const bytes of files.values()) {
-    await pacer.spend(entryCost + bytes.byteLength);
+    // Every line of the text is charged for more than decoding it costs.
     await validatePatchFile(bytes, pacer);
   }
   return files;

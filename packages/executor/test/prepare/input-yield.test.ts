@@ -352,6 +352,18 @@ test.each(listings)(
   60_000,
 );
 
+// Kills: charging a value only for its text, so that short ones, which cost their own reading and
+// storing, are read by the hundred thousand between two yields.
+test("a lockfile of the shortest values yields at a bounded number of them", async () => {
+  const values = new Array<string>(499_000).fill("1").join(",");
+  const inputs = withLock(lockText("", undefined, `,"trustedDependencies":[${values}]`));
+  const lockDigest = digest(inputs.lockfile.bytes);
+  // The parser takes the text of each value once.
+  const step = await largestStep(() => check(inputs, lockDigest), [[Buffer.prototype, "toString"]]);
+  expect(step).toBeGreaterThan(0);
+  expect(step).toBeLessThan(10_000);
+});
+
 // Kills: comparing all entries of a large manifest and its lockfile entry without a yield.
 test("comparing equal maps of a manifest and the lockfile yields at a bounded interval", async () => {
   const names = Array.from({ length: many }, (_, at) => `"part-${String(at)}":"^1"`).join(",");

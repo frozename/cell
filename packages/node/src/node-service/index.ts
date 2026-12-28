@@ -8,6 +8,7 @@ import type { ExecTimingsMode, NodeService, NodeServiceDependencies } from "./ty
 import { scheduleContentCollection } from "../content-collection.js";
 import { resolveContentCollectIntervalS } from "../content-config.js";
 import { createControlPlaneWithStore } from "../control-plane/compose.js";
+import { defaultUnconfirmedGraceS } from "../control-plane/leases.js";
 import { handleDataPlane } from "../data-plane/index.js";
 import { createDependencyCollection } from "../dependency-collection.js";
 import { createNodeLogger } from "../lease-journal.js";
@@ -153,7 +154,7 @@ function serviceLimits(deps: NodeServiceDependencies): {
 } {
   checkLimits(deps, requestLimitKeys, "Invalid data-plane request limit");
   checkLimits(deps, inspectionLimitKeys, "Invalid workspace inspection limit");
-  const createSettleS = deps.unconfirmedGraceS ?? 60;
+  const createSettleS = deps.unconfirmedGraceS ?? defaultUnconfirmedGraceS;
   const inventoryTimeoutMs = deps.inventoryTimeoutMs ?? 35_000;
   if (
     !Number.isSafeInteger(createSettleS) ||

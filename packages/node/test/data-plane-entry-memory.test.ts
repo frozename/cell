@@ -140,6 +140,19 @@ test("of two archives that do not fit together one goes on", () => {
   expect(reserveSyncBody("lease-3", "client", 101, ...limits)).toBeUndefined();
 });
 
+// Kills: giving a refused request's bytes back a second time when it ends, which leaves the node
+// more than its budget for everyone after it.
+test("the budget is no larger after a refused request has ended", () => {
+  const perClient = 1000;
+  const release = reserveSyncBody("lease-1", "client", 30, 100, perClient, 10);
+  expect(reserveEntries("lease-1", "client", 61, 100, perClient)).toBe(false);
+  release?.();
+  expect(reserveSyncBody("lease-2", "client", 101, 100, perClient)).toBeUndefined();
+  const whole = reserveSyncBody("lease-2", "client", 100, 100, perClient);
+  expect(whole).toBeDefined();
+  whole?.();
+});
+
 // Kills: two uploads that wait on each other's memory, or that are both refused although one fits.
 test("of two uploads that do not fit together one is refused at once and one is served", async () => {
   const body = archive(400);

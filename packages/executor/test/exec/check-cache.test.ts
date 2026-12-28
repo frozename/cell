@@ -10,6 +10,7 @@ import {
   deriveInputTreeDigest,
   type ExecOptions,
   type InspectedEntry,
+  type InspectionSlot,
   type IsolationUnit,
   type RevalidationRow,
   runCachedCheck,
@@ -479,6 +480,34 @@ test("an aborted lease is not served from the cache", async () => {
   const run = await check(serve(cache), {}, { signal: abort.signal });
   expect(run.result.ok).toBe(false);
   expect(run.stdout).toBe("");
+});
+
+// Kills: a queued check that keeps its place for a caller who has gone; or a disconnect that ends
+// the lease's other work with it.
+test("a check that waits for its inspection stops waiting on a disconnect", async () => {
+  const cache = store();
+  const lease = new AbortController();
+  const disconnect = new AbortController();
+  const queued = Promise.withResolvers<undefined>();
+  const waiting: InspectionSlot = (signal) => {
+    queued.resolve(undefined);
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        reject(new Error("no longer waiting"));
+      });
+    });
+  };
+  const unit = new FakeBackend().unit;
+  const run = runCachedCheck(
+    options(unit, { signal: lease.signal }, [[], []]),
+    { ...serve(cache), inspectionSlot: waiting },
+    disconnect.signal,
+  );
+  await queued.promise;
+  disconnect.abort();
+  expect((await run).ok).toBe(false);
+  expect(unit.spawns).toHaveLength(0);
+  expect(lease.signal.aborted).toBe(false);
 });
 
 // Kills: recording a transcript whose output was truncated by the output cap.

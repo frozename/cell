@@ -103,6 +103,19 @@ test("invalid backend options throw INVALID_OPTION", () => {
   expectBackendFailure(caught, "INVALID_OPTION", "storage isolation must be report or required");
 });
 
+// Kills: a slot whose directory has the name of an ended process's probe workspace.
+test("a workspace slot named like a probe workspace throws INVALID_OPTION", () => {
+  const caught = thrownBy(() => {
+    backendsForPlatform("linux", {
+      ...backendOptions("report"),
+      workspaceSlots: ["probe-0", "probe-p1-x"],
+    });
+  });
+  expectBackendFailure(caught, "INVALID_OPTION", "invalid workspace slot name");
+  const allowed = { ...backendOptions("report"), workspaceSlots: ["probe-0", "probe-p1"] };
+  expect(() => backendsForPlatform("linux", allowed)).not.toThrow();
+});
+
 // Kills: leaving helperEntry file validation as a plain error outside the closed backend configuration union.
 test("invalid helperEntry files throw INVALID_OPTION", () => {
   const caught = launch({ executable: "host" }, {});

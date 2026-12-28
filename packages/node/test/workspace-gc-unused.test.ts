@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 
 import type { WorkspaceGcDiagnostic } from "../src/workspace-gc.js";
 
-import { UNUSED_PER_PASS } from "../src/workspace-gc-store.js";
+import { LEASES_PER_PASS } from "../src/workspace-gc-store.js";
 import { collectUnderPressure, collectWorkspaces } from "../src/workspace-gc.js";
 import { client, fixture, type GcFixture, receipt, usage, zero } from "./workspace-gc-fixture.js";
 
@@ -177,23 +177,23 @@ test("leases of a backend that reserves no place are passed over without a recei
 // in one client's leases decides where another client's pass starts.
 test("passes ask for a bounded number of leases each and reach every one in turn", async () => {
   using f = fixture();
-  const ids = addUnused(f, UNUSED_PER_PASS + 10);
+  const ids = addUnused(f, LEASES_PER_PASS + 10);
   const others = addUnused(f, 5, "other-client");
   const asked = reserving(f, new Set(), new Set([...ids, ...others]));
   await collectWorkspaces(f.options);
-  expect(asked.splice(0)).toEqual(ids.slice(0, UNUSED_PER_PASS));
+  expect(asked.splice(0)).toEqual(ids.slice(0, LEASES_PER_PASS));
   await collectWorkspaces({ ...f.options, client: "other-client" });
   expect(asked.splice(0)).toEqual(others);
   await collectWorkspaces(f.options);
-  expect(asked.splice(0)).toEqual(ids.slice(UNUSED_PER_PASS));
+  expect(asked.splice(0)).toEqual(ids.slice(LEASES_PER_PASS));
   await collectWorkspaces(f.options);
-  expect(asked.splice(0)).toEqual(ids.slice(0, UNUSED_PER_PASS));
+  expect(asked.splice(0)).toEqual(ids.slice(0, LEASES_PER_PASS));
 });
 
 // Kills: ending one pass with nothing asked when the last one stopped exactly behind the last lease.
 test("a pass that starts behind the last lease goes on at the first one", async () => {
   using f = fixture();
-  const ids = addUnused(f, UNUSED_PER_PASS);
+  const ids = addUnused(f, LEASES_PER_PASS);
   const asked = reserving(f, new Set(), new Set(ids));
   await collectWorkspaces(f.options);
   await collectWorkspaces(f.options);
@@ -227,4 +227,48 @@ test("the event loop turns between two leases, and an abort ends the pass there"
   expect(new Set(asked.map((ask) => ask.turns)).size).toBe(asked.length);
   expect(asked.length).toBeGreaterThanOrEqual(50);
   expect(asked.length).toBeLessThan(55);
+});
+
+// Kills: a proof pass that asks for every lease however many there are, that starts at the same
+// lease each time and so never reaches those behind leases that stay unproven, that takes its
+// place from another client's leases or from the pass over unused ones, or that asks a lease of a
+// backend which cannot prove anything.
+test("passes prove a bounded number of leases each and reach every one in turn", async () => {
+  using f = fixture();
+  const ids = addUnused(f, LEASES_PER_PASS + 10);
+  const others = addUnused(f, 5, "other-client");
+  const asked: string[] = [];
+  f.backend.proveWorkspaceReclaim = (id): Promise<never> => {
+    asked.push(id);
+    return Promise.reject(new Error("unproven"));
+  };
+  const options = { ...f.options, reclaimProofs: true };
+  await collectWorkspaces(options);
+  expect(asked.splice(0)).toEqual(ids.slice(0, LEASES_PER_PASS));
+  await collectWorkspaces({ ...options, client: "other-client" });
+  expect(asked.splice(0)).toEqual(others);
+  await collectWorkspaces(options);
+  expect(asked.splice(0)).toEqual(ids.slice(LEASES_PER_PASS));
+  await collectWorkspaces(options);
+  expect(asked.splice(0)).toEqual(ids.slice(0, LEASES_PER_PASS));
+});
+
+// Kills: proofs that take no I/O keeping timers and requests from running until the pass ends, or
+// a pass that does not look at its signal between two leases.
+test("the event loop turns between two proofs, and an abort ends the pass there", async () => {
+  using f = fixture();
+  addUnused(f, 100);
+  const stop = new AbortController();
+  let asked = 0;
+  f.backend.proveWorkspaceReclaim = (): Promise<void> => {
+    asked += 1;
+    if (asked === 50)
+      setImmediate(() => {
+        stop.abort();
+      });
+    return Promise.resolve();
+  };
+  await collectWorkspaces({ ...f.options, reclaimProofs: true, signal: stop.signal });
+  expect(asked).toBeGreaterThanOrEqual(50);
+  expect(asked).toBeLessThan(55);
 });

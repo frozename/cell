@@ -46,8 +46,24 @@ export const LEASE_UNIT_PREFIX = "cell-";
 export const FETCH_UNIT_PREFIX = "cell.fetch-";
 export const PROBE_UNIT_PREFIX = "cell.probe-";
 
+/** Begins the name of a probe's workspace directory, which lies beside those of leases and slots. */
+export const PROBE_WORKSPACE_PREFIX = "probe-";
+/** The id of a probe unit records its host process, so a sweep can tell owners apart. */
+export const OWNED_PROBE_ID = /^p([1-9][0-9]{0,9})-[A-Za-z0-9_-]+$/u;
+
+/**
+ * Whether a sweep may take a workspace of this name for one that an ended process left. No lease
+ * and no slot may use such a name.
+ */
+export function isProbeWorkspaceName(name: string): boolean {
+  return (
+    name.startsWith(PROBE_WORKSPACE_PREFIX) &&
+    OWNED_PROBE_ID.test(name.slice(PROBE_WORKSPACE_PREFIX.length))
+  );
+}
+
 export function safeLeaseName(leaseId: string): string {
-  if (!isSafeId(leaseId)) throw new Error("invalid lease id");
+  if (!isSafeId(leaseId) || isProbeWorkspaceName(leaseId)) throw new Error("invalid lease id");
   return LEASE_UNIT_PREFIX + leaseId;
 }
 

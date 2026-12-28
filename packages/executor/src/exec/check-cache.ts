@@ -263,17 +263,20 @@ function ordinary(rows: readonly RevalidationRow[]): InspectedEntry[] {
 // The tree is inspected at check time, not taken from the last sync: an earlier exec in the lease,
 // or a reused workspace, may have changed files since. Inspection hashes every file and reports the
 // protected components a sync inspection leaves out; a unit that cannot report them is not cached.
+// A disconnect ends the wait for a slot; an inspection that runs belongs to the lease and goes on.
 async function inputTreeDigest(
   options: ExecOptions,
   dependencies: ActionDependencyView | null,
   slot: InspectionSlot = unboundedInspection,
+  disconnect?: AbortSignal,
 ): Promise<string | undefined> {
   const { signal } = options;
+  const waits = disconnect === undefined ? signal : AbortSignal.any([signal, disconnect]);
   const applier = options.unit.workspaceApplier;
   if (applier?.inspectComplete === undefined) return undefined;
   const inspectComplete = applier.inspectComplete.bind(applier);
   try {
-    return await slot(signal, async () => {
+    return await slot(waits, async () => {
       const rows = await inspectComplete(signal);
       const mounts = mountpoints(rows, dependencies);
       if (mounts === undefined) return undefined;
@@ -291,11 +294,12 @@ async function inputTreeDigest(
 async function actionKey(
   options: ExecOptions,
   cache: CheckCacheOptions,
+  disconnect: AbortSignal | undefined,
 ): Promise<string | undefined> {
   const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
   const dependencies = dependencyView(options);
   if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
-  const tree = await inputTreeDigest(options, dependencies, cache.inspectionSlot);
+  const tree = await inputTreeDigest(options, dependencies, cache.inspectionSlot, disconnect);
   if (tree === undefined || options.signal.aborted) return undefined;
   return deriveActionKey({
     kind: options.kind,
@@ -375,7 +379,7 @@ export async function runCachedCheck(
     options.signal.aborted ||
     disconnect?.aborted === true ||
     rejected(options) !== undefined;
-  const key = doubtful ? undefined : await actionKey(options, cache);
+  const key = doubtful ? undefined : await actionKey(options, cache, disconnect);
   if (cache === undefined || key === undefined) return await runStructuredExec(options, disconnect);
   const cached = cache.cache.get(key);
   if (cache.mode === "serve" && cached !== undefined) return await replay(options, cached);

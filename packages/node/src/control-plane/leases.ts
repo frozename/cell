@@ -36,6 +36,9 @@ export function renderLease(node: string, lease: StoredLease): Lease | undefined
   });
 }
 
+/** How long a grant may stay unbound to its exec verbs before a sweep releases it. */
+export const defaultUnconfirmedGraceS = 60;
+
 type Termination = Parameters<ControlUnits["terminate"]>[1];
 type Started = Awaited<ReturnType<ControlUnits["start"]>>;
 const failedStart = { ok: false } as const;
@@ -49,7 +52,11 @@ async function terminate(
   reason: Termination,
   starting: Promise<Started> | undefined,
 ): Promise<void> {
-  units.ending?.(lease.id);
+  try {
+    units.ending?.(lease.id);
+  } catch {
+    // It only announces the end: whatever it does, the unit is stopped below.
+  }
   const started = await starting;
   const retired = started?.ok === false ? started.retire : undefined;
   // Keep cleanup-pending on an unconfirmed stop, including a rejected embedder call.

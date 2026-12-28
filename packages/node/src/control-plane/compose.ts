@@ -10,7 +10,12 @@ import { invalidConfiguration } from "../node-service-error.js";
 import { acquireHandler, createExecIssuer } from "./acquire.js";
 import { createAuth, internalError } from "./auth.js";
 import { createEventSlots, createEventWake, eventsHandler } from "./events.js";
-import { createLifecycle, leaseHandlers, preemptHandler } from "./leases.js";
+import {
+  createLifecycle,
+  defaultUnconfirmedGraceS,
+  leaseHandlers,
+  preemptHandler,
+} from "./leases.js";
 import { createCatalogue, offerDrainHandlers } from "./offer-drain.js";
 
 function positiveInt(value: number): number {
@@ -84,7 +89,7 @@ export function prepareControlPlane(deps: ControlPlaneDependencies): Prepared {
   const clock = deps.epochSeconds ?? wall;
   const now = deps.epochSeconds ?? ((): number => Math.floor(wall()));
   const closed = new AbortController();
-  const unconfirmedGraceS = positiveInt(deps.unconfirmedGraceS ?? 60);
+  const unconfirmedGraceS = positiveInt(deps.unconfirmedGraceS ?? defaultUnconfirmedGraceS);
   const eventOptions = {
     node: deps.node,
     clock,

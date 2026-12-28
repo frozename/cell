@@ -147,7 +147,6 @@ const FAILURE_OPERATIONS: Readonly<Record<UnitStep, string>> = {
   remove: "Podman unit removal",
   "probe-create": "Podman create probe unit",
   "probe-create-volumes": "Podman create probe tmpfs volumes",
-  "probe-volume-removal": "Podman probe tmpfs volume removal",
   "probe-start": "Podman start probe unit",
 };
 
