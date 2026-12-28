@@ -1,11 +1,17 @@
 import type { SandboxKind } from "@cell/contract";
-import type { ContentBlob, ContentHold, ContentPin, WorkspaceContentStore } from "@cell/executor";
 
+import {
+  type ContentBlob,
+  type ContentHold,
+  type ContentPin,
+  WorkPacer,
+  type WorkspaceContentStore,
+} from "@cell/executor";
 import { randomBytes } from "node:crypto";
-
-import type { ClientContentStore } from "./content-store.js";
+import { setImmediate } from "node:timers/promises";
 
 import { ContentStoreRefusal } from "./content-refusal.js";
+import { type ClientContentStore, HOLD_BATCH } from "./content-store.js";
 
 function skipFull(error: unknown): undefined {
   if (error instanceof ContentStoreRefusal && error.code === "store-full") return undefined;
@@ -14,7 +20,57 @@ function skipFull(error: unknown): undefined {
 
 /** One lease's view of the content store; close() drops every hold the lease took. */
 export interface LeaseContentStore extends WorkspaceContentStore {
-  close(): void;
+  close(): Promise<void>;
+}
+
+/**
+ * The holds of a lease's published manifest. A new set is held under a holder of its own, a batch
+ * of blobs per turn of the event loop, and only once it is complete does the earlier set go in the
+ * same way. A blob in both sets therefore has a holder at every moment, and so does one after a
+ * step that failed: what the earlier holders still hold goes with the next set that completes.
+ */
+class WorkspaceHolds {
+  private readonly pin: (blobs: readonly ContentBlob[], holder: string) => unknown;
+  private readonly release: (holder: string) => Promise<void>;
+  private readonly live: () => boolean;
+  /** Every holder that may have references, oldest first. */
+  private holders: string[] = [];
+  private sets = 0;
+  private last: Promise<void> = Promise.resolve();
+
+  constructor(
+    pin: (blobs: readonly ContentBlob[], holder: string) => unknown,
+    release: (holder: string) => Promise<void>,
+    live: () => boolean,
+  ) {
+    this.pin = pin;
+    this.release = release;
+    this.live = live;
+  }
+
+  /** Sets are taken in the order of the calls, so the latest call's set is the one that stays. */
+  replace(blobs: readonly ContentBlob[]): Promise<void> {
+    const replaced = this.last.then(() => this.take(blobs));
+    this.last = replaced.catch(() => undefined);
+    return replaced;
+  }
+
+  private async take(blobs: readonly ContentBlob[]): Promise<void> {
+    this.sets += 1;
+    const next = `workspace:${String(this.sets)}`;
+    const earlier = this.holders;
+    this.holders = [...earlier, next];
+    for (let start = 0; start < blobs.length; start += HOLD_BATCH) {
+      if (start > 0) await setImmediate();
+      // The scope's release took, or is taking, every hold of an ended lease.
+      if (!this.live()) return;
+      this.pin(blobs.slice(start, start + HOLD_BATCH), next);
+    }
+    for (const holder of earlier) {
+      await this.release(holder);
+      this.holders = this.holders.filter((name) => name !== holder);
+    }
+  }
 }
 
 export function leaseContentStore(
@@ -22,11 +78,18 @@ export function leaseContentStore(
   client: string,
   kind: SandboxKind,
   leaseId: string,
+  reserve?: WorkspaceContentStore["reserve"],
 ): LeaseContentStore {
-  // The workspace holder keeps the blobs of the lease's published manifest while the lease lives.
-  const workspace = { holder: `workspace:${leaseId}`, scope: leaseId };
   const lifetime = { closed: false };
+  // Keeps the blobs of the lease's published manifest while the lease lives.
+  const workspace = new WorkspaceHolds(
+    (blobs, holder) =>
+      store.pin(client, kind, blobs, { holder: `${holder}:${leaseId}`, scope: leaseId }),
+    (holder) => store.releaseHolder(client, kind, `${holder}:${leaseId}`),
+    () => !lifetime.closed,
+  );
   return {
+    ...(reserve === undefined ? {} : { reserve }),
     pin(blobs: readonly ContentBlob[]): ContentPin {
       const holder = { holder: `plan:${randomBytes(12).toString("hex")}`, scope: leaseId };
       const held = store.pin(client, kind, blobs, holder);
@@ -48,10 +111,11 @@ export function leaseContentStore(
       // releases exactly what it stored and leaves the workspace holder's set as it was.
       const holder = { holder: `ingest:${randomBytes(12).toString("hex")}`, scope: leaseId };
       const hold = {
-        release(): void {
-          store.release(client, kind, holder.holder);
-        },
+        release: (): Promise<void> => store.releaseHolder(client, kind, holder.holder),
       };
+      // A blob the store has already waits for no file, and the hash of one below a MiB does not
+      // yield either, so the loop has to yield by itself for the bytes that were hashed.
+      const pacer = new WorkPacer(() => undefined);
       let refused = 0;
       try {
         for (const { sha256, size, data } of blobs) {
@@ -63,9 +127,10 @@ export function leaseContentStore(
           // Recording runs outside the busy window, so the lease may close mid-upload; nothing
           // more is recorded for it and the hold that upload took must not outlive it.
           if (lifetime.closed) break;
+          await pacer.spend(size);
         }
       } catch (error) {
-        hold.release();
+        await hold.release();
         throw error;
       }
       // The refusals are swallowed here, so this line is the only sign that the cap is too small
@@ -75,13 +140,10 @@ export function leaseContentStore(
           `Content store cap refused ${String(refused)} of ${String(blobs.length)} uploaded blobs`,
         );
       }
-      if (lifetime.closed) hold.release();
+      if (lifetime.closed) await hold.release();
       return hold;
     },
-    retain(blobs): void {
-      if (lifetime.closed) return;
-      store.retain(client, kind, blobs, workspace);
-    },
+    retain: (blobs): Promise<void> => workspace.replace(blobs),
     busy(): () => void {
       return store.busyWindow();
     },
@@ -97,9 +159,9 @@ export function leaseContentStore(
         );
       }
     },
-    close(): void {
+    async close(): Promise<void> {
       lifetime.closed = true;
-      store.releaseScope(client, kind, leaseId);
+      await store.releaseScope(client, kind, leaseId);
     },
   };
 }

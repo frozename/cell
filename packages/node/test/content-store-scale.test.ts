@@ -32,10 +32,11 @@ test("uploads into a full root read a bounded run of the index for each file", a
       write: (path, data): Promise<void> => writeFile(path, data, { flag: "wx" }),
       syncDirectory: (): Promise<void> => Promise.resolve(),
     },
-    { maxBytes: INDEXED * 1000 },
+    { maxBytes: INDEXED * 4096 },
   );
-  await seedIndex(f, INDEXED, 1000);
-  const files = Array.from({ length: 50 }, (_, n) => blob(String(n).padStart(1000, "f")));
+  // Full by the bytes of its blobs and by their number.
+  await seedIndex(f, INDEXED, 4096);
+  const files = Array.from({ length: 50 }, (_, n) => blob(String(n).padStart(4096, "f")));
   const { result: outcomes, work } = await sqlWork(async () => {
     const stored: string[] = [];
     for (const entry of files) {

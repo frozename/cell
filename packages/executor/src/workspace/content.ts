@@ -1,8 +1,5 @@
 import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
-import type { ArchiveEntry, ContentSource, SuppliedContent } from "./sync-types.js";
-
-import { paxTime } from "./parent-times.js";
 import { inByteOrder } from "./path-order.js";
 import { entriesByPath } from "./plan.js";
 import { WorkPacer } from "./work-pacer.js";
@@ -39,8 +36,8 @@ export interface ContentPlacements {
 
 /** Blobs an ingest stored, held against collection until release. */
 export interface ContentHold {
-  /** Idempotent. */
-  release(): void;
+  /** Idempotent. Yields the event loop while it releases many blobs. */
+  release(): Promise<void>;
 }
 
 /**
@@ -58,8 +55,18 @@ export interface WorkspaceContentStore {
    * stored blobs stay held until the returned hold is released; a failed ingest holds nothing.
    */
   ingest(blobs: readonly (ContentBlob & { readonly data: Uint8Array })[]): Promise<ContentHold>;
-  /** Record the blobs the published workspace manifest references, replacing the earlier set. */
-  retain(blobs: readonly ContentBlob[]): void;
+  /**
+   * Reserve memory for the bytes one apply reads from the store, before the first is read; the
+   * returned call gives it back and is idempotent. Undefined refuses the apply as unavailable. It
+   * must answer at once and never wait for another reservation. Absent, nothing is reserved.
+   */
+  reserve?(bytes: number): (() => void) | undefined;
+  /**
+   * Record the blobs the published workspace manifest references, replacing the earlier set. The
+   * event loop is yielded during the work. The earlier set stays held until the new one is held
+   * whole, so a blob in both always has a holder. Calls take effect in the order they were made.
+   */
+  retain(blobs: readonly ContentBlob[]): Promise<void>;
   /**
    * Open a sync apply's busy window; the returned call closes it and is idempotent. Automatic
    * collection never starts while any window is open.
@@ -72,7 +79,7 @@ export interface WorkspaceContentStore {
   placed?(placements: ContentPlacements): void;
 }
 
-type FileEntry = Extract<ManifestEntry, { type: "file" }>;
+export type FileEntry = Extract<ManifestEntry, { type: "file" }>;
 
 export interface ContentPlan {
   readonly response: SyncPlanResponse;
@@ -85,14 +92,26 @@ function storable(entry: ManifestEntry | undefined): entry is FileEntry {
   return entry?.type === "file" && entry.size > 0;
 }
 
-function blobsOf(entries: readonly FileEntry[]): ContentBlob[] {
-  const unique = new Map(entries.map(({ sha256, size }) => [sha256, { sha256, size }]));
-  return [...unique.values()];
-}
-
-/** Non-empty planned files whose bytes go into the store once the snapshot is published. */
-export function manifestBlobs(manifest: readonly ManifestEntry[]): ContentBlob[] {
-  return blobsOf(manifest.filter(storable));
+/**
+ * The blob of each non-empty file, once, in digest order: neighbouring digests are neighbours in
+ * a store's index too, which keeps a batch of them cheap.
+ */
+export async function blobsOf(
+  entries: readonly ManifestEntry[],
+  pacer: WorkPacer,
+): Promise<ContentBlob[]> {
+  const byDigest = new Map<string, ContentBlob>();
+  for (const entry of entries) {
+    if (storable(entry)) byDigest.set(entry.sha256, { sha256: entry.sha256, size: entry.size });
+    await pacer.spend(0);
+  }
+  const blobs: ContentBlob[] = [];
+  for (const digest of await inByteOrder(byDigest.keys(), pacer)) {
+    const blob = byDigest.get(digest);
+    if (blob !== undefined) blobs.push(blob);
+    await pacer.spend(0);
+  }
+  return blobs;
 }
 
 /** Blobs asked for in one call to the store, which answers it in one synchronous step. */
@@ -101,15 +120,20 @@ const PIN_BATCH = 1024;
 const PIN_COST = 1024;
 
 /** What one plan holds in the store: a pin for each batch, used as one. */
-export class PlanPin implements ContentPin {
+export class PlanPin implements Pick<ContentPin, "held" | "read" | "source"> {
   readonly held = new Set<string>();
+  /** The bytes of the held blobs, each counted once however many paths name it. */
+  bytes = 0;
   private readonly pins: ContentPin[] = [];
   private readonly pinOf = new Map<string, ContentPin>();
 
-  add(pin: ContentPin): void {
+  /** Takes over the pin of `asked`, whose digests no earlier pin was asked for. */
+  add(pin: ContentPin, asked: readonly ContentBlob[]): void {
     this.pins.push(pin);
-    for (const sha256 of pin.held) {
+    for (const { sha256, size } of asked) {
+      if (!pin.held.has(sha256)) continue;
       this.held.add(sha256);
+      this.bytes += size;
       this.pinOf.set(sha256, pin);
     }
   }
@@ -124,16 +148,16 @@ export class PlanPin implements ContentPin {
     return this.pinOf.get(sha256)?.source?.(sha256);
   }
 
-  release(): void {
-    for (const pin of this.pins) pin.release();
-  }
-
-  /** Releases everything, yielding the event loop between batches. */
-  async releasePaced(): Promise<void> {
+  /** Releases everything, yielding the event loop between batches. Idempotent and never rejects. */
+  async release(): Promise<void> {
     const pacer = new WorkPacer(() => undefined);
     for (const pin of this.pins) {
-      pin.release();
-      await pacer.spend(PIN_BATCH * PIN_COST);
+      try {
+        pin.release();
+      } catch {
+        // A blob held for longer than needed is only collected later; the plan is over either way.
+      }
+      await pacer.spend(pin.held.size * PIN_COST);
     }
   }
 }
@@ -144,29 +168,20 @@ async function pinHeld(
   files: readonly FileEntry[],
   pacer: WorkPacer,
 ): Promise<PlanPin | undefined> {
-  const byDigest = new Map<string, ContentBlob>();
-  for (const { sha256, size } of files) {
-    byDigest.set(sha256, { sha256, size });
-    await pacer.spend(0);
-  }
-  // Neighbouring digests are neighbours in a store's index too, which keeps a batch cheap.
-  const digests = await inByteOrder(byDigest.keys(), pacer);
+  const blobs = await blobsOf(files, pacer);
   const pinned = new PlanPin();
-  for (let start = 0; start < digests.length; start += PIN_BATCH) {
-    const batch = digests.slice(start, start + PIN_BATCH).flatMap((digest) => {
-      const blob = byDigest.get(digest);
-      return blob === undefined ? [] : [blob];
-    });
+  for (let start = 0; start < blobs.length; start += PIN_BATCH) {
+    const batch = blobs.slice(start, start + PIN_BATCH);
     try {
-      pinned.add(store.pin(batch));
+      pinned.add(store.pin(batch), batch);
     } catch {
-      await pinned.releasePaced();
+      await pinned.release();
       return undefined;
     }
     try {
       await pacer.spend(batch.length * PIN_COST);
     } catch (error) {
-      await pinned.releasePaced();
+      await pinned.release();
       throw error;
     }
   }
@@ -194,7 +209,7 @@ export async function planWithContent(
   if (pin === undefined) return unchanged;
   const supplied = candidates.filter(({ sha256 }) => pin.held.has(sha256));
   if (supplied.length === 0) {
-    await pin.releasePaced();
+    await pin.release();
     return unchanged;
   }
   const omitted = new Set(supplied.map(({ path }) => path));
@@ -207,112 +222,4 @@ export async function planWithContent(
 
 export function suppliedBytes(supplied: readonly FileEntry[]): number {
   return supplied.reduce((total, { size }) => total + size, 0);
-}
-
-/** The store files offered to an applier for one apply, and how it said it placed them. */
-export interface ContentOffer {
-  /**
-   * What the applier is passed after its other arguments: nothing when the store offers no file,
-   * so that it is then called exactly as it was before there were offers.
-   */
-  readonly passed: readonly SuppliedContent[];
-  /**
-   * How the offered files were placed; undefined when none was offered. A file counts as shared
-   * only if the applier reported it, and never more files than were offered.
-   */
-  placements(): ContentPlacements | undefined;
-}
-
-function offerSources(sources: ReadonlyMap<string, ContentSource>): ContentOffer {
-  if (sources.size === 0) return { passed: [], placements: () => undefined };
-  let reported = 0;
-  const content: SuppliedContent = {
-    sources,
-    placed(reflinked): void {
-      reported = reflinked;
-    },
-  };
-  return {
-    passed: [content],
-    placements(): ContentPlacements {
-      const reflink =
-        Number.isSafeInteger(reported) && reported > 0 ? Math.min(reported, sources.size) : 0;
-      return { reflink, copy: sources.size - reflink };
-    },
-  };
-}
-
-/** The supplied files of one apply: their entries, and the offer of the store files for them. */
-export interface SuppliedFiles {
-  readonly entries: ArchiveEntry[];
-  readonly offer: ContentOffer;
-}
-
-export const NOTHING_SUPPLIED: SuppliedFiles = { entries: [], offer: offerSources(new Map()) };
-
-// The lookup is only a saving: the verified bytes are already in hand, so a store that cannot name
-// its file costs that entry its clone and nothing else.
-function sourceOf(pin: ContentPin, sha256: string): string | undefined {
-  try {
-    return pin.source?.(sha256);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Archive entries for the supplied files, read from the plan's pinned blobs, and the store's own
- * file for each blob it offers. Every entry carries its verified bytes whether or not a file is
- * offered, so an applier that does not clone installs exactly what it would without the offer.
- */
-export async function suppliedFiles(
-  supplied: readonly FileEntry[],
-  pin: ContentPin | undefined,
-): Promise<SuppliedFiles> {
-  if (pin === undefined) return NOTHING_SUPPLIED;
-  const entries: ArchiveEntry[] = [];
-  const sources = new Map<string, ContentSource>();
-  for (const { path, size, mtime, mode, sha256 } of supplied) {
-    const data = await pin.read(sha256);
-    entries.push({ path, type: "file", size, mtime: paxTime(mtime), mode, data, sparse: false });
-    const file = sourceOf(pin, sha256);
-    if (typeof file === "string") sources.set(path, { file, sha256 });
-  }
-  return { entries, offer: offerSources(sources) };
-}
-
-function retainPublished(store: WorkspaceContentStore, manifest: readonly ManifestEntry[]): void {
-  try {
-    store.retain(manifestBlobs(manifest));
-  } catch {
-    return;
-  }
-}
-
-function reportPlaced(store: WorkspaceContentStore, offer: ContentOffer): void {
-  const placements = offer.placements();
-  if (placements === undefined) return;
-  try {
-    store.placed?.(placements);
-  } catch {
-    return;
-  }
-}
-
-/**
- * Tells the store what a published snapshot references and how the files it offered were placed.
- * The store is a transfer saving and the counts are for the operator: a failure of either must not
- * undo the published snapshot. Runs in the busy window before the plan's pin is released, so the
- * blobs the store supplied pass from the pin to the workspace holder with no moment in which
- * nothing holds them. Placements are told only here, once the snapshot is published: a batch that
- * failed placed nothing that stays.
- */
-export function recordPublished(
-  store: WorkspaceContentStore | undefined,
-  manifest: readonly ManifestEntry[],
-  offer: ContentOffer,
-): void {
-  if (store === undefined) return;
-  retainPublished(store, manifest);
-  reportPlaced(store, offer);
 }

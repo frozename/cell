@@ -1,6 +1,5 @@
-import type { WorkspacePublisher } from "@cell/executor";
-
 import { type ManifestEntry, SyncPlanRequestSchema } from "@cell/contract";
+import { parseManifest, SyncReject, WorkPacer, type WorkspacePublisher } from "@cell/executor";
 
 import type { LeaseStore } from "./lease-store.js";
 
@@ -49,10 +48,15 @@ export function parseWorkspace(row: unknown): WorkspaceRecord {
 }
 
 export function createWorkspacePublisher(store: LeaseStore): WorkspacePublisher {
-  const stage: WorkspacePublisher = (entries, lease, _leaseState, signal, fence) => {
-    const { manifest } = SyncPlanRequestSchema.shape.args.parse({ manifest: entries });
+  const stage: WorkspacePublisher = async (entries, lease, _leaseState, signal, fence) => {
+    // The manifest an apply publishes was validated for its plan and is not validated again.
+    const pacer = new WorkPacer(() => {
+      signal.throwIfAborted();
+    });
+    const manifest = await parseManifest(entries, pacer);
+    if (manifest === undefined) throw new SyncReject();
     // The lease table is authoritative, even if an in-memory view is stale.
-    return Promise.resolve({ commit: () => store.commitWorkspace(lease, manifest, signal, fence) });
+    return { commit: () => store.commitWorkspace(lease, manifest, signal, fence) };
   };
   return Object.assign(stage, {
     markUnready: (lease: string) => store.markWorkspaceUnready(lease),

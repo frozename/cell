@@ -10,6 +10,7 @@ import type { ArchiveEntry } from "./sync-types.js";
 import type { WorkPacer } from "./work-pacer.js";
 
 import { paxMilliseconds } from "./mtime.js";
+import { entriesByPath } from "./plan.js";
 import { SyncQuota, SyncReject } from "./sync-errors.js";
 import { maxArchiveWireBytes, maxEntryPayloadBytes } from "./transfer-limits.js";
 import { inspections, manifests } from "./validated.js";
@@ -59,17 +60,21 @@ async function sha256Hex(bytes: Uint8Array, pacer: WorkPacer): Promise<string> {
   return hash.digest("hex");
 }
 
-/** `clean` holds the digests whose content passed, so repeated content is scanned once. */
+/**
+ * `clean` holds the content that passed for each digest, so repeated content is scanned once, and
+ * bytes that several entries share are hashed once too.
+ */
 async function validateContent(
   data: Uint8Array,
   sha256: string,
   pacer: WorkPacer,
-  clean: Set<string>,
+  clean: Map<string, Uint8Array>,
 ): Promise<void> {
+  if (clean.get(sha256) === data) return;
   if ((await sha256Hex(data, pacer)) !== sha256) reject();
   if (clean.has(sha256)) return;
   if (!(await hasNoCredentialContentPaced(data, pacer.spend))) reject();
-  clean.add(sha256);
+  clean.set(sha256, data);
 }
 
 function validateEntry(entry: ArchiveEntry, planned: ManifestEntry): void {
@@ -103,8 +108,8 @@ export async function validateSupplied(
   entries: readonly ArchiveEntry[],
   pacer: WorkPacer,
 ): Promise<void> {
-  const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
-  const clean = new Set<string>();
+  const manifest = await entriesByPath(plan.manifest, pacer);
+  const clean = new Map<string, Uint8Array>();
   for (const entry of entries) {
     const expected = manifest.get(entry.path);
     if (expected === undefined) reject();
@@ -122,8 +127,8 @@ export async function validateArchive(
   pacer: WorkPacer,
 ): Promise<void> {
   const { need } = plan.response;
-  const clean = new Set<string>();
-  const manifest = new Map(plan.manifest.map((entry) => [entry.path, entry]));
+  const clean = new Map<string, Uint8Array>();
+  const manifest = await entriesByPath(plan.manifest, pacer);
   if (!Array.isArray(entries) || entries.length !== need.length) reject();
   for (const [index, value] of (entries as unknown[]).entries()) {
     if (

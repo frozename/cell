@@ -24,7 +24,7 @@ test("an ingest that outlives its lease leaves no hold behind", async () => {
   const lease = leaseContentStore(f.store, "client-a", "check", "lease-1");
   const ingesting = lease.ingest([alpha, bravo]);
   await written.promise;
-  lease.close();
+  await lease.close();
   gate.resolve(undefined);
   await ingesting;
   expect(f.table("content_refs")).toEqual([]);
@@ -61,7 +61,7 @@ test("a blob the cap refuses does not keep the later blobs of an ingest out", as
     { sha256: large.sha256, size: large.size },
   ]);
   expect(f.table("content_refs")).toHaveLength(2);
-  hold.release();
+  await hold.release();
   expect(f.table("content_refs")).toEqual([]);
 });
 

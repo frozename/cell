@@ -68,8 +68,8 @@ function store(texts: readonly string[], source?: (sha256: string) => string | u
         },
       };
     },
-    ingest: () => Promise.resolve({ release: (): void => undefined }),
-    retain: (): void => undefined,
+    ingest: () => Promise.resolve({ release: () => Promise.resolve() }),
+    retain: () => Promise.resolve(),
     busy: () => (): void => undefined,
     placed(counts): void {
       placements.push(counts);

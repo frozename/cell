@@ -30,6 +30,7 @@ import { execErrors, runStructuredExec } from "../exec/core.js";
 import { derivePrepareNamespace } from "../prepare/cache-key.js";
 import { runPrepare } from "../prepare/run.js";
 import { classifyInspection } from "../workspace/inspection.js";
+import { SyncCapacity } from "../workspace/sync-errors.js";
 import {
   type ArchiveEntry,
   type ArchiveReader,
@@ -109,6 +110,9 @@ function syncError(error: unknown): DataPlaneError {
   }
   if (error instanceof SyncQuota) {
     return { code: error.code, sshExit: 65, message: "Workspace synchronization exceeds quota" };
+  }
+  if (error instanceof SyncCapacity) {
+    return { ...execErrors.unavailable, message: "Sync body capacity unavailable" };
   }
   if (
     error instanceof SyncPreempted ||
@@ -200,6 +204,11 @@ export class LeaseRuntime {
     return this.sync?.hasPlan(this.options.leaseId, planId) === true;
   }
 
+  /** The memory applying this plan takes for files the content store supplies; 0 for any other. */
+  suppliedMemory(planId: string): number {
+    return this.sync?.suppliedMemory(this.options.leaseId, planId) ?? 0;
+  }
+
   isRetired(): boolean {
     return this.retired;
   }
@@ -219,6 +228,10 @@ export class LeaseRuntime {
     if (state !== "active" || this.options.now() >= expiresAt) return execErrors.lease_invalid;
     return undefined;
   }
+
+  private readonly checkLease = (): void => {
+    if (this.leaseError() !== undefined) throw new SyncLeaseInvalid();
+  };
 
   private inactive(): DataPlaneError | undefined {
     return this.leaseError() ?? (this.retired ? execErrors.unavailable : undefined);
@@ -477,15 +490,15 @@ export class LeaseRuntime {
     sync: WorkspaceSync,
     applier: WorkspaceApplier,
     manifest: ManifestEntry[],
+    supply = true,
   ): Promise<SyncPlanResponse> {
+    const { leaseId } = this.options;
     const required = sync.requiresInspection();
     const previous = this.inspectedWanted;
     if (!required && previous === undefined)
-      return await sync.plan(this.options.leaseId, this.leaseState, manifest);
+      return await sync.plan(leaseId, this.leaseState, manifest, undefined, undefined, supply);
     if (applier.inspect === undefined) throw new SyncUnavailable();
-    const pacer = new WorkPacer(() => {
-      if (this.leaseError() !== undefined) throw new SyncLeaseInvalid();
-    });
+    const pacer = new WorkPacer(this.checkLease);
     const desired = await validateDesiredManifest(manifest, pacer);
     const wanted = desired.flatMap(({ type, path, size }) =>
       type === "file" ? [{ path, size }] : [],
@@ -495,14 +508,14 @@ export class LeaseRuntime {
       previous?.size === wanted.length &&
       wanted.every(({ path, size }) => previous.get(path) === size)
     )
-      return await sync.plan(this.options.leaseId, this.leaseState, desired);
+      return await sync.plan(leaseId, this.leaseState, desired, undefined, undefined, supply);
     const { entries, stale } = await classifyInspection(
       await applier.inspect(this.lifetime.signal, wanted),
       pacer,
     );
     // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
     this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
-    return await sync.plan(this.options.leaseId, this.leaseState, desired, entries, stale);
+    return await sync.plan(leaseId, this.leaseState, desired, entries, stale, supply);
   }
 
   syncApply(input: LeaseRuntimeSyncApplyInput): Promise<LeaseRuntimeResult<SyncApplyResponse>> {
@@ -602,23 +615,32 @@ export class LeaseRuntime {
     imported: readonly GitImportEntry[],
     bytes: number,
   ): Promise<void> {
-    const { manifest, archive } = await gitWorkspace(imported, () => {
-      if (this.leaseError() !== undefined) throw new SyncLeaseInvalid();
-    });
-    const plan = await this.planWorkspace(sync, applier, manifest);
-    const entries = plan.need.flatMap((path) => {
-      const entry = archive.get(path);
-      return entry === undefined ? [] : [entry];
-    });
-    await this.detachDependencyViews();
-    await sync.apply(
-      this.options.leaseId,
-      this.leaseState,
-      this.lifetime.signal,
-      plan.planId,
-      bytes,
-      ownedEntriesReader({ bytes, entries }),
-    );
+    const { manifest, archive } = await gitWorkspace(imported, this.checkLease);
+    // Validated here, so that a second plan does not validate it again.
+    const desired = await validateDesiredManifest(manifest, new WorkPacer(this.checkLease));
+    const publish = async (supply: boolean): Promise<void> => {
+      const plan = await this.planWorkspace(sync, applier, desired, supply);
+      const entries = plan.need.flatMap((path) => {
+        const entry = archive.get(path);
+        return entry === undefined ? [] : [entry];
+      });
+      await this.detachDependencyViews();
+      await sync.apply(
+        this.options.leaseId,
+        this.leaseState,
+        this.lifetime.signal,
+        plan.planId,
+        bytes,
+        ownedEntriesReader({ bytes, entries }),
+      );
+    };
+    try {
+      await publish(true);
+    } catch (error) {
+      if (!(error instanceof SyncCapacity)) throw error;
+      // Refused before anything was read or changed, and the import has every file itself.
+      await publish(false);
+    }
     this.inspectedWanted = undefined;
   }
 

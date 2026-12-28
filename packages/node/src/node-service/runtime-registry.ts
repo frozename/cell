@@ -13,6 +13,7 @@ import type { WorkspaceAdoptEvent } from "./workspace-adopt.js";
 
 import { type LeaseContentStore, leaseContentStore } from "../content-lease.js";
 import { isCredentialValue } from "../credentials.js";
+import { reserveSupplied } from "../data-plane/body-budget.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
 import { leaseCheckCache } from "./check-cache.js";
 import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
@@ -147,7 +148,15 @@ export class RuntimeRegistry {
     const content =
       this.deps.contentStore === undefined
         ? undefined
-        : leaseContentStore(this.deps.contentStore, lease.client, kind, leaseId);
+        : leaseContentStore(this.deps.contentStore, lease.client, kind, leaseId, (bytes) =>
+            reserveSupplied(
+              leaseId,
+              lease.client,
+              bytes,
+              this.deps.bodyBudgetBytes,
+              this.deps.bodyBudgetPerClientBytes,
+            ),
+          );
     const entry: Entry = {
       ...(content === undefined ? {} : { content }),
       runtime: new LeaseRuntime({
@@ -197,7 +206,7 @@ export class RuntimeRegistry {
     const stopping = entry?.runtime.terminate(reason);
     this.abort(id, reason === "preempted" ? "preempted" : "lease_invalid");
     await stopping;
-    this.releaseContent(entry);
+    await this.releaseContent(entry);
     if (entry === undefined) {
       if (this.unconfirmed.has(id)) await this.discardUnused(id);
       return { cleaned: !this.unconfirmed.has(id) };
@@ -227,9 +236,9 @@ export class RuntimeRegistry {
   }
 
   // A stopped runtime plans and applies nothing more, so its holds only keep garbage alive.
-  private releaseContent(entry: Entry | undefined): void {
+  private async releaseContent(entry: Entry | undefined): Promise<void> {
     try {
-      entry?.content?.close();
+      await entry?.content?.close();
     } catch {
       // An unreleased hold only delays collection until the store is next opened.
     }

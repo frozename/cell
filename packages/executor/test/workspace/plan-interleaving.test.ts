@@ -78,8 +78,8 @@ function fixture(held: (blob: ContentBlob) => boolean = () => true, hooks: Hooks
         },
       };
     },
-    ingest: () => Promise.resolve({ release: (): void => undefined }),
-    retain: () => undefined,
+    ingest: () => Promise.resolve({ release: () => Promise.resolve() }),
+    retain: () => Promise.resolve(),
     busy: () => () => undefined,
   };
   const sync = WorkspaceSync.restore(
@@ -155,6 +155,9 @@ test("a plan pins its files in batches and releases them with the plan", async (
   expect(f.pins()).toBe(6);
   expect(f.pinned.size).toBe(3);
   f.sync.invalidate(lease);
+  // The first batch goes at once and each of the others after a turn of the event loop.
+  expect(f.pinned.size).toBe(2);
+  for (let turn = 0; turn < 4; turn += 1) await new Promise(setImmediate);
   expect(f.pinned.size).toBe(0);
   const none = fixture(() => false);
   expect(await none.plan(files)).toEqual({ planId: "plan-1", need: paths, remove: [] });

@@ -87,6 +87,7 @@ type Options = {
   ready?: boolean;
   busy?: boolean;
   plans?: readonly string[];
+  suppliedMemory?: number;
   execIds?: Map<string, Set<string>>;
   bodyBudgetBytes?: number;
   bodyBudgetPerClientBytes?: number;
@@ -212,6 +213,9 @@ export async function exchange(options: Options): Promise<ExchangeResult> {
           ? undefined
           : "reject";
       },
+      ...(options.suppliedMemory === undefined
+        ? {}
+        : { suppliedMemory: (): number => options.suppliedMemory ?? 0 }),
       begin(operation, check): ReturnType<DataPlaneDependencies["leaseStore"]["begin"]> {
         admitting = true;
         calls.push(

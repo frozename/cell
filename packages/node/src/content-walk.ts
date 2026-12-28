@@ -16,6 +16,8 @@ export interface WalkBounds {
   readonly limit: number;
   /** Stop at the first blob that brings the bytes chosen to at least this many. */
   readonly bytes: number;
+  /** Do not stop for the bytes before this many blobs are chosen; none when absent. */
+  readonly blobs?: number | undefined;
   /** Examine at most this many indexed blobs, referenced ones included. */
   readonly scan: number;
 }
@@ -33,8 +35,16 @@ export interface Walk {
 // small steps instead of asking one query for everything that could qualify.
 const STEP = 64;
 
-function met(walk: Walk, { limit, bytes, scan }: WalkBounds): boolean {
-  return walk.chosen.length >= limit || walk.freed >= bytes || walk.examined >= scan;
+/** Whether the blobs chosen free the bytes and the places asked for. */
+export function frees(
+  walk: Walk,
+  { bytes, blobs = 0 }: Pick<WalkBounds, "blobs" | "bytes">,
+): boolean {
+  return walk.freed >= bytes && walk.chosen.length >= blobs;
+}
+
+function met(walk: Walk, bounds: WalkBounds): boolean {
+  return walk.chosen.length >= bounds.limit || frees(walk, bounds) || walk.examined >= bounds.scan;
 }
 
 function walkRange(db: Database, walk: Walk, bounds: WalkBounds, low: number, high: number): void {

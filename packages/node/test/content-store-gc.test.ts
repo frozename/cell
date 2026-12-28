@@ -4,6 +4,7 @@ import { copyFile, writeFile } from "node:fs/promises";
 import type { ClientContentStore } from "../src/content-store.js";
 
 import { nodeContentFiles } from "../src/content-files.js";
+import { leaseContentStore } from "../src/content-lease.js";
 import { blob, contentFixture, refusal } from "./content-fixture.js";
 
 const alpha = blob("alpha");
@@ -29,7 +30,7 @@ test("a blob survives collection until its last holder releases it", async () =>
   f.store.release("client-a", "check", "one");
   f.store.release("client-a", "check", "one");
   expect(await f.store.collect()).toEqual({ removed: 0, bytes: 0 });
-  f.store.releaseScope("client-a", "check", "lease-2");
+  await f.store.releaseScope("client-a", "check", "lease-2");
   expect(await f.store.collect()).toEqual({ removed: 1, bytes: alpha.size });
   expect(f.blobFiles()).toEqual([]);
   expect(f.store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
@@ -41,17 +42,19 @@ test("holders are per client: another client's release cannot free a blob", asyn
   await f.store.upload("client-a", "check", alpha, alpha.data);
   f.store.pin("client-a", "check", [alpha], { holder: "shared-name", scope: "lease" });
   f.store.release("client-b", "check", "shared-name");
-  f.store.releaseScope("client-b", "check", "lease");
+  await f.store.releaseScope("client-b", "check", "lease");
   expect(await f.store.collect()).toEqual({ removed: 0, bytes: 0 });
 });
 
-// Kills: retain adding to the holder's set instead of replacing it, so dropped files stay forever.
-test("retain replaces the workspace holder's set", async () => {
+// Kills: retain adding to the workspace's set instead of replacing it, so dropped files stay forever.
+test("retain replaces the workspace's set", async () => {
   await using f = await contentFixture();
-  const workspace = { holder: "workspace", scope: "lease" };
-  await f.store.upload("client-a", "check", alpha, alpha.data, workspace);
-  await f.store.upload("client-a", "check", bravo, bravo.data, workspace);
-  f.store.retain("client-a", "check", [bravo], workspace);
+  const lease = leaseContentStore(f.store, "client-a", "check", "lease");
+  await f.store.upload("client-a", "check", alpha, alpha.data);
+  await f.store.upload("client-a", "check", bravo, bravo.data);
+  await lease.retain([alpha, bravo]);
+  expect(await f.store.collect()).toEqual({ removed: 0, bytes: 0 });
+  await lease.retain([bravo]);
   expect(await f.store.collect()).toEqual({ removed: 1, bytes: alpha.size });
   expect(f.store.findMissing("client-a", "check", [alpha, bravo])).toEqual([
     { sha256: alpha.sha256, size: alpha.size },

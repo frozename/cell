@@ -85,14 +85,16 @@ function fakeStore(texts: readonly string[] = []): FakeStore {
         blobs.set(sha256, data);
       }
       return Promise.resolve({
-        release: (): void => {
+        release: (): Promise<void> => {
           store.events.push("release ingest");
+          return Promise.resolve();
         },
       });
     },
-    retain(kept): void {
+    retain(kept): Promise<void> {
       store.retained.push([...kept]);
       store.events.push(`retain ${String(kept.length)}`);
+      return Promise.resolve();
     },
     busy(): () => void {
       store.events.push("busy");
@@ -165,7 +167,7 @@ test("FindMissing planning asks only for files whose digest the client's store l
   ]);
   expect(store.ingested).toEqual([sha(encoder.encode("alpha")), sha(encoder.encode("charlie"))]);
   expect(store.retained).toHaveLength(2);
-  expect(store.retained[1]?.map(({ size }) => size)).toEqual([5, 5, 7]);
+  expect(store.retained[1]?.map(({ size }) => size)).toEqual([5, 7, 5]);
   expect(store.releases).toEqual([1]);
   // The published set is retained before the pin goes, and again once the uploads are stored.
   // Collection waits out the busy window, which ends only once the pin is released; recording the
@@ -178,6 +180,17 @@ test("FindMissing planning asks only for files whose digest the client's store l
     "retain 3",
     "release ingest",
   ]);
+});
+
+// Kills: offering the store one copy of a digest for each uploaded path that has it.
+test("an uploaded digest is stored once however many paths have it", async () => {
+  const store = fakeStore();
+  const { sync } = workspace(store);
+  const twice = [file("a", "alpha"), file("b", "alpha")];
+  const { planId } = await sync.plan(lease, active, twice);
+  const upload = reader([archived("a", "alpha"), archived("b", "alpha")]);
+  await sync.apply(lease, active, new AbortController().signal, planId, 1024, upload);
+  expect(store.ingested).toEqual([sha(encoder.encode("alpha"))]);
 });
 
 // Kills: content planning running without a store, changing the off path's plan or install.
