@@ -236,6 +236,10 @@ interface Collections {
   readonly grownBytes: number;
   /** The event loop's longest wait in the collection that held it up least. */
   readonly leastGapMs: number;
+  /** The most earlier outputs still alive when a collection began. */
+  readonly mostAlive: number;
+  /** The most one collection raised the resident size above where it was when it began. */
+  readonly mostOneRunBytes: number;
   /** What one step over the whole limit takes in the same process, just after the collections. */
   readonly stepMs: number;
 }
@@ -264,16 +268,27 @@ async function collections(
     gapsMs: expect.any(Array) as number[],
     grownKiB: expect.any(Number) as number,
     intact: true,
+    mostAlive: expect.any(Number) as number,
+    runsGrownKiB: expect.any(Array) as number[],
   });
-  const { copiesMs, gapsMs, grownKiB } = report as {
+  const { copiesMs, gapsMs, grownKiB, mostAlive, runsGrownKiB } = report as {
     readonly copiesMs: readonly number[];
     readonly gapsMs: readonly number[];
     readonly grownKiB: number;
+    readonly mostAlive: number;
+    readonly runsGrownKiB: readonly number[];
   };
   expect(gapsMs).toHaveLength(runs);
+  expect(runsGrownKiB).toHaveLength(runs);
   expect(copiesMs).toHaveLength(3);
   const stepMs = copiesMs.toSorted((a, b) => a - b)[1] ?? 0;
-  return { grownBytes: grownKiB * 1024, leastGapMs: Math.min(...gapsMs), stepMs };
+  return {
+    grownBytes: grownKiB * 1024,
+    leastGapMs: Math.min(...gapsMs),
+    mostAlive,
+    mostOneRunBytes: Math.max(...runsGrownKiB) * 1024,
+    stepMs,
+  };
 }
 
 // Kills: copying the collected output into another buffer at the end, or gathering it in parts that
@@ -301,20 +316,27 @@ test.each(["stdout", "stderr"])(
   60_000,
 );
 
-// Kills: copying the output in one step, or keeping finished outputs from being collected. The wait
-// is bounded as above. When the runtime collects a finished output is its own choice, later where the
-// marker's filter also allocates, so a few are held at once and how many varies from run to run. That
-// number does not grow with the collections: over this many, outputs that pile up pass each bound.
-test.each([
-  ["stdout", 4.5],
-  ["stderr", 6.5],
-])(
-  "collecting a command's %s at the largest limit repeatedly leaves the event loop free and grows by less than %d outputs",
-  async (stream, outputs) => {
+// Kills: copying the output in one step, holding it twice while it is collected, as a copy at the
+// end or parts that are joined would, or holding finished outputs once they are handed back. The
+// wait is bounded as above. The growth since the process began depends on when the allocator gives
+// freed pages back, which differs between systems, so each collection is measured from where it
+// began instead: pages an earlier output kept can only make a collection grow less, and the first
+// collection has none to reuse. When the runtime collects a finished output is its own choice, so a
+// few are alive at once and how many varies from run to run; outputs that are kept pass the bound.
+test.each(["stdout", "stderr"])(
+  "collecting a command's %s at the largest limit repeatedly leaves the event loop free and holds each output once",
+  async (stream) => {
     const bytes = 528 * MIB;
-    const { grownBytes, leastGapMs, stepMs } = await collections(bytes, bytes, 27, stream);
+    const runs = 27;
+    const { leastGapMs, mostAlive, mostOneRunBytes, stepMs } = await collections(
+      bytes,
+      bytes,
+      runs,
+      stream,
+    );
     expect(leastGapMs).toBeLessThan(stepMs / 3);
-    expect(grownBytes).toBeLessThan(outputs * bytes);
+    expect(mostOneRunBytes).toBeLessThan(1.5 * bytes);
+    expect(mostAlive).toBeLessThan(runs / 4);
   },
   120_000,
 );
