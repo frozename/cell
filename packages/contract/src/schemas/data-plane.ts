@@ -13,20 +13,21 @@ import {
 } from "./kinds-and-classes.js";
 import { confinedLink, confinedLinkSteps } from "./link-resolution.js";
 import {
-  isPathText,
+  globPattern,
   isSourceComponent,
   linkTarget,
   observedPath,
+  sandboxRoot,
   unmanagedSourcePath,
   workspacePath,
 } from "./path-text.js";
 import { runSteps, runStepsPaced, type Spent, type Steps } from "./steps.js";
-import { Identifier, OpaqueCursor } from "./text.js";
+import { boundedText, Identifier, lineText, OpaqueCursor } from "./text.js";
 import { type DataPlaneVerb, DataPlaneVerbSchema } from "./verbs.js";
 
 export const RequestHeaderSchema = z.strictObject({
   verb: DataPlaneVerbSchema,
-  execToken: z.string().max(maxExecTokenLength),
+  execToken: boundedText(maxExecTokenLength),
   args: z.unknown().refine((value) => value !== undefined, "Missing arguments"),
 });
 
@@ -82,9 +83,8 @@ export function sortedPaths(paths: readonly string[]): boolean {
   return paths.every(ascending());
 }
 
-const inlineBase64 = z
-  .base64()
-  .max(Math.ceil(maxInlineBytes / 3) * 4)
+const inlineBase64 = boundedText(Math.ceil(maxInlineBytes / 3) * 4)
+  .pipe(z.base64())
   .pipe(
     z.string().refine((value) => {
       const bytes = atob(value);
@@ -103,12 +103,7 @@ export const HelloResponseSchema = z.strictObject({
   contract: z.literal("v1"),
   flavour: FlavourSchema,
   toolchains: ToolchainsSchema,
-  root: z
-    .string()
-    .refine(
-      (value) => value.startsWith("/") && isPathText(value),
-      "Expected an absolute sandbox path",
-    ),
+  root: sandboxRoot,
   verbs: z
     .array(DataPlaneVerbSchema)
     .refine(unique, "Duplicate advertised verb")
@@ -344,12 +339,11 @@ export const PrepareResponseSchema = z.strictObject({
   secs: nonnegative,
 });
 
-const childText = z
-  .string()
+const childText = lineText
   .refine((value) => !value.includes("\0"), "Unexpected NUL in command data")
   .refine(hasNoCredentialContent, "Credential content in command data");
 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const wireArg = z.string().refine((value) => !value.includes("\0"), "Unexpected NUL in argv");
+const wireArg = lineText.refine((value) => !value.includes("\0"), "Unexpected NUL in argv");
 const isEnvMap = (value: unknown): value is object =>
   typeof value === "object" &&
   value !== null &&
@@ -372,7 +366,7 @@ const execWireArgs = z.strictObject({
   env: wireEnv,
   timeoutS: PositiveInt,
   outputMaxBytes: PositiveInt,
-  stdin: z.string().nullable(),
+  stdin: lineText.nullable(),
 });
 export function parseExecWireArgs(value: unknown): z.infer<typeof execWireArgs> | undefined {
   return execWireArgs.safeParse(value).data;
@@ -380,7 +374,7 @@ export function parseExecWireArgs(value: unknown): z.infer<typeof execWireArgs> 
 export const ExecArgsSchema = execWireArgs.omit({ stdin: true }).extend({
   argv: boundedTuple(MAX_ARGV_ENTRIES, childText.min(1), childText),
   cwd: directoryBase.refine(hasNoCredentialContent, "Credential content in cwd"),
-  env: boundedEnv.pipe(z.record(z.string().regex(envName), childText)),
+  env: boundedEnv.pipe(z.record(lineText.regex(envName), childText)),
 });
 
 export const ExecRequestSchema = request(
@@ -451,12 +445,6 @@ export const SyncOutResponseSchema = z.discriminatedUnion("format", [
   }),
 ]);
 
-const globPattern = z
-  .string()
-  .refine(
-    (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
-    "Double star must occupy an entire glob component",
-  );
 export const FsRequestSchema = request(
   z.literal("fs"),
   z.discriminatedUnion("op", [

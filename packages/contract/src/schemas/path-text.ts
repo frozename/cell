@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { lineText } from "./text.js";
+
 /** The longest name Linux filesystems store, in bytes. */
 const maxComponentBytes = 255;
 /** Linux PATH_MAX without its terminating NUL, in bytes: the longest path or link target. */
@@ -42,9 +44,10 @@ function isRelativePath(value: string): boolean {
 
 /**
  * A path a node reports about an entry that exists. A process in the workspace can nest names past
- * the path limit, and the reply must still be able to name them.
+ * the path limit, and the reply must still be able to name them. Only the length of the reply
+ * line limits it.
  */
-export const observedPath = z.string().refine(isRelativePath, "Expected a workspace-relative path");
+export const observedPath = lineText.refine(isRelativePath, "Expected a workspace-relative path");
 
 // The length checks abort, so nothing that depends on the text runs on an oversized value.
 export const workspacePath = z
@@ -56,6 +59,19 @@ export const workspacePath = z
   })
   .refine(isRelativePath, "Expected a workspace-relative path");
 
-export const linkTarget = z
-  .string()
-  .refine((value) => fits(value, maxPathBytes), { error: "Symlink target too long", abort: true });
+/** Text of at most the length of a path. The check aborts, so no later one runs on longer text. */
+function pathSizedText(error: string): z.ZodString {
+  return z.string().refine((value) => fits(value, maxPathBytes), { error, abort: true });
+}
+
+export const linkTarget = pathSizedText("Symlink target too long");
+
+export const sandboxRoot = pathSizedText("Path too long").refine(
+  (value) => value.startsWith("/") && isPathText(value),
+  "Expected an absolute sandbox path",
+);
+
+export const globPattern = pathSizedText("Glob pattern too long").refine(
+  (value) => value.split("/").every((part) => part === "**" || !part.includes("**")),
+  "Double star must occupy an entire glob component",
+);

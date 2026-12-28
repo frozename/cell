@@ -10,8 +10,8 @@ import {
 import type { DataPlaneExecRequest, HandleDataPlaneInput } from "./types.js";
 
 import { ExecTimeline, type ExecTimingOutcome, type ExecTimingSink } from "./exec-timeline.js";
+import { maxLineBytes } from "./header-limits.js";
 import { ChildStderr } from "./stderr.js";
-import { maxLineBytes } from "./wire.js";
 
 export const errors = {
   header: { code: "reject", sshExit: 65, message: "Invalid request header" },

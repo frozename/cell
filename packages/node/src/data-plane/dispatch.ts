@@ -11,6 +11,7 @@ import {
   validateEnd,
 } from "./arguments.js";
 import { reserveSyncBody } from "./body-budget.js";
+import { headerTurn } from "./header-turns.js";
 import { applyPolicy, idleNeutralVerbs, isImplemented, workspacePolicy } from "./policy.js";
 import { RequestPlace } from "./request-places.js";
 import { errors, failure, type Outcome, ReplyPipe } from "./result.js";
@@ -183,20 +184,17 @@ async function receiveArguments(
   pipe: RequestPipe,
   line: RequestLine,
   lease: DataPlaneLease,
-  place: RequestPlace,
 ): Promise<ParsedArgs | Outcome> {
   const hasBody = line.verb === "sync-apply" || line.verb === "git-in";
   const end = hasBody ? undefined : await validateEnd(pipe);
   if (end !== undefined) return bodyFailure(input, end);
-  const { json, header } = line.take();
-  const args = validateArguments(json, header, lease);
+  await headerTurn(line.length);
+  const args = validateArguments(line, lease);
   if (args === "duplicateKeys") {
     observe(input, "decodeGuardTrips");
     return failure(errors.reject);
   }
-  if (typeof args === "string") return failure(errors[args]);
-  if (hasBody) place.holdHeader(0);
-  return args;
+  return typeof args === "string" ? failure(errors[args]) : args;
 }
 
 async function receiveBody(
@@ -243,7 +241,7 @@ async function dispatch(
   if (verb === "exec" || verb === "run") output.timeline?.identify(auth.lease.id);
   if (!isImplemented(verb, auth.lease)) return failure(errors.implementation);
   if (!place.bind(auth.lease.id)) return failure(errors.capacity);
-  const args = await receiveArguments(input, pipe, line, auth.lease, place);
+  const args = await receiveArguments(input, pipe, line, auth.lease);
   if ("ok" in args) return observed(args);
   const reservation = reserveBody(input, args, auth);
   if ("refused" in reservation) return observed(reservation.refused);

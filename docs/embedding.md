@@ -115,9 +115,21 @@ before any operation starts, so it can be sent again once another request has en
 kept per client, within a process, and have no total across clients: one client's requests never
 refuse another's. Arguments of a request without a body are built only after the end of its input.
 
-The node decodes a header line in one step that does not yield the event loop, and the time it takes
-grows with the line, which holds at most 16 MiB. For a `sync-plan` that step covers the whole
-manifest as JSON. Validating the manifest and planning come after it and do yield.
+A header line holds at most 16 MiB for `sync-plan`, `exec`, `run`, `attach` and `fs`, whose arguments
+can be long, and at most 64 KiB for every other verb. A longer one is refused as a malformed header.
+
+The node reads a header line in two steps, neither of which yields the event loop. The first checks
+the bounds and the names of the whole line in one pass, decodes it and parses its JSON, before the
+token is verified. The second, after the token is verified and the input has ended, decodes and
+parses it again and checks the form of the arguments. The time of each step grows with the length of
+the line and its number of values, for any content: allow about a tenth of a second for a line of
+16 MiB. For a `sync-plan` both steps cover the whole manifest as JSON.
+
+The steps of lines over 64 KiB take turns, across all clients: one runs in each turn of the event
+loop, in the order the lines became ready, so other work runs between them. A shorter line waits for
+none of them. Validating a manifest and planning, and checking the arguments, environment and stdin
+of a command for credential content, come after these steps and yield as they go. They stop at the
+next yield once the lease has ended.
 
 The transport must bound what the node cannot see:
 

@@ -24,7 +24,7 @@ import {
 
 import type { DataPlaneExecRequest, DataPlaneLease, DataPlaneStructuredRequest } from "./types.js";
 
-import { ReadDeadlineExceeded, type RequestPipe, uniqueJsonKeys } from "./wire.js";
+import { ReadDeadlineExceeded, type RequestLine, type RequestPipe } from "./wire.js";
 
 type SyncApply = Extract<DataPlaneStructuredRequest, { verb: "sync-apply" }>;
 export type ParsedArgs =
@@ -203,12 +203,10 @@ async function inspectArchive(
 }
 
 export function validateArguments(
-  json: string,
-  header: RequestHeader,
+  line: RequestLine,
   lease: DataPlaneLease,
 ): ParsedArgs | Failure | "duplicateKeys" {
-  if (!uniqueJsonKeys(json, false)) return "duplicateKeys";
-  return parse(header, lease);
+  return line.repeatedName ? "duplicateKeys" : parse(line.take(), lease);
 }
 
 /** Reads exactly `bytes` and then the end of input. */

@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { decodeExecToken, matchesCappedExecExpiry } from "./claims.js";
+import { decodeExecToken, matchesCappedExecExpiry, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent } from "./credential-policy.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
 import {
@@ -21,7 +21,7 @@ import {
   ToolchainsSchema,
   unique,
 } from "./kinds-and-classes.js";
-import { DisplayText, hasCliPrefix, Identifier, OpaqueCursor } from "./text.js";
+import { boundedText, DisplayText, hasCliPrefix, Identifier, OpaqueCursor } from "./text.js";
 import { DataPlaneVerbSchema } from "./verbs.js";
 
 const nonnegative = z.number().nonnegative();
@@ -115,10 +115,8 @@ function isDnsLabel(label: string): boolean {
   );
 }
 const ipv6 = z.ipv6();
-const sshHost = z
-  .string()
+const sshHost = boundedText(253)
   .min(1)
-  .max(253)
   .refine((host) => {
     if (host.startsWith("[") && host.endsWith("]")) {
       return ipv6.safeParse(host.slice(1, -1)).success;
@@ -153,7 +151,12 @@ export const NodeGrantSchema = z
 
 export const AcquireResponseSchema = z.discriminatedUnion("ok", [
   z
-    .strictObject({ ok: z.literal(true), ...leaseGrant, execToken: z.string(), ssh })
+    .strictObject({
+      ok: z.literal(true),
+      ...leaseGrant,
+      execToken: boundedText(maxExecTokenLength),
+      ssh,
+    })
     .refine(isKindFlavour, "Expected an offered kind with a compatible flavour")
     .refine(
       ({ execToken, expiresAt, leaseId, node, kind, class: classId, workspaceKey }) => {
@@ -215,13 +218,19 @@ export const SandboxEventSchema = z.discriminatedUnion("type", [
 export const OfferRequestSchema = z.strictObject({});
 export const RenewRequestSchema = z.strictObject({ leaseId: LeaseIdSchema, ttlS: PositiveInt });
 export const RenewResponseSchema = z.discriminatedUnion("ok", [
-  z.strictObject({ ok: z.literal(true), expiresAt: EpochSSchema, execToken: z.string() }).refine(
-    ({ execToken, expiresAt }) => {
-      const claims = decodeExecToken(execToken);
-      return claims !== undefined && matchesCappedExecExpiry(claims, expiresAt);
-    },
-    { path: ["execToken"], error: "Expected a v1 exec token matching the renewed expiry" },
-  ),
+  z
+    .strictObject({
+      ok: z.literal(true),
+      expiresAt: EpochSSchema,
+      execToken: boundedText(maxExecTokenLength),
+    })
+    .refine(
+      ({ execToken, expiresAt }) => {
+        const claims = decodeExecToken(execToken);
+        return claims !== undefined && matchesCappedExecExpiry(claims, expiresAt);
+      },
+      { path: ["execToken"], error: "Expected a v1 exec token matching the renewed expiry" },
+    ),
   z.strictObject({ ok: z.literal(false), reason: z.enum(["Expired", "Unknown"]) }),
 ]);
 export const ReleaseRequestSchema = z.strictObject({

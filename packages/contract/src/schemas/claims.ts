@@ -7,7 +7,7 @@ import {
   SandboxKindSchema,
   unique,
 } from "./kinds-and-classes.js";
-import { Identifier } from "./text.js";
+import { boundedText, Identifier } from "./text.js";
 import { DataPlaneVerbSchema } from "./verbs.js";
 
 const maxLifetimeS = 900;
@@ -129,17 +129,10 @@ export function decodeExecToken(value: string): SandboxExecClaimsV1 | undefined 
 // two integers, which encodes to under 2.5 KiB; the bound leaves headroom for additive claims.
 export const maxExecTokenLength = 4096;
 
-export const ExecTokenSchema = z
-  .string()
-  .max(maxExecTokenLength)
-  .pipe(
-    z
-      .string()
-      .refine(
-        (value) => decodeExecToken(value) !== undefined,
-        "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
-      ),
-  );
+export const ExecTokenSchema = boundedText(maxExecTokenLength).refine(
+  (value) => decodeExecToken(value) !== undefined,
+  "Expected unpadded base64url v1 exec claims and a 32-byte MAC",
+);
 
 export type SandboxClientProcedure = z.infer<typeof SandboxClientProcedureSchema>;
 export type SandboxClientClaimsV1 = z.infer<typeof SandboxClientClaimsV1Schema>;

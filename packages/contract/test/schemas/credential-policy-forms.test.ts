@@ -66,8 +66,8 @@ test("text and bytes match the contract's private-key rule", () => {
   expect(hits).toBeGreaterThan(1000);
 });
 
-// The longest request line, and so more than any one argument or environment value can hold.
-const maxLineBytes = 16 * 1024 * 1024;
+// Nearly the longest request line, which no argument or environment value can exceed.
+const longestLabel = 16 * 1024 * 1024 - 1024;
 
 const execArgs = {
   execId: "invocation-a",
@@ -80,7 +80,7 @@ const execArgs = {
 
 // Kills: a command schema that accepts a long private-key label in an argument or an environment
 // value although the same bytes in a file are refused.
-test.each([128 * 1024, 4_000_000, maxLineBytes])(
+test.each([128 * 1024, 4_000_000, longestLabel])(
   "a command holding a private-key label of %d characters is refused",
   (length) => {
     const label = "A".repeat(length);

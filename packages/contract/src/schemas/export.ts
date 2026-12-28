@@ -1,9 +1,11 @@
 import { z } from "zod";
 
+import { maxExecTokenLength } from "./claims.js";
 import { regularFilePath, sortedPaths } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
 import { NonnegativeInt, PositiveInt, unique } from "./kinds-and-classes.js";
-import { unmanagedSourcePath } from "./path-text.js";
+import { linkTarget, unmanagedSourcePath } from "./path-text.js";
+import { boundedText } from "./text.js";
 
 // Sandbox contract v1 §10 (draft, not in force). The verbs live in their own closed enum because
 // DataPlaneVerbSchema is closed at v1: no signed exec claim can carry a draft verb until #168 and
@@ -47,7 +49,7 @@ function draftRequest<V extends z.ZodLiteral<ExportVerb>, A extends z.ZodType>(
   verb: V,
   args: A,
 ): z.ZodObject<{ verb: V; execToken: z.ZodString; args: A }> {
-  return z.strictObject({ verb, execToken: z.string().min(1), args });
+  return z.strictObject({ verb, execToken: boundedText(maxExecTokenLength).min(1), args });
 }
 
 export type ExportRequest<V extends ExportVerb, Args = Record<string, never>> = z.infer<
@@ -153,7 +155,7 @@ const exportLayoutEntry = z
   .strictObject({
     path: exportFilePath,
     type: z.enum(["file", "symlink", "hardlink", "special"]),
-    link: z.string().optional(),
+    link: linkTarget.optional(),
   })
   .refine(
     (entry) => (entry.type === "symlink") === (entry.link !== undefined),

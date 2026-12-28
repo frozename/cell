@@ -5,6 +5,7 @@ import {
   GcResponseSchema,
   GitInResponseSchema,
   hasNoCredentialContent,
+  hasNoCredentialContentPaced,
   HelloResponseSchema,
   PrepareResponseSchema,
   ProbeResponseSchema,
@@ -127,12 +128,32 @@ function probe(lease: DataPlaneLease, bun: string | undefined): Outcome {
   );
 }
 
-function credentialFree({ argv, cwd, env, stdin }: DataPlaneExecRequest["args"]): boolean {
-  return (
-    [...argv, cwd, ...Object.values(env)].every(hasNoCredentialContent) &&
-    Object.values(env).every((value) => !value.includes("\0")) &&
-    (stdin === null || hasNoCredentialContent(Buffer.from(stdin).toString("latin1")))
-  );
+/** Text up to this length is scanned in one step. */
+const oneStepLength = 64 * 1024;
+
+async function credentialFree(
+  { argv, cwd, env, stdin }: DataPlaneExecRequest["args"],
+  { spend }: WorkPacer,
+): Promise<boolean> {
+  const values = Object.values(env);
+  if (values.some((value) => value.includes("\0"))) return false;
+  for (const text of [...argv, cwd, ...values]) {
+    if (text.length > oneStepLength) {
+      if (!(await hasNoCredentialContentPaced(Buffer.from(text), spend))) return false;
+      continue;
+    }
+    if (!hasNoCredentialContent(text)) return false;
+    const pause = spend(text.length);
+    if (pause !== undefined) await pause;
+  }
+  return stdin === null || (await hasNoCredentialContentPaced(stdin, spend));
+}
+
+/** Yields the event loop between steps, and ends the work at a yield once the lease has ended. */
+function leasePacer({ signal }: Context): WorkPacer {
+  return new WorkPacer(() => {
+    signal.throwIfAborted();
+  });
 }
 
 async function execute(
@@ -141,7 +162,7 @@ async function execute(
   handlers: DataPlaneVerbHandlers,
   output: ReplyPipe,
 ): Promise<Outcome> {
-  if (!credentialFree(args.args)) return failure(errors.policy);
+  if (!(await credentialFree(args.args, leasePacer(context)))) return failure(errors.policy);
   const { timeline } = output;
   const result = await handlers.exec(args, {
     ...context,
@@ -179,9 +200,7 @@ async function syncPlan(
   context: Context,
   handlers: DataPlaneVerbHandlers,
 ): Promise<Outcome> {
-  const pacer = new WorkPacer(() => {
-    context.signal.throwIfAborted();
-  });
+  const pacer = leasePacer(context);
   const manifest = await parseManifest(value, pacer);
   if (manifest === undefined) return failure(errors.policy);
   const result = await handlers.structured({ verb: "sync-plan", args: { manifest } }, context);

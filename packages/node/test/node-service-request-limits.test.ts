@@ -32,14 +32,14 @@ test.each([
   try {
     const grant = await lease(service, config);
     const header = new TextEncoder().encode(
-      `${" ".repeat(100 * 1024)}${JSON.stringify({ verb: "hello", execToken: grant.execToken, args: {} })}\n`,
+      `${" ".repeat(100 * 1024)}${JSON.stringify({ verb: "sync-plan", execToken: grant.execToken, args: { manifest: [] } })}\n`,
     );
     const waiting = Promise.withResolvers<undefined>();
     const eof = Promise.withResolvers<undefined>();
     const chunks = [header].values();
     const held = service.handle({
       clientId: "client",
-      originalCommand: "hello",
+      originalCommand: "sync-plan",
       stdin: new ReadableStream<Uint8Array>(
         {
           async pull(controller): Promise<void> {
@@ -60,7 +60,7 @@ test.each([
     });
     await Promise.race([waiting.promise, held]);
     const padding = "x".repeat(key === "headerBudgetPerClientBytes" ? 100 * 1024 : 1);
-    const refused = await exchange(service, grant, "hello", { padding });
+    const refused = await exchange(service, grant, "sync-plan", { padding });
     eof.resolve(undefined);
     expect(await held).toBe(0);
     expect(refused).toMatchObject({
