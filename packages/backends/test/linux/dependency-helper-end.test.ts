@@ -228,7 +228,7 @@ test("a staging directory that cannot be renamed is kept as it is", async () => 
   try {
     let staged: readonly string[] = [];
     next.publish.push(async () => {
-      staged = await readdir(parent, { recursive: true });
+      staged = (await readdir(parent, { recursive: true })).sort();
       await chmod(parent, 0o500);
       return { kind: "unconfirmed" };
     });
@@ -237,9 +237,9 @@ test("a staging directory that cannot be renamed is kept as it is", async () => 
     });
     await chmod(parent, 0o700);
     expect(staged.length).toBeGreaterThan(1);
-    expect(await readdir(parent, { recursive: true })).toEqual([...staged]);
+    expect((await readdir(parent, { recursive: true })).sort()).toEqual([...staged]);
     await state.backend.dependencyRetention?.sweep({ minimumAgeS: 0 });
-    expect(await readdir(parent, { recursive: true })).toEqual([...staged]);
+    expect((await readdir(parent, { recursive: true })).sort()).toEqual([...staged]);
   } finally {
     await chmod(parent, 0o700);
     await clean(state);
