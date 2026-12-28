@@ -10,7 +10,7 @@ interface LockState {
   readonly pending: Waiter[];
 }
 
-function abortError(signal: AbortSignal): Error {
+export function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
   if (reason instanceof Error) return reason;
   return new Error(typeof reason === "string" ? reason : "Lock wait aborted");

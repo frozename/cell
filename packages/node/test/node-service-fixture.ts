@@ -429,8 +429,19 @@ export async function exchange(
   return { sshExit, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString() };
 }
 
-export async function ready(service: NodeService, grant: Grant): Promise<void> {
-  const planned = await exchange(service, grant, "sync-plan", { manifest: [] });
+export async function ready(
+  service: NodeService,
+  grant: Grant,
+  clientId = "client",
+): Promise<void> {
+  const planned = await exchange(
+    service,
+    grant,
+    "sync-plan",
+    { manifest: [] },
+    undefined,
+    clientId,
+  );
   expect(planned).toMatchObject({ sshExit: 0, stderr: "" });
   const { planId, need, remove } = SyncPlanResponseSchema.parse(
     JSON.parse(planned.stdout.toString()),
@@ -442,6 +453,7 @@ export async function ready(service: NodeService, grant: Grant): Promise<void> {
     "sync-apply",
     { planId, bytes: 1024 },
     new Uint8Array(1024),
+    clientId,
   );
   expect(applied).toMatchObject({ sshExit: 0, stderr: "" });
   expect(applied.stdout.toString()).toBe('{"applied":0,"bytes":1024}\n');

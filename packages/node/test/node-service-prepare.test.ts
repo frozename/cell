@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
 import { createNodeService } from "../src/index.js";
+import { acquireInput } from "./control-fixtures.js";
 import { built, failedFill, FakeDependencyPreparer, prepareArgs } from "./dependency-fakes.js";
 import { temporaryDatabase } from "./fixtures.js";
 import {
@@ -311,3 +312,47 @@ test.each([false, true])(
     expect(verbs.includes("prepare")).toBe(hasPreparer);
   },
 );
+
+// Kills: a limit of its own for every lease, or one that counts leases of all clients as one.
+test("the leases of a client share its part of the node's prepare slots", async () => {
+  using db = temporaryDatabase();
+  const f = configure(db.path);
+  let slots = 0;
+  const service = await createNodeService({
+    ...f.deps,
+    admission: {
+      ...f.deps.admission,
+      activeLeaseLimit: 3,
+      poolTotals: { memGiB: 10, cpuQuotaPct: 100, slots: 4 },
+      selectSlot: () => `slot-${String((slots += 1))}`,
+    },
+  });
+  const held = Promise.withResolvers<undefined>();
+  const reading: string[] = [];
+  const grants: { client: string; grant: Awaited<ReturnType<typeof lease>> }[] = [];
+  for (const client of ["client", "client", "client", "other"]) {
+    const fake = allowFetch(f);
+    const read = fake.readInputs.bind(fake);
+    fake.readInputs = async (): ReturnType<typeof read> => {
+      reading.push(client);
+      await held.promise;
+      return await read();
+    };
+    const grant = await lease(service, f, { ...acquireInput, client });
+    await ready(service, grant, client);
+    grants.push({ client, grant });
+  }
+  const preparing = grants.map(({ client, grant }) =>
+    exchange(service, grant, "prepare", prepareArgs, undefined, client),
+  );
+  try {
+    while (!reading.includes("other")) await Bun.sleep(1);
+    expect(reading.toSorted()).toEqual(["client", "client", "other"]);
+  } finally {
+    held.resolve(undefined);
+    await Promise.all(preparing);
+  }
+  expect((await Promise.all(preparing)).map(({ sshExit }) => sshExit)).toEqual([0, 0, 0, 0]);
+  expect(reading.toSorted()).toEqual(["client", "client", "client", "other"]);
+  await service.close();
+});

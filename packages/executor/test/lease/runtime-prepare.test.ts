@@ -80,6 +80,7 @@ function fixture({ cache = true, dependencies = true, now = (): number => nowMs 
             client: ctx.client,
             store: ctx.store,
             locks: ctx.locks,
+            slots: ctx.slots,
             prepareNetwork: ctx.prepareNetwork,
           },
         }

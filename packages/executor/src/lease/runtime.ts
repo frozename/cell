@@ -19,6 +19,7 @@ import type {
   IsolationUnit,
   StructuredExecResult,
 } from "../exec/types.js";
+import type { InputSlots } from "../prepare/input-slots.js";
 import type { DependencyInputLimits } from "../prepare/lockfile.js";
 import type { TupleLocks } from "../prepare/locks.js";
 import type { DependencyCacheStore, PrepareNetwork } from "../prepare/types.js";
@@ -83,6 +84,7 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
     readonly client: string;
     readonly store: DependencyCacheStore;
     readonly locks: TupleLocks;
+    readonly slots: InputSlots;
     readonly prepareNetwork: PrepareNetwork;
     readonly limits?: Partial<DependencyInputLimits>;
   };

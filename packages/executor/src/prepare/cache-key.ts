@@ -3,6 +3,13 @@ import type { CacheKey, SandboxKind } from "@cell/contract";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 
+import type { WorkPacer } from "../workspace/work-pacer.js";
+
+/** Bytes hashed between two chances to yield. */
+const HASH_STEP_BYTES = 256 * 1024;
+/** What one entry of the patch set costs beside its file, in bytes of hashing. */
+const ENTRY_COST = 16 * 1024;
+
 export interface CacheKeyInputs {
   readonly lockfileBytes: Uint8Array;
   readonly bun: string;
@@ -20,16 +27,36 @@ export interface RegistryConfig {
   readonly auth: Readonly<Record<string, string | undefined>>;
 }
 
-export function deriveCacheKey(input: CacheKeyInputs): CacheKey {
+async function updateBytes(
+  hash: ReturnType<typeof createHash>,
+  bytes: Uint8Array,
+  pacer: WorkPacer,
+): Promise<void> {
+  for (let start = 0; start < bytes.byteLength; start += HASH_STEP_BYTES) {
+    const step = bytes.subarray(start, start + HASH_STEP_BYTES);
+    hash.update(step);
+    await pacer.spend(step.byteLength);
+  }
+}
+
+/** The SHA-256 digest of a large input. */
+export async function digestBytes(bytes: Uint8Array, pacer: WorkPacer): Promise<Buffer> {
+  const hash = createHash("sha256");
+  await updateBytes(hash, bytes, pacer);
+  return hash.digest();
+}
+
+export async function deriveCacheKey(input: CacheKeyInputs, pacer: WorkPacer): Promise<CacheKey> {
   const { lockfileBytes, bun, imageDigest, os, arch, kind, registryIdentity, patchSetDigest } =
     input;
   const encoder = new TextEncoder();
   const fields = [
-    lockfileBytes,
     ...[bun, imageDigest, os, arch, kind, registryIdentity].map((value) => encoder.encode(value)),
     patchSetDigest,
   ];
   const hash = createHash("sha256").update("cell.prepare.cacheKey.v2\0");
+  hash.update(fieldLength(lockfileBytes));
+  await updateBytes(hash, lockfileBytes, pacer);
   appendFields(hash, fields);
   return hash.digest("hex");
 }
@@ -50,20 +77,23 @@ export function deriveContentNamespace(client: string, kind: SandboxKind): strin
   return hash.digest("hex");
 }
 
+function fieldLength(field: Uint8Array): Buffer {
+  const length = Buffer.alloc(8);
+  length.writeBigUInt64BE(BigInt(field.byteLength));
+  return length;
+}
+
 export function appendFields(
   hash: ReturnType<typeof createHash>,
   fields: readonly Uint8Array[],
 ): void {
-  const length = Buffer.alloc(8);
-  for (const field of fields) {
-    length.writeBigUInt64BE(BigInt(field.byteLength));
-    hash.update(length).update(field);
-  }
+  for (const field of fields) hash.update(fieldLength(field)).update(field);
 }
 
-export function computePatchSetDigest(
+export async function computePatchSetDigest(
   entries: readonly { key: string; path: string; bytes: Uint8Array }[],
-): Uint8Array {
+  pacer: WorkPacer,
+): Promise<Uint8Array> {
   const ordered = entries
     .map(({ key, path, bytes }) => ({ key: Buffer.from(key, "utf8"), path, bytes }))
     .sort((left, right) => Buffer.compare(left.key, right.key));
@@ -74,9 +104,10 @@ export function computePatchSetDigest(
   const fileDigests = new Map<Uint8Array, Uint8Array>();
   for (const { key, path, bytes } of ordered) {
     appendFields(hash, [key, Buffer.from(path, "utf8")]);
-    const fileDigest = fileDigests.get(bytes) ?? createHash("sha256").update(bytes).digest();
+    const fileDigest = fileDigests.get(bytes) ?? (await digestBytes(bytes, pacer));
     fileDigests.set(bytes, fileDigest);
     hash.update(fileDigest);
+    await pacer.spend(ENTRY_COST);
   }
   return hash.digest();
 }

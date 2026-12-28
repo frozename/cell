@@ -59,6 +59,7 @@ export {
   type RegistryConfig,
   registryIdentity,
 } from "./prepare/cache-key.js";
+export { InputSlots } from "./prepare/input-slots.js";
 export {
   DEFAULT_DEPENDENCY_INPUT_LIMITS,
   type DependencyInputLimits,

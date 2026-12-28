@@ -2,10 +2,13 @@ import {
   DEFAULT_DEPENDENCY_INPUT_LIMITS,
   PrepareInputError,
   validateDependencyInputs,
+  WorkPacer,
 } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+
+import { decodeDependencyInputs } from "#linux-dependency-inputs";
 
 import {
   dependencyHarness,
@@ -83,9 +86,16 @@ test("a symlinked member does not satisfy the lockfile's member set", async () =
     await writeFile(join(workspace, "package.json"), '{"name":"root","workspaces":["packages/*"]}');
     const result = await dependencies.readInputs(signal);
     expect(result.members).toEqual([]);
-    expect(() =>
-      validateDependencyInputs(result, digest(encoder.encode(memberLock)), [registry.default]),
-    ).toThrow("workspace");
+    expect(
+      await failure(
+        validateDependencyInputs(
+          result,
+          digest(encoder.encode(memberLock)),
+          [registry.default],
+          new WorkPacer(() => undefined),
+        ),
+      ),
+    ).toMatchObject({ message: expect.stringContaining("workspace") as unknown });
   } finally {
     await cleanup(state.root);
   }
@@ -100,9 +110,16 @@ test("oversized lockfile preserves the overflow byte for executor validation", a
     await writeFile(join(workspace, "bun.lock"), new Uint8Array(size));
     const result = await dependencies.readInputs(signal);
     expect(result.lockfile?.bytes.byteLength).toBe(size);
-    expect(() =>
-      validateDependencyInputs(result, digest(inputs.lockfile.bytes), [registry.default]),
-    ).toThrow("Lockfile exceeds size limit");
+    expect(
+      await failure(
+        validateDependencyInputs(
+          result,
+          digest(inputs.lockfile.bytes),
+          [registry.default],
+          new WorkPacer(() => undefined),
+        ),
+      ),
+    ).toMatchObject({ message: "Lockfile exceeds size limit" });
   } finally {
     await cleanup(state.root);
   }
@@ -131,4 +148,35 @@ test("skips unsafe patch paths and rejects a truncated frame as unavailable", as
     await cleanup(state.root);
     await cleanup(malformed.root);
   }
+});
+
+function patchFrame(path: string): Buffer {
+  const header = Buffer.alloc(9 + path.length);
+  header.writeUInt8(5);
+  header.writeUInt32BE(path.length, 1);
+  header.write(path, 5);
+  return header;
+}
+
+// Kills: decoding every frame in one step, or going on after the check at a yield has thrown.
+test("decoding many framed files yields and ends at the yield whose check throws", async () => {
+  const count = 20_000;
+  const paths = Array.from({ length: count }, (_, index) => `${String(index)}.patch`);
+  const output = Buffer.concat(paths.map(patchFrame));
+  let yields = 0;
+  const decoded = await decodeDependencyInputs(output, () => {
+    yields += 1;
+  });
+  expect(decoded.patches.map(({ path }) => path)).toEqual(paths);
+  expect(yields).toBeGreaterThan(64);
+  const ended = new Error("ended");
+  let checks = 0;
+  const stopped = await failure(
+    decodeDependencyInputs(output, () => {
+      checks += 1;
+      if (checks === 2) throw ended;
+    }),
+  );
+  expect(stopped).toBe(ended);
+  expect(checks).toBe(2);
 });

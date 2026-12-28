@@ -100,3 +100,22 @@ export class PrepareInputError extends Error {}
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/**
+ * A parsed JSON object. It is a map because the engine keeps integer-like names of an ordinary
+ * object sorted and apart, so that listing a large one takes one long step. A map is read one
+ * entry at a time, in source order.
+ */
+export type JsonObject = ReadonlyMap<string, unknown>;
+
+export function isJsonObject(value: unknown): value is JsonObject {
+  return value instanceof Map;
+}
+
+/**
+ * The entries in the order an ordinary object lists them, integer-like names first, for errors
+ * and results that follow it. It is one step, so the caller limits the size first.
+ */
+export function objectEntries(object: JsonObject): [string, unknown][] {
+  return Object.entries(Object.fromEntries(object));
+}

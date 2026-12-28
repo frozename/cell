@@ -1,7 +1,7 @@
 import type { Flavour, SandboxKind } from "@cell/contract";
 import type { IsolationBackend, LeaseState, PrepareNetwork } from "@cell/executor";
 
-import { LeaseRuntime, TupleLocks } from "@cell/executor";
+import { InputSlots, LeaseRuntime, TupleLocks } from "@cell/executor";
 import { randomBytes } from "node:crypto";
 
 import type { ControlUnitLease, ControlUnits } from "../control-plane/types.js";
@@ -60,6 +60,7 @@ export function resolveLeaseBackend(
 export class RuntimeRegistry {
   private readonly entries = new Map<string, Entry>();
   private readonly locks = new TupleLocks();
+  private readonly slots = new InputSlots();
   private readonly publish: ReturnType<typeof createWorkspacePublisher>;
 
   private readonly deps: NodeServiceDependencies;
@@ -178,6 +179,7 @@ export class RuntimeRegistry {
           client: lease.client,
           store: this.store.dependencyCache,
           locks: this.locks,
+          slots: this.slots,
           prepareNetwork: this.prepareNetwork(flavour, classId),
         },
         ...(content === undefined ? {} : { content }),

@@ -2,7 +2,7 @@ import type { AcquireResponse } from "@cell/contract";
 import type { ControlError, ControlRequest, ControlResult } from "@cell/node";
 
 import { formatDeferMarker, formatTimeoutMarker, parseMarkers } from "@cell/contract";
-import { validateDependencyInputs } from "@cell/executor";
+import { validateDependencyInputs, WorkPacer } from "@cell/executor";
 import { createNodeService } from "@cell/node";
 import { interpretExit } from "@cell/sdk";
 import { expect, test } from "bun:test";
@@ -241,10 +241,11 @@ test("fixture lockfile resolves a policy-valid transitive graph from the fixture
       const bytes = await readFile(join(worktree, "bun.lock"));
       const rootManifest = await readFile(join(worktree, "package.json"));
       const digest = createHash("sha256").update(bytes).digest("hex");
-      const result = validateDependencyInputs(
+      const result = await validateDependencyInputs(
         { lockfile: { name: "bun.lock", bytes }, rootManifest, members: [], patches: [] },
         digest,
         [registry.origin],
+        new WorkPacer(() => undefined),
       );
       expect(result).toBeDefined();
       expect(bytes.toString()).toContain('"alpha": "1.0.0"');

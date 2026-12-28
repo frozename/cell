@@ -1,8 +1,12 @@
+import type { WorkPacer } from "../workspace/work-pacer.js";
+
 import { validatePatchHeaders } from "./patch-headers.js";
 import { isConfinedPatchPath } from "./patch-path.js";
 import {
   type DependencyInputs,
-  isRecord,
+  isJsonObject,
+  type JsonObject,
+  objectEntries,
   PrepareInputError,
   type ValidatedInputs,
 } from "./types.js";
@@ -13,46 +17,54 @@ export interface PatchLimits {
   readonly patchTotalBytes: number;
 }
 
+/** What one entry of the patch map or one patch file costs beside its text, in bytes of hashing. */
+const entryCost = 4096;
+/** What checking one character of a path costs, for a path of many short components. */
+const pathCost = 32;
+
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-export function isPatchMap(value: unknown): value is Record<string, unknown> | undefined {
-  return value === undefined || isRecord(value);
+export function isPatchMap(value: unknown): value is JsonObject | undefined {
+  return value === undefined || isJsonObject(value);
 }
 
-export function readPatchMap(
+export async function readPatchMap(
   value: unknown,
   registryKeys: ReadonlySet<string>,
   maxEntries: number,
-): Map<string, string> {
+  pacer: WorkPacer,
+): Promise<Map<string, string>> {
   if (!isPatchMap(value)) throw new PrepareInputError("Invalid patched dependencies map");
-  const entries = Object.entries(value ?? {});
-  if (entries.length > maxEntries) throw new PrepareInputError("Too many patched dependencies");
   const result = new Map<string, string>();
-  for (const [key, path] of entries) {
+  if (value === undefined) return result;
+  if (value.size > maxEntries) throw new PrepareInputError("Too many patched dependencies");
+  for (const [key, path] of objectEntries(value)) {
     if (!registryKeys.has(key))
       throw new PrepareInputError("Patch key does not name a registry package");
     if (typeof path !== "string" || !path.endsWith(".patch") || !isConfinedPatchPath(path))
       throw new PrepareInputError("Invalid patch path");
     result.set(key, path);
+    await pacer.spend(entryCost + path.length * pathCost);
   }
   return result;
 }
 
-function validatePatchFile(raw: Uint8Array): void {
+async function validatePatchFile(raw: Uint8Array, pacer: WorkPacer): Promise<void> {
   let text: string;
   try {
     text = decoder.decode(raw);
   } catch {
     throw new PrepareInputError("Invalid patch UTF-8");
   }
-  validatePatchHeaders(text);
+  await validatePatchHeaders(text, pacer);
 }
 
-function readPatchFiles(
+async function readPatchFiles(
   patches: DependencyInputs["patches"],
   wanted: ReadonlySet<string>,
   limits: PatchLimits,
-): ReadonlyMap<string, Uint8Array> {
+  pacer: WorkPacer,
+): Promise<ReadonlyMap<string, Uint8Array>> {
   const files = new Map<string, Uint8Array>();
   let total = 0;
   for (const { path, bytes } of patches) {
@@ -63,21 +75,26 @@ function readPatchFiles(
     if (total > limits.patchTotalBytes)
       throw new PrepareInputError("Patch files exceed total size limit");
     files.set(path, new Uint8Array(bytes));
+    await pacer.spend(entryCost + bytes.byteLength);
   }
-  for (const bytes of files.values()) validatePatchFile(bytes);
+  for (const bytes of files.values()) {
+    await pacer.spend(entryCost + bytes.byteLength);
+    await validatePatchFile(bytes, pacer);
+  }
   return files;
 }
 
-export function validatePatches(
+export async function validatePatches(
   root: ReadonlyMap<string, string>,
   lock: ReadonlyMap<string, string>,
   patches: DependencyInputs["patches"],
   limits: PatchLimits,
-): ValidatedInputs["patches"] {
+  pacer: WorkPacer,
+): Promise<ValidatedInputs["patches"]> {
   const entries = [...root];
   if (root.size !== lock.size || entries.some(([key, path]) => lock.get(key) !== path))
     throw new PrepareInputError("Manifest and lockfile patch maps do not match");
-  const files = readPatchFiles(patches, new Set(root.values()), limits);
+  const files = await readPatchFiles(patches, new Set(root.values()), limits, pacer);
   return entries.map(([key, path]) => {
     const bytes = files.get(path);
     if (bytes === undefined) throw new PrepareInputError("Patch file is missing");

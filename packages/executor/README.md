@@ -15,7 +15,7 @@ The only entry point is `@cell/executor` (`src/index.ts`). It exports runtime va
 - **Backend selection.** `selectBackend`, the workspace move, adoption and quota error classes (`WorkspaceMoveUnsettled`, `WorkspaceAdoptionPreChange`, `WorkspaceQuotaBreach`) and the move and adoption guards (`isMoveUnsettled`, `isAdoptionPreChange`).
 - **Environment.** `ENV`, `readEnv`, `resolveRoot`. This is the only code that reads the environment.
 - **Execution.** `runStructuredExec`, `needsWholeUnit`, `systemClock`, `scheduleDeadline`, `LeaseRuntime`.
-- **Dependency prepare.** `runPrepare`, `PrepareInputError`, `TupleLocks`, the cache-key helpers (`derivePrepareNamespace`, `registryIdentity`), the lockfile helpers (`validateDependencyInputs`, `DEFAULT_DEPENDENCY_INPUT_LIMITS`) and the member helpers (`parseMemberPatterns`, `expandMembers`).
+- **Dependency prepare.** `runPrepare`, `PrepareInputError`, `TupleLocks`, `InputSlots`, the cache-key helpers (`derivePrepareNamespace`, `registryIdentity`), the lockfile helpers (`validateDependencyInputs`, `DEFAULT_DEPENDENCY_INPUT_LIMITS`) and the member helpers (`parseMemberPatterns`, `expandMembers`).
 - **Workspace.** `WorkspaceSync`, `calculatePlan`, `revalidateWorkspaceTree`, the validators a request's layers share (`parseManifest`, `parsePlanResponse`, `checkedInspection`), `TarArchiveReader`, `paxMilliseconds` and the `SyncLeaseInvalid`, `SyncQuota`, `SyncReject` and `SyncUnavailable` error classes.
 
 Types, including `IsolationBackend`, are exported alongside the values and are erased at runtime.

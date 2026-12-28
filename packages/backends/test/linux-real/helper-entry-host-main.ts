@@ -2,6 +2,7 @@ import { backendsForPlatform, type LinuxBackendOptions } from "@cell/backends";
 import {
   type ArchiveEntry,
   type DependencyCacheStore,
+  InputSlots,
   type IsolationUnit,
   LeaseRuntime,
   runPrepare,
@@ -181,6 +182,7 @@ function prepareContext(
     lockfileDigest,
     namespace: "e".repeat(64),
     locks: new TupleLocks(),
+    slots: new InputSlots(),
     bun: "1.4.3",
     client: "integration-client",
     prepareNetwork: "registry",
