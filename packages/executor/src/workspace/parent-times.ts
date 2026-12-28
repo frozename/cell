@@ -1,6 +1,10 @@
 import type { ManifestEntry } from "@cell/contract";
 
 import type { ArchiveEntry } from "./sync-types.js";
+import type { WorkPacer } from "./work-pacer.js";
+
+import { inByteOrder } from "./path-order.js";
+import { entriesByPath } from "./plan.js";
 
 function parentOf(path: string): string | undefined {
   const slash = path.lastIndexOf("/");
@@ -11,27 +15,32 @@ export function paxTime(milliseconds: number): string {
   return `${String(Math.trunc(milliseconds / 1000))}.${String(milliseconds % 1000).padStart(3, "0")}`;
 }
 
-function byteOrder(left: ArchiveEntry, right: ArchiveEntry): number {
-  return Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
-}
-
 /**
- * Adds, as header-only directory entries, every kept directory whose listing an install or a
+ * What an apply installs, in path order: the archive's entries, the files the content store
+ * supplies and, as header-only directory entries, every kept directory whose listing an install or a
  * removal changes. Creating, replacing or removing a name moves its directory's mtime on disk,
  * and nothing else in the batch would set it back to the planned value, so a retained tree
  * would drift from its manifest and the next lease to adopt it would resend the directory.
  * The added entries carry no data: they only make the applier finish the directory with its
- * planned mode and mtime. The archive is validated before this runs and is never extended.
+ * planned mode and mtime. Archive and supplied entries are validated, and each in path order,
+ * before this runs. The event loop is yielded between entries.
  */
-export function withChangedParents(
+export async function installOrder(
   manifest: readonly ManifestEntry[],
-  entries: readonly ArchiveEntry[],
+  archived: readonly ArchiveEntry[],
+  supplied: readonly ArchiveEntry[],
   removed: readonly string[],
-): ArchiveEntry[] {
-  const planned = new Map(manifest.map((entry) => [entry.path, entry]));
-  const installed = new Set(entries.map(({ path }) => path));
+  pacer: WorkPacer,
+): Promise<ArchiveEntry[]> {
+  const planned = await entriesByPath(manifest, pacer);
+  const installed = new Map<string, ArchiveEntry>();
+  for (const entry of [...archived, ...supplied]) {
+    installed.set(entry.path, entry);
+    await pacer.spend(0);
+  }
   const parents = new Map<string, ArchiveEntry>();
-  for (const path of [...installed, ...removed]) {
+  for (const path of [...installed.keys(), ...removed]) {
+    await pacer.spend(0);
     const parent = parentOf(path);
     if (parent === undefined || installed.has(parent) || parents.has(parent)) continue;
     const directory = planned.get(parent);
@@ -46,6 +55,13 @@ export function withChangedParents(
       sparse: false,
     });
   }
-  if (parents.size === 0) return [...entries];
-  return [...entries, ...parents.values()].sort(byteOrder);
+  if (parents.size === 0 && supplied.length === 0) return [...archived];
+  for (const [path, entry] of parents) installed.set(path, entry);
+  const ordered: ArchiveEntry[] = [];
+  for (const path of await inByteOrder(installed.keys(), pacer)) {
+    const entry = installed.get(path);
+    if (entry !== undefined) ordered.push(entry);
+    await pacer.spend(0);
+  }
+  return ordered;
 }

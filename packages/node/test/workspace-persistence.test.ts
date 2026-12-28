@@ -6,6 +6,7 @@ import {
   type IsolationBackend,
   type IsolationUnit,
   type LeaseState,
+  parseManifest,
   SyncLeaseInvalid,
   SyncReject,
   WorkPacer,
@@ -13,7 +14,7 @@ import {
   WorkspaceSync,
 } from "@cell/executor";
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { LeaseStore } from "../src/lease-store.js";
 import { createWorkspacePublisher } from "../src/workspace-state.js";
@@ -459,6 +460,41 @@ test("invalidation persists across restart and cannot restore the previous manif
   ).toBeInstanceOf(SyncReject);
   store.close();
   await expectUnrecoverable(database.path, "workspace_unready");
+});
+
+// Kills: validating or copying a manifest again that its request has already validated, or taking
+// one that nobody validated as it is.
+test("the publisher commits a validated manifest as it is and validates any other", async () => {
+  using database = temporaryDatabase();
+  const store = await openLease(database.path);
+  const committed: unknown[] = [];
+  const observed = spyOn(store, "commitWorkspace").mockImplementation((_id, entries) => {
+    committed.push(entries);
+    return true;
+  });
+  try {
+    const pacer = new WorkPacer(() => undefined);
+    const validated = await parseManifest(structuredClone(manifest), pacer);
+    if (validated === undefined) throw new Error("invalid manifest");
+    expect((await stage(store, validated)).commit()).toBe(true);
+    expect((await stage(store, manifest)).commit()).toBe(true);
+    expect(committed).toEqual([manifest, manifest]);
+    expect(committed[0]).toBe(validated);
+    expect(committed[1]).not.toBe(manifest);
+    const outside: ManifestEntry = {
+      path: "../out",
+      type: "directory",
+      size: 0,
+      mtime: 0,
+      mode: 0,
+    };
+    expect(await stage(store, [outside]).catch((error: unknown) => error)).toBeInstanceOf(
+      SyncReject,
+    );
+  } finally {
+    observed.mockRestore();
+    store.close();
+  }
 });
 
 // Kills: inserting a ready row or accepting a publication without a fence from durable invalidation.

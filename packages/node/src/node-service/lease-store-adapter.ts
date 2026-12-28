@@ -149,6 +149,7 @@ export function createLeaseStoreAdapter(
       if (planId === undefined) return undefined;
       return registry.get(id)?.hasSyncPlan(planId) === true ? undefined : "reject";
     },
+    suppliedMemory: (id, planId): number => registry.get(id)?.suppliedMemory(planId) ?? 0,
     begin,
   };
 }

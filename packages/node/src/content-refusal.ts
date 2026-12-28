@@ -1,5 +1,4 @@
-import type { ContentBlob } from "@cell/executor";
-
+import { type ContentBlob, WorkPacer } from "@cell/executor";
 import { createHash } from "node:crypto";
 
 export type ContentRefusalCode =
@@ -40,8 +39,18 @@ export class ContentStoreRefusal extends Error {
 
 export const DIGEST = /^[0-9a-f]{64}$/u;
 
-export function sha256Hex(data: Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
+/** Hashes in pieces between which the event loop is yielded; the caller must not change `data`. */
+export async function sha256Hex(data: Uint8Array): Promise<string> {
+  const hash = createHash("sha256");
+  const pacer = new WorkPacer(() => undefined);
+  for (let offset = 0; offset < data.length; offset += HASH_CHUNK_BYTES) {
+    const chunk = data.subarray(offset, offset + HASH_CHUNK_BYTES);
+    hash.update(chunk);
+    await pacer.spend(chunk.length);
+  }
+  return hash.digest("hex");
 }
 
 export function checkBlob(blob: ContentBlob): void {

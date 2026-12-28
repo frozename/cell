@@ -46,6 +46,17 @@ test("admission still runs after the body once the early check passes", async ()
   expect(result.calls.indexOf("precheck")).toBeLessThan(result.calls.indexOf("begin false true"));
 });
 
+// Kills: reserving a body without the bytes its apply takes from the content store, so a client
+// uploads it in full only to be refused; or refusing it when both parts fit exactly.
+test("a body whose apply finds no room for its supplied bytes is refused before it is read", async () => {
+  const supplied = { ...request, suppliedMemory: 100 };
+  expectRefusedBeforeBody(await exchange(supplied), "unavailable");
+  const fits = { ...supplied, bodyBudgetBytes: tar.length + 100, handlers: served };
+  expect((await exchange(fits)).sshExit).toBe(0);
+  // Neither the refused request nor the served one keeps any of the budget.
+  expect((await exchange(fits)).sshExit).toBe(0);
+});
+
 // Kills: exempting a client's first reservation from an explicit per-client cap.
 test("an explicit per-client cap binds the first reservation", async () => {
   const roomy = { ...request, bodyBudgetBytes: 4 * tar.length };

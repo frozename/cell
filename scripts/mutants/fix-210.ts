@@ -120,8 +120,8 @@ export const fix210: MutantSet = {
     {
       id: "210-13",
       file: BUDGET,
-      find: "  perClient = defaultClientShare(limit),",
-      replace: "  perClient = limit,",
+      find: "  perClient = defaultClientShare(limit),\n  supplied = 0,",
+      replace: "  perClient = limit,\n  supplied = 0,",
       change: "no default per-client share",
       tests: NODE_TESTS,
     },
@@ -178,8 +178,8 @@ export const fix210: MutantSet = {
     {
       id: "210-20",
       file: DISPATCH,
-      find: "    input.deps.bodyBudgetPerClientBytes,\n  );",
-      replace: "    undefined,\n  );",
+      find: "    input.deps.bodyBudgetPerClientBytes,\n    supplied,\n  );",
+      replace: "    undefined,\n    supplied,\n  );",
       change: "ignore the configured per-client body cap",
       tests: NODE_TESTS,
     },

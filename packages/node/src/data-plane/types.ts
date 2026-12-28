@@ -65,6 +65,9 @@ export interface DataPlaneLeaseStore {
   // workspace that begin() would refuse; "reject" a planId that no apply could match.
   // A git-in body passes no planId and is refused only for an unavailable workspace.
   precheck(operation: DataPlaneOperation, planId?: string): "unavailable" | "reject" | undefined;
+  // The bytes applying this plan reads from the content store, each blob counted once. They are
+  // reserved with the body, before a byte of it is read. Absent: the node supplies no files.
+  suppliedMemory?(leaseId: string, planId: string): number;
   // Under the same exclusion as lease transitions, pass the current record to check before
   // testing readiness/conflicts. Read live workspace readiness from the persisted row under
   // that exclusion. WorkspaceSync's cache may only be stricter. Then reject a reused execId as
@@ -123,9 +126,9 @@ export type DataPlaneDependencies = {
   readonly observeRejection?: (
     counter: "syncRejects" | "gitInRejects" | "decodeGuardTrips",
   ) => void;
-  /** Node-wide limit on reserved sync-apply and git-in wire bytes, held through dispatch. Defaults to 1 GiB. */
+  /** Node-wide limit on reserved sync-apply and git-in wire bytes, held through dispatch, and on the bytes an apply reads from the content store, held until its install has ended. Defaults to 1 GiB. */
   readonly bodyBudgetBytes?: number;
-  /** Reserved sync-body bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
+  /** Reserved sync-body and content store bytes one client may hold across leases, first reservation included. Defaults to the larger of half the effective bodyBudgetBytes and the largest single transfer, capped at the budget, so one maximal upload always fits. */
   readonly bodyBudgetPerClientBytes?: number;
   /** Requests one client may have open at once, from arrival; an exclusive operation stops counting once it holds the workspace. Defaults to 128. */
   readonly maxRequestsPerClient?: number;

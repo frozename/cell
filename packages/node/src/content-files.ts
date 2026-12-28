@@ -59,7 +59,9 @@ export const nodeContentFiles: ContentFiles = {
     const handle = await fs.open(path, READ_ENTRY);
     try {
       if (!(await handle.stat()).isFile()) throw notRegular();
-      return new Uint8Array(await handle.readFile());
+      const data = await handle.readFile();
+      // A copy only of bytes in a larger buffer: a whole one is not held twice, even for a moment.
+      return new Uint8Array(data.byteLength === data.buffer.byteLength ? data.buffer : data);
     } finally {
       await handle.close();
     }

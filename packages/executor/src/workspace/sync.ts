@@ -10,17 +10,16 @@ import type {
 } from "./sync-types.js";
 
 import {
-  manifestBlobs,
   NOTHING_SUPPLIED,
-  planWithContent,
   recordPublished,
-  suppliedBytes,
+  recordUploads,
   type SuppliedFiles,
   suppliedFiles,
-  type WorkspaceContentStore,
-} from "./content.js";
+  SuppliedHold,
+} from "./content-apply.js";
+import { planWithContent, suppliedBytes, type WorkspaceContentStore } from "./content.js";
 import { liveLeaseExpiry, untilTermination } from "./live-lease.js";
-import { withChangedParents } from "./parent-times.js";
+import { installOrder } from "./parent-times.js";
 import { calculatePlan } from "./plan.js";
 import { RunningInstall } from "./running-install.js";
 import { SyncLeaseInvalid, SyncPreempted, SyncQuota, SyncUnavailable } from "./sync-errors.js";
@@ -58,10 +57,6 @@ export type {
   WorkspaceApplier,
   WorkspacePublisher,
 } from "./sync-types.js";
-
-function byteOrder(left: ArchiveEntry, right: ArchiveEntry): number {
-  return Buffer.compare(Buffer.from(left.path), Buffer.from(right.path));
-}
 
 /**
  * Synchronizes plain data decoded by the node wire decoder. Wire bytes are untrusted;
@@ -167,6 +162,11 @@ export class WorkspaceSync {
     );
   }
 
+  /** The memory applying this plan takes for the files the content store supplies; 0 for any other. */
+  suppliedMemory(lease: string, planId: string): number {
+    return this.hasPlan(lease, planId) ? (this.current?.pin?.bytes ?? 0) : 0;
+  }
+
   requiresInspection(): boolean {
     return this.needsInspection || this.snapshot === undefined;
   }
@@ -175,7 +175,7 @@ export class WorkspaceSync {
    * Plans the changes that make the workspace match `desired`. The event loop is yielded during
    * the work, and an ended lease stops it at the next yield. An apply, an invalidation or another
    * plan's inspection that comes in between makes this plan unavailable, so none is issued for a
-   * workspace that has moved on.
+   * workspace that has moved on. Without `supply` the content store supplies none of the files.
    */
   async plan(
     lease: string,
@@ -183,6 +183,7 @@ export class WorkspaceSync {
     desired: ManifestEntry[],
     inspected?: ManifestEntry[],
     stale: readonly string[] = [],
+    supply = true,
   ): Promise<SyncPlanResponse> {
     this.checkLease(leaseState);
     try {
@@ -192,7 +193,7 @@ export class WorkspaceSync {
       this.checkLease(leaseState);
       this.checkBase(start);
       const base = await this.inspectedBase(start, inspected, stale, pacer);
-      return await this.issue(lease, leaseState, manifest, base, pacer);
+      return await this.issue(lease, leaseState, manifest, base, pacer, supply);
     } catch (error) {
       this.checkLease(leaseState);
       throw error;
@@ -240,19 +241,21 @@ export class WorkspaceSync {
     manifest: ManifestEntry[],
     base: PlanBase & { readonly snapshot: ManifestEntry[] },
     pacer: WorkPacer,
+    supply: boolean,
   ): Promise<SyncPlanResponse> {
     const id = this.nextId();
     this.checkId(id);
     const response = await calculatePlan(base.snapshot, manifest, id, pacer, base.stale);
     this.checkLease(leaseState);
-    const content = await planWithContent(response, manifest, this.content, pacer);
+    const store = supply ? this.content : undefined;
+    const content = await planWithContent(response, manifest, store, pacer);
     try {
       const expiry = this.checkLease(leaseState);
       this.checkBase(base);
       this.checkId(id);
       this.ids.set(id, expiry);
     } catch (error) {
-      await content.pin?.releasePaced();
+      await content.pin?.release();
       throw error;
     }
     const replaced = this.current?.pin;
@@ -265,7 +268,7 @@ export class WorkspaceSync {
       pin: content.pin,
     };
     if (replaced !== undefined) {
-      await replaced.releasePaced();
+      await replaced.release();
       this.checkLease(leaseState);
     }
     // A copy, so that the caller cannot change the plan that apply follows.
@@ -285,8 +288,9 @@ export class WorkspaceSync {
     this.ready = false;
     this.generation += 1;
     this.needsInspection = true;
-    this.current?.pin?.release();
     this.beforeMutation?.(lease);
+    // The generation already fences the plan off, so nothing waits for its pin to go.
+    void this.current?.pin?.release();
   }
 
   private checkLease(query: () => LeaseState, signal?: AbortSignal): number {
@@ -336,7 +340,8 @@ export class WorkspaceSync {
   ): Promise<{ commit(): boolean }> {
     this.checkLease(leaseState, signal);
     const commit = await untilTermination(
-      this.publish(structuredClone(plan.manifest), plan.lease, leaseState, signal, fence),
+      // Validated for this plan and changed by nobody since, so it is passed on as it is.
+      this.publish(plan.manifest, plan.lease, leaseState, signal, fence),
       signal,
     );
     const candidate: unknown = commit;
@@ -394,10 +399,12 @@ export class WorkspaceSync {
   ): Promise<void> {
     await this.prepareMutation(plan, entries, bytes, leaseState, signal);
     const fence = this.mutationFence;
-    const install = withChangedParents(
+    const install = await installOrder(
       plan.manifest,
-      supplied.entries.length === 0 ? entries : [...entries, ...supplied.entries].sort(byteOrder),
+      entries,
+      supplied.entries,
       plan.response.remove,
+      this.pacer(leaseState, signal),
     );
     // Without an offer the applier is called exactly as before, with no further argument.
     const offered = supplied.offer.passed;
@@ -429,13 +436,16 @@ export class WorkspaceSync {
   // its snapshot exactly as they were, and the consumed plan's successor asks for the bytes.
   private async readSupplied(
     plan: Plan,
+    hold: SuppliedHold,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<SuppliedFiles> {
     const { supplied = [], pin } = plan;
     let files: SuppliedFiles;
     try {
-      files = await untilTermination(suppliedFiles(supplied, pin), signal);
+      const reading = suppliedFiles(supplied, pin, signal);
+      hold.until(reading);
+      files = await untilTermination(reading, signal);
       await validateSupplied(plan, files.entries, this.pacer(leaseState, signal));
     } catch (error) {
       if (error instanceof SyncLeaseInvalid) throw error;
@@ -444,38 +454,6 @@ export class WorkspaceSync {
     }
     this.checkLease(leaseState, signal);
     return files;
-  }
-
-  // Hashing and writing a large upload runs after the busy window, so it holds off no plan. The
-  // ingest holds its blobs until the published manifest's set is retained again with them; when a
-  // newer apply or an invalidation has meanwhile taken over the retained set, they are left
-  // collectable instead.
-  private async recordContent(
-    plan: Plan,
-    entries: readonly ArchiveEntry[],
-    generation: number,
-    leaseState: () => LeaseState,
-    signal: AbortSignal,
-  ): Promise<void> {
-    const store = this.content;
-    if (store === undefined) return;
-    const planned = new Map(plan.manifest.map((entry) => [entry.path, entry]));
-    const uploaded = entries.flatMap(({ path, size, data }) => {
-      const entry = planned.get(path);
-      return entry?.type === "file" && size > 0 ? [{ sha256: entry.sha256, size, data }] : [];
-    });
-    if (uploaded.length === 0) return;
-    try {
-      const hold = await store.ingest(uploaded);
-      try {
-        if (this.generation === generation && this.canPublish(leaseState, signal))
-          store.retain(manifestBlobs(plan.manifest));
-      } finally {
-        hold.release();
-      }
-    } catch {
-      return;
-    }
   }
 
   async apply(
@@ -517,8 +495,13 @@ export class WorkspaceSync {
     )
       reject();
     this.checkLease(leaseState, signal);
-    const generation = await this.applyBusy(plan, entries, bytes, leaseState, signal);
-    await this.recordContent(plan, entries, generation, leaseState, signal);
+    // A refused reservation leaves the plan as it was, so it can be applied again.
+    const hold = new SuppliedHold(this.content, plan.pin?.bytes ?? 0);
+    const generation = await this.applyBusy(plan, entries, hold, bytes, leaseState, signal);
+    const current = (): boolean =>
+      this.generation === generation && this.canPublish(leaseState, signal);
+    const pacer = this.pacer(leaseState, signal);
+    await recordUploads(this.content, plan.manifest, entries, current, pacer);
     return { applied: entries.length, bytes };
   }
 
@@ -526,23 +509,28 @@ export class WorkspaceSync {
   private async applyBusy(
     plan: Plan,
     entries: readonly ArchiveEntry[],
+    hold: SuppliedHold,
     bytes: number,
     leaseState: () => LeaseState,
     signal: AbortSignal,
   ): Promise<number> {
     this.busy = true;
-    const idle = this.content?.busy();
+    let idle: (() => void) | undefined;
     try {
+      idle = this.content?.busy();
       const none = (plan.supplied ?? []).length === 0;
-      const supplied = none ? NOTHING_SUPPLIED : await this.readSupplied(plan, leaseState, signal);
+      const supplied = none
+        ? NOTHING_SUPPLIED
+        : await this.readSupplied(plan, hold, leaseState, signal);
       this.ready = false;
       await this.applyAndPublish(plan, entries, supplied, bytes, leaseState, signal);
       this.checkLease(leaseState, signal);
-      this.snapshot = structuredClone(plan.manifest);
+      this.snapshot = plan.manifest;
       this.stale = [];
       this.needsInspection = false;
       this.ready = true;
-      recordPublished(this.content, plan.manifest, supplied.offer);
+      const pacer = this.pacer(leaseState, signal);
+      await recordPublished(this.content, plan.manifest, supplied.offer, pacer);
       return this.generation;
     } catch (error) {
       try {
@@ -554,7 +542,9 @@ export class WorkspaceSync {
       }
       throw error;
     } finally {
-      plan.pin?.release();
+      hold.until(this.install.end());
+      hold.release();
+      await plan.pin?.release();
       idle?.();
       this.ids.delete(plan.response.planId);
       this.current = undefined;

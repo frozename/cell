@@ -158,12 +158,17 @@ function reserveBody(input: HandleDataPlaneInput, args: ParsedArgs, auth: Author
     args.verb === "sync-apply" ? args.args.planId : undefined,
   );
   if (early !== undefined) return { refused: failure(errors[early]) };
+  const supplied =
+    args.verb === "sync-apply"
+      ? input.deps.leaseStore.suppliedMemory?.(auth.lease.id, args.args.planId)
+      : undefined;
   const release = reserveSyncBody(
     auth.lease.id,
     input.clientId,
     args.args.bytes,
     input.deps.bodyBudgetBytes,
     input.deps.bodyBudgetPerClientBytes,
+    supplied,
   );
   return release === undefined ? { refused: failure(errors.bodyBudget) } : { release };
 }

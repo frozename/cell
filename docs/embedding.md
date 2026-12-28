@@ -142,7 +142,9 @@ budget and the largest single transfer (capped at the budget), so one maximal up
 `max(budget / 2, min(budget, MAX_TRANSFER_BYTES))`. Per-client fairness is therefore enforced by
 default only when the budget exceeds twice `MAX_TRANSFER_BYTES`; at smaller budgets one client may
 hold the whole budget, and setting `bodyBudgetPerClientBytes` explicitly restores fairness there.
-An explicit share below a body's size refuses that body. Stalled bodies are cut off below a minimum
+An explicit share below a body's size refuses that body. With a content store, the bytes an apply
+reads from it are reserved in the same budgets, together with the body, and held until the install
+has ended. Stalled bodies are cut off below a minimum
 transfer rate. A `sync-apply` naming an unknown plan, or arriving while the workspace could not be
 admitted, is refused before its body is read; admission is checked again after the body. A
 `sync-apply` that races an in-flight activity on the same lease is refused (`unavailable`) before

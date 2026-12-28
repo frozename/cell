@@ -23,6 +23,22 @@ export function resolveContentMaxBytes(
   return positive(configured, readEnv("CELL_CONTENT_MAX_BYTES", source), "Content store max bytes");
 }
 
+/** The disk one stored blob takes at least, whatever its size: a file occupies whole blocks. */
+const BLOB_DISK_BYTES = 4096;
+
+/** The least a cap allows, so that a small one still holds the small files it has bytes for. */
+const MIN_BLOB_LIMIT = 4096;
+
+/**
+ * The blobs a store root capped at `maxBytes` may index, undefined without a cap. The cap itself
+ * keeps counting only the blobs' bytes, so a root whose files average 4 KiB or more holds exactly
+ * what it did, and the files of any other take at most about the cap again.
+ */
+export function contentBlobLimit(maxBytes: number | undefined): number | undefined {
+  if (maxBytes === undefined) return undefined;
+  return Math.max(MIN_BLOB_LIMIT, Math.floor(maxBytes / BLOB_DISK_BYTES));
+}
+
 /**
  * The longest collection interval one timer can wait: a timer delay past 2^31 - 1 ms is clamped to
  * 1 ms by the runtime, which would turn a rare schedule into a loop.

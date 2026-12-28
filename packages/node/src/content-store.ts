@@ -7,7 +7,11 @@ import { randomBytes } from "node:crypto";
 import { isAbsolute, join, normalize } from "node:path";
 import { setImmediate } from "node:timers/promises";
 
-import { resolveContentMaxBytes, resolveContentReflink } from "./content-config.js";
+import {
+  contentBlobLimit,
+  resolveContentMaxBytes,
+  resolveContentReflink,
+} from "./content-config.js";
 import {
   cannotClone,
   type ContentFiles,
@@ -22,7 +26,7 @@ import {
   sha256Hex,
   uniqueBlobs,
 } from "./content-refusal.js";
-import { UNBOUNDED, walkUnreferenced } from "./content-walk.js";
+import { frees, UNBOUNDED, walkUnreferenced } from "./content-walk.js";
 import { immediate } from "./lease-transactions.js";
 
 /** Who holds a blob. Every holder lives as long as its open store: the next open releases them all. */
@@ -94,6 +98,12 @@ const ROOM_SCAN_BYTES = 1024;
  */
 const ROOM_BACKLOG = 16;
 
+/**
+ * The references one transaction adds or removes when a holder has many: more would keep the event
+ * loop from every other lease for the whole of a large workspace.
+ */
+export const HOLD_BATCH = 1024;
+
 /** The most files a deferred unlink pass takes in one step before it yields to the event loop. */
 const DEFERRED_UNLINK_STEP = 64;
 
@@ -115,12 +125,14 @@ interface SweepBounds {
   readonly limit: number;
   /** Stop at the first blob that brings the bytes freed to at least this many. */
   readonly bytes: number;
+  /** Do not stop for the bytes before this many blobs are chosen; none when absent. */
+  readonly blobs?: number;
   /**
    * Examine at most this many indexed blobs, starting after the last one such a sweep examined.
    * Without it the sweep examines the whole index from the oldest blob.
    */
   readonly scan?: number | undefined;
-  /** Unindex nothing unless the blobs chosen free at least `bytes`, decided in one transaction. */
+  /** Unindex nothing unless the blobs chosen free `bytes` and `blobs`, decided in one transaction. */
   readonly enough?: boolean;
   /** Leave the unlinks recorded while a sync apply is in its busy window. */
   readonly idle?: boolean;
@@ -165,6 +177,7 @@ export class ClientContentStore {
   private readonly root: string;
   private readonly files: ContentFiles;
   private readonly maxBytes: number | undefined;
+  private readonly maxBlobs: number;
   // Whether sync is offered the store's own files to clone. Off, the store names none.
   private readonly reflink: boolean;
   private placedByReflink = 0;
@@ -180,9 +193,10 @@ export class ClientContentStore {
   // The last earlier recorded file a bounded sweep tried. The next one starts after it, so files
   // whose removal keeps failing cannot take every attempt from the ones recorded behind them.
   private tried = FIRST;
-  // The bytes content_blobs indexes. The open store is the root's only writer, so the total is read
-  // once at open and kept in step with every committed insert and delete.
+  // The bytes and blobs content_blobs indexes. The open store is the root's only writer, so the
+  // totals are read once at open and kept in step with every committed insert and delete.
   private indexedBytes: number;
+  private indexedBlobs: number;
 
   private constructor(
     db: Database,
@@ -196,16 +210,21 @@ export class ClientContentStore {
     this.root = root;
     this.files = files;
     this.maxBytes = settings.maxBytes;
+    this.maxBlobs = contentBlobLimit(settings.maxBytes) ?? UNBOUNDED;
     this.reflink = settings.reflink;
-    this.indexedBytes =
-      db
-        .query<{ bytes: number }, []>("SELECT COALESCE(SUM(size), 0) AS bytes FROM content_blobs")
-        .get()?.bytes ?? 0;
+    const indexed = db
+      .query<{ bytes: number; blobs: number }, []>(
+        "SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS blobs FROM content_blobs",
+      )
+      .get();
+    this.indexedBytes = indexed?.bytes ?? 0;
+    this.indexedBlobs = indexed?.blobs ?? 0;
   }
 
   /**
    * Refuses with `store-in-use` while another open store owns the root. `maxBytes` caps the bytes
-   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. `reflink`
+   * the root indexes, falling back to CELL_CONTENT_MAX_BYTES; unset, the root is unbounded. A cap
+   * also limits the blobs to one for each 4 KiB of it, and never below 4096 of them. `reflink`
    * lets sync install a supplied file by cloning the store's own file, falling back to
    * CELL_CONTENT_REFLINK; unset, the store names no file. `files` replaces filesystem steps; only
    * tests pass it.
@@ -411,31 +430,26 @@ export class ClientContentStore {
     });
   }
 
-  releaseScope(client: string, kind: SandboxKind, scope: string): void {
-    const namespace = this.namespace(client, kind);
-    immediate(this.db, () => {
-      this.db.run("DELETE FROM content_refs WHERE namespace = ? AND scope = ?", [namespace, scope]);
-    });
+  /** Does what release() does for a holder of many blobs, yielding the event loop. Idempotent. */
+  async releaseHolder(client: string, kind: SandboxKind, holder: string): Promise<void> {
+    await this.drain(this.namespace(client, kind), "holder", holder);
   }
 
-  /** Replace the holder's references with the held subset of the blobs. */
-  retain(
-    client: string,
-    kind: SandboxKind,
-    blobs: readonly ContentBlob[],
-    holder: ContentHolder,
-  ): void {
-    const namespace = this.namespace(client, kind);
-    const wanted = uniqueBlobs(blobs);
-    immediate(this.db, () => {
-      this.db.run("DELETE FROM content_refs WHERE namespace = ? AND holder = ?", [
-        namespace,
-        holder.holder,
-      ]);
-      for (const blob of wanted) {
-        if (this.blob(namespace, blob) !== undefined) this.hold(namespace, blob.sha256, holder);
-      }
-    });
+  /** Releases every hold taken under the scope, yielding the event loop. Idempotent. */
+  async releaseScope(client: string, kind: SandboxKind, scope: string): Promise<void> {
+    await this.drain(this.namespace(client, kind), "scope", scope);
+  }
+
+  // A crash between two batches needs no repair: the next open releases every hold there is.
+  private async drain(namespace: string, column: "holder" | "scope", value: string): Promise<void> {
+    const batch = `DELETE FROM content_refs WHERE rowid IN (
+      SELECT rowid FROM content_refs WHERE namespace = ? AND ${column} = ? LIMIT ${String(HOLD_BATCH)}
+    )`;
+    while (
+      immediate(this.db, () => this.db.run(batch, [namespace, value]).changes) === HOLD_BATCH
+    ) {
+      await setImmediate();
+    }
   }
 
   /**
@@ -455,7 +469,7 @@ export class ClientContentStore {
     if (!(data instanceof Uint8Array) || data.byteLength !== blob.size) {
       throw new ContentStoreRefusal("size-mismatch");
     }
-    if (sha256Hex(data) !== blob.sha256) throw new ContentStoreRefusal("digest-mismatch");
+    if ((await sha256Hex(data)) !== blob.sha256) throw new ContentStoreRefusal("digest-mismatch");
     const namespace = this.namespace(client, kind);
     const present = immediate(this.db, () => {
       if (this.blob(namespace, blob) === undefined) return false;
@@ -484,7 +498,8 @@ export class ClientContentStore {
   }
 
   private fits(size: number): boolean {
-    return this.maxBytes === undefined || this.indexedBytes + size <= this.maxBytes;
+    if (this.maxBytes === undefined) return true;
+    return this.indexedBytes + size <= this.maxBytes && this.indexedBlobs < this.maxBlobs;
   }
 
   // Only unreferenced blobs make room: a blob any holder references is never evicted to fit
@@ -502,9 +517,11 @@ export class ClientContentStore {
     await setImmediate();
     // An upload larger than the cap can never fit, so it examines nothing.
     if (size <= this.maxBytes) {
+      await this.dropExcess();
       await this.sweep({
         limit: UNBOUNDED,
         bytes: this.indexedBytes + size - this.maxBytes,
+        blobs: this.indexedBlobs + 1 - this.maxBlobs,
         scan: ROOM_SCAN + Math.ceil(size / ROOM_SCAN_BYTES),
         enough: true,
         idle: true,
@@ -512,6 +529,22 @@ export class ClientContentStore {
       });
     }
     if (!this.fits(size)) throw new ContentStoreRefusal("store-full");
+  }
+
+  // A root filled under a larger cap, or before there was a limit, can index more blobs than it may.
+  // One examination rarely finds room for all of that, and with nothing collected every upload
+  // would be refused for good, so each takes a bounded part of the excess whether or not it fits.
+  private async dropExcess(): Promise<void> {
+    const excess = this.indexedBlobs - this.maxBlobs;
+    if (excess <= 0) return;
+    const limit = Math.min(excess, ROOM_SCAN);
+    await this.sweep({
+      limit,
+      bytes: UNBOUNDED,
+      scan: ROOM_SCAN,
+      idle: true,
+      backlog: ROOM_BACKLOG,
+    });
   }
 
   private async index(
@@ -550,6 +583,7 @@ export class ClientContentStore {
     });
     if (outcome === "stored") {
       this.indexedBytes += blob.size;
+      this.indexedBlobs += 1;
       return outcome;
     }
     await this.unlink([{ namespace, file }]);
@@ -574,7 +608,7 @@ export class ClientContentStore {
   // once, so the next plan asks the client for it. Its file is unlinked by a later collection
   // whether or not a holder remains: such a holder can only ever fail verification on it.
   private drop(namespace: string, sha256: string, file: string): ContentStoreRefusal {
-    this.indexedBytes -= immediate(this.db, () => {
+    const dropped = immediate(this.db, () => {
       const removed = this.db
         .query<{ size: number }, [string, string, string]>(
           "DELETE FROM content_blobs WHERE namespace = ? AND sha256 = ? AND file = ? RETURNING size",
@@ -586,9 +620,15 @@ export class ClientContentStore {
           [namespace, file],
         );
       }
-      return sizeOf(removed);
+      return removed;
     });
+    this.unindexed(dropped);
     return new ContentStoreRefusal("corrupt");
+  }
+
+  private unindexed(rows: readonly { readonly size: number }[]): void {
+    this.indexedBytes -= sizeOf(rows);
+    this.indexedBlobs -= rows.length;
   }
 
   /** The verified bytes of one of this client's blobs. Another client's digest reads as absent. */
@@ -695,7 +735,7 @@ export class ClientContentStore {
       await this.files.remove(target);
       throw error;
     }
-    return written.byteLength === size && sha256Hex(written) === sha256;
+    return written.byteLength === size && (await sha256Hex(written)) === sha256;
   }
 
   // The clone lands under a fresh name in the store's own directory, and only then is the target
@@ -776,7 +816,7 @@ export class ClientContentStore {
       // A missing or unreadable file would otherwise stay indexed as held and never be supplied.
       throw this.drop(namespace, sha256, row.file);
     }
-    if (data.byteLength !== row.size || sha256Hex(data) !== sha256) {
+    if (data.byteLength !== row.size || (await sha256Hex(data)) !== sha256) {
       throw this.drop(namespace, sha256, row.file);
     }
     return data;
@@ -839,15 +879,16 @@ export class ClientContentStore {
   // so a backlog of recorded files never makes one bounded pass larger than its limit. An upload
   // making room has no limit on its own files, which its size bounds, and a fixed one on the rest.
   private async sweep(bounds: SweepBounds): Promise<ContentCollection> {
-    const { limit, bytes, scan, enough, idle } = bounds;
+    const { limit, bytes, blobs, scan, enough, idle } = bounds;
     const doomed = immediate(this.db, () => {
       const walk = walkUnreferenced(this.db, scan === undefined ? 0 : this.examined, {
         limit,
         bytes,
+        blobs,
         scan: scan ?? UNBOUNDED,
       });
       if (scan !== undefined) this.examined = walk.last;
-      const rows = enough === true && walk.freed < bytes ? [] : walk.chosen;
+      const rows = enough === true && !frees(walk, bounds) ? [] : walk.chosen;
       for (const { id, namespace, file } of rows) {
         // By row key: no index covers `file`, so a delete by file would scan the namespace.
         this.db.run("DELETE FROM content_blobs WHERE rowid = ?", [id]);
@@ -858,7 +899,7 @@ export class ClientContentStore {
       }
       return rows;
     });
-    this.indexedBytes -= sizeOf(doomed);
+    this.unindexed(doomed);
     const collected = { removed: doomed.length, bytes: sizeOf(doomed) };
     if (!(await this.unlink(doomed, idle))) return collected;
     const left = limit === UNBOUNDED ? UNBOUNDED : limit - doomed.length;

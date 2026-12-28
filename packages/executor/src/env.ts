@@ -44,7 +44,7 @@ export const ENV = {
   },
   CELL_CONTENT_MAX_BYTES: {
     description:
-      "Positive integer bytes one per-client content store root may index. An upload past it examines a bounded run of the index and collects just enough of the unreferenced blobs there when they can make room, and is otherwise refused with store-full without collecting; a held blob is never evicted. The cap is one budget for every client of the root. It bounds indexed bytes, not files awaiting removal. Unset means unbounded. Ignored when the embedder passes maxBytes.",
+      "Positive integer bytes one per-client content store root may index. An upload past it examines a bounded run of the index and collects just enough of the unreferenced blobs there when they can make room, and is otherwise refused with store-full without collecting; a held blob is never evicted. The cap is one budget for every client of the root. It bounds indexed bytes, not files awaiting removal, and limits the blobs to one for each 4096 bytes of it, or 4096 if that is more; an upload past that makes room or is refused in the same way. Unset means unbounded. Ignored when the embedder passes maxBytes.",
     sensitive: false,
   },
   CELL_CONTENT_COLLECT_INTERVAL_S: {

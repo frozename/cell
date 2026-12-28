@@ -15,7 +15,7 @@ import { expect, spyOn, test } from "bun:test";
 import { classifyInspection } from "#workspace-inspection";
 import { inByteOrder } from "#workspace-path-order";
 
-import { turnsDuring } from "./turns.js";
+import { largestStep, turnsDuring } from "./turns.js";
 
 const largest = 100_000;
 const pacer = (check: () => void = () => undefined): WorkPacer => new WorkPacer(check);
@@ -41,47 +41,6 @@ function rowsOf(entries: readonly ManifestEntry[]): InspectedEntry[] {
     if (entry.type === "directory") return { path, type: entry.type, mtimeNs, mode };
     return { path, type: entry.type, mtimeNs, mode, size: entry.size, sha256: entry.sha256 };
   });
-}
-
-/**
- * Runs `work` and returns the most path lookups, comparisons and encodings done between two turns
- * of the event loop, so that the interval is measured without a clock.
- */
-async function largestStep(work: () => Promise<unknown>): Promise<number> {
-  let step = 0;
-  let most = 0;
-  const targets: readonly (readonly [object, string])[] = [
-    [Map.prototype, "get"],
-    [Map.prototype, "set"],
-    [Set.prototype, "has"],
-    [Set.prototype, "add"],
-    [Buffer, "compare"],
-    [Buffer, "from"],
-    [TextEncoder.prototype, "encode"],
-  ];
-  const originals = targets.map(([target, name]) => {
-    const descriptor = Object.getOwnPropertyDescriptor(target, name);
-    if (descriptor === undefined) throw new Error(`missing ${name}`);
-    const original = descriptor.value as (...args: unknown[]) => unknown;
-    Object.defineProperty(target, name, {
-      ...descriptor,
-      value(this: unknown, ...args: unknown[]): unknown {
-        step += 1;
-        return Reflect.apply(original, this, args);
-      },
-    });
-    return { target, name, descriptor };
-  });
-  try {
-    await turnsDuring(work, () => {
-      most = Math.max(most, step);
-      step = 0;
-    });
-  } finally {
-    for (const { target, name, descriptor } of originals)
-      Object.defineProperty(target, name, descriptor);
-  }
-  return Math.max(most, step);
 }
 
 const works: readonly [string, () => (check?: () => void) => Promise<unknown>][] = [
