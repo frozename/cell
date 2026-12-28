@@ -6,12 +6,13 @@ import { SQLiteError } from "bun:sqlite";
 import type { DataPlaneVerbHandlers } from "./data-plane/types.js";
 import type { StoredLease } from "./lease-schema.js";
 import type { LeaseStore } from "./lease-store.js";
-import type { GcCandidate, PurgeCandidate, ReclaimCandidate } from "./workspace-gc-store.js";
+import type { GcCandidate, PurgeCandidate } from "./workspace-gc-store.js";
 
 import { type AdmissionThresholds, isCount, isNonnegative } from "./admission-gates.js";
 import { errors } from "./data-plane/result.js";
 import { isText } from "./lease-schema.js";
 import { collectOrphans, collectStaleClaims } from "./workspace-gc-adoption.js";
+import { collectReclaimProofs, collectUnused } from "./workspace-gc-ended.js";
 import { collectInflightMoves } from "./workspace-gc-moves.js";
 import { collectQuarantined, STUCK_RETRIES_PER_PASS } from "./workspace-gc-quarantine.js";
 import {
@@ -22,7 +23,6 @@ import {
   measureForRemoval,
   type Observers,
 } from "./workspace-gc-shared.js";
-import { collectUnused } from "./workspace-gc-unused.js";
 
 export type { WorkspaceGcDiagnostic } from "./workspace-gc-shared.js";
 
@@ -125,32 +125,6 @@ async function collectRetained(
   return sum;
 }
 
-async function proveReclaim(input: Collection, candidate: ReclaimCandidate): Promise<boolean> {
-  const backend = input.resolveBackend(candidate.lease);
-  if (backend?.proveWorkspaceReclaim === undefined) return false;
-  try {
-    await backend.proveWorkspaceReclaim(candidate.id);
-    return true;
-  } catch {
-    input.onDiagnostic?.({ kind: "removal-failed", leaseId: candidate.id });
-    return false;
-  }
-}
-
-async function collectReclaimProofs(input: Collection, total: GcResponse): Promise<GcResponse> {
-  if (!input.reclaimProofs) return total;
-  let after: ReclaimCandidate | undefined;
-  while (!input.signal.aborted) {
-    const candidate = input.store.nextReclaimProof(input.scope, after);
-    if (candidate === undefined) break;
-    after = candidate;
-    if (await proveReclaim(input, candidate)) {
-      input.store.recordReclaimProof(candidate.id, input.scope);
-    }
-  }
-  return total;
-}
-
 function withReclaimProofs(input: Collection): Collection {
   if (!input.reclaimProofs) return input;
   try {
@@ -178,7 +152,8 @@ async function collect(
   const stale = await collectStaleClaims(input, orphans);
   // Before the proofs, which a slot binding that stays would fail.
   await collectUnused(input);
-  return await collectReclaimProofs(input, stale);
+  await collectReclaimProofs(input);
+  return stale;
 }
 
 export async function collectWorkspaces(options: CollectWorkspacesOptions): Promise<GcResponse> {

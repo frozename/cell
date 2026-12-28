@@ -20,7 +20,7 @@ import type { WorkspaceSlotConfig, WorkspaceSlotEntry } from "./types.js";
 
 import { BackendConfigError } from "./backend-config-error.js";
 import { confinedIO } from "./dependency-cache.js";
-import { confinedPath, isSafeId, realPath } from "./validation.js";
+import { confinedPath, isProbeWorkspaceName, isSafeId, realPath } from "./validation.js";
 
 /**
  * A fixed pool of provisioned workspace slot directories. Each slot carries one filesystem
@@ -74,9 +74,11 @@ export interface WorkspaceSlotInternals {
   readonly beforeCommitRename?: () => void | Promise<void>;
 }
 
-/** A slot directory may not be hidden and may not borrow the workspace leaf name. */
+/** A slot directory may not be hidden, borrow the workspace leaf name or look like a probe's workspace. */
 function validSlotName(slot: string): boolean {
-  return isSafeId(slot) && !slot.startsWith(".") && slot !== SLOT_LEAF;
+  return (
+    isSafeId(slot) && !slot.startsWith(".") && slot !== SLOT_LEAF && !isProbeWorkspaceName(slot)
+  );
 }
 
 /** A configured slot before the workspaces root is known; the probe resolves it to a directory. */

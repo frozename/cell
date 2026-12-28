@@ -37,6 +37,10 @@ afterEach(async () => {
 /** Runs the fake, whose inspection always names one workspace; each probe here has its own. */
 async function run(request: CommandRequest): Promise<CommandResult> {
   const result = await runWithDeadline(request);
+  if (request.argv[7] === "--filter" && existsSync(join(state.root, "cut-listing"))) {
+    await Bun.file(join(state.root, "cut-listing")).delete();
+    return { ...result, streamsClosedByBound: true };
+  }
   if (request.argv[5] !== "inspect") return result;
   const inspected = new TextDecoder().decode(result.stdout);
   const workspace = (request.argv[6] ?? "").replace("cell.", "");
@@ -244,6 +248,20 @@ test("a failed listing is logged and repeated by the next probe", async () => {
   expect(await workspaces()).toEqual([]);
 });
 
+// Kills: taking a listing whose output was cut off while it was still open for a complete one.
+test("a listing whose output was cut off is logged and repeated by the next probe", async () => {
+  const id = `p${String(await exitedPid())}-one`;
+  await leave(id);
+  await flag("cut-listing");
+  await engine({ list: "exit 0" });
+  expect(await state.backend.probe()).toMatchObject({ available: true });
+  expect(errors.mock.calls).toEqual([["probe unit sweep failed: Podman container listing failed"]]);
+  await engine();
+  expect(await state.backend.probe()).toMatchObject({ available: true });
+  expect(await units()).toEqual([]);
+  expect(await workspaces()).toEqual([]);
+});
+
 // Kills: probes that go on creating units while the engine removes none.
 test(
   "probes create no more units while several are not proven removed",
@@ -260,6 +278,35 @@ test(
     await engine();
     expect(await state.backend.probe()).toMatchObject({ available: true });
     expect(await units()).toEqual([]);
+    expect(await workspaces()).toEqual([]);
+  },
+  TEST_TIMEOUT_MS,
+);
+
+// Kills: a limit that sees a unit only once its removal has failed, so that probes which overlap
+// create more units than it allows.
+test(
+  "the units of probes that still run count towards the limit",
+  async () => {
+    await engine({
+      create: `: > '${state.root}/entered-'"$7"
+        while [ ! -e '${state.root}/finish' ] && [ -d '${state.root}' ]; do /bin/sleep 0.02; done`,
+    });
+    const running = [1, 2, 3].map(() => state.backend.probe());
+    try {
+      await eventually(() =>
+        [1, 2, 3].every((n) => existsSync(join(state.root, `entered-cell.probe-${own(n)}`))),
+      );
+      expect(await state.backend.probe()).toEqual({
+        available: false,
+        detail: "Podman probe units of earlier probes are not proven removed",
+      });
+      expect(await workspaces()).toHaveLength(3);
+    } finally {
+      await flag("finish");
+      for (const probe of await Promise.all(running)) expect(probe.available).toBe(true);
+    }
+    expect(await state.backend.probe()).toMatchObject({ available: true });
     expect(await workspaces()).toEqual([]);
   },
   TEST_TIMEOUT_MS,

@@ -12,6 +12,7 @@ import type { NodeServiceDependencies } from "./types.js";
 import type { WorkspaceAdoptEvent } from "./workspace-adopt.js";
 
 import { type LeaseContentStore, leaseContentStore } from "../content-lease.js";
+import { defaultUnconfirmedGraceS } from "../control-plane/leases.js";
 import { isCredentialValue } from "../credentials.js";
 import { reserveSupplied } from "../data-plane/body-budget.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
@@ -44,6 +45,8 @@ export function backendServesKind(backend: IsolationBackend, kind: SandboxKind):
   return backend.offersGitImport?.(kind) === true;
 }
 
+const longestTimerMs = 2 ** 31 - 1;
+
 type Termination = Parameters<ControlUnits["terminate"]>[1];
 type Stopped = Awaited<ReturnType<ControlUnits["terminate"]>>;
 type Entry = { runtime: LeaseRuntime; retire?: string; content?: LeaseContentStore };
@@ -56,6 +59,17 @@ export function resolveLeaseBackend(
 ): IsolationBackend | undefined {
   const { admission } = lease;
   return admission === undefined ? undefined : deps.resolveBackend(admission.flavour, lease.class);
+}
+
+/**
+ * How long a starting lease may wait to have a retained workspace inspected. Its grant is not bound
+ * to its exec verbs yet and is released at `unconfirmedGraceS`; reuse saves a transfer at most, so
+ * three quarters of that time are left to start with a fresh workspace instead.
+ */
+function reuseWaitMs({
+  unconfirmedGraceS = defaultUnconfirmedGraceS,
+}: NodeServiceDependencies): number {
+  return Math.min(unconfirmedGraceS * 250, longestTimerMs);
 }
 
 export class RuntimeRegistry {
@@ -121,7 +135,10 @@ export class RuntimeRegistry {
       : "none";
   }
 
-  /** Runs `provision` with a signal that aborts when the lease ends before it has a runtime. */
+  /**
+   * Runs `provision` with the signal that ends its wait for an inspection: when the lease ends
+   * before it has a runtime, when the service closes, or once the lease has waited long enough.
+   */
   private async provision<T>(
     leaseId: string,
     provision: (signal: AbortSignal) => Promise<T>,
@@ -129,7 +146,8 @@ export class RuntimeRegistry {
     const ending = new AbortController();
     this.provisioning.set(leaseId, ending);
     try {
-      return await provision(AbortSignal.any([ending.signal, this.closing.signal]));
+      const patience = AbortSignal.timeout(reuseWaitMs(this.deps));
+      return await provision(AbortSignal.any([ending.signal, this.closing.signal, patience]));
     } finally {
       this.provisioning.delete(leaseId);
     }

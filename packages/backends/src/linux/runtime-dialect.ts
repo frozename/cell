@@ -30,7 +30,6 @@ export type UnitStep =
   | "remove"
   | "probe-create"
   | "probe-create-volumes"
-  | "probe-volume-removal"
   | "probe-start";
 
 /** What the backend probe observed of a unit it created, for the dialect that created it to judge. */

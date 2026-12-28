@@ -217,6 +217,15 @@ test("legacy probe-prefixed lease IDs keep their lookup and teardown name", () =
   expect(safeLeaseName("probe-smoke")).toBe("cell-probe-smoke");
 });
 
+// Kills: a lease whose workspace has the name of an ended process's probe workspace, which the next
+// probe removes; or refusing an id that only resembles one.
+test("a lease ID can not name the workspace of a probe", () => {
+  for (const id of ["probe-p1-x", "probe-p4294967295-a_B"])
+    expect(() => safeLeaseName(id)).toThrow("invalid lease id");
+  for (const id of ["probe-p", "probe-p1", "probe-p0-x", "probe-pa-x", "my-probe-p1-x", "p1-x"])
+    expect(safeLeaseName(id)).toBe(`cell-${id}`);
+});
+
 // Kills: treating a legitimate empty inventory as an error.
 test("an explicit empty Podman inventory proves no containers remain", async () => {
   await withInventory("printf '[]'", async (list) => {

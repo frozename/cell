@@ -90,6 +90,21 @@ test("renew at the exclusive deadline expires and terminates the unit", async ()
   expect(data(await f.plane.list(f.auth({})))).toMatchObject([{ state: "expired" }]);
 });
 
+// Kills: an ending call that throws keeping the unit from being stopped, or the lease from being
+// cleaned, until a sweep.
+test("a unit is terminated although the call that announces its end throws", async () => {
+  await using f = setup(({ deps }) => {
+    deps.units.ending = (): void => {
+      throw new Error("the embedder's call failed");
+    };
+  });
+  const { leaseId } = await acquire(f);
+  expect(data(await f.plane.release(f.auth({ leaseId })))).toEqual({ released: true });
+  expect(f.terminated).toEqual([[leaseId, "released"]]);
+  await f.plane.sweep();
+  expect(f.terminated).toHaveLength(1);
+});
+
 // Kills: synthesizing a renderable grant for an old row missing a snapshot.
 test("list omits legacy leases without a grant snapshot", async () => {
   using db = temporaryDatabase();

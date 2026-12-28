@@ -114,14 +114,21 @@ const MARK_RECLAIM_PROVEN = `INSERT INTO workspace_reclaim_proof (leaseId, atS) 
   ON CONFLICT (leaseId) DO NOTHING`;
 
 /**
+ * The ended leases a backend is asked about in passes: those that never came to own a workspace, and
+ * those whose terminal tree outcome still lacks a durable all-slot artifact proof.
+ */
+const ASKED_SETS = { unused: UNUSED, unproven: RECLAIM_PROOF } as const;
+export type AskedSet = keyof typeof ASKED_SETS;
+
+/**
  * Failed purge passes of one step. The measurement that reaches the cap gives up on the size and
  * the tree is removed uncredited; the removal that reaches it parks the row as stuck.
  */
 export const PURGE_ATTEMPT_CAP = 5;
 /** A parked row is retried at most once per this many seconds. */
 export const STUCK_RETRY_S = 86_400;
-/** The leases one pass asks a backend about; the next pass goes on behind them. */
-export const UNUSED_PER_PASS = 256;
+/** The leases one pass asks a backend about in one question; the next pass goes on behind them. */
+export const LEASES_PER_PASS = 256;
 const PURGE_BACKOFF_S = 60;
 const PURGE_BACKOFF_MAX_S = 3600;
 
@@ -161,8 +168,11 @@ function endedAt(row: Record<string, unknown>): number {
 export class WorkspaceGcStore {
   private readonly db: Database;
   private readonly clock: () => number;
-  /** Where the next pass over unused leases goes on, for each client scope it is not at the start of. */
-  private readonly unusedAfter = new Map<string | null, Position>();
+  /** Where the next pass goes on, for each question and client scope it is not at the start of. */
+  private readonly askedUpTo = {
+    unused: new Map<string | null, Position>(),
+    unproven: new Map<string | null, Position>(),
+  };
 
   constructor(db: Database, clock: () => number) {
     this.db = db;
@@ -178,27 +188,23 @@ export class WorkspaceGcStore {
     this.db.run(CREATE_RECLAIM_PROOF_TABLE);
   }
 
-  /** The next lease whose terminal tree outcome still lacks a durable all-slot artifact proof. */
-  nextReclaimProof(scope: GcScope, after: Position | undefined): ReclaimCandidate | undefined {
-    return this.candidates(RECLAIM_PROOF, scope, after, 1)[0];
-  }
-
   /**
-   * The ended leases that never came to own a workspace, for one pass; a read, never a receipt. A
-   * pass starts behind the last lease `unusedAsked` recorded and at the first one once none is left
-   * there, so leases that stay in this set keep no other from its turn.
+   * The ended leases of one pass over a set; a read, never a receipt. A pass starts behind the last
+   * lease `asked` recorded and at the first one once none is left there, so leases that stay in the
+   * set keep no other from its turn.
    */
-  unusedPage(scope: GcScope): ReclaimCandidate[] {
-    const after = this.unusedAfter.get(scope.client);
-    const page = this.candidates(UNUSED, scope, after, UNUSED_PER_PASS);
+  page(set: AskedSet, scope: GcScope): ReclaimCandidate[] {
+    const eligible = ASKED_SETS[set];
+    const after = this.askedUpTo[set].get(scope.client);
+    const page = this.candidates(eligible, scope, after);
     if (page.length > 0 || after === undefined) return page;
-    return this.candidates(UNUSED, scope, undefined, UNUSED_PER_PASS);
+    return this.candidates(eligible, scope, undefined);
   }
 
   /** Has the next pass go on behind this lease, or start again at the first one. */
-  unusedAsked(scope: GcScope, last: Position | undefined): void {
-    if (last === undefined) this.unusedAfter.delete(scope.client);
-    else this.unusedAfter.set(scope.client, { endedAtS: last.endedAtS, id: last.id });
+  asked(set: AskedSet, scope: GcScope, last: Position | undefined): void {
+    if (last === undefined) this.askedUpTo[set].delete(scope.client);
+    else this.askedUpTo[set].set(scope.client, { endedAtS: last.endedAtS, id: last.id });
   }
 
   /** Nothing is left for the lease, so later passes need not ask the backend again. */
@@ -218,7 +224,6 @@ export class WorkspaceGcStore {
     eligible: string,
     scope: GcScope,
     after: Position | undefined,
-    limit: number,
   ): ReclaimCandidate[] {
     return this.db
       .query<Record<string, unknown>, Params>(
@@ -226,7 +231,7 @@ export class WorkspaceGcStore {
           AND (l.endedAtS, l.id) > ($end, $after)
         ORDER BY l.endedAtS, l.id LIMIT $limit`,
       )
-      .all({ ...scope, now: this.clock(), ...cursor(after), limit })
+      .all({ ...scope, now: this.clock(), ...cursor(after), limit: LEASES_PER_PASS })
       .map((row) => {
         const lease = parseLease(row);
         return { id: lease.id, endedAtS: endedAt(row), lease };

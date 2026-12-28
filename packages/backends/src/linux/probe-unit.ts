@@ -8,7 +8,14 @@ import { confinedIO } from "./dependency-cache.js";
 import { hostProcessAlive } from "./exec-env-file.js";
 import { removeSandboxTmpfsVolumes } from "./tmpfs-volumes.js";
 import { UnitCreation } from "./unit-creation.js";
-import { makeWorkspaceDirectory, PROBE_UNIT_PREFIX, probeUnitName, text } from "./validation.js";
+import {
+  makeWorkspaceDirectory,
+  OWNED_PROBE_ID,
+  PROBE_UNIT_PREFIX,
+  PROBE_WORKSPACE_PREFIX,
+  probeUnitName,
+  text,
+} from "./validation.js";
 
 export interface ProbeUnitOptions {
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
@@ -19,11 +26,8 @@ export interface ProbeUnitOptions {
   readonly removeProbeWorkspace: (path: string) => Promise<RemovalResult>;
 }
 
-const WORKSPACE_PREFIX = "probe-";
-/** The id records the creating host process, so a sweep can tell owners apart. */
-const OWNED_ID = /^p([1-9][0-9]{0,9})-[A-Za-z0-9_-]+$/u;
-/** Units not proven removed, after which this process creates no more until one is. */
-const UNPROVEN_LIMIT = 3;
+/** Units of one backend, in use or not proven removed, after which it creates no more. */
+const UNIT_LIMIT = 3;
 
 /** The ids this process, whichever backend of it, uses and has not yet seen gone. */
 const claimed = new Set<string>();
@@ -32,7 +36,7 @@ type Owner = "this-process" | "other-process" | "none" | "unknown";
 
 function owner(id: string): Owner {
   if (claimed.has(id)) return "this-process";
-  const pid = Number(OWNED_ID.exec(id)?.[1]);
+  const pid = Number(OWNED_PROBE_ID.exec(id)?.[1]);
   if (Number.isNaN(pid)) return "unknown";
   return pid !== process.pid && hostProcessAlive(pid) ? "other-process" : "none";
 }
@@ -59,7 +63,7 @@ export class ProbeUnit {
     this.options = options;
     this.id = id;
     this.name = probeUnitName(id);
-    this.workspace = join(options.workspaceRoot, WORKSPACE_PREFIX + id);
+    this.workspace = join(options.workspaceRoot, PROBE_WORKSPACE_PREFIX + id);
     this.container = container;
   }
 
@@ -130,7 +134,10 @@ export class ProbeUnit {
 /** The probe units of one backend that are still to be removed, whoever created them. */
 export class ProbeUnits {
   private readonly options: ProbeUnitOptions;
-  /** Units of this process whose removal is not proven; each keeps its claim until it is. */
+  /** Units from their creation until they are proven gone, and how many are being created. */
+  private readonly held = new Set<ProbeUnit>();
+  private opening = 0;
+  /** The held units whose removal failed; each keeps its claim until that is proven. */
   private readonly unproven = new Set<ProbeUnit>();
   private swept = false;
   private sweeping: Promise<void> | undefined;
@@ -139,18 +146,27 @@ export class ProbeUnits {
     this.options = options;
   }
 
-  /** Claims a new unit. Refuses while several of this process are not proven removed. */
+  /** Claims a new unit. Refuses while several are not proven removed, those in use included. */
   async open(probeId: string): Promise<ProbeUnit> {
-    if (this.unproven.size >= UNPROVEN_LIMIT)
+    if (this.opening + this.held.size >= UNIT_LIMIT)
       throw new Error("Podman probe units of earlier probes are not proven removed");
-    return await ProbeUnit.open(this.options, probeId);
+    this.opening += 1;
+    try {
+      const unit = await ProbeUnit.open(this.options, probeId);
+      this.held.add(unit);
+      return unit;
+    } finally {
+      this.opening -= 1;
+    }
   }
 
   /** Removes a unit, and keeps it for the next `reclaim` when that is not proven. */
   async discard(unit: ProbeUnit): Promise<Error | undefined> {
     const left = await unit.remove();
-    if (left === undefined) this.unproven.delete(unit);
-    else if (!this.unproven.has(unit)) {
+    if (left === undefined) {
+      this.held.delete(unit);
+      this.unproven.delete(unit);
+    } else if (!this.unproven.has(unit)) {
       this.unproven.add(unit);
       console.error(`probe unit not proven removed: ${unit.name}: ${left.message}`);
     }
@@ -195,7 +211,12 @@ export class ProbeUnits {
         outputMaxBytes: 1_048_576,
       }),
     );
-    if (listed.code !== 0 || listed.timedOut || listed.outputLimitReached)
+    if (
+      listed.code !== 0 ||
+      listed.timedOut ||
+      listed.outputLimitReached ||
+      listed.streamsClosedByBound
+    )
       throw new Error("Podman container listing failed");
     const entries = await confinedIO<Promise<string[]>, []>(
       dirname(workspaceRoot),
@@ -206,7 +227,7 @@ export class ProbeUnits {
       names.filter((name) => name.startsWith(prefix)).map((name) => name.slice(prefix.length));
     return new Set([
       ...ids(text(listed.stdout).split(/\r?\n/u), PROBE_UNIT_PREFIX),
-      ...ids(entries, WORKSPACE_PREFIX),
+      ...ids(entries, PROBE_WORKSPACE_PREFIX),
     ]);
   }
 }

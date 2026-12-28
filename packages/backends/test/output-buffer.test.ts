@@ -301,17 +301,18 @@ test.each(["stdout", "stderr"])(
 
 // Kills: copying the output in one step, or keeping finished outputs from being collected. The wait
 // is bounded as above. When the runtime collects a finished output is its own choice, later where the
-// marker's filter also allocates, so each bound leaves room for some.
+// marker's filter also allocates, so a few are held at once and how many varies from run to run. That
+// number does not grow with the collections: over this many, outputs that pile up pass each bound.
 test.each([
-  ["stdout", 2.5],
-  ["stderr", 4.5],
+  ["stdout", 4.5],
+  ["stderr", 6.5],
 ])(
   "collecting a command's %s at the largest limit repeatedly leaves the event loop free and grows by less than %d outputs",
   async (stream, outputs) => {
     const bytes = 528 * MIB;
-    const { grownBytes, leastGapMs, stepMs } = await collections(bytes, bytes, 9, stream);
+    const { grownBytes, leastGapMs, stepMs } = await collections(bytes, bytes, 27, stream);
     expect(leastGapMs).toBeLessThan(stepMs / 3);
     expect(grownBytes).toBeLessThan(outputs * bytes);
   },
-  60_000,
+  120_000,
 );

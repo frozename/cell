@@ -176,6 +176,23 @@ test("the revalidation of a retained workspace waits, and an ended lease leaves 
   expect(f.controls.adoptions.map(([, adopter]) => adopter)).toEqual([grant.leaseId]);
 });
 
+// Kills: an acquire that waits for an inspection until its grant, which nothing has bound yet, is due
+// for release; or that takes the retained workspace it gave up for suspect.
+test("an acquire stops waiting for an inspection in time to start with a fresh workspace", async () => {
+  await using f = await reuseService("on", (deps) => ({ ...bounded(deps), unconfirmedGraceS: 2 }));
+  const { donorId, planned, holding, revalidated } = await donorAndHeldPlan(f);
+  const started = performance.now();
+  const grant = await lease(f.service, f, shared());
+  expect(performance.now() - started).toBeLessThan(1500);
+  expect(revalidated()).toBe(0);
+  expect(f.events.at(-1)).toMatchObject({ outcome: "fallback-fresh", donorId });
+  expect(leaseRow(f.path, donorId)).toMatchObject({ tainted: null, movedTo: null });
+  await f.service.control.sweep();
+  expect(activeLeases(f.path)).toContain(grant.leaseId);
+  holding.letGo();
+  expect((await planned).sshExit).toBe(0);
+});
+
 // Kills: a closing service that waits for the inspection a starting lease is queued behind.
 test("closing the service ends the waits of leases that are starting", async () => {
   await using f = await reuseService("on", bounded);

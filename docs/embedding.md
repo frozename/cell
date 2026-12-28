@@ -122,18 +122,24 @@ The node reads a header line in two steps, neither of which yields the event loo
 the bounds and the names of the whole line in one pass, decodes it and parses its JSON, before the
 token is verified. The second, after the token is verified and the input has ended, decodes and
 parses it again and checks the form of the arguments. The time of each step grows with the length of
-the line and its number of values, for any content: allow about a tenth of a second for a line of
-16 MiB. For a `sync-plan` both steps cover the whole manifest as JSON.
+the line, its number of values and its number of distinct names. In local measurements a step took
+about a tenth of a second for a line of 16 MiB of a few distinct names, and up to about a quarter of
+a second for one of 660,000 distinct names. For a `sync-plan` both steps cover the whole manifest as
+JSON.
 
-The steps of lines over 64 KiB take turns, across all clients: one runs in each turn of the event
-loop, in the order the lines became ready, so other work runs between them. A shorter line waits for
-none of them. Validating a manifest and planning, and checking the arguments, environment and stdin
+The steps of lines over 64 KiB take turns: one runs in each turn of the event loop, so other work
+runs between them. The turns are shared by all clients in order of arrival, not dealt out per client,
+so a long line waits for the step of each one that was ready before it, whichever client sent that.
+What one client can have waiting is bounded by its `headerBudgetPerClientBytes`. A shorter line waits
+for none of them. Validating a manifest and planning, and checking the arguments, environment and stdin
 of a command for credential content, come after these steps and yield as they go. They stop at the
 next yield once the lease has ended.
 
 Inspections of workspaces are bounded as well, because each holds up to 32 MiB of rows and what is
 parsed from them: `maxInspections` (default 8) for the node and `maxInspectionsPerClient` (default 4)
 for one client. An inspection past either waits its turn, until its lease ends; it is not refused.
+An acquire that could reuse a retained workspace waits for at most a quarter of `unconfirmedGraceS`
+and then starts with a fresh one.
 
 The transport must bound what the node cannot see:
 
