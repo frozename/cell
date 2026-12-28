@@ -1,4 +1,4 @@
-import { scheduleDeadline, systemClock } from "@cell/executor";
+import { scheduleDeadline, systemClock, WorkPacer } from "@cell/executor";
 import { isAbsolute } from "node:path";
 
 import { helperTimingsActive, timedHelperSpawn } from "./helper-timing.js";
@@ -406,6 +406,10 @@ function enqueueCapped(
   cap: number,
   closeOutputs: () => void,
 ): void {
+  if (budget.closed) {
+    releaseChunk(payload);
+    return;
+  }
   const remaining = Math.max(cap - budget.count, 0);
   const accepted = payload.subarray(0, remaining);
   budget.count += accepted.byteLength;
@@ -491,13 +495,26 @@ function failOutputs(error: unknown, state: OutputState): void {
   for (const reader of state.readers) void reader.cancel().catch(() => undefined);
 }
 
+type ReadOutput = (
+  index: 0 | 1,
+  controller: ReadableStreamDefaultController<Uint8Array>,
+) => Promise<number>;
+
+async function drainOutput(index: 0 | 1, state: OutputState, read: ReadOutput): Promise<void> {
+  await state.inFlight[index];
+  // No consumer paces these reads, and a client may write faster than they are dropped.
+  const pacer = new WorkPacer(() => undefined);
+  while (state.ended[index] !== true) {
+    const controller = state.controllers[index];
+    if (controller === undefined) return;
+    await pacer.spend(await read(index, controller));
+  }
+}
+
 function outputStream(
   index: 0 | 1,
   state: OutputState,
-  readOutput: (
-    index: 0 | 1,
-    controller: ReadableStreamDefaultController<Uint8Array>,
-  ) => Promise<void>,
+  readOutput: ReadOutput,
   closeOutputs: () => void,
 ): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>(
@@ -507,7 +524,7 @@ function outputStream(
       },
       pull(controller): Promise<void> | undefined {
         if (state.budget.closed || state.pumping) return undefined;
-        const task = readOutput(index, controller);
+        const task = readOutput(index, controller).then(() => undefined);
         state.inFlight[index] = task;
         return task;
       },
@@ -555,14 +572,7 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
     }
     state.pumping = true;
     drainTask = Promise.all(
-      ([0, 1] as const).map(async (index): Promise<void> => {
-        await state.inFlight[index];
-        while (ended[index] !== true) {
-          const controller = controllers[index];
-          if (controller === undefined) return;
-          await readOutput(index, controller);
-        }
-      }),
+      ([0, 1] as const).map((index) => drainOutput(index, state, readOutput)),
     ).then(() => undefined);
     await drainTask;
   };
@@ -589,31 +599,35 @@ export function streamPodmanProcess(request: StreamCommandRequest): StreamingCom
     }
     closedOutputs[index] = true;
   };
+  /** Settles with the number of bytes read. */
   const readOutput = async (
     index: 0 | 1,
     controller: ReadableStreamDefaultController<Uint8Array>,
-  ): Promise<void> => {
+  ): Promise<number> => {
+    let received = 0;
     try {
       let payload: Uint8Array;
       // The metrics tail can withhold a whole read, and a stream is not pulled again for a pull that
       // delivered nothing, so one pull reads until there are bytes to deliver or the output ends.
+      // Once the outputs are closed nothing is delivered, and each read returns to be paced.
       do {
         const result = await readers[index].read();
         if (result.done) {
           finishOutput(index, controller);
-          return;
+          return received;
         }
+        received += result.value.byteLength;
         payload = index === 1 ? metrics.push(result.value) : result.value;
         if (payload !== result.value) releaseChunk(result.value);
-      } while (payload.byteLength === 0);
-      if (budget.closed) releaseChunk(payload);
-      else enqueueCapped(controller, payload, budget, cap, closeOutputs);
+      } while (payload.byteLength === 0 && !budget.closed);
+      enqueueCapped(controller, payload, budget, cap, closeOutputs);
     } catch (error) {
       ended[index] = true;
       streamProgress.finish(index);
       if (!budget.closed) controller.error(error);
       closeOutputs();
     }
+    return received;
   };
   const flushTail = (): void => {
     const controller = controllers[1];

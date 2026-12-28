@@ -1,12 +1,17 @@
-import { setImmediate } from "node:timers/promises";
-
 import type { ExecClock, ExecOptions, IsolationChild } from "./types.js";
 
+import { WorkPacer } from "../workspace/work-pacer.js";
+import { OutputBatch } from "./output-batch.js";
+
 const DRAIN_MS = 100;
+
+type Channel = "stdout" | "stderr";
+
 export class ExecOutput {
   private readonly options: ExecOptions;
   private readonly failed = Promise.withResolvers<undefined>();
   private readonly cancelReads: (() => void)[] = [];
+  private readonly batches: Readonly<Record<Channel, OutputBatch>>;
   private draining = Promise.resolve();
   private remaining: number;
   private sealed = false;
@@ -15,6 +20,21 @@ export class ExecOutput {
   constructor(options: ExecOptions) {
     this.options = options;
     this.remaining = options.args.outputMaxBytes;
+    const batch = (channel: Channel): OutputBatch =>
+      new OutputBatch(
+        (bytes) => {
+          options[channel](bytes);
+        },
+        () => {
+          this.fail();
+        },
+      );
+    this.batches = { stdout: batch("stdout"), stderr: batch("stderr") };
+  }
+
+  private fail(): void {
+    this.broken = true;
+    this.failed.resolve(undefined);
   }
 
   get failure(): Promise<void> {
@@ -33,38 +53,35 @@ export class ExecOutput {
     ]).then(() => undefined);
   }
 
-  private forward(bytes: Uint8Array, channel: "stdout" | "stderr"): void {
+  private forward(bytes: Uint8Array, channel: Channel): void {
+    // The cap is shared in order of arrival, whenever the bytes are then passed on.
     const count = Math.min(bytes.length, this.remaining);
     this.remaining -= count;
     if (channel === "stderr" && count < bytes.length) {
-      this.options.stderr(bytes.subarray(0, count), bytes.subarray(count));
+      this.batches.stderr.flush();
+      if (!this.batches.stderr.isClosed)
+        this.options.stderr(bytes.subarray(0, count), bytes.subarray(count));
     } else if (count > 0) {
-      this.options[channel](bytes.subarray(0, count));
+      this.batches[channel].push(bytes.subarray(0, count));
     }
   }
 
-  private async read(
-    stream: ReadableStream<Uint8Array>,
-    channel: "stdout" | "stderr",
-  ): Promise<void> {
+  private async read(stream: ReadableStream<Uint8Array>, channel: Channel): Promise<void> {
+    // An always-readable pipe must not monopolize the event loop past a deadline.
+    const pacer = new WorkPacer(() => undefined);
     try {
       const reader = stream.getReader();
       this.cancelReads.push(() => {
         void reader.cancel().catch(() => undefined);
       });
-      let chunks = 0;
       for (let item = await reader.read(); !item.done && !this.sealed; item = await reader.read()) {
         this.forward(item.value, channel);
-        chunks += 1;
-        if (chunks % 32 === 0) {
-          // An always-readable pipe must not monopolize the event loop past a deadline.
-          await setImmediate();
-        }
+        await pacer.spend(item.value.byteLength);
       }
     } catch {
-      this.broken = true;
-      this.failed.resolve(undefined);
+      this.fail();
     }
+    this.batches[channel].close();
   }
 
   async drain(clock: ExecClock): Promise<boolean> {
@@ -74,6 +91,8 @@ export class ExecOutput {
     });
     await Promise.race([this.draining, expired.promise]);
     cancel();
+    this.batches.stdout.close();
+    this.batches.stderr.close();
     this.sealed = true;
     // Some backends cannot guarantee that cancelling a read settles the underlying pipe.
     for (const stop of this.cancelReads) {
