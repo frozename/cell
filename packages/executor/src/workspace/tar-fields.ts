@@ -1,3 +1,5 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "./work-pacer.js";
 
 import { maxTimestampLength, paxMilliseconds } from "./mtime.js";
@@ -96,8 +98,8 @@ const xattrPrefixes = ["LIBARCHIVE.xattr.", "SCHILY.xattr."];
 
 function readPaxRecord(
   record: Uint8Array,
-  seen: Set<string>,
-  overrides: Map<string, string>,
+  seen: KeyedSet<string>,
+  overrides: KeyedMap<string, string>,
 ): void {
   const equals = record.indexOf(61);
   if (equals <= 0) rejectMalformedTar();
@@ -115,9 +117,12 @@ function readPaxRecord(
   if (limit !== undefined) overrides.set(key, value);
 }
 
-export async function pax(bytes: Uint8Array, pacer: WorkPacer): Promise<Map<string, string>> {
-  const overrides = new Map<string, string>();
-  const seen = new Set<string>();
+export async function pax(
+  bytes: Uint8Array,
+  pacer: WorkPacer,
+): Promise<ReadonlyMap<string, string>> {
+  const overrides = new KeyedMap<string, string>();
+  const seen = new KeyedSet<string>();
   let offset = 0;
   while (offset < bytes.length) {
     let space = offset;

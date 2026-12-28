@@ -1,3 +1,5 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "../workspace/work-pacer.js";
 
 import { validatePatchHeaders } from "./patch-headers.js";
@@ -33,9 +35,9 @@ export async function readPatchMap(
   registryKeys: ReadonlySet<string>,
   maxEntries: number,
   pacer: WorkPacer,
-): Promise<Map<string, string>> {
+): Promise<ReadonlyMap<string, string>> {
   if (!isPatchMap(value)) throw new PrepareInputError("Invalid patched dependencies map");
-  const result = new Map<string, string>();
+  const result = new KeyedMap<string, string>();
   if (value === undefined) return result;
   if (value.size > maxEntries) throw new PrepareInputError("Too many patched dependencies");
   for (const [key, path] of objectEntries(value)) {
@@ -65,7 +67,7 @@ async function readPatchFiles(
   limits: PatchLimits,
   pacer: WorkPacer,
 ): Promise<ReadonlyMap<string, Uint8Array>> {
-  const files = new Map<string, Uint8Array>();
+  const files = new KeyedMap<string, Uint8Array>();
   let total = 0;
   for (const { path, bytes } of patches) {
     if (!wanted.has(path) || files.has(path)) throw new PrepareInputError("Unexpected patch file");
@@ -94,7 +96,7 @@ export async function validatePatches(
   const entries = [...root];
   if (root.size !== lock.size || entries.some(([key, path]) => lock.get(key) !== path))
     throw new PrepareInputError("Manifest and lockfile patch maps do not match");
-  const files = await readPatchFiles(patches, new Set(root.values()), limits, pacer);
+  const files = await readPatchFiles(patches, new KeyedSet(root.values()), limits, pacer);
   return entries.map(([key, path]) => {
     const bytes = files.get(path);
     if (bytes === undefined) throw new PrepareInputError("Patch file is missing");

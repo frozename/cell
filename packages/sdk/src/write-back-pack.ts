@@ -1,4 +1,5 @@
 import { MAX_TRANSFER_BYTES } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 import { createHash } from "node:crypto";
 import { deflateSync, inflateSync } from "node:zlib";
 
@@ -129,7 +130,7 @@ function packEntry(reader: Reader, hashBytes: number): PackEntry {
 }
 
 class Expansion {
-  readonly baseSizes = new Map<string, number>();
+  readonly baseSizes = new KeyedMap<string, number>();
   private readonly budget: WriteBackBudget;
   /** Where every entry so far starts, in order, and its delta depth. */
   private readonly offsets: Uint32Array;

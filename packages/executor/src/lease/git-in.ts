@@ -1,5 +1,6 @@
 import type { DataPlaneError, ManifestEntry, SandboxKind } from "@cell/contract";
 
+import { KeyedMap } from "@cell/contract/untrusted";
 import { createHash } from "node:crypto";
 
 import type { GitImportEntry } from "../exec/types.js";
@@ -53,7 +54,7 @@ export async function gitWorkspace(
   readonly archive: ReadonlyMap<string, ArchiveEntry>;
 }> {
   const manifest: ManifestEntry[] = [];
-  const archive = new Map<string, ArchiveEntry>();
+  const archive = new KeyedMap<string, ArchiveEntry>();
   const empty = new Uint8Array(0);
   const pacer = new WorkPacer(check);
   for (const entry of entries) {
@@ -81,4 +82,19 @@ export async function gitWorkspace(
     }
   }
   return { manifest, archive };
+}
+
+/** The archive entry of each needed path that has one, in the order of `need`. */
+export async function neededEntries(
+  need: readonly string[],
+  archive: ReadonlyMap<string, ArchiveEntry>,
+  pacer: WorkPacer,
+): Promise<ArchiveEntry[]> {
+  const entries: ArchiveEntry[] = [];
+  for (const path of need) {
+    const entry = archive.get(path);
+    if (entry !== undefined) entries.push(entry);
+    await pacer.spend(0);
+  }
+  return entries;
 }

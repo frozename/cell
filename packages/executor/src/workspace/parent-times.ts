@@ -1,5 +1,7 @@
 import type { ManifestEntry } from "@cell/contract";
 
+import { KeyedMap } from "@cell/contract/untrusted";
+
 import type { ArchiveEntry } from "./sync-types.js";
 import type { WorkPacer } from "./work-pacer.js";
 
@@ -13,6 +15,14 @@ function parentOf(path: string): string | undefined {
 
 export function paxTime(milliseconds: number): string {
   return `${String(Math.trunc(milliseconds / 1000))}.${String(milliseconds % 1000).padStart(3, "0")}`;
+}
+
+function* changedPaths(
+  installed: ReadonlyMap<string, ArchiveEntry>,
+  removed: readonly string[],
+): Generator<string, void, undefined> {
+  yield* installed.keys();
+  yield* removed;
 }
 
 /**
@@ -33,13 +43,13 @@ export async function installOrder(
   pacer: WorkPacer,
 ): Promise<ArchiveEntry[]> {
   const planned = await entriesByPath(manifest, pacer);
-  const installed = new Map<string, ArchiveEntry>();
+  const installed = new KeyedMap<string, ArchiveEntry>();
   for (const entry of [...archived, ...supplied]) {
     installed.set(entry.path, entry);
     await pacer.spend(0);
   }
-  const parents = new Map<string, ArchiveEntry>();
-  for (const path of [...installed.keys(), ...removed]) {
+  const parents = new KeyedMap<string, ArchiveEntry>();
+  for (const path of changedPaths(installed, removed)) {
     await pacer.spend(0);
     const parent = parentOf(path);
     if (parent === undefined || installed.has(parent) || parents.has(parent)) continue;
@@ -56,7 +66,10 @@ export async function installOrder(
     });
   }
   if (parents.size === 0 && supplied.length === 0) return [...archived];
-  for (const [path, entry] of parents) installed.set(path, entry);
+  for (const [path, entry] of parents) {
+    installed.set(path, entry);
+    await pacer.spend(0);
+  }
   const ordered: ArchiveEntry[] = [];
   for (const path of await inByteOrder(installed.keys(), pacer)) {
     const entry = installed.get(path);

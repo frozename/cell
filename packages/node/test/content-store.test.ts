@@ -28,7 +28,7 @@ test("FindMissing treats a held digest with another size as missing", async () =
   await f.store.upload("client-a", "check", alpha, alpha.data);
   const claim = { sha256: alpha.sha256, size: alpha.size + 1 };
   expect(f.store.findMissing("client-a", "check", [claim])).toEqual([claim]);
-  expect(f.store.pin("client-a", "check", [claim], { holder: "h", scope: "s" })).toEqual(new Set());
+  expect([...f.store.pin("client-a", "check", [claim], { holder: "h", scope: "s" })]).toEqual([]);
 });
 
 // Kills: accepting a digest in another algorithm, case or length instead of refusing it.
@@ -106,7 +106,7 @@ test("reading another client's digest is refused exactly like an absent one", as
   expect(
     await refusal(f.store.materialize("client-a", "check", alpha.sha256, target)),
   ).toMatchObject({ code: "not-found" });
-  expect(f.store.pin("client-a", "check", [alpha], { holder: "h", scope: "s" })).toEqual(new Set());
+  expect([...f.store.pin("client-a", "check", [alpha], { holder: "h", scope: "s" })]).toEqual([]);
 });
 
 // Kills: FindMissing consulting a shared index, which would tell one client what another holds.
@@ -158,12 +158,12 @@ test("a stored blob whose file is gone is dropped, and the next plan asks for it
     force: true,
   });
   const holder = { holder: "h", scope: "s" };
-  expect(f.store.pin("client-a", "check", [alpha], holder)).toEqual(new Set([alpha.sha256]));
+  expect([...f.store.pin("client-a", "check", [alpha], holder)]).toEqual([alpha.sha256]);
   expect(await refusal(f.store.read("client-a", "check", alpha.sha256))).toMatchObject({
     code: "corrupt",
   });
   f.store.release("client-a", "check", "h");
-  expect(f.store.pin("client-a", "check", [alpha], holder)).toEqual(new Set());
+  expect([...f.store.pin("client-a", "check", [alpha], holder)]).toEqual([]);
   expect(f.store.findMissing("client-a", "check", [alpha])).toHaveLength(1);
   expect(await f.store.upload("client-a", "check", alpha, alpha.data)).toBe("stored");
   expect(await f.store.read("client-a", "check", alpha.sha256)).toEqual(alpha.data);

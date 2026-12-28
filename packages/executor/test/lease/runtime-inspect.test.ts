@@ -107,7 +107,7 @@ test("inspection holds exclusive access and lease errors win", async () => {
         execId: "exec",
         argv: ["tool"],
         cwd: ".",
-        env: {},
+        env: [],
         stdin: null,
         timeoutS: 1,
         outputMaxBytes: 100,

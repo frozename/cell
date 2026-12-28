@@ -5,7 +5,7 @@ import { LeaseRuntime } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import { FakeBackend } from "../exec/fakes.js";
-import { turnsDuring } from "../workspace/turns.js";
+import { largestStep, turnsDuring } from "../workspace/turns.js";
 
 const manifest = Array.from({ length: 2000 }, (_, index): ManifestEntry => {
   return { path: `d${String(index)}`, type: "directory", size: 0, mtime: 0, mode: 0o755 };
@@ -14,7 +14,9 @@ const retained = manifest.map(({ path }): InspectedEntry => {
   return { path: `${path}x`, type: "directory", mtimeNs: 0n, mode: 0o755 };
 });
 
-async function started(): Promise<LeaseRuntime> {
+async function started(
+  inspect: () => Promise<readonly InspectedEntry[]> = () => Promise.resolve(retained),
+): Promise<LeaseRuntime> {
   const fake = new FakeBackend();
   const state: LeaseState = { state: "active", expiresAt: 1000 };
   let id = 0;
@@ -28,7 +30,7 @@ async function started(): Promise<LeaseRuntime> {
           kill: fake.unit.kill.bind(fake.unit),
           cleanup: () => Promise.resolve(),
           workspaceApplier: {
-            inspect: () => Promise.resolve(retained),
+            inspect,
             removeEntries: () => Promise.resolve(),
             installEntries: () => Promise.resolve(),
           },
@@ -56,7 +58,7 @@ const exec = {
     execId: "exec",
     argv: ["tool"] as [string],
     cwd: ".",
-    env: {},
+    env: [],
     stdin: null,
     timeoutS: 1,
     outputMaxBytes: 100,
@@ -114,3 +116,27 @@ test.each([
   }
   expect(ended).toBeGreaterThan(20);
 });
+
+// Kills: recording or comparing the files of an inspection in one step, inspecting again for the
+// same files, or not inspecting again for others.
+test("the files an inspection is asked for are kept and compared at a bounded interval", async () => {
+  const largest = 100_000;
+  const files = Array.from({ length: largest }, (_, index): ManifestEntry => {
+    const path = `f${String(index)}`;
+    return { path, type: "file", size: 1, mtime: 0, mode: 0o644, sha256: "a".repeat(64) };
+  });
+  let inspections = 0;
+  const runtime = await started(() => {
+    inspections += 1;
+    return Promise.resolve([]);
+  });
+  const plan = async (manifest: ManifestEntry[]): Promise<void> => {
+    expect(await runtime.syncPlan(manifest)).toMatchObject({ ok: true });
+  };
+  expect(await largestStep(() => plan(files))).toBeLessThan(largest / 2);
+  expect(inspections).toBe(1);
+  expect(await largestStep(() => plan(files))).toBeLessThan(largest / 2);
+  expect(inspections).toBe(1);
+  await plan(files.with(-1, { ...files[0], path: "f99999", size: 2 } as ManifestEntry));
+  expect(inspections).toBe(2);
+}, 60_000);

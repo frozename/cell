@@ -14,6 +14,8 @@ import { LeaseRuntime } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
+import { largestStep } from "../workspace/turns.js";
+
 const limits = { memGiB: 1, cpuPct: 100, pids: 16, timeoutS: 10, outputMaxBytes: 100 };
 const head = "a".repeat(40);
 const body = new Uint8Array(64);
@@ -484,3 +486,18 @@ test.each(["finishes", "fails"])(
     expect(done()).toBe(1);
   },
 );
+
+// Kills: taking the entries of the largest import from its archive in one step.
+test("an import of the largest tree yields at a bounded interval", async () => {
+  const largest = 100_000;
+  const directories = Array.from({ length: largest }, (_, index): GitImportEntry => {
+    return { path: `d${String(index)}`, type: "directory" };
+  });
+  const f = fixture("terminal", accept(directories));
+  expect(await f.runtime.start()).toMatchObject({ ok: true });
+  const step = await largestStep(async () => {
+    expect(await f.runtime.gitIn({ head, body })).toEqual({ ok: true, reply: { head } });
+  });
+  expect(step).toBeLessThan(largest / 2);
+  expect(f.installed.flat()).toHaveLength(largest);
+}, 60_000);

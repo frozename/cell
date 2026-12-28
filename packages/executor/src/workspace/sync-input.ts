@@ -3,6 +3,7 @@ import {
   type ManifestEntry,
   type SyncPlanResponse,
 } from "@cell/contract";
+import { KeyedMap } from "@cell/contract/untrusted";
 import { createHash } from "node:crypto";
 
 import type { PlanPin } from "./content.js";
@@ -68,7 +69,7 @@ async function validateContent(
   data: Uint8Array,
   sha256: string,
   pacer: WorkPacer,
-  clean: Map<string, Uint8Array>,
+  clean: KeyedMap<string, Uint8Array>,
 ): Promise<void> {
   if (clean.get(sha256) === data) return;
   if ((await sha256Hex(data, pacer)) !== sha256) reject();
@@ -109,7 +110,7 @@ export async function validateSupplied(
   pacer: WorkPacer,
 ): Promise<void> {
   const manifest = await entriesByPath(plan.manifest, pacer);
-  const clean = new Map<string, Uint8Array>();
+  const clean = new KeyedMap<string, Uint8Array>();
   for (const entry of entries) {
     const expected = manifest.get(entry.path);
     if (expected === undefined) reject();
@@ -127,7 +128,7 @@ export async function validateArchive(
   pacer: WorkPacer,
 ): Promise<void> {
   const { need } = plan.response;
-  const clean = new Map<string, Uint8Array>();
+  const clean = new KeyedMap<string, Uint8Array>();
   const manifest = await entriesByPath(plan.manifest, pacer);
   if (!Array.isArray(entries) || entries.length !== need.length) reject();
   for (const [index, value] of (entries as unknown[]).entries()) {

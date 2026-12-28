@@ -4,6 +4,7 @@ import {
   MAX_TRANSFER_BYTES,
   SyncPlanResponseSchema,
 } from "@cell/contract";
+import { KeyedSet } from "@cell/contract/untrusted";
 import {
   type ArchiveEntry,
   type ContentSource,
@@ -380,7 +381,8 @@ export function parseBatch(value: unknown): WorkspaceBatch {
     throw new SyncReject();
   // A missing or malformed view list fails closed: defaulting to empty would
   // let a requested removal rmdir a live dependency-view mount point.
-  if (!views.every(managedView) || new Set(views).size !== views.length) throw new SyncReject();
+  if (!views.every(managedView) || new KeyedSet(views).size !== views.length)
+    throw new SyncReject();
   const install = raw.map(installEntry);
   const bytes = install.reduce((total, entry) => total + entry.size, 0);
   if (

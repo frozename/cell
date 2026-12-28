@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { decodeDependencyInputs } from "#linux-dependency-inputs";
+import { collectDependencyInputs, decodeDependencyInputs } from "#linux-dependency-inputs";
 
 import {
   dependencyHarness,
@@ -19,7 +19,9 @@ import {
   registry,
   signal,
 } from "./dependency-fixtures.js";
+import { withScratch } from "./git-fixture.js";
 import { cleanup, failure } from "./harness.js";
+import { portableWorkspaceFilesystem } from "./workspace-helper-fixture.js";
 
 const root =
   '{"name":"root","workspaces":["packages/*"],"patchedDependencies":{"pkg@1.0.0":"patches/pkg.patch"}}';
@@ -148,6 +150,50 @@ test("skips unsafe patch paths and rejects a truncated frame as unavailable", as
     await cleanup(state.root);
     await cleanup(malformed.root);
   }
+});
+
+async function inputPaths(manifest: string | Uint8Array): Promise<string[]> {
+  return await withScratch("cell-inputs-", async (scratch) => {
+    const workspace = join(scratch, "workspace");
+    for (const name of ["a", "b", "c"]) {
+      await mkdir(join(workspace, "packages", name), { recursive: true });
+      await writeFile(join(workspace, "packages", name, "package.json"), "{}");
+      await writeFile(join(workspace, `${name}.patch`), name);
+    }
+    await writeFile(join(workspace, "package.json"), manifest);
+    const frames = await collectDependencyInputs(portableWorkspaceFilesystem(), workspace);
+    const { members, patches } = await decodeDependencyInputs(frames, () => undefined);
+    return [...members, ...patches].map(({ path }) => path);
+  });
+}
+
+const deep = (depth: number): string => "[".repeat(depth) + "]".repeat(depth);
+
+// Kills: a manifest read in another way than JSON.parse reads it: one that repeats a name, has
+// names of its own or lists a patch twice loses its inputs, or keeps those of the first value.
+test("the inputs of a manifest are those of its last values", async () => {
+  const workspaces = '"workspaces":{"packages":["packages/b"],"catalog":{"x":"1"}}';
+  const patches =
+    '{"x@1":"c.patch","y@1":"b.patch","x@1":"a.patch","z@1":"b.patch","w@1":1,"v":"v"}';
+  const text = `{"sample":1,"workspaces":["packages/a"],${workspaces},"patched\\u0044ependencies":${patches}}`;
+  expect(await inputPaths(text)).toEqual(["packages/b", "a.patch", "b.patch"]);
+  const list = '{"workspaces":["packages/*"],"patchedDependencies":["a.patch"]}';
+  expect((await inputPaths(list)).sort()).toEqual(["packages/a", "packages/b", "packages/c"]);
+  for (const other of [`${text},`, `\uFEFF${text}`, `${text},${text}`, `[${text}]`, "1", ""])
+    expect(await inputPaths(other)).toEqual([]);
+  const bytes = Buffer.concat([
+    Buffer.from('{"a":"'),
+    Buffer.of(0xff),
+    Buffer.from(`",${text.slice(1)}`),
+  ]);
+  expect(await inputPaths(bytes)).toEqual([]);
+});
+
+// Kills: reading a manifest nested deeper than the node accepts, or refusing one that is not.
+test("a manifest is read to the depth the node accepts", async () => {
+  const nested = (depth: number): string => `{"a":${deep(depth - 1)},"workspaces":["packages/a"]}`;
+  expect(await inputPaths(nested(64))).toEqual(["packages/a"]);
+  expect(await inputPaths(nested(65))).toEqual([]);
 });
 
 function patchFrame(path: string): Buffer {

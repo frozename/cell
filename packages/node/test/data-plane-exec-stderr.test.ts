@@ -1,6 +1,4 @@
-import type { ExecRequest } from "@cell/contract";
-
-import { type IsolationChild, runStructuredExec } from "@cell/executor";
+import { type ExecOptions, type IsolationChild, runStructuredExec } from "@cell/executor";
 import { expect, test } from "bun:test";
 
 import type { DataPlaneVerbHandlers } from "../src/index.js";
@@ -60,7 +58,7 @@ function fakeChild(): {
 
 async function execute(
   child: IsolationChild,
-  args: ExecRequest["args"],
+  args: ExecOptions["args"],
   context: Pick<ExecContext, "stdout" | "stderr" | "signal">,
 ): ReturnType<DataPlaneVerbHandlers["exec"]> {
   const result = await runStructuredExec({
@@ -68,7 +66,7 @@ async function execute(
     args,
     kind: "check",
     limits: { memGiB: 1, cpuPct: 100, pids: 10, timeoutS: 5, outputMaxBytes: 1024 },
-    allowedEnv: new Set(Object.keys(args.env)),
+    allowedEnv: new Set(args.env.map(([name]) => name)),
     isCredentialValue: () => false,
     clock: { now: (): number => 0, schedule: (): (() => undefined) => (): undefined => undefined },
     unit: {
@@ -170,7 +168,7 @@ test("streams ordinary partial stderr but waits for a possible control prefix", 
   });
   const pending = execute(
     fake.child,
-    { ...execArgs, argv: ["tool"], stdin: null },
+    { ...execArgs, env: [], argv: ["tool"], stdin: null },
     { ...output.stream, signal: new AbortController().signal },
   );
   try {

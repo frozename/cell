@@ -1,5 +1,7 @@
 import type { ManifestEntry, SyncPlanResponse } from "@cell/contract";
 
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import { inByteOrder } from "./path-order.js";
 import { entriesByPath } from "./plan.js";
 import { WorkPacer } from "./work-pacer.js";
@@ -100,7 +102,7 @@ export async function blobsOf(
   entries: readonly ManifestEntry[],
   pacer: WorkPacer,
 ): Promise<ContentBlob[]> {
-  const byDigest = new Map<string, ContentBlob>();
+  const byDigest = new KeyedMap<string, ContentBlob>();
   for (const entry of entries) {
     if (storable(entry)) byDigest.set(entry.sha256, { sha256: entry.sha256, size: entry.size });
     await pacer.spend(0);
@@ -121,11 +123,11 @@ const PIN_COST = 1024;
 
 /** What one plan holds in the store: a pin for each batch, used as one. */
 export class PlanPin implements Pick<ContentPin, "held" | "read" | "source"> {
-  readonly held = new Set<string>();
+  readonly held = new KeyedSet<string>();
   /** The bytes of the held blobs, each counted once however many paths name it. */
   bytes = 0;
   private readonly pins: ContentPin[] = [];
-  private readonly pinOf = new Map<string, ContentPin>();
+  private readonly pinOf = new KeyedMap<string, ContentPin>();
 
   /** Takes over the pin of `asked`, whose digests no earlier pin was asked for. */
   add(pin: ContentPin, asked: readonly ContentBlob[]): void {
@@ -188,6 +190,31 @@ async function pinHeld(
   return pinned;
 }
 
+/** The plan without the files `pin` holds; undefined when it holds none of them. */
+async function suppliedPlan(
+  response: SyncPlanResponse,
+  candidates: readonly FileEntry[],
+  pin: PlanPin,
+  pacer: WorkPacer,
+): Promise<ContentPlan | undefined> {
+  const supplied: FileEntry[] = [];
+  const omitted = new KeyedSet<string>();
+  for (const entry of candidates) {
+    if (pin.held.has(entry.sha256)) {
+      supplied.push(entry);
+      omitted.add(entry.path);
+    }
+    await pacer.spend(0);
+  }
+  if (supplied.length === 0) return undefined;
+  const need: string[] = [];
+  for (const path of response.need) {
+    if (!omitted.has(path)) need.push(path);
+    await pacer.spend(0);
+  }
+  return { response: { ...response, need }, supplied, pin };
+}
+
 /**
  * FindMissing planning: a needed file whose digest this client's store already holds leaves
  * `need` and is supplied by the node, so the client uploads only the absent digests. Without a
@@ -203,21 +230,24 @@ export async function planWithContent(
   const unchanged = { response, supplied: [], pin: undefined };
   if (store === undefined) return unchanged;
   const planned = await entriesByPath(manifest, pacer);
-  const candidates = response.need.map((path) => planned.get(path)).filter(storable);
+  const candidates: FileEntry[] = [];
+  for (const path of response.need) {
+    const entry = planned.get(path);
+    if (storable(entry)) candidates.push(entry);
+    await pacer.spend(0);
+  }
   if (candidates.length === 0) return unchanged;
   const pin = await pinHeld(store, candidates, pacer);
   if (pin === undefined) return unchanged;
-  const supplied = candidates.filter(({ sha256 }) => pin.held.has(sha256));
-  if (supplied.length === 0) {
+  try {
+    const plan = await suppliedPlan(response, candidates, pin, pacer);
+    if (plan !== undefined) return plan;
+  } catch (error) {
     await pin.release();
-    return unchanged;
+    throw error;
   }
-  const omitted = new Set(supplied.map(({ path }) => path));
-  return {
-    response: { ...response, need: response.need.filter((path) => !omitted.has(path)) },
-    supplied,
-    pin,
-  };
+  await pin.release();
+  return unchanged;
 }
 
 export function suppliedBytes(supplied: readonly FileEntry[]): number {

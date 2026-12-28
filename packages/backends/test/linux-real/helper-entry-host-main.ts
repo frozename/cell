@@ -121,7 +121,7 @@ async function exec(lease: LeaseRuntime): Promise<object> {
       execId: "read",
       argv: ["/bin/cat", "result"],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: limits.timeoutS,
       outputMaxBytes: limits.outputMaxBytes,

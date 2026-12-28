@@ -1,5 +1,5 @@
 import * as contract from "@cell/contract";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 const limits = { memGiB: 0.5, cpuPct: 200, pids: 64, timeoutS: 60, outputMaxBytes: 256 };
 const network = { runtime: "none", prepare: "none" };
@@ -183,4 +183,24 @@ test("network policy enums accept every documented value", () => {
       expect(parsed).toEqual({ success: true, data: value });
     }
   }
+});
+
+// Kills: keeping the Bun versions of a node in an engine Set, or accepting one that is repeated.
+test("distinct Bun versions are found without an engine table", () => {
+  const bun = ["1.0.0-first", "1.0.0-second", "1.0.0+first"];
+  const add = spyOn(Set.prototype, "add");
+  let distinct: boolean;
+  let repeated: boolean;
+  let added: unknown[];
+  try {
+    new Set<string>().add("control");
+    distinct = contract.ToolchainsSchema.safeParse({ bun }).success;
+    repeated = contract.ToolchainsSchema.safeParse({ bun: [...bun, "1.0.0-first"] }).success;
+    added = add.mock.calls.map(([value]): unknown => value);
+  } finally {
+    add.mockRestore();
+  }
+  expect({ distinct, repeated }).toEqual({ distinct: true, repeated: false });
+  expect(added).toContain("control");
+  expect(added.filter((value) => bun.some((version) => version === value))).toEqual([]);
 });

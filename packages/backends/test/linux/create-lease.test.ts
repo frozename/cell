@@ -246,7 +246,7 @@ function run(
         execId,
         argv: ["tool"],
         cwd: ".",
-        env: {},
+        env: [],
         stdin: null,
         timeoutS: 1,
         outputMaxBytes: options.outputMaxBytes ?? 16,

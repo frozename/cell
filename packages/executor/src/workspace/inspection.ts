@@ -5,6 +5,7 @@ import {
   SyncPlanResponseSchema,
   workspacePath,
 } from "@cell/contract";
+import { KeyedSet } from "@cell/contract/untrusted";
 
 import type { WorkPacer } from "./work-pacer.js";
 
@@ -91,7 +92,7 @@ function* checkedRows(raw: readonly InspectedEntry[]): Generator<InspectedEntry,
     yield* raw;
     return;
   }
-  const paths = new Set<string>();
+  const paths = new KeyedSet<string>();
   for (const entry of raw) {
     if (!validShape(entry) || paths.has(entry.path)) throw new SyncReject();
     paths.add(entry.path);
@@ -106,7 +107,11 @@ async function validateStaleParents(
   overlong: readonly string[],
   pacer: WorkPacer,
 ): Promise<void> {
-  const directories = new Set(overlong);
+  const directories = new KeyedSet<string>();
+  for (const path of overlong) {
+    directories.add(path);
+    await pacer.spend(path.length);
+  }
   for (const { path, type } of entries) {
     if (type === "directory") directories.add(path);
     await pacer.spend(path.length);

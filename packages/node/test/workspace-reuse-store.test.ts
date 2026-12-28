@@ -621,9 +621,9 @@ test("donorManifest parses the stored manifest or reports undefined", () => {
   const reuse = reuseOn(f, db);
   expect(reuse.donorManifest("donor")).toBeUndefined();
   db.run(
-    "INSERT INTO workspaces (leaseId, manifest, ready, generation) VALUES ('donor', '[{\"p\":1}]', 1, 1)",
+    "INSERT INTO workspaces (leaseId, manifest, ready, generation) VALUES ('donor', '[{\"path\":1}]', 1, 1)",
   );
-  expect(reuse.donorManifest("donor")).toEqual([{ p: 1 }]);
+  expect(reuse.donorManifest("donor")).toEqual([{ path: 1 }]);
   db.run("UPDATE workspaces SET manifest = '{oops' WHERE leaseId = 'donor'");
   expect(reuse.donorManifest("donor")).toBeUndefined();
   f.release("donor");

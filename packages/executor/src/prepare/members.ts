@@ -1,3 +1,5 @@
+import { KeyedSet } from "@cell/contract/untrusted";
+
 import { isJsonObject, isRecord, type JsonObject, PrepareInputError } from "./types.js";
 
 export interface MemberDirectory {
@@ -52,7 +54,7 @@ export function parseMemberPatterns(
   if (workspaces === undefined) return [];
   const values = isRecord(workspaces) ? workspacePackages(workspaces) : workspaces;
   if (!Array.isArray(values)) throw new PrepareInputError("Invalid workspaces declaration");
-  const patterns = new Set<string>();
+  const patterns = new KeyedSet<string>();
   for (const pattern of values as readonly unknown[]) {
     if (typeof pattern !== "string") throw new PrepareInputError("Invalid workspace pattern");
     if (patterns.has(pattern)) continue;
@@ -66,11 +68,11 @@ export function parseMemberPatterns(
 const workspaceKeys = new Set(["packages", "overrides", "resolutions", "catalog", "catalogs"]);
 
 function workspacePackages(workspaces: JsonObject | Record<string, unknown>): unknown {
-  const fields = isJsonObject(workspaces) ? workspaces : new Map(Object.entries(workspaces));
-  for (const key of fields.keys()) {
+  const keyed = isJsonObject(workspaces);
+  for (const key of keyed ? workspaces.keys() : Object.keys(workspaces)) {
     if (!workspaceKeys.has(key)) throw new PrepareInputError("Invalid workspaces declaration");
   }
-  return fields.get("packages");
+  return keyed ? workspaces.get("packages") : workspaces["packages"];
 }
 
 function memberNameMatches(name: string, target: string): boolean {
@@ -81,7 +83,7 @@ export function expandMembers(
   patterns: readonly string[],
   list: ListDirectories,
 ): ReadonlySet<string> {
-  const members = new Set<string>();
+  const members = new KeyedSet<string>();
   for (const pattern of patterns) {
     requirePattern(pattern);
     const segments = pattern.split("/");

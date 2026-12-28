@@ -11,7 +11,7 @@ import {
   responseData,
 } from "./client-control-http.js";
 import { type SseFrame, sseFrames } from "./client-sse.js";
-import { decodeWireJson } from "./json.js";
+import { decodeReplyJson } from "./json.js";
 
 export type EventStreamTiming = {
   readonly controlTimeoutMs: number;
@@ -44,7 +44,7 @@ type Connection = {
 
 function decoded(data: string | undefined): unknown {
   try {
-    return decodeWireJson(data ?? "");
+    return decodeReplyJson(data ?? "");
   } catch {
     throw new DeferError("transport");
   }

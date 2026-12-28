@@ -4,6 +4,7 @@ import { parseManifest, SyncReject, WorkPacer, type WorkspacePublisher } from "@
 import type { LeaseStore } from "./lease-store.js";
 
 import { isPositiveInteger } from "./lease-schema.js";
+import { entryNames, parseStoredJson } from "./untrusted-json.js";
 
 export type WorkspaceState = {
   readonly manifest: readonly ManifestEntry[];
@@ -33,18 +34,12 @@ function isWorkspaceRow(
 export function parseWorkspace(row: unknown): WorkspaceRecord {
   if (row === null) return { ready: false, reason: "workspace_row_missing" };
   if (!isWorkspaceRow(row)) return { ready: false, reason: "workspace_row_corrupt" };
-  try {
-    const manifest: unknown = JSON.parse(row.manifest);
-    const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest });
-    if (parsed.success) {
-      return row.ready === 1
-        ? { ready: true, manifest: parsed.data.manifest }
-        : { ready: false, reason: "workspace_unready" };
-    }
-  } catch {
-    return { ready: false, reason: "workspace_row_corrupt" };
-  }
-  return { ready: false, reason: "workspace_row_corrupt" };
+  const manifest = parseStoredJson(row.manifest, entryNames);
+  const parsed = SyncPlanRequestSchema.shape.args.safeParse({ manifest });
+  if (!parsed.success) return { ready: false, reason: "workspace_row_corrupt" };
+  return row.ready === 1
+    ? { ready: true, manifest: parsed.data.manifest }
+    : { ready: false, reason: "workspace_unready" };
 }
 
 export function createWorkspacePublisher(store: LeaseStore): WorkspacePublisher {

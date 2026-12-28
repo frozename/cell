@@ -79,7 +79,7 @@ async function runInLease(
         execId: run.execId,
         argv: run.argv,
         cwd: ".",
-        env: {},
+        env: [],
         stdin: null,
         timeoutS: run.timeoutS ?? 10,
         outputMaxBytes: limits.outputMaxBytes,

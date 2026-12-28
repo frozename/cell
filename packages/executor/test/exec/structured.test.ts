@@ -1,7 +1,7 @@
 import type { DataPlaneError, StreamResult } from "@cell/contract";
 
 import { type ExecOptions, runStructuredExec, type StructuredExecResult } from "@cell/executor";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { FakeBackend, FakeClock } from "./fakes.js";
 
@@ -42,7 +42,7 @@ function fixture(
         execId: "invocation",
         argv: ["bun", "test"],
         cwd: ".",
-        env: {},
+        env: [],
         timeoutS: 5,
         outputMaxBytes: 1000,
         stdin: null,
@@ -119,7 +119,7 @@ test("returns the child status and separate streams after whole-unit kill", asyn
   const { options, unit, clock, stdout, stderr } = fixture({
     argv: ["tool", "one two", "*"],
     cwd: "project",
-    env: { MODE: "sample" },
+    env: [["MODE", "sample"]],
   });
   const result = runStructuredExec(options);
   let settled = false;
@@ -551,18 +551,27 @@ test.each([{ timeoutS: 11 }, { outputMaxBytes: 1001 }])(
   },
 );
 
-// Kills: merging the whole request environment or accepting a credential through an allowed key.
-test.each([{ EXTRA: "sample" }, { MODE: "hidden value" }])(
-  "refuses forbidden environment %j",
-  async (env) => {
-    const { options, unit, stderr } = fixture({ env: { ...env } });
-    expect(await runStructuredExec(options)).toEqual(
-      refused({ code: "reject", sshExit: 65, message: "Environment not allowed" }),
-    );
-    expect(unit.spawns).toEqual([]);
-    expect(stderr).toEqual([]);
-  },
-);
+// Kills: merging the whole request environment, accepting a credential through an allowed key, or making an object of the names before they are checked.
+test.each([
+  { name: "EXTRA", value: "sample" },
+  { name: "MODE", value: "hidden value" },
+  { name: "__proto__", value: "sample" },
+  { name: "constructor", value: "sample" },
+])("refuses forbidden environment %j", async ({ name, value }) => {
+  const { options, unit, stderr } = fixture({
+    env: [
+      ["MODE", "sample"],
+      [name, value],
+    ],
+  });
+  using fromEntries = spyOn(Object, "fromEntries");
+  expect(await runStructuredExec(options)).toEqual(
+    refused({ code: "reject", sshExit: 65, message: "Environment not allowed" }),
+  );
+  expect(fromEntries).not.toHaveBeenCalled();
+  expect(unit.spawns).toEqual([]);
+  expect(stderr).toEqual([]);
+});
 
 // Kills: killing the entire terminal lease on command timeout instead of just the invocation group.
 test("terminal timeouts target the invocation group", async () => {
@@ -616,7 +625,7 @@ test.each([-0.0004, Number.NaN])("clamps backend CPU usage %j to zero", async (c
 
 // Kills: checking lease cancellation only before consulting the environment policy.
 test("termination during environment validation wins before spawn", async () => {
-  const { options, unit, abort, stdout, stderr } = fixture({ env: { MODE: "sample" } });
+  const { options, unit, abort, stdout, stderr } = fixture({ env: [["MODE", "sample"]] });
   const result = await runStructuredExec({
     ...options,
     isCredentialValue: (): boolean => {

@@ -1,5 +1,7 @@
 import type { ManifestEntry } from "@cell/contract";
 
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { ClassifiedInspection, InspectedEntry } from "./inspection.js";
 import type {
   WorkspaceRevalidation,
@@ -69,8 +71,12 @@ async function escapingRow(
   isProtected: (component: string) => boolean,
   pacer: WorkPacer,
 ): Promise<WorkspaceRevalidation | undefined> {
-  const links = new Map<string, string>();
-  for (const row of rows) if (row.type === "symlink") links.set(row.path, row.link);
+  const links = new KeyedMap<string, string>();
+  for (const row of rows) {
+    if (row.type !== "symlink") continue;
+    links.set(row.path, row.link);
+    await pacer.spend(0);
+  }
   const path = await refusedLink(links, isProtected, pacer);
   return path === undefined ? undefined : tainted("escaping-symlink", path);
 }
@@ -88,7 +94,10 @@ function protectedRow(
   managedViews: readonly string[],
 ): WorkspaceRevalidation | undefined {
   if (!managedViews.every(validManagedView)) return unproven("manifest-unreadable");
-  const mountpoints = new Set(["node_modules", ...managedViews.map((v) => `${v}/node_modules`)]);
+  const mountpoints = new KeyedSet([
+    "node_modules",
+    ...managedViews.map((v) => `${v}/node_modules`),
+  ]);
   for (const row of rows) {
     if (row.type === "protected" && !allowedProtected(row, mountpoints))
       return tainted("protected-component", row.path);

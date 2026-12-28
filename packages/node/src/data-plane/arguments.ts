@@ -213,11 +213,15 @@ async function inspectArchive(
   }
 }
 
-export function validateArguments(
+/** "stopped" means that `authorized` answered no before a long line was read to its end. */
+export async function validateArguments(
   line: RequestLine,
   lease: DataPlaneLease,
-): ParsedArgs | Failure | "duplicateKeys" {
-  return line.repeatedName ? "duplicateKeys" : parse(line.take(), lease);
+  authorized: () => boolean,
+): Promise<ParsedArgs | Failure | "duplicateKeys" | "stopped"> {
+  if (line.repeatedName) return "duplicateKeys";
+  const header = await line.take(() => !authorized());
+  return header === undefined ? "stopped" : parse(header, lease);
 }
 
 /** Reads exactly `bytes` and then the end of input. */

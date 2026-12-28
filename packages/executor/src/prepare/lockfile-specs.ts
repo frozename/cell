@@ -1,3 +1,5 @@
+import { KeyedMap, KeyedSet } from "@cell/contract/untrusted";
+
 import type { WorkPacer } from "../workspace/work-pacer.js";
 
 import {
@@ -121,10 +123,10 @@ async function readOptionalPeers(
   value: unknown,
   pacer: WorkPacer,
 ): Promise<ReadonlySet<string> | undefined> {
-  if (value === undefined) return new Set();
+  if (value === undefined) return new KeyedSet();
   if (!Array.isArray(value)) return undefined;
   const entries: readonly unknown[] = value;
-  const names = new Set<string>();
+  const names = new KeyedSet<string>();
   for (const name of entries) {
     if (typeof name !== "string") return undefined;
     requireShort(name);
@@ -200,7 +202,7 @@ async function readManifestOptionalPeers(
   value: unknown,
   pacer: WorkPacer,
 ): Promise<ReadonlySet<string>> {
-  const names = new Set<string>();
+  const names = new KeyedSet<string>();
   if (value === undefined) return names;
   if (!isJsonObject(value)) throw new PrepareInputError("Disallowed workspace optional peers");
   for (const [name, entry] of value) {
@@ -226,7 +228,7 @@ async function manifestPeerDependencies(
 ): Promise<JsonObject> {
   if (isJsonObject(value) && optionalPeers.size === 0) return value;
   // Bun supplies a wildcard for an optional peer declared only in peerDependenciesMeta.
-  const peers = new Map<string, unknown>();
+  const peers = new KeyedMap<string, unknown>();
   if (isJsonObject(value)) {
     for (const [name, spec] of value) {
       peers.set(name, spec);
@@ -288,7 +290,7 @@ function disallowedPolicy(): PrepareInputError {
 }
 
 async function readPolicyMap(value: unknown, pacer: WorkPacer): Promise<SpecMap> {
-  if (value === undefined) return new Map();
+  if (value === undefined) return new KeyedMap();
   if (!(await isSpecMap(value, pacer, isSemVerRange))) throw disallowedPolicy();
   return value as SpecMap;
 }
@@ -297,7 +299,7 @@ async function readNamedCatalogs(
   value: unknown,
   pacer: WorkPacer,
 ): Promise<ReadonlyMap<string, SpecMap>> {
-  const catalogs = new Map<string, SpecMap>();
+  const catalogs = new KeyedMap<string, SpecMap>();
   if (value === undefined) return catalogs;
   if (!isJsonObject(value)) throw disallowedPolicy();
   for (const [name, entries] of value) {
@@ -324,7 +326,7 @@ async function manifestCatalogs(root: JsonObject, pacer: WorkPacer): Promise<Cat
 }
 
 async function canonicalManifestOverrides(entries: SpecMap, pacer: WorkPacer): Promise<SpecMap> {
-  const overrides = new Map<string, string>();
+  const overrides = new KeyedMap<string, string>();
   // Bun resolves selector collisions in source order, even for integer-like package names.
   for (const [selector, spec] of entries) {
     const name = selector.replace(/^(?:\*\*\/)+/u, "");

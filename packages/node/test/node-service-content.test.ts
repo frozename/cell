@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { ClientContentStore } from "../src/content-store.js";
 
 import { createNodeService, type NodeService } from "../src/index.js";
-import { blob, contentFixture } from "./content-fixture.js";
+import { archiveOf, blob, contentFixture } from "./content-fixture.js";
 import { acquireInput, data } from "./control-fixtures.js";
 import { temporaryDatabase } from "./fixtures.js";
 import { configure, exchange, lease, type ServiceConfig } from "./node-service-fixture.js";
@@ -25,22 +25,6 @@ const manifest: ManifestEntry[] = [
     sha256: createHash("sha256").update("A").digest("hex"),
   },
 ];
-
-function singleFileArchive(): Uint8Array {
-  const archive = new Uint8Array(2048);
-  const encode = new TextEncoder();
-  archive.set(encode.encode("source"), 0);
-  archive.set(encode.encode("0000644\0"), 100);
-  archive.set(encode.encode("00000000001\0"), 124);
-  archive.set(encode.encode("00000000000\0"), 136);
-  archive.fill(32, 148, 156);
-  archive.set(encode.encode("0"), 156);
-  archive.set(encode.encode("ustar\0" + "00"), 257);
-  const checksum = archive.subarray(0, 512).reduce((sum, byte) => sum + byte, 0);
-  archive.set(encode.encode(checksum.toString(8).padStart(6, "0") + "\0 "), 148);
-  archive[512] = 65;
-  return archive;
-}
 
 type Service = ServiceConfig & { service: NodeService; [Symbol.asyncDispose](): Promise<void> };
 
@@ -76,7 +60,7 @@ async function sync(f: Service, client: string): Promise<{ leaseId: string; need
   const planned = await exchange(f.service, grant, "sync-plan", { manifest }, undefined, client);
   expect(planned).toMatchObject({ sshExit: 0, stderr: "" });
   const { planId, need } = SyncPlanResponseSchema.parse(JSON.parse(planned.stdout.toString()));
-  const body = need.length === 0 ? new Uint8Array(1024) : singleFileArchive();
+  const body = need.length === 0 ? new Uint8Array(1024) : archiveOf({ path: "source", text: "A" });
   const applied = await exchange(
     f.service,
     grant,
@@ -183,7 +167,10 @@ test("a vanished stored blob costs one apply, and the next plan asks for the fil
   expect((await apply(stale.planId, new Uint8Array(1024))).sshExit).not.toBe(0);
   const fresh = await plan();
   expect(fresh.need).toEqual(["source"]);
-  expect(await apply(fresh.planId, singleFileArchive())).toMatchObject({ sshExit: 0, stderr: "" });
+  expect(await apply(fresh.planId, archiveOf({ path: "source", text: "A" }))).toMatchObject({
+    sshExit: 0,
+    stderr: "",
+  });
 });
 
 // A 1 s schedule gets a deadline many times its interval, so a slow runner does not miss it.

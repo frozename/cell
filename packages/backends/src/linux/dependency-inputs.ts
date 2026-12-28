@@ -1,3 +1,4 @@
+import { JsonEntries, KeyedMap, KeyedSet } from "@cell/contract/untrusted";
 import {
   type DependencyInputs,
   expandMembers,
@@ -16,6 +17,7 @@ import { promisify } from "node:util";
 import type { WorkspaceFilesystem } from "./workspace-fs.js";
 
 import { dependencyPath } from "./paths.js";
+import { parseJson } from "./untrusted-json.js";
 
 export const inputOutputCap = 64 * 1024 * 1024;
 export const inputRejections = new Set([
@@ -85,10 +87,21 @@ async function readInput(
   }
 }
 
+/** The node reads the same manifest later, and refuses one that is nested deeper. */
+const manifestShape = {
+  names: [
+    ...["workspaces", "packages"],
+    // Members of a workspaces declaration that are allowed beside its packages.
+    ...["overrides", "resolutions", "catalog", "catalogs"],
+  ],
+  maps: ["patchedDependencies"],
+  depth: 64,
+};
+
 function manifestObject(raw: Uint8Array | undefined): Record<string, unknown> {
   if (raw === undefined || raw.byteLength > limits.manifestBytes) return {};
   try {
-    const value: unknown = JSON.parse(utf8.decode(raw));
+    const value = parseJson(raw, manifestShape);
     return record(value) ? value : {};
   } catch {
     return {};
@@ -183,7 +196,7 @@ async function declaredMembers(
   root: number,
   patterns: string[],
 ): Promise<ReadonlySet<string>> {
-  const members = new Set<string>();
+  const members = new KeyedSet<string>();
   for (const pattern of patterns) {
     const parts = pattern.split("/");
     const target = parts.pop() ?? "";
@@ -291,9 +304,10 @@ async function* patchFrames(
   root: number,
   patches: unknown,
 ): AsyncGenerator<InputFrame> {
-  if (!record(patches)) return;
-  for (const path of new Set(Object.values(patches))) {
-    if (typeof path !== "string" || !patchPath(path)) continue;
+  if (!(patches instanceof JsonEntries)) return;
+  const paths = new KeyedSet<string>();
+  for (const [, path] of patches) if (typeof path === "string" && patchPath(path)) paths.add(path);
+  for (const path of paths) {
     const bytes = await readPatch(fs, root, path);
     if (bytes !== undefined) yield { kind: 5, path, bytes };
   }
@@ -366,8 +380,8 @@ export async function decodeDependencyInputs(
   const pacer = new WorkPacer(check);
   let lockfile: DependencyInputs["lockfile"] = null;
   let rootManifest: Uint8Array | null = null;
-  const members = new Map<string, Uint8Array>();
-  const patches = new Map<string, Uint8Array>();
+  const members = new KeyedMap<string, Uint8Array>();
+  const patches = new KeyedMap<string, Uint8Array>();
   for (const { kind, path, bytes } of decodeFrames(output)) {
     switch (kind) {
       case 1:
@@ -401,7 +415,7 @@ export async function decodeDependencyInputs(
 }
 
 function addFramedFile(
-  files: Map<string, Uint8Array>,
+  files: KeyedMap<string, Uint8Array>,
   path: string,
   bytes: Uint8Array,
   valid: (path: string) => boolean,

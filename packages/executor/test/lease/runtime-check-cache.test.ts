@@ -131,7 +131,7 @@ function exec(runtime: LeaseRuntime, output: string[] = []): Promise<StructuredE
       execId: "check",
       argv: ["bun", "test"],
       cwd: ".",
-      env: {},
+      env: [],
       stdin: null,
       timeoutS: 5,
       outputMaxBytes: 100,

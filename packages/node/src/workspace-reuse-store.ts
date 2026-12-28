@@ -4,6 +4,7 @@ import type { Database } from "bun:sqlite";
 
 import { isInteger, isText, parseLease, type StoredLease } from "./lease-schema.js";
 import { immediate } from "./lease-transactions.js";
+import { entryNames, parseStoredJson } from "./untrusted-json.js";
 import { LEGACY_BLOCKER, noInflightMove } from "./workspace-gc-sql.js";
 import { FORGET_MANIFEST } from "./workspace-gc-store.js";
 
@@ -256,12 +257,8 @@ export class WorkspaceReuseStore {
       .query<{ readonly views: unknown }, Record<string, string>>(DONOR_VIEWS)
       .get({ donor: donorId });
     if (row === null || !isText(row.views)) return [];
-    try {
-      const views: unknown = JSON.parse(row.views);
-      return Array.isArray(views) ? views.filter(isText) : [];
-    } catch {
-      return [];
-    }
+    const views = parseStoredJson(row.views);
+    return Array.isArray(views) ? views.filter(isText) : [];
   }
 
   /**
@@ -348,12 +345,9 @@ export class WorkspaceReuseStore {
     const row = this.db
       .query<{ readonly manifest: unknown }, Record<string, string>>(DONOR_MANIFEST)
       .get({ donor: donorId });
-    if (row === null || !isText(row.manifest)) return undefined;
-    try {
-      return JSON.parse(row.manifest);
-    } catch {
-      return undefined;
-    }
+    return row === null || !isText(row.manifest)
+      ? undefined
+      : parseStoredJson(row.manifest, entryNames);
   }
 
   private newestDonor(key: DonorKey): Donor | null {

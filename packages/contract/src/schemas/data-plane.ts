@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { JsonEntries, KeyedMap } from "../untrusted/index.js";
 import { boundedArray, boundedTuple, elementSteps, textCost } from "./bounded-elements.js";
 import { ExecTokenSchema, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent, isDeniedFileBasename } from "./credential-policy.js";
@@ -160,7 +161,7 @@ const listedEntryCost = 128;
 
 /** Unique source paths, each below a directory entry. */
 function* treeShapeSteps(entries: readonly TreeEntry[]): Steps<boolean> {
-  const types = new Map<string, TreeEntry["type"]>();
+  const types = new KeyedMap<string, TreeEntry["type"]>();
   for (const { path, type } of entries) {
     types.set(path, type);
     yield treeEntryCost + path.length;
@@ -180,7 +181,7 @@ function* treeShapeSteps(entries: readonly TreeEntry[]): Steps<boolean> {
 }
 
 function* treeLinkSteps(entries: readonly TreeEntry[]): Steps<boolean> {
-  const links = new Map<string, string>();
+  const links = new KeyedMap<string, string>();
   for (const entry of entries) {
     if (entry.type === "symlink") links.set(entry.path, entry.link);
     yield listedEntryCost;
@@ -344,21 +345,32 @@ const childText = lineText
   .refine(hasNoCredentialContent, "Credential content in command data");
 const envName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const wireArg = lineText.refine((value) => !value.includes("\0"), "Unexpected NUL in argv");
-const isEnvMap = (value: unknown): value is object =>
-  typeof value === "object" &&
-  value !== null &&
-  !Array.isArray(value) &&
-  Object.keys(value).length <= MAX_ENV_ENTRIES;
+const envSize = `Expected an environment map of at most ${String(MAX_ENV_ENTRIES)} entries`;
 const boundedEnv = z.custom<object>(
-  isEnvMap,
-  `Expected an environment map of at most ${String(MAX_ENV_ENTRIES)} entries`,
-);
-// Policy needs every own key; copying through a Zod record drops the prototype setter name.
-const wireEnv = z.custom<Record<string, string>>(
   (value) =>
-    isEnvMap(value) &&
-    Object.entries(value).every(([key, text]) => envName.test(key) && typeof text === "string"),
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value).length <= MAX_ENV_ENTRIES,
+  envSize,
 );
+// The names stay data until policy has seen every one of them, so none becomes a property here.
+const wireEnv = z
+  .custom<JsonEntries>(
+    (value) => value instanceof JsonEntries && value.size <= MAX_ENV_ENTRIES,
+    envSize,
+  )
+  .transform((entries, ctx) => {
+    const pairs: [name: string, value: string][] = [];
+    for (const [name, value] of entries) {
+      if (!envName.test(name) || typeof value !== "string") {
+        ctx.addIssue("Expected environment names with text values");
+        return z.NEVER;
+      }
+      pairs.push([name, value]);
+    }
+    return pairs;
+  });
 const execWireArgs = z.strictObject({
   execId: OpaqueCursor,
   argv: boundedTuple(MAX_ARGV_ENTRIES, wireArg.min(1), wireArg),
@@ -368,6 +380,10 @@ const execWireArgs = z.strictObject({
   outputMaxBytes: PositiveInt,
   stdin: lineText.nullable(),
 });
+/**
+ * The arguments of an `exec` or `run` header before policy. `env` must come from a `JsonReader`
+ * that gives it as `JsonEntries`, and is returned as a list of names and values.
+ */
 export function parseExecWireArgs(value: unknown): z.infer<typeof execWireArgs> | undefined {
   return execWireArgs.safeParse(value).data;
 }

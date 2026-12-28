@@ -24,12 +24,20 @@ export interface JsonReaderOptions {
   readonly values: number;
   /** The most arrays and objects that may be open at once. */
   readonly depth: number;
-  /** The property names that are kept; every other one becomes `unknownName`. */
+  /**
+   * The property names that are kept; every other one becomes `unknownName`. The lists of names
+   * must stay as they are, because readers that are given the same ones prepare them once.
+   */
   readonly names: readonly string[];
   /** Names whose objects, in a plain object, are given as JsonEntries with all their names. */
   readonly maps?: readonly string[];
   /** Names of the outermost object whose strings are given in `check` mode. */
   readonly texts?: readonly string[];
+  /**
+   * The most bytes each of the `texts` may take between its quotes in `check` mode, unlimited if
+   * absent. A longer one is refused in the step that passes the limit.
+   */
+  readonly textBytes?: number;
   readonly toText: BytesToText;
 }
 
@@ -57,6 +65,9 @@ interface KnownName {
   readonly map: boolean;
   readonly text: boolean;
 }
+
+/** The names in groups, by the low bits of their hashes. */
+type KnownNames = readonly (readonly KnownName[])[];
 
 /** An open array or object. */
 interface Frame {
@@ -194,7 +205,7 @@ export class JsonReader {
   private readonly options: JsonReaderOptions;
   // Out of reach of a log, because they hold hashes or text.
   readonly #json: Uint8Array;
-  readonly #known: readonly (readonly KnownName[])[];
+  readonly #known: KnownNames;
   readonly #names: OpenNames;
   readonly #string: JsonString;
   readonly #readHash = new ReadHash();
@@ -217,12 +228,12 @@ export class JsonReader {
   private result: JsonFinding | undefined;
 
   /** The bytes must stay as they are until the last step. `hasher` is for the tests here. */
-  constructor(json: Uint8Array, options: JsonReaderOptions, hasher: TextHash = processHash()) {
+  constructor(json: Uint8Array, options: JsonReaderOptions, hasher?: TextHash) {
     this.#json = json;
     this.options = options;
-    this.#known = knownNames(options, hasher);
+    this.#known = hasher === undefined ? preparedNames(options) : knownNames(options, hasher);
     this.#names = new OpenNames();
-    this.#string = new JsonString(options.toText, hasher);
+    this.#string = new JsonString(options.toText, hasher ?? processHash());
   }
 
   /**
@@ -394,10 +405,17 @@ export class JsonReader {
   private readString(limit: number): boolean {
     const ended = this.#string.read(this.#json, limit);
     this.at = this.#string.at;
-    if (ended !== true) return ended === undefined;
+    if (ended === false || this.isTooLong(ended === true)) return false;
+    if (ended === undefined) return true;
     if (this.token === "name") return this.endName();
     this.accept(this.wantsText ? this.#string.text(this.#json) : null);
     return true;
+  }
+
+  private isTooLong(ended: boolean): boolean {
+    const { mode, textBytes = Infinity } = this.options;
+    if (mode === "build" || this.token === "name" || !this.wantsText) return false;
+    return this.at - this.start - (ended ? 2 : 1) > textBytes;
   }
 
   private endName(): boolean {
@@ -513,8 +531,26 @@ export class JsonReader {
   }
 }
 
-/** The names of a reader, grouped by the low bits of their hashes. */
-function knownNames(options: JsonReaderOptions, hasher: TextHash): KnownName[][] {
+interface PreparedNames {
+  readonly maps: readonly string[] | undefined;
+  readonly texts: readonly string[] | undefined;
+  readonly groups: KnownNames;
+}
+
+/** What the last reader with each list of `names` prepared, for a caller that reads many texts. */
+const prepared = new WeakMap<readonly string[], PreparedNames>();
+
+/** The names of a reader that uses the hash of this process. */
+function preparedNames(options: JsonReaderOptions): KnownNames {
+  const { names, maps, texts } = options;
+  const held = prepared.get(names);
+  if (held !== undefined && held.maps === maps && held.texts === texts) return held.groups;
+  const groups = knownNames(options, processHash());
+  prepared.set(names, { maps, texts, groups });
+  return groups;
+}
+
+function knownNames(options: JsonReaderOptions, hasher: TextHash): KnownNames {
   const { names, maps = [], texts = [] } = options;
   const groups = Array.from({ length: knownGroups }, (): KnownName[] => []);
   for (const name of new Set([...names, ...maps, ...texts])) {

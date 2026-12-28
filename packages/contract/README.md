@@ -21,7 +21,7 @@ The main entry point is `@cell/contract` (`src/index.ts`). It exports runtime va
 A second entry point, `@cell/contract/untrusted` (`src/untrusted/index.ts`), gives bounded work for untrusted text:
 
 - **Tables.** `KeyedMap` and `KeyedSet` stand in for `Map` and `Set` where the keys come from outside. They keep the order of insertion. A table is packed when it fills up or when most of its entries have been removed. Compare two of them by their entries (`[...map]`): an equality helper sees no own properties on either.
-- **JSON.** `JsonReader` reads JSON in steps of a given size, within limits on values and nesting, and reports repeated names. Names that are compared count again towards the size of a step, so reading can take more steps than the text alone needs. Property names come from a list the caller gives; any other becomes `unknownName`, and the objects of names listed as `maps` come as `JsonEntries`. `decodeJsonString` decodes one string token.
+- **JSON.** `JsonReader` reads JSON in steps of a given size, within limits on values and nesting, and reports repeated names. Names that are compared count again towards the size of a step, so reading can take more steps than the text alone needs. Property names come from a list the caller gives; any other becomes `unknownName`, and the objects of names listed as `maps` come as `JsonEntries`. `textBytes` limits the texts that a check gives, so that what it holds stays small. `decodeJsonString` decodes one string token.
 
 Types are exported alongside the values and are erased at runtime.
 
