@@ -103,12 +103,17 @@ export async function createBackendFixture(
   };
 }
 
-export async function podman(args: readonly string[], signal?: AbortSignal): Promise<string> {
+/** An aborted signal kills the command outright, since the caller has stopped waiting for it. */
+export async function podman(
+  args: readonly string[],
+  signal?: AbortSignal,
+  podmanPath = "/usr/bin/podman",
+): Promise<string> {
   const uid = getuid?.();
   if (uid === undefined) throw new Error("Linux service identity is unavailable");
   const child = Bun.spawn({
     cmd: [
-      "/usr/bin/podman",
+      podmanPath,
       "--root",
       storageRoot,
       "--runroot",

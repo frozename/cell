@@ -17,6 +17,7 @@ import {
   userSystemctl,
 } from "../linux-real/adversarial/host-evidence.js";
 import { classifyExecFailure } from "../linux-real/adversarial/output.js";
+import { podman } from "../linux-real/backend-fixture.js";
 
 let scratch = "";
 
@@ -176,6 +177,31 @@ test("an inspection that never ends is a state that was not read", async () => {
   });
   expect(await host.containerState("adv-memory-exhaust")).toBeUndefined();
   expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+});
+
+// Kills: a helper that drops the signal, or ends the command with one it can ignore, so an inspection
+// that was given up runs on.
+test("an aborted Podman command is killed even when it ignores a request to end", async () => {
+  const podmanPath = join(scratch, "podman-hangs");
+  const pidFile = join(scratch, "podman-hangs.pid");
+  await writeFile(
+    podmanPath,
+    `#!/bin/sh\ntrap '' TERM INT HUP\necho $$ > '${pidFile}'\nexec /bin/sleep 60\n`,
+  );
+  await chmod(podmanPath, 0o755);
+  const controller = new AbortController();
+  const inspection = podman(["container", "inspect"], controller.signal, podmanPath).catch(
+    (error: unknown) => error,
+  );
+  let pid = "";
+  while (pid === "") {
+    await Bun.sleep(10);
+    pid = (await readFile(pidFile, "utf8").catch(() => "")).trim();
+  }
+  expect(await processExists(pid)).toBe(true);
+  controller.abort();
+  expect(await inspection).toEqual(new Error("Podman command failed (137): "));
+  expect(await processExists(pid)).toBe(false);
 });
 
 // Kills: a slice shared between runs, whose counters would include an earlier kill, or a dash in
