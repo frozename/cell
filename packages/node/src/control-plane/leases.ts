@@ -49,6 +49,7 @@ async function terminate(
   reason: Termination,
   starting: Promise<Started> | undefined,
 ): Promise<void> {
+  units.ending?.(lease.id);
   const started = await starting;
   const retired = started?.ok === false ? started.retire : undefined;
   // Keep cleanup-pending on an unconfirmed stop, including a rejected embedder call.

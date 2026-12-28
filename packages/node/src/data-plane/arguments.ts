@@ -16,6 +16,7 @@ import {
 } from "@cell/contract";
 import {
   type ArchiveReader,
+  SyncCapacity,
   SyncLeaseInvalid,
   SyncQuota,
   SyncReject,
@@ -181,19 +182,29 @@ function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failu
   }
 }
 
+/** What the node decides while a request's body is checked. */
+export interface BodyChecks {
+  /** Asked at each yield, because no activity is held yet that would abort a long check. */
+  readonly authorized: () => boolean;
+  /** Reserves memory for an archive's entries before they are decoded. */
+  readonly reserveEntries: (bytes: number) => boolean;
+}
+
 async function inspectArchive(
   args: Extract<ParsedArgs, { verb: "sync-apply" }>,
   body: Uint8Array,
   lease: DataPlaneLease,
-  authorized: () => boolean,
-): Promise<ParsedArgs | Failure | "archiveQuota" | "stopped"> {
+  { authorized, reserveEntries }: BodyChecks,
+): Promise<ParsedArgs | Failure | "archiveQuota" | "bodyBudget" | "stopped"> {
   try {
     const archive = TarArchiveReader.takingOwnershipOf(body);
-    const inspected = await archive.inspectOwned(undefined, () => {
+    const check = (): void => {
       if (!authorized()) throw new SyncLeaseInvalid();
-    });
+    };
+    const inspected = await archive.inspectOwned(undefined, check, reserveEntries);
     return inspected.expandedBytes > transferLimit(lease) ? "quota" : { ...args, archive };
   } catch (error) {
+    if (error instanceof SyncCapacity) return "bodyBudget";
     if (error instanceof SyncQuota) return "archiveQuota";
     if (error instanceof SyncLeaseInvalid) return "stopped";
     // Archive policy runs after workspace admission, unlike byte framing and quota checks.
@@ -228,21 +239,18 @@ export async function validateEnd(
   return typeof end === "string" ? end : undefined;
 }
 
-/**
- * Reads the body and checks it. No activity is held yet, so nothing aborts a long check when the
- * lease ends: `authorized` is asked at each of its yields, and "stopped" means it answered no.
- */
+/** Reads the body and checks it; "stopped" means that `authorized` answered no. */
 export async function validateBody(
   pipe: RequestPipe,
   args: ParsedArgs,
   lease: DataPlaneLease,
-  authorized: () => boolean,
-): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota" | "stopped"> {
+  checks: BodyChecks,
+): Promise<ParsedArgs | Failure | "bodyTimeout" | "archiveQuota" | "bodyBudget" | "stopped"> {
   // The end of any other request's input came before its arguments were built.
   if (args.verb !== "sync-apply" && args.verb !== "git-in") return args;
   const body = await readToEnd(pipe, args.args.bytes);
   if (typeof body === "string") return body;
   return args.verb === "git-in"
     ? { ...args, body }
-    : await inspectArchive(args, body, lease, authorized);
+    : await inspectArchive(args, body, lease, checks);
 }

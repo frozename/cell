@@ -6,6 +6,7 @@ import * as workspaceSync from "../src/workspace/sync.js";
 // Kills: a renamed or dropped runtime export on the workspace index module.
 test("workspace index export surface is unchanged", () => {
   expect(Object.keys(workspaceIndex).sort()).toEqual([
+    "SyncCapacity",
     "SyncLeaseInvalid",
     "SyncQuota",
     "SyncReject",
@@ -15,6 +16,8 @@ test("workspace index export surface is unchanged", () => {
     "WorkspaceSync",
     "calculatePlan",
     "checkedInspection",
+    "inByteOrder",
+    "maxArchiveMemoryBytes",
     "parseManifest",
     "parsePlanResponse",
     "paxMilliseconds",

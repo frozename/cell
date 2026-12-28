@@ -7,12 +7,15 @@ import {
 import {
   type ArchiveEntry,
   type ContentSource,
+  inByteOrder,
   type IsolationLeaseOptions,
+  parsePlanResponse,
   paxMilliseconds,
   type SuppliedContent,
   SyncQuota,
   SyncReject,
   SyncUnavailable,
+  type WorkPacer,
 } from "@cell/executor";
 import { isAbsolute, normalize } from "node:path";
 
@@ -196,48 +199,128 @@ function sourceBytes(source: EntrySource | undefined): number {
   return source === undefined ? 0 : Buffer.byteLength(`,"source":${JSON.stringify(source)}`);
 }
 
+const headerPieceLength = 64 * 1024;
+
+/** UTF-8 text built from many short parts; nothing past `cap` bytes is kept, only counted. */
+class HeaderText {
+  private readonly pieces: Uint8Array[] = [];
+  private readonly encoder = new TextEncoder();
+  private readonly pacer: WorkPacer;
+  private readonly cap: number;
+  private text = "";
+  private bytes = 0;
+
+  constructor(pacer: WorkPacer, cap: number) {
+    this.pacer = pacer;
+    this.cap = cap;
+  }
+
+  add(part: string): Promise<void> | undefined {
+    this.text += part;
+    if (this.text.length >= headerPieceLength) this.encode();
+    return this.pacer.spend(part.length);
+  }
+
+  /** Adds what JSON.stringify writes for an array of the values. */
+  async addList(values: Iterable<unknown>): Promise<void> {
+    let separator = "[";
+    for (const value of values) {
+      await this.add(separator + JSON.stringify(value));
+      separator = ",";
+    }
+    await this.add(separator === "[" ? "[]" : "]");
+  }
+
+  size(): number {
+    this.encode();
+    return this.bytes;
+  }
+
+  whole(): Uint8Array {
+    this.encode();
+    return Buffer.concat(this.pieces, this.bytes);
+  }
+
+  // Every part is JSON of whole values, so no character is split between two pieces.
+  private encode(): void {
+    const piece = this.encoder.encode(this.text);
+    this.text = "";
+    this.bytes += piece.length;
+    if (this.bytes <= this.cap) this.pieces.push(piece);
+    else this.pieces.length = 0;
+  }
+}
+
 /**
- * The header the helper is sent ahead of a batch's bytes. A source is only a saving, so it is
- * carried only while the header stays within its cap: a batch is refused for its header exactly
- * when it would be without sources, and an entry whose source is left out has its bytes written
- * like any entry that was never offered one.
+ * The header the helper is sent ahead of a batch's bytes, byte for byte the JSON text of the
+ * whole. A source is only a saving, so it is carried only while the header stays within its cap: a
+ * batch is refused for its header exactly when it would be without sources, and an entry whose
+ * source is left out has its bytes written like any entry that was never offered one. The event
+ * loop is yielded between entries; `pacer` ends the work early by throwing at a yield.
  */
-export function batchHeader(
+export async function batchHeader(
   batch: WorkspaceUpload,
   managedViews: readonly string[],
+  pacer: WorkPacer,
   cap = maxHeaderBytes,
-): Uint8Array {
-  const entries = batch.install.map(({ entry }) => entry);
-  const encode = (install: readonly object[]): Uint8Array =>
-    new TextEncoder().encode(
-      JSON.stringify({ remove: batch.remove, install, bytes: batch.bytes, managedViews }),
-    );
-  const header = encode(entries);
-  if (header.length <= cap) return header;
-  const sources = entries.reduce((total, entry) => total + sourceBytes(sourceOf(entry)), 0);
-  let room = cap - (header.length - sources);
+): Promise<Uint8Array> {
+  const encode = async (install: Iterable<object>): Promise<HeaderText> => {
+    const text = new HeaderText(pacer, cap);
+    await text.add('{"remove":');
+    await text.addList(batch.remove);
+    await text.add(',"install":');
+    await text.addList(install);
+    await text.add(`,"bytes":${JSON.stringify(batch.bytes)},"managedViews":`);
+    await text.addList(managedViews);
+    await text.add("}");
+    return text;
+  };
+  let sources = 0;
+  function* whole(): Generator<InstallEntry> {
+    for (const { entry } of batch.install) {
+      sources += sourceBytes(sourceOf(entry));
+      yield entry;
+    }
+  }
+  const header = await encode(whole());
+  if (header.size() <= cap) return header.whole();
+  let room = cap - (header.size() - sources);
   if (room < 0) throw new SyncQuota();
-  return encode(
-    entries.map((entry) => {
+  function* fitting(): Generator<object> {
+    for (const { entry } of batch.install) {
       const cost = sourceBytes(sourceOf(entry));
       if (cost <= room) {
         room -= cost;
-        return entry;
+        yield entry;
+      } else {
+        // An undefined member is not written, and the entry's other members keep their order.
+        yield { ...entry, source: undefined };
       }
-      // An undefined member is not written, and the entry's other members keep their order.
-      return { ...entry, source: undefined };
-    }),
-  );
+    }
+  }
+  return (await encode(fitting())).whole();
 }
 
-export function workspaceUpload(
+/** The same check as `validPaths`, for the node's own process: it yields the event loop. */
+async function validPathsPaced(paths: Iterable<string>, pacer: WorkPacer): Promise<boolean> {
+  const remove = await inByteOrder(paths, pacer);
+  return (await parsePlanResponse({ planId: "batch", need: [], remove }, pacer)) !== undefined;
+}
+
+/**
+ * What a batch uploads, once its paths, entries and sizes are checked. The event loop is yielded
+ * between paths and entries; `pacer` ends the work early by throwing at a yield. The caller must
+ * not change the inputs before the promise settles.
+ */
+export async function workspaceUpload(
   paths: readonly string[],
   entries: readonly ArchiveEntry[],
   remaining: RemainingStorage,
+  pacer: WorkPacer,
   supplied?: SuppliedContent,
-): WorkspaceUpload {
+): Promise<WorkspaceUpload> {
   if (paths.length > maxBatchEntries || entries.length > maxBatchEntries) throw new SyncQuota();
-  if (!validPaths(paths)) throw new SyncReject();
+  if (!(await validPathsPaced(paths, pacer))) throw new SyncReject();
   if (entries.length === 0) return { remove: [...paths], install: [], bytes: 0 };
   const budget = remaining();
   if (
@@ -247,14 +330,23 @@ export function workspaceUpload(
     budget.bytes < 0
   )
     throw new SyncUnavailable("invalid workspace storage budget");
-  const install = entries.map((source) => ({
-    entry: metadata(source, supplied?.sources.get(source.path)),
-    data: source.data,
-  }));
-  const bytes = install.reduce((total, { entry }) => total + entry.size, 0);
+  const install: { readonly entry: InstallEntry; readonly data: Uint8Array }[] = [];
+  let bytes = 0;
+  for (const source of entries) {
+    const entry = metadata(source, supplied?.sources.get(source.path));
+    install.push({ entry, data: source.data });
+    bytes += entry.size;
+    await pacer.spend(0);
+  }
   if (entries.length > budget.entries || bytes > Math.min(budget.bytes, MAX_TRANSFER_BYTES))
     throw new SyncQuota();
-  if (!validPaths(install.map(({ entry }) => entry.path))) throw new SyncReject();
+  if (
+    !(await validPathsPaced(
+      install.map(({ entry }) => entry.path),
+      pacer,
+    ))
+  )
+    throw new SyncReject();
   const upload = { remove: [...paths], install, bytes };
   if (supplied === undefined) return upload;
   return {

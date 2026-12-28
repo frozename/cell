@@ -10,7 +10,7 @@ import {
   validateBody,
   validateEnd,
 } from "./arguments.js";
-import { reserveSyncBody } from "./body-budget.js";
+import { reserveEntries, reserveSyncBody } from "./body-budget.js";
 import { headerTurn } from "./header-turns.js";
 import { applyPolicy, idleNeutralVerbs, isImplemented, workspacePolicy } from "./policy.js";
 import { RequestPlace } from "./request-places.js";
@@ -126,7 +126,7 @@ function bodyFailure(
   input: HandleDataPlaneInput,
   code: Exclude<Awaited<ReturnType<typeof validateBody>>, ParsedArgs | "stopped">,
 ): Outcome {
-  if (code !== "quota") observe(input, "decodeGuardTrips");
+  if (code !== "quota" && code !== "bodyBudget") observe(input, "decodeGuardTrips");
   return failure(errors[code === "archiveQuota" ? "quota" : code]);
 }
 
@@ -206,8 +206,18 @@ async function receiveBody(
   output: ReplyPipe,
   place: RequestPlace,
 ): Promise<Outcome> {
-  const authorized = (): boolean => typeof authorize(input, line) !== "string";
-  const validated = await validateBody(pipe, args, auth.lease, authorized);
+  const { bodyBudgetBytes, bodyBudgetPerClientBytes } = input.deps;
+  const validated = await validateBody(pipe, args, auth.lease, {
+    authorized: () => typeof authorize(input, line) !== "string",
+    reserveEntries: (bytes) =>
+      reserveEntries(
+        auth.lease.id,
+        input.clientId,
+        bytes,
+        bodyBudgetBytes,
+        bodyBudgetPerClientBytes,
+      ),
+  });
   // Admission states why the lease no longer allows the request, as it does after any body.
   if (validated === "stopped") return await operate(input, line, args, auth, output, place);
   if (typeof validated === "string") return bodyFailure(input, validated);

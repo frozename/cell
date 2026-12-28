@@ -30,6 +30,7 @@ import { systemClock } from "../exec/clock.js";
 import { execErrors, runStructuredExec } from "../exec/core.js";
 import { derivePrepareNamespace } from "../prepare/cache-key.js";
 import { runPrepare } from "../prepare/run.js";
+import { type InspectionSlot, unboundedInspection } from "../workspace/inspection-slot.js";
 import { classifyInspection } from "../workspace/inspection.js";
 import { SyncCapacity } from "../workspace/sync-errors.js";
 import {
@@ -80,6 +81,11 @@ export interface LeaseRuntimeOptions extends IsolationLeaseOptions {
    * it. Its scope must be the lease's client.
    */
   readonly checkCache?: CheckCacheOptions;
+  /**
+   * Bounds the inspections that sync plans run at once, each held until its plan is made; absent
+   * means that nothing does. The check cache has its own option.
+   */
+  readonly inspectionSlot?: InspectionSlot;
   readonly dependencyCache?: {
     readonly client: string;
     readonly store: DependencyCacheStore;
@@ -500,6 +506,7 @@ export class LeaseRuntime {
     if (!required && previous === undefined)
       return await sync.plan(leaseId, this.leaseState, manifest, undefined, undefined, supply);
     if (applier.inspect === undefined) throw new SyncUnavailable();
+    const inspect = applier.inspect.bind(applier);
     const pacer = new WorkPacer(this.checkLease);
     const desired = await validateDesiredManifest(manifest, pacer);
     const wanted = desired.flatMap(({ type, path, size }) =>
@@ -511,13 +518,15 @@ export class LeaseRuntime {
       wanted.every(({ path, size }) => previous.get(path) === size)
     )
       return await sync.plan(leaseId, this.leaseState, desired, undefined, undefined, supply);
-    const { entries, stale } = await classifyInspection(
-      await applier.inspect(this.lifetime.signal, wanted),
-      pacer,
-    );
-    // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
-    this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
-    return await sync.plan(leaseId, this.leaseState, desired, entries, stale, supply);
+    const { signal } = this.lifetime;
+    const { inspectionSlot = unboundedInspection } = this.options;
+    return await inspectionSlot(signal, async () => {
+      this.checkLease();
+      const { entries, stale } = await classifyInspection(await inspect(signal, wanted), pacer);
+      // Until apply publishes a complete snapshot, the retained digest set depends on these hints.
+      this.inspectedWanted = new Map(wanted.map(({ path, size }) => [path, size]));
+      return await sync.plan(leaseId, this.leaseState, desired, entries, stale, supply);
+    });
   }
 
   syncApply(input: LeaseRuntimeSyncApplyInput): Promise<LeaseRuntimeResult<SyncApplyResponse>> {

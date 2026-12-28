@@ -16,6 +16,7 @@ import { isCredentialValue } from "../credentials.js";
 import { reserveSupplied } from "../data-plane/body-budget.js";
 import { createWorkspacePublisher } from "../workspace-state.js";
 import { leaseCheckCache } from "./check-cache.js";
+import { InspectionGate } from "./inspection-gate.js";
 import { provisionWorkspace, type WorkspaceReuse } from "./workspace-provision.js";
 
 /** `start` has already proven the backend provisions workspaces; this narrows the type only. */
@@ -61,6 +62,10 @@ export class RuntimeRegistry {
   private readonly entries = new Map<string, Entry>();
   private readonly locks = new TupleLocks();
   private readonly slots = new InputSlots();
+  private readonly inspections: InspectionGate;
+  /** Leases whose workspace is being provisioned; ending one stops its wait for an inspection. */
+  private readonly provisioning = new Map<string, AbortController>();
+  private readonly closing = new AbortController();
   private readonly publish: ReturnType<typeof createWorkspacePublisher>;
 
   private readonly deps: NodeServiceDependencies;
@@ -91,6 +96,7 @@ export class RuntimeRegistry {
     this.onWorkspaceAdopt = onWorkspaceAdopt;
     this.checkCache = checkCache;
     this.publish = createWorkspacePublisher(store);
+    this.inspections = new InspectionGate(deps);
   }
 
   get(id: string): LeaseRuntime | undefined {
@@ -115,6 +121,20 @@ export class RuntimeRegistry {
       : "none";
   }
 
+  /** Runs `provision` with a signal that aborts when the lease ends before it has a runtime. */
+  private async provision<T>(
+    leaseId: string,
+    provision: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const ending = new AbortController();
+    this.provisioning.set(leaseId, ending);
+    try {
+      return await provision(AbortSignal.any([ending.signal, this.closing.signal]));
+    } finally {
+      this.provisioning.delete(leaseId);
+    }
+  }
+
   private async start(lease: ControlUnitLease): ReturnType<ControlUnits["start"]> {
     const { leaseId, kind, limits, flavour, class: classId } = lease;
     const backend = this.deps.resolveBackend(flavour, classId);
@@ -127,23 +147,27 @@ export class RuntimeRegistry {
       return { ok: false } as const;
     }
     const options = this.deps.runtimeOptions?.(lease);
-    const provisioned = await provisionWorkspace(
-      {
-        createWorkspace: (id: string, slot?: string): Promise<string> =>
-          requireBackendWorkspace(backend)(id, slot),
-        setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
-        reuse: this.workspaceReuse,
-        backend,
-        reuseStore:
-          this.workspaceReuse === "off"
-            ? undefined
-            : this.store.workspaceReuse({ retainS: this.deps.workspaceRetention.retainS }),
-        workspaces: this.store,
-        reuseStorage: this.deps.workspaceReuseStorage,
-        workspaceStorageRemaining: options?.workspaceStorageRemaining,
-        onWorkspaceAdopt: this.onWorkspaceAdopt,
-      },
-      lease,
+    const inspectionSlot = this.inspections.slotFor(lease.client);
+    const provisioned = await this.provision(leaseId, (signal) =>
+      provisionWorkspace(
+        {
+          createWorkspace: (id: string, slot?: string): Promise<string> =>
+            requireBackendWorkspace(backend)(id, slot),
+          setOwned: this.store.workspaceGc.setOwned.bind(this.store.workspaceGc),
+          reuse: this.workspaceReuse,
+          backend,
+          reuseStore:
+            this.workspaceReuse === "off"
+              ? undefined
+              : this.store.workspaceReuse({ retainS: this.deps.workspaceRetention.retainS }),
+          workspaces: this.store,
+          reuseStorage: this.deps.workspaceReuseStorage,
+          workspaceStorageRemaining: options?.workspaceStorageRemaining,
+          onWorkspaceAdopt: this.onWorkspaceAdopt,
+          inspecting: (inspect) => inspectionSlot(signal, inspect),
+        },
+        lease,
+      ),
     );
     if (provisioned === undefined) return { ok: false } as const;
     const content =
@@ -183,7 +207,8 @@ export class RuntimeRegistry {
           prepareNetwork: this.prepareNetwork(flavour, classId),
         },
         ...(content === undefined ? {} : { content }),
-        ...leaseCheckCache(this.deps, this.checkCache, lease, options?.image),
+        ...leaseCheckCache(this.deps, this.checkCache, lease, options?.image, inspectionSlot),
+        inspectionSlot,
         publish: this.publish,
         beforeMutation: this.store.markWorkspaceUnready.bind(this.store),
         beforeUnitReplacement: this.store.markUnitReplacement.bind(this.store, leaseId),
@@ -257,6 +282,7 @@ export class RuntimeRegistry {
 
   readonly units: ControlUnits = {
     start: (lease) => this.start(lease),
+    ending: (id) => this.provisioning.get(id)?.abort(),
     terminate: async (id, reason) => {
       let stopped: Stopped = { cleaned: false };
       try {
@@ -267,6 +293,11 @@ export class RuntimeRegistry {
       }
     },
   };
+
+  /** Lets no lease wait for an inspection before it starts, so a closing service need not either. */
+  endInspectionWaits(): void {
+    this.closing.abort();
+  }
 
   async close(): Promise<(Stopped & { id: string })[]> {
     return await Promise.all(

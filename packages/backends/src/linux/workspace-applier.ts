@@ -1,4 +1,9 @@
-import type { PrepareWorkspacePublication, WorkspaceApplier } from "@cell/executor";
+import type {
+  ArchiveEntry,
+  PrepareWorkspacePublication,
+  SuppliedContent,
+  WorkspaceApplier,
+} from "@cell/executor";
 
 import { SyncLeaseInvalid, SyncUnavailable, WorkPacer } from "@cell/executor";
 import { dirname } from "node:path";
@@ -25,6 +30,13 @@ import {
   workspaceUpload,
 } from "./workspace-protocol.js";
 import { revalidationRow } from "./workspace-revalidate.js";
+
+/** Paces the node's own work for a lease; it ends at the first yield after the lease has. */
+function leasePacer(signal: AbortSignal | undefined): WorkPacer {
+  return new WorkPacer(() => {
+    if (signal !== undefined) checkWorkspaceLease(signal);
+  });
+}
 
 const unlimited = Number.MAX_SAFE_INTEGER;
 // Both Podman pause transitions have 2 s management bounds, plus helper shutdown.
@@ -149,13 +161,10 @@ function isolatedInspect(
     // exec, and the runtime fences plans against changes to the workspace generation.
     return await gate.apply(leaseId, signal, async (active) => {
       const request = command(helperArguments(controls.launcher, "inspect", workspace, leaseId));
-      const pacer = new WorkPacer(() => {
-        checkWorkspaceLease(active);
-      });
       const input =
         wanted === undefined
           ? request
-          : { ...request, stdin: await encodeWantedFiles(wanted, pacer) };
+          : { ...request, stdin: await encodeWantedFiles(wanted, leasePacer(active)) };
       return await runWorkspaceInspection(input, run, inspectionTimeoutMs, active);
     });
   };
@@ -316,15 +325,22 @@ export function workspaceApplier(
   apply: IsolatedBatch,
   remaining: RemainingStorage = () => ({ bytes: unlimited, entries: unlimited }),
 ): WorkspaceApplier {
+  const upload = async (
+    paths: readonly string[],
+    entries: readonly ArchiveEntry[],
+    signal: AbortSignal | undefined,
+    supplied?: SuppliedContent,
+  ): Promise<WorkspaceUpload> =>
+    await workspaceUpload(paths, entries, remaining, leasePacer(signal), supplied);
   return {
     removeEntries: async (paths, signal): Promise<void> => {
-      await apply(workspaceUpload(paths, [], remaining), signal);
+      await apply(await upload(paths, [], signal), signal);
     },
     installEntries: async (entries, signal, supplied): Promise<void> => {
-      await apply(workspaceUpload([], entries, remaining, supplied), signal);
+      await apply(await upload([], entries, signal, supplied), signal);
     },
     applyBatch: async (paths, entries, signal, prepare, supplied): Promise<void> => {
-      await apply(workspaceUpload(paths, entries, remaining, supplied), signal, prepare);
+      await apply(await upload(paths, entries, signal, supplied), signal, prepare);
     },
   };
 }

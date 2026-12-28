@@ -5,7 +5,7 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncQuota, SyncUnavailable } from "@cell/executor";
+import { SyncQuota, SyncUnavailable, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -384,6 +384,8 @@ test("only offered files with a well-formed source carry one to the helper", asy
   }
 });
 
+const unpaced = (): WorkPacer => new WorkPacer(() => undefined);
+
 /** Which entries of a header, read as the helper reads it, carry a source. */
 function carried(frame: Uint8Array): boolean[] {
   const header: unknown = JSON.parse(new TextDecoder().decode(frame));
@@ -394,32 +396,36 @@ function carried(frame: Uint8Array): boolean[] {
 
 // Kills: refusing a batch as over quota for the store paths its header carries when the same
 // batch fits without them, sending a header past the cap, or leaving out a source that fits.
-test("sources are carried only while the batch header stays within its cap", () => {
+test("sources are carried only while the batch header stays within its cap", async () => {
   const entries = ["a", "b", "c", "d"].map((path) => file(path, "first"));
   const remaining = (): { entries: number; bytes: number } => ({ entries: 8, bytes: 64 });
   const source = { file: `/store/${sha("first")}`, sha256: sha("first") };
   const { supplied } = offer({});
   const sources = new Map(entries.map(({ path }) => [path, source]));
-  const offered = workspaceUpload([], entries, remaining, { ...supplied, sources });
-  const plain = batchHeader(workspaceUpload([], entries, remaining), []);
-  const whole = batchHeader(offered, []);
+  const offered = await workspaceUpload([], entries, remaining, unpaced(), {
+    ...supplied,
+    sources,
+  });
+  const bare = await workspaceUpload([], entries, remaining, unpaced());
+  const plain = await batchHeader(bare, [], unpaced());
+  const whole = await batchHeader(offered, [], unpaced());
   const each = (whole.length - plain.length) / entries.length;
   expect(carried(whole)).toEqual([true, true, true, true]);
-  const two = batchHeader(offered, [], plain.length + 2 * each);
+  const two = await batchHeader(offered, [], unpaced(), plain.length + 2 * each);
   expect([two.length, carried(two)]).toEqual([plain.length + 2 * each, [true, true, false, false]]);
-  expect(carried(batchHeader(offered, [], plain.length + 2 * each - 1))).toEqual([
+  expect(carried(await batchHeader(offered, [], unpaced(), plain.length + 2 * each - 1))).toEqual([
     true,
     false,
     false,
     false,
   ]);
   // With room for none, the header is byte for byte the one the batch has without an offer.
-  expect(batchHeader(offered, [], plain.length)).toEqual(plain);
+  expect(await batchHeader(offered, [], unpaced(), plain.length)).toEqual(plain);
   // A batch too large without sources is refused the same with them.
-  expect(() => batchHeader(offered, [], plain.length - 1)).toThrow(SyncQuota);
-  expect(() => batchHeader(workspaceUpload([], entries, remaining), [], plain.length - 1)).toThrow(
-    SyncQuota,
-  );
+  for (const batch of [offered, bare])
+    expect(await failure(batchHeader(batch, [], unpaced(), plain.length - 1))).toBeInstanceOf(
+      SyncQuota,
+    );
 });
 
 // Kills: applying the header cap to what the offer adds, so that turning the option on fails a

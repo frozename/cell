@@ -14,3 +14,17 @@ export const maxGlobalPaxHeaders = 1000;
 
 // Node quota for the buffered reader. Even empty members retain an entry and a path.
 export const maxArchiveEntries = 100_000;
+
+/**
+ * The memory a reader counts for each header block it decodes, an entry's or an extended header's,
+ * beside the body itself. It covers the decoded entry and the short-lived values of its parse,
+ * which are most of the peak: 1.2 to 1.4 KiB for an entry and about twice that for one with an
+ * extended header, of which about 0.2 KiB stays until the apply ends.
+ */
+export const archiveHeaderMemoryBytes = 1536;
+/** What a byte of PAX metadata counts for: a path outside Latin-1 holds two bytes a character. */
+export const paxMemoryPerByte = 2;
+/** The most that both count for one archive; each entry has at most one extended header. */
+export const maxArchiveMemoryBytes =
+  (2 * maxArchiveEntries + maxGlobalPaxHeaders) * archiveHeaderMemoryBytes +
+  paxMemoryPerByte * maxTotalPaxMetadataBytes;

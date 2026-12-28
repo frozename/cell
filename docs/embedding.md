@@ -90,12 +90,12 @@ type NodeService = {
 
 Supply these groups of `NodeServiceDependencies`:
 
-| Purpose                     | Fields                                                                                                                                                                                                                                                                                                            |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                                                                                               |
-| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                                                                                                          |
-| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                                                                                                   |
-| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `maxRequestsPerClient`, `maxRequestsPerLease`, `headerBudgetPerClientBytes`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs` and `readDeadlineMs` |
+| Purpose                     | Fields                                                                                                                                                                                                                                                                                                                                                         |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node identity and reporting | `node`, `databasePath`, `sshEndpoint`, `hostReport`                                                                                                                                                                                                                                                                                                            |
+| Admission                   | `admission.catalogue`, `gateInputs`, `thresholds`, `priorityCap`, `activeLeaseLimit`, `pool`, `poolTotals`, `selectSlot`                                                                                                                                                                                                                                       |
+| Authentication and grants   | `controlKeys`, `verifier`, `decodeCredential`, `isOperator`, `execTokenKey`, `execVerbs`, `hasMaintenanceGrant`                                                                                                                                                                                                                                                |
+| Runtime and recovery        | `resolveBackend`, `describeDataPlane`, `allowedEnv`, `workspaceRetention`; optional `liveLeaseIds`, `runtimeOptions`, `maxRequestsPerClient`, `maxRequestsPerLease`, `headerBudgetPerClientBytes`, `bodyBudgetBytes`, `bodyBudgetPerClientBytes`, `bodyMinBytesPerSecond`, `bodyRateGraceMs`, `readDeadlineMs`, `maxInspections` and `maxInspectionsPerClient` |
 
 Optional `admission.maxPending` (default 1024) and `admission.maxPendingPerClient` (default 64)
 bound queued acquires. An acquire that would have to queue beyond either bound is refused at once
@@ -131,6 +131,10 @@ none of them. Validating a manifest and planning, and checking the arguments, en
 of a command for credential content, come after these steps and yield as they go. They stop at the
 next yield once the lease has ended.
 
+Inspections of workspaces are bounded as well, because each holds up to 32 MiB of rows and what is
+parsed from them: `maxInspections` (default 8) for the node and `maxInspectionsPerClient` (default 4)
+for one client. An inspection past either waits its turn, until its lease ends; it is not refused.
+
 The transport must bound what the node cannot see:
 
 - Limit concurrent data-plane sessions per authenticated client, and in total across clients. Up to
@@ -149,12 +153,14 @@ The transport must bound what the node cannot see:
   returns, even if the client is still sending.
 
 Concurrent sync bodies from one client are limited to a share of the node budget, first
-reservation included. Unless `bodyBudgetPerClientBytes` is set, the share is the larger of half the
-budget and the largest single transfer (capped at the budget), so one maximal upload always fits:
-`max(budget / 2, min(budget, MAX_TRANSFER_BYTES))`. Per-client fairness is therefore enforced by
-default only when the budget exceeds twice `MAX_TRANSFER_BYTES`; at smaller budgets one client may
-hold the whole budget, and setting `bodyBudgetPerClientBytes` explicitly restores fairness there.
-An explicit share below a body's size refuses that body. With a content store, the bytes an apply
+reservation included. The budgets also count the memory of an archive's entries, reserved while the
+archive is parsed: 1.5 KiB for each entry and each extended header, and twice the PAX metadata. Unless
+`bodyBudgetPerClientBytes` is set, the share is the larger of half the budget and the largest apply
+(capped at the budget), so one maximal upload always fits. The largest apply is `MAX_TRANSFER_BYTES`
+and the entries of the fullest archive, together about 935 MiB, and the default budget is twice that.
+Half the budget is therefore a client's share only when the budget exceeds that default; at smaller
+budgets one client may hold most or all of it, and setting `bodyBudgetPerClientBytes` explicitly
+restores fairness there. An explicit share below what an apply reserves refuses that apply. With a content store, the bytes an apply
 reads from it are reserved in the same budgets, together with the body, and held until the install
 has ended. Stalled bodies are cut off below a minimum
 transfer rate. A `sync-apply` naming an unknown plan, or arriving while the workspace could not be

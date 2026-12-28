@@ -84,6 +84,8 @@ export type WorkspaceAdoptDeps = {
   readonly reuseStorage?: WorkspaceReuseStorageGate | undefined;
   readonly workspaceStorageRemaining?: (() => WorkspaceStorageBudget) | undefined;
   readonly onWorkspaceAdopt?: ((event: WorkspaceAdoptEvent) => void) | undefined;
+  /** Runs the inspection of a donor, and may delay it; a rejection before it ran changes nothing. */
+  readonly inspecting?: (<T>(inspect: () => Promise<T>) => Promise<T>) | undefined;
 };
 
 export type AdoptLease = Pick<ControlUnitLease, "leaseId"> &
@@ -691,7 +693,8 @@ export async function provisionWithReuse(
   let prepared: Prepared;
   const evidence: DonorEvidence = { suspect: false };
   try {
-    prepared = await prepareAdoption(adoption, evidence);
+    const prepare = (): Promise<Prepared> => prepareAdoption(adoption, evidence);
+    prepared = await (deps.inspecting === undefined ? prepare() : deps.inspecting(prepare));
   } catch {
     // A throw before any rename (a budget probe, the store) must not strand the
     // claim; it taints the donor only when the donor itself looked suspect.

@@ -69,6 +69,8 @@ type BackendState = {
   installed: ArchiveEntry[];
   /** What the unit's workspace inspection reports; empty by default. */
   inspected?: readonly InspectedEntry[];
+  /** Awaited by each inspection of a unit's workspace, before it reports. */
+  onInspect?: () => Promise<void>;
   /** How often a unit was asked for the complete inspection that only the check cache needs. */
   completeInspections: number;
   /** The exit code of every spawned child; 7 by default. */
@@ -147,9 +149,14 @@ function childExit({ exitRc = 7 }: BackendState): IsolationExit {
   return { rc: exitRc, cpuS: 0, peakRssKiB: 0 };
 }
 
+async function inspection(state: BackendState): Promise<readonly InspectedEntry[]> {
+  await state.onInspect?.();
+  return state.inspected ?? [];
+}
+
 function completeInspection(state: BackendState): Promise<readonly InspectedEntry[]> {
   state.completeInspections += 1;
-  return Promise.resolve(state.inspected ?? []);
+  return inspection(state);
 }
 
 function cleanUnit(state: BackendState, leaseId: string): Promise<void> {
@@ -190,7 +197,7 @@ function fakeBackend(state: BackendState): IsolationBackend {
         ...(state.signal === undefined ? {} : { signal: state.signal }),
         ...(state.gitImport === undefined ? {} : { gitImport: state.gitImport }),
         workspaceApplier: {
-          inspect: (): Promise<readonly InspectedEntry[]> => Promise.resolve(state.inspected ?? []),
+          inspect: () => inspection(state),
           inspectComplete: () => completeInspection(state),
           removeEntries(paths): Promise<void> {
             state.entryRemovals.push([...paths]);

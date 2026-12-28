@@ -16,19 +16,21 @@ function bodySize(): number {
   throw new TypeError("CELL_SYNC_APPLY_MEMORY_MIB must be 64 or 512");
 }
 
-// Kills: retaining a second payload copy during trusted sync-apply parsing, validation or installation, or moving the baseline after body allocation.
-test("sync apply peak memory stays within 1.1 times the body size", async () => {
-  const child = Bun.spawn([process.execPath, join(import.meta.dir, "sync-apply-memory-child.ts")], {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+async function measured(...args: readonly string[]): Promise<number[]> {
+  const script = join(import.meta.dir, "sync-apply-memory-child.ts");
+  const child = Bun.spawn([process.execPath, script, ...args], { stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
   expect(code, stderr).toBe(0);
-  const [baseline, afterBody, peak, bodyBytes] = numericLines(stdout);
+  return numericLines(stdout);
+}
+
+// Kills: retaining a second payload copy during trusted sync-apply parsing, validation or installation, or moving the baseline after body allocation.
+test("sync apply peak memory stays within 1.1 times the body size", async () => {
+  const [baseline, afterBody, peak, bodyBytes] = await measured();
   const configuredBodyBytes = bodySize();
   expect(baseline).toBeGreaterThan(0);
   expect(afterBody).toBeGreaterThanOrEqual(baseline ?? 0);
@@ -46,4 +48,15 @@ test("sync apply peak memory stays within 1.1 times the body size", async () => 
   // former multi-copy behaviour (about 3x) is excluded.
   const instrumented = readEnv("CELL_PARSER_COVERAGE_OUTPUT") !== undefined;
   expect(ratio).toBeLessThan(instrumented ? 2.5 : 1.1);
+}, 120_000);
+
+// Kills: counting much less for the entries of an archive than an apply of many small ones takes.
+test("an apply of many small files stays near its body and the memory counted for its entries", async () => {
+  const [baseline, , peak, bodyBytes, counted] = await measured("entries");
+  expect(counted).toBeGreaterThan(bodyBytes ?? 0);
+  const growth = (peak ?? 0) - (baseline ?? 0);
+  // About 1.0 to 1.5 in local measurements: when the runtime collects garbage decides the rest.
+  const instrumented = readEnv("CELL_PARSER_COVERAGE_OUTPUT") !== undefined;
+  const limit = instrumented ? 4 : 2;
+  expect(growth / ((bodyBytes ?? 0) + (counted ?? 0))).toBeLessThan(limit);
 }, 120_000);

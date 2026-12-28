@@ -1,6 +1,6 @@
 import type { ArchiveEntry, ArchiveReader } from "./sync-types.js";
 
-import { SyncLeaseInvalid, SyncQuota, SyncReject } from "./sync-errors.js";
+import { SyncCapacity, SyncLeaseInvalid, SyncQuota, SyncReject } from "./sync-errors.js";
 import {
   decimal,
   field,
@@ -13,11 +13,13 @@ import {
 } from "./tar-fields.js";
 import { tarBlockBytes, TarStream } from "./tar-stream.js";
 import {
+  archiveHeaderMemoryBytes,
   maxArchiveEntries,
   maxEntryPayloadBytes,
   maxGlobalPaxHeaders,
   maxPaxMetadataBytes,
   maxTotalPaxMetadataBytes,
+  paxMemoryPerByte,
 } from "./transfer-limits.js";
 import { WorkPacer } from "./work-pacer.js";
 
@@ -73,6 +75,9 @@ function entry(
   return result;
 }
 
+/** Counts memory the parse is about to take; false when there is no room for it. */
+type HoldMemory = (bytes: number) => boolean;
+
 class Parser {
   private readonly entries: ArchiveEntry[] = [];
   private readonly seen = new Set<string>();
@@ -84,10 +89,16 @@ class Parser {
 
   private readonly stream: TarStream;
   private readonly pacer: WorkPacer;
+  private readonly holdMemory: HoldMemory;
 
-  constructor(stream: TarStream, pacer: WorkPacer) {
+  constructor(stream: TarStream, pacer: WorkPacer, holdMemory: HoldMemory) {
     this.stream = stream;
     this.pacer = pacer;
+    this.holdMemory = holdMemory;
+  }
+
+  private hold(bytes: number): void {
+    if (!this.holdMemory(bytes)) throw new SyncCapacity();
   }
 
   async read(): Promise<ArchiveEntry[]> {
@@ -119,6 +130,7 @@ class Parser {
       this.globalPaxHeaders > maxGlobalPaxHeaders
     )
       throw new SyncQuota();
+    this.hold(archiveHeaderMemoryBytes + paxMemoryPerByte * size);
     const values = await pax(await readBlockAlignedPayload(this.stream, size), this.pacer);
     if (global) {
       for (const [key, value] of values) {
@@ -139,6 +151,7 @@ class Parser {
     }
     const type = entryType(block);
     if (this.entries.length >= maxArchiveEntries) throw new SyncQuota();
+    this.hold(archiveHeaderMemoryBytes);
     const effective = new Map(this.globalPaxAttributes);
     for (const [key, value] of this.localPaxAttributes ?? []) {
       if (value === "") effective.delete(key);
@@ -167,6 +180,7 @@ async function parseSource(
   signal: AbortSignal | undefined,
   ownedBytes?: number,
   check?: () => void,
+  holdMemory: HoldMemory = () => true,
 ): Promise<ArchiveContents> {
   let stream: TarStream | undefined;
   try {
@@ -177,12 +191,13 @@ async function parseSource(
       signal?.throwIfAborted();
       check?.();
     });
-    const entries = await new Parser(stream, pacer).read();
+    const entries = await new Parser(stream, pacer, holdMemory).read();
     signal?.throwIfAborted();
     return { bytes: stream.bytes, entries };
   } catch (error) {
     if (signal?.aborted === true) throw new SyncLeaseInvalid();
     if (
+      error instanceof SyncCapacity ||
       error instanceof SyncQuota ||
       error instanceof SyncReject ||
       error instanceof SyncLeaseInvalid
@@ -198,10 +213,11 @@ function parseOwned(
   state: OwnedArchiveState,
   signal: AbortSignal | undefined,
   check?: () => void,
+  holdMemory?: HoldMemory,
 ): Promise<ArchiveContents> {
   const source = state.source;
   state.source = undefined;
-  return parseSource(source, signal, state.bodyBytes, check);
+  return parseSource(source, signal, state.bodyBytes, check, holdMemory);
 }
 
 /**
@@ -259,12 +275,16 @@ export class TarArchiveReader implements ArchiveReader {
     return reader;
   }
 
-  #parse(signal?: AbortSignal, check?: () => void): Promise<ArchiveContents> {
+  #parse(
+    signal?: AbortSignal,
+    check?: () => void,
+    holdMemory?: HoldMemory,
+  ): Promise<ArchiveContents> {
     const owned = ownedArchives.get(this);
-    if (owned !== undefined) return parseOwned(owned, signal, check);
+    if (owned !== undefined) return parseOwned(owned, signal, check, holdMemory);
     const source = this.source;
     this.source = undefined;
-    return parseSource(source, signal, undefined, check);
+    return parseSource(source, signal, undefined, check, holdMemory);
   }
 
   async read(signal?: AbortSignal): Promise<{ bytes: number; entries: ArchiveEntry[] }> {
@@ -277,9 +297,15 @@ export class TarArchiveReader implements ArchiveReader {
    * Parses without exposing entries, allowing WorkspaceSync to take their sole owned references.
    * The parse yields the event loop. An aborted signal ends it at the next yield, and so does
    * `check`, which runs after every yield, by throwing SyncLeaseInvalid.
+   * `holdMemory` is asked for the memory of each header before it is decoded, and its first false
+   * ends the parse with SyncCapacity. Whoever answers gives the memory back.
    */
-  async inspectOwned(signal?: AbortSignal, check?: () => void): Promise<OwnedTarArchiveInspection> {
-    const archive = await this.#parse(signal, check);
+  async inspectOwned(
+    signal?: AbortSignal,
+    check?: () => void,
+    holdMemory?: HoldMemory,
+  ): Promise<OwnedTarArchiveInspection> {
+    const archive = await this.#parse(signal, check, holdMemory);
     const owned = ownedArchives.get(this);
     if (owned !== undefined) owned.retained = archive;
     return {

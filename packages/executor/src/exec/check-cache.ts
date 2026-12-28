@@ -6,6 +6,7 @@ import type { InspectedEntry } from "../workspace/inspection.js";
 import type { RevalidationRow } from "../workspace/revalidation.js";
 import type { ExecOptions, StructuredExecResult } from "./types.js";
 
+import { type InspectionSlot, unboundedInspection } from "../workspace/inspection-slot.js";
 import { SyncLeaseInvalid } from "../workspace/sync-errors.js";
 import { checkedInspection, isCheckedInspection } from "../workspace/validated.js";
 import { WorkPacer } from "../workspace/work-pacer.js";
@@ -138,6 +139,8 @@ export interface CheckCacheOptions {
   readonly scope: string;
   /** Shadow mode only: how the fresh result compared with the cached one. A throw is ignored. */
   readonly onShadow?: (outcome: ShadowOutcome) => void;
+  /** Bounds the inspections that run at once; absent means that nothing does. */
+  readonly inspectionSlot?: InspectionSlot;
 }
 
 interface Capture {
@@ -263,17 +266,22 @@ function ordinary(rows: readonly RevalidationRow[]): InspectedEntry[] {
 async function inputTreeDigest(
   options: ExecOptions,
   dependencies: ActionDependencyView | null,
+  slot: InspectionSlot = unboundedInspection,
 ): Promise<string | undefined> {
+  const { signal } = options;
   const applier = options.unit.workspaceApplier;
   if (applier?.inspectComplete === undefined) return undefined;
+  const inspectComplete = applier.inspectComplete.bind(applier);
   try {
-    const rows = await applier.inspectComplete(options.signal);
-    const mounts = mountpoints(rows, dependencies);
-    if (mounts === undefined) return undefined;
-    const pacer = new WorkPacer(() => {
-      if (options.signal.aborted) throw new SyncLeaseInvalid();
+    return await slot(signal, async () => {
+      const rows = await inspectComplete(signal);
+      const mounts = mountpoints(rows, dependencies);
+      if (mounts === undefined) return undefined;
+      const pacer = new WorkPacer(() => {
+        if (signal.aborted) throw new SyncLeaseInvalid();
+      });
+      return await deriveInputTreeDigest(ordinary(rows), pacer, mounts);
     });
-    return await deriveInputTreeDigest(ordinary(rows), pacer, mounts);
   } catch {
     return undefined;
   }
@@ -287,7 +295,7 @@ async function actionKey(
   const { argv, cwd, env, stdin, timeoutS, outputMaxBytes } = options.args;
   const dependencies = dependencyView(options);
   if (dependencies === undefined || !platformAgrees(options, cache.toolchain)) return undefined;
-  const tree = await inputTreeDigest(options, dependencies);
+  const tree = await inputTreeDigest(options, dependencies, cache.inspectionSlot);
   if (tree === undefined || options.signal.aborted) return undefined;
   return deriveActionKey({
     kind: options.kind,

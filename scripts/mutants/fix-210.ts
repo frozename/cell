@@ -64,7 +64,7 @@ export const fix210: MutantSet = {
     {
       id: "210-06",
       file: BUDGET,
-      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, MAX_TRANSFER_BYTES));",
+      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, largestApplyBytes));",
       replace: "return Math.floor(limit / 2);",
       change: "default share can fall below one maximal upload",
       tests: NODE_TESTS,
@@ -72,15 +72,15 @@ export const fix210: MutantSet = {
     {
       id: "210-07",
       file: BUDGET,
-      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, MAX_TRANSFER_BYTES));",
-      replace: "return Math.min(limit, MAX_TRANSFER_BYTES);",
+      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, largestApplyBytes));",
+      replace: "return Math.min(limit, largestApplyBytes);",
       change: "default share ignores the half-budget floor",
       tests: NODE_TESTS,
     },
     {
       id: "210-08",
       file: BUDGET,
-      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, MAX_TRANSFER_BYTES));",
+      find: "return Math.max(Math.floor(limit / 2), Math.min(limit, largestApplyBytes));",
       replace: "return limit;",
       change: "default share is the whole budget",
       tests: NODE_TESTS,

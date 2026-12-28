@@ -14,7 +14,10 @@ export class SyncUnavailable extends Error {
   readonly code = "unavailable";
 }
 
-/** The memory for the bytes the content store supplies is in use; the plan can be applied again. */
+/**
+ * The memory for an archive's entries, or for the bytes the content store supplies, is in use; the
+ * plan can be applied again.
+ */
 export class SyncCapacity extends SyncUnavailable {}
 
 export class SyncPreempted extends Error {
