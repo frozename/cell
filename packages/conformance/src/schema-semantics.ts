@@ -21,6 +21,7 @@ const directory = { type: "directory", size: 0, mtime: 12, mode: 493 };
 const acquire = control["acquire.request"].check.positive;
 const grant = control["acquire.response"].grant.positive;
 const lease = control["list.response"].leases.positive[0];
+const helloResponse = discoverySync["hello.response"].discovery.positive;
 const exec = executionFiles["exec.request"].exec.positive;
 const attach = executionFiles["attach.request"].stdio.positive;
 const signal = executionFiles["signal.request"].interrupt.positive;
@@ -527,6 +528,24 @@ function* offerCatalogueCases(): Generator<SemanticCase> {
   for (const [name, value] of invalid) yield { kind: "offer.response", name, value, valid: false };
 }
 
+function* stringLimitCases(): Generator<SemanticCase> {
+  for (const [name, length, valid] of [
+    ["at-cap", 256, true],
+    ["over-cap", 257, false],
+  ] as const)
+    yield { kind: "toolchains", name, value: { bun: ["1.4.3+".padEnd(length, "a")] }, valid };
+  for (const [name, length, valid] of [
+    ["root-at-cap", 4095, true],
+    ["root-over-cap", 4096, false],
+  ] as const)
+    yield {
+      kind: "hello.response",
+      name,
+      value: { ...helloResponse, root: "/".padEnd(length, "a") },
+      valid,
+    };
+}
+
 export function* semanticCases(): Generator<SemanticCase> {
   yield* pathCases();
   yield* removeOrderCases();
@@ -534,6 +553,7 @@ export function* semanticCases(): Generator<SemanticCase> {
   yield* workspaceLinkCases();
   yield* classCases();
   yield* identifierCases();
+  yield* stringLimitCases();
   yield* displayAndCommandCases();
   yield* deadlineAndSshCases();
 }

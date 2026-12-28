@@ -1,8 +1,11 @@
 import {
+  DataPlaneRequestSchema,
   DataPlaneVerbSchema,
   MAX_ARGV_ENTRIES,
   MAX_ENV_ENTRIES,
   MAX_MANIFEST_ENTRIES,
+  MAX_TRANSFER_BYTES,
+  maxExecTokenLength,
 } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
@@ -10,16 +13,17 @@ import { execPath } from "node:process";
 
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
-import { maxHeaderValues, withinJsonBounds } from "../src/data-plane/json-bounds.js";
-import { encode, exchange, execArgs, line } from "./data-plane-fixtures.js";
+import { headerLimits } from "../src/data-plane/header-limits.js";
+import { scanJson } from "../src/data-plane/json-scan.js";
+import { encode, exchange, execArgs, line, token } from "./data-plane-fixtures.js";
 
 const sha256 = "a".repeat(64);
 const planned: Partial<DataPlaneVerbHandlers> = {
   structured: () => Promise.resolve({ ok: true, reply: { planId: "plan", need: [], remove: [] } }),
 };
 
-function bounded(json: string, maxValues: number, maxDepth = 8): boolean {
-  return withinJsonBounds(encode(json), maxValues, maxDepth);
+function bounded(json: string, values: number, depth = 8): boolean {
+  return scanJson(encode(json), { values, depth }) !== "refused";
 }
 
 function zeros(count: number): string {
@@ -55,7 +59,7 @@ test("nesting is bounded with the values", () => {
 
 // Kills: parsing a header before its values are counted, for any verb, or resolving a lease for it.
 test.each(DataPlaneVerbSchema.options)("%s refuses a header with too many values", async (verb) => {
-  const args = zeros(maxHeaderValues(verb));
+  const args = zeros(headerLimits(verb).values);
   const header = line(verb).replace('"args":{}', `"args":${args}`);
   const result = await exchange({ command: verb, chunks: [encode(header)] });
   expect(result.stderr).toBe("@@SANDBOX-ERR reject Invalid request header@@\n");
@@ -65,9 +69,67 @@ test.each(DataPlaneVerbSchema.options)("%s refuses a header with too many values
 // Kills: applying the limit of a large verb to one whose arguments hold a few fields.
 test("only verbs with an array or map argument may send many values", () => {
   for (const verb of DataPlaneVerbSchema.options)
-    expect(maxHeaderValues(verb) > 1024).toBe(
+    expect(headerLimits(verb).values > 1024).toBe(
       ["sync-plan", "exec", "run", "attach"].includes(verb),
     );
+});
+
+const small = [
+  "hello",
+  "version",
+  "probe",
+  "sync-apply",
+  "prepare",
+  "signal",
+  "git-in",
+  "sync-out",
+  "gc",
+];
+
+// Kills: giving a verb whose arguments are a few short fields the limit of one that carries content, or the reverse.
+test("only verbs that carry content in the header may send a long one", () => {
+  for (const verb of DataPlaneVerbSchema.options)
+    expect(headerLimits(verb).bytes).toBe(small.includes(verb) ? 64 * 1024 : 16 * 1024 * 1024);
+  expect(headerLimits("other").bytes).toBe(64 * 1024);
+});
+
+// Kills: a short limit below the longest header a client can write for any verb that has it.
+test("the longest valid header of every short verb fits many times over", () => {
+  const id = '"'.repeat(128);
+  const bun = "1.4.3+".padEnd(256, "a");
+  const oid = "a".repeat(64);
+  const longest: Record<string, unknown> = {
+    hello: {},
+    version: {},
+    probe: { bun },
+    "sync-apply": { planId: id, bytes: MAX_TRANSFER_BYTES },
+    prepare: { lockfileDigest: oid, bun, gitContext: { head: oid, dirty: false } },
+    signal: { execId: "a".repeat(128), sig: "SIGTERM" },
+    "git-in": { head: oid, bytes: MAX_TRANSFER_BYTES },
+    "sync-out": { since: oid },
+    gc: {},
+  };
+  expect(Object.keys(longest)).toEqual(small);
+  for (const [verb, args] of Object.entries(longest)) {
+    const request = { verb, execToken: token(), args };
+    expect(DataPlaneRequestSchema.safeParse(request).success).toBe(true);
+    const text = JSON.stringify({ ...request, execToken: "a".repeat(maxExecTokenLength) });
+    expect(encode(text).length * 8).toBeLessThan(headerLimits(verb).bytes);
+  }
+});
+
+// Kills: moving the short limit by one, counting the LF in it, or reading on past it.
+test("a short verb's header may fill its limit and no more", async () => {
+  const header = (bytes: number): Uint8Array => encode(line("hello").padStart(bytes + 1, " "));
+  const send = (bytes: number): ReturnType<typeof exchange> =>
+    exchange({ command: "hello", chunks: [header(bytes)] });
+  expect((await send(64 * 1024)).sshExit).toBe(0);
+  const refused = await send(64 * 1024 + 1);
+  expect(refused.stderr).toBe("@@SANDBOX-ERR reject Invalid request header@@\n");
+  expect(refused.calls).toEqual([]);
+  const block = new Uint8Array(40 * 1024).fill(32);
+  const unended = await exchange({ command: "hello", chunks: [block, block, block, block] });
+  expect(unended.pulls).toBe(2);
 });
 
 // Kills: a value limit below what a manifest of the largest size needs.

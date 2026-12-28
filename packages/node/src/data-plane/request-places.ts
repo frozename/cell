@@ -1,11 +1,10 @@
 import type { DataPlaneDependencies } from "./types.js";
 
+import { shortHeaderBytes } from "./header-limits.js";
+
 const defaultRequestsPerClient = 128;
 const defaultRequestsPerLease = 8;
 const defaultHeaderBytesPerClient = 128 * 1024 * 1024;
-// Headers up to this size stay uncounted, so a client that holds its whole share with large ones
-// can still signal and probe. The request limits bound them.
-const uncountedHeaderBytes = 64 * 1024;
 
 type Limits = Pick<
   DataPlaneDependencies,
@@ -54,7 +53,9 @@ export class RequestPlace {
 
   /** Counts the memory now allocated for the header line, in place of what was counted before. */
   holdHeader(allocated: number): boolean {
-    const bytes = allocated > uncountedHeaderBytes ? allocated : 0;
+    // Short headers stay uncounted, so a client that holds its whole share with long ones can
+    // still signal and probe. The request limits bound them.
+    const bytes = allocated > shortHeaderBytes ? allocated : 0;
     if (!(this.client.bytes - this.bytes + bytes <= this.headerBudget)) return false;
     this.count(0, bytes - this.bytes);
     return true;

@@ -5,7 +5,8 @@ import { createHmac } from "node:crypto";
 import type { DataPlaneVerbHandlers } from "../src/index.js";
 
 import { verifyExecToken } from "../src/credentials.js";
-import { maxJsonDepth, uniqueJsonKeys } from "../src/data-plane/wire.js";
+import { type JsonFinding, scanJson } from "../src/data-plane/json-scan.js";
+import { maxJsonDepth } from "../src/data-plane/wire.js";
 import {
   claims,
   encode,
@@ -25,6 +26,10 @@ function nestedObjects(depth: number, innermost = "{}"): string {
 
 function nestedArrays(depth: number): string {
   return "[".repeat(depth) + "]".repeat(depth);
+}
+
+function scan(json: string): JsonFinding {
+  return scanJson(encode(json), { values: 1_000_000, depth: maxJsonDepth });
 }
 
 function expectHeaderRefusal(result: Result): void {
@@ -56,62 +61,69 @@ function verify(execToken: string): ReturnType<typeof verifyExecToken> {
 
 // Kills: removing the depth bound or counting only objects, not arrays.
 test("nesting beyond the depth bound is refused for objects, arrays and mixes", () => {
-  for (const outerOnly of [false, true]) {
-    expect(uniqueJsonKeys(nestedObjects(maxJsonDepth), outerOnly)).toBe(true);
-    expect(uniqueJsonKeys(nestedObjects(maxJsonDepth + 1), outerOnly)).toBe(false);
-    expect(uniqueJsonKeys(nestedArrays(maxJsonDepth), outerOnly)).toBe(true);
-    expect(uniqueJsonKeys(nestedArrays(maxJsonDepth + 1), outerOnly)).toBe(false);
-    expect(uniqueJsonKeys(`{"a":${nestedArrays(maxJsonDepth - 1)}}`, outerOnly)).toBe(true);
-    expect(uniqueJsonKeys(`{"a":${nestedArrays(maxJsonDepth)}}`, outerOnly)).toBe(false);
-    expect(uniqueJsonKeys(nestedObjects(100_000), outerOnly)).toBe(false);
-  }
+  expect(scan(nestedObjects(maxJsonDepth))).toBe("unique");
+  expect(scan(nestedObjects(maxJsonDepth + 1))).toBe("refused");
+  expect(scan(nestedArrays(maxJsonDepth))).toBe("unique");
+  expect(scan(nestedArrays(maxJsonDepth + 1))).toBe("refused");
+  expect(scan(`{"a":${nestedArrays(maxJsonDepth - 1)}}`)).toBe("unique");
+  expect(scan(`{"a":${nestedArrays(maxJsonDepth)}}`)).toBe("refused");
+  expect(scan(nestedObjects(100_000))).toBe("refused");
 });
 
 // Kills: moving the nesting bound off eight levels in either direction.
 test("eight levels of nesting are accepted and nine are refused", () => {
-  for (const outerOnly of [false, true]) {
-    expect(uniqueJsonKeys(nestedObjects(8), outerOnly)).toBe(true);
-    expect(uniqueJsonKeys(nestedObjects(9), outerOnly)).toBe(false);
-    expect(uniqueJsonKeys(nestedArrays(8), outerOnly)).toBe(true);
-    expect(uniqueJsonKeys(nestedArrays(9), outerOnly)).toBe(false);
-  }
+  expect(scan(nestedObjects(8))).toBe("unique");
+  expect(scan(nestedObjects(9))).toBe("refused");
+  expect(scan(nestedArrays(8))).toBe("unique");
+  expect(scan(nestedArrays(9))).toBe("refused");
 });
 
 // Kills: recording string values as member names, so equal values or a value that matches a later name read as duplicates.
 test("string values are not member names", () => {
-  expect(uniqueJsonKeys('{"a":"x","b":"x"}', false)).toBe(true);
-  expect(uniqueJsonKeys('{"a":"k","k":1}', false)).toBe(true);
-  expect(uniqueJsonKeys('{"a":["k","k"],"k":{"b":"k","k":2}}', false)).toBe(true);
-  expect(uniqueJsonKeys('{"a":"k","k":1,"k":2}', false)).toBe(false);
+  expect(scan('{"a":"x","b":"x"}')).toBe("unique");
+  expect(scan('{"a":"k","k":1}')).toBe("unique");
+  expect(scan('{"a":["k","k"],"k":{"b":"k","k":2}}')).toBe("unique");
+  expect(scan('["k","k",{"k":["k","k"]},"k"]')).toBe("unique");
+  expect(scan('{"a":"k","k":1,"k":2}')).toBe("refused");
+});
+
+// Kills: reading the contents of a string or a name as structure.
+test("brackets inside strings and names open and close nothing", () => {
+  expect(scan(`{"${"[".repeat(9)}":"${"{".repeat(9)}"}`)).toBe("unique");
+  expect(scan('{"a":"}","a":0}')).toBe("refused");
+  expect(scan('{"a":{"}":0,"b":"]","b":0}}')).toBe("repeatedName");
 });
 
 // Kills: checking depth only when closing scopes, which would let siblings reset the bound.
 test("sibling structures each count from their own parent depth", () => {
   const wide = `[${[nestedArrays(maxJsonDepth - 1), nestedArrays(maxJsonDepth - 1)].join(",")}]`;
-  expect(uniqueJsonKeys(wide, false)).toBe(true);
-  expect(uniqueJsonKeys(`[${nestedArrays(maxJsonDepth)}]`, false)).toBe(false);
+  expect(scan(wide)).toBe("unique");
+  expect(scan(`[${nestedArrays(maxJsonDepth)}]`)).toBe("refused");
 });
 
-// Kills: dropping duplicate detection at any allowed depth or confining it to the outermost object.
+// Kills: dropping duplicate detection at any allowed depth, or giving a nested repeat the finding of an outer one.
 test("duplicate names are detected at every allowed depth", () => {
   for (let depth = 1; depth <= maxJsonDepth; depth++) {
-    expect(uniqueJsonKeys(nestedObjects(depth, '{"k":1,"k":2}'), false)).toBe(false);
-    expect(uniqueJsonKeys(nestedObjects(depth, '{"k":1,"j":2}'), false)).toBe(true);
-    expect(uniqueJsonKeys(nestedObjects(depth, '{"k":1,"\\u006b":2}'), false)).toBe(false);
+    const repeated = depth === 1 ? "refused" : "repeatedName";
+    expect(scan(nestedObjects(depth, '{"k":1,"k":2}'))).toBe(repeated);
+    expect(scan(nestedObjects(depth, '{"k":1,"j":2}'))).toBe("unique");
+    expect(scan(nestedObjects(depth, '{"k":1,"\\u006b":2}'))).toBe(repeated);
   }
 });
 
 // Kills: forgetting the parent's names after a child object closes, or sharing names across scopes.
 test("parent names survive child scopes and sibling scopes stay independent", () => {
-  expect(uniqueJsonKeys('{"k":{"x":1},"k":2}', false)).toBe(false);
-  expect(uniqueJsonKeys('{"k":[{"x":1}],"\\u006b":2}', false)).toBe(false);
-  expect(uniqueJsonKeys('{"a":{"k":1},"b":{"k":1},"c":[{"k":1},{"k":2}]}', false)).toBe(true);
+  expect(scan('{"k":{"x":1},"k":2}')).toBe("refused");
+  expect(scan('{"k":[{"x":1}],"\\u006b":2}')).toBe("refused");
+  expect(scan('{"a":{"k":1},"b":{"k":1},"c":[{"k":1},{"k":2}]}')).toBe("unique");
+  expect(scan('{"a":{"k":{"k":1},"k":2}}')).toBe("repeatedName");
 });
 
-// Kills: scanning nested names for the outer-header pass, which must leave args to the stage-6 check.
-test("the outer-header scan checks only the outermost names", () => {
-  expect(uniqueJsonKeys('{"a":{"k":1,"k":2}}', true)).toBe(true);
-  expect(uniqueJsonKeys('{"a":1,"a":2}', true)).toBe(false);
+// Kills: ending the scan at a nested repeat, which would hide an outer one or a passed bound.
+test("a nested repeat does not hide what refuses the text", () => {
+  expect(scan('{"a":{"k":1,"k":2},"b":0}')).toBe("repeatedName");
+  expect(scan('{"a":{"k":1,"k":2},"a":0}')).toBe("refused");
+  expect(scan(`[{"k":1,"k":2},${nestedArrays(maxJsonDepth)}]`)).toBe("refused");
 });
 
 // Kills: parsing, authorizing or allocating per level for a deeply nested header, or leaving the node unserviceable.

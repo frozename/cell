@@ -13,7 +13,13 @@ test("rejects malformed hello framing", () => {
 // Kills: omitting the hello byte cap, counting LF or measuring characters instead of bytes.
 test("enforces the hello byte cap on an otherwise valid response", () => {
   const cap = 16777216;
-  const atCap = hello.replace('"/"', '"/é' + "x".repeat(cap - hello.length - 1) + '"');
+  // The root and each version have limits of their own, so many versions fill the line.
+  const count = Math.floor((cap - hello.length) / 259);
+  const versions = Array.from({ length: count }, (_, index) =>
+    `1.0.${String(index)}+`.padEnd(256, "a"),
+  );
+  const full = hello.replace('"bun":[]', `"bun":${JSON.stringify(versions)}`);
+  const atCap = full.replace('"/"', '"/é' + "x".repeat(cap - full.length - 1) + '"');
   expect(new TextEncoder().encode(atCap).length).toBe(cap + 1);
   expect(checkHello(atCap)).toEqual([]);
   expect(checkHello(atCap.replace('"/é', '"/éx'))[0]?.detail ?? "").toContain(

@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import type { DataPlaneVerb } from "./verbs.js";
 
-import { Identifier } from "./text.js";
+import { boundedText, Identifier } from "./text.js";
 
 export const SandboxKindSchema = z.enum([
   "check",
@@ -63,7 +63,11 @@ function isExactSemVer(value: string): boolean {
   );
 }
 
-export const BunVersion = z.string().refine(isExactSemVer, "Expected an exact SemVer version");
+const maxVersionLength = 256;
+export const BunVersion = boundedText(maxVersionLength).refine(
+  isExactSemVer,
+  "Expected an exact SemVer version",
+);
 
 export function unique(values: readonly unknown[]): boolean {
   return new Set(values).size === values.length;

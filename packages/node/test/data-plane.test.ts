@@ -332,12 +332,15 @@ test("only the dispatcher can write authoritative protocol lines", async () => {
 
 // Kills: declaring the LF part of the header cap or passing a buffered body through before verifying EOF.
 test("a header at exactly 16 MiB is allowed but the following byte still counts as body", async () => {
-  const request = encode(line("hello").slice(0, -1));
+  const request = encode(line("sync-plan", { manifest: [] }).slice(0, -1));
   const prefix = new Uint8Array(16 * 1024 * 1024 - request.length).fill(32);
-  const valid = await exchange({ command: "hello", chunks: [prefix, request, Uint8Array.of(10)] });
-  expect(valid.sshExit).toBe(0);
+  const valid = await exchange({
+    command: "sync-plan",
+    chunks: [prefix, request, Uint8Array.of(10)],
+  });
+  expect(valid.calls).toContain("handle sync-plan");
   const extra = await exchange({
-    command: "hello",
+    command: "sync-plan",
     chunks: [prefix, request, Uint8Array.of(10, 0)],
   });
   expect(codeOf(extra)).toBe("reject");

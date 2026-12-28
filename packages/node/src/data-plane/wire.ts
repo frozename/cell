@@ -2,9 +2,10 @@ import type { ReadableStreamDefaultReader } from "node:stream/web";
 
 import { type RequestHeader, RequestHeaderSchema } from "@cell/contract";
 
-import { maxHeaderValues, withinJsonBounds } from "./json-bounds.js";
+import { type HeaderLimits, headerLimits } from "./header-limits.js";
+import { headerTurn } from "./header-turns.js";
+import { scanJson } from "./json-scan.js";
 
-export const maxLineBytes = 16 * 1024 * 1024;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const lf = 10;
 const defaultReadDeadlineMs = 60_000;
@@ -67,17 +68,22 @@ export class RequestPipe {
     this.bodyRateGraceMs = bodyRateGraceMs;
   }
 
-  header(hold: HoldHeader): Promise<Uint8Array | undefined> {
-    return this.withDeadline((end) => this.readHeader(end, hold));
+  /** Reads a line of at most `maxBytes`, or gives undefined for a longer or unfinished one. */
+  header(maxBytes: number, hold: HoldHeader): Promise<Uint8Array | undefined> {
+    return this.withDeadline((end) => this.readHeader(end, maxBytes, hold));
   }
 
-  private async readHeader(end: number, hold: HoldHeader): Promise<Uint8Array | undefined> {
-    const line = new Bytes(maxLineBytes, hold);
+  private async readHeader(
+    end: number,
+    maxBytes: number,
+    hold: HoldHeader,
+  ): Promise<Uint8Array | undefined> {
+    const line = new Bytes(maxBytes, hold);
     for (;;) {
       const chunk = await this.readBefore(end);
       if (chunk.done) return undefined;
       // Inspect only the allowed header and one delimiter byte, never scan into the body.
-      const lfIndex = chunk.value.subarray(0, maxLineBytes - line.value().length + 1).indexOf(lf);
+      const lfIndex = chunk.value.subarray(0, maxBytes - line.value().length + 1).indexOf(lf);
       if (lfIndex === -1) {
         if (!line.append(chunk.value)) return undefined;
         continue;
@@ -183,114 +189,46 @@ export class RequestPipe {
   }
 }
 
-function isMember(json: string, end: number): boolean {
-  let next = end;
-  while (/\s/.test(json[next] ?? "")) next++;
-  return json[next] === ":";
-}
-
-function stringEnd(text: string, start: number, delimiter: RegExp): number {
-  delimiter.lastIndex = start + 1;
-  for (let match = delimiter.exec(text); match !== null; match = delimiter.exec(text)) {
-    if (match[0] === '"') return delimiter.lastIndex;
-    delimiter.lastIndex++;
-  }
-  throw new TypeError("Invalid JSON string");
-}
-
 // Legitimate headers nest at most four levels deep; the margin is for additive schema growth.
 export const maxJsonDepth = 8;
-
-type Scan = {
-  readonly json: string;
-  readonly outerOnly: boolean;
-  readonly scopes: (Set<unknown> | undefined)[];
-  readonly token: RegExp;
-  readonly delimiter: RegExp;
-};
-
-function openScope(scan: Scan, opener: string): boolean {
-  const { scopes, outerOnly } = scan;
-  if (scopes.length >= maxJsonDepth) return false;
-  scopes.push(opener === "{" && (!outerOnly || scopes.length === 0) ? new Set() : undefined);
-  return true;
-}
-
-function recordKey(scan: Scan, start: number): boolean {
-  const end = stringEnd(scan.json, start, scan.delimiter);
-  scan.token.lastIndex = end;
-  const scope = scan.scopes.at(-1);
-  if (scope === undefined || !isMember(scan.json, end)) return true;
-  const key: unknown = JSON.parse(scan.json.slice(start, end));
-  if (scope.has(key)) return false;
-  scope.add(key);
-  return true;
-}
-
-function visit(scan: Scan, match: RegExpExecArray): boolean {
-  switch (match[0]) {
-    case "{":
-    case "[":
-      return openScope(scan, match[0]);
-    case "}":
-    case "]":
-      scan.scopes.pop();
-      return true;
-    default:
-      return recordKey(scan, match.index);
-  }
-}
-
-/**
- * Call only after JSON.parse has checked grammar; track decoded names, not raw spellings.
- * Returns false for a duplicate name or for nesting deeper than maxJsonDepth, so the
- * scope stack, and the key sets it holds, stay bounded whatever the input.
- */
-export function uniqueJsonKeys(json: string, outerOnly: boolean): boolean {
-  const scan: Scan = {
-    json,
-    outerOnly,
-    scopes: [],
-    token: /["{}[\]]/g,
-    delimiter: /["\\]/g,
-  };
-  for (let match = scan.token.exec(json); match !== null; match = scan.token.exec(json)) {
-    if (!visit(scan, match)) return false;
-  }
-  return true;
-}
-
-type ParsedLine = { readonly json: string; readonly header: RequestHeader };
 
 /** An outer header that has been checked. Its arguments stay unparsed bytes until they are taken. */
 export class RequestLine {
   readonly verb: RequestHeader["verb"];
   readonly execToken: string;
+  readonly length: number;
+  /** Whether an object inside the arguments repeats a name. */
+  readonly repeatedName: boolean;
   private bytes: Uint8Array | undefined;
 
-  constructor(bytes: Uint8Array, { verb, execToken }: RequestHeader) {
+  constructor(bytes: Uint8Array, { verb, execToken }: RequestHeader, repeatedName: boolean) {
     this.bytes = bytes;
+    this.length = bytes.length;
+    this.repeatedName = repeatedName;
     this.verb = verb;
     this.execToken = execToken;
   }
 
   /** Parses the arguments once, letting go of the bytes. */
-  take(): ParsedLine {
+  take(): RequestHeader {
     if (this.bytes === undefined) throw new TypeError("The request line is already taken");
     const json = utf8.decode(this.bytes);
     this.bytes = undefined;
-    return { json, header: RequestHeaderSchema.parse(JSON.parse(json)) };
+    return RequestHeaderSchema.parse(JSON.parse(json));
   }
 }
 
 // Synchronous, so nothing parsed here outlives the call.
-function checkLine(bytes: Uint8Array, command: string): RequestLine | undefined {
-  if (!withinJsonBounds(bytes, maxHeaderValues(command), maxJsonDepth)) return undefined;
-  const json = utf8.decode(bytes);
-  const parsed = RequestHeaderSchema.safeParse(JSON.parse(json));
-  if (!parsed.success || parsed.data.verb !== command || !uniqueJsonKeys(json, true))
-    return undefined;
-  return new RequestLine(bytes, parsed.data);
+function checkLine(
+  bytes: Uint8Array,
+  command: string,
+  { values }: HeaderLimits,
+): RequestLine | undefined {
+  const finding = scanJson(bytes, { values, depth: maxJsonDepth });
+  if (finding === "refused") return undefined;
+  const parsed = RequestHeaderSchema.safeParse(JSON.parse(utf8.decode(bytes)));
+  if (!parsed.success || parsed.data.verb !== command) return undefined;
+  return new RequestLine(bytes, parsed.data, finding === "repeatedName");
 }
 
 export async function readRequestLine(
@@ -299,8 +237,11 @@ export async function readRequestLine(
   hold: HoldHeader,
 ): Promise<RequestLine | "malformed" | "capacity"> {
   try {
-    const bytes = await pipe.header(hold);
-    return (bytes === undefined ? undefined : checkLine(bytes, command)) ?? "malformed";
+    const limits = headerLimits(command);
+    const bytes = await pipe.header(limits.bytes, hold);
+    if (bytes === undefined) return "malformed";
+    await headerTurn(bytes.length);
+    return checkLine(bytes, command, limits) ?? "malformed";
   } catch (error) {
     return error instanceof HeaderBudgetExceeded ? "capacity" : "malformed";
   }

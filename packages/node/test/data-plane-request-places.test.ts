@@ -23,18 +23,35 @@ const MiB = 1024 * 1024;
 const capacity = "@@SANDBOX-ERR unavailable Request capacity unavailable@@\n";
 const hello: Request = { command: "hello", chunks: [encode(line("hello"))] };
 
-function on(leaseId: string, client = lease.client): Partial<Request> {
+const done: DataPlaneVerbHandlers["exec"] = () =>
+  Promise.resolve({
+    ok: true,
+    reply: { rc: 0, secs: 0, cpuS: 0, peakRssKiB: 0, timedOut: false },
+    outputLimited: false,
+  });
+const exec: Request = {
+  command: "exec",
+  chunks: [encode(line("exec", execArgs))],
+  handlers: { exec: done },
+};
+
+/** The request, hello or exec, for another lease. */
+function on(request: Request, leaseId: string, client = lease.client): Request {
+  const execToken = token({ leaseId, client });
+  const text =
+    request.command === "exec" ? line("exec", execArgs, execToken) : line("hello", {}, execToken);
   return {
-    chunks: [encode(line("hello", {}, token({ leaseId, client })))],
+    ...request,
+    chunks: [encode(text)],
     clientId: client,
     record: { ...lease, id: leaseId, client },
   };
 }
-const otherLease = on("b".repeat(32));
-const otherClient = on("c".repeat(32), "client-b");
+const otherLease = (request: Request): Request => on(request, "b".repeat(32));
+const otherClient = (request: Request): Request => on(request, "c".repeat(32), "client-b");
 
 /** The request with `bytes` of JSON whitespace before its line, in the same chunk. */
-function padded(bytes: number, request: Request = hello): Request {
+function padded(bytes: number, request: Request = exec): Request {
   const [first = new Uint8Array(0), ...rest] = request.chunks;
   const chunk = new Uint8Array(bytes + first.length).fill(32);
   chunk.set(first, bytes);
@@ -140,7 +157,7 @@ async function readToChunkEnd(): Promise<ReadLine> {
       { highWaterMark: 0 },
     ),
   );
-  expect((await pipe.header(() => true))?.length).toBe(MiB - 1);
+  expect((await pipe.header(MiB, () => true))?.length).toBe(MiB - 1);
   return {
     pipe,
     chunk: new WeakRef(bytes.buffer),
@@ -183,7 +200,7 @@ test("a lease has a limited number of open requests and its client's other lease
   const held = [await open({ ...hello, limits }), await open({ ...hello, limits })];
   try {
     expectRefused(await exchange({ ...hello, limits }));
-    expect((await exchange({ ...hello, ...otherLease, limits })).sshExit).toBe(0);
+    expect((await exchange({ ...otherLease(hello), limits })).sshExit).toBe(0);
   } finally {
     expect(await finish(held)).toEqual([0, 0]);
   }
@@ -198,11 +215,11 @@ test("a client has a limited number of open requests and no effect on another cl
     await open({ command: "hello", chunks: [encode("{")], limits }),
   ];
   try {
-    const refused = await exchange({ ...hello, ...otherLease, limits });
+    const refused = await exchange({ ...otherLease(hello), limits });
     expectRefused(refused);
     expect(refused.pulls).toBe(0);
     expect(refused.calls).toEqual([]);
-    expect((await exchange({ ...hello, ...otherClient, limits })).sshExit).toBe(0);
+    expect((await exchange({ ...otherClient(hello), limits })).sshExit).toBe(0);
   } finally {
     expect(await finish(held)).toEqual([0, 65]);
   }
@@ -212,14 +229,14 @@ test("a client has a limited number of open requests and no effect on another cl
 // Kills: leaving a header uncounted until its line is complete, sharing the budget between clients, or refusing small requests with it.
 test("a client's header bytes are bounded while they arrive", async () => {
   const limits = { headerBudgetPerClientBytes: 4 * MiB };
-  const partial: Request = { command: "hello", chunks: [new Uint8Array(3 * MiB).fill(32)], limits };
+  const partial: Request = { command: "exec", chunks: [new Uint8Array(3 * MiB).fill(32)], limits };
   const held = await open(partial);
   try {
     const refused = await exchange({ ...padded(1.5 * MiB), limits });
     expectRefused(refused);
     expect(refused.pulls).toBe(1);
     expect((await exchange({ ...hello, limits })).sshExit).toBe(0);
-    const other = padded(1.5 * MiB, { ...hello, ...otherClient });
+    const other = padded(1.5 * MiB, otherClient(exec));
     expect((await exchange({ ...other, limits })).sshExit).toBe(0);
   } finally {
     expect(await finish([held])).toEqual([65]);
@@ -234,7 +251,7 @@ test("one lease may hold half of its client's header bytes", async () => {
   const held = await open({ ...large, limits });
   try {
     expectRefused(await exchange({ ...large, limits }));
-    const sibling = padded(1.5 * MiB, { ...hello, ...otherLease });
+    const sibling = padded(1.5 * MiB, otherLease(exec));
     expect((await exchange({ ...sibling, limits })).sshExit).toBe(0);
   } finally {
     expect(await finish([held])).toEqual([0]);
@@ -257,8 +274,7 @@ test("a running command leaves its place and keeps its header counted", async ()
       };
     },
   };
-  const exec: Request = { command: "exec", chunks: [encode(line("exec", execArgs))] };
-  const running = exchange({ ...padded(1.5 * MiB, exec), handlers, limits });
+  const running = exchange({ ...padded(1.5 * MiB), handlers, limits });
   await Promise.race([entered.promise, running]);
   try {
     expect((await exchange({ ...hello, limits })).sshExit).toBe(0);
@@ -299,16 +315,16 @@ test("a request that shares the workspace keeps its place while it runs", async 
   }
 });
 
-// Kills: counting a header beside its body once the arguments have replaced it.
-test("a request that waits for its body no longer holds its header", async () => {
-  const limits = { headerBudgetPerClientBytes: 4 * MiB };
+// Kills: counting the header of a request that waits for its body.
+test("a request that waits for its body counts no header", async () => {
+  const limits = { headerBudgetPerClientBytes: 2 * MiB };
   const apply: Request = {
     command: "sync-apply",
     chunks: [encode(line("sync-apply", { planId: "plan", bytes: 1024 }))],
   };
-  const held = await open({ ...padded(1.5 * MiB, apply), limits });
+  const held = await open({ ...padded(63 * 1024, apply), limits });
   try {
-    expect((await exchange({ ...padded(1.5 * MiB), limits })).sshExit).toBe(0);
+    expect((await exchange({ ...padded(MiB - 1024), limits })).sshExit).toBe(0);
   } finally {
     expect(await finish([held])).toEqual([65]);
   }
@@ -321,7 +337,6 @@ test("every outcome gives its place back", async () => {
     maxRequestsPerLease: 1,
     headerBudgetPerClientBytes: MiB,
   };
-  const exec = { command: "exec", chunks: [encode(line("exec", execArgs))] };
   const outcomes: readonly Request[] = [
     { command: "hello", chunks: [encode("{}\n")] },
     { command: "hello", chunks: [encode("{")], readDeadlineMs: 10, eofAfterMs: 1_000 },
