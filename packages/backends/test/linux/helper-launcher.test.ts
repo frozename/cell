@@ -366,11 +366,12 @@ test.each([
         runs += 1;
         throw new Error("unexpected dependency launch");
       },
+      runMove: () => Promise.reject(new Error("unexpected dependency launch")),
     },
     "verify",
     [root],
   );
-  expect(result).toEqual({ code: 6, stdout: new Uint8Array() });
+  expect(result).toEqual({ code: 6, stdout: new Uint8Array(), ended: true });
   expect(runs).toBe(0);
 });
 
@@ -395,11 +396,12 @@ test("rename replacement refuses workspace and dependency launches before spawn"
           runs += 1;
           throw new Error("unexpected dependency launch");
         },
+        runMove: () => Promise.reject(new Error("unexpected dependency launch")),
       },
       "verify",
       [root],
     );
-    expect(result).toEqual({ code: 6, stdout: new Uint8Array() });
+    expect(result).toEqual({ code: 6, stdout: new Uint8Array(), ended: true });
     expect(runs).toBe(0);
     expect(await Bun.file(state.argvLog).exists()).toBe(false);
   } finally {

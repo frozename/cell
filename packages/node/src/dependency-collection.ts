@@ -3,10 +3,13 @@ import type { CacheTuple } from "@cell/executor";
 import { Database, SQLiteError } from "bun:sqlite";
 
 import type {
+  DependencyAddress,
   DependencyCollectionClaim,
-  DependencyRetentionStore,
+  RetentionCandidate,
+  UnrecordedDependencyEntry,
 } from "./dependency-retention-store.js";
 
+import { DependencyRetentionStore } from "./dependency-retention-store.js";
 import { invalidConfiguration } from "./node-service-error.js";
 
 export interface DependencyRetentionOwner {
@@ -19,6 +22,14 @@ export interface DependencyRetentionOwner {
    * interrupted attempt left work outstanding. Preserve anything of uncertain ownership.
    */
   remove(claim: DependencyCollectionClaim): Promise<"removed" | "unknown">;
+  /**
+   * Find the entries on disk that `accounted` does not know, and change nothing. Leave out an entry
+   * that is being published, is mounted, or whose state is uncertain. Collection records what it
+   * returns, so each entry then waits for its minimum age and is removed by a claim like any other.
+   */
+  unrecorded?(
+    accounted: (address: DependencyAddress) => boolean,
+  ): Promise<readonly UnrecordedDependencyEntry[]>;
 }
 
 export interface DependencyUsage {
@@ -38,6 +49,7 @@ export interface DependencyCollectionOptions {
   readonly watermarks?: DependencyWatermarks;
 }
 
+/** `client` is empty for an entry that was found in the cache without a record. */
 export type DependencyCollectionCandidate = CacheTuple &
   DependencyUsage & { readonly lastUsedAtS: number };
 
@@ -58,6 +70,11 @@ interface DependencyCollection {
 }
 
 const busy: DependencyCollectionResult = { status: "busy", removed: 0, deferred: 0 };
+const belowWatermark: DependencyCollectionResult = {
+  status: "below-watermark",
+  removed: 0,
+  deferred: 0,
+};
 
 function bound(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -88,11 +105,11 @@ function within(usage: DependencyUsage, limit: DependencyUsage): boolean {
 
 /** Tracks usage as entries go; without watermarks every candidate is wanted. */
 function budget(
-  store: DependencyRetentionStore,
+  initial: DependencyUsage,
   watermarks: DependencyWatermarks | undefined,
 ): { done: () => boolean; release: (size: DependencyUsage) => void } {
   if (watermarks === undefined) return { done: () => false, release: () => undefined };
-  let usage = store.usage();
+  let usage = initial;
   return {
     done: (): boolean => within(usage, watermarks.low),
     release: (size): void => {
@@ -101,15 +118,30 @@ function budget(
   };
 }
 
+function byLastUse(left: RetentionCandidate, right: RetentionCandidate): number {
+  if (left.lastUsedAtS !== right.lastUsedAtS) return left.lastUsedAtS - right.lastUsedAtS;
+  return `${left.namespace}${left.cacheKey}` < `${right.namespace}${right.cacheKey}` ? -1 : 1;
+}
+
+/** Counts what a run would record as if it had, and writes nothing. */
 function dryRun(
   store: DependencyRetentionStore,
   owner: DependencyRetentionOwner,
+  found: readonly UnrecordedDependencyEntry[],
   cutoffS: number,
   watermarks: DependencyWatermarks | undefined,
 ): DependencyCollectionResult {
-  const remaining = budget(store, watermarks);
+  const usage = [store.usage(), ...found].reduce((sum, { bytes, inodes }) => ({
+    bytes: sum.bytes + bytes,
+    inodes: sum.inodes + inodes,
+  }));
+  if (watermarks !== undefined && within(usage, watermarks.high)) return belowWatermark;
+  const remaining = budget(usage, watermarks);
   const candidates: DependencyCollectionCandidate[] = [];
-  for (const candidate of store.candidates(owner.id, cutoffS)) {
+  const unrecorded = found
+    .map((entry) => DependencyRetentionStore.candidate(entry))
+    .filter(({ lastUsedAtS }) => lastUsedAtS <= cutoffS);
+  for (const candidate of [...store.candidates(owner.id, cutoffS), ...unrecorded].sort(byLastUse)) {
     if (remaining.done()) break;
     const { client, namespace, cacheKey, bytes, inodes, lastUsedAtS } = candidate;
     candidates.push({ client, namespace, cacheKey, bytes, inodes, lastUsedAtS });
@@ -118,13 +150,23 @@ function dryRun(
   return { status: "complete", removed: 0, deferred: 0, candidates };
 }
 
+async function unrecorded(
+  store: DependencyRetentionStore,
+  owner: DependencyRetentionOwner,
+): Promise<readonly UnrecordedDependencyEntry[]> {
+  return (await owner.unrecorded?.((address) => store.accounted(address))) ?? [];
+}
+
 async function collect(
   store: DependencyRetentionStore,
   owner: DependencyRetentionOwner,
   cutoffS: number,
   watermarks: DependencyWatermarks | undefined,
 ): Promise<DependencyCollectionResult> {
-  const remaining = budget(store, watermarks);
+  for (const entry of await unrecorded(store, owner)) store.adopt(owner.id, entry);
+  const usage = store.usage();
+  if (watermarks !== undefined && within(usage, watermarks.high)) return belowWatermark;
+  const remaining = budget(usage, watermarks);
   let removed = 0;
   let deferred = 0;
   for (const candidate of store.candidates(owner.id, cutoffS)) {
@@ -175,17 +217,22 @@ export function createDependencyCollection(
   const lockPath = store.collectionLockPath();
   store.enable();
   let pending: Promise<DependencyCollectionResult> | undefined;
+  const assertOpen = (): void => {
+    if (closing.aborted) throw new Error("Node service is closing");
+  };
   return {
     collect: async (minimumAgeS, options = {}): Promise<DependencyCollectionResult> => {
       if (!Number.isSafeInteger(minimumAgeS) || minimumAgeS < 0)
         throw new Error("Dependency collection minimum age must be a nonnegative integer");
       const { watermarks } = options;
       checkedWatermarks(watermarks);
-      if (closing.aborted) throw new Error("Node service is closing");
-      if (watermarks !== undefined && within(store.usage(), watermarks.high))
-        return { status: "below-watermark", removed: 0, deferred: 0 };
+      assertOpen();
       const cutoff = Math.max(Number.MIN_SAFE_INTEGER, now() - minimumAgeS);
-      if (options.dryRun === true) return dryRun(store, owner, cutoff, watermarks);
+      if (options.dryRun === true) {
+        const found = await unrecorded(store, owner);
+        assertOpen();
+        return dryRun(store, owner, found, cutoff, watermarks);
+      }
       if (pending !== undefined) return busy;
       // Defer the callback until pending is visible, including to re-entrant owner code.
       pending = withCollectionLock(lockPath, () =>

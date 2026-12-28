@@ -125,7 +125,7 @@ test("GC applies the configured deadline to both tree operations", async () => {
       "measurement timed out",
     );
     expect(await rejectionReason(backend.removeWorkspaceTree("owned"))).toContain(
-      "removal timed out",
+      "removal did not finish; its helper was stopped",
     );
   } finally {
     await cleanup(root);

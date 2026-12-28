@@ -246,18 +246,18 @@ test("a fill of a released lease does not publish into its successor's prepare",
   }
 });
 
-// Kills: returning a publish that outlived its lease as a filled entry.
-test("a fill whose lease closed during its publish is not reported as filled", async () => {
+// Kills: hiding a tree that was published while its lease closed, which leaves it without a record.
+test("a fill whose lease closed during its publish still names the entry it published", async () => {
   const fixture = await closing();
   try {
     await fixture.lease.dependencies.suspend();
     fixture.hooks.onHelper = (action): void => {
       if (action === "publish") closeNow(fixture.lease);
     };
-    expect(await fixture.lease.dependencies.fill(tuple, inputs, signal)).toMatchObject({
-      ok: false,
-    });
-    expect(fixture.helpers).toContain("publish");
+    const filled = await fixture.lease.dependencies.fill(tuple, inputs, signal);
+    if (!filled.ok) throw new Error(filled.detail);
+    const next = await openLease(fixture.state, "next-lease");
+    expect(await next.dependencies.checkEntry(tuple, filled.manifestSha256, "full")).toBe("valid");
   } finally {
     await clean(fixture);
   }

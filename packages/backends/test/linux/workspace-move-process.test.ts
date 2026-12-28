@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { kill } from "node:process";
 
 import {
+  commandMoveRunner,
   type MoveBounds,
   type MoveExit,
   type MoveHost,
@@ -249,4 +250,71 @@ test("a move helper reads its stdin and reports stdout up to the request's cap",
   });
   expect(capped).toMatchObject({ kind: "exited", code: 0, outputLimitReached: true });
   expect(capped.kind === "exited" && new TextDecoder().decode(capped.stdout)).toBe("0123");
+});
+
+// Kills: starting a helper for a request that was already aborted, or treating it as possibly run.
+test("a request aborted beforehand starts no helper", async () => {
+  const { host, signals } = fakeHost({ exitOn: "start", code: 0 });
+  const spawned: unknown[] = [];
+  const recording: MoveHost = {
+    ...host,
+    spawn: (move) => {
+      spawned.push(move);
+      return host.spawn(move);
+    },
+  };
+  const aborted = { ...request, signal: AbortSignal.abort() };
+  expect(await runMoveProcess(aborted, recording, bounds)).toEqual({ kind: "stopped" });
+  expect(spawned).toEqual([]);
+  expect(signals).toEqual([]);
+});
+
+// Kills: letting an aborted helper run on to its deadline, or reporting an abort whose helper was
+// not seen to end as settled.
+test.each<[string, Script, MoveExit["kind"]]>([
+  ["stopped and confirmed gone", { exitOn: "SIGKILL" }, "stopped"],
+  ["unconfirmed when its group stays", { exitOn: "SIGTERM", groupGoneOn: "never" }, "unconfirmed"],
+])("a helper aborted while it runs is %s", async (_name, script, kind) => {
+  const { host, signals } = fakeHost(script);
+  const abort = new AbortController();
+  const waiting: MoveHost = {
+    ...host,
+    sleep: async (ms, signal): Promise<void> => {
+      if (ms !== request.timeoutMs) {
+        await host.sleep(ms, signal);
+        return;
+      }
+      const woken = Promise.withResolvers<undefined>();
+      signal?.addEventListener("abort", () => {
+        woken.resolve(undefined);
+      });
+      abort.abort();
+      await woken.promise;
+    },
+  };
+  const outcome = await runMoveProcess({ ...request, signal: abort.signal }, waiting, bounds);
+  expect(outcome.kind).toBe(kind);
+  expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+});
+
+// Kills: taking a plain runner's word that an aborted helper ended, or doubting one that succeeded.
+test("a plain runner confirms an aborted helper only when it succeeded", async () => {
+  const ended = async (code: number, signal?: AbortSignal): Promise<MoveExit["kind"]> => {
+    const run = commandMoveRunner(() =>
+      Promise.resolve({
+        code,
+        stdout: new Uint8Array(),
+        stderr: new Uint8Array(),
+        timedOut: false,
+        outputLimitReached: false,
+        streamsClosedByBound: false,
+        cpuS: 0,
+        peakRssKiB: 0,
+      }),
+    );
+    return (await run({ ...request, ...(signal === undefined ? {} : { signal }) })).kind;
+  };
+  expect(await ended(137, AbortSignal.abort())).toBe("unconfirmed");
+  expect(await ended(0, AbortSignal.abort())).toBe("exited");
+  expect(await ended(1)).toBe("exited");
 });

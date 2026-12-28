@@ -35,6 +35,10 @@ async function cacheFixture(): Promise<CacheFixture> {
       dispatched.push([...argv]);
       return Promise.reject(new Error("must not dispatch"));
     },
+    runMove: ({ argv }): Promise<never> => {
+      dispatched.push([...argv]);
+      return Promise.reject(new Error("must not dispatch"));
+    },
     launcher: { argv: (kind, action, args): string[] => [kind, action, ...args] },
   });
   return { root, cache, dispatched };

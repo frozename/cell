@@ -125,6 +125,24 @@ export async function reclaimStaleSlotBinding(
 }
 
 /**
+ * Frees the slot of an ended lease that never came to own its workspace. `inUse` tells whether a
+ * unit of the lease exists; when it rejects, the slot is kept. It is asked only for a lease that
+ * has a binding, so at most once for each slot.
+ */
+export async function reclaimUnusedSlot(
+  slots: WorkspaceSlots | undefined,
+  leaseId: string,
+  inUse: () => Promise<boolean>,
+): Promise<boolean> {
+  safeLeaseName(leaseId);
+  if (slots === undefined) return false;
+  if ((await slots.binding(leaseId)) !== undefined && (await inUse()))
+    throw new Error("a unit may still use the workspace slot");
+  await slots.releaseUnused(leaseId);
+  return true;
+}
+
+/**
  * Proves every lease-keyed artifact is gone without touching a tree. The final reads are the
  * positive confirmation: a tree still present under its binding, an unreadable measurement,
  * or a quarantine hold all leave the proof unwritten for a later retention pass.

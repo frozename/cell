@@ -9,6 +9,7 @@ import type {
 } from "./fetch-unit.js";
 import type { InvocationBoundary } from "./invocation-boundary.js";
 import type { DependencyBindSources } from "./paths.js";
+import type { CommandRequest, CommandResult } from "./process.js";
 import type { ReapTimer, ReapTimings } from "./reap-timings.js";
 import type { RuntimeDialect } from "./runtime-dialect.js";
 import type { ScratchOutcome } from "./scratch-check.js";
@@ -20,7 +21,6 @@ import type { WorkspaceBatchGate } from "./workspace-applier.js";
 import { FetchLifecycle } from "./fetch-lifecycle.js";
 import { cancelPending, completedInvocations, type InvocationState } from "./invocation-state.js";
 import { podmanDialect } from "./podman-dialect.js";
-import { type CommandRequest, type CommandResult, podmanFailure } from "./process.js";
 import { timedProof } from "./reap-timings.js";
 import { ScratchChecks } from "./scratch-proof.js";
 import {
@@ -32,13 +32,14 @@ import {
 import { UnitCreation } from "./unit-creation.js";
 import { awaitInvocationClients, startUnit, stopUnit } from "./unit-restart.js";
 import { assertValidExecId, safeLeaseName, text } from "./validation.js";
-
-export type RemovalResult =
-  { readonly removed: true } | { readonly removed: false; readonly error: Error };
+import { discardWorkspaceTree, type RemovalResult } from "./workspace-discard.js";
+import { commandMoveRunner, type MoveRunner } from "./workspace-move-process.js";
 
 interface ContainerLifecycleDependencies {
   readonly base: (argv: readonly string[], extras?: Partial<CommandRequest>) => CommandRequest;
   readonly run: (request: CommandRequest) => Promise<CommandResult>;
+  /** Runs the removal of a workspace; without one it goes through `run`, which proves less. */
+  readonly runMove?: MoveRunner;
   /** The container engine's argv and failure mapping; Podman's when absent. */
   readonly dialect?: RuntimeDialect | undefined;
   readonly invocationBoundary?: InvocationBoundary;
@@ -474,23 +475,8 @@ export class ContainerLifecycle implements FetchLease {
   }
 
   async removeProbeWorkspace(path: string): Promise<RemovalResult> {
-    try {
-      const removed = await this.dependencies.run(
-        this.dependencies.base(["unshare", "/bin/rm", "-rf", "--one-file-system", "--", path], {
-          timeoutMs: 10_000,
-          outputMaxBytes: 4096,
-        }),
-      );
-      if (removed.code === 0) return { removed: true };
-      const error = podmanFailure("Podman probe workspace removal", removed);
-      console.error(error.message);
-      return { removed: false, error };
-    } catch (error) {
-      const failure =
-        error instanceof Error ? error : new Error("Podman probe workspace removal failed");
-      console.error(failure.message);
-      return { removed: false, error: failure };
-    }
+    const { base, run, runMove = commandMoveRunner(run) } = this.dependencies;
+    return await discardWorkspaceTree({ base, runMove }, path);
   }
 
   isCurrentGeneration(leaseId: string, generation: symbol): boolean {

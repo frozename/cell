@@ -32,6 +32,7 @@ export {
   type StorageProber,
   type StreamCommandRequest,
   type StreamingCommandResult,
+  type UnrecordedDependencyEntry,
   type WorkspaceSlotConfig,
   type WorkspaceSlotEntry,
 } from "./linux/index.js";

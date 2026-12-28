@@ -32,6 +32,20 @@ const eligible = `
     )
 `;
 
+/** Names no client: entries found without a record belong to a namespace, not to a known client. */
+const unknownClient = "";
+
+export type DependencyAddress = Pick<CacheTuple, "namespace" | "cacheKey">;
+
+/** An entry found in the cache that no record names. */
+export type UnrecordedDependencyEntry = DependencyAddress &
+  Pick<DependencyCachePublication, "generation"> & {
+    readonly manifestSha256: string;
+    readonly bytes: number;
+    readonly inodes: number;
+    readonly publishedAtS: number;
+  };
+
 type Candidate = Omit<DependencyCollectionClaim, "claimId"> & { claimId: string | null };
 
 export type RetentionCandidate = CacheTuple & {
@@ -168,6 +182,63 @@ export class DependencyRetentionStore {
        VALUES (?, ?, ?, ?, ?)`,
       [...params, publication.owner, publication.generation],
     );
+  }
+
+  /**
+   * Whether anything accounts for what the cache holds at an address: a record, a mounted view, or
+   * the pin of a prepare whose lease may still run one. The pin of a lease that has ended, with its
+   * unit proven gone, does not count: a crash leaves it behind.
+   */
+  accounted({ namespace, cacheKey }: DependencyAddress): boolean {
+    return (
+      this.db
+        .query(
+          `SELECT 1 WHERE EXISTS (
+             SELECT 1 FROM dependency_entries WHERE namespace = $namespace AND cacheKey = $cacheKey
+           ) OR EXISTS (
+             SELECT 1 FROM dependency_views WHERE namespace = $namespace AND cacheKey = $cacheKey
+           ) OR EXISTS (
+             SELECT 1 FROM dependency_pins p JOIN leases l ON l.id = p.leaseId
+             WHERE p.namespace = $namespace AND p.cacheKey = $cacheKey
+               AND (l.state = 'active' OR l.cleanupPending = 1)
+           )`,
+        )
+        .get({ namespace, cacheKey }) !== null
+    );
+  }
+
+  /** Records an entry found in the cache, unless something accounts for its address by now. */
+  adopt(owner: string, entry: UnrecordedDependencyEntry): void {
+    const { namespace, cacheKey, manifestSha256, bytes, inodes, publishedAtS } = entry;
+    immediate(this.db, () => {
+      if (this.accounted(entry)) return;
+      this.db.run("DELETE FROM dependency_pins WHERE namespace = ? AND cacheKey = ?", [
+        namespace,
+        cacheKey,
+      ]);
+      const tuple = { client: unknownClient, namespace, cacheKey };
+      this.db.run(
+        `INSERT INTO dependency_entries
+           (client, namespace, cacheKey, manifestSha256, bytes, inodes, createdAtS, lastUsedAtS)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [...tupleParams(tuple), manifestSha256, bytes, inodes, publishedAtS, publishedAtS],
+      );
+      this.recordPublication(tuple, { owner, generation: entry.generation });
+    });
+  }
+
+  /** Drops the record of a found entry that a new publish at its address has replaced. */
+  forgetAdopted({ namespace, cacheKey }: DependencyAddress): void {
+    this.db.run(
+      "DELETE FROM dependency_entries WHERE client = ? AND namespace = ? AND cacheKey = ?",
+      [unknownClient, namespace, cacheKey],
+    );
+  }
+
+  /** How `adopt` would list an entry as a candidate. */
+  static candidate(entry: UnrecordedDependencyEntry): RetentionCandidate {
+    const { namespace, cacheKey, bytes, inodes, publishedAtS } = entry;
+    return { client: unknownClient, namespace, cacheKey, bytes, inodes, lastUsedAtS: publishedAtS };
   }
 
   /** Least recently used first. */

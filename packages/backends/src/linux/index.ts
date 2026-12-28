@@ -25,6 +25,7 @@ export type {
   DependencyResidueReport,
   DependencyResidueSweep,
   LinuxDependencyRetention,
+  UnrecordedDependencyEntry,
 } from "./dependency-retention.js";
 export { isAllowedCommandEnvironment, isHostAffectingEnvironmentKey } from "./environment.js";
 export { FETCH_UNIT_PREFIX, fetchUnitName, podmanFetchArgv } from "./fetch-argv.js";

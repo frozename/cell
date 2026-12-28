@@ -32,6 +32,7 @@ export type Backend = Required<
     | "removeQuarantinedTree"
     | "sweepWorkspaceStage"
     | "proveWorkspaceReclaim"
+    | "reclaimUnusedWorkspace"
   >;
 export type GcFixture = Disposable & {
   readonly path: string;

@@ -27,6 +27,7 @@ import type {
   SpawnInArgs,
   StorageIsolation,
 } from "./types.js";
+import type { WorkspaceSlots } from "./workspace-slots.js";
 
 import { resolveBackendSettings, TIMEOUT_MS } from "./backend-options.js";
 import { ContainerLifecycle } from "./container.js";
@@ -78,9 +79,10 @@ import {
   isDigestImage,
   makeWorkspaceDirectory,
   safeLeaseName,
+  soleImage,
 } from "./validation.js";
 import { linuxWorkspaceApplier, WorkspaceBatchGate } from "./workspace-applier.js";
-import { runMoveProcess } from "./workspace-move-process.js";
+import { configuredMoveRunner } from "./workspace-move-process.js";
 import { WorkspaceRemoval } from "./workspace-removal.js";
 import { revalidateAndAdoptTree } from "./workspace-revalidate-adopt.js";
 import { WorkspaceRevalidator } from "./workspace-revalidate.js";
@@ -89,14 +91,17 @@ import {
   forgetUnlessQuarantined,
   proveWorkspaceReclaim,
   reclaimStaleSlotBinding,
+  reclaimUnusedSlot,
   removeQuarantinedTreeAction,
 } from "./workspace-slot-adoption.js";
 import {
   bindLeaseSlot,
+  configuredSlots,
+  leaseSlotQuota,
+  settleDiscardedSlot,
   slotWorkspacePath,
   workspaceRemovalLayout,
 } from "./workspace-slot-bindings.js";
-import { WorkspaceSlots } from "./workspace-slots.js";
 
 /** Rootless Podman backend with one fresh container per lease. */
 export class LinuxContainerBackend implements IsolationBackend {
@@ -174,6 +179,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.execEnvDir = settings.execEnvDir;
     this.envSweep = new ExecEnvSweep(this.root, this.execEnvDir, internals.scheduleEnvSweep);
     this.run = internals.run ?? runPodmanProcess;
+    const runMove = configuredMoveRunner(internals);
     this.uncreatedLeases = new UncreatedLeases(this.root);
     this.workspaceRemoval = new WorkspaceRemoval(
       this.workspaceRoot,
@@ -181,22 +187,19 @@ export class LinuxContainerBackend implements IsolationBackend {
       (argv) => this.base(argv),
       this.run,
       options.workspaceGcTimeoutMs,
-      internals.runMove ?? (internals.run === undefined ? runMoveProcess : undefined),
+      runMove,
       workspaceRemovalLayout(() => this.slots, this.workspaceRoot),
     );
     // The slot pool is built after the removal machinery so a legacy bindings record — one
     // written before holds existed — can migrate on read: a binding whose lease has a tree
     // parked under quarantine becomes a hold on that lease's slot, fail-closed when the
     // quarantine state cannot be read.
-    this.slots =
-      options.workspaceSlots === undefined
-        ? undefined
-        : new WorkspaceSlots(this.workspaceRoot, options.workspaceSlots, {
-            quarantined: (leaseId): Promise<boolean> =>
-              this.workspaceRemoval.hasQuarantinedTree(leaseId),
-            clearStage: (slot, leaseId): Promise<void> =>
-              this.workspaceRemoval.clearStage(slot, leaseId, this.workspaceStagingTimeoutMs),
-          });
+    this.slots = configuredSlots(
+      this.workspaceRoot,
+      options.workspaceSlots,
+      this.workspaceRemoval,
+      this.workspaceStagingTimeoutMs,
+    );
     this.workspaceRevalidator = new WorkspaceRevalidator(
       this.workspaceRoot,
       this.helperLauncher,
@@ -216,6 +219,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     this.dependencies = new LinuxDependencies(this.root, options, this.storageRoot, {
       ...management,
       launcher: this.helperLauncher,
+      runMove,
       fetchEngine: engine.fetch,
     });
     this.invocationBoundary = new InvocationBoundary(
@@ -233,6 +237,7 @@ export class LinuxContainerBackend implements IsolationBackend {
       base: (argv: readonly string[], extras?: Partial<CommandRequest>): CommandRequest =>
         this.base(argv, extras),
       run: this.run,
+      runMove,
       dialect: internals.dialect ?? engine.dialect,
       dependencyRoot: this.dependencyRoot,
       cgroupParentSlice: this.cgroupParentSlice,
@@ -367,7 +372,7 @@ export class LinuxContainerBackend implements IsolationBackend {
 
   async createLease(options: IsolationLeaseOptions): Promise<IsolationUnit> {
     const { leaseId, kind, limits, workspaceRoot } = options;
-    const image = options.image ?? this.defaultLeaseImage();
+    const image = options.image ?? soleImage(this.images);
     const args = { ...options, image };
     this.validateUnit(args);
     this.lifecycle.assertCanCreate(leaseId);
@@ -517,14 +522,6 @@ export class LinuxContainerBackend implements IsolationBackend {
   private async cancelWorkspaceBatch(leaseId: string): Promise<void> {
     if (!(await this.workspaceGate.cancel(leaseId))) this.retiredLeases.add(leaseId);
   }
-  private defaultLeaseImage(): string {
-    const [image] = this.images;
-    if (this.images.size !== 1 || image === undefined)
-      throw new Error(
-        "createLease requires an explicit image unless exactly one image is allowlisted",
-      );
-    return image;
-  }
 
   async createUnit(args: CreateUnitArgs): Promise<void> {
     this.validateUnit(args);
@@ -562,12 +559,9 @@ export class LinuxContainerBackend implements IsolationBackend {
       await this.lifecycle.create(args, binding.workspace);
     } catch (error) {
       if (!created) throw error;
-      const removed = await this.lifecycle.discardWorkspace(args.leaseId, binding.workspace);
-      // A binding this call created is released with the workspace it created. When the removal
-      // failed the tree is still there and the binding stays with it: a direct createUnit lease
-      // has no GC row that would ever retry the removal, so the binding now holds the slot —
-      // free() and workspaceExists refuse it — until an operator clears it by hand.
-      if (removed.removed) await slots.forget(args.leaseId).catch(() => undefined);
+      // A binding this call created is released with the workspace it created.
+      const discarded = await this.lifecycle.discardWorkspace(args.leaseId, binding.workspace);
+      await settleDiscardedSlot(slots, args.leaseId, binding.slot, discarded);
       throw error;
     }
   }
@@ -613,18 +607,9 @@ export class LinuxContainerBackend implements IsolationBackend {
     return await this.executions.spawnInStream(args);
   }
 
-  /**
-   * The project quota provisioning assigned to the lease's bound slot. Undefined when the pool is
-   * unconfigured, the lease has no binding, the slot carries no project id, or the limits are
-   * unreadable; the probe gate refuses such a pool before any lease binds.
-   */
-  private async leaseSlotQuota(leaseId: string): Promise<SlotProjectQuota | undefined> {
-    if (this.slots === undefined) return undefined;
-    const binding = await this.slots.binding(leaseId);
-    if (binding === undefined) return undefined;
-    const entry = this.slots.entries().find((slot) => slot.name === binding.slot);
-    if (entry?.project === undefined) return undefined;
-    return await this.storageProber.slotQuota(entry.directory, entry.project);
+  /** Undefined also for limits that are unreadable; the probe refuses such a pool before use. */
+  private slotQuota(leaseId: string): Promise<SlotProjectQuota | undefined> {
+    return leaseSlotQuota(this.slots, this.storageProber, leaseId);
   }
 
   /**
@@ -638,7 +623,7 @@ export class LinuxContainerBackend implements IsolationBackend {
     budget: LeaseDiskBudget | undefined,
   ): Promise<void> {
     if (this.slots === undefined || budget === undefined) return;
-    if (!slotQuotaMatchesBudget(await this.leaseSlotQuota(leaseId), budget))
+    if (!slotQuotaMatchesBudget(await this.slotQuota(leaseId), budget))
       throw new Error("workspace slot quota does not match the lease disk budget");
   }
 
@@ -655,7 +640,7 @@ export class LinuxContainerBackend implements IsolationBackend {
   ): Promise<boolean> {
     if (!this.kinds.has(leaseId)) return false;
     try {
-      const quota = await this.leaseSlotQuota(leaseId);
+      const quota = await this.slotQuota(leaseId);
       if (budget === undefined && quota === undefined) return false;
       const usage = await this.workspaceRemoval.measure(leaseId);
       if (budget !== undefined && exceedsDiskBudget(budget, usage)) return true;
@@ -815,6 +800,15 @@ export class LinuxContainerBackend implements IsolationBackend {
       this.workspaceRemoval,
       this.workspaceStagingTimeoutMs,
       leaseId,
+    );
+  }
+  reclaimUnusedWorkspace(leaseId: string): Promise<boolean> {
+    return reclaimUnusedSlot(
+      this.slots,
+      leaseId,
+      async () =>
+        this.lifecycle.currentGeneration(leaseId) !== undefined ||
+        (await this.listLiveLeaseIds()).has(leaseId),
     );
   }
   async cleanup(leaseId: string): Promise<void> {

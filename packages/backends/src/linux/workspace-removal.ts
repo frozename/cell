@@ -18,6 +18,8 @@ import { absentTreeExit, STAGE_LEAF } from "./workspace-tree.js";
 export interface WorkspaceTreePosition {
   readonly parent: string;
   readonly tree: string;
+  /** The slot that holds the tree, in a slot layout. */
+  readonly slot?: string;
 }
 
 export interface WorkspaceRemovalLayout {
@@ -25,6 +27,8 @@ export interface WorkspaceRemovalLayout {
     leaseId: string,
   ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined;
   readonly stageParents?: () => readonly string[] | undefined;
+  /** Told of a slot whose tree a helper may still remove or move, before the operation rejects. */
+  readonly unsettled?: (slot: string, error: Error) => void;
 }
 
 export class WorkspaceRemoval {
@@ -38,6 +42,7 @@ export class WorkspaceRemoval {
     leaseId: string,
   ) => Promise<WorkspaceTreePosition | undefined> | WorkspaceTreePosition | undefined;
   private readonly stageParents: (() => readonly string[] | undefined) | undefined;
+  private readonly unsettled: ((slot: string, error: Error) => void) | undefined;
 
   /**
    * `position` locates a lease's tree; a slot layout resolves it through the lease
@@ -69,6 +74,7 @@ export class WorkspaceRemoval {
       layout?.position ??
       ((leaseId: string): WorkspaceTreePosition => ({ parent: this.workspaceRoot, tree: leaseId }));
     this.stageParents = layout?.stageParents;
+    this.unsettled = layout?.unsettled;
   }
 
   /** Sweep every configured location, or the one staging parent a layout without a pool exposes. */
@@ -86,8 +92,7 @@ export class WorkspaceRemoval {
     safeLeaseName(leaseId);
     const position = await this.position(leaseId);
     if (position === undefined) return undefined;
-    const { parent, tree } = position;
-    return { parent: await realPath(parent), tree };
+    return { ...position, parent: await realPath(position.parent) };
   }
 
   /**
@@ -131,7 +136,7 @@ export class WorkspaceRemoval {
   }
 
   private async treeCommand(
-    action: "measure-tree" | "remove-tree" | "sweep",
+    action: "measure-tree" | "sweep",
     position: WorkspaceTreePosition,
     leaseId: string,
     timeoutMs: number,
@@ -203,9 +208,24 @@ export class WorkspaceRemoval {
     leaseId: string,
     timeoutMs: number,
   ): Promise<void> {
-    const result = await this.treeCommand("remove-tree", tree, leaseId, timeoutMs);
-    if (result.code !== 0 || result.timedOut || result.outputLimitReached)
-      throw podmanFailure("Podman workspace removal", result);
+    await this.settled(
+      tree.slot,
+      this.move("Podman workspace removal", "remove-tree", tree.parent, leaseId, undefined, {
+        treeName: tree.tree,
+        timeoutMs,
+      }),
+    );
+  }
+
+  /** Reports the slot of a change whose helper was not seen to end, however the lease goes on. */
+  private async settled(slot: string | undefined, change: Promise<void>): Promise<void> {
+    try {
+      await change;
+    } catch (error) {
+      if (slot !== undefined && error instanceof WorkspaceMoveUnsettled)
+        this.unsettled?.(slot, error);
+      throw error;
+    }
   }
 
   /**
@@ -332,7 +352,7 @@ export class WorkspaceRemoval {
    * charging its slot's project.
    */
   async quarantine(leaseId: string): Promise<void> {
-    const position = (await this.place(leaseId)) ?? {
+    const position: WorkspaceTreePosition = (await this.place(leaseId)) ?? {
       parent: await realPath(this.workspaceRoot),
       tree: leaseId,
     };
@@ -341,19 +361,22 @@ export class WorkspaceRemoval {
     // one-name quarantine protocol. A slot tree shares the pool's tree name across
     // every slot, so its quarantine is named by the lease id at the root.
     const slotShaped = position.parent !== root || position.tree !== leaseId;
-    await this.move(
-      "Podman workspace quarantine",
-      "quarantine-tree",
-      position.parent,
-      leaseId,
-      slotShaped ? leaseId : undefined,
-      slotShaped ? { treeName: position.tree, targetParent: root } : { treeName: position.tree },
+    await this.settled(
+      position.slot,
+      this.move(
+        "Podman workspace quarantine",
+        "quarantine-tree",
+        position.parent,
+        leaseId,
+        slotShaped ? leaseId : undefined,
+        slotShaped ? { treeName: position.tree, targetParent: root } : { treeName: position.tree },
+      ),
     );
   }
 
   /**
-   * Run one helper whose end must be known: a move, or the removal of a slot's
-   * stage. Only a confirmed end (the helper exited, or it was stopped and its
+   * Run one helper whose end must be known: a move, or the removal of a tree
+   * or of a slot's stage. Only a confirmed end (the helper exited, or it was stopped and its
    * whole process group observed gone) is a settled failure the caller may
    * measure after; otherwise the change may still land and the outcome is
    * unsettled.

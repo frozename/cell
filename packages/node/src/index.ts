@@ -58,7 +58,11 @@ export type {
   DependencyUsage,
   DependencyWatermarks,
 } from "./dependency-collection.js";
-export type { DependencyCollectionClaim } from "./dependency-retention-store.js";
+export type {
+  DependencyAddress,
+  DependencyCollectionClaim,
+  UnrecordedDependencyEntry,
+} from "./dependency-retention-store.js";
 export {
   createEd25519CredentialDecoder,
   createEd25519CredentialVerifier,

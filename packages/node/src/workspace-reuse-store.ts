@@ -4,7 +4,8 @@ import type { Database } from "bun:sqlite";
 
 import { isInteger, isText, parseLease, type StoredLease } from "./lease-schema.js";
 import { immediate } from "./lease-transactions.js";
-import { FORGET_MANIFEST, LEGACY_BLOCKER, noInflightMove } from "./workspace-gc-store.js";
+import { LEGACY_BLOCKER, noInflightMove } from "./workspace-gc-sql.js";
+import { FORGET_MANIFEST } from "./workspace-gc-store.js";
 
 /**
  * How long a donor's measured size is reused. An ended donor's tree does not

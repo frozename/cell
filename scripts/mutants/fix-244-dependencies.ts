@@ -96,9 +96,10 @@ export const fix244Dependencies: MutantSet = {
     {
       id: "244-510",
       file: PREPARER,
-      find: "      cleanupStage = !result.ok;\n      assertFill();\n",
-      replace: "      cleanupStage = !result.ok;\n",
-      change: "report a publish that outlived the lease",
+      find: "      if (result.ok) return await this.published(tuple, result);\n      assertFill();\n",
+      replace:
+        "      assertFill();\n      if (result.ok) return await this.published(tuple, result);\n",
+      change: "hide an entry published while the lease closed",
       tests: DEPENDENCY_TESTS,
     },
     {
@@ -129,18 +130,17 @@ export const fix244Dependencies: MutantSet = {
     {
       id: "244-514",
       file: CACHE,
-      find: '    const { trash } = await this.layout();\n    assertOpen();\n    this.verified.delete(entry);\n    const { code } = await runDependencyHelper(this.commands, "discard"',
-      replace:
-        '    const { trash } = await this.layout();\n    this.verified.delete(entry);\n    const { code } = await runDependencyHelper(this.commands, "discard"',
+      find: "    const { trash } = await this.layout();\n    assertOpen();\n    this.refuseOutOfUse(entry);",
+      replace: "    const { trash } = await this.layout();\n    this.refuseOutOfUse(entry);",
       change: "discard a cache entry for a closed lease",
       tests: DEPENDENCY_TESTS,
     },
     {
       id: "244-515",
       file: CACHE,
-      find: "    const { trash } = await this.layout();\n    assertOpen();\n    this.verified.delete(entry);\n    const result = await this.capped(entry, (limits) =>",
+      find: "    const { trash } = await this.layout();\n    assertOpen();\n    this.publishing.set(staging, entry);",
       replace:
-        "    const { trash } = await this.layout();\n    this.verified.delete(entry);\n    const result = await this.capped(entry, (limits) =>",
+        "    const { trash } = await this.layout();\n    this.publishing.set(staging, entry);",
       change: "publish a cache entry for a closed lease",
       tests: DEPENDENCY_TESTS,
     },
