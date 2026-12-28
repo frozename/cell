@@ -51,11 +51,33 @@ export function neutralizeChildLine(line: string): string {
   return hasCliPrefix(line) ? ` ${line}` : line;
 }
 
-/** The text with `neutralizeChildLine` applied to each line, without a list of the lines. */
+const blockUnits = 64 * 1024;
+
+/**
+ * The text with `neutralizeChildLine` applied to each line, without a list of the lines. A
+ * replacement holds a record of each match until its end, so it runs over one block at a time.
+ */
 export function neutralizeChildText(text: string): string {
+  const blocks: string[] = [];
+  let changed = false;
+  let start = 0;
+  // Every block but the first starts with the LF before its first line, so no match spans two.
+  for (let end = 0; end !== text.length; start = end) {
+    const next = text.indexOf("\n", start + blockUnits);
+    end = next === -1 ? text.length : next;
+    const block = text.slice(start, end);
+    const neutral = neutralizeLaterLines(block);
+    changed ||= neutral !== block;
+    blocks.push(neutral);
+  }
+  return neutralizeChildLine(changed ? blocks.join("") : text);
+}
+
+/** Neutralizes every line of the block that follows an LF in it. */
+function neutralizeLaterLines(block: string): string {
   return cliPrefixes.reduce(
     (result, prefix) => result.replaceAll(`\n${prefix}`, `\n ${prefix}`),
-    neutralizeChildLine(text),
+    block,
   );
 }
 
@@ -93,7 +115,8 @@ function parseResultMarker(line: string, rc: number): Marker | null {
 }
 
 function isTimeoutLine(line: string): boolean {
-  const match = /^sandbox-exec: (.+) timed out after ([1-9][0-9]*)s$/.exec(line);
+  // `.` would not match CR, U+2028 or U+2029, which end no line and may stand in the token.
+  const match = /^sandbox-exec: ([^\n]+) timed out after ([1-9][0-9]*)s$/.exec(line);
   const token = match?.[1];
   if (token === undefined || !Number.isSafeInteger(Number(match?.[2]))) return false;
   try {

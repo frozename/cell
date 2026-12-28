@@ -11,11 +11,9 @@ import { wireText } from "./client-state.js";
 import { maxLineBytes } from "./client-stream.js";
 import { isNodeTimeout } from "./exit.js";
 import { decodeWireJson } from "./json.js";
+import { TextCollector } from "./text-collector.js";
 
 const outputLimit = "@@SANDBOX-OUTPUT-LIMIT@@";
-// Column 0 is a position not preceded by a character other than LF; the `m` flag would add other
-// line ends. The backslash is the one the node put before a child line that starts like a protocol line or with a backslash.
-const childEscape = /(?<![^\n])\\(?=\\|@@SANDBOX-|sandbox-exec: )/g;
 const childText = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export type SshReply = {
@@ -29,7 +27,40 @@ export type SshReply = {
 function childStderr(lines: string): string {
   const start = finalLineStart(lines);
   const child = lines.slice(start) === `${outputLimit}\n` ? lines.slice(0, start) : lines;
-  return child.replaceAll(childEscape, "");
+  return withoutEscapes(child);
+}
+
+/**
+ * The text without the backslash the node put at the start of a line. A replacement by a pattern
+ * would hold a record of each match until the end, several times the size of a text of short lines.
+ */
+function withoutEscapes(text: string): string {
+  const result = new TextCollector();
+  let copied = 0;
+  for (let at = lineWithBackslash(text, 0); at !== -1; at = lineWithBackslash(text, at + 1)) {
+    if (!startsEscaped(text, at + 1)) continue;
+    result.run(text, copied, at);
+    copied = at + 1;
+  }
+  if (copied === 0) return text;
+  result.run(text, copied, text.length);
+  return result.take();
+}
+
+/** Whether the node puts a backslash before a child line that starts like this. */
+function startsEscaped(text: string, at: number): boolean {
+  return (
+    text.startsWith("\\", at) ||
+    text.startsWith("@@SANDBOX-", at) ||
+    text.startsWith("sandbox-exec: ", at)
+  );
+}
+
+/** Where the next line starts, from `from` on, that begins with a backslash; -1 without one. */
+function lineWithBackslash(text: string, from: number): number {
+  if (from === 0 && text.startsWith("\\")) return 0;
+  const end = text.indexOf("\n\\", from);
+  return end === -1 ? -1 : end + 1;
 }
 
 function readError(reply: SshReply, stderr: string, executing: boolean): void {

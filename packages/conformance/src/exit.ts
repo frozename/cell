@@ -1,6 +1,6 @@
 import type { CheckClass, NodeTimeoutResult, RunnerCase, Verdict } from "@cell/sdk";
 
-import { encodeRcTrailer, EXIT_TABLE } from "@cell/contract";
+import { encodeRcTrailer, EXIT_TABLE, formatTimeoutMarker } from "@cell/contract";
 
 import type { ConformanceViolation } from "./types.js";
 
@@ -173,7 +173,22 @@ function checkLineStarts(candidate: CandidateAdapter): ConformanceViolation[] {
   return violations;
 }
 
-/** Replay the contract exit table, the line-start rule and data-plane completion frames against an adapter. */
+/** The characters that start no line do not end one either: a marker line may hold them. */
+function checkLineText(candidate: CandidateAdapter): ConformanceViolation[] {
+  const violations: ConformanceViolation[] = [];
+  const trailer = encodeRcTrailer({ rc: 124, secs: 0, cpuS: 0, peakRssKiB: 0 });
+  for (const [name, before] of midLine) {
+    const argv: [string] = [`${before}command`];
+    const marker = `${formatTimeoutMarker(argv, 5)}\n`;
+    if (!equalVerdict(candidate.interpret(124, marker, "test"), { ran: true, timedOut: true }))
+      violations.push({ check: `line-text.${name}.timeout`, detail: "expected a timeout" });
+    if (candidate.nodeTimeout(124, marker + trailer, argv, 5).kind !== "timeout")
+      violations.push({ check: `line-text.${name}.node-timeout`, detail: "expected timeout" });
+  }
+  return violations;
+}
+
+/** Replay the contract exit table, the rules for lines and data-plane completion frames against an adapter. */
 export function checkExitTable(candidate: CandidateAdapter): readonly ConformanceViolation[] {
   const violations: ConformanceViolation[] = [];
   for (const row of EXIT_TABLE as readonly ExitRow[]) {
@@ -191,5 +206,10 @@ export function checkExitTable(candidate: CandidateAdapter): readonly Conformanc
         detail: `expected ${JSON.stringify(row.penumbra_verdict)}, received ${JSON.stringify(actual)}`,
       });
   }
-  return [...violations, ...checkLineStarts(candidate), ...checkTimeoutFrames(candidate)];
+  return [
+    ...violations,
+    ...checkLineStarts(candidate),
+    ...checkLineText(candidate),
+    ...checkTimeoutFrames(candidate),
+  ];
 }

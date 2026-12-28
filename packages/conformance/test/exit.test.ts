@@ -28,6 +28,9 @@ test("detects an exact-frame-only adapter", () => {
         : { kind: "transport-error", reason: "unrecognized frame" },
   };
   expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    "line-text.cr.node-timeout",
+    "line-text.line-separator.node-timeout",
+    "line-text.paragraph-separator.node-timeout",
     "timeout.child-before-limit",
     "timeout.child-before-timeout",
     "timeout.limit-rc-zero",
@@ -131,14 +134,19 @@ const midLineChecks = ["timeout", "legacy-timeout", "defer", "legacy-defer", "le
     ["cr", "line-separator", "paragraph-separator"].map((place) => `line-start.${place}.${marker}`),
 );
 
-// Kills: dropping a line-start case for a character that ends a line elsewhere but not in the contract.
+// Kills: dropping a line-start case, or a case for text within a line, for a character that ends a
+// line elsewhere but not in the contract.
 test("reports an adapter that starts a line after CR, U+2028 or U+2029", () => {
   const candidate: CandidateAdapter = {
     ...reference,
     interpret: (rc, stderr, checkClass) =>
       interpretExit(rc, stderr.replaceAll(/[\r\u2028\u2029]/g, "\n"), checkClass),
   };
-  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual(midLineChecks);
+  expect(checkExitTable(candidate).map(({ check }) => check)).toEqual([
+    ...midLineChecks,
+    "line-text.line-separator.timeout",
+    "line-text.paragraph-separator.timeout",
+  ]);
 });
 
 // Kills: dropping the LF cases, which would let an adapter read a marker on the first line only.

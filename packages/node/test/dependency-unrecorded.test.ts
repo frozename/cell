@@ -43,6 +43,8 @@ interface Cache {
   readonly disk: UnrecordedDependencyEntry[];
   readonly claims: DependencyCollectionClaim[];
   readonly now: number;
+  /** Runs once the owner has listed the entries, before the node records them. */
+  listed: () => void;
 }
 
 /** A node over a cache whose owner reports, and removes from, `disk`. */
@@ -50,11 +52,16 @@ async function cache(path: string): Promise<Cache> {
   const f = configure(path);
   const disk: UnrecordedDependencyEntry[] = [];
   const claims: DependencyCollectionClaim[] = [];
+  const hook = { listed: (): void => undefined };
   const service = await createNodeService({
     ...f.deps,
     dependencyRetention: {
       id: owner,
-      unrecorded: (accounted) => Promise.resolve(disk.filter((entry) => !accounted(entry))),
+      unrecorded: (accounted) => {
+        const found = disk.filter((entry) => !accounted(entry));
+        hook.listed();
+        return Promise.resolve(found);
+      },
       remove: (claim) => {
         claims.push(claim);
         const at = disk.findIndex(({ generation }) => generation === claim.generation);
@@ -63,7 +70,7 @@ async function cache(path: string): Promise<Cache> {
       },
     },
   });
-  return { f, service, disk, claims, now: f.base.state.now };
+  return Object.assign(hook, { f, service, disk, claims, now: f.base.state.now });
 }
 
 function collect(
@@ -181,6 +188,38 @@ test.each([
     await state.service.close();
   }
 });
+
+// Kills: recording a listed entry without looking again whether a fill has recorded its address, or
+// a prepare has pinned it, since the listing.
+test.each(["recorded", "pinned"] as const)(
+  "an entry whose address is %s after the listing is not recorded as found",
+  async (change) => {
+    using db = temporaryDatabase();
+    const state = await cache(db.path);
+    const seed = new LeaseStore(db.path, clock);
+    try {
+      const active = await lease(state.service, state.f);
+      const entry = onDisk("b", state.now - 5);
+      const tuple = { client: "client", namespace, cacheKey: entry.cacheKey };
+      state.disk.push(entry);
+      state.listed = (): void => {
+        if (change === "recorded") {
+          seed.dependencyCache.recordEntry(tuple, built, state.now, { owner, generation: "new" });
+          return;
+        }
+        const pin = seed.dependencyCache.pin(tuple, active.leaseId);
+        if (pin === undefined || pin === false) throw new Error("Expected a pin");
+      };
+      expect(await collect(state, 1)).toEqual(nothing);
+      expect(records(db.path)).toMatchObject(change === "recorded" ? [{ client: "client" }] : []);
+      expect(records(db.path)).toHaveLength(change === "recorded" ? 1 : 0);
+      expect(state.claims).toEqual([]);
+    } finally {
+      seed.close();
+      await state.service.close();
+    }
+  },
+);
 
 // Kills: leaving entries without a record out of the usage the watermarks compare.
 test("entries without a record count towards the watermarks", async () => {

@@ -123,6 +123,21 @@ test("rejects noncanonical timeout escapes", () => {
   expect(contract.parseMarkers("sandbox-exec: \\u0061 timed out after 1s", 124).marker).toBeNull();
 });
 
+// Kills: ending the token at a character that ends no line, so that a timeout line written for a
+// command is not read as one.
+test("reads back the timeout line of every command", () => {
+  for (const char of ["\r", "\n", "\u2028", "\u2029", "\u0085", "\v", "\f", "\u0000", '"', "\\"]) {
+    for (const name of [char, `a${char}b`, `${char}b`, `a${char}`]) {
+      const line = contract.formatTimeoutMarker([name], 5);
+      expect([...contract.outputLines(`${line}\n`)]).toEqual([line, ""]);
+      expect({ name, marker: contract.parseMarkers(`${line}\n`, 124).marker }).toEqual({
+        name,
+        marker: { kind: "timeout" },
+      });
+    }
+  }
+});
+
 // Kills: treating bunx differently from bun when selecting the command token.
 test("selects the bunx command token", () => {
   expect(contract.formatTimeoutMarker(["bunx", "tsc"], 1)).toBe(

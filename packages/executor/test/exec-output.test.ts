@@ -2,12 +2,13 @@ import type { ExecOptions, IsolationChild } from "@cell/executor";
 
 import { expect, test } from "bun:test";
 
+import { OutputBatch } from "../src/exec/output-batch.js";
 import { ExecOutput } from "../src/exec/output.js";
 import { FakeBackend, FakeClock } from "./exec/fakes.js";
 import { turnsDuring } from "./workspace/turns.js";
 
 type Channel = "stdout" | "stderr";
-type Sink = (channel: Channel, bytes: Uint8Array) => void;
+type Sink = (channel: Channel, bytes: Uint8Array, discarded?: Uint8Array) => void;
 
 /** More small chunks than go straight through, so that the last of them are held. */
 const BURST = Array.from({ length: 100 }, (_, index) => String.fromCharCode(48 + (index % 64)));
@@ -34,8 +35,8 @@ function outputFor(sink: Sink, outputMaxBytes = 1 << 24): ExecOutput {
     stdout: (bytes): void => {
       sink("stdout", bytes);
     },
-    stderr: (bytes): void => {
-      sink("stderr", bytes);
+    stderr: (bytes, discarded): void => {
+      sink("stderr", bytes, discarded);
     },
   };
   return new ExecOutput(options);
@@ -179,6 +180,47 @@ test("the cap is shared by both channels in order of arrival", async () => {
   expect(await output.drain(new FakeClock())).toBe(true);
   expect(received).toEqual({ stdout: "cde", stderr: BURST.join("") });
   expect(output.outputLimited).toBe(true);
+});
+
+// Kills: passing on the chunk that crosses the cap before the stderr held ahead of it.
+test("held stderr is passed on before the chunk that crosses the cap", async () => {
+  const pipes = openChild();
+  let received = "";
+  let calls = 0;
+  let discarded = "";
+  const output = outputFor((_, bytes, rest = new Uint8Array()) => {
+    calls += 1;
+    received += Buffer.from(bytes).toString();
+    discarded += Buffer.from(rest).toString();
+  }, BURST.length + 3);
+  output.attach(pipes.child);
+  for (const text of [...BURST, "crossing"]) pipes.stderr.enqueue(Buffer.from(text));
+  pipes.stdout.close();
+  pipes.stderr.close();
+  await settled(output);
+  // Fewer calls than chunks: some of the burst was held when the last chunk arrived.
+  expect(calls).toBeLessThan(BURST.length);
+  expect({ received, discarded }).toEqual({ received: `${BURST.join("")}cro`, discarded: "ssing" });
+});
+
+// Kills: counting the small chunks of an earlier window, so that every later one is held.
+test("a small chunk goes straight through again once a new window starts", async () => {
+  let received = "";
+  const held = Promise.withResolvers<undefined>();
+  const batch = new OutputBatch(
+    (bytes) => {
+      received += Buffer.from(bytes).toString();
+      if (bytes.byteLength > 1) held.resolve(undefined);
+    },
+    () => undefined,
+  );
+  for (const text of BURST) batch.push(Buffer.from(text));
+  expect(received.length).toBeLessThan(BURST.length);
+  await held.promise;
+  expect(received).toBe(BURST.join(""));
+  batch.push(Buffer.from("later"));
+  expect(received).toBe(`${BURST.join("")}later`);
+  batch.close();
 });
 
 // Kills: an uncaught or ignored sink error when the bytes were held before they were passed on.
