@@ -148,6 +148,11 @@ export type HandleDataPlaneInput = {
   readonly clientId: string;
   readonly originalCommand: string;
   readonly stdin: ReadableStream<Uint8Array>;
+  /**
+   * Both sinks are called synchronously and may keep what they are given. Many small pieces of
+   * child output that follow each other closely arrive joined, so the number of calls follows the
+   * bytes and the elapsed time, not the lines or the child's writes.
+   */
   readonly stdout: Sink;
   readonly stderr: Sink;
   readonly deps: DataPlaneDependencies;

@@ -145,34 +145,55 @@ interface Capture {
   entry(result: Readonly<StreamResult>): CachedCheck | undefined;
 }
 
-// Tees the output callbacks. Capture stops once the transcript exceeds what the cache could hold, so
-// an uncacheable run never buffers more than the cache limit. Truncated runs are refused by the caller.
+/** Joins the chunks of one channel, so that what is held follows their bytes and not their number. */
+class Transcript {
+  private buffer = new Uint8Array();
+  private length = 0;
+
+  append(chunk: Uint8Array): void {
+    const length = this.length + chunk.byteLength;
+    if (length > this.buffer.byteLength) {
+      const grown = new Uint8Array(Math.max(length, 2 * this.length));
+      grown.set(this.recorded());
+      this.buffer = grown;
+    }
+    this.buffer.set(chunk, this.length);
+    this.length = length;
+  }
+
+  recorded(): Uint8Array {
+    return this.buffer.subarray(0, this.length);
+  }
+}
+
+// Tees the output callbacks. A run is not recorded once its transcript exceeds what the cache could
+// hold or a part of it was discarded; what was captured is then let go, and nothing more is kept.
 function capture(options: ExecOptions, maxBytes: number): Capture {
-  const stdout: Uint8Array[] = [];
-  const stderr: Uint8Array[] = [];
+  let kept: Record<"stdout" | "stderr", Transcript> | undefined = {
+    stdout: new Transcript(),
+    stderr: new Transcript(),
+  };
   let bytes = 0;
-  let cacheable = true;
-  const keep = (chunks: Uint8Array[], chunk: Uint8Array): void => {
+  const keep = (channel: "stdout" | "stderr", chunk: Uint8Array): void => {
     bytes += chunk.byteLength;
-    if (bytes > maxBytes) cacheable = false;
-    if (cacheable) chunks.push(Uint8Array.from(chunk));
+    if (bytes > maxBytes) kept = undefined;
+    kept?.[channel].append(chunk);
   };
   return {
     options: {
       ...options,
       stdout: (chunk): void => {
-        keep(stdout, chunk);
+        keep("stdout", chunk);
         options.stdout(chunk);
       },
       stderr: (retained, discarded): void => {
-        keep(stderr, retained);
+        if (discarded === undefined) keep("stderr", retained);
+        else kept = undefined;
         options.stderr(retained, discarded);
       },
     },
     entry: (result) =>
-      cacheable
-        ? { result, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }
-        : undefined,
+      kept && { result, stdout: kept.stdout.recorded(), stderr: kept.stderr.recorded() },
   };
 }
 

@@ -1,6 +1,7 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 
-import { setup } from "./control-fixtures.js";
+import { acquire, setup, stream } from "./control-fixtures.js";
 
 type Setup = ReturnType<typeof setup>;
 type Streams = Setup["plane"]["events"];
@@ -117,4 +118,38 @@ test("a non-positive or fractional cap is rejected at construction", () => {
       }),
     ).toThrow(TypeError);
   }
+});
+
+// Kills: replaying a whole backlog in one turn of the event loop to a consumer that is always ready.
+test("a long replay gives other work event loop turns and keeps every event", async () => {
+  const count = 2_000;
+  await using f = setup(({ deps }) => {
+    deps.eventPageSize = 64;
+  });
+  const live = await stream(f);
+  await acquire(f);
+  const first = (await live.next()).value;
+  await live.return?.();
+  using db = new Database(f.path);
+  db.run(
+    `WITH RECURSIVE copies(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM copies WHERE n < ?)
+     INSERT INTO events (leaseId, client, kind, atS, expiresAtS, cursor)
+     SELECT leaseId, client, 'renew', atS, expiresAtS, 'e_copy' || n
+     FROM copies CROSS JOIN (SELECT * FROM events WHERE kind = 'acquire') ORDER BY n`,
+    [count],
+  );
+  const replay = await stream(f, { lastEventId: first?.id });
+  let turns = 0;
+  let running = true;
+  const turn = (): void => {
+    turns += 1;
+    if (running) setImmediate(turn);
+  };
+  setImmediate(turn);
+  const ids: (string | undefined)[] = [];
+  while (ids.length < count) ids.push((await replay.next()).value?.id);
+  running = false;
+  await replay.return?.();
+  expect(ids).toEqual(Array.from({ length: count }, (_, index) => `e_copy${String(index + 1)}`));
+  expect(turns).toBeGreaterThanOrEqual(5);
 });

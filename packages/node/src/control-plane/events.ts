@@ -1,4 +1,5 @@
 import { EventsRequestSchema, type SandboxEvent, SandboxEventSchema } from "@cell/contract";
+import { WorkPacer } from "@cell/executor";
 
 import type { LeaseEvent } from "../lease-schema.js";
 import type { LeaseStore } from "../lease-store.js";
@@ -137,6 +138,8 @@ async function* readStream(
   const live = (): boolean => !signal.aborted && remainingMs() > 0;
   let { after } = stream;
   const { resume } = stream;
+  // A consumer that is always ready must not run a long replay in one turn of the event loop.
+  const pacer = new WorkPacer(() => undefined);
   try {
     // §3.3: "Replay strictly after the supplied lastEventId, then continue with live events without a gap."
     // Both phases read the same durable sequence, so no live handoff needs a second queue.
@@ -147,6 +150,7 @@ async function* readStream(
         after = row.id;
         const data = renderEvent(options.node, row);
         if (data !== undefined) yield { id: data.id, data };
+        await pacer.spend(0);
       }
     }
   } catch (caught) {
