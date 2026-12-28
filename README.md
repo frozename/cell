@@ -113,7 +113,7 @@ Flavours are `linux-container` (Linux host and sandbox), `darwin-native` (macOS 
 | `scratch`  | `linux-container`                  | `none`          | `s`: 3 / 100                        | ≤ 1800 s idle, 7200 s total |
 | `macos-ui` | `darwin-vm`                        | `brokered`      | 8+ / 400                            | ≤ 7200 s                    |
 
-These are policy bounds, not availability guarantees. In v1, `service` and all brokered kinds (`agent`, `eval`, and `macos-ui`) are reserved and refused with `KindNotOffered`. The `open` runtime network is reserved and never granted. `check` and `build` are the working path today. The Linux backend accepts `terminal` and `scratch`, but the node service does not provision them yet, so acquire refuses them; interactive kinds are planned (#169).
+These are policy bounds, not availability guarantees. In v1, `service` and all brokered kinds (`agent`, `eval`, and `macos-ui`) are reserved and refused with `KindNotOffered`. The `open` runtime network is reserved and never granted. `check` and `build` are the working path today. The node provisions `terminal` and `scratch` only when the `git-in` import is turned on, because their workspace arrives only through `git-in`; it is off by default, so by default those classes are not offered and acquire refuses them (see [Git-in import](./docs/operator-guide.md#git-in-import)). PTY attach and the rest of the interactive workspace stage are planned (#169).
 
 A class carries `limits` (`memGiB`, `cpuPct`, `pids`, `timeoutS`, and `outputMaxBytes`), `maxTtlS`, optional `idleTtlS` for `scratch`, and `network`. Prepare network policy is `none` or `registry`; `registry` is only for `check` and `build`.
 
@@ -167,7 +167,7 @@ The draft sandbox v1 contract separates lease control from workspace and executi
 
 `version` and `run` alias `hello` and `exec`. Each data-plane verb uses one SSH exec. The exec token is sent only in the first stdin line. An exec requires both the restricted SSH key and a live lease token.
 
-The node implements `hello`, `version`, `probe`, `sync-plan`, `sync-apply`, `prepare`, `exec`, `run`, and `gc` today. It rejects `signal` (#124), `git-in` (#122), `sync-out` (#123), `fs` (#126), and `attach` (#127), which are planned.
+The node implements `hello`, `version`, `probe`, `sync-plan`, `sync-apply`, `prepare`, `exec`, `run`, `signal`, `git-in`, and `gc` today. `signal` and `git-in` are off by default. `signal` needs `execSignals: true` in the Linux backend options and is offered only for kinds whose invocations run in their own cgroup leaf, not `check` or `build`; `git-in` needs `gitIn: "on"` in the node dependencies and `gitImport: true` in the Linux backend options. Both must also be listed in `describeDataPlane(...).implementedVerbs` and granted for the lease's kind; see [`docs/embedding.md`](./docs/embedding.md) and the operator guide's [Git-in import](./docs/operator-guide.md#git-in-import). It rejects `sync-out` (#123), `fs` (#126), and `attach` (#127), which are planned.
 
 Workspace sync compares manifests. Unchanged workspaces need no transfers; a one-file edit sends only that file. `sync-apply` is capped at 512 MiB. A prepared-dependency cache hit skips reinstalling.
 
@@ -235,7 +235,7 @@ Contract invariants include:
 - Workspace access is confined without following symlinks.
 - Write-back goes through the client.
 - Lease processes are killed on release, expiry, or preemption.
-- No state survives into the next lease.
+- No lease process and no writable state outside the lease's own retained workspace survives into the next lease. Cross-lease workspace reuse (`workspaceReuse`, off by default) can hand that retained workspace to a later lease of the same client and kind, after revalidating it.
 - Execution uses minimum privileges.
 
 Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/frozename/cell/security/advisories), not public issues. CI runs a Gitleaks full-history scan, `bun audit`, `bun run secrets:scan`, and the private-identifier scan; the pre-commit hook runs the credential and private-identifier scans on staged content.
@@ -272,7 +272,7 @@ Every gate blocks; there are no advisory steps. Do not bypass hooks with `--no-v
 These items are planned, not built:
 
 - **Release R3 (#168).** Result file export (contract draft in #167 and ADR 0008; implementation pending) with `sync-out` write-back (#123); non-Git sync-in; and the Linux-host deployment gate (#166) with security review #62.
-- **Stage C3 interactive workspaces (#169).** `terminal` and `scratch` with PTY attach (#124 signal, #125 terminal kind, #126 read-only `fs`, #127 attach v1, #128 v2 interactive sessions, and #122 hardened `git-in`); lease survival across restart; and agent leases (`agent` kind v2 design #129 with a brokered inference endpoint).
+- **Stage C3 interactive workspaces (#169).** `terminal` and `scratch` with PTY attach (#125 terminal kind, #126 read-only `fs`, #127 attach v1, and #128 v2 interactive sessions; the `signal` verb and the hardened `git-in` import are built and off by default); lease survival across restart; and agent leases (`agent` kind v2 design #129 with a brokered inference endpoint).
 - **Stage C4 (#170).** Enforced egress allowlist and preview port forwarding. Non-`none` runtime networks are refused today.
 - **Stage C5 (#171).** macOS backends (#138, #139, #140, and #111).
 - **Remote build class (#137).** Running `tsc -b` remotely behind a discard overlay and its own shadow gate.
