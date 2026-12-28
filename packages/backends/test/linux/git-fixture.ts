@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -254,7 +254,9 @@ export async function withScratch<T>(
   prefix: string,
   run: (root: string) => Promise<T>,
 ): Promise<T> {
-  const root = await mkdtemp(join(tmpdir(), prefix));
+  // The real path: on macOS the temporary folder is reached through a link, which the workspace
+  // reader refuses as it walks from the root.
+  const root = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   try {
     return await run(root);
   } finally {
