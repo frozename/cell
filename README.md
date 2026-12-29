@@ -113,9 +113,9 @@ Flavours are `linux-container` (Linux host and sandbox), `darwin-native` (macOS 
 | `scratch`  | `linux-container`                  | `none`          | `s`: 3 / 100                        | ≤ 1800 s idle, 7200 s total |
 | `macos-ui` | `darwin-vm`                        | `brokered`      | 8+ / 400                            | ≤ 7200 s                    |
 
-These are policy bounds, not availability guarantees. In v1, `service` and all brokered kinds (`agent`, `eval`, and `macos-ui`) are reserved and refused with `KindNotOffered`. The `open` runtime network is reserved and never granted. `check` and `build` are the working path today. The node provisions `terminal` and `scratch` only when the `git-in` import is turned on, because their workspace arrives only through `git-in`; it is off by default, so by default those classes are not offered and acquire refuses them (see [Git-in import](./docs/operator-guide.md#git-in-import)). PTY attach and the rest of the interactive workspace stage are planned (#169).
+These are policy bounds, not availability guarantees. In v1, `service` and all brokered kinds (`agent`, `eval`, and `macos-ui`) are reserved and refused with `KindNotOffered`. The `open` runtime network is reserved and never granted. `check` and `build` are the working path today. The node provisions `terminal` and `scratch` only when the `git-in` import is turned on (`gitIn: "on"` in the node dependencies and `gitImport: true` in the Linux backend options), because their workspace arrives only through `git-in`; it is off by default, so by default those classes are not offered and acquire refuses them (see [Git-in import](./docs/operator-guide.md#git-in-import)). PTY attach and the rest of the interactive workspace stage are planned (#169).
 
-A class carries `limits` (`memGiB`, `cpuPct`, `pids`, `timeoutS`, and `outputMaxBytes`), `maxTtlS`, optional `idleTtlS` for `scratch`, and `network`. Prepare network policy is `none` or `registry`; `registry` is only for `check` and `build`.
+A class carries `limits` (`memGiB`, `cpuPct`, `pids`, `timeoutS`, and `outputMaxBytes`, plus optional `diskGiB` and `inodes` on Linux-only classes), `maxTtlS`, optional `idleTtlS` for `scratch`, and `network`. Prepare network policy is `none` or `registry`; `registry` is only for `check` and `build`.
 
 ## Quick start
 
@@ -179,7 +179,7 @@ The node owns acquire queueing and priority. An offer reports a pool (`memGiB`, 
 
 `SandboxDisabled`, `KindNotOffered`, `ClassUnknown`, `FlavourUnavailable`, `ToolchainMissing`, `PoolMemoryExhausted`, `CpuQuotaExhausted`, `ConcurrencyCap`, `HostMemoryHeadroomLow`, `LoadHigh`, `SwapHigh`, `DiskLow`, `InodesLow`, `OnBattery`, `ThermalHigh`, `InferenceGuardClosed`, `ClientQuotaExceeded`, and `Draining`. `ContractMismatch` is client-only.
 
-The Linux probe reports `storageLimit` as `enforced`, `separated`, or `unenforced`. With `storageIsolation: "required"` it refuses a layout where workspaces share a filesystem with the Podman storage root; see [`docs/storage-isolation.md`](./docs/storage-isolation.md) for XFS/ext4 project quotas. Per-lease disk and inode quotas and tmpfs size limits are planned (#76).
+The Linux probe reports `storageLimit` as `enforced`, `separated`, or `unenforced`. With `storageIsolation: "required"` it refuses a layout where workspaces share a filesystem with the Podman storage root; see [`docs/storage-isolation.md`](./docs/storage-isolation.md) for XFS/ext4 project quotas. Per-lease limits are built. A class that sets `diskGiB` or `inodes` caps the sandbox's `/tmp` and `/home/sandbox` tmpfs mounts (`size=` and `nr_inodes=`) and bounds workspace sync; a class that sets neither keeps the runtime's default tmpfs size. Per-lease project quotas on the workspace are opt-in: configure the `workspaceSlots` pool in the Linux backend options, one provisioned slot directory with its own project quota per lease (see [Workspace slots](./docs/storage-isolation.md#workspace-slots) and [Tmpfs mounts](./docs/storage-isolation.md#tmpfs-mounts)).
 
 ## Embedding
 
@@ -280,9 +280,7 @@ These items are planned, not built:
 - **SDK multi-node candidate loop (#131).**
 - **Control client for offer, list, and events (#132).**
 - **Behavioural conformance suite (#121).**
-- **Per-lease disk and inode quota (#76).**
 - **gVisor (`runsc`) overhead measurement, and seccomp profiles on by default (#81).** The per-kind profiles and the runtime option are built and opt-in.
-- **Operator guide (#120).**
 - **Automatic class selection (#135).**
 - **Hermetic check-result cache (#134).**
 - **Per-client CAS (#133).**
@@ -294,6 +292,7 @@ These items are planned, not built:
 - [`docs/contracts/sandbox-v1.md`](./docs/contracts/sandbox-v1.md) — draft v1 control plane, data plane, CLI exit contract, and security invariants.
 - [`docs/contracts/README.md`](./docs/contracts/README.md) — contract versioning policy.
 - [`docs/embedding.md`](./docs/embedding.md) — node and client wiring, credentials, garbage collection, and vendoring.
+- [`docs/operator-guide.md`](./docs/operator-guide.md) — installing, configuring, upgrading, and rolling back a node; disk bounds, credential rotation, health, and the snapshot.
 - [`docs/embedders/llamactl-placement-v1.md`](./docs/embedders/llamactl-placement-v1.md) — non-normative `llamactl` placement profile.
 - [`docs/runbooks/rollback-and-dr.md`](./docs/runbooks/rollback-and-dr.md) — rollback and disaster-recovery drill and incident procedures.
 - [`docs/storage-isolation.md`](./docs/storage-isolation.md) — Linux backend storage layout and project quotas.
