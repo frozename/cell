@@ -1,4 +1,4 @@
-import { argv, resourceUsage, stdout } from "node:process";
+import { argv, memoryUsage, resourceUsage, stdout } from "node:process";
 
 import { runPodmanProcess } from "../src/linux/process.js";
 
@@ -10,13 +10,24 @@ const stream = argv[5] === "stderr" ? "stderr" : "stdout";
 const line = "0123456789abcde\n";
 const expected = Buffer.alloc(1024 * 1024, line);
 
-async function collectOnce(): Promise<{ readonly gapMs: number; readonly intact: boolean }> {
+interface Collected {
+  readonly gapMs: number;
+  /** The most the resident size rose above where it was when this collection began. */
+  readonly grownKiB: number;
+  readonly intact: boolean;
+  readonly output: Uint8Array;
+}
+
+async function collectOnce(): Promise<Collected> {
   let gapMs = 0;
   let last = performance.now();
+  const startRss = memoryUsage.rss();
+  let peakRss = startRss;
   const measure = (): void => {
     const now = performance.now();
     gapMs = Math.max(gapMs, now - last);
     last = now;
+    peakRss = Math.max(peakRss, memoryUsage.rss());
   };
   const ticks = setInterval(measure, 1);
   const result = await runPodmanProcess({
@@ -34,16 +45,22 @@ async function collectOnce(): Promise<{ readonly gapMs: number; readonly intact:
   let intact = result[stream].byteLength === bytes && !result.outputLimitReached;
   for (let offset = 0; offset < bytes; offset += expected.byteLength)
     intact &&= expected.equals(result[stream].subarray(offset, offset + expected.byteLength));
-  return { gapMs, intact };
+  return { gapMs, grownKiB: (peakRss - startRss) / 1024, intact, output: result[stream] };
 }
 
 const before = resourceUsage().maxRSS;
 const gapsMs: number[] = [];
+const runsGrownKiB: number[] = [];
+const earlier: WeakRef<Uint8Array>[] = [];
+let mostAlive = 0;
 let intact = true;
 for (let run = 0; run < runs; run += 1) {
   if (run > 0) await Bun.sleep(200);
+  mostAlive = Math.max(mostAlive, earlier.filter((output) => output.deref() !== undefined).length);
   const collected = await collectOnce();
   gapsMs.push(collected.gapMs);
+  runsGrownKiB.push(collected.grownKiB);
+  earlier.push(new WeakRef(collected.output));
   intact &&= collected.intact;
 }
 
@@ -60,4 +77,4 @@ function oneStepCopyMs(): number {
 // Read before the copies below, whose memory is not the collector's.
 const grownKiB = resourceUsage().maxRSS - before;
 const copiesMs = Array.from({ length: 3 }, oneStepCopyMs);
-stdout.write(JSON.stringify({ copiesMs, gapsMs, grownKiB, intact }));
+stdout.write(JSON.stringify({ copiesMs, gapsMs, grownKiB, intact, mostAlive, runsGrownKiB }));
