@@ -13,7 +13,7 @@ const PACKAGES = ["backends", "contract", "executor", "node", "sdk"];
 const WORKSPACE = "workspace:*";
 const DEPENDENCIES: Record<string, Record<string, string>> = {
   backends: { "@cell/contract": WORKSPACE, "@cell/executor": WORKSPACE },
-  contract: { zod: "4.6.6" },
+  contract: { zod: "4.6.7" },
   executor: { "@cell/contract": WORKSPACE },
   node: { "@cell/backends": WORKSPACE, "@cell/contract": WORKSPACE, "@cell/executor": WORKSPACE },
   sdk: { "@cell/contract": WORKSPACE },
