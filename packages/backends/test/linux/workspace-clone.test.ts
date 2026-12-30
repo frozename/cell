@@ -5,7 +5,7 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncQuota, SyncUnavailable, WorkPacer } from "@cell/executor";
+import { readEnv, SyncQuota, SyncUnavailable, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -136,16 +136,32 @@ async function sharesExtents(source: string): Promise<boolean> {
   }
 }
 
+// The Linux CI job runs this file with its temporary directory on the quota slots' loopback XFS,
+// made with reflink=1, and names that directory here: there a clone must succeed. Unset, the
+// probe decides what to expect, so a host whose filesystem cannot clone expects a copy.
+const reflinkRoot = readEnv("CELL_REFLINK_ROOT");
+
+/** How many files the real helper must report as cloned when one is offered under `root`. */
+async function expectedClones(root: string, source: string): Promise<number> {
+  const probed = await sharesExtents(source);
+  if (reflinkRoot === undefined) return probed ? 1 : 0;
+  // Named but missing, not where this test runs, or unable to clone: the proof was not made.
+  const inside = (await realpath(root)).startsWith(`${await realpath(reflinkRoot)}/`);
+  expect({ inside, probed }).toEqual({ inside: true, probed: true });
+  return 1;
+}
+
 // Kills: placing a supplied file by hard link, so a write in the workspace changes the stored
 // blob; leaving a file placed from the store with the store's mode, owner or mtime instead of the
 // entry's; or never cloning, or counting a copy as a clone. Runs the real clone: the file must be
-// counted as shared exactly where this filesystem shares extents, and as copied elsewhere.
+// counted as shared exactly where this filesystem shares extents, and as copied elsewhere; on the
+// reflink filesystem CI names, it must be shared.
 test("a file placed from the store matches a written one and shares nothing writable with the store", async () => {
   const state = await fixture();
   try {
     const source = await stored(state.root, "shared bytes");
     const { supplied, reported } = offer({ placed: { file: source, contents: "shared bytes" } });
-    const shared = (await sharesExtents(source)) ? 1 : 0;
+    const shared = await expectedClones(state.root, source);
     await state.applier.installEntries(
       [file("placed", "shared bytes"), file("written", "shared bytes")],
       undefined,

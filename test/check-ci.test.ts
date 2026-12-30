@@ -191,6 +191,38 @@ test("the quota provisioning helper uses the documented XFS slot recipe", async 
   }
 });
 
+// Kills: the real-clone test never running on a filesystem that shares extents in CI, the quota
+// XFS made without reflink support, the test taking the probe's expectation on CI when that
+// filesystem is missing, or running before the filesystem is provisioned or after it is removed.
+test("CI runs the real-clone test on the quota XFS made with reflink support", async () => {
+  const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();
+  expect(script).toContain('mkfs.xfs -f -q -m reflink=1 "$image"');
+  const stepName = "test reflink placement on the quota XFS on Linux";
+  const linuxSteps = await loadSteps(ROOT, "Linux");
+  const names = linuxSteps.map((step) => step.name);
+  const step = linuxSteps.find((candidate) => candidate.name === stepName);
+  expect(step?.condition).toBe("runner.os == 'Linux'");
+  expect((await loadSteps(ROOT, "macOS")).some((candidate) => candidate.name === stepName)).toBe(
+    false,
+  );
+  expect(names.indexOf(stepName)).toBe(names.indexOf("test rootless Podman backend on Linux") - 1);
+  expect(
+    (step?.run ?? "")
+      .trim()
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => !line.startsWith("#")),
+  ).toEqual([
+    'if test -f /mnt/cell-quota/provisioned || test "${CI:-}" = "true"; then',
+    "export CELL_REFLINK_ROOT=/mnt/cell-quota/mount/tmp",
+    'export TMPDIR="$CELL_REFLINK_ROOT"',
+    "else",
+    'echo "the quota XFS is not provisioned; the real-clone test takes the probe\'s expectation" >&2',
+    "fi",
+    "bun test ./packages/backends/test/linux/workspace-clone.test.ts",
+  ]);
+});
+
 // Kills: a slot handoff outside the backend state root, or a fixture drifting to another root.
 test("the quota slot handoff lands inside every linux-real backend state root", async () => {
   const script = await Bun.file(join(ROOT, "scripts/provision-quota-slots.sh")).text();

@@ -227,7 +227,8 @@ mkdir "$base_dir"
 chmod 755 "$base_dir"
 mkdir "$mount_point"
 truncate -s 4G "$image"
-mkfs.xfs -f -q "$image"
+# reflink=1 is the default of current xfsprogs; it is explicit because the real-clone test needs it.
+mkfs.xfs -f -q -m reflink=1 "$image"
 loop_device=$(losetup --find --show "$image")
 mount -t xfs -o prjquota "$loop_device" "$mount_point"
 mounted=1
