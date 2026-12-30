@@ -50,7 +50,7 @@ test("the coverage job is explicitly non-blocking and separate", async () => {
   const job = coverageJob(await workflow());
   expect(job["runs-on"]).toBe("ubuntu-24.04");
   expect(job["continue-on-error"]).toBe(true);
-  expect(job["timeout-minutes"]).toBe(20);
+  expect(job["timeout-minutes"]).toBe(30);
 });
 
 // Kills: the job skipping the frozen install, running without the coverage script, or failing to upload on error.
