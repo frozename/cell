@@ -7,6 +7,8 @@ const reasons: Readonly<Record<string, string>> = {
   "markers.ts: const BUN_COMMANDS = new Set(": "a fixed list",
   'markers.ts: const decoded: unknown = JSON.parse(`"${token}"`);':
     "one token of limited length, read only as a value",
+  "mcp-tools.ts: return Object.fromEntries(":
+    "the names of JSON Schema that the package's own schemas emit",
   "schemas/claims.ts: const claims: unknown = JSON.parse(json);":
     "the claims of one token, whose length is limited",
   "schemas/claims.ts: const grants = new Set(verbs);": "verbs of a fixed list",
