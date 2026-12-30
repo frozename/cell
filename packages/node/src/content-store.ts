@@ -384,7 +384,7 @@ export class ClientContentStore {
         "SELECT size, file FROM content_blobs WHERE namespace = ? AND sha256 = ?",
       )
       .get(namespace, blob.sha256);
-    return row !== null && row.size === blob.size ? row : undefined;
+    return row?.size === blob.size ? row : undefined;
   }
 
   private hold(namespace: string, sha256: string, { holder, scope }: ContentHolder): void {

@@ -97,8 +97,14 @@ test("a slot whose removal could not be confirmed stays out of use after a later
 // Kills: leaving a process of a removal helper running past its deadline, or taking its slot out of
 // use although every process was seen to end.
 test("a removal past its deadline is stopped with every process of its helper", async () => {
+  // Only the removal meant to be stopped runs under the short deadline; the follow-up removal
+  // gets one a cold helper start on a loaded runner fits inside.
+  let deadlineMs: number | undefined;
   const { state, path, lines, clean } = await slotted({
-    internals: {},
+    internals: {
+      runMove: (request) =>
+        runMoveProcess({ ...request, timeoutMs: deadlineMs ?? request.timeoutMs }),
+    },
     workspaceGcTimeoutMs: 300,
   });
   try {
@@ -119,7 +125,12 @@ test("a removal past its deadline is stopped with every process of its helper", 
     expect(helper).toBeGreaterThan(1);
     expect(() => kill(helper, 0)).toThrow();
     expect(lines()).toEqual([]);
-    await writeFile(hook, "");
+    // A helper on a loaded runner can start slower than the stopped removal's deadline.
+    deadlineMs = 30_000;
+    await writeFile(
+      hook,
+      `case "$*" in *workspace-helper.ts\\ remove-tree\\ *) /bin/sleep 1 ;; esac\n`,
+    );
     await backend.removeWorkspaceTree("lease-a");
     expect(await backend.createWorkspace("lease-b", "slot-0")).toBe(path("slot-0"));
   } finally {
