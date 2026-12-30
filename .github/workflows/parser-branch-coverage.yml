@@ -19,7 +19,10 @@ jobs:
     # from required checks keeps that signal from blocking a pull request.
     continue-on-error: true
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Finished runs take 16-19 minutes on ubuntu-24.04, and a 20-minute limit
+    # cancelled runs whose tests were still passing. 30 minutes leaves about
+    # eleven minutes over the slowest finished run.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
