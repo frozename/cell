@@ -734,7 +734,7 @@ history between it and the ref.
 
 Use Bun 1.4.3, `@types/bun` 1.4.3 or newer, and a TypeScript configuration with Bun types that
 covers the vendored files. Older Bun types do not accept the SDK's `proxy: false` fetch option.
-Pin zod to exactly 4.6.6 to share one copy and preserve schema identity and `ZodError`
+Pin zod to exactly 4.6.7 to share one copy and preserve schema identity and `ZodError`
 `instanceof` checks across packages.
 
 For source checkouts and vendored source, no helper configuration is needed. The Linux backend runs

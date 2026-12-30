@@ -55,7 +55,7 @@
       "name": "@cell/contract",
       "version": "0.0.0",
       "dependencies": {
-        "zod": "4.6.6",
+        "zod": "4.6.7",
       },
     },
     "packages/executor": {
@@ -72,7 +72,7 @@
         "@cell/backends": "workspace:*",
         "@cell/contract": "workspace:*",
         "@cell/executor": "workspace:*",
-        "zod": "4.6.6",
+        "zod": "4.6.7",
       },
     },
     "packages/sdk": {
@@ -521,7 +521,7 @@
 
     "yocto-queue": ["yocto-queue@0.1.0", "", {}, "sha512-rVksvsnNCdJ/ohGc6xgPwyN8eheCxsiLM8mxuE/t/mOVqJewPuO1miLpTHQiRgTKCLexL4MeAFVagts7HmNZ2Q=="],
 
-    "zod": ["zod@4.6.6", "", {}, "sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA=="],
+    "zod": ["zod@4.6.7", "", {}, "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="],
 
     "@babel/code-frame/@babel/helper-validator-identifier": ["@babel/helper-validator-identifier@7.29.20", "", {}, "sha512-k1kpe/n+l8pQW3pgxjRZQbnesfk1DSQpVV7pQ98VEe0EtK4LD79cFg576z6epzA/5WsKv5Gm866TD2tkH2+kvA=="],
 
