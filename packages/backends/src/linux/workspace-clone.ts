@@ -56,7 +56,8 @@ interface SourcedFile {
 export class StoreClones {
   /** How many files of the batch were staged by sharing extents. */
   reflinked = 0;
-  private readonly refused = new Set<string>();
+  // At most `refusalLimit` store paths, so a list, not an engine table.
+  private readonly refused: string[] = [];
   private readonly fs: CloneFilesystem;
   private readonly buffer = Buffer.allocUnsafe(chunkBytes);
 
@@ -69,7 +70,8 @@ export class StoreClones {
    * nothing is staged there and the caller must write the bytes.
    */
   async stage(batchFd: number, name: string, file: SourcedFile, owner: Identity): Promise<boolean> {
-    if (this.refused.size >= refusalLimit || this.refused.has(file.source.file)) return false;
+    if (this.refused.length >= refusalLimit || this.refused.includes(file.source.file))
+      return false;
     if (!(await this.cloned(batchFd, name, file.source.file))) return false;
     if (!(await this.verified(batchFd, name, file, owner))) {
       this.fs.removeEntry(batchFd, name);
@@ -90,7 +92,7 @@ export class StoreClones {
       await this.fs.cloneFile(source, batchFd, name);
       return true;
     } catch (error) {
-      if (cannotClone(error)) this.refused.add(source);
+      if (cannotClone(error)) this.refused.push(source);
       // A clone that failed part-way may have left its target behind.
       this.fs.removeEntry(batchFd, name);
       return false;
