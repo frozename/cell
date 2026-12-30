@@ -16,6 +16,7 @@
     "format:check": "bun --bun prettier . --check",
     "lint": "bun --bun eslint . --max-warnings=0",
     "lint:fix": "bun --bun eslint . --fix",
+    "mcp-tools:generate": "bun scripts/generate-mcp-tools.ts",
     "prepare": "husky",
     "private-identifiers:scan": "bun scripts/private-identifier-scan.ts",
     "secrets:scan": "bun scripts/secret-scan.ts",
