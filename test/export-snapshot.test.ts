@@ -412,7 +412,7 @@ async function prepareConsumer(consumer: string): Promise<string> {
   }
   const zod = await linkDependency(modules, "zod", join(ROOT, "packages/contract"));
   const zodPackage: unknown = JSON.parse(await readFile(join(zod, "package.json"), "utf8"));
-  expect(zodPackage).toHaveProperty("version", "4.6.6");
+  expect(zodPackage).toHaveProperty("version", "4.6.7");
 
   const types = await linkDependency(modules, "@types/bun", ROOT);
   const bun = await linkDependency(modules, "bun-types", types);
