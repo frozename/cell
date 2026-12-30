@@ -23,7 +23,7 @@
     "typecheck": "bun scripts/typecheck.ts"
   },
   "overrides": {
-    "minimatch": "11.0.11"
+    "minimatch": "11.0.25"
   },
   "devDependencies": {
     "@cell/backends": "workspace:*",
