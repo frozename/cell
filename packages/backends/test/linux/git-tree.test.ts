@@ -205,12 +205,19 @@ const suffixes = ["", ".", " ", ". .", " . ", "\t", "\u00a0", ". x", ".x", " .é
 test("a name keeps its meaning under any ending", () => {
   const strip = (name: string): string =>
     name.replaceAll(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu, "").replace(/[. ]+$/u, "");
-  const spellings = [".git", "git~1", ".gitmodules", "node_modules", "gitmod~3", "gi7eba~2"];
+  const spellings = new Set([
+    ".git",
+    "git~1",
+    ".gitmodules",
+    "node_modules",
+    "gitmod~3",
+    "gi7eba~2",
+  ]);
   for (const base of [...spellings, ".gi", "a", "..", " ", ""]) {
     for (const first of suffixes) {
       for (const second of suffixes) {
         const name = base + first + second;
-        expect([name, isProtectedComponent(name)]).toEqual([name, spellings.includes(strip(name))]);
+        expect([name, isProtectedComponent(name)]).toEqual([name, spellings.has(strip(name))]);
       }
     }
   }
