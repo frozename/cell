@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { loadSteps, WORKFLOWS } from "../scripts/check-ci.js";
-import { measureParserBranchCoverage } from "../scripts/parser-branch-coverage.js";
+import {
+  COVERAGE_TEST_TIMEOUT_MS,
+  coverageTestCommand,
+  measureParserBranchCoverage,
+} from "../scripts/parser-branch-coverage.js";
 import { isRecord, ROOT } from "./repo.js";
 
 const WORKFLOW_PATH = ".github/workflows/parser-branch-coverage.yml";
@@ -97,6 +101,20 @@ test("the coverage runner wires instrumentation, merging and report output toget
   ]) {
     expect({ token, wired: source.includes(token) }).toEqual({ token, wired: true });
   }
+});
+
+// Kills: running instrumented tests under bun's 5000 ms default per-test timeout, which slow
+// runners cross for the long mutation-detection tests once their parsers are instrumented.
+test("the coverage runner gives every instrumented test a wide per-test timeout", () => {
+  const preload = join(ROOT, "scripts/parser-branch-coverage-preload.ts");
+  expect(coverageTestCommand(ROOT, "test/a.test.ts")).toEqual([
+    process.execPath,
+    `--preload=${preload}`,
+    "test",
+    `--timeout=${String(COVERAGE_TEST_TIMEOUT_MS)}`,
+    "./test/a.test.ts",
+  ]);
+  expect(COVERAGE_TEST_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
 });
 
 // Kills: a runner that writes report files without loading the instrumentation preload or merging its fragment, or a filter that skips the trailer codec file.

@@ -21,9 +21,23 @@ export async function coverageTestFiles(root: string): Promise<string[]> {
   return await portableTestFiles(root);
 }
 
-async function runCoverageTest(root: string, file: string, fragmentPath: string): Promise<number> {
+// Instrumentation slows the parsers every test drives, so a long test that fits bun's 5000 ms
+// default in the ordinary gate can cross it here on a slow runner. Coverage is not a timing gate.
+export const COVERAGE_TEST_TIMEOUT_MS = 30_000;
+
+export function coverageTestCommand(root: string, file: string): string[] {
   const preload = join(root, "scripts/parser-branch-coverage-preload.ts");
-  const proc = Bun.spawn([process.execPath, `--preload=${preload}`, "test", `./${file}`], {
+  return [
+    process.execPath,
+    `--preload=${preload}`,
+    "test",
+    `--timeout=${String(COVERAGE_TEST_TIMEOUT_MS)}`,
+    `./${file}`,
+  ];
+}
+
+async function runCoverageTest(root: string, file: string, fragmentPath: string): Promise<number> {
+  const proc = Bun.spawn(coverageTestCommand(root, file), {
     cwd: root,
     env: { ...process.env, CELL_PARSER_COVERAGE_OUTPUT: fragmentPath },
     stdin: "ignore",
