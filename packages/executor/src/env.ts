@@ -37,6 +37,11 @@ export const ENV = {
       'Set to "1" for the operator adversarial-evidence gate: a skipped or unprovisioned disk-fill case fails instead of skipping.',
     sensitive: false,
   },
+  CELL_REFLINK_ROOT: {
+    description:
+      "Repository-test flag: absolute directory on a filesystem that shares extents (the Linux CI job's loopback XFS, made with reflink=1), which the test's temporary directory must be inside. When set, the real-clone workspace test requires a successful clone there and fails, rather than taking the probe's expectation, when the directory is missing or cannot clone.",
+    sensitive: false,
+  },
   CELL_LEASE_RETENTION_DAYS: {
     description:
       "Positive integer days to retain ended lease history; unset disables pruning. Recommended: 30.",

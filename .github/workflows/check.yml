@@ -107,6 +107,20 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo sh scripts/provision-quota-slots.sh setup /mnt/cell-quota "$(id -u)" "$(id -g)"
+      - name: test reflink placement on the quota XFS on Linux
+        if: runner.os == 'Linux'
+        run: |
+          # The quota slots' loopback XFS is made with reflink=1, so the workspace helper's real
+          # clone must succeed there. CELL_REFLINK_ROOT makes the test require it, and fail when
+          # the filesystem is missing or cannot clone; on CI it is always set. Off CI, without
+          # the filesystem, the test expects what its probe of the temporary directory finds.
+          if test -f /mnt/cell-quota/provisioned || test "${CI:-}" = "true"; then
+            export CELL_REFLINK_ROOT=/mnt/cell-quota/mount/tmp
+            export TMPDIR="$CELL_REFLINK_ROOT"
+          else
+            echo "the quota XFS is not provisioned; the real-clone test takes the probe's expectation" >&2
+          fi
+          bun test ./packages/backends/test/linux/workspace-clone.test.ts
       - name: test rootless Podman backend on Linux
         if: runner.os == 'Linux'
         run: |

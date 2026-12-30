@@ -5,7 +5,7 @@ import type {
   WorkspaceApplier,
 } from "@cell/executor";
 
-import { SyncQuota, SyncUnavailable, WorkPacer } from "@cell/executor";
+import { readEnv, SyncQuota, SyncUnavailable, WorkPacer } from "@cell/executor";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -136,16 +136,32 @@ async function sharesExtents(source: string): Promise<boolean> {
   }
 }
 
+// The Linux CI job runs this file with its temporary directory on the quota slots' loopback XFS,
+// made with reflink=1, and names that directory here: there a clone must succeed. Unset, the
+// probe decides what to expect, so a host whose filesystem cannot clone expects a copy.
+const reflinkRoot = readEnv("CELL_REFLINK_ROOT");
+
+/** How many files the real helper must report as cloned when one is offered under `root`. */
+async function expectedClones(root: string, source: string): Promise<number> {
+  const probed = await sharesExtents(source);
+  if (reflinkRoot === undefined) return probed ? 1 : 0;
+  // Named but missing, not where this test runs, or unable to clone: the proof was not made.
+  const inside = (await realpath(root)).startsWith(`${await realpath(reflinkRoot)}/`);
+  expect({ inside, probed }).toEqual({ inside: true, probed: true });
+  return 1;
+}
+
 // Kills: placing a supplied file by hard link, so a write in the workspace changes the stored
 // blob; leaving a file placed from the store with the store's mode, owner or mtime instead of the
 // entry's; or never cloning, or counting a copy as a clone. Runs the real clone: the file must be
-// counted as shared exactly where this filesystem shares extents, and as copied elsewhere.
+// counted as shared exactly where this filesystem shares extents, and as copied elsewhere; on the
+// reflink filesystem CI names, it must be shared.
 test("a file placed from the store matches a written one and shares nothing writable with the store", async () => {
   const state = await fixture();
   try {
     const source = await stored(state.root, "shared bytes");
     const { supplied, reported } = offer({ placed: { file: source, contents: "shared bytes" } });
-    const shared = (await sharesExtents(source)) ? 1 : 0;
+    const shared = await expectedClones(state.root, source);
     await state.applier.installEntries(
       [file("placed", "shared bytes"), file("written", "shared bytes")],
       undefined,
@@ -216,36 +232,30 @@ test("files staged by a successful clone are reported and carry the planned mode
 });
 
 // Kills: failing the batch on a filesystem that cannot share extents instead of writing the
-// verified bytes, or trying a clone again for every file of a batch once the first was refused.
-test("a filesystem that cannot share extents gets the bytes, after one refused clone a batch", async () => {
+// verified bytes of every refused file, or trying a clone again for every file of a batch once two
+// different files were refused.
+test("a filesystem that cannot share extents gets the bytes, after two refused clones a batch", async () => {
   const state = await fixture(select("clone-unsupported"));
   try {
-    const one = await stored(state.root, "first");
-    const two = await stored(state.root, "second");
-    const { supplied, reported } = offer({
-      one: { file: one, contents: "first" },
-      two: { file: two, contents: "second" },
-    });
+    const names = ["one", "two", "three"];
+    const sources = await Promise.all(names.map((name) => stored(state.root, name)));
+    const { supplied, reported } = offer(
+      Object.fromEntries(
+        names.map((name, index) => [name, { file: sources[index] ?? "", contents: name }]),
+      ),
+    );
     await state.applier.installEntries(
-      [file("one", "first"), file("two", "second")],
+      names.map((name) => file(name, name)),
       undefined,
       supplied,
     );
     expect(reported).toEqual([0]);
     const ownerIds = await owner(state);
-    expect(await facts(join(state.workspace, "one"))).toEqual([
-      "first",
-      0o640,
-      ...ownerIds,
-      10_123,
-    ]);
-    expect(await facts(join(state.workspace, "two"))).toEqual([
-      "second",
-      0o640,
-      ...ownerIds,
-      10_123,
-    ]);
-    expect((await readFile(join(state.parent, "clone-attempts"), "utf8")).trim()).toBe(one);
+    for (const name of names)
+      expect(await facts(join(state.workspace, name))).toEqual([name, 0o640, ...ownerIds, 10_123]);
+    expect((await readFile(join(state.parent, "clone-attempts"), "utf8")).trim()).toBe(
+      sources.slice(0, 2).join("\n"),
+    );
   } finally {
     await cleanup(state.root);
   }

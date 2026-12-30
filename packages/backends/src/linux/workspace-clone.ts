@@ -8,10 +8,14 @@ import type { EntrySource } from "./workspace-protocol.js";
 const readChunk = promisify(read);
 const chunkBytes = 1024 * 1024;
 
-// What a filesystem, or a pair of them, that cannot share extents answers a forced clone with. No
-// other file of the batch can be cloned either, so the batch stops trying. Any other failure says
-// nothing about the next file.
+// What a filesystem, or a pair of them, that cannot share extents answers a forced clone with. The
+// same codes can also belong to one file alone (EINVAL for mismatched no-copy-on-write attributes
+// on btrfs), so a refusal ends the attempts only for that store file. Refusals of `refusalLimit`
+// different store files say the filesystem cannot clone, and the batch stops trying; a batch
+// therefore makes at most that many refused attempts. Any other failure says nothing about the
+// next file.
 const NO_CLONE = new Set(["ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
+const refusalLimit = 2;
 
 function cannotClone(error: unknown): boolean {
   return (
@@ -21,6 +25,18 @@ function cannotClone(error: unknown): boolean {
     NO_CLONE.has(error.code)
   );
 }
+
+/** The filesystem calls a batch's clones make, so a test can stand in for the clone itself. */
+export type CloneFilesystem = Pick<
+  WorkspaceFilesystem,
+  | "closeFd"
+  | "cloneFile"
+  | "entryStat"
+  | "finishFile"
+  | "openRegular"
+  | "regularSource"
+  | "removeEntry"
+>;
 
 interface SourcedFile {
   readonly size: number;
@@ -40,11 +56,12 @@ interface SourcedFile {
 export class StoreClones {
   /** How many files of the batch were staged by sharing extents. */
   reflinked = 0;
-  private unsupported = false;
-  private readonly fs: WorkspaceFilesystem;
+  // At most `refusalLimit` store paths, so a list, not an engine table.
+  private readonly refused: string[] = [];
+  private readonly fs: CloneFilesystem;
   private readonly buffer = Buffer.allocUnsafe(chunkBytes);
 
-  constructor(fs: WorkspaceFilesystem) {
+  constructor(fs: CloneFilesystem) {
     this.fs = fs;
   }
 
@@ -53,7 +70,9 @@ export class StoreClones {
    * nothing is staged there and the caller must write the bytes.
    */
   async stage(batchFd: number, name: string, file: SourcedFile, owner: Identity): Promise<boolean> {
-    if (this.unsupported || !(await this.cloned(batchFd, name, file.source.file))) return false;
+    if (this.refused.length >= refusalLimit || this.refused.includes(file.source.file))
+      return false;
+    if (!(await this.cloned(batchFd, name, file.source.file))) return false;
     if (!(await this.verified(batchFd, name, file, owner))) {
       this.fs.removeEntry(batchFd, name);
       return false;
@@ -73,7 +92,7 @@ export class StoreClones {
       await this.fs.cloneFile(source, batchFd, name);
       return true;
     } catch (error) {
-      if (cannotClone(error)) this.unsupported = true;
+      if (cannotClone(error)) this.refused.push(source);
       // A clone that failed part-way may have left its target behind.
       this.fs.removeEntry(batchFd, name);
       return false;
