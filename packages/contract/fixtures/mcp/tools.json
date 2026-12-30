@@ -1,0 +1,480 @@
+{
+  "tools": [
+    {
+      "description": "Read the node's sandbox offer: kinds, classes, flavours, capacity and host state.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "sandbox_offer"
+    },
+    {
+      "description": "Acquire a sandbox lease of a kind and class for a client, waiting up to waitMs.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "client": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "flavour": {
+            "enum": [
+              "linux-container",
+              "darwin-native",
+              "linux-guest",
+              "darwin-vm"
+            ],
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "check",
+              "build",
+              "terminal",
+              "agent",
+              "eval",
+              "service",
+              "scratch",
+              "macos-ui"
+            ],
+            "type": "string"
+          },
+          "preemptible": {
+            "type": "boolean"
+          },
+          "priority": {
+            "enum": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "type": "number"
+          },
+          "requirements": {
+            "additionalProperties": false,
+            "properties": {
+              "bun": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "os": {
+                "enum": [
+                  "linux",
+                  "darwin"
+                ],
+                "type": "string"
+              },
+              "repoKey": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "tag": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "ttlS": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "waitMs": {
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "client",
+          "kind",
+          "class",
+          "tag",
+          "ttlS",
+          "priority",
+          "preemptible",
+          "requirements",
+          "waitMs"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_acquire"
+    },
+    {
+      "description": "Extend a sandbox lease by ttlS seconds.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "ttlS": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "leaseId",
+          "ttlS"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_renew"
+    },
+    {
+      "description": "Release a sandbox lease, optionally recording its outcome.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "outcome": {
+            "additionalProperties": false,
+            "properties": {
+              "rc": {
+                "maximum": 9007199254740991,
+                "minimum": -9007199254740991,
+                "type": "integer"
+              },
+              "secs": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "stage": {
+                "enum": [
+                  "hello",
+                  "version",
+                  "probe",
+                  "sync-plan",
+                  "sync-apply",
+                  "prepare",
+                  "exec",
+                  "run",
+                  "signal",
+                  "git-in",
+                  "sync-out",
+                  "fs",
+                  "attach",
+                  "gc"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "leaseId"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_release"
+    },
+    {
+      "description": "List sandbox leases, optionally for one client.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "client": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sandbox_list"
+    },
+    {
+      "description": "Run a command in a leased sandbox's workspace and wait for it to exit.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "additionalProperties": false,
+            "properties": {
+              "argv": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 65536,
+                "minItems": 1,
+                "type": "array"
+              },
+              "cwd": {
+                "anyOf": [
+                  {
+                    "const": ".",
+                    "type": "string"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "maxProperties": 65536,
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "type": "object"
+              },
+              "execId": {
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "type": "string"
+              },
+              "outputMaxBytes": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "stdin": {
+                "anyOf": [
+                  {
+                    "maxLength": 1398104,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "timeoutS": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "execId",
+              "argv",
+              "cwd",
+              "env",
+              "timeoutS",
+              "outputMaxBytes",
+              "stdin"
+            ],
+            "type": "object"
+          },
+          "leaseId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseId",
+          "args"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_exec"
+    },
+    {
+      "description": "Send a signal to a running command in a leased sandbox.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "additionalProperties": false,
+            "properties": {
+              "execId": {
+                "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                "type": "string"
+              },
+              "sig": {
+                "enum": [
+                  "SIGINT",
+                  "SIGTERM",
+                  "SIGKILL"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "execId",
+              "sig"
+            ],
+            "type": "object"
+          },
+          "leaseId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseId",
+          "args"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_signal"
+    },
+    {
+      "description": "Read, write, stat, list or glob files in a leased sandbox's workspace.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "args": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "read",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "stat",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "list",
+                    "type": "string"
+                  },
+                  "path": {
+                    "anyOf": [
+                      {
+                        "const": ".",
+                        "type": "string"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "data": {
+                    "maxLength": 1398104,
+                    "type": "string"
+                  },
+                  "mode": {
+                    "maximum": 511,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "op": {
+                    "const": "write",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "data"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "op": {
+                    "const": "glob",
+                    "type": "string"
+                  },
+                  "path": {
+                    "anyOf": [
+                      {
+                        "const": ".",
+                        "type": "string"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "pattern": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path",
+                  "pattern"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "leaseId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseId",
+          "args"
+        ],
+        "type": "object"
+      },
+      "name": "sandbox_fs"
+    }
+  ]
+}

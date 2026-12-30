@@ -22,6 +22,15 @@ export function isFlavour(value: string): value is Flavour {
 }
 
 export * from "./markers.js";
+export {
+  isMcpToolName,
+  MCP_TOOL_NAMES,
+  type McpToolInputs,
+  type McpToolName,
+  mcpToolsJson,
+  mcpToolsPinLine,
+  parseMcpToolInput,
+} from "./mcp-tools.js";
 export * from "./output-lines.js";
 export * from "./rc-trailer.js";
 export * from "./schemas/index.js";
