@@ -303,7 +303,7 @@ These items are planned, not built:
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — setup, gates, and hooks.
 - [`SECURITY.md`](./SECURITY.md) — security reporting and posture.
 
-ADR topics include recording architecture decisions (0001); Cell as a separate runtime, with `llamactl` embedding it and `penumbra` as a client (0002); the `darwin-native` v1 scope (0003, superseded in part by 0004); binding sandbox credentials to their node and audience (0004); v1 framing and the sandbox isolation baseline (0005); the v1 node service contract (0006); the Linux sandbox image and dependency prepare boundary (0007); and exporting declared result files over the data plane (0008, proposed).
+ADR topics include recording architecture decisions (0001); Cell as a separate runtime, with `llamactl` embedding it and `penumbra` as a client (0002); the `darwin-native` v1 scope (0003, superseded in part by 0004); binding sandbox credentials to their node and audience (0004); v1 framing and the sandbox isolation baseline (0005); the v1 node service contract (0006); the Linux sandbox image and dependency prepare boundary (0007); and exporting declared result files over the data plane (0008).
 
 ## Family
 
