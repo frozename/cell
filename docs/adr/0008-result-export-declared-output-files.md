@@ -1,9 +1,9 @@
 # 0008. Export declared result files over the sandbox data plane
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-15
-- Note: acceptance requires the independent review and the pre-production security review (#62) that the issue names. Until both are recorded, this decision stays proposed.
-- Note: `docs/adr/` ends at 0007 and #111 plans 0008. This decision takes the next free number at merge; if #111 merges first, renumber this file and its references.
+- Accepted: 2026-12-31
+- Note: the maintainer accepted this decision so that #168 can implement it. The pre-production security review (#62) still gates activation: export stays off for every sandbox class until that review signs off on the class that grants it.
 
 ## Context
 
