@@ -130,7 +130,7 @@ function sqlLiteral(value: unknown): string {
     return "NULL";
   }
   if (typeof value === "string") {
-    return `'${value.split("'").join("''")}'`;
+    return `'${value.replaceAll("'", "''")}'`;
   }
   if (typeof value === "number") {
     return Number.isInteger(value) ? String(value) : JSON.stringify(value);

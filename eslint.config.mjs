@@ -443,7 +443,8 @@ export default tseslint.config(
       "max-lines-per-function": ["error", { max: 120, skipBlankLines: true, skipComments: true }],
       "sonarjs/cognitive-complexity": ["error", 12],
       "unicorn/no-for-loop": "error",
-      "unicorn/no-array-for-each": "error",
+      // eslint-plugin-unicorn 81 renamed no-array-for-each to no-for-each.
+      "unicorn/no-for-each": "error",
       "unicorn/prefer-node-protocol": "error",
       "unicorn/prefer-string-replace-all": "error",
       "unicorn/prefer-set-has": "error",
@@ -456,7 +457,8 @@ export default tseslint.config(
       complexity: "off",
       "sonarjs/no-duplicate-string": "off",
       "security/detect-object-injection": "off",
-      "unicorn/prevent-abbreviations": "off",
+      // eslint-plugin-unicorn 81 deprecated prevent-abbreviations in favour of name-replacements.
+      "unicorn/name-replacements": "off",
       "unicorn/no-null": "off",
     },
   },
