@@ -254,7 +254,9 @@ async function readMembers(
  * their bytes, which stream through `onData` without being held. It refuses the whole body with
  * an `ExportTarError` on any difference, before reading a member that would cross a limit. The
  * source must make progress: more than 1024 empty chunks in a row refuse the body as `stalled`.
- * When it refuses or `onData` throws, it returns the source's iterator before rethrowing.
+ * When it refuses or `onData` throws, it returns the source's iterator before rethrowing, and a
+ * failure of that return is dropped so the original error reaches the caller. It never returns a
+ * source that has already ended.
  *
  * It checks only the sync path grammar and the byte order the writer enforces; it does not confine
  * paths to the export grammar, the export directory or the selection. Section 10.3 leaves that to
@@ -267,9 +269,15 @@ export async function readExportTar(
   const maxBytes = limit(options.maxBytes, EXPORT_MAX_BYTES);
   const maxFiles = limit(options.maxFiles, EXPORT_MAX_FILES);
   const body = new Body(source);
+  let members: ExportTarMember[];
   try {
-    return await readMembers(body, maxBytes, maxFiles, options.onData);
-  } finally {
-    await body.close();
+    members = await readMembers(body, maxBytes, maxFiles, options.onData);
+  } catch (error) {
+    // The refusal or the sink's error is what the caller needs; a cleanup that also fails, such as
+    // a network reader whose cancel rejects, must not replace it.
+    await body.close().catch(() => undefined);
+    throw error;
   }
+  await body.close();
+  return members;
 }

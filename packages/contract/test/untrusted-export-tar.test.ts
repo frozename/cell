@@ -392,3 +392,55 @@ test("returns the source when it refuses the body or onData throws", async () =>
     closed: ["refused", "thrown", "accepted"],
   });
 });
+
+interface Probe {
+  source: AsyncIterable<Uint8Array>;
+  returns: () => number;
+}
+
+// A hand-written iterator, unlike a generator, still runs return() after it has ended, so it shows
+// whether the reader returns a finished source. Its return() rejects when `failReturn` is set.
+function probe(tar: Uint8Array, failReturn: boolean): Probe {
+  let offset = 0;
+  let returns = 0;
+  const iterator: AsyncIterator<Uint8Array> = {
+    next: () => {
+      if (offset >= tar.length) return Promise.resolve({ done: true, value: undefined });
+      const value = tar.subarray(offset, offset + 512);
+      offset += value.length;
+      return Promise.resolve({ done: false, value });
+    },
+    return: () => {
+      returns += 1;
+      if (failReturn) return Promise.reject(new Error("cancel failed"));
+      return Promise.resolve({ done: true, value: undefined });
+    },
+  };
+  return { source: { [Symbol.asyncIterator]: () => iterator }, returns: () => returns };
+}
+
+// Kills: returning a source that has already ended, which a hand-written iterator's return() sees,
+// and letting a rejected return() replace the refusal that caused it.
+test("never returns an ended source and keeps the refusal when the return fails", async () => {
+  const tar = await exportTar(one);
+  const ended = probe(tar, false);
+  const accepted = (await readExportTar(ended.source)).length;
+  const refusedSource = probe(tar, true);
+  let refused = "accepted";
+  try {
+    await readExportTar(refusedSource.source, { maxFiles: 0 });
+  } catch (error) {
+    refused = error instanceof Error ? error.message : "other";
+  }
+  expect({
+    accepted,
+    endedReturns: ended.returns(),
+    refused,
+    refusedReturns: refusedSource.returns(),
+  }).toEqual({
+    accepted: 1,
+    endedReturns: 0,
+    refused: "Not an export tar: limit",
+    refusedReturns: 1,
+  });
+});
