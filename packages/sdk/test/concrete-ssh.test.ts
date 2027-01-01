@@ -577,3 +577,31 @@ test("runs export-plan and export-read as their own forced commands", async () =
     expect(await readFile(join(dir, "stdin"), "utf8")).toBe(JSON.stringify(read) + "\n");
   });
 });
+
+// Kills: reading export-read stderr up to the export cap, which waits on a node that keeps the channel open.
+test("stops reading export-read stderr at the line cap", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir, { sshExchangeTimeoutMs: 600000 });
+    const granted = [...verbs, "export-plan", "export-read"] as const;
+    const exporting = { ...lease, execToken: execToken(0, 900, "check", granted) };
+    const data = await fake.deps.connect(exporting);
+    await fake.reply(0, hello(granted));
+    await data.hello({ verb: "hello", execToken: exporting.execToken, args: {} });
+    const path = ".cell-export/result.txt";
+    const files = [{ path, sha256: "a".repeat(64), size: 3 }];
+    await fake.reply(0, JSON.stringify({ files, totalBytes: 3, totalFiles: 1 }) + "\n");
+    await data.exportPlan({ verb: "export-plan", execToken: exporting.execToken, args: {} });
+    await writeFile(join(dir, "big"), "x".repeat(16 * 1024 * 1024 + 2));
+    await writeFile(
+      join(dir, "ssh"),
+      `#!/bin/sh\n/bin/cat > /dev/null\n/bin/cat "${join(dir, "big")}" >&2\nexec /bin/sleep 600\n`,
+      { mode: 0o700 },
+    );
+    const read: ExportReadRequest = {
+      verb: "export-read",
+      execToken: exporting.execToken,
+      args: { paths: [path] },
+    };
+    expect(await failureOf(data.exportRead(read))).toMatchObject({ reason: "transport" });
+  });
+});

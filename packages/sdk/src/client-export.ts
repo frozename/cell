@@ -60,7 +60,7 @@ function advertisedVerbs(line: string): readonly DataPlaneVerb[] | undefined {
 
 /** The export half of a data transport, gated on the session's last `hello` and on the claims. */
 export function exportSession(send: Send): {
-  hello(line: string): void;
+  hello(line: string | undefined): void;
   invalidate(): void;
   exportPlan(input: unknown): Promise<ExportPlanResponse>;
   exportRead(input: unknown): Promise<ClientExportRead>;
@@ -72,7 +72,8 @@ export function exportSession(send: Send): {
   let execs = 0;
   return {
     hello(line): void {
-      advertised = advertisedVerbs(line);
+      // A hello that fails leaves the session with no advertised verbs, not the earlier ones.
+      advertised = line === undefined ? undefined : advertisedVerbs(line);
     },
     invalidate(): void {
       execs++;

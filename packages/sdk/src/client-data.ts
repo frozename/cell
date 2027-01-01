@@ -62,7 +62,9 @@ export function dataTransport(send: DataSend): DataTransport {
   const exports = exportSession(send);
   return {
     async hello(input): ReturnType<DataTransport["hello"]> {
-      const line = structuredLine(await send(checked(HelloRequestSchema, input)));
+      const request = checked(HelloRequestSchema, input);
+      exports.hello(undefined);
+      const line = structuredLine(await send(request));
       exports.hello(line);
       return line;
     },

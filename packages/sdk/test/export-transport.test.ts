@@ -226,6 +226,65 @@ test("refuses an export-read of an unplanned path without sending it", async () 
   expect(calls.map(({ verb }) => verb)).toEqual(["hello", "export-plan"]);
 });
 
+// Kills: checking only that some selected path is planned, so a mixed selection reaches the node.
+test("refuses an export-read that mixes planned and unplanned paths without sending it", async () => {
+  const { data, calls } = await planned();
+  const request = { ...readRequest, args: { paths: [".cell-export/a.txt", ".cell-export/c.txt"] } };
+  expect(await data.exportRead(request).catch(captureError)).toMatchObject({
+    reason: "client_error",
+  });
+  expect(calls.map(({ verb }) => verb)).toEqual(["hello", "export-plan"]);
+});
+
+// Kills: keeping the verbs of the first hello after a later hello that drops them.
+test("refuses export-plan after a later hello drops the export verbs", async () => {
+  const { data, calls } = await connected([text(hello(exportVerbs)), text(hello())]);
+  await data.hello({ verb: "hello", execToken: token, args: {} });
+  await data.hello({ verb: "hello", execToken: token, args: {} });
+  expect(await data.exportPlan(planRequest).catch(captureError)).toMatchObject({
+    reason: "client_error",
+  });
+  expect(calls.map(({ verb }) => verb)).toEqual(["hello", "hello"]);
+});
+
+// Kills: keeping the verbs of an earlier hello once a later hello fails.
+test("refuses export-plan after a later hello fails", async () => {
+  const { data, calls } = await connected([text(hello(exportVerbs)), text("", "", 255)]);
+  await data.hello({ verb: "hello", execToken: token, args: {} });
+  expect(
+    await data.hello({ verb: "hello", execToken: token, args: {} }).catch(captureError),
+  ).toMatchObject({ reason: "ssh" });
+  expect(await data.exportPlan(planRequest).catch(captureError)).toMatchObject({
+    reason: "client_error",
+  });
+  expect(calls.map(({ verb }) => verb)).toEqual(["hello", "hello"]);
+});
+
+// Kills: bounding an in-process export-read body by the structured line cap.
+test("accepts an in-process export-read body longer than the line cap", async () => {
+  const large = new Uint8Array(maxLineBytes + 2).fill(7);
+  const sha256 = createHash("sha256").update(large).digest("hex");
+  const { data } = await planned([framed({ bytes: large.length, sha256 }, large)]);
+  const result = await data.exportRead(readRequest);
+  expect({ bytes: result.bytes, sha256: result.sha256, length: result.body.length }).toEqual({
+    bytes: large.length,
+    sha256,
+    length: large.length,
+  });
+});
+
+// Kills: bounding in-process export-read stderr by the export cap instead of the line cap.
+test("refuses in-process export-read stderr longer than the line cap by its length alone", async () => {
+  // A stderr the client can measure but not decode: any decode past the cap check throws a TypeError.
+  const stderr = new Proxy(new Uint8Array(maxLineBytes + 2), {
+    get: (target, key): unknown => Reflect.get(target, key),
+  });
+  const { data } = await planned([{ ...framed({ bytes: 5, sha256: digest }), stderr }]);
+  expect(await data.exportRead(readRequest).catch(captureError)).toMatchObject({
+    reason: "transport",
+  });
+});
+
 // Kills: reading after an exec invalidated the plan.
 test("refuses an export-read after an exec without sending it", async () => {
   const { data, calls } = await planned([execDone]);
