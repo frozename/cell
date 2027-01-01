@@ -28,7 +28,6 @@ import { type Lifecycle, renderLease } from "./leases.js";
 const probeLease = "0".repeat(32);
 const probeWorkspace = "0".repeat(64);
 const capS = 900;
-const exportVerbs: ReadonlySet<string> = new Set(["export-plan", "export-read"]);
 
 export type ExecIssuer = {
   mint(lease: StoredLease, now: number): { execToken: string; verbs: SandboxExecClaimsV1["verbs"] };
@@ -55,7 +54,8 @@ export function createExecIssuer(
       // §10.1: claims carry the export verbs only when the class grants export. The claims schema
       // checks kind eligibility alone, so the class gate is checked here. mint() re-reads execVerbs
       // for the stored class without the catalogue; the export node slice binds that check too.
-      if (entry.export !== true && verbs.some((verb) => exportVerbs.has(verb)))
+      const exported = verbs.includes("export-plan") || verbs.includes("export-read");
+      if (entry.export !== true && exported)
         throw invalidConfiguration("Exec verbs grant export to a class without the export grant");
       SandboxExecClaimsV1Schema.parse({
         v: 1,
