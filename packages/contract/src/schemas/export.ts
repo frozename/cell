@@ -3,14 +3,21 @@ import { z } from "zod";
 import { maxExecTokenLength } from "./claims.js";
 import { regularFilePath, sortedPaths } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
-import { NonnegativeInt, PositiveInt, unique } from "./kinds-and-classes.js";
+import {
+  hasKindExportEligibility,
+  NonnegativeInt,
+  PositiveInt,
+  SandboxClassSchema,
+  unique,
+} from "./kinds-and-classes.js";
 import { linkTarget, unmanagedSourcePath } from "./path-text.js";
 import { boundedText } from "./text.js";
+import { DataPlaneVerbSchema } from "./verbs.js";
 
-// Sandbox contract v1 §10 (draft, off by default). The verbs live in their own closed enum until
-// #168 adds them to DataPlaneVerbSchema in place (ADR 0013): until then no signed exec claim can
-// carry them, so no kind or class can grant them today.
-export const ExportVerbSchema = z.enum(["export-plan", "export-read"]);
+// Sandbox contract v1 §10 (draft, off by default). The verbs are DataPlaneVerb members, but no
+// signed exec claim can carry them yet: hasKindVerbs admits them for no kind, so no class can
+// grant them today even when it sets export: true.
+export const ExportVerbSchema = DataPlaneVerbSchema.extract(["export-plan", "export-read"]);
 export type ExportVerb = z.infer<typeof ExportVerbSchema>;
 
 // §10.1 defaults: maxBytes is the existing 512 MiB transfer cap and maxFiles is 1024.
@@ -150,6 +157,7 @@ export const ExportScenarioNameSchema = z.enum([
   "symlink-escape",
   "digest-match",
   "lease-expired",
+  "verb-not-granted",
 ]);
 export type ExportScenarioName = z.infer<typeof ExportScenarioNameSchema>;
 
@@ -179,6 +187,7 @@ const SCENARIO_CASES = {
   // refuses a hard link, so symlink-escape shares the hardlink shape: a layout, no plan, no selection.
   "symlink-escape": { verb: "export-plan", condition: "symlink-escape" },
   "lease-expired": { verb: "export-plan", condition: "lease-expired" },
+  "verb-not-granted": { verb: "export-plan", condition: "verb-not-granted" },
 } as const satisfies Record<
   Exclude<ExportScenarioName, "digest-match">,
   { verb: ExportVerb; condition: ExportRefusalCondition }
@@ -194,6 +203,8 @@ const scenarioBody = z.strictObject({
   layout: z.array(exportLayoutEntry).optional(),
   planned: ExportPlanFileSchema.optional(),
   read: ExportReadResponseSchema.optional(),
+  // The class the node re-checks on the call; only verb-not-granted carries it.
+  sandboxClass: SandboxClassSchema.optional(),
 });
 
 type Scenario = z.infer<typeof scenarioBody>;
@@ -251,15 +262,27 @@ function scenarioBodyMatches(value: Scenario): boolean {
       );
     case "lease-expired":
       return plan === undefined && selected === undefined && layout === undefined;
+    // An eligible kind whose class leaves export unset or false: the per-call grant re-check refuses.
+    case "verb-not-granted":
+      return (
+        value.sandboxClass !== undefined &&
+        hasKindExportEligibility(value.sandboxClass.kind) &&
+        value.sandboxClass.export !== true &&
+        plan === undefined &&
+        selected === undefined &&
+        layout === undefined
+      );
     default:
       return false;
   }
 }
 
-export const ExportScenarioSchema = scenarioBody.refine(
-  scenarioBodyMatches,
-  "Scenario body does not match its §10.5 case",
-);
+export const ExportScenarioSchema = scenarioBody
+  .refine(scenarioBodyMatches, "Scenario body does not match its §10.5 case")
+  .refine(
+    (value) => (value.name === "verb-not-granted") === (value.sandboxClass !== undefined),
+    "Only verb-not-granted carries a class",
+  );
 
 export type ExportOutputs = z.infer<typeof ExportOutputsSchema>;
 export type ExportPlanFile = z.infer<typeof ExportPlanFileSchema>;

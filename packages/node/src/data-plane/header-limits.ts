@@ -1,4 +1,9 @@
-import { MAX_ARGV_ENTRIES, MAX_ENV_ENTRIES, MAX_MANIFEST_ENTRIES } from "@cell/contract";
+import {
+  EXPORT_MAX_FILES,
+  MAX_ARGV_ENTRIES,
+  MAX_ENV_ENTRIES,
+  MAX_MANIFEST_ENTRIES,
+} from "@cell/contract";
 
 /** The longest line of any request, and the longest reply line. */
 export const maxLineBytes = 16 * 1024 * 1024;
@@ -28,6 +33,8 @@ const longHeaders: ReadonlyMap<string, HeaderLimits> = new Map([
   ["attach", commandHeader],
   // A write carries its data in the header.
   ["fs", { bytes: maxLineBytes, values: baseValues }],
+  // Sandbox contract v1 §4: a selection may list every exportable file.
+  ["export-read", { bytes: maxLineBytes, values: baseValues + EXPORT_MAX_FILES }],
 ]);
 
 /** Every valid request for the command, as a client writes it, is within these limits. */

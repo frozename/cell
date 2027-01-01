@@ -93,7 +93,7 @@ const grantsByOfferedKind = [
   ["scratch", [...commonVerbs, "git-in", "sync-out"]],
 ] as const;
 
-// Kills: dropping a permitted verb from a kind's grant, or admitting a verb the kind is not eligible for, fs and attach included.
+// Kills: dropping a permitted verb from a kind's grant, or admitting a verb the kind is not eligible for, fs, attach and the export verbs included.
 test("each offered kind accepts its full verb grant and refuses every other schema verb", () => {
   const schemaVerbs = contract.DataPlaneVerbSchema.options;
   const granted = new Set<string>();
@@ -109,9 +109,15 @@ test("each offered kind accepts its full verb grant and refuses every other sche
       expect(contract.SandboxExecClaimsV1Schema.safeParse(widened).success).toBe(false);
     }
   }
-  expect(schemaVerbs).toHaveLength(14);
+  expect(schemaVerbs).toHaveLength(16);
   expect(granted.size).toBe(12);
-  expect(schemaVerbs.filter((verb) => !granted.has(verb))).toEqual(["fs", "attach"]);
+  // No kind grants the section 10 export verbs: only a check class may, and none does yet.
+  expect(schemaVerbs.filter((verb) => !granted.has(verb))).toEqual([
+    "fs",
+    "attach",
+    "export-plan",
+    "export-read",
+  ]);
 });
 
 // Kills: an off-by-one in the token length bound, or measuring the bound on the decoded payload instead of the wire token.

@@ -81,6 +81,7 @@ test("pins each scenario to the verb and inputs §10 refuses at", () => {
     "symlink-escape": { verb: "export-plan", input: "layout" },
     "lease-expired": { verb: "export-plan", input: "declaration" },
     "digest-match": { verb: "export-read", input: "planned" },
+    "verb-not-granted": { verb: "export-plan", input: "sandboxClass" },
   };
   for (const [name, fixture] of Object.entries(exportCorpus["export.scenario"])) {
     const positive: Record<string, unknown> = fixture.positive;

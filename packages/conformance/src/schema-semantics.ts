@@ -363,7 +363,8 @@ const flavourHosts = [
 const runtimePolicies = ["none", "brokered", "lease-private", "open"] as const;
 const offer = control["offer.response"].catalogue.positive;
 
-type ClassDescriptor = Omit<SandboxClass, "flavours" | "idleTtlS" | "limits"> & {
+type ClassDescriptor = Omit<SandboxClass, "export" | "flavours" | "idleTtlS" | "limits"> & {
+  export?: boolean;
   flavours: Flavour[];
   idleTtlS?: number;
   // The corpus fixture is a concrete JSON literal; the zod-inferred Resources carries
@@ -430,7 +431,22 @@ function* classCases(): Generator<SemanticCase> {
     };
 
   yield* classTtlCases();
+  yield* classExportCases();
   yield* offerCatalogueCases();
+}
+
+// §10: every class may leave export false, and only a check class may set it true.
+function* classExportCases(): Generator<SemanticCase> {
+  for (const [kind, [flavour], runtime, offered] of classTable) {
+    const value = classDescriptor(kind, flavour, runtime);
+    yield* descriptorCases(`export/${kind}/false`, { ...value, export: false }, true, offered);
+    yield* descriptorCases(
+      `export/${kind}/true`,
+      { ...value, export: true },
+      kind === "check",
+      offered,
+    );
+  }
 }
 
 function* descriptorCases(

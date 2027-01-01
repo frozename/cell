@@ -231,7 +231,14 @@ test("covers every exported schema and every data-plane verb", () => {
   const verbs = Array.from(schemaCorpus())
     .filter(({ kind, valid }) => valid && kind === "data-plane.request")
     .map(({ text }) => contract.DataPlaneRequestSchema.parse(decodeWireJson(text)).verb);
-  expect(new Set(verbs)).toEqual(new Set(contract.DataPlaneVerbSchema.options));
+  // The section 10 requests are off by default and outside the request union, so their own
+  // corpus kinds cover the export verbs.
+  const exportVerbs = Array.from(schemaCorpus())
+    .filter(({ kind, valid }) => valid && kind.startsWith("export-") && kind.endsWith(".request"))
+    .map(({ text }) => contract.RequestHeaderSchema.parse(decodeWireJson(text)).verb);
+  expect(new Set([...verbs, ...exportVerbs])).toEqual(
+    new Set(contract.DataPlaneVerbSchema.options),
+  );
 });
 
 // Kills: reusing a token whose kind or verb grants do not cover a positive request.
@@ -243,6 +250,8 @@ test("positive v1 data-plane requests carry a grant for their wire verb", () => 
     if (!header.success) continue;
     const { verb, execToken } = header.data;
     if (verb === "fs" || verb === "attach") continue;
+    // No exec claim can carry an export verb while section 10 is off, so its fixtures cannot.
+    if (contract.ExportVerbSchema.safeParse(verb).success) continue;
     const [payload = ""] = execToken.split(".", 1);
     const binary = atob(payload.replaceAll("-", "+").replaceAll("_", "/"));
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));

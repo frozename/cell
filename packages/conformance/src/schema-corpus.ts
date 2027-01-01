@@ -229,6 +229,8 @@ const exceptions: Partial<Record<SchemaKind, Exceptions>> = {
       "layout",
       "planned",
       "read",
+      // An absent grant equals false, so verb-not-granted refuses either way.
+      "sandboxClass.export",
     ],
   },
   "fs.request": { optional: ["args.mode"] },

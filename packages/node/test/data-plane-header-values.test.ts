@@ -1,6 +1,9 @@
 import {
   DataPlaneRequestSchema,
   DataPlaneVerbSchema,
+  EXPORT_MAX_FILES,
+  ExportPlanRequestSchema,
+  ExportReadRequestSchema,
   MAX_ARGV_ENTRIES,
   MAX_ENV_ENTRIES,
   MAX_MANIFEST_ENTRIES,
@@ -69,7 +72,7 @@ test.each(DataPlaneVerbSchema.options)("%s refuses a header with too many values
 test("only verbs with an array or map argument may send many values", () => {
   for (const verb of DataPlaneVerbSchema.options)
     expect(headerLimits(verb).values > 1024).toBe(
-      ["sync-plan", "exec", "run", "attach"].includes(verb),
+      ["sync-plan", "exec", "run", "attach", "export-read"].includes(verb),
     );
 });
 
@@ -83,6 +86,7 @@ const small = [
   "git-in",
   "sync-out",
   "gc",
+  "export-plan",
 ];
 
 // Kills: giving a verb whose arguments are a few short fields the limit of one that carries content, or the reverse.
@@ -107,11 +111,14 @@ test("the longest valid header of every short verb fits many times over", () => 
     "git-in": { head: oid, bytes: MAX_TRANSFER_BYTES },
     "sync-out": { since: oid },
     gc: {},
+    "export-plan": {},
   };
   expect(Object.keys(longest)).toEqual(small);
   for (const [verb, args] of Object.entries(longest)) {
     const request = { verb, execToken: token(), args };
-    expect(DataPlaneRequestSchema.safeParse(request).success).toBe(true);
+    // Section 10 requests are off by default and outside the v1 request union.
+    const schema = verb === "export-plan" ? ExportPlanRequestSchema : DataPlaneRequestSchema;
+    expect(schema.safeParse(request).success).toBe(true);
     const text = JSON.stringify({ ...request, execToken: "a".repeat(maxExecTokenLength) });
     expect(encode(text).length * 8).toBeLessThan(headerLimits(verb).bytes);
   }
@@ -157,6 +164,21 @@ test("a manifest of the largest size is planned", async () => {
   const result = await exchange({ command: "sync-plan", chunks: [header], handlers: planned });
   expect(result.stderr).toBe("");
   expect(result.calls).toContain("handle sync-plan");
+});
+
+// Kills: giving export-read the short header limit, or a value limit below a full selection.
+test("an export-read selection of every exportable file fits its header limits", () => {
+  const paths = Array.from(
+    { length: EXPORT_MAX_FILES },
+    (_, index) => `.cell-export/${"f".repeat(240)}${String(index).padStart(4, "0")}`,
+  );
+  const request = { verb: "export-read", execToken: token(), args: { paths } };
+  expect(ExportReadRequestSchema.safeParse(request).success).toBe(true);
+  const text = JSON.stringify({ ...request, execToken: "a".repeat(maxExecTokenLength) });
+  const limits = headerLimits("export-read");
+  expect(encode(text).length).toBeGreaterThan(64 * 1024);
+  expect(encode(text).length).toBeLessThan(limits.bytes);
+  expect(bounded(text, limits.values)).toBe(true);
 });
 
 // Kills: a value limit below what a command with full argv and environment needs.
