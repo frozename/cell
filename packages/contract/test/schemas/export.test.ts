@@ -346,36 +346,83 @@ test("export scenarios pin each §10.5 acceptance case", () => {
   ).toBe(false);
 });
 
-// Kills: granting an export verb to any kind's default workspace verbs, letting a signed v1
-// exec claim carry a draft verb, or widening the v1 verb enum or class schema before #168
-// and the review land.
-test("no kind grants the export verbs by default", () => {
+const checkClass = {
+  id: "check-m",
+  kind: "check",
+  flavours: ["linux-container", "darwin-native"],
+  limits: { memGiB: 0.5, cpuPct: 200, pids: 64, timeoutS: 60, outputMaxBytes: 256 },
+  maxTtlS: 900,
+  network: { runtime: "none", prepare: "none" },
+};
+const buildClass = { ...checkClass, id: "build-m", kind: "build", maxTtlS: 1800 };
+
+// Kills: listing the export verbs outside the v1 verb enum, marking a kind other than check
+// eligible, or adding them to check's workspace verbs, which would let hasKindVerbs and a
+// signed exec claim grant them to every check class before the claim gate lands.
+test("check is the only kind eligible for the export verbs, and only through their own list", () => {
   const exportVerbs = contract.ExportVerbSchema.options;
   expect(exportVerbs).toEqual(["export-plan", "export-read"]);
-  const checkClass = {
-    id: "check-m",
-    kind: "check",
-    flavours: ["linux-container", "darwin-native"],
-    limits: { memGiB: 0.5, cpuPct: 200, pids: 64, timeoutS: 60, outputMaxBytes: 256 },
-    maxTtlS: 900,
-    network: { runtime: "none", prepare: "none" },
-  };
-  expect(contract.SandboxClassSchema.safeParse(checkClass).success).toBe(true);
-  // The class gate is off: the strict class schema has no export field at all.
-  expect(contract.SandboxClassSchema.safeParse({ ...checkClass, export: true }).success).toBe(
-    false,
-  );
   for (const verb of exportVerbs) {
-    expect(contract.DataPlaneVerbSchema.options).not.toContain(verb);
-    for (const kind of contract.SandboxKindSchema.options) {
-      // The verbs are not v1 DataPlaneVerb members; the cast only proves no kind admits them.
-      const granted = contract.hasKindVerbs({
-        kind,
-        verbs: [verb as unknown as contract.DataPlaneVerb],
-      });
-      expect(granted).toBe(false);
-    }
-    const claims = { ...execClaims, verbs: [verb] as unknown as typeof execClaims.verbs };
+    expect(contract.DataPlaneVerbSchema.safeParse(verb).success).toBe(true);
+    const claims = { ...execClaims, verbs: [...execClaims.verbs, verb] };
     expect(contract.SandboxExecClaimsV1Schema.safeParse(claims).success).toBe(false);
   }
+  for (const kind of contract.SandboxKindSchema.options) {
+    expect(contract.hasKindExportEligibility(kind)).toBe(kind === "check");
+    for (const verb of exportVerbs) {
+      expect(contract.hasKindVerbs({ kind, verbs: [verb] })).toBe(false);
+    }
+  }
+});
+
+// Kills: defaulting SandboxClass.export to true, writing a default false into parsed classes
+// (which would put the key on every offer), or admitting export: true for a kind other than check.
+test("no class grants export by default, and only a check class may set it", () => {
+  const parsed = contract.SandboxClassSchema.parse(checkClass);
+  expect(parsed.export).toBeUndefined();
+  expect(Object.keys(parsed)).not.toContain("export");
+  expect(contract.SandboxClassSchema.safeParse({ ...checkClass, export: false }).success).toBe(
+    true,
+  );
+  expect(contract.SandboxClassSchema.safeParse({ ...checkClass, export: true }).success).toBe(true);
+  expect(contract.SandboxClassSchema.safeParse({ ...checkClass, export: "true" }).success).toBe(
+    false,
+  );
+  expect(contract.SandboxClassSchema.safeParse({ ...buildClass, export: false }).success).toBe(
+    true,
+  );
+  expect(contract.SandboxClassSchema.safeParse({ ...buildClass, export: true }).success).toBe(
+    false,
+  );
+});
+
+// Kills: pinning verb-not-granted to a class that carries the grant or to an ineligible kind,
+// dropping the class the node re-checks, or letting another scenario carry a class.
+test("the verb-not-granted scenario carries a check class without the export grant", () => {
+  const scenario = {
+    name: "verb-not-granted",
+    verb: "export-plan",
+    refusal: { condition: "verb-not-granted", code: "reject" },
+    declaration: { paths: outputs.paths },
+    sandboxClass: checkClass,
+  };
+  const parse = (value: Record<string, unknown>): boolean =>
+    contract.ExportScenarioSchema.safeParse(value).success;
+  expect(parse(scenario)).toBe(true);
+  expect(parse({ ...scenario, sandboxClass: { ...checkClass, export: false } })).toBe(true);
+  expect(parse({ ...scenario, sandboxClass: { ...checkClass, export: true } })).toBe(false);
+  expect(parse({ ...scenario, sandboxClass: buildClass })).toBe(false);
+  expect(parse({ ...scenario, sandboxClass: undefined })).toBe(false);
+  expect(parse({ ...scenario, refusal: { condition: "verb-not-granted", code: "quota" } })).toBe(
+    false,
+  );
+  expect(
+    parse({
+      name: "lease-expired",
+      verb: "export-plan",
+      refusal: { condition: "lease-expired", code: "lease_invalid" },
+      declaration: { paths: outputs.paths },
+      sandboxClass: checkClass,
+    }),
+  ).toBe(false);
 });

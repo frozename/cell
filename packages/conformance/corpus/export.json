@@ -752,6 +752,53 @@
           "at": ["read"]
         }
       }
+    },
+    "verb-not-granted": {
+      "positive": {
+        "name": "verb-not-granted",
+        "verb": "export-plan",
+        "refusal": {
+          "condition": "verb-not-granted",
+          "code": "reject"
+        },
+        "declaration": {
+          "paths": [".cell-export/a.csv"],
+          "maxBytes": 536870912,
+          "maxFiles": 1024
+        },
+        "sandboxClass": {
+          "id": "check-m",
+          "kind": "check",
+          "flavours": ["linux-container", "darwin-native"],
+          "limits": {
+            "memGiB": 0.5,
+            "cpuPct": 200,
+            "pids": 64,
+            "timeoutS": 60,
+            "outputMaxBytes": 256
+          },
+          "maxTtlS": 900,
+          "network": {
+            "runtime": "none",
+            "prepare": "none"
+          },
+          "export": false
+        }
+      },
+      "negative": {
+        "granted-class": {
+          "at": ["sandboxClass", "export"],
+          "value": true
+        },
+        "ineligible-kind": {
+          "at": ["sandboxClass", "kind"],
+          "value": "build"
+        },
+        "wrong-code": {
+          "at": ["refusal", "code"],
+          "value": "unavailable"
+        }
+      }
     }
   }
 }

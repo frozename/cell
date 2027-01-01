@@ -178,6 +178,8 @@ function parse(header: RequestHeader, lease: DataPlaneLease): ParsedArgs | Failu
     case "attach":
     case "fs":
     case "sync-out":
+    case "export-plan":
+    case "export-read":
       return "reject";
   }
 }

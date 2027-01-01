@@ -26,6 +26,7 @@ export {
   FLAVOUR_HOST_OS,
   FLAVOUR_OS,
   FlavourSchema,
+  hasKindExportEligibility,
   hasKindVerbs,
   isKindPreemptibility,
   isOfferedKind,

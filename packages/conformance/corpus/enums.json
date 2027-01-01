@@ -46,7 +46,9 @@
       "sync-out",
       "fs",
       "attach",
-      "gc"
+      "gc",
+      "export-plan",
+      "export-read"
     ],
     "negative": "acquire"
   },

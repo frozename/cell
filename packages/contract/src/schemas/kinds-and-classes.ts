@@ -115,6 +115,9 @@ type KindPolicy = {
   flavours: readonly Flavour[];
   maxTtlS: number;
   workspaceVerbs: readonly DataPlaneVerb[];
+  // Eligibility only: the export verbs are granted per class (SandboxClass.export), never by kind,
+  // so they stay out of workspaceVerbs and hasKindVerbs does not admit them.
+  exportVerbs?: true;
 } & (
   | { runtime: "none"; preemptible: boolean }
   | { runtime: "brokered" | "lease-private"; preemptible?: never }
@@ -131,6 +134,7 @@ const policy: Record<SandboxKind, KindPolicy> = {
     maxTtlS: 900,
     preemptible: true,
     workspaceVerbs: syncVerbs,
+    exportVerbs: true,
   },
   build: {
     flavours: ["linux-container", "darwin-native"],
@@ -187,6 +191,11 @@ export function isKindFlavour({ kind, flavour }: { kind: SandboxKind; flavour: F
   return isOfferedKind(kind) && policy[kind].flavours.includes(flavour);
 }
 
+/** Sandbox contract v1 §10: whether a class of this kind may set export: true. */
+export function hasKindExportEligibility(kind: SandboxKind): boolean {
+  return policy[kind].exportVerbs === true;
+}
+
 export function isKindPreemptibility({
   kind,
   preemptible,
@@ -221,6 +230,8 @@ export const SandboxClassSchema = z
     maxTtlS: PositiveInt,
     idleTtlS: PositiveInt.optional(),
     network: NetworkPolicySchema,
+    // Sandbox contract v1 §10: absent means false, and a node omits it rather than writing false.
+    export: z.boolean().optional(),
   })
   .refine((value) => {
     const bounds = policy[value.kind];
@@ -244,6 +255,10 @@ export const SandboxClassSchema = z
       (limits.diskGiB === undefined && limits.inodes === undefined) ||
       flavours.every((flavour) => FLAVOUR_HOST_OS[flavour] === "linux"),
     "Disk and inode budgets are offered only by classes served exclusively by Linux flavours",
+  )
+  .refine(
+    (value) => value.export !== true || hasKindExportEligibility(value.kind),
+    "Only an export-eligible kind may grant export",
   );
 
 export const ToolchainsSchema = z.strictObject({

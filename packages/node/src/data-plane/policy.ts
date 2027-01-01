@@ -81,6 +81,9 @@ export const workspacePolicy = {
   fs: { exclusive: true, requiresReady: true },
   attach: { exclusive: true, requiresReady: true },
   gc: { exclusive: false, requiresReady: false },
+  // Sandbox contract v1 §10.2 and §10.3; neither verb is implemented yet.
+  "export-plan": { exclusive: true, requiresReady: true },
+  "export-read": { exclusive: true, requiresReady: true },
 } as const satisfies Record<DataPlaneVerb, { exclusive: boolean; requiresReady: boolean }>;
 
 // The version alias uses hello's policy.
