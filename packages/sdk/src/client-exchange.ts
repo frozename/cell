@@ -8,6 +8,7 @@ import {
   encodeHeader,
   replyCap,
 } from "./client-data.js";
+import { oneChunk, readExportReply } from "./export-reply.js";
 
 export type DataExchangeReply = {
   readonly rc: number;
@@ -116,6 +117,14 @@ function exchangeStdin(
   };
 }
 
+/** Only `export-read` has a body after its line; it is checked as the SSH path checks it. */
+async function replyStdout(
+  verb: DataPlaneVerb,
+  stdout: Uint8Array,
+): Promise<{ stdout: Uint8Array; body?: Uint8Array }> {
+  return verb === "export-read" ? await readExportReply(oneChunk(stdout)) : { stdout };
+}
+
 /** Connect over an in-process data-plane exchange without imposing a timeout. */
 export function createExchangeConnect(exchange: DataExchange): RunClientDependencies["connect"] {
   const send: DataSend = async (request, body, exec) => {
@@ -136,7 +145,12 @@ export function createExchangeConnect(exchange: DataExchange): RunClientDependen
     const cap = replyCap(request.verb, exec);
     if (reply.stdout.length > cap.stdout || reply.stderr.length > cap.stderr)
       throw new DeferError("transport");
-    return { rc: reply.rc, stdout: reply.stdout, stderr: reply.stderr, sent: state.sent };
+    return {
+      rc: reply.rc,
+      ...(await replyStdout(request.verb, reply.stdout)),
+      stderr: reply.stderr,
+      sent: state.sent,
+    };
   };
   return (grant) => {
     const parsed = AcquireResponseSchema.safeParse(grant);

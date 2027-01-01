@@ -21,6 +21,8 @@ export type SshReply = {
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly sent: boolean;
+  /** The `export-read` body that followed the reply line on stdout, already read to its length. */
+  readonly body?: Uint8Array;
 };
 
 /** Decode the lines before the final protocol lines; the text is empty or ends with LF. */
@@ -127,18 +129,12 @@ export function structured<T>(reply: SshReply, schema: { parse(value: unknown): 
   }
 }
 
-/**
- * A structured reply line followed by a body, the section 4.5 body pattern. A refusal carries no
- * line, so a reply without one is decoded as a whole.
- */
+/** A structured reply line followed by a body, the section 4.5 body pattern. */
 export function framed<T>(
   reply: SshReply,
   schema: { parse(value: unknown): T },
 ): { line: T; body: Uint8Array } {
-  const end = reply.stdout.indexOf(10);
-  if (end === -1) return { line: structured(reply, schema), body: new Uint8Array() };
-  const line = structured({ ...reply, stdout: reply.stdout.subarray(0, end + 1) }, schema);
-  return { line, body: reply.stdout.subarray(end + 1) };
+  return { line: structured(reply, schema), body: reply.body ?? new Uint8Array() };
 }
 
 function exactTimeout(bytes: Uint8Array, request: ExecRequest): boolean {

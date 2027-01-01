@@ -36,8 +36,10 @@ export type ClientDependencyOptions = Pick<
   readonly sshServerAliveIntervalS?: number;
   /** Unanswered SSH keepalive queries before disconnect (default 4). */
   readonly sshServerAliveCountMax?: number;
-  /** Whole SSH exchange deadline for non-exec verbs in milliseconds (default 30000). */
+  /** Whole SSH exchange deadline for verbs other than exec and export-read, in milliseconds (default 30000). */
   readonly sshExchangeTimeoutMs?: number;
+  /** Whole SSH exchange deadline for `export-read`, whose body may reach 512 MiB (default 600000). */
+  readonly exportReadTimeoutMs?: number;
   /** Backstop added to the node's exec timeout in milliseconds (default 60000). */
   readonly sshExecSlackMs?: number;
   /** Control exchange deadline for renew and release in milliseconds (default 30000). */
@@ -59,6 +61,7 @@ export type TransportTiming = Required<
     | "sshServerAliveIntervalS"
     | "sshServerAliveCountMax"
     | "sshExchangeTimeoutMs"
+    | "exportReadTimeoutMs"
     | "sshExecSlackMs"
     | "controlTimeoutMs"
     | "acquireSlackMs"
@@ -71,6 +74,7 @@ function transportTiming(options: ClientDependencyOptions): TransportTiming {
     sshServerAliveIntervalS: options.sshServerAliveIntervalS ?? 15,
     sshServerAliveCountMax: options.sshServerAliveCountMax ?? 4,
     sshExchangeTimeoutMs: options.sshExchangeTimeoutMs ?? 30000,
+    exportReadTimeoutMs: options.exportReadTimeoutMs ?? 600000,
     sshExecSlackMs: options.sshExecSlackMs ?? 60000,
     controlTimeoutMs: options.controlTimeoutMs ?? 30000,
     acquireSlackMs: options.acquireSlackMs ?? 5000,
