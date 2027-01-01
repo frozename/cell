@@ -10,7 +10,7 @@ function widestGrant(): { kind: contract.SandboxKind; verbs: contract.DataPlaneV
   };
   for (const kind of contract.SandboxKindSchema.options) {
     const verbs = contract.DataPlaneVerbSchema.options.filter((verb) =>
-      contract.hasKindVerbs({ kind, verbs: [verb] }),
+      contract.hasKindClaimVerbs({ kind, verbs: [verb] }),
     );
     if (JSON.stringify(verbs).length > JSON.stringify(widest.verbs).length) {
       widest = { kind, verbs };
@@ -111,13 +111,18 @@ test("each offered kind accepts its full verb grant and refuses every other sche
   }
   expect(schemaVerbs).toHaveLength(16);
   expect(granted.size).toBe(12);
-  // No kind grants the section 10 export verbs: only a check class may, and none does yet.
+  // The section 10 export verbs are outside every kind's grant: a check claim carries them only as
+  // a pair, when its class grants export, and no other kind's claim carries them at all.
   expect(schemaVerbs.filter((verb) => !granted.has(verb))).toEqual([
     "fs",
     "attach",
     "export-plan",
     "export-read",
   ]);
+  for (const [kind, verbs] of grantsByOfferedKind) {
+    const exported = { ...execClaims, kind, verbs: [...verbs, "export-plan", "export-read"] };
+    expect(contract.SandboxExecClaimsV1Schema.safeParse(exported).success).toBe(kind === "check");
+  }
 });
 
 // Kills: an off-by-one in the token length bound, or measuring the bound on the decoded payload instead of the wire token.

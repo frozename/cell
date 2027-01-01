@@ -8,6 +8,7 @@ import {
   BunVersion,
   FlavourSchema,
   NonnegativeInt,
+  pairsExportVerbs,
   PositiveInt,
   ToolchainsSchema,
   unique,
@@ -111,7 +112,8 @@ export const HelloResponseSchema = z.strictObject({
     .refine((verbs) => {
       const names = new Set(verbs);
       return names.has("hello") === names.has("version") && names.has("exec") === names.has("run");
-    }, "Advertise both names of an aliased verb"),
+    }, "Advertise both names of an aliased verb")
+    .refine(pairsExportVerbs, "Advertise both export verbs or neither"),
 });
 
 export const ProbeRequestSchema = request(
@@ -496,21 +498,6 @@ export const GcResponseSchema = z.strictObject({
   inodes: NonnegativeInt,
 });
 
-export const DataPlaneRequestSchema = z.discriminatedUnion("verb", [
-  HelloRequestSchema,
-  ProbeRequestSchema,
-  SyncPlanRequestSchema,
-  SyncApplyRequestSchema,
-  PrepareRequestSchema,
-  ExecRequestSchema,
-  AttachRequestSchema,
-  SignalRequestSchema,
-  GitInRequestSchema,
-  SyncOutRequestSchema,
-  FsRequestSchema,
-  GcRequestSchema,
-]);
-
 export type RequestHeader = z.infer<typeof RequestHeaderSchema>;
 export type HelloRequest = z.infer<typeof HelloRequestSchema>;
 export type HelloResponse = z.infer<typeof HelloResponseSchema>;
@@ -540,4 +527,3 @@ export type FsRequest = z.infer<typeof FsRequestSchema>;
 export type FsResponse = z.infer<typeof FsResponseSchema>;
 export type GcRequest = z.infer<typeof GcRequestSchema>;
 export type GcResponse = z.infer<typeof GcResponseSchema>;
-export type DataPlaneRequest = z.infer<typeof DataPlaneRequestSchema>;

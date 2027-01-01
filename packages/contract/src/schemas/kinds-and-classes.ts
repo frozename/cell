@@ -221,6 +221,32 @@ export function hasKindVerbs({
   );
 }
 
+const exportVerbNames = new Set<DataPlaneVerb>(["export-plan", "export-read"]);
+
+/**
+ * Sandbox contract v1 §10.1: the verbs a signed exec claim may carry for the kind, which are its
+ * hasKindVerbs grant plus the export verbs for an export-eligible kind. The class grant
+ * (SandboxClass.export) is not in the claims: the node checks it at acquire and on every call.
+ */
+export function hasKindClaimVerbs({
+  kind,
+  verbs,
+}: {
+  kind: SandboxKind;
+  verbs: readonly DataPlaneVerb[];
+}): boolean {
+  const exported = verbs.some((verb) => exportVerbNames.has(verb));
+  return (
+    (!exported || hasKindExportEligibility(kind)) &&
+    hasKindVerbs({ kind, verbs: verbs.filter((verb) => !exportVerbNames.has(verb)) })
+  );
+}
+
+/** Whether a verb list names both export verbs or neither, as claims and `hello` must. */
+export function pairsExportVerbs(verbs: readonly DataPlaneVerb[]): boolean {
+  return verbs.includes("export-plan") === verbs.includes("export-read");
+}
+
 export const SandboxClassSchema = z
   .strictObject({
     id: Identifier,

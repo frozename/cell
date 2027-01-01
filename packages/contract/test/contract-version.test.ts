@@ -25,6 +25,13 @@ test("accepts only the implemented contract version", () => {
   expect(isContractVersion("")).toBe(false);
 });
 
+// Kills: admitting a minor level such as "v1.1", which ADR 0013 rules out, or matching it as v1 by prefix.
+test("has no minor contract level", () => {
+  expect(isContractVersion("v1.1")).toBe(false);
+  expect(isContractVersion("v1.")).toBe(false);
+  expect(isContractVersion("v1 ")).toBe(false);
+});
+
 // Kills: a flavour added or dropped without a contract version bump.
 test("offers exactly the four v1 flavours", () => {
   expect(FLAVOURS).toEqual(["linux-container", "darwin-native", "linux-guest", "darwin-vm"]);

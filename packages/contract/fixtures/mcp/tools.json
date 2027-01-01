@@ -48,6 +48,35 @@
             ],
             "type": "string"
           },
+          "outputs": {
+            "additionalProperties": false,
+            "properties": {
+              "maxBytes": {
+                "default": 536870912,
+                "exclusiveMinimum": 0,
+                "maximum": 536870912,
+                "type": "integer"
+              },
+              "maxFiles": {
+                "default": 1024,
+                "exclusiveMinimum": 0,
+                "maximum": 1024,
+                "type": "integer"
+              },
+              "paths": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 1024,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "paths"
+            ],
+            "type": "object"
+          },
           "preemptible": {
             "type": "boolean"
           },
