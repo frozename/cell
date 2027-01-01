@@ -7,9 +7,9 @@ import { NonnegativeInt, PositiveInt, unique } from "./kinds-and-classes.js";
 import { linkTarget, unmanagedSourcePath } from "./path-text.js";
 import { boundedText } from "./text.js";
 
-// Sandbox contract v1 §10 (draft, not in force). The verbs live in their own closed enum because
-// DataPlaneVerbSchema is closed at v1: no signed exec claim can carry a draft verb until #168 and
-// the section 2 amendment land, so no kind or class can grant them today.
+// Sandbox contract v1 §10 (draft, off by default). The verbs live in their own closed enum until
+// #168 adds them to DataPlaneVerbSchema in place (ADR 0013): until then no signed exec claim can
+// carry them, so no kind or class can grant them today.
 export const ExportVerbSchema = z.enum(["export-plan", "export-read"]);
 export type ExportVerb = z.infer<typeof ExportVerbSchema>;
 

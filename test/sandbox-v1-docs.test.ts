@@ -13,6 +13,10 @@ const adr5 = Bun.file(join(ROOT, "docs/adr/0005-fix-v1-framing-and-isolation-bas
 const architecture = Bun.file(join(ROOT, "docs/architecture.md"));
 const agents = Bun.file(join(ROOT, "AGENTS.md"));
 const product = Bun.file(join(ROOT, "docs/product.md"));
+const adr13Name = "0013-fold-result-export-into-the-unpublished-v1-contract.md";
+const adr13 = Bun.file(join(ROOT, "docs/adr", adr13Name));
+const adr13Link = `[ADR 0013](../adr/${adr13Name})`;
+const contractsReadme = Bun.file(join(ROOT, "docs/contracts/README.md"));
 const profileName = "llamactl-placement-v1.md";
 const profile = Bun.file(join(ROOT, "docs/embedders", profileName));
 
@@ -369,10 +373,13 @@ test("section 4.5 names the single git-in ref", async () => {
 // Kills: dropping a deferred item or its tracking note from section 9, or losing a settlement note.
 test("moved section 8 items stay traceable", async () => {
   const source = await contract.text();
-  const deferred = source.split("## 9. Deferred until after production")[1] ?? "";
-  for (const item of ["common-verbs", "AGENTS.md", "testhost executor (interpreter)"]) {
+  const deferred = source.split("## 9. Deferred until after production")[1]?.split("\n## 10.")[0];
+  for (const item of ["common-verbs", "testhost executor (interpreter)"]) {
     expect(deferred).toContain(item);
   }
+  // ADR 0013 settles the pre-publication allowance, so section 9 no longer flags it for sign-off.
+  expect(deferred).not.toContain("AGENTS.md");
+  expect(source.split("## 2. Versioning rule")[1]?.split("\n## 3.")[0]).toContain(adr13Link);
   expect(source).toContain("outside the node contract");
   expect(source).toContain("supersedes ADR 0003 in part");
 });
@@ -385,4 +392,57 @@ test("section 3.1 lists sandbox and host OS per flavour", async () => {
     expect(section).toContain(flavour);
   }
   expect(section).toContain("host OS of every flavour");
+});
+
+// Kills: reintroducing a `v1.1` minor level, or dropping the pre-publication allowance from section 2.
+test("section 2 folds default-off additions into the unpublished v1 draft", async () => {
+  const source = await contract.text();
+  const section = source.split("## 2. Versioning rule")[1]?.split("\n## 3.")[0];
+  expect(section).toContain("The version string is `v1`.");
+  expect(section).toContain("v1 is an unpublished draft.");
+  expect(section).toContain("revised in place without a version bump");
+  expect(section).toContain("ships off by default");
+  expect(section).toContain("Section 10, result export, is part of the v1 draft");
+  expect(section).toContain("The contract has no minor level.");
+  expect(section).toContain(adr13Link);
+  expect(source).not.toContain("v1.1");
+  expect(source).not.toContain("DataPlaneVerbV11");
+});
+
+// Kills: renaming section 10 without keeping the anchor accepted ADR 0008 links to, or the
+// in-document link to it.
+test("section 10 is off by default and keeps ADR 0008's anchor", async () => {
+  const source = await contract.text();
+  expect(source).toContain(
+    '<a id="10-result-export-v11-draft-not-in-force"></a>\n\n## 10. Result export (draft, off by default)',
+  );
+  expect(source).toContain("(#10-result-export-draft-off-by-default)");
+  const intro = source.split("## 10. Result export")[1]?.split("### 10.1")[0];
+  expect(intro).toContain("under the version string `v1`");
+  expect(intro).toContain("no kind or class grants them");
+  expect(intro).toContain(adr13Link);
+});
+
+// Kills: leaving the contracts README silent on the pre-publication rule or admitting a minor level.
+test("the contracts README states the option B versioning policy", async () => {
+  const policy = (await contractsReadme.text()).split("## Versioning policy")[1]?.split("\n## ")[0];
+  expect(policy).toContain("Before publication, the draft is revised in place");
+  expect(policy).toContain("off by default");
+  expect(policy).toContain("There is no minor level");
+  expect(policy).toContain("section 10");
+  expect(policy).toContain(`(../adr/${adr13Name})`);
+});
+
+// Kills: recording a different versioning choice, grant or writer location than the owner chose,
+// or omitting the partial supersession of ADR 0008.
+test("ADR 0013 records option B, the class grant and the writer move", async () => {
+  const text = await adr13.text();
+  expect(text).toContain("- Status: proposed; supersedes 0008 in part");
+  expect(text).toContain("`CONTRACT_VERSION` stays `v1`");
+  expect(text).toContain("`SandboxClass.export`");
+  expect(text).toContain("default `false`");
+  expect(text).toContain("only for kind `check`");
+  expect(text).toContain("Nothing shipped sets it to `true`");
+  expect(text).toContain("moves from `@cell/sdk` into `@cell/contract`");
+  expect(text).toContain("vendored snapshot");
 });
