@@ -271,7 +271,7 @@ Every gate blocks; there are no advisory steps. Do not bypass hooks with `--no-v
 
 These items are planned, not built:
 
-- **Release R3 (#168).** Result file export (contract draft in #167 and ADR 0008; implementation pending) with `sync-out` write-back (#123); non-Git sync-in; and the Linux-host deployment gate (#166) with security review #62.
+- **Release R3 (#168).** Result file export (contract in #167, ADR 0008 and ADR 0013; node implementation pending) with `sync-out` write-back (#123); non-Git sync-in; and the Linux-host deployment gate (#166) with security review #62.
 - **Stage C3 interactive workspaces (#169).** `terminal` and `scratch` with PTY attach (#125 terminal kind, #126 read-only `fs`, #127 attach v1, and #128 v2 interactive sessions; the `signal` verb and the hardened `git-in` import are built and off by default); lease survival across restart; and agent leases (`agent` kind v2 design #129 with a brokered inference endpoint).
 - **Stage C4 (#170).** Enforced egress allowlist and preview port forwarding. Non-`none` runtime networks are refused today.
 - **Stage C5 (#171).** macOS backends (#138, #139, #140, and #111).
@@ -303,7 +303,7 @@ These items are planned, not built:
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — setup, gates, and hooks.
 - [`SECURITY.md`](./SECURITY.md) — security reporting and posture.
 
-ADR topics include recording architecture decisions (0001); Cell as a separate runtime, with `llamactl` embedding it and `penumbra` as a client (0002); the `darwin-native` v1 scope (0003, superseded in part by 0004); binding sandbox credentials to their node and audience (0004); v1 framing and the sandbox isolation baseline (0005); the v1 node service contract (0006); the Linux sandbox image and dependency prepare boundary (0007); and exporting declared result files over the data plane (0008).
+ADR topics include recording architecture decisions (0001); Cell as a separate runtime, with `llamactl` embedding it and `penumbra` as a client (0002); the `darwin-native` v1 scope (0003, superseded in part by 0004); binding sandbox credentials to their node and audience (0004); v1 framing and the sandbox isolation baseline (0005); the v1 node service contract (0006); the Linux sandbox image and dependency prepare boundary (0007); exporting declared result files over the data plane (0008, superseded in part by 0013); and folding result export into the unpublished v1 contract, off by default (0013). Proposed ADRs cover optional exec phase timings in the RC trailer (0009), client selection of sandbox classes from rolling p95 metrics (0010), letting the workspace helper read content store files the node offers (0011), and generating MCP tool definitions from the contract schemas (0012).
 
 ## Family
 

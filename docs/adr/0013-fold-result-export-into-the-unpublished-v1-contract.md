@@ -3,7 +3,7 @@
 - Status: accepted; supersedes 0008 in part
 - Date: 2026-12-31
 - Accepted: 2027-01-01
-- Note: the owner accepted the decision to fold result export into the unpublished v1 contract, off by default. The pre-production security review (#62) still gates activation, as ADR 0008 records.
+- Note: the maintainer accepted the decision to fold result export into the unpublished v1 contract, off by default. The pre-production security review (#62) still gates activation, as ADR 0008 records.
 
 ## Context
 
