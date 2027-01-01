@@ -27,6 +27,7 @@ import {
   grant,
   hello,
   leased,
+  local,
   recordOutput,
   verbs,
 } from "./client-fixtures.js";
@@ -226,6 +227,47 @@ test("an untyped export failure defers as transport", async () => {
   expect(outcome).toMatchObject({ rc: 75, deferReason: "transport" });
   expect("deferRefusal" in outcome).toBe(false);
   expect(run.events).toEqual(["exec", "release"]);
+});
+
+// Kills: skipping export when the exec timed out, so a timed-out check loses the outputs it left.
+test("a timed-out exec still exports and keeps its timeout marker", async () => {
+  const run = recorder();
+  const outcome = await runClientOutcome(
+    argv,
+    run.deps(
+      {
+        exec: () => {
+          run.events.push("exec");
+          return Promise.resolve({ rc: 124, timedOut: true, stdout: "", stderr: "" });
+        },
+      },
+      { export: { outputs } },
+    ),
+  );
+  expect(outcome).toMatchObject({ rc: 124, deferReason: undefined });
+  expect(outcome.stderr).toBe("sandbox-exec: bun timed out after 300s\n");
+  expect(outcome.export).toEqual({ plan: exported.plan, read: verified });
+  expect(run.events).toEqual(["exec", "export-plan", "export-read", "release"]);
+});
+
+// Kills: writing the cache evidence only after a successful export, so a failed export drops it.
+test("a failed export still reports the prepare cache evidence before the defer", async () => {
+  const run = recorder();
+  const preparedLocal = {
+    ...local,
+    snapshot: { ...local.snapshot, lockfile: { digest: "a".repeat(64) }, bunVersion: "1.4.3" },
+  };
+  const outcome = await runClientOutcome(
+    argv,
+    run.deps(
+      { exportPlan: () => Promise.reject(new DeferError("client_error", {}, "reject")) },
+      { export: { outputs }, readLocal: () => Promise.resolve(preparedLocal) },
+    ),
+  );
+  expect(outcome).toMatchObject({ rc: 75, deferReason: "client_error", deferRefusal: "reject" });
+  expect(outcome.stderr).toBe(
+    "llamactl sandbox: CACHE_HIT 0\nerr\nllamactl sandbox: DEFER client_error\n",
+  );
 });
 
 // Kills: stopping lease renewal once exec returns, so a long export read outlives the lease.

@@ -401,10 +401,7 @@ async function runWithLease(
     const prepared = await prepareDependencies(data, active.token(), local.snapshot);
     const result = await execCommand(data, active.token, options, local, grant, deps, canSignal);
     outcome = { rc: result.rc, stage: "exec" };
-    // Renewal runs until release, so a long read keeps the lease alive.
-    const exported =
-      deps.export === undefined ? undefined : await exportResults(data, active.token, result);
-
+    // Written before export, so a run that defers on a failed export still reports the cache evidence.
     if (prepared !== undefined) {
       try {
         deps.writeStderr(
@@ -414,6 +411,11 @@ async function runWithLease(
         // Informational evidence cannot replace the exec result.
       }
     }
+    // Any rc, a timeout included, exports: the outputs of a failed check are its evidence.
+    // Renewal runs until release, so a long read keeps the lease alive.
+    const exported =
+      deps.export === undefined ? undefined : await exportResults(data, active.token, result);
+
     writeOutput(
       deps,
       result.stdout,
