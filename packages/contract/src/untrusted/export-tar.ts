@@ -83,6 +83,7 @@ class Body {
   private readonly source: AsyncIterator<Uint8Array>;
   private chunk: Uint8Array = new Uint8Array();
   private offset = 0;
+  private done = false;
   consumed = 0;
 
   constructor(source: AsyncIterable<Uint8Array>) {
@@ -114,11 +115,20 @@ class Body {
     return !(await this.fill());
   }
 
+  // A refused or failed body leaves the source mid-stream; returning it runs its cleanup, such as
+  // a generator's finally block or a network reader's cancel.
+  async close(): Promise<void> {
+    if (!this.done) await this.source.return?.();
+  }
+
   private async fill(): Promise<boolean> {
     for (let empty = 0; this.offset === this.chunk.length; empty += 1) {
       if (empty > maxEmptyChunks) refuse("stalled");
       const next = await this.source.next();
-      if (next.done === true) return false;
+      if (next.done === true) {
+        this.done = true;
+        return false;
+      }
       this.chunk = next.value;
       this.offset = 0;
     }
@@ -213,22 +223,12 @@ async function readTrailer(body: Body): Promise<void> {
   if (!(await body.ended())) refuse("trailing");
 }
 
-/**
- * Reads an `export-read` tar body (section 10.3) as untrusted input and accepts only the bytes
- * `prepareExportArchive` writes: regular-file members with its fixed metadata, a PAX path record
- * only where the ustar fields cannot hold the path, strictly ascending paths, zero padding, the
- * two-block trailer and nothing after it. Members come back in body order with the SHA-256 of
- * their bytes, which stream through `onData` without being held. It refuses the whole body with
- * an `ExportTarError` on any difference, before reading a member that would cross a limit. The
- * source must make progress: more than 1024 empty chunks in a row refuse the body as `stalled`.
- */
-export async function readExportTar(
-  source: AsyncIterable<Uint8Array>,
-  options: ExportTarReadOptions = {},
+async function readMembers(
+  body: Body,
+  maxBytes: number,
+  maxFiles: number,
+  onData: ExportTarReadOptions["onData"],
 ): Promise<ExportTarMember[]> {
-  const maxBytes = limit(options.maxBytes, EXPORT_MAX_BYTES);
-  const maxFiles = limit(options.maxFiles, EXPORT_MAX_FILES);
-  const body = new Body(source);
   const members: ExportTarMember[] = [];
   let previous: Uint8Array = new Uint8Array();
   for (let block = await body.take(blockSize); !zero(block); block = await body.take(blockSize)) {
@@ -237,11 +237,47 @@ export async function readExportTar(
     checkHeader(read);
     const end = body.consumed + read.size + padding(read.size) + trailerSize;
     if (members.length === maxFiles || end > maxBytes) refuse("limit");
-    members.push(await readMember(body, read, options.onData));
+    members.push(await readMember(body, read, onData));
   }
   // The first trailer block is already read. A member's check counted the trailer, but an empty
   // selection has no member, so the trailer is compared with the byte cap here.
   if (body.consumed + blockSize > maxBytes) refuse("limit");
   await readTrailer(body);
+  return members;
+}
+
+/**
+ * Reads an `export-read` tar body (section 10.3) as untrusted input and accepts only the bytes
+ * `prepareExportArchive` writes: regular-file members with its fixed metadata, a PAX path record
+ * only where the ustar fields cannot hold the path, strictly ascending paths, zero padding, the
+ * two-block trailer and nothing after it. Members come back in body order with the SHA-256 of
+ * their bytes, which stream through `onData` without being held. It refuses the whole body with
+ * an `ExportTarError` on any difference, before reading a member that would cross a limit. The
+ * source must make progress: more than 1024 empty chunks in a row refuse the body as `stalled`.
+ * When it refuses or `onData` throws, it returns the source's iterator before rethrowing, and a
+ * failure of that return is dropped so the original error reaches the caller. It never returns a
+ * source that has already ended.
+ *
+ * It checks only the sync path grammar and the byte order the writer enforces; it does not confine
+ * paths to the export grammar, the export directory or the selection. Section 10.3 leaves that to
+ * the client: check every member's path, size and SHA-256 against the plan before using any of it.
+ */
+export async function readExportTar(
+  source: AsyncIterable<Uint8Array>,
+  options: ExportTarReadOptions = {},
+): Promise<ExportTarMember[]> {
+  const maxBytes = limit(options.maxBytes, EXPORT_MAX_BYTES);
+  const maxFiles = limit(options.maxFiles, EXPORT_MAX_FILES);
+  const body = new Body(source);
+  let members: ExportTarMember[];
+  try {
+    members = await readMembers(body, maxBytes, maxFiles, options.onData);
+  } catch (error) {
+    // The refusal or the sink's error is what the caller needs; a cleanup that also fails, such as
+    // a network reader whose cancel rejects, must not replace it.
+    await body.close().catch(() => undefined);
+    throw error;
+  }
+  await body.close();
   return members;
 }

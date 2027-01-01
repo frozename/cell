@@ -353,3 +353,94 @@ test("throws on a limit that is not a non-negative safe integer", async () => {
     valid: "accepted",
   });
 });
+
+// Kills: leaving the source's iterator suspended when the reader refuses the body or onData throws,
+// so a generator's finally block, which releases the connection, never runs.
+test("returns the source when it refuses the body or onData throws", async () => {
+  const tar = await exportTar(one);
+  const closed: string[] = [];
+  async function* tracked(label: string): AsyncGenerator<Uint8Array> {
+    try {
+      yield* chunked(tar, 512);
+    } finally {
+      closed.push(label);
+    }
+  }
+  const failure = async (run: Promise<unknown>): Promise<string> => {
+    try {
+      await run;
+      return "accepted";
+    } catch (error) {
+      return error instanceof Error ? error.message : "other";
+    }
+  };
+  expect({
+    refused: await failure(readExportTar(tracked("refused"), { maxFiles: 0 })),
+    thrown: await failure(
+      readExportTar(tracked("thrown"), {
+        onData: () => {
+          throw new Error("sink failed");
+        },
+      }),
+    ),
+    accepted: await failure(readExportTar(tracked("accepted"))),
+    closed,
+  }).toEqual({
+    refused: "Not an export tar: limit",
+    thrown: "sink failed",
+    accepted: "accepted",
+    closed: ["refused", "thrown", "accepted"],
+  });
+});
+
+interface Probe {
+  source: AsyncIterable<Uint8Array>;
+  returns: () => number;
+}
+
+// A hand-written iterator, unlike a generator, still runs return() after it has ended, so it shows
+// whether the reader returns a finished source. Its return() rejects when `failReturn` is set.
+function probe(tar: Uint8Array, failReturn: boolean): Probe {
+  let offset = 0;
+  let returns = 0;
+  const iterator: AsyncIterator<Uint8Array> = {
+    next: () => {
+      if (offset >= tar.length) return Promise.resolve({ done: true, value: undefined });
+      const value = tar.subarray(offset, offset + 512);
+      offset += value.length;
+      return Promise.resolve({ done: false, value });
+    },
+    return: () => {
+      returns += 1;
+      if (failReturn) return Promise.reject(new Error("cancel failed"));
+      return Promise.resolve({ done: true, value: undefined });
+    },
+  };
+  return { source: { [Symbol.asyncIterator]: () => iterator }, returns: () => returns };
+}
+
+// Kills: returning a source that has already ended, which a hand-written iterator's return() sees,
+// and letting a rejected return() replace the refusal that caused it.
+test("never returns an ended source and keeps the refusal when the return fails", async () => {
+  const tar = await exportTar(one);
+  const ended = probe(tar, false);
+  const accepted = (await readExportTar(ended.source)).length;
+  const refusedSource = probe(tar, true);
+  let refused = "accepted";
+  try {
+    await readExportTar(refusedSource.source, { maxFiles: 0 });
+  } catch (error) {
+    refused = error instanceof Error ? error.message : "other";
+  }
+  expect({
+    accepted,
+    endedReturns: ended.returns(),
+    refused,
+    refusedReturns: refusedSource.returns(),
+  }).toEqual({
+    accepted: 1,
+    endedReturns: 0,
+    refused: "Not an export tar: limit",
+    refusedReturns: 1,
+  });
+});

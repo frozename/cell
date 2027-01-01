@@ -426,3 +426,23 @@ test("the verb-not-granted scenario carries a check class without the export gra
     }),
   ).toBe(false);
 });
+
+// Kills: dropping the plan, selection or layout clause of the verb-not-granted case, which would
+// let the scenario claim inputs a node never reaches once the grant re-check refuses export-plan.
+test("the verb-not-granted scenario carries no plan, selection or layout", () => {
+  const scenario = {
+    name: "verb-not-granted",
+    verb: "export-plan",
+    refusal: { condition: "verb-not-granted", code: "reject" },
+    declaration: { paths: outputs.paths },
+    sandboxClass: checkClass,
+  };
+  const parse = (value: Record<string, unknown>): boolean =>
+    contract.ExportScenarioSchema.safeParse(value).success;
+  expect({
+    bare: parse(scenario),
+    plan: parse({ ...scenario, plan }),
+    selected: parse({ ...scenario, selected: [planFile.path] }),
+    layout: parse({ ...scenario, layout: [{ path: planFile.path, type: "file" }] }),
+  }).toEqual({ bare: true, plan: false, selected: false, layout: false });
+});

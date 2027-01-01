@@ -127,6 +127,30 @@ test("rejects invalid sizes and archives over the transfer cap", () => {
   ).toThrow(/size limit/);
 });
 
+// Kills: dropping or loosening the size function's entry cap, which the generic writer applies
+// at 100,000 entries; without it a repeated path reaches the order check instead.
+test("sizes at most 100,000 members", () => {
+  const atCap = Array.from({ length: 100_000 }, (_unused, index) => ({
+    path: `.cell-export/f${String(index).padStart(6, "0")}`,
+    size: 0,
+  }));
+  expect(exportArchiveBytes(atCap)).toBe(1024 + 100_000 * 512);
+  const repeated = { path: ".cell-export/a", size: 0 };
+  expect(() => exportArchiveBytes(Array.from({ length: 100_001 }, () => repeated))).toThrow(
+    /entry limit/,
+  );
+});
+
+// Kills: dropping or loosening the size function's 1 MiB PAX metadata cap per member.
+test("sizes a member whose PAX path record fits 1 MiB, and refuses one past it", () => {
+  // A record is `<length> path=<path>\n`; a seven-digit length makes it the path plus 14 bytes.
+  const path = (recordBytes: number): string =>
+    `.cell-export/${"x".repeat(recordBytes - 14 - ".cell-export/".length)}`;
+  const atCap = 1024 * 1024;
+  expect(exportArchiveBytes([{ path: path(atCap), size: 0 }])).toBe(1024 + 512 + atCap + 512);
+  expect(() => exportArchiveBytes([{ path: path(atCap + 1), size: 0 }])).toThrow(/metadata limit/);
+});
+
 // Kills: treating a member without bytes as an empty file instead of refusing it.
 test("rejects a member without file bytes", () => {
   expect(() => prepareExportArchive([{ path: ".cell-export/a", data: "x" as never }])).toThrow(
