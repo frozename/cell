@@ -9,6 +9,7 @@ export {
   createClassSelector,
 } from "./class-selection.js";
 export {
+  type ClientExportOptIn,
   type ClientExportRead,
   type ClientGrant,
   DeferError,
@@ -38,6 +39,7 @@ export * from "./exit.js";
 export { decodeWireJson } from "./json.js";
 
 export { runClient, runClientOutcome, type RunClientOutcome } from "./run-client.js";
+export type { RunClientExport } from "./run-export.js";
 export {
   type DownMark,
   type PlacementAttempt,

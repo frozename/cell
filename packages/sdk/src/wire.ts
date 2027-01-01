@@ -116,10 +116,13 @@ export function mapCliClass(
   };
 }
 
-/** Map the specified CLI acquisition fields; caller supplies the remaining wire fields. */
+/**
+ * Map the specified CLI acquisition fields; caller supplies the remaining wire fields. Declared
+ * `outputs` pass through, and the schema refuses them for the `build` kind (section 10.1).
+ */
 export function buildCliAcquire(
   checkClass: "test" | "typecheck" | "lint" | "build",
-  fields: Pick<AcquireRequest, "client" | "tag" | "requirements" | "flavour">,
+  fields: Pick<AcquireRequest, "client" | "tag" | "requirements" | "flavour" | "outputs">,
 ): AcquireRequest {
   const { kind, class: classId, ttlS, priority, preemptible, waitMs } = mapCliClass(checkClass);
   return buildAcquire({ ...fields, kind, class: classId, ttlS, priority, preemptible, waitMs });
