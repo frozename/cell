@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { Sha256 } from "../src/untrusted/sha256.js";
+import { paddingTail, Sha256 } from "../src/untrusted/sha256.js";
 
 async function reference(bytes: Uint8Array): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)));
@@ -38,4 +38,28 @@ test("gives the published digest of abc", () => {
   const hash = new Sha256();
   hash.update(new TextEncoder().encode("abc"));
   expect(hash.digest()).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+// Kills: dropping or miscomputing the high word of the bit length, which only inputs of 512 MiB
+// or more reach, so the tail is checked directly instead of hashing that much.
+test("encodes the 64-bit bit length across both words of the padding tail", () => {
+  const words = (tail: Uint8Array): number[] => {
+    const view = new DataView(tail.buffer);
+    return [view.getUint32(tail.length - 8), view.getUint32(tail.length - 4)];
+  };
+  expect({
+    small: words(paddingTail(3, 3)),
+    low: words(paddingTail(0, 2 ** 29 - 1)),
+    high: words(paddingTail(0, 2 ** 29)),
+    both: words(paddingTail(5, 3 * 2 ** 29 + 5)),
+    lead: paddingTail(5, 5)[0],
+    lengths: [paddingTail(55, 55).length, paddingTail(56, 56).length],
+  }).toEqual({
+    small: [0, 24],
+    low: [0, 0xffff_fff8],
+    high: [1, 0],
+    both: [3, 40],
+    lead: 0x80,
+    lengths: [9, 72],
+  });
 });

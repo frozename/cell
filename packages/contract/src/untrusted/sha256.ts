@@ -15,6 +15,21 @@ function rotate(value: number, bits: number): number {
   return (value >>> bits) | (value << (32 - bits));
 }
 
+/**
+ * The final padding for an input of `length` bytes with `buffered` of them in the open block: a
+ * 0x80 byte, zeros, then the bit length as a big-endian 64-bit number. The high word is non-zero
+ * only from 512 MiB, so it is tested here rather than by hashing that much.
+ */
+export function paddingTail(buffered: number, length: number): Uint8Array {
+  const bits = length * 8;
+  const tail = new Uint8Array((buffered < 56 ? 64 : 128) - buffered);
+  tail[0] = 0x80;
+  const view = new DataView(tail.buffer);
+  view.setUint32(tail.length - 8, Math.floor(bits / 0x1_0000_0000));
+  view.setUint32(tail.length - 4, bits >>> 0);
+  return tail;
+}
+
 /** Streaming SHA-256 over bytes, giving the 64 lowercase hexadecimal digits the contract uses. */
 export class Sha256 {
   private readonly state = Uint32Array.from([
@@ -44,13 +59,7 @@ export class Sha256 {
 
   /** Ends the input. The hash takes no more bytes afterwards. */
   digest(): string {
-    const bits = this.length * 8;
-    const tail = new Uint8Array((this.buffered < 56 ? 64 : 128) - this.buffered);
-    tail[0] = 0x80;
-    const view = new DataView(tail.buffer);
-    view.setUint32(tail.length - 8, Math.floor(bits / 0x1_0000_0000));
-    view.setUint32(tail.length - 4, bits >>> 0);
-    this.update(tail);
+    this.update(paddingTail(this.buffered, this.length));
     return Array.from(this.state, (word) => word.toString(16).padStart(8, "0")).join("");
   }
 
