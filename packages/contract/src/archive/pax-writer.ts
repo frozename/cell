@@ -1,13 +1,29 @@
-import { MAX_TRANSFER_BYTES } from "@cell/contract";
+import { MAX_TRANSFER_BYTES } from "../transfer.js";
 
 export type ArchiveEntryInput =
   | { path: string; type: "file"; mode: number; mtime: number; data: Uint8Array }
   | { path: string; type: "directory"; mode: number; mtime: number }
   | { path: string; type: "symlink"; mode: number; mtime: number; link: string };
 
+/** A regular file in an `export-read` body: the node fixes every other header field. */
+export type ExportArchiveFile = { path: string; data: Uint8Array };
+
+/** A planned export member, enough to size its `export-read` body before reading any bytes. */
+export type ExportArchiveMember = { path: string; size: number };
+
+type PreparedArchive = {
+  bytes: number;
+  stream(): AsyncGenerator<Uint8Array>;
+};
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const blockSize = 512;
+const defaultMaxEntries = 100_000;
+const defaultMaxPax = 1024 * 1024;
+// Export members carry no host metadata: owner read-write, everyone read, the epoch.
+const exportMode = 0o644;
+const exportMtime = 0;
 export type ArchiveWriterLimits = {
   /** Maximum number of entries accepted by this writer. Defaults to 100,000. */
   maxEntries?: number;
@@ -91,6 +107,10 @@ function padded(size: number): number {
   return Math.ceil(size / blockSize) * blockSize;
 }
 
+function entryWire(paxSize: number, size: number): number {
+  return blockSize + padded(size) + (paxSize > 0 ? blockSize + padded(paxSize) : 0);
+}
+
 type Prepared = {
   entry: ArchiveEntryInput;
   name: string;
@@ -169,8 +189,8 @@ function prepare(
   entries: readonly ArchiveEntryInput[],
   options: ArchiveWriterLimits,
 ): { items: Prepared[]; bytes: number } {
-  const maxEntries = options.maxEntries ?? 100_000;
-  const maxPax = options.maxPaxMetadataBytes ?? 1024 * 1024;
+  const maxEntries = options.maxEntries ?? defaultMaxEntries;
+  const maxPax = options.maxPaxMetadataBytes ?? defaultMaxPax;
   if (
     !Number.isSafeInteger(maxEntries) ||
     maxEntries < 0 ||
@@ -187,8 +207,7 @@ function prepare(
     previous = validatePath(entry.path, previous);
     validateMetadata(entry);
     const item = prepareEntry(entry, maxPax);
-    wire +=
-      blockSize + padded(item.size) + (item.paxSize > 0 ? blockSize + padded(item.paxSize) : 0);
+    wire += entryWire(item.paxSize, item.size);
     if (wire > MAX_TRANSFER_BYTES) throw new Error("Archive size limit exceeded");
     items.push(item);
   }
@@ -225,10 +244,7 @@ function* chunks(entries: readonly Prepared[]): Generator<Uint8Array> {
 export function prepareArchive(
   entries: readonly ArchiveEntryInput[],
   options: ArchiveWriterLimits = {},
-): {
-  bytes: number;
-  stream(): AsyncGenerator<Uint8Array>;
-} {
+): PreparedArchive {
   const prepared = prepare(entries, options);
   return {
     bytes: prepared.bytes,
@@ -239,4 +255,45 @@ export function prepareArchive(
       }
     },
   };
+}
+
+/**
+ * Prepares the `export-read` body of section 10.3: regular-file members only, no directory or symlink
+ * entries, mode 0644 and mtime 0 on every member, in the ascending UTF-8 byte order the selection
+ * already has. The writer refuses an unsorted, duplicate or unsafe path rather than sorting, so the
+ * member order is always the selection order. The bytes equal `prepareArchive` over the same files at
+ * that fixed metadata, under its default limits.
+ */
+export function prepareExportArchive(files: readonly ExportArchiveFile[]): PreparedArchive {
+  return prepareArchive(
+    files.map(({ path, data }) => ({
+      path,
+      type: "file",
+      mode: exportMode,
+      mtime: exportMtime,
+      data,
+    })),
+  );
+}
+
+/**
+ * Returns the exact byte length `prepareExportArchive` would produce for members of these sizes,
+ * including PAX records, block padding and the trailer, without their bytes. It applies the same path,
+ * order, entry, metadata and transfer-cap checks, so a node can refuse an over-cap read before it opens
+ * a file.
+ */
+export function exportArchiveBytes(members: readonly ExportArchiveMember[]): number {
+  if (members.length > defaultMaxEntries) throw new Error("Archive entry limit exceeded");
+  let previous: Uint8Array = new Uint8Array();
+  let wire = 1024;
+  for (const { path, size } of members) {
+    previous = validatePath(path, previous);
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid archive file size");
+    // Fixed export metadata never needs a PAX mtime or linkpath record, only a long path does.
+    const paxSize = splitUstarPath(path) === undefined ? paxRecord("path", path).length : 0;
+    if (paxSize > defaultMaxPax) throw new Error("Archive metadata limit exceeded");
+    wire += entryWire(paxSize, size);
+    if (wire > MAX_TRANSFER_BYTES) throw new Error("Archive size limit exceeded");
+  }
+  return wire;
 }

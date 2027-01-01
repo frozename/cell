@@ -1,6 +1,7 @@
 import type {
   AcquireRequest,
   AcquireResponse,
+  ArchiveEntryInput,
   DataPlaneErrorCode,
   DeferReason,
   EpochS,
@@ -18,8 +19,6 @@ import type {
   SyncPlanRequest,
   SyncPlanResponse,
 } from "@cell/contract";
-
-import type { ArchiveEntryInput } from "./archive-writer.js";
 
 type ClientOutput = { readonly stdout: string; readonly stderr: string };
 

@@ -800,5 +800,37 @@
         }
       }
     }
+  },
+  "export.archive": {
+    "empty": {
+      "files": [],
+      "bytes": 1024,
+      "sha256": "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+    },
+    "single": {
+      "files": [{ "path": ".cell-export/sample.csv", "text": "id,value\nsample,1\n" }],
+      "bytes": 2048,
+      "sha256": "eb2df4e8cb588c4142135e1754d1913bfbe3fecb1d2356b4a55ab26ffbd03d86"
+    },
+    "members": {
+      "files": [
+        { "path": ".cell-export/a.csv", "text": "id,value\nsample,1\n" },
+        { "path": ".cell-export/empty.txt", "text": "" },
+        { "path": ".cell-export/padded.txt", "text": "0123456789", "repeat": 52 },
+        { "path": ".cell-export/report.md", "text": "# Sample\n" }
+      ],
+      "bytes": 5120,
+      "sha256": "495feac8f02b3347c5ff686b6b7bf31bd4cc40d12a4b8e876db15fa6a60a6400"
+    },
+    "long-path": {
+      "files": [
+        {
+          "path": ".cell-export/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn.csv",
+          "text": "long\n"
+        }
+      ],
+      "bytes": 3072,
+      "sha256": "7c157f0fdc70706d00008a44e16420d586a1a892d15625c0834d56794c73078b"
+    }
   }
 }

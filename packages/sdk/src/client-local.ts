@@ -1,4 +1,5 @@
 import {
+  type ArchiveEntryInput,
   hasNoCredentialContent,
   isDeniedFileBasename,
   MAX_TRANSFER_BYTES,
@@ -8,7 +9,6 @@ import {
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 
-import type { ArchiveEntryInput } from "./archive-writer.js";
 import type { ClientFileStat, ClientFileSystem } from "./client-filesystem.js";
 
 import { DeferError, type RunClientDependencies } from "./client-api.js";

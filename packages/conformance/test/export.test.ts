@@ -1,5 +1,4 @@
 import * as contract from "@cell/contract";
-import { prepareArchive } from "@cell/sdk";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 
@@ -16,24 +15,49 @@ function headerText(header: Uint8Array, offset: number, length: number): string 
   return new TextDecoder().decode(header.subarray(offset, offset + length)).split("\0")[0] ?? "";
 }
 
+async function collect(source: AsyncIterable<Uint8Array>, bytes: number): Promise<Uint8Array> {
+  const tar = new Uint8Array(bytes);
+  let offset = 0;
+  for await (const chunk of source) {
+    tar.set(chunk, offset);
+    offset += chunk.length;
+  }
+  expect(offset).toBe(bytes);
+  return tar;
+}
+
 function headerSize(header: Uint8Array): number {
   const field = String.fromCharCode(...header.subarray(124, 136)).split(/[\0 ]/)[0] ?? "";
   return field === "" ? 0 : Number.parseInt(field, 8);
 }
 
-/** Walks the tar record by record and returns the bytes of the named regular-file member. */
-function tarMember(tar: Uint8Array, name: string): Uint8Array | undefined {
+/**
+ * Walks the tar record by record and returns its members in order, taking a long name from the
+ * preceding PAX path record.
+ */
+function tarMembers(tar: Uint8Array): { type: string; path: string; data: Uint8Array }[] {
+  const members: { type: string; path: string; data: Uint8Array }[] = [];
+  let paxPath: string | undefined;
   for (let offset = 0; offset + 512 <= tar.length;) {
     const header = tar.subarray(offset, offset + 512);
     const size = headerSize(header);
-    const typeFlag = String.fromCharCode(header[156] ?? 0);
-    // Zero blocks (preamble and trailer) and PAX records carry no member bytes to check.
-    if (typeFlag === "0" && headerText(header, 0, 100) === name) {
-      return tar.subarray(offset + 512, offset + 512 + size);
+    const type = String.fromCharCode(header[156] ?? 0);
+    const data = tar.subarray(offset + 512, offset + 512 + size);
+    if (type === "x") {
+      paxPath = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(new TextDecoder().decode(data))?.[1];
+    } else if (header.some((byte) => byte !== 0)) {
+      const prefix = headerText(header, 345, 155);
+      const name = headerText(header, 0, 100);
+      members.push({ type, path: paxPath ?? (prefix === "" ? name : `${prefix}/${name}`), data });
+      paxPath = undefined;
     }
     offset += 512 + Math.ceil(size / 512) * 512;
   }
-  return undefined;
+  return members;
+}
+
+function tarMember(tar: Uint8Array, name: string): Uint8Array | undefined {
+  return tarMembers(tar).find(({ type, path }) => type === "0" && path === name)?.data;
 }
 
 // Kills: dropping an acceptance case from the corpus or inventing a case the contract lacks.
@@ -122,19 +146,10 @@ test("pins the digest-match scenario to the archive bytes the writer produces", 
   expect(planned.path).toBe(".cell-export/sample.csv");
   expect(planned.size).toBe(data.length);
   expect(sha256(data)).toBe(planned.sha256);
-  const archive = prepareArchive([
-    { path: planned.path, type: "file", mode: 0o644, mtime: 0, data },
-  ]);
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of archive.stream()) chunks.push(chunk);
-  const tar = new Uint8Array(archive.bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    tar.set(chunk, offset);
-    offset += chunk.length;
-  }
-  expect(offset).toBe(archive.bytes);
+  const archive = contract.prepareExportArchive([{ path: planned.path, data }]);
+  const tar = await collect(archive.stream(), archive.bytes);
   expect(read.bytes).toBe(archive.bytes);
+  expect(contract.exportArchiveBytes([planned])).toBe(read.bytes);
   expect(sha256(tar)).toBe(read.sha256);
   // Extract the member from the tar itself: it must hash to the planned file digest.
   const member = tarMember(tar, planned.path);
@@ -142,4 +157,29 @@ test("pins the digest-match scenario to the archive bytes the writer produces", 
   expect(member?.length).toBe(planned.size);
   expect(sha256(member ?? new Uint8Array())).toBe(planned.sha256);
   expect(tarMember(tar, ".cell-export/missing.csv")).toBeUndefined();
+});
+
+// Kills: any change to the export writer's bytes, members, order or size function that the
+// corpus pin does not record, or a vector pinned against a test copy instead of the writer.
+test("pins the export archive vectors to the production export writer", async () => {
+  const vectors = exportCorpus["export.archive"];
+  expect(Object.keys(vectors)).toEqual(["empty", "single", "members", "long-path"]);
+  for (const vector of Object.values(vectors)) {
+    const files = vector.files.map((file: { path: string; text: string; repeat?: number }) => ({
+      path: file.path,
+      data: new TextEncoder().encode(file.text.repeat(file.repeat ?? 1)),
+    }));
+    const archive = contract.prepareExportArchive(files);
+    expect(archive.bytes).toBe(vector.bytes);
+    expect(
+      contract.exportArchiveBytes(files.map(({ path, data }) => ({ path, size: data.length }))),
+    ).toBe(vector.bytes);
+    const tar = await collect(archive.stream(), archive.bytes);
+    expect(sha256(tar)).toBe(vector.sha256);
+    // Regular files only, in selection order, each member byte-equal to its input.
+    expect(tarMembers(tar)).toEqual(files.map(({ path, data }) => ({ type: "0", path, data })));
+  }
+  expect(exportCorpus["export.archive"].single.sha256).toBe(
+    exportCorpus["export.scenario"]["digest-match"].positive.read.sha256,
+  );
 });
