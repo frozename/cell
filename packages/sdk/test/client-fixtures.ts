@@ -1,5 +1,14 @@
-import type { DataPlaneVerb, EpochS, ManifestEntry } from "@cell/contract";
 import type { ClientGrant, RunClientDependencies } from "@cell/sdk";
+
+import {
+  type DataPlaneVerb,
+  type EpochS,
+  type ExportPlanResponse,
+  type ExportReadResponse,
+  type ManifestEntry,
+  prepareExportArchive,
+} from "@cell/contract";
+import { createHash } from "node:crypto";
 
 export const argv = [
   "run",
@@ -178,5 +187,32 @@ export function recordOutput(): {
         stderr.push(text);
       },
     },
+  };
+}
+
+const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+
+/** An export tar of these files as the node writes it, with the plan and reply line that match it. */
+export async function exportTar(files: readonly { path: string; data: Uint8Array }[]): Promise<{
+  body: Uint8Array;
+  plan: ExportPlanResponse;
+  line: ExportReadResponse;
+}> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of prepareExportArchive(files).stream()) chunks.push(chunk);
+  const body = new Uint8Array(Buffer.concat(chunks));
+  const planned = files.map(({ path, data }) => ({
+    path,
+    sha256: sha256(data),
+    size: data.length,
+  }));
+  return {
+    body,
+    plan: {
+      files: planned,
+      totalBytes: planned.reduce((total, { size }) => total + size, 0),
+      totalFiles: planned.length,
+    },
+    line: { bytes: body.length, sha256: sha256(body) },
   };
 }

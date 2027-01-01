@@ -68,8 +68,8 @@ test.each(["relative", "/state with spaces", "/state/%d", "/state\n", "/state/"]
   },
 );
 
-// Kills: accepting invalid timing that disables keepalives or shortens the exec backstop.
-test.each(["sshServerAliveCountMax", "sshExecSlackMs", "controlTimeoutMs"])(
+// Kills: accepting invalid timing that disables keepalives, shortens the exec backstop or the export deadline.
+test.each(["sshServerAliveCountMax", "sshExecSlackMs", "controlTimeoutMs", "exportReadTimeoutMs"])(
   "rejects a negative value for %s",
   (setting) => {
     expect(() => createClientDependencies({ ...options("/state"), [setting]: -1 })).toThrow(

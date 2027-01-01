@@ -15,11 +15,10 @@ import {
   exportVerbsAvailable,
 } from "@cell/sdk";
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 
 import { replyCap } from "../src/client-data.js";
 import { maxLineBytes } from "../src/client-stream.js";
-import { execToken, grant, hello, verbs } from "./client-fixtures.js";
+import { execToken, exportTar, grant, hello, verbs } from "./client-fixtures.js";
 
 const exportVerbs: readonly DataPlaneVerb[] = [...verbs, "export-plan", "export-read"];
 
@@ -35,13 +34,11 @@ const readRequest: ExportReadRequest = {
   execToken: token,
   args: { paths: selection },
 };
-const body = Uint8Array.from([1, 2, 3, 4, 5]);
-const digest = createHash("sha256").update(body).digest("hex");
-const plan: ExportPlanResponse = {
-  files: selection.map((path) => ({ path, sha256: "a".repeat(64), size: 1 })),
-  totalBytes: 2,
-  totalFiles: 2,
-};
+const exported = await exportTar(
+  selection.map((path) => ({ path, data: new TextEncoder().encode(path) })),
+);
+const { body, plan } = exported;
+const digest = exported.line.sha256;
 const execRequest: ExecRequest = {
   verb: "exec",
   execToken: token,
@@ -86,14 +83,15 @@ async function connected(
 
 async function planned(
   answers: readonly DataExchangeReply[] = [],
+  reported: ExportPlanResponse = plan,
 ): Promise<Awaited<ReturnType<typeof connected>>> {
   const session = await connected([
     text(hello(exportVerbs)),
-    framed(plan, new Uint8Array()),
+    framed(reported, new Uint8Array()),
     ...answers,
   ]);
   await session.data.hello({ verb: "hello", execToken: token, args: {} });
-  expect(await session.data.exportPlan(planRequest)).toEqual(plan);
+  expect(await session.data.exportPlan(planRequest)).toEqual(reported);
   return session;
 }
 
@@ -189,10 +187,14 @@ test.each([
   });
 });
 
-// Kills: dropping the reply line, returning a body the line does not describe, or rewriting the export-read header.
+// Kills: dropping the reply line, returning a body the line does not describe, dropping its checked members, or rewriting the export-read header.
 test("returns the export-read body the reply line describes", async () => {
-  const { data, calls } = await planned([framed({ bytes: body.length, sha256: digest })]);
-  expect(await data.exportRead(readRequest)).toEqual({ bytes: 5, sha256: digest, body });
+  const { data, calls } = await planned([framed(exported.line)]);
+  expect(await data.exportRead(readRequest)).toEqual({
+    ...exported.line,
+    body,
+    members: plan.files,
+  });
   expect(calls.at(-1)).toEqual({
     verb: "export-read",
     stdin: JSON.stringify(readRequest) + "\n",
@@ -201,14 +203,11 @@ test("returns the export-read body the reply line describes", async () => {
 
 // Kills: accepting a truncated body, an extra byte, a digest the body does not have, or node output on stderr.
 test.each([
-  { name: "short body", reply: framed({ bytes: 6, sha256: digest }) },
-  { name: "extra byte", reply: framed({ bytes: 4, sha256: digest }) },
-  { name: "digest mismatch", reply: framed({ bytes: 5, sha256: "b".repeat(64) }) },
+  { name: "short body", reply: framed({ bytes: body.length + 1, sha256: digest }) },
+  { name: "extra byte", reply: framed({ bytes: body.length - 1, sha256: digest }) },
+  { name: "digest mismatch", reply: framed({ bytes: body.length, sha256: "b".repeat(64) }) },
   { name: "no reply line", reply: text(body) },
-  {
-    name: "stderr",
-    reply: { ...framed({ bytes: 5, sha256: digest }), stderr: Uint8Array.of(10) },
-  },
+  { name: "stderr", reply: { ...framed(exported.line), stderr: Uint8Array.of(10) } },
 ])("reports an export-read reply with $name as a transport failure", async ({ reply }) => {
   const { data } = await planned([reply]);
   expect(await data.exportRead(readRequest).catch(captureError)).toMatchObject({
@@ -262,14 +261,34 @@ test("refuses export-plan after a later hello fails", async () => {
 
 // Kills: bounding an in-process export-read body by the structured line cap.
 test("accepts an in-process export-read body longer than the line cap", async () => {
-  const large = new Uint8Array(maxLineBytes + 2).fill(7);
-  const sha256 = createHash("sha256").update(large).digest("hex");
-  const { data } = await planned([framed({ bytes: large.length, sha256 }, large)]);
+  const large = await exportTar(
+    selection.map((path) => ({ path, data: new Uint8Array(maxLineBytes / 2 + 1).fill(7) })),
+  );
+  const { data } = await planned([framed(large.line, large.body)], large.plan);
   const result = await data.exportRead(readRequest);
-  expect({ bytes: result.bytes, sha256: result.sha256, length: result.body.length }).toEqual({
-    bytes: large.length,
-    sha256,
-    length: large.length,
+  expect({ bytes: result.bytes, sha256: result.sha256, members: result.members }).toEqual({
+    ...large.line,
+    members: large.plan.files,
+  });
+  expect(result.bytes).toBeGreaterThan(maxLineBytes + 1);
+});
+
+// Kills: returning a body whose digest matches its line but whose members differ from the plan.
+test("reports an export-read body whose members differ from the plan as a transport failure", async () => {
+  const other = await exportTar(selection.map((path) => ({ path, data: Uint8Array.of(1) })));
+  const { data } = await planned([framed(other.line, other.body)]);
+  expect(await data.exportRead(readRequest).catch(captureError)).toMatchObject({
+    reason: "transport",
+  });
+});
+
+// Kills: reporting an export-read over the tar cap as anything but a DEFER client_error, or dropping its quota code.
+test("an export-read quota refusal defers as client_error and keeps the code", async () => {
+  const { line, sshExit } = encodeDataPlaneError({ code: "quota", sshExit: 65, message: "Full" });
+  const { data } = await planned([text("", line, sshExit)]);
+  expect(await data.exportRead(readRequest).catch(captureError)).toMatchObject({
+    reason: "client_error",
+    refusal: "quota",
   });
 });
 
@@ -279,7 +298,7 @@ test("refuses in-process export-read stderr longer than the line cap by its leng
   const stderr = new Proxy(new Uint8Array(maxLineBytes + 2), {
     get: (target, key): unknown => Reflect.get(target, key),
   });
-  const { data } = await planned([{ ...framed({ bytes: 5, sha256: digest }), stderr }]);
+  const { data } = await planned([{ ...framed(exported.line), stderr }]);
   expect(await data.exportRead(readRequest).catch(captureError)).toMatchObject({
     reason: "transport",
   });

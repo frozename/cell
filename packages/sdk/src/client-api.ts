@@ -23,6 +23,7 @@ import type {
   SyncPlanRequest,
   SyncPlanResponse,
 } from "@cell/contract";
+import type { ExportTarMember } from "@cell/contract/untrusted";
 
 type ClientOutput = { readonly stdout: string; readonly stderr: string };
 
@@ -54,8 +55,14 @@ interface ClientControlTransport {
   renew(request: RenewRequest): Promise<RenewResponse>;
 }
 
-/** A verified `export-read` reply: the reply line and exactly the body bytes it describes. */
-export type ClientExportRead = ExportReadResponse & { readonly body: Uint8Array };
+/**
+ * A verified `export-read` reply: the reply line, exactly the body bytes it describes, and the
+ * tar's members, which are the selection in order with the size and digest the plan reported.
+ */
+export type ClientExportRead = ExportReadResponse & {
+  readonly body: Uint8Array;
+  readonly members: readonly ExportTarMember[];
+};
 
 interface ClientDataTransport {
   hello(request: HelloRequest): Promise<string>;

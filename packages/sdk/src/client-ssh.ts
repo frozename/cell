@@ -15,6 +15,7 @@ import {
 } from "./client-data.js";
 import { absolutePath } from "./client-state.js";
 import { readCapped } from "./client-stream.js";
+import { readExportReply } from "./export-reply.js";
 
 type Settings = Pick<
   ClientDependencyOptions,
@@ -205,6 +206,7 @@ async function exchange(
   body: DataBody | undefined,
   cap: { stdout: number; stderr: number },
   timeoutMs: number,
+  exporting: boolean,
 ): Promise<SshReply> {
   const controller = new AbortController();
   let child;
@@ -222,7 +224,10 @@ async function exchange(
     throw new DeferError("ssh");
   }
   const sent = writeStdin(child.stdin, first, body);
-  const stdout = readCapped(child.stdout, cap.stdout);
+  // The export body streams into one buffer of the size its line names, never through readCapped.
+  const stdout = exporting
+    ? readExportReply(child.stdout)
+    : readCapped(child.stdout, cap.stdout).then((bytes) => ({ stdout: bytes }));
   const stderr = readCapped(child.stderr, cap.stderr);
   const deadline = exchangeDeadline(timeoutMs, controller);
   try {
@@ -230,7 +235,7 @@ async function exchange(
       Promise.all([child.exited, stdout, stderr, sent]),
       deadline.expired,
     ]);
-    return { rc, stdout: out, stderr: err, sent: wrote };
+    return { rc, ...out, stderr: err, sent: wrote };
   } catch (error: unknown) {
     controller.abort();
     await child.exited;
@@ -245,10 +250,13 @@ function makeSession(settings: Settings, target: Target, pin: Uint8Array): DataS
   return async (request, body, exec): Promise<SshReply> => {
     const header = encodeHeader(request);
     const cap = replyCap(request.verb, exec);
+    const exporting = request.verb === "export-read";
     const timeoutMs =
-      exec === undefined
-        ? settings.sshExchangeTimeoutMs
-        : exec.timeoutS * 1000 + settings.sshExecSlackMs;
+      exec !== undefined
+        ? exec.timeoutS * 1000 + settings.sshExecSlackMs
+        : exporting
+          ? settings.exportReadTimeoutMs
+          : settings.sshExchangeTimeoutMs;
     let result: Promise<SshReply> | undefined;
     try {
       return await settings.fs.withPrivateFile(settings.stateDir, pin.slice(), (path) => {
@@ -258,6 +266,7 @@ function makeSession(settings: Settings, target: Target, pin: Uint8Array): DataS
           body,
           cap,
           timeoutMs,
+          exporting,
         );
         return result;
       });

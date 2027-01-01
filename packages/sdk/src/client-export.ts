@@ -1,17 +1,19 @@
 import {
   type DataPlaneVerb,
   decodeExecToken,
+  type ExportPlanFile,
   ExportPlanRequestSchema,
   type ExportPlanResponse,
   ExportPlanResponseSchema,
   ExportReadRequestSchema,
   ExportReadResponseSchema,
 } from "@cell/contract";
-import { KeyedSet } from "@cell/contract/untrusted";
+import { KeyedMap } from "@cell/contract/untrusted";
 import { createHash } from "node:crypto";
 
 import { type ClientExportRead, DeferError } from "./client-api.js";
 import { framed, type SshReply, structured } from "./client-ssh-reply.js";
+import { exportMembers } from "./export-reply.js";
 import { parseHello } from "./wire.js";
 
 type Send = (request: {
@@ -67,7 +69,7 @@ export function exportSession(send: Send): {
 } {
   let advertised: readonly DataPlaneVerb[] | undefined;
   // §10.1: any exec after a plan invalidates it, so only a plan with no exec since may be read.
-  let planned: ReadonlySet<string> | undefined;
+  let planned: ReadonlyMap<string, ExportPlanFile> | undefined;
   // An exec that starts while a plan is in flight invalidates that plan too.
   let execs = 0;
   return {
@@ -84,7 +86,7 @@ export function exportSession(send: Send): {
       planned = undefined;
       const before = execs;
       const result = structured(await send(request), ExportPlanResponseSchema);
-      if (execs === before) planned = new KeyedSet(result.files.map(({ path }) => path));
+      if (execs === before) planned = new KeyedMap(result.files.map((file) => [file.path, file]));
       return result;
     },
     async exportRead(input): Promise<ClientExportRead> {
@@ -98,7 +100,7 @@ export function exportSession(send: Send): {
         createHash("sha256").update(body).digest("hex") !== line.sha256
       )
         throw new DeferError("transport");
-      return { ...line, body };
+      return { ...line, body, members: await exportMembers(body, request.args.paths, plan) };
     },
   };
 }
