@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { EXPORT_MAX_BYTES, EXPORT_MAX_FILES } from "../transfer.js";
 import { ExecTokenSchema } from "./claims.js";
 import { regularFilePath, sortedPaths } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
@@ -19,10 +20,7 @@ import { DataPlaneVerbSchema } from "./verbs.js";
 export const ExportVerbSchema = DataPlaneVerbSchema.extract(["export-plan", "export-read"]);
 export type ExportVerb = z.infer<typeof ExportVerbSchema>;
 
-// §10.1 defaults: maxBytes is the existing 512 MiB transfer cap and maxFiles is 1024.
-// A declaration may lower either bound but never raise it above these.
-export const EXPORT_MAX_BYTES = 536870912;
-export const EXPORT_MAX_FILES = 1024;
+export { EXPORT_MAX_BYTES, EXPORT_MAX_FILES };
 
 // §10.1 names the reserved export directory. Declared, planned and selected paths are
 // workspace-relative and must resolve inside it.

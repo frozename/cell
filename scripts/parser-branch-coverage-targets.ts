@@ -8,7 +8,8 @@ export const PARSER_BRANCH_FILES = [
   "packages/contract/src/rc-trailer.ts",
   "packages/contract/src/untrusted/json-reader.ts",
   "packages/contract/src/untrusted/json-string.ts",
+  "packages/contract/src/untrusted/export-tar.ts",
 ] as const;
 
 export const PARSER_BRANCH_FILTER =
-  /(?:^|\/)packages\/(?:executor\/src\/workspace\/(?:tar-reader|tar-fields|sync)|sdk\/src\/exit|contract\/src\/(?:rc-trailer|untrusted\/json-(?:reader|string)))\.ts$/;
+  /(?:^|\/)packages\/(?:executor\/src\/workspace\/(?:tar-reader|tar-fields|sync)|sdk\/src\/exit|contract\/src\/(?:rc-trailer|untrusted\/(?:json-(?:reader|string)|export-tar)))\.ts$/;

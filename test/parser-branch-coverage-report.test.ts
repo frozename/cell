@@ -24,6 +24,7 @@ const EXIT = "packages/sdk/src/exit.ts";
 const RC_TRAILER = "packages/contract/src/rc-trailer.ts";
 const JSON_READER = "packages/contract/src/untrusted/json-reader.ts";
 const JSON_STRING = "packages/contract/src/untrusted/json-string.ts";
+const EXPORT_TAR = "packages/contract/src/untrusted/export-tar.ts";
 
 const RANGE: Range = {
   start: { line: 1, column: 0 },
@@ -55,8 +56,8 @@ function fragment(file: string, branches: Record<string, number[]>): Record<stri
   return { [path]: coverageFile(path, branches) };
 }
 
-// Kills: dropping a file that holds a hostile-input parser from the measurement, such as the trailer codec whose parser the SDK exit parser calls, or measuring a neighboring implementation module.
-test("targets exactly the seven files that hold the hostile-input parsers", () => {
+// Kills: dropping a file that holds a hostile-input parser from the measurement, such as the trailer codec whose parser the SDK exit parser calls or the export tar reader, or measuring a neighboring implementation module.
+test("targets exactly the eight files that hold the hostile-input parsers", () => {
   expect([...PARSER_BRANCH_FILES]).toEqual([
     TAR_READER,
     TAR_FIELDS,
@@ -65,6 +66,7 @@ test("targets exactly the seven files that hold the hostile-input parsers", () =
     RC_TRAILER,
     JSON_READER,
     JSON_STRING,
+    EXPORT_TAR,
   ]);
   for (const file of PARSER_BRANCH_FILES) {
     expect(PARSER_BRANCH_FILTER.test(`${ROOT}/${file}`)).toBe(true);
@@ -76,6 +78,9 @@ test("targets exactly the seven files that hold the hostile-input parsers", () =
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/sdk/src/wire.ts`)).toBe(false);
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/markers.ts`)).toBe(false);
   expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/untrusted/keyed-map.ts`)).toBe(
+    false,
+  );
+  expect(PARSER_BRANCH_FILTER.test(`${ROOT}/packages/contract/src/untrusted/sha256.ts`)).toBe(
     false,
   );
 });
@@ -168,6 +173,7 @@ test("renders machine-readable per-file branch counts", () => {
       { file: RC_TRAILER, measured: false, covered: 0, total: 0, percent: null },
       { file: JSON_READER, measured: false, covered: 0, total: 0, percent: null },
       { file: JSON_STRING, measured: false, covered: 0, total: 0, percent: null },
+      { file: EXPORT_TAR, measured: false, covered: 0, total: 0, percent: null },
     ],
   });
 });

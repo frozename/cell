@@ -136,7 +136,8 @@ function validateVariant(entry: ArchiveEntryInput): void {
   if (variant["type"] !== "directory") throw new Error("Invalid archive entry type");
 }
 
-function validatePath(path: string, previous: Uint8Array): Uint8Array {
+/** Checks the sync path grammar and strict UTF-8 byte order, returning the path's bytes. */
+export function validatePath(path: string, previous: Uint8Array): Uint8Array {
   const pathBytes = encoded(path);
   if (
     path.includes("\\") ||
@@ -296,4 +297,26 @@ export function exportArchiveBytes(members: readonly ExportArchiveMember[]): num
     if (wire > MAX_TRANSFER_BYTES) throw new Error("Archive size limit exceeded");
   }
   return wire;
+}
+
+/**
+ * The blocks `prepareExportArchive` writes ahead of a member's data: the PAX header and its padded
+ * path record when the path does not fit the ustar fields, then the member's ustar header. A reader
+ * compares these with what it received, so it accepts only the bytes this writer produces.
+ */
+export function exportMemberHeaders(
+  path: string,
+  size: number,
+): { pax: Uint8Array; header: Uint8Array } {
+  const parts = splitUstarPath(path);
+  const record = parts === undefined ? [paxRecord("path", path)] : [];
+  const paxSize = record.reduce((sum, item) => sum + item.length, 0);
+  const pax = new Uint8Array(paxSize > 0 ? blockSize + padded(paxSize) : 0);
+  let offset = 0;
+  for (const chunk of paxChunks(record, paxSize)) {
+    pax.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const [name, prefix] = parts ?? ["PaxEntry", ""];
+  return { pax, header: header(name, prefix, "0", exportMode, size, exportMtime, "") };
 }
