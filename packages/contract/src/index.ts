@@ -21,7 +21,11 @@ export function isFlavour(value: string): value is Flavour {
 export {
   type ArchiveEntryInput,
   type ArchiveWriterLimits,
+  exportArchiveBytes,
+  type ExportArchiveFile,
+  type ExportArchiveMember,
   prepareArchive,
+  prepareExportArchive,
 } from "./archive/pax-writer.js";
 export * from "./markers.js";
 export {
