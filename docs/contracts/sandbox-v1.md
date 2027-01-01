@@ -72,6 +72,7 @@ type SandboxClass = {
   maxTtlS: number; // positive integer; max total seconds from the original grant
   idleTtlS?: number; // positive integer <= maxTtlS, scratch only
   network: NetworkPolicy;
+  export?: boolean; // section 10; default false, kind check only, set by no shipped class
 };
 ```
 
@@ -99,7 +100,7 @@ The optional `diskGiB` and `inodes` budgets bound a lease's workspace, applied t
 | `scratch`  | `linux-container`                  | `none`          | `none`               | `s` 3 / 100                  | At most 1800 s idle and 7200 s total |
 | `macos-ui` | `darwin-vm`                        | `brokered`      | `none`               | 8 or more / 400              | At most 7200 s                       |
 
-The table records policy bounds, not availability. The service and brokered rows are reserved and must not be offered in v1 (section 7). A class may set `network.prepare` to `registry` only for `check` or `build`; all other kinds require `none`. This kind restriction does not settle registry support for flavours other than `linux-container` (section 8). A node must reject a class with a prepare policy outside this table. Every advertised class publishes exact numeric limits, not ranges. The node sets `pids`, `timeoutS` and `outputMaxBytes` explicitly. A scratch class requires `idleTtlS`. Idle time starts at grant or the last completion of a successful workspace or execution verb, whichever is later. An in-progress workspace or execution verb is not idle. Handshake, probe, signal, GC and renewal do not reset idle time. When an idle scratch lease reaches `idleTtlS`, it transitions to `expired`, emits an `expire` event and the node kills all its lease processes. The absolute expiry applies even while a verb is in progress.
+The table records policy bounds, not availability. The service and brokered rows are reserved and must not be offered in v1 (section 7). A class may set `network.prepare` to `registry` only for `check` or `build`; all other kinds require `none`. This kind restriction does not settle registry support for flavours other than `linux-container` (section 8). A node must reject a class with a prepare policy outside this table. A class may set `export` to `true` only for `check`, and a node must reject a class that sets it for another kind; a class that omits it does not grant export, and section 10.1 governs the grant. Every advertised class publishes exact numeric limits, not ranges. The node sets `pids`, `timeoutS` and `outputMaxBytes` explicitly. A scratch class requires `idleTtlS`. Idle time starts at grant or the last completion of a successful workspace or execution verb, whichever is later. An in-progress workspace or execution verb is not idle. Handshake, probe, signal, GC and renewal do not reset idle time. When an idle scratch lease reaches `idleTtlS`, it transitions to `expired`, emits an `expire` event and the node kills all its lease processes. The absolute expiry applies even while a verb is in progress.
 
 - `none` denies external network. Private loopback is allowed. On `darwin-native`, only the slot's reserved loopback ports are allowed (section 6).
 - `brokered` permits only lease-scoped model and tool endpoints. The broker enforces the lease's allowed aliases and capabilities and keeps its credentials outside the sandbox. It does not provide arbitrary IP egress.
@@ -187,6 +188,7 @@ type AcquireRequest = {
     repoKey?: string; // opaque repository identity, not a path
   };
   waitMs: number; // integer 0..30000
+  outputs?: ExportOutputs; // section 10.1; only for a class with the export grant
 };
 type AcquireResponse =
   | {
@@ -255,6 +257,7 @@ type ControlProcedures = {
 - `events` follows a separate sequence per client on each node. Give each event a unique opaque cursor in that sequence using only `[A-Za-z0-9_-]`; clients must not sort or derive IDs or observe a shared sequence. Replay strictly after the supplied `lastEventId`, then continue with live events without a gap. Start with new events if no cursor is supplied. A cursor not both retained and visible to that caller returns `BAD_REQUEST`.
 - Emit `expire` once when an active lease becomes expired at its absolute deadline or scratch idle limit. End access and kill its processes even if a verb is live. Emit `reap` only after GC successfully removes a retained unleased workspace, using the last lease that held it, not when a lease merely ends or its record is pruned. Emit `oom` for a node-confirmed out-of-memory kill of the lease's executing child, not based on rc 137 alone. OOM does not itself change lease state or override release, expiry or preemption.
 - Drain stops new grants (`Draining`) without releasing active leases.
+- `outputs` is the section 10 export declaration. An acquire that omits it behaves as the rest of this section describes. An acquire that declares it for a class without the export grant is `BAD_REQUEST` (section 10.1), and the node records an accepted declaration in its operator log (section 10.6).
 
 ### 3.4 Refusal reasons
 
@@ -336,7 +339,7 @@ Lease IDs are unpredictable, with at least 128 bits from a cryptographically sec
 
 The client must present both the authorized forced-command SSH key for its identity and the token. For **every** data-plane verb (including discovery), match the audience and node, and compare the authenticated SSH client ID from section 4 with both `claims.client` and the lease owner. Match the lease identity, kind, class and workspace to the node's lease record. A mismatch is `lease_invalid`. The requested wire verb must be in both the signed grant and the live grant. On the node's own clock, require `iat <= now` with no issuance skew allowance. A token is multi-use only while `now < min(exp, lease.expiresAt)` and the lease remains active, with no grace after either expiry. Section 4.7 distinguishes preemption from other failures of lease liveness. A renewed lease never revives an expired token. The old token remains usable only until its own expiry and only while the lease is active. An operation already admitted is bounded by the current lease lifetime and its own timeout, not by the original token expiry.
 
-Grant only the wire verbs the node implements for that class and client. Grant `hello` and `version` together, and `exec` and `run` together when execution is supported. Select from the kind policy below, never from client-supplied verb lists. `gc` additionally requires an explicit node-side maintenance grant for the client, checked on each call.
+Grant only the wire verbs the node implements for that class and client. Grant `hello` and `version` together, and `exec` and `run` together when execution is supported. Select from the kind policy below, never from client-supplied verb lists. `gc` additionally requires an explicit node-side maintenance grant for the client, checked on each call. `export-plan` and `export-read` additionally require kind `check` and a class that sets `export: true`, checked against the node's current class catalogue on each call (section 10.1).
 
 ## 4. Data plane (protocol v3)
 
@@ -357,7 +360,9 @@ type DataPlaneVerb =
   | "sync-out"
   | "fs"
   | "attach"
-  | "gc";
+  | "gc"
+  | "export-plan" // section 10, off by default
+  | "export-read"; // section 10, off by default
 type Request<V extends DataPlaneVerb, Args = Record<string, never>> = {
   verb: V;
   execToken: string;
@@ -365,23 +370,24 @@ type Request<V extends DataPlaneVerb, Args = Record<string, never>> = {
 };
 ```
 
-The first line is one UTF-8 JSON object terminated by LF. Its verb must match the SSH command. A JSON header or structured reply line is at most 16777216 bytes, excluding LF. The header of `hello`, `version`, `probe`, `sync-apply`, `prepare`, `signal`, `git-in`, `sync-out` and `gc` is at most 65536 bytes. Reject duplicate or unknown fields (except keys of maps), unexpected bodies and invalid encoding before mutation. A structured reply is one UTF-8 JSON line on stdout and SSH exit 0. The only structured replies with byte bodies are identified below. Body lengths count raw bytes, not JSON or base64. For a request with a finite binary body, write exactly the declared bytes after the LF and then close the SSH write half. All other non-streaming requests close the write half immediately after the LF. Verify EOF before performing the operation; any byte after the header of a no-body request or after the declared body of a finite-body request is `reject`. Streaming requests follow section 4.4. Any missing, malformed or incomplete reply is not a successful operation.
+The first line is one UTF-8 JSON object terminated by LF. Its verb must match the SSH command. A JSON header or structured reply line is at most 16777216 bytes, excluding LF. The header of `hello`, `version`, `probe`, `sync-apply`, `prepare`, `signal`, `git-in`, `sync-out`, `gc` and `export-plan` is at most 65536 bytes. An `export-read` header uses the general bound, because its selection may list up to 1024 paths. Reject duplicate or unknown fields (except keys of maps), unexpected bodies and invalid encoding before mutation. A structured reply is one UTF-8 JSON line on stdout and SSH exit 0. The only structured replies with byte bodies are identified below. Body lengths count raw bytes, not JSON or base64. For a request with a finite binary body, write exactly the declared bytes after the LF and then close the SSH write half. All other non-streaming requests close the write half immediately after the LF. Verify EOF before performing the operation; any byte after the header of a no-body request or after the declared body of a finite-body request is `reject`. Streaming requests follow section 4.4. Any missing, malformed or incomplete reply is not a successful operation.
 
 All file paths are workspace-relative UTF-8 POSIX paths with no leading slash, backslash, empty, `.` or `..` component, or NUL. Only a cwd or directory base may be exactly `.` to select the workspace root. A component is at most 255 bytes and a path at most 4095 bytes, both counted in UTF-8. A request with a longer one is malformed. A process in the workspace can still create a longer path by nesting names, so a reply that names existing entries (`remove`, `list`, `glob`, a write-back refusal) may carry one, and receivers must not refuse the reply for its length. Nodes resolve every workspace path component by component from an open handle on the workspace root, without following symlinks (for example Linux `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, or macOS handle-relative operations with `O_NOFOLLOW_ANY`), or perform the operation inside the lease isolation as the sandbox identity. A check on a path string followed by a separate open is non-conforming. Tar extraction and GC never follow symlinks while creating or deleting entries.
 
-Digests are 64 lowercase hex characters (SHA-256). Base64 byte strings use the standard alphabet with padding. The `bytes` fields for `sync-apply`, `git-in` and `sync-out` are nonnegative integers. The sync and import/export body and expanded file contents are each limited to 536870912 bytes (512 MiB), or less under node quotas. Bind all state to the authenticated lease and use exclusive workspace access for mutation. Refuse a conflicting live operation as `unavailable`. `hello`, `version`, `probe` and `signal` take no exclusive workspace access and never conflict with a live `exec`, `run` or `attach`.
+Digests are 64 lowercase hex characters (SHA-256). Base64 byte strings use the standard alphabet with padding. The `bytes` fields for `sync-apply`, `git-in`, `sync-out` and `export-read` are nonnegative integers. The `sync-apply`, `git-in`, `sync-out` and `export-read` bodies and expanded file contents are each limited to 536870912 bytes (512 MiB), or less under node quotas. Bind all state to the authenticated lease and use exclusive workspace access for mutation. Refuse a conflicting live operation as `unavailable`. `hello`, `version`, `probe` and `signal` take no exclusive workspace access and never conflict with a live `exec`, `run` or `attach`.
 
 Discovery, execution and cancellation are common to all offered kinds. The table lists the additional verbs eligible for grants. Reserved rows are not available in v1 (section 7). An implementation need not ship all optional verbs at once. A node must not offer a kind before it can provision a workspace and run it within its policy.
 
-| Kind                                 | Workspace and dependency verbs       | Additional verbs           |
-| ------------------------------------ | ------------------------------------ | -------------------------- |
-| `check`, `build`, `eval`, `macos-ui` | `sync-plan`, `sync-apply`, `prepare` | None                       |
-| `terminal`                           | `git-in`, `prepare`                  | `sync-out`                 |
-| `agent`                              | `git-in`, `prepare`                  | `sync-out`, `fs`, `attach` |
-| `scratch`                            | `git-in`, `prepare`                  | `sync-out`                 |
-| `service`                            | None (node-provisioned image)        | None                       |
+| Kind                        | Workspace and dependency verbs       | Additional verbs                                        |
+| --------------------------- | ------------------------------------ | ------------------------------------------------------- |
+| `check`                     | `sync-plan`, `sync-apply`, `prepare` | `export-plan`, `export-read` (class opt-in, section 10) |
+| `build`, `eval`, `macos-ui` | `sync-plan`, `sync-apply`, `prepare` | None                                                    |
+| `terminal`                  | `git-in`, `prepare`                  | `sync-out`                                              |
+| `agent`                     | `git-in`, `prepare`                  | `sync-out`, `fs`, `attach`                              |
+| `scratch`                   | `git-in`, `prepare`                  | `sync-out`                                              |
+| `service`                   | None (node-provisioned image)        | None                                                    |
 
-`gc` is governed by the separate maintenance grant regardless of kind. A workspace is ready after a successful import or apply, or if the node provided a ready isolated workspace at grant (for example an empty scratch workspace). `workspaceKey` and all workspace reuse are scoped to the same client and kind. Revalidate a workspace before reuse. Except for discovery, sync/import, signal and GC, a verb against an unready workspace returns `unavailable`.
+`gc` is governed by the separate maintenance grant regardless of kind. The export verbs are eligible for `check` only, and only a class that sets `export: true` grants them (section 10.1); no shipped class does. A workspace is ready after a successful import or apply, or if the node provided a ready isolated workspace at grant (for example an empty scratch workspace). `workspaceKey` and all workspace reuse are scoped to the same client and kind. Revalidate a workspace before reuse. Except for discovery, sync/import, signal and GC, a verb against an unready workspace returns `unavailable`.
 
 ### 4.1 Discovery
 
@@ -627,7 +633,7 @@ For every data-plane verb, stop at the first failing stage in this order:
 1. Validate the outer header and match its verb to the SSH command (`reject`). Do not validate the verb arguments or read the body at this stage. Before parsing the line, a node may refuse one that nests deeper, or holds more JSON values, than any valid request for the verb.
 2. Verify the token's MAC and claims, including expiry and the node, SSH client and lease bindings (`lease_invalid`). An absent lease record cannot satisfy the binding.
 3. Check lease state. A lease in state `preempted` returns `preempted` for any verb, even if it was preempted before the request. A released or expired lease returns `lease_invalid`.
-4. Require the signed and live grants, including the separate maintenance grant for `gc` (`reject`).
+4. Require the signed and live grants, including the separate maintenance grant for `gc` and the class export grant for `export-plan` and `export-read` (`reject`).
 5. Require the granted verb to be implemented for this node and class (`unavailable`).
 6. Validate the arguments, encodings and body framing (`reject` for malformed input). Enforce the request and expanded-content limits, including inline stdin, requested run limits and decoded `fs` writes (`quota`).
 7. Check workspace readiness and conflicting live operations (`unavailable`), subject to the exceptions in section 4.
@@ -663,6 +669,8 @@ If the lease is preempted while the operation is live, abort it with `preempted`
 | `sync-out`                | Path or content fails write-back policy                                                                   | Structured `format: "refused"`, no body            |
 | `fs`                      | Read or write exceeds 1 MiB decoded                                                                       | `quota`                                            |
 | `fs`                      | Missing path, wrong type, bad pattern, protected write, direct access to denied file, or secret content   | `reject`                                           |
+
+`export-plan` and `export-read` add the rows of section 10.4 to this table.
 
 Do not pass `@@SANDBOX-ERR` lines, their SSH statuses 65/69, or raw protocol text through as the check result. Control-plane admission refusals use section 3.4. The following mapping applies to both tRPC HTTP error envelopes and SSE `serialized-error` frames. A tRPC `NOT_FOUND` for an unsupported `sandbox.*` procedure maps to `ContractMismatch`, as does a version mismatch. Nodes must not use `NOT_FOUND` for an application-level absence in a supported procedure. tRPC `UNAUTHORIZED`, `FORBIDDEN` and `BAD_REQUEST` map to `client_error`. Every other tRPC error code, including `INTERNAL_SERVER_ERROR`, and connection, TLS, pin and malformed reply failures map to `transport`.
 
@@ -776,6 +784,8 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 9. **Cross-lease isolation (all flavours).** No lease process and no writable state outside the lease's own retained workspace may survive into the next lease in the same slot, container or VM. For `linux-container`, recreate the container for each lease or provide fresh tmpfs mounts for `/tmp`, `HOME` and every other writable path on a read-only root. For `linux-guest`, reset every writable path outside the workspace. For `darwin-native`, delete everything the slot identity can write outside the lease's own retained workspace and kill its launchd jobs. Do not reassign a slot until the reset succeeds. If the reset fails, retire the slot.
 10. **Minimum execution privileges (all flavours).** The sandbox UID is distinct from the node service UID and the data-plane SSH account UID. Where an isolation UID maps to a host UID, the mapped host UID must also be distinct from both. In rootless containers run as a nonzero in-container UID mapped to a subordinate host UID, never as container root mapped to the service user. Enforce no-new-privileges and drop all capabilities, or enforce the equivalent restrictions where the backend uses a different privilege model. Do not expose a container or VM runtime socket, `/dev/kvm`, or any host mount except the lease workspace and the read-only dependency tree. Sandbox-local filesystems are not host mounts. A backend that cannot enforce this baseline must not offer the class.
 
+11. **Result export is read-only and confined.** Export (section 10) reads only regular files inside the lease's reserved `.cell-export/` directory, under the confinement of item 6, and never writes the workspace. Export adds no network path: its bytes travel only over the lease's existing SSH data-plane channel. The node re-checks the class export grant on every `export-plan` and `export-read` call, as it re-checks the `gc` maintenance grant, so a class that stops carrying the grant stops export for its live leases. The item 1 filename and content policy applies to every exported byte.
+
 ## 7. Decisions made in v1
 
 - **Credential binding.** Use distinct audiences and keys, explicit node and verb grants, pinned HTTPS with header-only bearers and an HTTPS event stream. Nodes verify asymmetric control signatures and use a separate per-node exec HMAC key. Each credential lasts at most 900 s, and an exec token cannot outlast the lease expiry it was issued against. Require restricted forced-command SSH and pin its host key from the control reply. Use unpredictable non-reused lease IDs rather than an extra token generation field. Renewal issues a replacement token without extending the old token's signed expiry. See [ADR 0004](../adr/0004-bind-sandbox-credentials.md) and [ADR 0006](../adr/0006-close-node-service-contract.md).
@@ -808,12 +818,12 @@ These items were open in section 8 and were moved to meet the D1 acceptance; the
 
 ## 10. Result export (draft, off by default)
 
-This section is drafted by [ADR 0008](../adr/0008-result-export-declared-output-files.md) and folded into the v1 draft by [ADR 0013](../adr/0013-fold-result-export-into-the-unpublished-v1-contract.md). It is part of v1 under the version string `v1`, with no minor level, and it is off by default: its additions are optional, and until the implementation (#168) lands and the pre-production security review (#62) signs off on a class that grants export, no node implements or advertises the export verbs and no kind or class grants them. A class that omits `export` and an acquire that declares no `outputs` behave as the rest of this document describes.
+This section is drafted by [ADR 0008](../adr/0008-result-export-declared-output-files.md) and folded into the v1 draft by [ADR 0013](../adr/0013-fold-result-export-into-the-unpublished-v1-contract.md). It is part of v1 under the version string `v1`, with no minor level, and it is off by default: its additions are optional, `check` is the only kind eligible for them, no class sets `export: true`, and `SandboxClass.export` defaults to `false`. Until the implementation (#168) lands and the pre-production security review (#62) signs off on a class that grants export, no node implements or advertises the export verbs. A class that omits `export` and an acquire that declares no `outputs` behave as the rest of this document describes.
 
 ### 10.1 Verbs and declaration
 
 ```ts
-type ExportVerb = "export-plan" | "export-read"; // joins DataPlaneVerb (section 4), granted only as below
+type ExportVerb = "export-plan" | "export-read"; // members of DataPlaneVerb (section 4), granted only as below
 
 type ExportOutputs = {
   paths: string[]; // unique, ascending UTF-8 byte order, regular files inside .cell-export/
@@ -849,7 +859,7 @@ On success the node writes the structured reply line `{ bytes, sha256 }` first, 
 
 ### 10.4 Errors
 
-The section 4.7 error precedence and the closed vocabulary are unchanged. `export-plan` and `export-read` map as follows; the plan's `ExportTooLarge` is not a wire code and maps to `quota`.
+The section 4.7 error precedence and the closed vocabulary are unchanged. `export-plan` and `export-read` map as follows. The plan's `ExportTooLarge` is not a wire code: it is the `over-cap` condition and maps to `quota`.
 
 | Verb                         | Condition                                                                | Error code      |
 | ---------------------------- | ------------------------------------------------------------------------ | --------------- |
@@ -865,10 +875,16 @@ The section 4.7 error precedence and the closed vocabulary are unchanged. `expor
 | `export-plan`, `export-read` | Verb not implemented for this node or class                              | `unavailable`   |
 | `export-plan`, `export-read` | Conflicting live operation or unready workspace                          | `unavailable`   |
 
+Rows group conditions that share a code, and the contract package's refusal conditions group them the same way rather than naming each one: `over-cap` covers the declared caps and the tar cap, `symlink-escape` covers a path outside the export directory, a symlink entry and a link-resolved path, `hardlink` covers hard links, sparse files and special files, `credential-content` covers denied filenames and credential content, and `busy` covers a conflicting live operation and an unready workspace. Every condition in a group has the same code, so the grouping changes no reply.
+
 An acquire that declares `outputs` for a class without the export grant fails as a malformed request, as in 10.1. The credential content policy refuses the whole export; matching files are never silently omitted.
 
 ### 10.5 Conformance
 
-Conformance data lives in the JSON corpus files under `packages/conformance/corpus/`. This draft ships `corpus/export.json`, which covers at least: an undeclared path in the read selection; the `maxBytes` cap; the `maxFiles` cap; a hard link; a symlink escape; per-file digests that equal the digests of the extracted member bytes, with the tar digest equal to the digest of the tar body, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each scenario carries the inputs section 10 needs to reach its refusal — the declaration, the plan totals, the read selection or the workspace layout — and names the verb that section 10.2 or 10.3 refuses at. Each refusal maps to a named code in 10.4. A test also asserts that no kind grants the export verbs by default. The implementation issue (#168) extends the corpus with runtime vectors once the verbs exist.
+Conformance data lives in the JSON corpus files under `packages/conformance/corpus/`. This draft ships `corpus/export.json`, which covers at least: an undeclared path in the read selection; the `maxBytes` cap; the `maxFiles` cap; a hard link; a symlink escape; per-file digests that equal the digests of the extracted member bytes, with the tar digest equal to the digest of the tar body, pinned to the bytes the existing PAX writer produces; and export after lease expiry. Each scenario carries the inputs section 10 needs to reach its refusal — the declaration, the plan totals, the read selection or the workspace layout — and names the verb that section 10.2 or 10.3 refuses at. Each refusal maps to a named code in 10.4. A test also asserts that `check` is the only kind eligible for the export verbs and that no class grants them by default. The implementation issue (#168) extends the corpus with runtime vectors once the verbs exist.
 
-Enabling the grant waits on the implementation (#168) and on the pre-production security review (#62), which must cover the new verbs and the class field. This section ships nothing enabled.
+Export is off through one mechanism: `SandboxClass.export` defaults to `false`, and no built-in class, fixture or default configuration sets it. An operator enables it per class, by setting `export: true` on a `check` class in the node's class catalogue, on a node running the v1 draft with section 10 implemented, and only after the implementation (#168) lands and the pre-production security review (#62), which must cover the new verbs and the class field, signs off on that class. This section ships nothing enabled.
+
+### 10.6 Operator audit
+
+Export adds no wire field for audit; the node keeps it auditable in its operator log. At acquire, the log entry for the grant records whether the lease declared `outputs` and, if it did, the declared path count and the `maxBytes` and `maxFiles` bounds in force. Each `export-plan` and `export-read` call then adds one export entry naming the lease, the verb and the outcome (success or the section 10.4 code), with the file count and byte total of the plan or selection and, for a successful read, the tar digest. Refused calls are also counted with the node's other data-plane rejection counters. An entry never records file contents, file paths or credentials (section 6 item 4).

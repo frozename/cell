@@ -99,7 +99,10 @@ export const ExportReadResponseSchema = z.strictObject({
   sha256: sha256Digest,
 });
 
-/** §10.4 refusal conditions. The plan's `ExportTooLarge` is not a wire code; it is `over-cap`. */
+/**
+ * §10.4 refusal conditions, grouped by shared code as §10.4 states. The plan's `ExportTooLarge` is
+ * not a wire code: it is the `over-cap` condition, which maps to `quota`.
+ */
 export const ExportRefusalConditionSchema = z.enum([
   "over-cap",
   "undeclared-path",

@@ -419,7 +419,7 @@ test("section 10 is off by default and keeps ADR 0008's anchor", async () => {
   expect(source).toContain("(#10-result-export-draft-off-by-default)");
   const intro = source.split("## 10. Result export")[1]?.split("### 10.1")[0];
   expect(intro).toContain("under the version string `v1`");
-  expect(intro).toContain("no kind or class grants them");
+  expect(intro).toContain("no class sets `export: true`");
   expect(intro).toContain(adr13Link);
 });
 
