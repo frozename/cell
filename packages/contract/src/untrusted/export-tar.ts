@@ -210,6 +210,9 @@ export async function readExportTar(
     if (members.length === maxFiles || end > maxBytes) refuse("limit");
     members.push(await readMember(body, read, options.onData));
   }
+  // The first trailer block is already read. A member's check counted the trailer, but an empty
+  // selection has no member, so the trailer is compared with the byte cap here.
+  if (body.consumed + blockSize > maxBytes) refuse("limit");
   await readTrailer(body);
   return members;
 }

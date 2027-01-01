@@ -168,6 +168,18 @@ test("refuses non-zero padding", async () => {
   }).toEqual({ data: "padding", records: "padding" });
 });
 
+// Kills: a PAX size bound tightened below the 4106-byte record of the longest workspace path, which
+// would refuse a path the export writer emits legally.
+test("reads a member whose PAX path is the longest workspace path", async () => {
+  const path = `.cell-export/${`${"d".repeat(100)}/`.repeat(40)}${"e".repeat(42)}`;
+  const data = encode("deep\n");
+  const members = await read(await exportTar([{ path, data }]));
+  expect({ length: encode(path).length, members }).toEqual({
+    length: 4095,
+    members: [{ path, size: data.length, sha256: await sha256(data) }],
+  });
+});
+
 // Kills: buffering a PAX header of any claimed size, or reading a long path past the path limit.
 test("refuses an oversize PAX record before reading it", async () => {
   let pulls = 0;
@@ -249,4 +261,42 @@ test("refuses a tar longer than maxBytes before reading the member that crosses 
     claim: await outcome(readExportTar(claim())),
     pulls,
   }).toEqual({ at: "accepted", over: "limit", claim: "limit", pulls: 1 });
+});
+
+// Kills: accepting the trailer of an empty selection without comparing it with maxBytes.
+test("refuses an empty selection longer than maxBytes", async () => {
+  const empty = await exportTar([]);
+  expect({
+    at: await outcome(read(empty, { maxBytes: 1024 })),
+    over: await outcome(read(empty, { maxBytes: 1023 })),
+  }).toEqual({ at: "accepted", over: "limit" });
+});
+
+// Kills: dropping the limit check, so a negative or NaN maxFiles or a NaN maxBytes removes a cap.
+test("throws on a limit that is not a non-negative safe integer", async () => {
+  const tar = await exportTar(one);
+  const thrown = async (options: object): Promise<string> => {
+    try {
+      await read(tar, options);
+      return "accepted";
+    } catch (error) {
+      return error instanceof RangeError ? error.message : "other";
+    }
+  };
+  const invalid = "Invalid export tar limit";
+  expect({
+    negativeFiles: await thrown({ maxFiles: -1 }),
+    nanFiles: await thrown({ maxFiles: Number.NaN }),
+    fractionFiles: await thrown({ maxFiles: 1.5 }),
+    nanBytes: await thrown({ maxBytes: Number.NaN }),
+    infiniteBytes: await thrown({ maxBytes: Number.POSITIVE_INFINITY }),
+    valid: await thrown({ maxFiles: 1, maxBytes: tar.length }),
+  }).toEqual({
+    negativeFiles: invalid,
+    nanFiles: invalid,
+    fractionFiles: invalid,
+    nanBytes: invalid,
+    infiniteBytes: invalid,
+    valid: "accepted",
+  });
 });
