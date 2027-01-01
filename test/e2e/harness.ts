@@ -232,6 +232,8 @@ function timedConnect(
       prepare: (request) => time(record, "prepare", () => data.prepare(request)),
       exec: (request) => time(record, "exec", () => data.exec(request)),
       signal: (request) => time(record, "signal", () => data.signal(request)),
+      exportPlan: (request) => data.exportPlan(request),
+      exportRead: (request) => data.exportRead(request),
     };
   };
 }

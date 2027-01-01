@@ -6,6 +6,10 @@ import type {
   DeferReason,
   EpochS,
   ExecRequest,
+  ExportPlanRequest,
+  ExportPlanResponse,
+  ExportReadRequest,
+  ExportReadResponse,
   HelloRequest,
   ManifestEntry,
   PrepareRequest,
@@ -50,6 +54,9 @@ interface ClientControlTransport {
   renew(request: RenewRequest): Promise<RenewResponse>;
 }
 
+/** A verified `export-read` reply: the reply line and exactly the body bytes it describes. */
+export type ClientExportRead = ExportReadResponse & { readonly body: Uint8Array };
+
 interface ClientDataTransport {
   hello(request: HelloRequest): Promise<string>;
   syncPlan(request: SyncPlanRequest): Promise<SyncPlanResponse>;
@@ -58,6 +65,10 @@ interface ClientDataTransport {
   /** Return only after verifying the wire result and stripping framing from child output. */
   exec(request: ExecRequest): Promise<Pick<StreamResult, "rc" | "timedOut"> & ClientOutput>;
   signal(request: SignalRequest): Promise<void>;
+  /** Refuse with `client_error`, sending nothing, unless the last hello and the claims carry both export verbs. */
+  exportPlan(request: ExportPlanRequest): Promise<ExportPlanResponse>;
+  /** Also refuse, sending nothing, a selection outside the last plan or after an exec since it. */
+  exportRead(request: ExportReadRequest): Promise<ClientExportRead>;
 }
 
 type ClientSnapshot = {

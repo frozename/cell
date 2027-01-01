@@ -20,6 +20,7 @@ test("the @cell/sdk entry point exports exactly this runtime surface", () => {
     "createExchangeConnect",
     "createTerminalSanitizer",
     "decodeWireJson",
+    "exportVerbsAvailable",
     "interpretExit",
     "interpretRunner",
     "isNodeTimeout",

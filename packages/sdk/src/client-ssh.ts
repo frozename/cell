@@ -203,7 +203,7 @@ async function exchange(
   cmd: string[],
   first: Uint8Array,
   body: DataBody | undefined,
-  cap: number,
+  cap: { stdout: number; stderr: number },
   timeoutMs: number,
 ): Promise<SshReply> {
   const controller = new AbortController();
@@ -222,8 +222,8 @@ async function exchange(
     throw new DeferError("ssh");
   }
   const sent = writeStdin(child.stdin, first, body);
-  const stdout = readCapped(child.stdout, cap);
-  const stderr = readCapped(child.stderr, cap);
+  const stdout = readCapped(child.stdout, cap.stdout);
+  const stderr = readCapped(child.stderr, cap.stderr);
   const deadline = exchangeDeadline(timeoutMs, controller);
   try {
     const [rc, out, err, wrote] = await Promise.race([
@@ -244,7 +244,7 @@ async function exchange(
 function makeSession(settings: Settings, target: Target, pin: Uint8Array): DataSend {
   return async (request, body, exec): Promise<SshReply> => {
     const header = encodeHeader(request);
-    const cap = replyCap(exec);
+    const cap = replyCap(request.verb, exec);
     const timeoutMs =
       exec === undefined
         ? settings.sshExchangeTimeoutMs

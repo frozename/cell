@@ -31,7 +31,12 @@ export const verbs: readonly [DataPlaneVerb, ...DataPlaneVerb[]] = [
   "signal",
 ];
 
-export function execToken(iat: EpochS, expiresAt: EpochS, kind = "check"): string {
+export function execToken(
+  iat: EpochS,
+  expiresAt: EpochS,
+  kind = "check",
+  granted: readonly DataPlaneVerb[] = verbs,
+): string {
   const claims = {
     v: 1,
     aud: "cell:sandbox-exec",
@@ -41,7 +46,7 @@ export function execToken(iat: EpochS, expiresAt: EpochS, kind = "check"): strin
     kind,
     class: `${kind}-m`,
     workspaceKey: "workspace",
-    verbs,
+    verbs: granted,
     iat,
     exp: Math.min(expiresAt, iat + 900),
   };
@@ -137,6 +142,8 @@ export function dataClient(overrides: Partial<DataClient> = {}): DataClient {
     prepare: () => Promise.resolve({ cacheKey: "a".repeat(64), hit: false, secs: 0 }),
     signal: () => Promise.resolve(),
     exec: () => Promise.resolve({ rc: 0, timedOut: false, stdout: "", stderr: "" }),
+    exportPlan: () => Promise.reject(new Error("unexpected export-plan")),
+    exportRead: () => Promise.reject(new Error("unexpected export-read")),
     ...overrides,
   };
 }
