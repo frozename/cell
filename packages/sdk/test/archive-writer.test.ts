@@ -1,6 +1,8 @@
+import * as contract from "@cell/contract";
 import { MAX_TRANSFER_BYTES } from "@cell/contract";
 import { prepareArchive } from "@cell/sdk";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 
 const entries = [
   { path: "dir", type: "directory" as const, mode: 0o755, mtime: 0 },
@@ -26,6 +28,23 @@ test("is deterministic", async () => {
   expect(await collect(prepareArchive(entries).stream())).toEqual(
     await collect(prepareArchive(entries).stream()),
   );
+});
+
+// The digest was taken from the SDK writer before it moved into @cell/contract.
+// Kills: any change to the bytes the SDK writer emits for directories, long paths, fractional
+// mtimes, empty files and symlinks.
+test("keeps the mixed-entry archive bytes pinned", async () => {
+  const prepared = prepareArchive(entries);
+  const data = await collect(prepared.stream());
+  expect(prepared.bytes).toBe(4608);
+  expect(createHash("sha256").update(data).digest("hex")).toBe(
+    "aedb56614821d8b9d0895da852e46c6ebde59af3278c14d43f51d975ed26a278",
+  );
+});
+
+// Kills: the SDK keeping its own writer copy, which could drift from the one the node uses.
+test("re-exports the contract writer rather than a copy", () => {
+  expect(prepareArchive).toBe(contract.prepareArchive);
 });
 
 // Kills: accepting unsafe, duplicate, or out-of-order paths.

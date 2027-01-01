@@ -140,6 +140,7 @@ test("the @cell/contract entry point exports exactly this runtime surface", () =
     "parseSyncPlanResponsePaced",
     "parseSyncPlanWireArgs",
     "parseWorkspaceInspectionPaced",
+    "prepareArchive",
     "protocolStart",
     "regularFilePath",
     "replaySandboxEvents",

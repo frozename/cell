@@ -8,6 +8,7 @@ import {
   HelloRequestSchema,
   type LeaseOutcome,
   neutralizeChildText,
+  prepareArchive,
   PrepareRequestSchema,
   type PrepareResponse,
   PrepareResponseSchema,
@@ -19,7 +20,6 @@ import {
 } from "@cell/contract";
 import { KeyedMap } from "@cell/contract/untrusted";
 
-import { prepareArchive } from "./archive-writer.js";
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
 import { type ClientOptions, parseClientOptions } from "./client-options.js";
 import { startRenewing } from "./client-renewal.js";

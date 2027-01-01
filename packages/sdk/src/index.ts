@@ -1,4 +1,3 @@
-export * from "./archive-writer.js";
 export {
   type ClassRequirements,
   type ClassSample,
@@ -55,3 +54,4 @@ export {
   type WriteBackRejectionReason,
   type WriteBackResult,
 } from "./write-back.js";
+export { type ArchiveEntryInput, type ArchiveWriterLimits, prepareArchive } from "@cell/contract";

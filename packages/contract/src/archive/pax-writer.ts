@@ -1,4 +1,4 @@
-import { MAX_TRANSFER_BYTES } from "@cell/contract";
+import { MAX_TRANSFER_BYTES } from "../transfer.js";
 
 export type ArchiveEntryInput =
   | { path: string; type: "file"; mode: number; mtime: number; data: Uint8Array }
