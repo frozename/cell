@@ -169,3 +169,12 @@ test("refuses members that are not exactly the selection", async () => {
     ).catch(captureError),
   ).toMatchObject({ reason: "transport" });
 });
+
+// Kills: returning a planned member in place of the selected one.
+test("refuses a planned member that stands in for the selected one", async () => {
+  const { plan } = await exportTar(files);
+  const { body } = await exportTar(files.slice(1));
+  expect(
+    await exportMembers(body, selection.slice(0, 1), planOf(plan.files)).catch(captureError),
+  ).toMatchObject({ reason: "transport" });
+});
