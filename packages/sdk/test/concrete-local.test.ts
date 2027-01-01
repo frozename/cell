@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { transportTiming } from "../src/client-dependencies.js";
 import { createClientDependencies } from "../src/index.js";
 import { failureOf, inTemp, options, runTool } from "./concrete-fixtures.js";
 
@@ -77,6 +78,11 @@ test.each(["sshServerAliveCountMax", "sshExecSlackMs", "controlTimeoutMs", "expo
     );
   },
 );
+
+// Kills: defaulting the export-read deadline to anything but 600 s, such as the 30 s exchange deadline.
+test("defaults the export-read deadline to 600000 ms", () => {
+  expect(transportTiming(options("/state")).exportReadTimeoutMs).toBe(600000);
+});
 
 // Kills: including an untracked symlink just because Git lists it and its name is allowlisted.
 test("only includes the regular file among allowlisted untracked entries", async () => {

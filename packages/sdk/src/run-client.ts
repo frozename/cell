@@ -319,16 +319,56 @@ function signalForwarder(
   };
 }
 
+type SigtermWatch = {
+  /** Rejects with `client_error` on a SIGTERM after exec returned. */
+  readonly interrupted: Promise<never>;
+  /** Stop forwarding to the finished exec and wait for the sends already made. */
+  readonly execDone: () => Promise<void>;
+  readonly stop: () => Promise<void>;
+};
+
+/**
+ * One handler covers exec and the export step after it: while registered it replaces the default
+ * SIGTERM exit, so the run still reaches release however long the export read takes.
+ */
+function watchSigterm(
+  deps: RunClientDependencies,
+  signals: ReturnType<typeof signalForwarder>,
+  execId: string,
+): SigtermWatch {
+  const interrupted = Promise.withResolvers<never>();
+  // A run without an export step never reads it.
+  interrupted.promise.catch(() => undefined);
+  let executing = true;
+  const unregister = deps.onSigterm(() => {
+    if (executing) signals.forward(execId);
+    else interrupted.reject(new DeferError("client_error"));
+  });
+  return {
+    interrupted: interrupted.promise,
+    execDone: async (): Promise<void> => {
+      executing = false;
+      await signals.settle();
+    },
+    stop: async (): Promise<void> => {
+      try {
+        await unregister();
+      } catch {
+        // Local cleanup must not replace a final result.
+      }
+      await signals.settle();
+    },
+  };
+}
+
 async function execCommand(
   data: DataClient,
   token: () => string,
   options: ClientOptions,
   local: LocalClient,
   grant: ClientGrant,
-  deps: RunClientDependencies,
-  canSignal: boolean,
+  execId: string,
 ): Promise<Awaited<ReturnType<DataClient["exec"]>> & { timeoutS: number }> {
-  const execId = deps.randomExecId();
   const exec = buildCliExec(
     options.checkClass,
     {
@@ -347,32 +387,76 @@ async function execCommand(
     grant.limits.timeoutS,
     options.timeoutS,
   );
+  const result = await data.exec(exec);
+  if (
+    !Number.isInteger(result.rc) ||
+    result.rc < 0 ||
+    result.rc > 255 ||
+    (result.timedOut && result.rc !== 124)
+  ) {
+    throw new DeferError("transport", { stdout: result.stdout, stderr: result.stderr });
+  }
+  return { ...result, timeoutS: exec.args.timeoutS };
+}
 
-  const signals = signalForwarder(data, token, canSignal);
+function writeCacheMarker(
+  deps: RunClientDependencies,
+  prepared: PrepareResponse | undefined,
+): void {
+  if (prepared === undefined) return;
   try {
-    const unregister = deps.onSigterm(() => {
-      signals.forward(execId);
-    });
-    try {
-      const result = await data.exec(exec);
-      if (
-        !Number.isInteger(result.rc) ||
-        result.rc < 0 ||
-        result.rc > 255 ||
-        (result.timedOut && result.rc !== 124)
-      ) {
-        throw new DeferError("transport", { stdout: result.stdout, stderr: result.stderr });
-      }
-      return { ...result, timeoutS: exec.args.timeoutS };
-    } finally {
-      try {
-        await unregister();
-      } catch {
-        // Local cleanup must not replace a final result.
-      }
-    }
+    deps.writeStderr(markerSuffix("", `llamactl sandbox: CACHE_HIT ${prepared.hit ? "1" : "0"}`));
+  } catch {
+    // Informational evidence cannot replace the exec result.
+  }
+}
+
+type ExecStep = {
+  readonly options: ClientOptions;
+  readonly localClient: LocalClient;
+  readonly grant: ClientGrant;
+  readonly canSignal: boolean;
+  readonly prepared: PrepareResponse | undefined;
+  /** Called once exec has an authoritative rc, before the export step can fail. */
+  readonly executed: (rc: number) => void;
+};
+
+/** Exec, then the opted-in export step, with SIGTERM handled throughout both. */
+async function execAndExport(
+  data: DataClient,
+  token: () => string,
+  step: ExecStep,
+  deps: RunClientDependencies,
+): Promise<RunResult & { readonly exec: Awaited<ReturnType<typeof execCommand>> }> {
+  const execId = deps.randomExecId();
+  const sigterm = watchSigterm(deps, signalForwarder(data, token, step.canSignal), execId);
+  try {
+    const result = await execCommand(
+      data,
+      token,
+      step.options,
+      step.localClient,
+      step.grant,
+      execId,
+    );
+    step.executed(result.rc);
+    await sigterm.execDone();
+    // Written before export, so a run that defers on a failed export still reports the cache evidence.
+    writeCacheMarker(deps, step.prepared);
+    // Any rc, a timeout included, exports: the outputs of a failed check are its evidence.
+    // Renewal runs until release, so a long read keeps the lease alive.
+    const exported =
+      deps.export === undefined
+        ? undefined
+        : await exportResults(
+            { data, token, outputs: deps.export.outputs, interrupted: sigterm.interrupted },
+            result,
+          );
+    return exported === undefined
+      ? { rc: result.rc, exec: result }
+      : { rc: result.rc, export: exported, exec: result };
   } finally {
-    await signals.settle();
+    await sigterm.stop();
   }
 }
 
@@ -399,30 +483,28 @@ async function runWithLease(
     requireExportVerbs(deps, hello.verbs, claims.verbs);
     await syncWorkspace(data, active.token, local.snapshot);
     const prepared = await prepareDependencies(data, active.token(), local.snapshot);
-    const result = await execCommand(data, active.token, options, local, grant, deps, canSignal);
-    outcome = { rc: result.rc, stage: "exec" };
-    // Written before export, so a run that defers on a failed export still reports the cache evidence.
-    if (prepared !== undefined) {
-      try {
-        deps.writeStderr(
-          markerSuffix("", `llamactl sandbox: CACHE_HIT ${prepared.hit ? "1" : "0"}`),
-        );
-      } catch {
-        // Informational evidence cannot replace the exec result.
-      }
-    }
-    // Any rc, a timeout included, exports: the outputs of a failed check are its evidence.
-    // Renewal runs until release, so a long read keeps the lease alive.
-    const exported =
-      deps.export === undefined ? undefined : await exportResults(data, active.token, result);
-
+    const { exec: result, ...ran } = await execAndExport(
+      data,
+      active.token,
+      {
+        options,
+        localClient: local,
+        grant,
+        canSignal,
+        prepared,
+        executed: (rc) => {
+          outcome = { rc, stage: "exec" };
+        },
+      },
+      deps,
+    );
     writeOutput(
       deps,
       result.stdout,
       result.stderr,
       result.timedOut ? formatTimeoutMarker(options.argv, result.timeoutS) : undefined,
     );
-    return exported === undefined ? { rc: result.rc } : { rc: result.rc, export: exported };
+    return ran;
   } finally {
     renewal?.stop();
     try {

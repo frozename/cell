@@ -122,7 +122,7 @@ test("without the opt-in the run declares no outputs and exports nothing", async
   expect(output.stderr()).toBe("err\n");
 });
 
-// Kills: dropping the declaration from acquire, exporting before exec or after release, or reading a subset of the plan.
+// Kills: dropping the declaration from acquire, exporting before exec or after release, reading a subset of the plan, or skipping export after a failed exec (rc 3).
 test("the opt-in declares outputs, then plans and reads after exec and before release", async () => {
   const run = recorder();
   const reads: string[][] = [];
@@ -311,4 +311,108 @@ test("renewal continues while the export read is in flight", async () => {
   expect(outcome.rc).toBe(3);
   expect(run.events).toContain("export-read after 1 renewals");
   expect(renewals).toEqual([{ leaseId: "lease", ttlS: 900 }]);
+});
+
+// Kills: trusting a plan that names a path the run never declared and reading it.
+test("a plan naming an undeclared path defers as transport before any read", async () => {
+  const run = recorder();
+  const undeclared = await exportTar(
+    [".cell-export/a.txt", ".cell-export/c.txt"].map((path) => ({
+      path,
+      data: new TextEncoder().encode(path),
+    })),
+  );
+  const output = recordOutput();
+  const outcome = await runClientOutcome(
+    argv,
+    run.deps(
+      {
+        exportPlan: () => {
+          run.events.push("export-plan");
+          return Promise.resolve(undeclared.plan);
+        },
+      },
+      { ...output.sinks, export: { outputs } },
+    ),
+  );
+  expect(outcome).toMatchObject({ rc: 75, deferReason: "transport", stdout: "out\n" });
+  expect(outcome.stderr).toBe("err\nllamactl sandbox: DEFER transport\n");
+  expect("export" in outcome).toBe(false);
+  expect(run.events).toEqual(["exec", "export-plan", "release"]);
+});
+
+type SigtermFake = {
+  readonly deliver: () => void;
+  readonly onSigterm: RunClientDependencies["onSigterm"];
+};
+
+/** A registered handler replaces the default exit; once unregistered, a delivery reaches nothing. */
+function sigtermFake(events: string[]): SigtermFake {
+  let handler: (() => void) | undefined;
+  return {
+    deliver: (): void => {
+      handler?.();
+    },
+    onSigterm: (registered) => {
+      handler = registered;
+      return (): void => {
+        events.push("unregister");
+        handler = undefined;
+      };
+    },
+  };
+}
+
+// Kills: unregistering the SIGTERM handler when exec returns, or waiting out the read after one.
+test("a SIGTERM during the export read defers without waiting and still releases the lease", async () => {
+  const run = recorder();
+  const sigterm = sigtermFake(run.events);
+  const output = recordOutput();
+  const outcome = await runClientOutcome(
+    argv,
+    run.deps(
+      {
+        exportRead: async () => {
+          run.events.push("export-read");
+          sigterm.deliver();
+          await Bun.sleep(20);
+          return verified;
+        },
+      },
+      { ...output.sinks, export: { outputs }, onSigterm: sigterm.onSigterm },
+    ),
+  );
+  expect(outcome).toMatchObject({ rc: 75, deferReason: "client_error", stdout: "out\n" });
+  expect(outcome.stderr).toBe("err\nllamactl sandbox: DEFER client_error\n");
+  expect("export" in outcome).toBe(false);
+  expect(run.events).toEqual(["exec", "export-plan", "export-read", "unregister", "release"]);
+  expect(run.releases.map(({ outcome: lease }) => lease)).toEqual([{ rc: 3, stage: "exec" }]);
+});
+
+// Kills: treating a SIGTERM forwarded during exec as an interruption of the export that follows.
+test("a SIGTERM during exec is forwarded and the export still completes", async () => {
+  const run = recorder();
+  const sigterm = sigtermFake(run.events);
+  const signals: string[] = [];
+  const outcome = await runClientOutcome(
+    argv,
+    run.deps(
+      {
+        exec: () => {
+          run.events.push("exec");
+          sigterm.deliver();
+          return Promise.resolve({ rc: 143, timedOut: false, stdout: "", stderr: "" });
+        },
+        signal: (request) => {
+          signals.push(request.args.sig);
+          return Promise.resolve();
+        },
+      },
+      { export: { outputs }, onSigterm: sigterm.onSigterm },
+    ),
+  );
+  expect(outcome).toMatchObject({ rc: 143, deferReason: undefined });
+  expect(outcome.export).toEqual({ plan: exported.plan, read: verified });
+  expect(signals).toEqual(["SIGTERM"]);
+  expect(run.events).toEqual(["exec", "export-plan", "export-read", "unregister", "release"]);
 });
