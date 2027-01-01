@@ -17,6 +17,7 @@ export {
   hasNoCredentialContentPaced,
   isDeniedFileBasename,
 } from "./credential-policy.js";
+export * from "./data-plane-request.js";
 export * from "./data-plane.js";
 export * from "./errors.js";
 export * from "./export.js";
@@ -26,6 +27,7 @@ export {
   FLAVOUR_HOST_OS,
   FLAVOUR_OS,
   FlavourSchema,
+  hasKindClaimVerbs,
   hasKindExportEligibility,
   hasKindVerbs,
   isKindPreemptibility,

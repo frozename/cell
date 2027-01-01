@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { maxExecTokenLength } from "./claims.js";
+import { ExecTokenSchema } from "./claims.js";
 import { regularFilePath, sortedPaths } from "./data-plane.js";
 import { type DataPlaneErrorCode, DataPlaneErrorCodeSchema } from "./errors.js";
 import {
@@ -11,12 +11,11 @@ import {
   unique,
 } from "./kinds-and-classes.js";
 import { linkTarget, unmanagedSourcePath } from "./path-text.js";
-import { boundedText } from "./text.js";
 import { DataPlaneVerbSchema } from "./verbs.js";
 
-// Sandbox contract v1 §10 (draft, off by default). The verbs are DataPlaneVerb members, but no
-// signed exec claim can carry them yet: hasKindVerbs admits them for no kind, so no class can
-// grant them today even when it sets export: true.
+// Sandbox contract v1 §10 (draft, off by default). The verbs are DataPlaneVerb members that a
+// signed exec claim carries only for an export-eligible kind (hasKindClaimVerbs), and a node puts
+// them in the claims only for a class that sets export: true, which no shipped class does.
 export const ExportVerbSchema = DataPlaneVerbSchema.extract(["export-plan", "export-read"]);
 export type ExportVerb = z.infer<typeof ExportVerbSchema>;
 
@@ -50,17 +49,17 @@ const sortedExportPaths = z
   .max(EXPORT_MAX_FILES)
   .refine(sortedPaths, "Expected UTF-8 byte order");
 
-// The draft envelope mirrors the data-plane request shape. It validates the token as an
-// unpadded string, like RequestHeaderSchema, because a v1 exec token cannot carry the verbs yet.
-function draftRequest<V extends z.ZodLiteral<ExportVerb>, A extends z.ZodType>(
+// The envelope of the other data-plane requests, rebuilt here because this module builds on the
+// data-plane path rules; the request union lives in data-plane-request.ts for the same reason.
+function exportRequest<V extends z.ZodLiteral<ExportVerb>, A extends z.ZodType>(
   verb: V,
   args: A,
-): z.ZodObject<{ verb: V; execToken: z.ZodString; args: A }> {
-  return z.strictObject({ verb, execToken: boundedText(maxExecTokenLength).min(1), args });
+): z.ZodObject<{ verb: V; execToken: typeof ExecTokenSchema; args: A }> {
+  return z.strictObject({ verb, execToken: ExecTokenSchema, args });
 }
 
 export type ExportRequest<V extends ExportVerb, Args = Record<string, never>> = z.infer<
-  ReturnType<typeof draftRequest<z.ZodLiteral<V>, z.ZodType<Args>>>
+  ReturnType<typeof exportRequest<z.ZodLiteral<V>, z.ZodType<Args>>>
 >;
 
 export const ExportOutputsSchema = z.strictObject({
@@ -81,7 +80,7 @@ const sortedPlanFiles = z
   .max(EXPORT_MAX_FILES)
   .refine((files) => sortedPaths(files.map(({ path }) => path)), "Expected UTF-8 byte order");
 
-export const ExportPlanRequestSchema = draftRequest(z.literal("export-plan"), empty);
+export const ExportPlanRequestSchema = exportRequest(z.literal("export-plan"), empty);
 export const ExportPlanResponseSchema = z
   .strictObject({
     files: sortedPlanFiles,
@@ -95,7 +94,7 @@ export const ExportPlanResponseSchema = z
     "Totals must match the planned files",
   );
 
-export const ExportReadRequestSchema = draftRequest(
+export const ExportReadRequestSchema = exportRequest(
   z.literal("export-read"),
   z.strictObject({
     paths: sortedExportPaths.min(1, "Expected a non-empty selection"),

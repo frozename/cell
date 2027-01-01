@@ -23,6 +23,8 @@ const reasons: Readonly<Record<string, string>> = {
   "schemas/data-plane.ts: const names = new Set(verbs);": "verbs of a fixed list",
   'schemas/kinds-and-classes.ts: const commonVerbs = new Set<DataPlaneVerb>(["hello", "version", "probe", "exec", "run", "signal"]);':
     "a fixed list",
+  'schemas/kinds-and-classes.ts: const exportVerbNames = new Set<DataPlaneVerb>(["export-plan", "export-read"]);':
+    "a fixed list",
   "schemas/node-service.ts: const ids = new Set(events.map(({ id }) => id));":
     "event cursors that the node service made",
   'untrusted/json-reader.ts: const numberEnds: ReadonlySet<NumberState> = new Set(["zero", "whole", "fraction", "power"]);':

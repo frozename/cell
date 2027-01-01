@@ -2,7 +2,6 @@ import {
   DataPlaneRequestSchema,
   DataPlaneVerbSchema,
   EXPORT_MAX_FILES,
-  ExportPlanRequestSchema,
   ExportReadRequestSchema,
   MAX_ARGV_ENTRIES,
   MAX_ENV_ENTRIES,
@@ -116,9 +115,7 @@ test("the longest valid header of every short verb fits many times over", () => 
   expect(Object.keys(longest)).toEqual(small);
   for (const [verb, args] of Object.entries(longest)) {
     const request = { verb, execToken: token(), args };
-    // Section 10 requests are off by default and outside the v1 request union.
-    const schema = verb === "export-plan" ? ExportPlanRequestSchema : DataPlaneRequestSchema;
-    expect(schema.safeParse(request).success).toBe(true);
+    expect(DataPlaneRequestSchema.safeParse(request).success).toBe(true);
     const text = JSON.stringify({ ...request, execToken: "a".repeat(maxExecTokenLength) });
     expect(encode(text).length * 8).toBeLessThan(headerLimits(verb).bytes);
   }

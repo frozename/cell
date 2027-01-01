@@ -2,8 +2,9 @@ import { z } from "zod";
 
 import {
   EpochSSchema,
-  hasKindVerbs,
+  hasKindClaimVerbs,
   LeaseIdSchema,
+  pairsExportVerbs,
   SandboxKindSchema,
   unique,
 } from "./kinds-and-classes.js";
@@ -65,13 +66,14 @@ export const SandboxExecClaimsV1Schema = z
     exp: EpochSSchema,
   })
   .refine(validLifetime, lifetimeMessage)
-  .refine(hasKindVerbs, "Expected an offered kind with eligible verb grants")
+  .refine(hasKindClaimVerbs, "Expected an offered kind with eligible verb grants")
   .refine(({ verbs }) => {
     const grants = new Set(verbs);
     return (
       grants.has("hello") === grants.has("version") && grants.has("exec") === grants.has("run")
     );
-  }, "Grant both names of an aliased verb");
+  }, "Grant both names of an aliased verb")
+  .refine(({ verbs }) => pairsExportVerbs(verbs), "Grant both export verbs or neither");
 
 const base64url = z.base64url();
 const macSegment = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
@@ -125,7 +127,7 @@ export function decodeExecToken(value: string): SandboxExecClaimsV1 | undefined 
   return decodeExecClaims(payload);
 }
 
-// Claims are at most 5 identifiers of 128 characters (each possibly escaped), 14 verb names and
+// Claims are at most 5 identifiers of 128 characters (each possibly escaped), 16 verb names and
 // two integers, which encodes to under 2.5 KiB; the bound leaves headroom for additive claims.
 export const maxExecTokenLength = 4096;
 

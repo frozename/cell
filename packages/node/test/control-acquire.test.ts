@@ -238,6 +238,44 @@ test("invalid initial exec key or grants fail before opening the store", () => {
   expect(f.state.restarts).toBe(0);
 });
 
+// Kills: granting an acquire that declares outputs and dropping the declaration instead of refusing it.
+test.each([
+  { grant: "no", classes: [selectedClass] },
+  { grant: "an", classes: [{ ...selectedClass, export: true }] },
+])(
+  "acquire with outputs for a class with $grant export grant is BAD_REQUEST",
+  async ({ classes }) => {
+    await using f = setup(({ deps }) => {
+      deps.admission.catalogue = (): AdmissionCatalogue => ({
+        ...catalogue(),
+        classes: [...classes],
+      });
+    });
+    const input = { ...acquireInput, outputs: { paths: [".cell-export/a.csv"] } };
+    expect(await f.plane.acquire(f.auth(input))).toEqual({
+      ok: false,
+      error: { code: "BAD_REQUEST", message: "Bad request" },
+    });
+    expect(f.started).toEqual([]);
+  },
+);
+
+// Kills: minting the export verbs for a class without the export grant because the claims schema admits them for check.
+test("exec verbs that grant export to a class without the grant fail at construction", () => {
+  expect(() =>
+    setup(({ deps }) => {
+      deps.execVerbs = (): DataPlaneVerb[] => [
+        "hello",
+        "version",
+        "exec",
+        "run",
+        "export-plan",
+        "export-read",
+      ];
+    }),
+  ).toThrow("Exec verbs grant export to a class without the export grant");
+});
+
 // Kills: turning admission provider, deadline or commit failure into a fabricated refusal or opening the unit.
 test.each(["provider", "deadline", "commit"])(
   "admission %s failure is internal",

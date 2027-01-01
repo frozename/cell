@@ -185,13 +185,15 @@ test("a valid Bun version may hold 256 characters", () => {
   expect(accepts(version(257))).toBe(false);
 });
 
-// Kills: leaving the draft export token or a layout link without a maximum length.
+// Kills: giving an export request a token field other than the bounded exec token, or leaving a
+// layout link without a maximum length.
 test("export strings have a maximum length", () => {
-  const plan = (length: number): boolean =>
-    contract.ExportPlanRequestSchema.safeParse(request("export-plan", {}, "x".repeat(length)))
-      .success;
-  expect(plan(contract.maxExecTokenLength)).toBe(true);
-  expect(plan(contract.maxExecTokenLength + 1)).toBe(false);
+  expect(contract.ExportPlanRequestSchema.shape.execToken).toBe(contract.ExecTokenSchema);
+  expect(contract.ExportReadRequestSchema.shape.execToken).toBe(contract.ExecTokenSchema);
+  const over = "x".repeat(contract.maxExecTokenLength + 1);
+  expect(contract.ExportPlanRequestSchema.safeParse(request("export-plan", {}, over)).success).toBe(
+    false,
+  );
   const scenario = (link: string): boolean =>
     contract.ExportScenarioSchema.safeParse({
       name: "symlink-escape",

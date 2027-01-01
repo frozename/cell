@@ -3,11 +3,13 @@ import { z } from "zod";
 import { decodeExecToken, matchesCappedExecExpiry, maxExecTokenLength } from "./claims.js";
 import { hasNoCredentialContent } from "./credential-policy.js";
 import { NodeSandboxRefusalSchema } from "./errors.js";
+import { ExportOutputsSchema } from "./export.js";
 import {
   BunVersion,
   EpochSSchema,
   FLAVOUR_HOST_OS,
   FlavourSchema,
+  hasKindExportEligibility,
   isKindFlavour,
   isKindPreemptibility,
   isOfferedKind,
@@ -89,22 +91,29 @@ export const SandboxOfferSchema = z
     "Offer flavours must run on the offer's host OS",
   );
 
-export const AcquireRequestSchema = z.strictObject({
-  client: Identifier,
-  kind: SandboxKindSchema,
-  class: Identifier,
-  flavour: FlavourSchema.optional(),
-  tag: DisplayText.refine(hasNoCredentialContent),
-  ttlS: PositiveInt,
-  priority: z.literal([0, 1, 2, 3]),
-  preemptible: z.boolean(),
-  requirements: z.strictObject({
-    os: OsSchema.optional(),
-    bun: BunVersion.optional(),
-    repoKey: Identifier.refine(hasNoCredentialContent).optional(),
-  }),
-  waitMs: NonnegativeInt.max(30000),
-});
+export const AcquireRequestSchema = z
+  .strictObject({
+    client: Identifier,
+    kind: SandboxKindSchema,
+    class: Identifier,
+    flavour: FlavourSchema.optional(),
+    tag: DisplayText.refine(hasNoCredentialContent),
+    ttlS: PositiveInt,
+    priority: z.literal([0, 1, 2, 3]),
+    preemptible: z.boolean(),
+    requirements: z.strictObject({
+      os: OsSchema.optional(),
+      bun: BunVersion.optional(),
+      repoKey: Identifier.refine(hasNoCredentialContent).optional(),
+    }),
+    waitMs: NonnegativeInt.max(30000),
+    // Sandbox contract v1 §10.1: the node refuses it for a class without the export grant.
+    outputs: ExportOutputsSchema.optional(),
+  })
+  .refine(
+    ({ kind, outputs }) => outputs === undefined || hasKindExportEligibility(kind),
+    "Only an export-eligible kind may declare outputs",
+  );
 
 function isDnsLabel(label: string): boolean {
   return (

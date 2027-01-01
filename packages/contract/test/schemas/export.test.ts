@@ -1,7 +1,7 @@
 import * as contract from "@cell/contract";
 import { expect, test } from "bun:test";
 
-import { execClaims } from "./exec-token-fixture.js";
+import { execClaims, execToken } from "./exec-token-fixture.js";
 
 const digest = "a".repeat(64);
 const other = "b".repeat(64);
@@ -90,7 +90,7 @@ test("export paths reuse the denied-filename and managed-path rules", () => {
     expect(
       contract.ExportReadRequestSchema.safeParse({
         verb: "export-read",
-        execToken: "sample-token",
+        execToken,
         args: { paths: [path] },
       }).success,
     ).toBe(false);
@@ -144,7 +144,7 @@ test("export plan files and totals stay within the contract caps", () => {
 test("export-read selections are non-empty, unique and sorted", () => {
   const request = (paths: unknown): unknown => ({
     verb: "export-read",
-    execToken: "sample-token",
+    execToken,
     args: { paths },
   });
   expect(contract.ExportReadRequestSchema.safeParse(request(outputs.paths)).success).toBe(true);
@@ -175,7 +175,7 @@ test("export-read responses cap the tar body at 512 MiB", () => {
 
 // Kills: attaching arguments to a verb that takes none, or the wrong verb to the envelope.
 test("export-plan requests carry no arguments", () => {
-  const base = { verb: "export-plan", execToken: "sample-token", args: {} };
+  const base = { verb: "export-plan", execToken, args: {} };
   expect(contract.ExportPlanRequestSchema.safeParse(base).success).toBe(true);
   expect(
     contract.ExportPlanRequestSchema.safeParse({ ...base, args: { paths: outputs.paths } }).success,
@@ -357,8 +357,8 @@ const checkClass = {
 const buildClass = { ...checkClass, id: "build-m", kind: "build", maxTtlS: 1800 };
 
 // Kills: listing the export verbs outside the v1 verb enum, marking a kind other than check
-// eligible, or adding them to check's workspace verbs, which would let hasKindVerbs and a
-// signed exec claim grant them to every check class before the claim gate lands.
+// eligible, or adding them to check's workspace verbs, which would let hasKindVerbs grant them
+// as ordinary workspace verbs and a claim carry one without the other.
 test("check is the only kind eligible for the export verbs, and only through their own list", () => {
   const exportVerbs = contract.ExportVerbSchema.options;
   expect(exportVerbs).toEqual(["export-plan", "export-read"]);
