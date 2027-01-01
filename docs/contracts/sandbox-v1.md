@@ -13,10 +13,11 @@ Fleet placement is not part of sandbox v1. The fleet layer owns offer order. The
 ## 2. Versioning rule
 
 - The version string is `v1`. It appears as `contract: "v1"` in `sandbox.offer` and in the data-plane `hello` reply.
+- v1 is an unpublished draft. Until it is published it may be revised in place without a version bump, fixture changes or a conformance run. A revision that adds a capability ships off by default: its fields are optional and their absence keeps the prior behaviour, and nothing that ships sets its grant. Section 10, result export, is part of the v1 draft on those terms. See [ADR 0013](../adr/0013-fold-result-export-into-the-unpublished-v1-contract.md).
 - Once v1 is published, changing a defined field, verb, refusal reason, exit code or marker line requires a new version (`v2`), updated schemas and fixtures, and green conformance suites on both sides. Participants pin an exact version. See the [versioning policy](README.md).
 - A client and node that disagree on the contract do not run work together. The client maps the mismatch to `ContractMismatch` under section 4.7.
 - For `sandbox.offer` and `hello` (or its `version` alias), first decode enough of the reply to read `contract` and, for `hello`/`version`, `protocol`, without applying the expected version's schema or rejecting other fields. Compare the version values before strict parsing. A well-formed but unsupported version is `ContractMismatch`. A missing, malformed or duplicate version field, or a reply that fails strict parsing after the versions match, is a protocol failure (`transport`).
-- Additive changes that an old peer can ignore are still a bump. v1 has no minor level.
+- After publication, additive changes that an old peer can ignore are still a bump. The contract has no minor level.
 
 ## 3. Control plane
 
@@ -783,7 +784,7 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 - **Wire naming and status.** Keep `hello` and `exec` and expose `version` and `run` as exact aliases, with `probe` a read-only per-lease check. Check versions before strict decoding and synthesize `ContractMismatch` only on the client. Use one active execution per lease and target it by ID. Treat SSH stdin EOF as a half-close, not a disconnect, and reject extra bytes on non-streaming verbs. Reserve final RC and ERR lines and the output-limit line for the node. Verify the timeout line byte for byte with rc 124, regenerate it at the CLI and neutralize child marker prefixes on both CLI streams. Keep the existing exit and DEFER values. See [ADR 0005](../adr/0005-fix-v1-framing-and-isolation-baseline.md).
 - **Minimum execution privileges.** Run with a separate sandbox UID and a nonzero subordinate identity in rootless containers. Deny privilege gain and capabilities. Keep runtime sockets, `/dev/kvm` and extra host mounts outside the sandbox. See [ADR 0005](../adr/0005-fix-v1-framing-and-isolation-baseline.md).
 - **CLI defaults.** Map test, typecheck and lint to `check-m` at requested priority 3 and build to `build-m` at requested priority 2. Clamp the CLI timeout to the grant. Build uses the existing non-test code set when enabled. Use the snapshot, toolchain, execution and renewal mapping in section 5.1. See [ADR 0006](../adr/0006-close-node-service-contract.md).
-- **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests and scope workspace reuse by client and kind. Delete every planned removal and compare archive and manifest timestamps at millisecond precision. Use race-safe path confinement, including no-follow tar extraction and GC. Bound transfers and inline data, reject partial or unsafe write-back, and generate exports only inside the lease without trusting workspace Git metadata. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format; that contract is drafted in [section 10](#10-result-export-v11-draft-not-in-force).
+- **Workspace transfer.** Bind a single-use sync plan to a snapshot with file digests and scope workspace reuse by client and kind. Delete every planned removal and compare archive and manifest timestamps at millisecond precision. Use race-safe path confinement, including no-follow tar extraction and GC. Bound transfers and inline data, reject partial or unsafe write-back, and generate exports only inside the lease without trusting workspace Git metadata. `sync-out` defines Git and scratch write-back only. Dataset-result and UI-artifact export need a separate contract rather than an implicit transfer format; that contract is drafted in [section 10](#10-result-export-draft-off-by-default).
 - **Dependency preparation.** `linux-container` performs no offline build in v1. Where offline prepare runs in the lease with node-owned settings, never publish its tree to the shared cache. Before an opt-in registry fetch, stop all lease processes. Fetch in a separate short-lived unit that cannot write the workspace, never by enabling registry access in the lease. Keep node-managed dependency trees read-only to the sandbox identity during execution, including under Seatbelt.
 - **Exec phase timings.** Carry optional, operator-enabled per-phase exec timings as a fifth trailer field, accepted by every client and diagnostic only. See [ADR 0009](../adr/0009-carry-optional-exec-phase-timings-in-the-rc-trailer.md).
 - **Maintenance.** Require a separate grant for GC and limit it to the caller's eligible unleased workspaces. A lease token does not give the caller general node maintenance authority.
@@ -801,19 +802,18 @@ These hold in every phase and every flavour; a change that breaks one is not a v
 These items were open in section 8 and were moved to meet the D1 acceptance; they are not normative gaps in v1 wire behaviour.
 
 - Keep the full normative rules in section 4 and make section 6 items 6–8 one-line references. Name `hello`, `version`, `probe`, `exec`, `run` and `signal` in section 4's common-verbs line.
-- Flag the agent-authored change to `AGENTS.md` and the contract README allowing unversioned pre-publication revisions for owner sign-off in the PR description.
 - In a later fixture revision, replace the fixture's `source` path with `penumbra testhost executor (interpreter)`; `exit-table.json` stays byte-unchanged until that fixture revision.
 
-## 10. Result export (`v1.1` draft, not in force)
+<a id="10-result-export-v11-draft-not-in-force"></a>
 
-This section is drafted by [ADR 0008](../adr/0008-result-export-declared-output-files.md) and is not in force. It labels the result-export additions `v1.1`. Section 2 gives v1 no minor level and makes even additive changes a bump, so publishing this section requires amending section 2 to admit minor levels. Until that amendment and the implementation (#168) land, no node implements or advertises the export verbs, no kind or class grants them, and the rest of this document is unchanged. Contract-string comparison is exact, so a `v1.1` node and a `v1` peer do not run work together.
+## 10. Result export (draft, off by default)
 
-The version string for this draft is `v1.1`. It appears as `contract: "v1.1"` in `sandbox.offer` and in the data-plane `hello` reply only once the section is in force.
+This section is drafted by [ADR 0008](../adr/0008-result-export-declared-output-files.md) and folded into the v1 draft by [ADR 0013](../adr/0013-fold-result-export-into-the-unpublished-v1-contract.md). It is part of v1 under the version string `v1`, with no minor level, and it is off by default: its additions are optional, and until the implementation (#168) lands and the pre-production security review (#62) signs off on a class that grants export, no node implements or advertises the export verbs and no kind or class grants them. A class that omits `export` and an acquire that declares no `outputs` behave as the rest of this document describes.
 
 ### 10.1 Verbs and declaration
 
 ```ts
-type DataPlaneVerbV11 = DataPlaneVerb | "export-plan" | "export-read";
+type ExportVerb = "export-plan" | "export-read"; // joins DataPlaneVerb (section 4), granted only as below
 
 type ExportOutputs = {
   paths: string[]; // unique, ascending UTF-8 byte order, regular files inside .cell-export/
