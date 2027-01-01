@@ -60,6 +60,8 @@ export async function readExportReply(
   try {
     const { line, rest } = await firstLine(chunks);
     if (rest === undefined) return { stdout: line, body: new Uint8Array() };
+    // The real rc and stderr come later: this only sizes the body, and framed() checks the line
+    // again with them. A malformed line is transport even beside a refusal, as section 4.5 says.
     const reply = { rc: 0, stdout: line, stderr: new Uint8Array(), sent: true };
     const { bytes } = structured(reply, ExportReadResponseSchema);
     if (bytes > maxBytes) throw new DeferError("transport");
@@ -86,6 +88,8 @@ export async function exportMembers(
 ): Promise<ExportTarMember[]> {
   let members: ExportTarMember[];
   try {
+    // No outcome rests on maxFiles, since the length check below refuses the same bodies; it
+    // stops the reader hashing more members of a hostile body than the selection could hold.
     members = await readExportTar(oneChunk(body), { maxFiles: selection.length });
   } catch {
     throw new DeferError("transport");
