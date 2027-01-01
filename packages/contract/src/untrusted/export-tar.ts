@@ -4,7 +4,7 @@ import { Sha256 } from "./sha256.js";
 
 /** Why a body is not an export tar; every reason refuses the whole body. */
 export type ExportTarRefusal =
-  "truncated" | "trailing" | "header" | "type" | "pax" | "path" | "padding" | "limit";
+  "truncated" | "stalled" | "trailing" | "header" | "type" | "pax" | "path" | "padding" | "limit";
 
 export type ExportTarMember = { path: string; size: number; sha256: string };
 
@@ -32,6 +32,8 @@ const trailerSize = 2 * blockSize;
 // A PAX record for the longest workspace path, 4095 bytes, takes 4106 bytes, so nine blocks
 // hold any record the export writer emits; a larger claimed size is refused before it is read.
 const maxPaxBytes = 9 * blockSize;
+// A source that keeps yielding empty chunks makes no progress; more than this many in a row refuses.
+const maxEmptyChunks = 1024;
 const space = 0x20;
 const newline = 0x0a;
 const pathKey = new TextEncoder().encode("path=");
@@ -113,7 +115,8 @@ class Body {
   }
 
   private async fill(): Promise<boolean> {
-    while (this.offset === this.chunk.length) {
+    for (let empty = 0; this.offset === this.chunk.length; empty += 1) {
+      if (empty > maxEmptyChunks) refuse("stalled");
       const next = await this.source.next();
       if (next.done === true) return false;
       this.chunk = next.value;
@@ -216,7 +219,8 @@ async function readTrailer(body: Body): Promise<void> {
  * only where the ustar fields cannot hold the path, strictly ascending paths, zero padding, the
  * two-block trailer and nothing after it. Members come back in body order with the SHA-256 of
  * their bytes, which stream through `onData` without being held. It refuses the whole body with
- * an `ExportTarError` on any difference, before reading a member that would cross a limit.
+ * an `ExportTarError` on any difference, before reading a member that would cross a limit. The
+ * source must make progress: more than 1024 empty chunks in a row refuse the body as `stalled`.
  */
 export async function readExportTar(
   source: AsyncIterable<Uint8Array>,

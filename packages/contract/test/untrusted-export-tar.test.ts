@@ -199,6 +199,20 @@ test("reads back long and short paths that hold a newline", async () => {
   expect(await read(await exportTar(selection))).toEqual(expected);
 });
 
+// Kills: a reader that spins forever on a source yielding empty chunks, or a bound so tight that
+// empty chunks between real ones refuse a valid body.
+test("refuses a source that yields more than 1024 empty chunks in a row", async () => {
+  const tar = await exportTar(one);
+  async function* stalling(empties: number): AsyncGenerator<Uint8Array> {
+    for (let index = 0; index < empties; index += 1) yield await Promise.resolve(new Uint8Array());
+    yield tar;
+  }
+  expect({
+    at: await outcome(readExportTar(stalling(1024))),
+    over: await outcome(readExportTar(stalling(1025))),
+  }).toEqual({ at: "accepted", over: "stalled" });
+});
+
 // Kills: buffering a PAX header of any claimed size, or reading a long path past the path limit.
 test("refuses an oversize PAX record before reading it", async () => {
   let pulls = 0;
