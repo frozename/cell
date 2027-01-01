@@ -133,8 +133,9 @@ export function createExchangeConnect(exchange: DataExchange): RunClientDependen
     }
     if (!state.sent && state.bodyError === undefined) await discard().catch(() => undefined);
     if (state.bodyError !== undefined) throw state.bodyError;
-    const cap = replyCap(exec);
-    if (reply.stdout.length > cap || reply.stderr.length > cap) throw new DeferError("transport");
+    const cap = replyCap(request.verb, exec);
+    if (reply.stdout.length > cap.stdout || reply.stderr.length > cap.stderr)
+      throw new DeferError("transport");
     return { rc: reply.rc, stdout: reply.stdout, stderr: reply.stderr, sent: state.sent };
   };
   return (grant) => {

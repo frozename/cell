@@ -1,4 +1,4 @@
-import { type ExecRequest, formatTimeoutMarker } from "@cell/contract";
+import { type ExecRequest, type ExportReadRequest, formatTimeoutMarker } from "@cell/contract";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, writeFile } from "node:fs/promises";
@@ -11,7 +11,7 @@ import {
   DeferError,
   type RunClientDependencies,
 } from "../src/index.js";
-import { grant, hello } from "./client-fixtures.js";
+import { execToken, grant, hello, verbs } from "./client-fixtures.js";
 import { failureOf, inTemp, options, withSilentTcp } from "./concrete-fixtures.js";
 
 const keyType = "ssh-ed25519";
@@ -539,5 +539,69 @@ test("requires one strict structured reply line", async () => {
     expect(await data.signal(signal).catch((error: unknown) => error)).toMatchObject({
       reason: "transport",
     });
+  });
+});
+
+// Kills: starting the export verbs under another forced command, or bounding the export-read body by the line cap.
+test("runs export-plan and export-read as their own forced commands", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir);
+    const granted = [...verbs, "export-plan", "export-read"] as const;
+    const exporting = { ...lease, execToken: execToken(0, 900, "check", granted) };
+    const data = await fake.deps.connect(exporting);
+    const command = async (): Promise<string | undefined> =>
+      (await readFile(join(dir, "ssh-args"), "utf8")).trimEnd().split("\n").at(-1);
+    await fake.reply(0, hello(granted));
+    await data.hello({ verb: "hello", execToken: exporting.execToken, args: {} });
+    const path = ".cell-export/result.txt";
+    const files = [{ path, sha256: "a".repeat(64), size: 3 }];
+    await fake.reply(0, JSON.stringify({ files, totalBytes: 3, totalFiles: 1 }) + "\n");
+    const plan = { verb: "export-plan", execToken: exporting.execToken, args: {} } as const;
+    expect(await data.exportPlan(plan)).toEqual({ files, totalBytes: 3, totalFiles: 1 });
+    expect(await command()).toBe("export-plan");
+    const body = "x".repeat(16 * 1024 * 1024 + 2);
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    await fake.reply(0, JSON.stringify({ bytes: body.length, sha256 }) + "\n" + body);
+    const read: ExportReadRequest = {
+      verb: "export-read",
+      execToken: exporting.execToken,
+      args: { paths: [path] },
+    };
+    const result = await data.exportRead(read);
+    expect({ bytes: result.bytes, sha256: result.sha256, length: result.body.length }).toEqual({
+      bytes: body.length,
+      sha256,
+      length: body.length,
+    });
+    expect(await command()).toBe("export-read");
+    expect(await readFile(join(dir, "stdin"), "utf8")).toBe(JSON.stringify(read) + "\n");
+  });
+});
+
+// Kills: reading export-read stderr up to the export cap, which waits on a node that keeps the channel open.
+test("stops reading export-read stderr at the line cap", async () => {
+  await inTemp(async (dir) => {
+    const fake = await standIn(dir, { sshExchangeTimeoutMs: 600000 });
+    const granted = [...verbs, "export-plan", "export-read"] as const;
+    const exporting = { ...lease, execToken: execToken(0, 900, "check", granted) };
+    const data = await fake.deps.connect(exporting);
+    await fake.reply(0, hello(granted));
+    await data.hello({ verb: "hello", execToken: exporting.execToken, args: {} });
+    const path = ".cell-export/result.txt";
+    const files = [{ path, sha256: "a".repeat(64), size: 3 }];
+    await fake.reply(0, JSON.stringify({ files, totalBytes: 3, totalFiles: 1 }) + "\n");
+    await data.exportPlan({ verb: "export-plan", execToken: exporting.execToken, args: {} });
+    await writeFile(join(dir, "big"), "x".repeat(16 * 1024 * 1024 + 2));
+    await writeFile(
+      join(dir, "ssh"),
+      `#!/bin/sh\n/bin/cat > /dev/null\n/bin/cat "${join(dir, "big")}" >&2\nexec /bin/sleep 600\n`,
+      { mode: 0o700 },
+    );
+    const read: ExportReadRequest = {
+      verb: "export-read",
+      execToken: exporting.execToken,
+      args: { paths: [path] },
+    };
+    expect(await failureOf(data.exportRead(read))).toMatchObject({ reason: "transport" });
   });
 });

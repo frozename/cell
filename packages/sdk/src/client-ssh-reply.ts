@@ -127,6 +127,20 @@ export function structured<T>(reply: SshReply, schema: { parse(value: unknown): 
   }
 }
 
+/**
+ * A structured reply line followed by a body, the section 4.5 body pattern. A refusal carries no
+ * line, so a reply without one is decoded as a whole.
+ */
+export function framed<T>(
+  reply: SshReply,
+  schema: { parse(value: unknown): T },
+): { line: T; body: Uint8Array } {
+  const end = reply.stdout.indexOf(10);
+  if (end === -1) return { line: structured(reply, schema), body: new Uint8Array() };
+  const line = structured({ ...reply, stdout: reply.stdout.subarray(0, end + 1) }, schema);
+  return { line, body: reply.stdout.subarray(end + 1) };
+}
+
 function exactTimeout(bytes: Uint8Array, request: ExecRequest): boolean {
   const trailer = bytes.lastIndexOf(10, bytes.length - 2) + 1;
   if (trailer < 2) return false;

@@ -8,7 +8,12 @@ export {
   type ClassSelectorOptions,
   createClassSelector,
 } from "./class-selection.js";
-export { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
+export {
+  type ClientExportRead,
+  type ClientGrant,
+  DeferError,
+  type RunClientDependencies,
+} from "./client-api.js";
 export {
   type ControlClient,
   type ControlClientOptions,
@@ -25,6 +30,7 @@ export {
   type DataExchange,
   type DataExchangeReply,
 } from "./client-exchange.js";
+export { exportVerbsAvailable } from "./client-export.js";
 export type { ClientFileStat, ClientFileSystem } from "./client-filesystem.js";
 export type { ClientCapturedSource } from "./client-local.js";
 export * from "./exit.js";

@@ -1,6 +1,7 @@
 import {
   type DataPlaneVerb,
   ExecRequestSchema,
+  EXPORT_MAX_BYTES,
   HelloRequestSchema,
   PrepareRequestSchema,
   PrepareResponseSchema,
@@ -13,6 +14,7 @@ import {
 } from "@cell/contract";
 
 import { DeferError, type RunClientDependencies } from "./client-api.js";
+import { exportSession } from "./client-export.js";
 import { execReply, type SshReply, structured, structuredLine } from "./client-ssh-reply.js";
 import { maxLineBytes } from "./client-stream.js";
 
@@ -32,8 +34,17 @@ export function encodeHeader(request: DataHeader): Uint8Array {
   return header;
 }
 
-export function replyCap(exec?: { outputMaxBytes: number }): number {
-  return exec === undefined ? maxLineBytes + 1 : 2 * exec.outputMaxBytes + 65536;
+/** Only `export-read` carries a body after its line; its stderr still holds at most one line. */
+export function replyCap(
+  verb: DataPlaneVerb,
+  exec?: { outputMaxBytes: number },
+): { stdout: number; stderr: number } {
+  const line = maxLineBytes + 1;
+  if (exec !== undefined) {
+    const output = 2 * exec.outputMaxBytes + 65536;
+    return { stdout: output, stderr: output };
+  }
+  return { stdout: verb === "export-read" ? line + EXPORT_MAX_BYTES : line, stderr: line };
 }
 
 export function checked<T>(schema: { parse(value: unknown): T }, request: unknown): T {
@@ -48,9 +59,14 @@ type DataTransport = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 
 export function dataTransport(send: DataSend): DataTransport {
   let plan: { id: string; count: number } | undefined;
+  const exports = exportSession(send);
   return {
     async hello(input): ReturnType<DataTransport["hello"]> {
-      return structuredLine(await send(checked(HelloRequestSchema, input)));
+      const request = checked(HelloRequestSchema, input);
+      exports.hello(undefined);
+      const line = structuredLine(await send(request));
+      exports.hello(line);
+      return line;
     },
     async syncPlan(input): ReturnType<DataTransport["syncPlan"]> {
       const result = structured(
@@ -76,7 +92,14 @@ export function dataTransport(send: DataSend): DataTransport {
     },
     async exec(input): ReturnType<DataTransport["exec"]> {
       const request = checked(ExecRequestSchema, input);
+      exports.invalidate();
       return execReply(await send(request, undefined, request.args), request);
+    },
+    exportPlan(input): ReturnType<DataTransport["exportPlan"]> {
+      return exports.exportPlan(input);
+    },
+    exportRead(input): ReturnType<DataTransport["exportRead"]> {
+      return exports.exportRead(input);
     },
   };
 }
