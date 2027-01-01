@@ -1,4 +1,11 @@
 export {
+  ExportTarError,
+  type ExportTarMember,
+  type ExportTarReadOptions,
+  type ExportTarRefusal,
+  readExportTar,
+} from "./export-tar.js";
+export {
   JsonEntries,
   type JsonFinding,
   JsonReader,
