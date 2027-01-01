@@ -16,6 +16,7 @@ const product = Bun.file(join(ROOT, "docs/product.md"));
 const adr13Name = "0013-fold-result-export-into-the-unpublished-v1-contract.md";
 const adr13 = Bun.file(join(ROOT, "docs/adr", adr13Name));
 const adr13Link = `[ADR 0013](../adr/${adr13Name})`;
+const adr8 = Bun.file(join(ROOT, "docs/adr/0008-result-export-declared-output-files.md"));
 const contractsReadme = Bun.file(join(ROOT, "docs/contracts/README.md"));
 const profileName = "llamactl-placement-v1.md";
 const profile = Bun.file(join(ROOT, "docs/embedders", profileName));
@@ -434,10 +435,17 @@ test("the contracts README states the option B versioning policy", async () => {
 });
 
 // Kills: recording a different versioning choice, grant or writer location than the owner chose,
-// or omitting the partial supersession of ADR 0008.
-test("ADR 0013 records option B, the class grant and the writer move", async () => {
-  const text = await adr13.text();
-  expect(text).toContain("- Status: proposed; supersedes 0008 in part");
+// leaving the accepted decision proposed, dropping the reader and hash from its scope, or omitting
+// the partial supersession of ADR 0008 from either status line.
+test("ADR 0013 records option B, the class grant and the archive code location", async () => {
+  const [text, adr8Text] = await Promise.all([adr13.text(), adr8.text()]);
+  expect(text).toContain("- Status: accepted; supersedes 0008 in part");
+  expect(text).toMatch(/^- Accepted: \d{4}-\d{2}-\d{2}$/m);
+  expect(text).not.toMatch(/^- Status: proposed/m);
+  expect(adr8Text).toContain("- Status: accepted; superseded in part by 0013");
+  expect(text).toContain("`@cell/contract/untrusted`");
+  expect(text).toContain("`readExportTar`");
+  expect(text).toContain("streaming SHA-256");
   expect(text).toContain("`CONTRACT_VERSION` stays `v1`");
   expect(text).toContain("`SandboxClass.export`");
   expect(text).toContain("default `false`");
