@@ -264,9 +264,22 @@ test("refuses more members than maxFiles", async () => {
   }).toEqual({ at: "accepted", over: "limit" });
 });
 
-// Kills: an off-by-one at the byte cap, or reading a member's bytes before checking it fits.
+// Kills: a byte-cap check that is off by one, leaves out the trailer, or runs only after a member's
+// bytes have gone through onData, so the member that crosses maxBytes is delivered before refusal.
 test("refuses a tar longer than maxBytes before reading the member that crosses it", async () => {
   const tar = await exportTar(files);
+  const delivered = async (maxBytes: number): Promise<{ result: string; paths: string[] }> => {
+    const paths = new Set<string>();
+    const result = await outcome(
+      readExportTar(chunked(tar, 4096), {
+        maxBytes,
+        onData: (path) => {
+          paths.add(path);
+        },
+      }),
+    );
+    return { result, paths: [...paths] };
+  };
   let pulls = 0;
   async function* claim(): AsyncGenerator<Uint8Array> {
     pulls += 1;
@@ -274,12 +287,19 @@ test("refuses a tar longer than maxBytes before reading the member that crosses 
     pulls += 1;
     yield new Uint8Array(512);
   }
+  // The empty member sends no bytes, so it never reaches onData.
+  const before = files.filter(({ data }) => data.length > 0).map(({ path }) => path);
   expect({
-    at: await outcome(read(tar, { maxBytes: tar.length })),
-    over: await outcome(read(tar, { maxBytes: tar.length - 1 })),
+    at: await delivered(tar.length),
+    over: await delivered(tar.length - 1),
     claim: await outcome(readExportTar(claim())),
     pulls,
-  }).toEqual({ at: "accepted", over: "limit", claim: "limit", pulls: 1 });
+  }).toEqual({
+    at: { result: "accepted", paths: before },
+    over: { result: "limit", paths: before.filter((path) => path !== longPath) },
+    claim: "limit",
+    pulls: 1,
+  });
 });
 
 // Kills: accepting the trailer of an empty selection without comparing it with maxBytes.
