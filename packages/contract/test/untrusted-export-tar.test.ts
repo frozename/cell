@@ -353,3 +353,42 @@ test("throws on a limit that is not a non-negative safe integer", async () => {
     valid: "accepted",
   });
 });
+
+// Kills: leaving the source's iterator suspended when the reader refuses the body or onData throws,
+// so a generator's finally block, which releases the connection, never runs.
+test("returns the source when it refuses the body or onData throws", async () => {
+  const tar = await exportTar(one);
+  const closed: string[] = [];
+  async function* tracked(label: string): AsyncGenerator<Uint8Array> {
+    try {
+      yield* chunked(tar, 512);
+    } finally {
+      closed.push(label);
+    }
+  }
+  const failure = async (run: Promise<unknown>): Promise<string> => {
+    try {
+      await run;
+      return "accepted";
+    } catch (error) {
+      return error instanceof Error ? error.message : "other";
+    }
+  };
+  expect({
+    refused: await failure(readExportTar(tracked("refused"), { maxFiles: 0 })),
+    thrown: await failure(
+      readExportTar(tracked("thrown"), {
+        onData: () => {
+          throw new Error("sink failed");
+        },
+      }),
+    ),
+    accepted: await failure(readExportTar(tracked("accepted"))),
+    closed,
+  }).toEqual({
+    refused: "Not an export tar: limit",
+    thrown: "sink failed",
+    accepted: "accepted",
+    closed: ["refused", "thrown", "accepted"],
+  });
+});
