@@ -22,12 +22,13 @@ import type { ControlPlane, ControlPlaneDependencies, ControlResult } from "./ty
 import { mintExecToken } from "../credentials.js";
 import { retryBusy } from "../lease-transactions.js";
 import { invalidConfiguration } from "../node-service-error.js";
-import { type ControlAuth, forbidden, internalError, reply } from "./auth.js";
+import { badRequest, type ControlAuth, forbidden, internalError, reply } from "./auth.js";
 import { type Lifecycle, renderLease } from "./leases.js";
 
 const probeLease = "0".repeat(32);
 const probeWorkspace = "0".repeat(64);
 const capS = 900;
+const exportVerbs: ReadonlySet<string> = new Set(["export-plan", "export-read"]);
 
 export type ExecIssuer = {
   mint(lease: StoredLease, now: number): { execToken: string; verbs: SandboxExecClaimsV1["verbs"] };
@@ -50,6 +51,12 @@ export function createExecIssuer(
     // §3.1: "The service and brokered rows are reserved and must not be offered in v1."
     if (!isOfferedKind(entry.kind) || entry.network.runtime !== "none") continue;
     for (const client of clients) {
+      const verbs = deps.execVerbs(entry.kind, entry.id, client);
+      // §10.1: claims carry the export verbs only when the class grants export. The claims schema
+      // checks kind eligibility alone, so the class gate is checked here. mint() re-reads execVerbs
+      // for the stored class without the catalogue; the export node slice binds that check too.
+      if (entry.export !== true && verbs.some((verb) => exportVerbs.has(verb)))
+        throw invalidConfiguration("Exec verbs grant export to a class without the export grant");
       SandboxExecClaimsV1Schema.parse({
         v: 1,
         aud: "cell:sandbox-exec",
@@ -59,7 +66,7 @@ export function createExecIssuer(
         kind: entry.kind,
         class: entry.id,
         workspaceKey: probeWorkspace,
-        verbs: deps.execVerbs(entry.kind, entry.id, client),
+        verbs,
         iat: 0,
         exp: 1,
       });
@@ -201,6 +208,10 @@ export function acquireHandler(
     async (input: AcquireRequest, claims: SandboxClientClaimsV1) => {
       // §3.2: "`acquire.client` and an explicit `list.client` must equal the authenticated client".
       if (input.client !== claims.client) return forbidden();
+      // §10.1: outputs for a class without the export grant are BAD_REQUEST. This node cannot yet
+      // bind a declaration to a lease, so it refuses every declaration rather than grant a lease
+      // that silently drops it, including for a class an embedder configures with export: true.
+      if (input.outputs !== undefined) return badRequest();
       const result = await context.admission.acquire(input);
       const refusal = refusalOf(result);
       if (refusal !== undefined) {
