@@ -88,7 +88,9 @@ type ClientSnapshot = {
 
 /**
  * Opt-in result export (sandbox contract v1 section 10, off by default): the run declares these
- * outputs at acquire, then plans and reads every planned file after exec and before release.
+ * outputs at acquire, then plans and reads every planned file after exec and before release. The
+ * step runs whatever the exec's rc, a timeout's 124 included, since a failed check's outputs are
+ * its evidence; the outcome keeps that rc and any timeout marker.
  */
 export interface ClientExportOptIn {
   readonly outputs: ExportOutputs;

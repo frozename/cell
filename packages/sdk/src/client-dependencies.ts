@@ -68,7 +68,8 @@ export type TransportTiming = Required<
   >
 >;
 
-function transportTiming(options: ClientDependencyOptions): TransportTiming {
+/** Not re-exported by the entry point; the tests pin its defaults through it. */
+export function transportTiming(options: ClientDependencyOptions): TransportTiming {
   const timing = {
     sshConnectTimeoutS: options.sshConnectTimeoutS ?? 10,
     sshServerAliveIntervalS: options.sshServerAliveIntervalS ?? 15,
