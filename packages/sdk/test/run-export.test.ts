@@ -188,7 +188,7 @@ test("the opt-in on a build run defers before acquire", async () => {
   expect(run.acquires).toEqual([]);
 });
 
-// Kills: skipping release on a read failure, dropping the exec output, or replacing the node's refusal code.
+// Kills: skipping release on a read failure, dropping the exec output, or dropping the node's refusal code from the outcome.
 test("a read failure defers with the exec output and still releases the lease", async () => {
   const run = recorder();
   const output = recordOutput();
@@ -204,7 +204,12 @@ test("a read failure defers with the exec output and still releases the lease", 
       { ...output.sinks, export: { outputs } },
     ),
   );
-  expect(outcome).toMatchObject({ rc: 75, deferReason: "client_error", stdout: "out\n" });
+  expect(outcome).toMatchObject({
+    rc: 75,
+    deferReason: "client_error",
+    deferRefusal: "quota",
+    stdout: "out\n",
+  });
   expect(outcome.stderr).toBe("err\nllamactl sandbox: DEFER client_error\n");
   expect("export" in outcome).toBe(false);
   expect(run.events).toEqual(["exec", "export-plan", "export-read", "release"]);
@@ -219,6 +224,7 @@ test("an untyped export failure defers as transport", async () => {
     run.deps({ exportPlan: () => Promise.reject(new Error("broken")) }, { export: { outputs } }),
   );
   expect(outcome).toMatchObject({ rc: 75, deferReason: "transport" });
+  expect("deferRefusal" in outcome).toBe(false);
   expect(run.events).toEqual(["exec", "release"]);
 });
 

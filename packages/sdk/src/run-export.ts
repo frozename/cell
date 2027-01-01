@@ -46,7 +46,7 @@ async function planAndRead(data: DataClient, token: () => string): Promise<RunCl
 /**
  * Section 10.1: any exec invalidates a plan, so the read follows the plan with nothing between
  * them. A failure defers with the exec output, as an exec transport failure does, and keeps the
- * node's refusal code.
+ * node's refusal code for `RunClientOutcome.deferRefusal`.
  */
 export async function exportResults(
   data: DataClient,

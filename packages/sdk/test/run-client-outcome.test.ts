@@ -199,6 +199,7 @@ type PreExecRow = {
   readonly replies: Partial<Record<DataPlaneVerb, ExchangeHandler>>;
   readonly expectedVerbs: readonly DataPlaneVerb[];
   readonly lockfile: boolean;
+  readonly refusal: Pick<RunClientOutcome, "deferRefusal">;
 };
 
 const preExecRows: readonly PreExecRow[] = [
@@ -207,30 +208,35 @@ const preExecRows: readonly PreExecRow[] = [
     replies: { hello: () => reply('{"protocol":3,"contract":"v2"}\n') },
     expectedVerbs: ["hello"],
     lockfile: false,
+    refusal: {},
   },
   {
     reason: "transport",
     replies: { "sync-plan": () => reply("malformed\n") },
     expectedVerbs: ["hello", "sync-plan"],
     lockfile: false,
+    refusal: {},
   },
   {
     reason: "ToolchainMissing",
     replies: { prepare: () => nodeError("tool_missing", "Missing toolchain") },
     expectedVerbs: ["hello", "sync-plan", "sync-apply", "prepare"],
     lockfile: true,
+    refusal: { deferRefusal: "tool_missing" },
   },
   {
     reason: "preempted",
     replies: { "sync-plan": () => nodeError("preempted", "Lease preempted") },
     expectedVerbs: ["hello", "sync-plan"],
     lockfile: false,
+    refusal: { deferRefusal: "preempted" },
   },
   {
     reason: "client_error",
     replies: { "sync-plan": () => nodeError("unavailable", "Verb unavailable") },
     expectedVerbs: ["hello", "sync-plan"],
     lockfile: false,
+    refusal: { deferRefusal: "unavailable" },
   },
 ];
 
@@ -239,7 +245,7 @@ const preparedLocal = {
   snapshot: { ...local.snapshot, lockfile: { digest: "a".repeat(64) }, bunVersion: "1.4.3" },
 };
 
-// Kills: flattening distinct pre-exec failure classifications into client_error or reporting execution input that was never sent.
+// Kills: flattening distinct pre-exec failure classifications into client_error, dropping or inventing the node's refusal code, or reporting execution input that was never sent.
 test.each(preExecRows)("pre-exec row reports %j before any execution request", async (row) => {
   const output = recordOutput();
   const { exchange, calls } = fakeNode(row.replies);
@@ -249,13 +255,16 @@ test.each(preExecRows)("pre-exec row reports %j before any execution request", a
       readLocal: () => Promise.resolve(row.lockfile ? preparedLocal : local),
     }),
   );
-  expect(outcome).toEqual(expectedOutcome(75, row.reason, "", deferMarker(row.reason)));
+  expect(outcome).toEqual({
+    ...expectedOutcome(75, row.reason, "", deferMarker(row.reason)),
+    ...row.refusal,
+  });
   expect(calls.map(({ verb }) => verb)).toEqual([...row.expectedVerbs]);
   expect(calls.some(({ verb }) => verb === "exec")).toBe(false);
   expect(output.stderr()).toBe(outcome.stderr);
 });
 
-// Kills: dropping the post-exec distinction between transport and preemption or discarding partial child output from the structured result.
+// Kills: dropping the post-exec distinction between transport and preemption, dropping the node's refusal code, or discarding partial child output from the structured result.
 test("once-execution-may-have-begun row preserves retry reasons and partial output", async () => {
   const transportOutput = recordOutput();
   const transportNode = fakeNode({
@@ -283,9 +292,15 @@ test("once-execution-may-have-begun row preserves retry reasons and partial outp
     argv,
     exchangeDeps(preemptedNode.exchange, preemptedOutput.sinks),
   );
-  expect(preemptedOutcome).toEqual(
-    expectedOutcome(75, "preempted", "partial-out\n", `partial-err\n${deferMarker("preempted")}`),
-  );
+  expect(preemptedOutcome).toEqual({
+    ...expectedOutcome(
+      75,
+      "preempted",
+      "partial-out\n",
+      `partial-err\n${deferMarker("preempted")}`,
+    ),
+    deferRefusal: "preempted",
+  });
   expect(preemptedNode.calls.at(-1)?.verb).toBe("exec");
   expect(preemptedOutput.stdout()).toBe(preemptedOutcome.stdout);
   expect(preemptedOutput.stderr()).toBe(preemptedOutcome.stderr);

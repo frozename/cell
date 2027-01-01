@@ -1,5 +1,6 @@
 import {
   AcquireResponseSchema,
+  type DataPlaneErrorCode,
   type DataPlaneVerb,
   decodeExecToken,
   type DeferReason,
@@ -34,6 +35,11 @@ type DataClient = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 export type RunClientOutcome = {
   readonly rc: number;
   readonly deferReason: DeferReason | undefined;
+  /**
+   * The node's own code when a deferred run ended on its refusal of a data-plane request, where
+   * `deferReason` covers several: a read over the export tar cap carries `quota` beside `client_error`.
+   */
+  readonly deferRefusal?: DataPlaneErrorCode;
   /** Exact text successfully written to the stdout sink, truncated to a UTF-8 prefix of at most 16 MiB. */
   readonly stdout: string;
   /** Exact text successfully written to the stderr sink, truncated to a UTF-8 prefix of at most 16 MiB. */
@@ -60,8 +66,12 @@ type OutputCapture = {
   readonly outcome: (
     rc: number,
     deferReason: DeferReason | undefined,
-    exported?: RunClientExport,
+    extra?: OutcomeExtra,
   ) => RunClientOutcome;
+};
+type OutcomeExtra = {
+  readonly deferRefusal?: DataPlaneErrorCode | undefined;
+  readonly export?: RunClientExport | undefined;
 };
 
 /** The UTF-8 length of the character at `index`; 4 also means that it takes two UTF-16 units. */
@@ -122,15 +132,16 @@ function captureOutputWrites(deps: RunClientDependencies): OutputCapture {
     outcome: (
       rc: number,
       deferReason: DeferReason | undefined,
-      exported?: RunClientExport,
+      extra: OutcomeExtra = {},
     ): RunClientOutcome => ({
       rc,
       deferReason,
+      ...(extra.deferRefusal === undefined ? {} : { deferRefusal: extra.deferRefusal }),
       stdout: stdout.text(),
       stderr: stderr.text(),
       stdoutTruncated: stdout.truncated(),
       stderrTruncated: stderr.truncated(),
-      ...(exported === undefined ? {} : { export: exported }),
+      ...(extra.export === undefined ? {} : { export: extra.export }),
     }),
   };
 }
@@ -459,10 +470,11 @@ export async function runClientOutcome(
     const options = parseClientOptions(argv);
     if (options === undefined) return capture.outcome(64, undefined);
     const result = await run(options, capturedDeps);
-    return capture.outcome(result.rc, undefined, result.export);
+    return capture.outcome(result.rc, undefined, { export: result.export });
   } catch (error: unknown) {
     const deferReason = failureReason(error);
-    return capture.outcome(reportFailure(error, capturedDeps), deferReason);
+    const deferRefusal = error instanceof DeferError ? error.refusal : undefined;
+    return capture.outcome(reportFailure(error, capturedDeps), deferReason, { deferRefusal });
   }
 }
 
