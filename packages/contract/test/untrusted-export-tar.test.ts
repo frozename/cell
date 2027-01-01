@@ -180,6 +180,25 @@ test("reads a member whose PAX path is the longest workspace path", async () => 
   });
 });
 
+// Kills: cutting a PAX path record at its first newline instead of at its decimal length, which
+// refuses a long path holding a newline that the export writer emits legally.
+test("reads back long and short paths that hold a newline", async () => {
+  const paths = [
+    `.cell-export/a\n${"b".repeat(200)}`,
+    `.cell-export/${"a".repeat(200)}\nb`,
+    ".cell-export/c\nd",
+  ];
+  const selection = paths.map((path) => ({ path, data: encode(path) }));
+  const expected = await Promise.all(
+    selection.map(async ({ path, data }) => ({
+      path,
+      size: data.length,
+      sha256: await sha256(data),
+    })),
+  );
+  expect(await read(await exportTar(selection))).toEqual(expected);
+});
+
 // Kills: buffering a PAX header of any claimed size, or reading a long path past the path limit.
 test("refuses an oversize PAX record before reading it", async () => {
   let pulls = 0;

@@ -32,6 +32,9 @@ const trailerSize = 2 * blockSize;
 // A PAX record for the longest workspace path, 4095 bytes, takes 4106 bytes, so nine blocks
 // hold any record the export writer emits; a larger claimed size is refused before it is read.
 const maxPaxBytes = 9 * blockSize;
+const space = 0x20;
+const newline = 0x0a;
+const pathKey = new TextEncoder().encode("path=");
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function refuse(reason: ExportTarRefusal): never {
@@ -65,6 +68,8 @@ function name(block: Uint8Array, offset: number, width: number): string {
 }
 
 // The writer stores every number as eleven octal digits and a NUL; anything else differs from it.
+// The NUL is also pinned by the later comparison with the writer's header, so checking it here is
+// defence in depth: it keeps the parsed size to exactly the digits the writer wrote.
 function size(block: Uint8Array): number {
   const digits = text(block.subarray(124, 136), "header");
   if (!/^[0-7]{11}\0$/u.test(digits)) refuse("header");
@@ -118,14 +123,34 @@ class Body {
   }
 }
 
+// A record is `<length> path=<value>\n`, where the decimal length counts the whole record in bytes.
+// The value may hold a newline, so the record is cut at its length, never at the first newline.
+// Only the length prefix decides what is read; the framing checks after it are defence in depth,
+// because comparing with the writer's blocks refuses any record they would let through as "pax".
+function firstPathRecord(records: Uint8Array): string {
+  const digitsEnd = records.indexOf(space);
+  const digits = text(records.subarray(0, Math.max(digitsEnd, 0)), "pax");
+  if (!/^[1-9][0-9]*$/u.test(digits)) refuse("pax");
+  const length = Number.parseInt(digits, 10);
+  const valueStart = digitsEnd + 1 + pathKey.length;
+  const framed =
+    length > valueStart &&
+    length <= records.length &&
+    records[length - 1] === newline &&
+    same(records.subarray(digitsEnd + 1, valueStart), pathKey);
+  if (!framed) refuse("pax");
+  return text(records.subarray(valueStart, length - 1), "pax");
+}
+
 async function paxPath(body: Body, block: Uint8Array): Promise<{ path: string; pax: Uint8Array }> {
+  // A zero size needs no check of its own: it has no record, so the record parse refuses it.
   const paxSize = size(block);
-  if (paxSize === 0 || paxSize > maxPaxBytes) refuse("pax");
+  if (paxSize > maxPaxBytes) refuse("pax");
   const records = await body.take(paxSize + padding(paxSize));
   if (!zero(records.subarray(paxSize))) refuse("padding");
   // Only the first record's value is taken; comparing with the writer's blocks refuses the rest.
-  const record = /^[1-9][0-9]* path=([^\n]*)\n/u.exec(text(records.subarray(0, paxSize), "pax"));
-  return { path: record?.[1] ?? refuse("pax"), pax: new Uint8Array([...block, ...records]) };
+  const path = firstPathRecord(records.subarray(0, paxSize));
+  return { path, pax: new Uint8Array([...block, ...records]) };
 }
 
 type Header = { path: string; size: number; pax: Uint8Array; header: Uint8Array };
