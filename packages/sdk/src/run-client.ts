@@ -1,5 +1,6 @@
 import {
   AcquireResponseSchema,
+  type DataPlaneErrorCode,
   type DataPlaneVerb,
   decodeExecToken,
   type DeferReason,
@@ -23,6 +24,7 @@ import { KeyedMap } from "@cell/contract/untrusted";
 import { type ClientGrant, DeferError, type RunClientDependencies } from "./client-api.js";
 import { type ClientOptions, parseClientOptions } from "./client-options.js";
 import { startRenewing } from "./client-renewal.js";
+import { exportResults, requireExportVerbs, type RunClientExport } from "./run-export.js";
 import { createTerminalSanitizer } from "./terminal-sanitizer.js";
 import { ContractMismatchError } from "./version.js";
 import { buildCliAcquire, buildCliExec, mapCliClass, parseHello } from "./wire.js";
@@ -33,13 +35,22 @@ type DataClient = Awaited<ReturnType<RunClientDependencies["connect"]>>;
 export type RunClientOutcome = {
   readonly rc: number;
   readonly deferReason: DeferReason | undefined;
+  /**
+   * The node's own code when a deferred run ended on its refusal of a data-plane request, where
+   * `deferReason` covers several: a read over the export tar cap carries `quota` beside `client_error`.
+   */
+  readonly deferRefusal?: DataPlaneErrorCode;
   /** Exact text successfully written to the stdout sink, truncated to a UTF-8 prefix of at most 16 MiB. */
   readonly stdout: string;
   /** Exact text successfully written to the stderr sink, truncated to a UTF-8 prefix of at most 16 MiB. */
   readonly stderr: string;
   readonly stdoutTruncated: boolean;
   readonly stderrTruncated: boolean;
+  /** Present only when the caller opted in to export and the run reached a verified export. */
+  readonly export?: RunClientExport;
 };
+
+type RunResult = { readonly rc: number; readonly export?: RunClientExport };
 
 // The copy adds no new order of memory exposure beyond the largest protocol line the client already accepts.
 const outcomeCaptureBytes = 16 * 1024 * 1024;
@@ -52,7 +63,15 @@ type StreamCapture = {
 };
 type OutputCapture = {
   readonly sinks: Pick<RunClientDependencies, "writeStdout" | "writeStderr">;
-  readonly outcome: (rc: number, deferReason: DeferReason | undefined) => RunClientOutcome;
+  readonly outcome: (
+    rc: number,
+    deferReason: DeferReason | undefined,
+    extra?: OutcomeExtra,
+  ) => RunClientOutcome;
+};
+type OutcomeExtra = {
+  readonly deferRefusal?: DataPlaneErrorCode | undefined;
+  readonly export?: RunClientExport | undefined;
 };
 
 /** The UTF-8 length of the character at `index`; 4 also means that it takes two UTF-16 units. */
@@ -110,13 +129,19 @@ function captureOutputWrites(deps: RunClientDependencies): OutputCapture {
         stderr.append(text);
       },
     },
-    outcome: (rc: number, deferReason: DeferReason | undefined): RunClientOutcome => ({
+    outcome: (
+      rc: number,
+      deferReason: DeferReason | undefined,
+      extra: OutcomeExtra = {},
+    ): RunClientOutcome => ({
       rc,
       deferReason,
+      ...(extra.deferRefusal === undefined ? {} : { deferRefusal: extra.deferRefusal }),
       stdout: stdout.text(),
       stderr: stderr.text(),
       stdoutTruncated: stdout.truncated(),
       stderrTruncated: stderr.truncated(),
+      ...(extra.export === undefined ? {} : { export: extra.export }),
     }),
   };
 }
@@ -356,7 +381,7 @@ async function runWithLease(
   options: ClientOptions,
   local: LocalClient,
   deps: RunClientDependencies,
-): Promise<number> {
+): Promise<RunResult> {
   let renewal: ReturnType<typeof startRenewing> | undefined;
   let outcome: LeaseOutcome | undefined;
   try {
@@ -371,11 +396,12 @@ async function runWithLease(
       claims.verbs,
       local.snapshot.lockfile !== undefined,
     );
+    requireExportVerbs(deps, hello.verbs, claims.verbs);
     await syncWorkspace(data, active.token, local.snapshot);
     const prepared = await prepareDependencies(data, active.token(), local.snapshot);
     const result = await execCommand(data, active.token, options, local, grant, deps, canSignal);
     outcome = { rc: result.rc, stage: "exec" };
-
+    // Written before export, so a run that defers on a failed export still reports the cache evidence.
     if (prepared !== undefined) {
       try {
         deps.writeStderr(
@@ -385,13 +411,18 @@ async function runWithLease(
         // Informational evidence cannot replace the exec result.
       }
     }
+    // Any rc, a timeout included, exports: the outputs of a failed check are its evidence.
+    // Renewal runs until release, so a long read keeps the lease alive.
+    const exported =
+      deps.export === undefined ? undefined : await exportResults(data, active.token, result);
+
     writeOutput(
       deps,
       result.stdout,
       result.stderr,
       result.timedOut ? formatTimeoutMarker(options.argv, result.timeoutS) : undefined,
     );
-    return result.rc;
+    return exported === undefined ? { rc: result.rc } : { rc: result.rc, export: exported };
   } finally {
     renewal?.stop();
     try {
@@ -402,7 +433,7 @@ async function runWithLease(
   }
 }
 
-async function run(options: ClientOptions, deps: RunClientDependencies): Promise<number> {
+async function run(options: ClientOptions, deps: RunClientDependencies): Promise<RunResult> {
   const policyReason = deps.deferPolicy?.(options.argv);
   if (policyReason !== undefined) throw new DeferError(policyReason);
   if (deps.disabled) throw new DeferError("disabled");
@@ -418,6 +449,7 @@ async function run(options: ClientOptions, deps: RunClientDependencies): Promise
       ...(local.repoKey === "" ? {} : { repoKey: local.repoKey }),
       ...(bunVersion === undefined ? {} : { bun: bunVersion }),
     },
+    ...(deps.export === undefined ? {} : { outputs: deps.export.outputs }),
   });
   const reply = await deps.control.acquire(request);
   const acquired = parseReply(() => AcquireResponseSchema.parse(reply));
@@ -439,10 +471,12 @@ export async function runClientOutcome(
     capturedDeps = { ...deps, ...capture.sinks };
     const options = parseClientOptions(argv);
     if (options === undefined) return capture.outcome(64, undefined);
-    return capture.outcome(await run(options, capturedDeps), undefined);
+    const result = await run(options, capturedDeps);
+    return capture.outcome(result.rc, undefined, { export: result.export });
   } catch (error: unknown) {
     const deferReason = failureReason(error);
-    return capture.outcome(reportFailure(error, capturedDeps), deferReason);
+    const deferRefusal = error instanceof DeferError ? error.refusal : undefined;
+    return capture.outcome(reportFailure(error, capturedDeps), deferReason, { deferRefusal });
   }
 }
 

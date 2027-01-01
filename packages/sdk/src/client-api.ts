@@ -6,6 +6,7 @@ import type {
   DeferReason,
   EpochS,
   ExecRequest,
+  ExportOutputs,
   ExportPlanRequest,
   ExportPlanResponse,
   ExportReadRequest,
@@ -85,6 +86,14 @@ type ClientSnapshot = {
   readonly bunVersion?: string;
 };
 
+/**
+ * Opt-in result export (sandbox contract v1 section 10, off by default): the run declares these
+ * outputs at acquire, then plans and reads every planned file after exec and before release.
+ */
+export interface ClientExportOptIn {
+  readonly outputs: ExportOutputs;
+}
+
 export interface RunClientDependencies {
   readonly control: ClientControlTransport;
   readonly connect: (grant: ClientGrant) => Promise<ClientDataTransport>;
@@ -106,4 +115,6 @@ export interface RunClientDependencies {
   readonly writeStdout: (text: string) => void;
   readonly writeStderr: (text: string) => void;
   readonly onSigterm: (handler: () => void) => () => void | Promise<void>;
+  /** Absent, the run declares no outputs and calls no export verb. */
+  readonly export?: ClientExportOptIn;
 }
